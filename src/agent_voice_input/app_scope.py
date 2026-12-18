@@ -540,6 +540,9 @@ def _is_desktop_ai_app_title(title: str, app_names: tuple[str, ...]) -> bool:
     t_low = t.lower()
     if _has_cli_session_tag(t_low):
         return False
+    for admin_tag in (" [administrator]", " (admin)"):
+        if t_low.endswith(admin_tag):
+            t_low = t_low[: -len(admin_tag)].rstrip()
     return any(_matches_desktop_app_suffix(t_low, name) for name in app_names)
 
 
@@ -671,7 +674,7 @@ def _extract_trailing_remote_tag(cand: str) -> tuple[str, str]:
 
 
 def _looks_like_explicit_path(s: str) -> bool:
-    return s.startswith(("~/", "/", "\\\\", "//")) or (
+    return s.startswith(("~/", "~\\", "/", "\\\\", "//", "\\/")) or (
         len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("/", "\\")
     )
 

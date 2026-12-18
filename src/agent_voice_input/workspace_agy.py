@@ -16,6 +16,7 @@ import time
 from typing import Any, BinaryIO, Mapping
 import urllib.parse
 
+from . import _os_compat
 from . import workspace_ctx
 from .cancel import CancelToken, OperationCancelled
 
@@ -24,15 +25,20 @@ from ._remote_probe import (
     DEFAULT_REFINER_CONTEXT_MAX_CHARS,
     _BROAD_SYSTEM_DIRS_LOW,
     _clean_jsonl_file,
+    _cwd_key,
     _cwd_match_rank,
     _is_agy_subagent,
     _is_broad_or_unsafe_workspace_dir,
     _is_path_under_dir,
+    _is_unc_or_device_path_str,
+    _is_win_drive_abs_path,
+    _norm_posix_or_win_path,
     _normalize_cwd,
     _read_bounded_line,
     _reslice_slim_candidate,
     _safe_realpath,
     _stat_file_fingerprint,
+    _strip_file_uri_drive_slash,
     build_slim_prior_candidate,
 )
 from .app_scope import _VSCODE_REJECT_TITLES
@@ -46,6 +52,7 @@ from .workspace_ctx import (
     _guard_readonly_sqlite,
     _is_safe_agy_cid,
     _parse_iso_timestamp,
+    _resolve_safe_data_dir,
     _resolve_safe_local_dir,
     is_wsl_slow_mount_path,
 )
@@ -60,13 +67,42 @@ _AGY_TOOL_PATH_KEYS: frozenset[str] = frozenset({
 })
 _AGY_URI_RE = re.compile(r"(?:file|vscode-remote)://[^\s\"'<>)\]`]+", re.IGNORECASE)
 _AGY_IDE_WS_CWD_RE = re.compile(
-    r"(?:Command Working Directory:\s*|Active Workspaces:\s*\r?\n-\s*)((?:/|~/|[A-Za-z][A-Za-z0-9+.-]*://)[^\r\n<]+)"
+    r"Command Working Directory:\s*"
+    r"((?:(?:/|[A-Za-z]:[/\\])[^\r\n<]*|(?:\\\\|\\/|~/|~\\|[A-Za-z][A-Za-z0-9+.-]*://)[^\r\n<]+))"
 )
-_AGY_IDE_ACTIVE_WS_BLOCK_RE = re.compile(
-    r"Active Workspaces:\s*\r?\n((?:-\s*[^\r\n<]+(?:\r?\n|$))+)"
+_AGY_IDE_ACTIVE_WS_HEADER_RE = re.compile(r"^\s*(?:<[^>]+>\s*)*Active Workspaces:\s*$")
+_AGY_IDE_ACTIVE_WS_BULLET_RE = re.compile(r"^-(?!-)\s*(.+?)\s*$")
+_AGY_IDE_ACTIVE_WS_VALUE_RE = re.compile(
+    r"^((?:(?:/|[A-Za-z]:[/\\])[^\r\n<]*|(?:\\\\|\\/|~/|~\\|[A-Za-z][A-Za-z0-9+.-]*://)[^\r\n<]+))$"
 )
-_AGY_IDE_ACTIVE_WS_ITEM_RE = re.compile(
-    r"^-\s*((?:/|~/|[A-Za-z][A-Za-z0-9+.-]*://)[^\r\n<]+)$"
+_AGY_META_TAG_RE = re.compile(r"</?ADDITIONAL_METADATA[^>]*>", re.IGNORECASE)
+_AGY_LINE_ANCHOR_RE = re.compile(r"#L\d+(?:-L?\d+)?$")
+_AGY_WIN_QUOTED_PATH_RE = re.compile(
+    r"""(?:"((?:[A-Za-z]:[/\\]|[/\\]{2})[^"\r\n<>]+)"|'((?:[A-Za-z]:[/\\]|[/\\]{2})[^'\r\n<>]+)'|`((?:[A-Za-z]:[/\\]|[/\\]{2})[^`\r\n<>]+)`)"""
+)
+_AGY_WIN_LINE_PATH_RE = re.compile(
+    r"^\s*(?:[-*]\s+|[A-Za-z][A-Za-z0-9 _-]{0,40}:\s+)?((?:[A-Za-z]:[/\\]|[/\\]{2})[^\r\n<>\"'`]+?)\s*$"
+)
+_AGY_WIN_LIST_SEP_RE = re.compile(
+    r"\s*[,;]\s*(?=[A-Za-z]:[/\\]|[/\\]{2}|file://|vscode-remote://)",
+    re.IGNORECASE,
+)
+_AGY_WIN_EMBEDDED_PATH_START_RE = re.compile(r"[\s,;\"'=\[({`](?:[A-Za-z]:[/\\]|[/\\])")
+_AGY_WIN_TRAILING_PROSE_AFTER_EXT_RE = re.compile(
+    r"(?:\.[A-Za-z][A-Za-z0-9]{0,7}|#L\d+(?:-L?\d+)?)[ \t]+\S"
+)
+_AGY_WIN_TRAILING_PROSE_WORD_RE = re.compile(
+    r"[ \t]+(?:(?i:and|or)\b|[—–|]|->|=>)"
+)
+_AGY_WIN_DRIVE_START_RE = re.compile(r"(?:^|[\s,;\"'=\[({`])[A-Za-z]:[/\\]")
+_AGY_WIN_INLINE_PROSE_TAIL_OK_RE = re.compile(
+    r"^(?:$|[.,;:!?)\]}>\"'`]|#L\d+(?:-L?\d+)?(?:$|[.,;:!?)\]}>\"'`\s])|[ \t]+(?:$|(?i:and|or)[ \t]*$|(?:[—–|]|->|=>)[ \t]*$))"
+)
+_AGY_WIN_ABS_PATH_RE = re.compile(
+    r"(?:^|[\s,;\"'=\[({`])([A-Za-z]:[/\\](?:[A-Za-z0-9._\u0080-\uffff-]+[/\\])*[A-Za-z0-9._\u0080-\uffff-]+)"
+)
+_AGY_WIN_UNC_INLINE_RE = re.compile(
+    r"(?:^|[\s,;\"'=\[({`])([/\\]{2}[^\s/\\,;\"'<>)\]`][^\s,;\"'<>)\]`]*)"
 )
 _AGY_ABS_PATH_RE = re.compile(
     r"(?:^|[\s\"':=\[({`])(?<!://)(/(?:[A-Za-z0-9._\u0080-\uffff-]+/)+[A-Za-z0-9._\u0080-\uffff-]+)"
@@ -79,6 +115,7 @@ class _AgyIdeEvidence:
     sys_cwds: tuple[str, ...]
     l2_paths: tuple[str, ...]
     l3_paths: tuple[str, ...]
+    l2_ambiguous: bool = False
 
 
 _AGY_REMOTE_URI_SENTINEL = "::remote_workspace::"
@@ -98,10 +135,13 @@ def _decode_agy_uri_or_path(
     s = (raw or "").strip()
     if strip_prose:
         s = s.rstrip(".,;:")
-    if not s:
+    if not s or "\x00" in s:
         return ""
+    eff_wsl = _effective_is_wsl(wsl, env)
     low = s.lower()
+    from_uri = False
     if low.startswith("file://"):
+        from_uri = True
         try:
             parsed = urllib.parse.urlsplit(s)
         except ValueError:
@@ -109,18 +149,25 @@ def _decode_agy_uri_or_path(
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             return _AGY_REMOTE_URI_SENTINEL if keep_remote_sentinel else ""
         s = urllib.parse.unquote(parsed.path or "")
+        if _is_unc_or_device_path_str(s):
+            return _AGY_REMOTE_URI_SENTINEL if keep_remote_sentinel else ""
+        s = _strip_file_uri_drive_slash(s)
+    elif _is_unc_or_device_path_str(s):
+        return _AGY_REMOTE_URI_SENTINEL if keep_remote_sentinel else ""
     elif low.startswith("vscode-remote://"):
+        from_uri = True
         try:
             parsed = urllib.parse.urlsplit(s)
         except ValueError:
             return ""
-        eff_wsl = _effective_is_wsl(wsl, env)
         decoded_wsl = _decode_vscode_remote_wsl_path(parsed, wsl=eff_wsl, env=env)
         if not decoded_wsl:
             return _AGY_REMOTE_URI_SENTINEL if keep_remote_sentinel else ""
         s = decoded_wsl
-    elif s.startswith("~/"):
-        s = str(home / s[2:])
+    elif s.startswith(("~/", "~\\")):
+        s = str(home / s[2:].replace("\\", "/"))
+    elif _is_win_drive_abs_path(s):
+        pass
     elif not s.startswith("/") and "://" in s:
         try:
             parsed = urllib.parse.urlsplit(s)
@@ -131,10 +178,16 @@ def _decode_agy_uri_or_path(
         return ""
     elif not s.startswith("/"):
         return ""
-    if strip_prose and "#L" in s:
-        s = s.split("#L", 1)[0]
+    if strip_prose and not from_uri:
+        s = _AGY_LINE_ANCHOR_RE.sub("", s)
+    if _is_unc_or_device_path_str(s):
+        return _AGY_REMOTE_URI_SENTINEL if keep_remote_sentinel else ""
+    if not (s.startswith("/") or _is_win_drive_abs_path(s)):
+        return ""
+    if eff_wsl and is_wsl_slow_mount_path(s, wsl=True):
+        return _AGY_REMOTE_URI_SENTINEL if keep_remote_sentinel else ""
     # Preserve raw '..' segments here so _safe_realpath resolves symlinks before '..' in POSIX order.
-    return _normalize_cwd(s) if s.startswith("/") else ""
+    return _normalize_cwd(s, wsl=eff_wsl)
 
 
 def _canonical_evidence_path(cand_path: str, *, wsl: bool) -> str:
@@ -146,39 +199,98 @@ def _canonical_evidence_path(cand_path: str, *, wsl: bool) -> str:
 
 def _path_is_within_ws(cand_path: str, safe_ws: str, *, wsl: bool) -> bool:
     canon = _canonical_evidence_path(cand_path, wsl=wsl)
-    return bool(canon and (canon == safe_ws or canon.startswith(safe_ws + "/")))
+    if not canon or not safe_ws:
+        return False
+    ck = _cwd_key(canon)
+    wk = _cwd_key(safe_ws)
+    return ck == wk or ck.startswith(wk.rstrip("/") + "/")
 
 
 def _l1_matches_workspace(safe_ws: str, cand_path: str, home: Path, *, wsl: bool) -> bool:
     canon = _canonical_evidence_path(cand_path, wsl=wsl)
-    if not canon:
+    if not canon or not safe_ws:
         return False
-    if canon == safe_ws:
+    ck = _cwd_key(canon)
+    wk = _cwd_key(safe_ws)
+    if ck == wk:
         return True
-    if not _is_broad_or_unsafe_workspace_dir(canon, home, wsl=wsl) and safe_ws.startswith(canon + "/"):
+    if not _is_broad_or_unsafe_workspace_dir(canon, home, wsl=wsl) and wk.startswith(ck.rstrip("/") + "/"):
         return True
-    return not _is_broad_or_unsafe_workspace_dir(safe_ws, home, wsl=wsl) and canon.startswith(safe_ws + "/")
+    return not _is_broad_or_unsafe_workspace_dir(safe_ws, home, wsl=wsl) and ck.startswith(wk.rstrip("/") + "/")
 
 
 def _is_agy_noise_path(cand_path: str, home: Path, *, wsl: bool = False) -> bool:
     if cand_path == _AGY_REMOTE_URI_SENTINEL:
         return False
-    norm = posixpath.normpath(_normalize_cwd(cand_path)) if cand_path else ""
-    if not norm or norm.lower() in _BROAD_SYSTEM_DIRS_LOW:
+    norm = _norm_posix_or_win_path(_normalize_cwd(cand_path, wsl=wsl)) if cand_path else ""
+    if not norm:
         return True
-    h_norm = posixpath.normpath(_normalize_cwd(str(home)))
-    h_real = _safe_realpath(h_norm, wsl=wsl)
+    if not _is_win_drive_abs_path(norm) and norm.lower() in _BROAD_SYSTEM_DIRS_LOW:
+        return True
+    h_norm = _norm_posix_or_win_path(_normalize_cwd(str(home), wsl=wsl))
+    h_real_raw = _safe_realpath(h_norm, wsl=wsl) if h_norm else ""
+    h_real = _norm_posix_or_win_path(h_real_raw) if h_real_raw else ""
+    norm_cmp = _cwd_key(norm)
     for h_base in {p for p in (h_norm, h_real) if p}:
-        if norm == h_base:
+        hb_cmp = _cwd_key(h_base)
+        if norm_cmp == hb_cmp:
             return True
-        if norm.startswith(h_base + "/"):
-            for sub in (".gemini", ".claude", ".codex", ".agents", ".harness", ".cache", ".local", "Library"):
-                sub_dir = f"{h_base}/{sub}"
-                if norm == sub_dir or norm.startswith(sub_dir + "/"):
+        hb_prefix = hb_cmp.rstrip("/") + "/"
+        if norm_cmp.startswith(hb_prefix):
+            rel_after_home = norm_cmp[len(hb_prefix) :]
+            rel_low = rel_after_home.lower()
+            for sub in (".gemini", ".claude", ".codex", ".agents", ".harness", ".cache", ".local", "library", "appdata"):
+                if rel_low == sub or rel_low.startswith(sub + "/"):
                     return True
-            return norm.startswith(h_base + "/.") and "/" not in norm[len(h_base) + 2 :]
+            return rel_after_home.startswith(".") and "/" not in rel_after_home
+    if _is_win_drive_abs_path(norm):
+        if _is_broad_or_unsafe_workspace_dir(norm, home, wsl=wsl):
+            return True
+        rel_low = norm[2:].lower()
+        return rel_low.startswith(
+            ("/windows/", "/program files/", "/program files (x86)/", "/programdata/", "/temp/", "/tmp/", "/$recycle.bin/", "/system volume information/")
+        )
     return norm.lower().startswith(
         ("/tmp/", "/private/", "/var/", "/usr/", "/etc/", "/system/", "/library/", "/applications/")
+    )
+
+
+def _extract_agy_active_workspace_items(content: str) -> list[str]:
+    """Scan ``Active Workspaces:`` bullet blocks line-by-line, allowing blank lines between items."""
+    items: list[str] = []
+    in_active_ws = False
+    for raw_line in content.splitlines():
+        stripped = raw_line.strip()
+        if not in_active_ws:
+            if _AGY_IDE_ACTIVE_WS_HEADER_RE.match(raw_line):
+                in_active_ws = True
+            continue
+        if not stripped:
+            continue
+        m_bullet = _AGY_IDE_ACTIVE_WS_BULLET_RE.match(stripped)
+        if not m_bullet:
+            in_active_ws = bool(_AGY_IDE_ACTIVE_WS_HEADER_RE.match(raw_line))
+            continue
+        body = m_bullet.group(1)
+        has_tag = "<" in body
+        if has_tag:
+            body = body.split("<", 1)[0].strip()
+        m_val = _AGY_IDE_ACTIVE_WS_VALUE_RE.match(body)
+        if m_val:
+            items.append(m_val.group(1))
+        if has_tag:
+            in_active_ws = False
+    return items
+
+
+def _has_trailing_prose_after_win_path(cand: str) -> bool:
+    tail_seg = re.split(r"[/\\]", cand.rstrip())[-1]
+    return bool(
+        tail_seg
+        and (
+            _AGY_WIN_TRAILING_PROSE_AFTER_EXT_RE.search(tail_seg)
+            or _AGY_WIN_TRAILING_PROSE_WORD_RE.search(tail_seg)
+        )
     )
 
 
@@ -188,15 +300,80 @@ def _extract_paths_from_metadata_block(
     *,
     wsl: bool = False,
     env: Mapping[str, str] | None = None,
+    rejected_out: list[bool] | None = None,
 ) -> list[str]:
     paths: list[str] = []
     seen: set[str] = set()
+    uri_matches: list[str] = []
+    win_matches: list[str] = []
+    no_win_lines: list[str] = []
+    saw_ambiguous = False
+    for orig_line in _AGY_META_TAG_RE.sub("\n", meta_text).splitlines():
+        line_uris = [m.group(0) for m in _AGY_URI_RE.finditer(orig_line)]
+        work = _AGY_URI_RE.sub(" ", orig_line)
+        line_quoted: list[str] = []
+        for qm in _AGY_WIN_QUOTED_PATH_RE.finditer(work):
+            qval = qm.group(1) or qm.group(2) or qm.group(3)
+            if qval:
+                line_quoted.append(qval)
+        work = _AGY_WIN_QUOTED_PATH_RE.sub(" ", work)
+        if not line_uris and not line_quoted and (m_line := _AGY_WIN_LINE_PATH_RE.match(work)):
+            cand = m_line.group(1)
+            parts = _AGY_WIN_LIST_SEP_RE.split(cand)
+            if parts and all(
+                not _AGY_WIN_EMBEDDED_PATH_START_RE.search(
+                    part[3:] if _is_win_drive_abs_path(part) else part[2:]
+                )
+                and not _has_trailing_prose_after_win_path(part)
+                for part in parts
+            ):
+                win_matches.extend(parts)
+            else:
+                saw_ambiguous = True
+            # Structured path line: never fall back to loose inline prefix extraction when rejected.
+            continue
+        drive_starts = sum(1 for _ in _AGY_WIN_DRIVE_START_RE.finditer(work))
+        line_win: list[str] = []
+        ambiguous_win_line = False
+        for wm in _AGY_WIN_ABS_PATH_RE.finditer(work):
+            cand = wm.group(1)
+            tail = work[wm.end(1) :]
+            m_next = _AGY_WIN_DRIVE_START_RE.search(tail)
+            chunk = tail[: m_next.start()] if m_next else tail
+            if "/" not in chunk and "\\" not in chunk and _AGY_WIN_INLINE_PROSE_TAIL_OK_RE.match(chunk):
+                line_win.append(cand)
+            else:
+                ambiguous_win_line = True
+                break
+        if not ambiguous_win_line and len(line_win) != drive_starts:
+            ambiguous_win_line = True
+        if ambiguous_win_line:
+            saw_ambiguous = True
+            continue
+        line_unc = [um.group(1) for um in _AGY_WIN_UNC_INLINE_RE.finditer(work)]
+        uri_matches.extend(line_uris)
+        win_matches.extend(line_quoted)
+        win_matches.extend(line_win)
+        win_matches.extend(line_unc)
+        stripped_work = _AGY_WIN_UNC_INLINE_RE.sub(" ", _AGY_WIN_ABS_PATH_RE.sub(" ", work))
+        no_win_lines.append(stripped_work)
+    if saw_ambiguous and rejected_out is not None:
+        rejected_out.append(True)
+    no_win = "\n".join(no_win_lines)
     for raw_val in (
-        *(m.group(0) for m in _AGY_URI_RE.finditer(meta_text)),
-        *(m.group(1) for m in _AGY_ABS_PATH_RE.finditer(_AGY_URI_RE.sub(" ", meta_text))),
+        *uri_matches,
+        *win_matches,
+        *(m.group(1) for m in _AGY_ABS_PATH_RE.finditer(no_win)),
     ):
         if (
-            p := _decode_agy_uri_or_path(raw_val, home, strip_prose=True, wsl=wsl, env=env)
+            p := _decode_agy_uri_or_path(
+                raw_val,
+                home,
+                keep_remote_sentinel=True,
+                strip_prose=True,
+                wsl=wsl,
+                env=env,
+            )
         ) and p not in seen:
             seen.add(p)
             paths.append(p)
@@ -267,17 +444,23 @@ def _load_agy_ide_evidence(
     wsl: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> _AgyIdeEvidence:
-    sub_dir = cid_dir / ".system_generated" / "subagents"
     sub_files: list[Path] = []
     sub_sig: list[tuple[str, int, int]] = []
-    safe_sub_dir = _resolve_safe_local_dir(str(sub_dir), wsl=wsl)
+    safe_sub_dir = _resolve_safe_data_dir(cid_dir, ".system_generated", "subagents", wsl=wsl)
     if safe_sub_dir:
         try:
             sub_entries: list[tuple[str, Path]] = []
             with os.scandir(safe_sub_dir) as sit:
                 for entry in sit:
-                    if entry.name.endswith(".json"):
-                        sub_entries.append((entry.name, Path(entry.path)))
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if _os_compat.is_reparse_link(est) or not stat.S_ISREG(est.st_mode):
+                        continue
+                    sub_entries.append((entry.name, Path(entry.path)))
             sub_entries.sort(key=lambda pair: pair[0])
             for name, sf in sub_entries[:16]:
                 safe_sf = _safe_realpath(str(sf), wsl=wsl)
@@ -335,12 +518,8 @@ def _load_agy_ide_evidence(
                     if isinstance(c_str, str) and ("Working Directory:" in c_str or "Active Workspaces:" in c_str):
                         for m_ws in _AGY_IDE_WS_CWD_RE.finditer(c_str):
                             _add_unique(sys_cwds, m_ws.group(1), keep_remote=True)
-                        for m_aw in _AGY_IDE_ACTIVE_WS_BLOCK_RE.finditer(c_str):
-                            for line in m_aw.group(1).splitlines():
-                                m_item = _AGY_IDE_ACTIVE_WS_ITEM_RE.match(line.strip())
-                                if not m_item:
-                                    break
-                                _add_unique(sys_cwds, m_item.group(1), keep_remote=True)
+                        for raw_aw in _extract_agy_active_workspace_items(c_str):
+                            _add_unique(sys_cwds, raw_aw, keep_remote=True)
             head_end = f.tell()
             if st.st_size > head_end:
                 seek_to = max(head_end, st.st_size - _AGY_IDE_TAIL_SCAN_BYTES)
@@ -352,12 +531,21 @@ def _load_agy_ide_evidence(
         pass
 
     l2_paths: list[str] = []
+    l2_ambiguous = False
     for rec in reversed(records):
         if rec.get("source") == "USER_EXPLICIT" or rec.get("type") == "USER_INPUT":
             content = rec.get("content")
             if isinstance(content, str) and (pos := content.find("<ADDITIONAL_METADATA")) >= 0:
-                if extracted := _extract_paths_from_metadata_block(content[pos:], home, wsl=wsl, env=env):
+                rejected_flags: list[bool] = []
+                extracted = _extract_paths_from_metadata_block(
+                    content[pos:], home, wsl=wsl, env=env, rejected_out=rejected_flags
+                )
+                if extracted:
                     l2_paths = extracted
+                    l2_ambiguous = bool(rejected_flags)
+                    break
+                if rejected_flags:
+                    l2_ambiguous = True
                     break
 
     l3_paths = [
@@ -367,7 +555,9 @@ def _load_agy_ide_evidence(
         for p in _extract_tool_call_paths(rec, home, wsl=wsl, env=env)
     ]
 
-    ev = _AgyIdeEvidence(tuple(ws_uris), tuple(sys_cwds), tuple(l2_paths), tuple(l3_paths))
+    ev = _AgyIdeEvidence(
+        tuple(ws_uris), tuple(sys_cwds), tuple(l2_paths), tuple(l3_paths), l2_ambiguous=l2_ambiguous
+    )
     with _AGY_BRAIN_EVIDENCE_LOCK:
         _AGY_BRAIN_EVIDENCE_CACHE[cache_key] = ev
         _AGY_BRAIN_EVIDENCE_CACHE.move_to_end(cache_key)
@@ -389,16 +579,23 @@ def _classify_agy_evidence_for_workspace(
             if any(not _is_agy_noise_path(p, home, wsl=wsl) for p in tier_paths):
                 return "other"
 
-    if ev.l2_paths:
+    if ev.l2_paths or ev.l2_ambiguous:
+        has_remote = _AGY_REMOTE_URI_SENTINEL in ev.l2_paths
         m_in = sum(1 for p in ev.l2_paths if _path_is_within_ws(p, safe_ws, wsl=wsl))
         m_out = sum(
             1 for p in ev.l2_paths
             if not _path_is_within_ws(p, safe_ws, wsl=wsl) and not _is_agy_noise_path(p, home, wsl=wsl)
         )
+        if ev.l2_ambiguous:
+            return "other" if (m_out > 0 and m_in == 0) else "unknown"
+        if has_remote and m_in > 0:
+            return "unknown"
         if m_in > m_out:
             return "match"
         if m_out > m_in:
             return "other"
+        if m_in > 0:
+            return "unknown"
 
     in_ws = sum(1 for p in ev.l3_paths if _path_is_within_ws(p, safe_ws, wsl=wsl))
     out_ws = sum(
@@ -419,6 +616,42 @@ def _iter_agy_ide_roots(home: Path) -> tuple[Path, Path]:
     """Return desktop Antigravity roots, strictly isolated from ``~/.gemini/antigravity-cli``."""
     return (home / ".gemini" / "antigravity", home / ".gemini" / "antigravity-ide")
 
+
+def _resolve_safe_agy_data_dir(
+    root: Path, *parts: str, wsl: bool, status_out: list[str] | None = None
+) -> str:
+    """Validate an Antigravity desktop root (and optional subdirs) step-by-step from ``.gemini``."""
+    if root.parent.name.lower() == ".gemini":
+        return _resolve_safe_data_dir(
+            root.parent.parent,
+            root.parent.name,
+            root.name,
+            *parts,
+            wsl=wsl,
+            status_out=status_out,
+        )
+    return _resolve_safe_data_dir(
+        root, *parts, wsl=wsl, check_base=True, status_out=status_out
+    )
+
+
+def _iter_safe_agy_ide_roots(home: Path, *, wsl: bool) -> list[Path]:
+    """Resolve desktop Antigravity roots step-by-step from ``home`` through ``.gemini``."""
+    if not _resolve_safe_data_dir(home, ".gemini", wsl=wsl):
+        return []
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for root_name in ("antigravity", "antigravity-ide"):
+        real_root = _resolve_safe_data_dir(home, ".gemini", root_name, wsl=wsl)
+        if not real_root:
+            continue
+        root_path = Path(real_root)
+        if root_path not in seen:
+            seen.add(root_path)
+            out.append(root_path)
+    return out
+
+
 def _resolve_agy_ide_transcript(
     root: Path,
     cid: str,
@@ -428,7 +661,7 @@ def _resolve_agy_ide_transcript(
 ) -> tuple[Path, os.stat_result] | None:
     if not _is_safe_agy_cid(cid):
         return None
-    real_broot = _resolve_safe_local_dir(str(root / "brain"), wsl=wsl)
+    real_broot = _resolve_safe_agy_data_dir(root, "brain", wsl=wsl)
     if not real_broot:
         return None
     broot_path = Path(real_broot)
@@ -437,18 +670,21 @@ def _resolve_agy_ide_transcript(
         cid_lst = os.lstat(cid_dir)
     except OSError:
         return None
-    if not stat.S_ISDIR(cid_lst.st_mode):
+    if _os_compat.is_reparse_link(cid_lst) or not stat.S_ISDIR(cid_lst.st_mode):
         return None
-    logs_dir = cid_dir / ".system_generated" / "logs"
+    real_logs = _resolve_safe_data_dir(cid_dir, ".system_generated", "logs", wsl=wsl)
+    if not real_logs:
+        return None
+    logs_dir = Path(real_logs)
     for cand_name in ("transcript_full.jsonl", "transcript.jsonl"):
         cand_tp = logs_dir / cand_name
         try:
             tp_lst = os.lstat(cand_tp)
         except OSError:
             continue
-        if not stat.S_ISREG(tp_lst.st_mode) or tp_lst.st_size <= 0:
+        if _os_compat.is_reparse_link(tp_lst) or not stat.S_ISREG(tp_lst.st_mode) or tp_lst.st_size <= 0:
             continue
-        if require_uid_match and hasattr(os, "getuid") and tp_lst.st_uid != os.getuid():
+        if require_uid_match and not _os_compat.is_owned_by_current_user(tp_lst, path=cand_tp):
             continue
         if not _is_path_under_dir(cand_tp, broot_path, wsl=wsl):
             continue
@@ -458,14 +694,17 @@ def _resolve_agy_ide_transcript(
     return None
 
 
-def _stat_agy_annotation_mtime(root: Path, cid: str) -> float:
+def _stat_agy_annotation_mtime(root: Path, cid: str, *, wsl: bool = False) -> float:
     if not _is_safe_agy_cid(cid):
         return 0.0
+    safe_ann = _resolve_safe_agy_data_dir(root, "annotations", wsl=wsl)
+    if not safe_ann:
+        return 0.0
     try:
-        lst = os.lstat(root / "annotations" / f"{cid}.pbtxt")
+        lst = os.lstat(Path(safe_ann) / f"{cid}.pbtxt")
     except OSError:
         return 0.0
-    return float(lst.st_mtime) if stat.S_ISREG(lst.st_mode) else 0.0
+    return float(lst.st_mtime) if (not _os_compat.is_reparse_link(lst) and stat.S_ISREG(lst.st_mode)) else 0.0
 
 def _open_agy_ide_db_ro(
     root: Path,
@@ -527,13 +766,18 @@ def _query_agy_ide_db_title_rows(
     """
     if cancel_token is not None and cancel_token.is_cancelled():
         raise OperationCancelled(cancel_token.reason or "cancelled")
-    db_path = root / "conversation_summaries.db"
+    root_st: list[str] = []
+    safe_root = _resolve_safe_agy_data_dir(root, wsl=wsl, status_out=root_st)
+    if not safe_root:
+        return [], bool(root_st and root_st[0] == "missing")
+    root_path = Path(safe_root)
+    db_path = root_path / "conversation_summaries.db"
     if not os.path.lexists(db_path):
         return [], True
     if deadline is None and cancel_token is None:
-        conn = _open_agy_ide_db_ro(root, wsl=wsl)
+        conn = _open_agy_ide_db_ro(root_path, wsl=wsl)
     else:
-        conn = _open_agy_ide_db_ro(root, wsl=wsl, deadline=deadline, cancel_token=cancel_token)
+        conn = _open_agy_ide_db_ro(root_path, wsl=wsl, deadline=deadline, cancel_token=cancel_token)
     if conn is None:
         return [], False
     try:
@@ -569,7 +813,12 @@ def _query_agy_ide_db_title_rows(
         return [], False
 
 def _normalize_unresolved_agy_uri(raw_u: str) -> str:
-    s = (raw_u or "").strip().rstrip("/")
+    s = (raw_u or "").strip()
+    if not s:
+        return ""
+    if _is_win_drive_abs_path(s):
+        return _norm_posix_or_win_path(s).lower()
+    s = s.rstrip("/\\")
     if not s:
         return ""
     try:
@@ -579,7 +828,13 @@ def _normalize_unresolved_agy_uri(raw_u: str) -> str:
     if parts.scheme:
         scheme = parts.scheme.lower()
         netloc = urllib.parse.unquote(parts.netloc or "").lower()
-        path = posixpath.normpath(urllib.parse.unquote(parts.path or "")) if parts.path else ""
+        raw_path = urllib.parse.unquote(parts.path or "")
+        if scheme == "file":
+            stripped = _strip_file_uri_drive_slash(raw_path)
+            if _is_win_drive_abs_path(stripped):
+                norm_win = _norm_posix_or_win_path(stripped).lower()
+                return f"file://{netloc}/{norm_win}"
+        path = posixpath.normpath(raw_path) if raw_path else ""
         return f"{scheme}://{netloc}{path}"
     return s
 
@@ -650,7 +905,7 @@ def _classify_agy_db_prior_workspace(
         return False, False
 
     has_raw = False
-    safe_dirs: set[str] = set()
+    safe_dirs: dict[str, str] = {}
     has_conflict = False
     for item in parsed:
         raw_u = item if isinstance(item, str) else (
@@ -662,21 +917,22 @@ def _classify_agy_db_prior_workspace(
         if not raw_s:
             continue
         has_raw = True
-        try:
-            urllib.parse.urlsplit(raw_s)
-        except ValueError:
-            continue
+        if not _is_win_drive_abs_path(raw_s):
+            try:
+                urllib.parse.urlsplit(raw_s)
+            except ValueError:
+                continue
         decoded = _decode_structured_workspace_uri(raw_s, wsl=wsl, env=env)
         if decoded:
             safe_dir = _resolve_safe_local_dir(decoded, wsl=wsl)
             if safe_dir and not _is_broad_or_unsafe_workspace_dir(safe_dir, home, wsl=wsl):
-                safe_dirs.add(safe_dir)
+                safe_dirs.setdefault(_cwd_key(safe_dir), safe_dir)
                 continue
         has_conflict = True
 
     if has_conflict or len(safe_dirs) != 1:
         return has_raw, False
-    only_dir = next(iter(safe_dirs))
+    only_dir = next(iter(safe_dirs.values()))
     return has_raw, _cwd_match_rank(safe_ws, only_dir, home, wsl=wsl) == 2
 
 
@@ -710,28 +966,35 @@ def _scan_agy_ide_db_for_prior(
     if deadline is not None and time.monotonic() >= deadline:
         _set_status("scan_incomplete")
         return [], set(), False
-    db_path = root / "conversation_summaries.db"
-    if not os.path.lexists(db_path):
-        _set_status("absent")
-        return [], set(), True
-    if is_wsl_slow_mount_path(str(db_path), wsl=wsl):
-        _set_status("permanent_error")
+    root_st: list[str] = []
+    safe_root = _resolve_safe_agy_data_dir(root, wsl=wsl, status_out=root_st)
+    if not safe_root:
+        st_code = root_st[0] if root_st else "rejected"
+        if st_code == "missing":
+            _set_status("absent")
+            return [], set(), True
+        _set_status("transient_error" if st_code == "io_error" else "permanent_error")
         return [], set(), False
+    root_path = Path(safe_root)
+    db_path = root_path / "conversation_summaries.db"
     try:
         db_lst = os.lstat(db_path)
+    except FileNotFoundError:
+        _set_status("absent")
+        return [], set(), True
     except OSError:
         _set_status("transient_error")
         return [], set(), False
-    if not stat.S_ISREG(db_lst.st_mode):
+    if _os_compat.is_reparse_link(db_lst) or not stat.S_ISREG(db_lst.st_mode):
         _set_status("permanent_error")
         return [], set(), False
 
     try:
         if deadline is None and cancel_token is None:
-            conn = _open_agy_ide_db_ro(root, wsl=wsl, raise_on_error=True)
+            conn = _open_agy_ide_db_ro(root_path, wsl=wsl, raise_on_error=True)
         else:
             conn = _open_agy_ide_db_ro(
-                root, wsl=wsl, deadline=deadline, cancel_token=cancel_token, raise_on_error=True
+                root_path, wsl=wsl, deadline=deadline, cancel_token=cancel_token, raise_on_error=True
             )
     except OperationCancelled:
         _set_status("scan_incomplete")
@@ -860,7 +1123,7 @@ def resolve_antigravity_ide_session_by_title(
     if not win_title or win_title.lower() in _AGY_DESKTOP_REJECT_TITLES:
         return None
     eff_env = os.environ if env is None else env
-    eff_home = home if home is not None else Path((eff_env.get("HOME") or "").strip() or Path.home())
+    eff_home = home if home is not None else Path(_os_compat.resolve_env_home(eff_env) or Path.home())
     eff_wsl = _effective_is_wsl(wsl, env)
 
     def _veto(reason: str) -> None:
@@ -875,16 +1138,12 @@ def resolve_antigravity_ide_session_by_title(
     matched_rows: list[tuple[Path, str, str, Any, bool]] = []
     seen_keys: set[tuple[Path, str]] = set()
 
-    for root in _iter_agy_ide_roots(eff_home):
+    for root_path in _iter_safe_agy_ide_roots(eff_home, wsl=eff_wsl):
         if cancel_token is not None and cancel_token.is_cancelled():
             raise OperationCancelled(cancel_token.reason or "cancelled")
         if deadline is not None and time.monotonic() >= deadline:
             _veto("db_error")
             return None
-        real_root = _resolve_safe_local_dir(str(root), wsl=eff_wsl)
-        if not real_root:
-            continue
-        root_path = Path(real_root)
         rows, db_ok = _query_agy_ide_db_title_rows(
             root_path, wsl=eff_wsl, deadline=deadline, cancel_token=cancel_token
         )
@@ -954,7 +1213,7 @@ def resolve_antigravity_ide_session_by_title(
         if has_raw and not item_ws_dirs:
             _veto("ambiguous_workspace")
             return None
-        distinct_ws_sets.add((frozenset(item_ws_dirs), frozenset(item_unresolved)))
+        distinct_ws_sets.add((frozenset(_cwd_key(d) for d in item_ws_dirs), frozenset(item_unresolved)))
         parsed_rows.append((root_path, cid, item_ws_dirs, raw_lmt))
     if len(distinct_ws_sets) != 1:
         _veto("ambiguous_workspace")
@@ -974,7 +1233,7 @@ def resolve_antigravity_ide_session_by_title(
     def _cand_sort_key(
         item: tuple[Path, str, Path, os.stat_result, list[str], Any]
     ) -> tuple[float, float, float, float]:
-        ann_mtime = _stat_agy_annotation_mtime(item[0], item[1])
+        ann_mtime = _stat_agy_annotation_mtime(item[0], item[1], wsl=eff_wsl)
         db_lmt = _parse_iso_timestamp(item[5])
         tp_mtime = float(item[3].st_mtime)
         return (max(ann_mtime, db_lmt, tp_mtime), ann_mtime, db_lmt, tp_mtime)
@@ -1013,8 +1272,8 @@ def resolve_antigravity_ide_session(
     # Strictly isolate from CLI ~/.gemini/antigravity-cli/brain.
     raw_cands: list[tuple[float, str, Path, Path, os.stat_result]] = []
     seen_cids: set[str] = set()
-    for broot in (r / "brain" for r in _iter_agy_ide_roots(home)):
-        real_broot = _resolve_safe_local_dir(str(broot), wsl=eff_wsl)
+    for root_name in ("antigravity", "antigravity-ide"):
+        real_broot = _resolve_safe_data_dir(home, ".gemini", root_name, "brain", wsl=eff_wsl)
         if not real_broot:
             continue
         try:
@@ -1024,21 +1283,31 @@ def resolve_antigravity_ide_session(
                     if not cid or cid.startswith(".") or cid in seen_cids:
                         continue
                     try:
-                        if not entry.is_dir(follow_symlinks=False):
+                        est = entry.stat(follow_symlinks=False)
+                        if _os_compat.is_reparse_link(est) or not stat.S_ISDIR(est.st_mode):
                             continue
                     except OSError:
                         continue
                     cid_dir = Path(entry.path)
-                    logs_dir = cid_dir / ".system_generated" / "logs"
+                    real_logs = _resolve_safe_data_dir(cid_dir, ".system_generated", "logs", wsl=eff_wsl)
+                    if not real_logs:
+                        continue
+                    logs_dir = Path(real_logs)
                     tp: Path | None = None
                     for cand_name in ("transcript_full.jsonl", "transcript.jsonl"):
                         cand_tp = logs_dir / cand_name
+                        try:
+                            tp_lst = os.lstat(cand_tp)
+                        except OSError:
+                            continue
+                        if _os_compat.is_reparse_link(tp_lst) or not stat.S_ISREG(tp_lst.st_mode):
+                            continue
                         if eff_wsl:
                             safe_tp = _safe_realpath(str(cand_tp), wsl=True)
                             if safe_tp and os.path.isfile(safe_tp):
                                 tp = cand_tp
                                 break
-                        elif cand_tp.is_file():
+                        else:
                             tp = cand_tp
                             break
                     if tp is None:
@@ -1091,17 +1360,17 @@ def _agy_ide_evidence_matches_exact_workspace(
     explicit_paths = (*ev.ws_uris, *ev.sys_cwds)
     if not explicit_paths:
         return False
-    canon_dirs: set[str] = set()
+    canon_dirs: dict[str, str] = {}
     for p in explicit_paths:
         if p == _AGY_REMOTE_URI_SENTINEL:
             return False
         safe_dir = _resolve_safe_local_dir(p, wsl=wsl)
         if not safe_dir or _is_broad_or_unsafe_workspace_dir(safe_dir, home, wsl=wsl):
             return False
-        canon_dirs.add(safe_dir)
+        canon_dirs.setdefault(_cwd_key(safe_dir), safe_dir)
     if len(canon_dirs) != 1:
         return False
-    only_dir = next(iter(canon_dirs))
+    only_dir = next(iter(canon_dirs.values()))
     return _cwd_match_rank(safe_ws, only_dir, home, wsl=wsl) == 2
 
 
@@ -1214,17 +1483,7 @@ def discover_antigravity_ide_prior_sessions(
 
     # Zero-overhead fast path: skip all SQLite / scandir work when no AGY IDE root holds a DB or brain/.
     active_roots: list[tuple[Path, bool, bool]] = []
-    seen_roots: set[Path] = set()
-    for root in _iter_agy_ide_roots(home):
-        if not os.path.lexists(root):
-            continue
-        real_root = _resolve_safe_local_dir(str(root), wsl=eff_wsl)
-        if not real_root:
-            continue
-        root_path = Path(real_root)
-        if root_path in seen_roots:
-            continue
-        seen_roots.add(root_path)
+    for root_path in _iter_safe_agy_ide_roots(home, wsl=eff_wsl):
         has_db = os.path.lexists(root_path / "conversation_summaries.db")
         has_brain = os.path.lexists(root_path / "brain")
         if has_db or has_brain:
@@ -1317,7 +1576,7 @@ def discover_antigravity_ide_prior_sessions(
         if not has_brain or root_path in failed_db_roots:
             continue
         root_vetoes = per_root_vetoes.get(root_path, set())
-        real_broot = _resolve_safe_local_dir(str(root_path / "brain"), wsl=eff_wsl)
+        real_broot = _resolve_safe_data_dir(root_path, "brain", wsl=eff_wsl)
         if not real_broot:
             continue
         broot_path = Path(real_broot)
@@ -1340,15 +1599,25 @@ def discover_antigravity_ide_prior_sessions(
                     ):
                         continue
                     try:
-                        if not entry.is_dir(follow_symlinks=False):
+                        est = entry.stat(follow_symlinks=False)
+                        if _os_compat.is_reparse_link(est) or not stat.S_ISDIR(est.st_mode):
                             continue
                     except OSError:
                         continue
                     cid_dir = Path(entry.path)
-                    logs_dir = cid_dir / ".system_generated" / "logs"
+                    real_logs = _resolve_safe_data_dir(cid_dir, ".system_generated", "logs", wsl=eff_wsl)
+                    if not real_logs:
+                        continue
+                    logs_dir = Path(real_logs)
                     tp = None
                     for cand_name in ("transcript_full.jsonl", "transcript.jsonl"):
                         cand_tp = logs_dir / cand_name
+                        try:
+                            tp_lst = os.lstat(cand_tp)
+                        except OSError:
+                            continue
+                        if _os_compat.is_reparse_link(tp_lst) or not stat.S_ISREG(tp_lst.st_mode):
+                            continue
                         if not _is_path_under_dir(cand_tp, broot_path, wsl=eff_wsl):
                             continue
                         safe_tp = _safe_realpath(str(cand_tp), wsl=eff_wsl)
@@ -1361,7 +1630,7 @@ def discover_antigravity_ide_prior_sessions(
                         st = tp.stat()
                     except OSError:
                         continue
-                    if st.st_size > 0 and st.st_uid == os.getuid():
+                    if st.st_size > 0 and _os_compat.is_owned_by_current_user(st, path=tp):
                         seen_cids.add(cid)
                         raw_cands.append((st.st_mtime, cid, cid_dir, tp, st, broot_path))
         except OSError:

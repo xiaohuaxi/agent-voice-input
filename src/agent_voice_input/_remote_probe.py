@@ -246,6 +246,31 @@ _BROAD_SYSTEM_DIRS_LOW = frozenset(
         "/mnt",
     }
 )
+_WIN_BROAD_DRIVE_REL_DIRS_LOW = frozenset(
+    {
+        "windows",
+        "users",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "system volume information",
+        "$recycle.bin",
+        "recovery",
+        "perflogs",
+        "msocache",
+        "documents and settings",
+        "temp",
+        "tmp",
+    }
+)
+_WIN_BROAD_DRIVE_SUBTREES_LOW = (
+    "/windows/",
+    "/program files/",
+    "/program files (x86)/",
+    "/programdata/",
+    "/system volume information/",
+    "/$recycle.bin/",
+)
 _REPO_SKIP_DIRS = frozenset(
     {
         "node_modules",
@@ -696,6 +721,78 @@ def build_slim_prior_candidate(
     }
 
 
+def _current_posix_uid() -> int | None:
+    """Return ``os.getuid()`` on POSIX or ``None`` when unavailable (e.g. native Windows)."""
+    getuid = getattr(os, "getuid", None)
+    return int(getuid()) if callable(getuid) else None
+
+
+def _is_win_drive_abs_path(raw: str) -> bool:
+    """Return True for absolute Windows drive paths like ``C:\\repo`` or ``c:/repo``."""
+    return len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in ("/", "\\")
+
+
+def _strip_file_uri_drive_slash(raw: str) -> str:
+    """Strip leading ``/`` from decoded ``file://`` Windows drive paths (``/C:/repo`` -> ``C:/repo``)."""
+    if len(raw) >= 3 and raw[0] == "/" and raw[1].isalpha() and raw[2] == ":":
+        if len(raw) == 3:
+            return raw[1:] + "/"
+        if raw[3] in ("/", "\\"):
+            return raw[1:]
+    return raw
+
+
+def _has_double_leading_slash(raw: str) -> bool:
+    """Return True if ``raw`` starts with any pair of slashes (``\\\\``, ``//``, ``/\\``, ``\\/``)."""
+    return len(raw) >= 2 and raw[0] in ("/", "\\") and raw[1] in ("/", "\\")
+
+
+def _is_unc_or_device_path_str(raw: str) -> bool:
+    """Pure-string check blocking UNC network shares, Win32 device paths, and remote ``file://host`` URIs."""
+    s = (raw or "").strip()
+    if not s:
+        return False
+    if s.lower().startswith("file://"):
+        try:
+            parts = urllib.parse.urlsplit(s)
+        except ValueError:
+            return False
+        netloc = (parts.netloc or "").strip().lower()
+        if netloc and netloc != "localhost":
+            return True
+        p = urllib.parse.unquote(parts.path or "")
+        return _has_double_leading_slash(p)
+    return _has_double_leading_slash(s)
+
+
+def _normalize_win_drive_path(raw: str) -> str:
+    """Normalize a Windows drive path to forward slashes with uppercase drive (preserving ``..``)."""
+    drive = raw[0].upper()
+    rest = "/" + raw[2:].replace("\\", "/").lstrip("/")
+    trimmed = rest.rstrip("/")
+    return f"{drive}:/" if not trimmed else f"{drive}:{trimmed}"
+
+
+def _norm_posix_or_win_path(raw: str) -> str:
+    """Collapse ``..`` / ``.`` segments for absolute POSIX or Windows drive paths without OS-specific APIs."""
+    if not raw or "\x00" in raw or _is_unc_or_device_path_str(raw):
+        return ""
+    if _is_win_drive_abs_path(raw):
+        drive = raw[0].upper()
+        rel = posixpath.normpath("/" + raw[2:].replace("\\", "/").lstrip("/"))
+        return f"{drive}:{rel}"
+    if raw.startswith("/"):
+        return posixpath.normpath(raw)
+    return ""
+
+
+def _cwd_key(raw: str) -> str:
+    """Return comparison key for a normalized CWD (case-folded forward slashes for Windows drives)."""
+    if _is_win_drive_abs_path(raw):
+        return _norm_posix_or_win_path(raw).lower()
+    return raw
+
+
 def _is_wsl_slow_mount_str(path_str: str) -> bool:
     """Pure-string zero-I/O check for WSL2 ``/mnt/`` DrvFS, Windows drive, and UNC paths."""
     s = (path_str or "").strip()
@@ -703,13 +800,16 @@ def _is_wsl_slow_mount_str(path_str: str) -> bool:
         return False
     if s.lower().startswith("file://"):
         try:
-            parsed = urllib.parse.urlparse(s)
+            parsed = urllib.parse.urlsplit(s)
         except ValueError:
             return True
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             return True
         s = urllib.parse.unquote(parsed.path or "")
-    if s.startswith(("\\\\", "//")) or (len(s) >= 2 and s[0].isalpha() and s[1] == ":"):
+        if _has_double_leading_slash(s):
+            return True
+        s = _strip_file_uri_drive_slash(s)
+    if _has_double_leading_slash(s) or (len(s) >= 2 and s[0].isalpha() and s[1] == ":"):
         return True
     if s.startswith(("/", "\\")):
         norm = posixpath.normpath("/" + s.replace("\\", "/").lstrip("/"))
@@ -719,20 +819,26 @@ def _is_wsl_slow_mount_str(path_str: str) -> bool:
 
 def _normalize_cwd(raw_cwd: str, *, wsl: bool = False) -> str:
     s = (raw_cwd or "").strip()
-    if not s or "\x00" in s:
+    if not s or "\x00" in s or _has_double_leading_slash(s):
         return ""
     if wsl and _is_wsl_slow_mount_str(s):
         return ""
     if s.startswith("file://") or s.lower().startswith("file://"):
         try:
-            parsed = urllib.parse.urlparse(s)
+            parsed = urllib.parse.urlsplit(s)
         except ValueError:
             return ""
-        s = urllib.parse.unquote(parsed.path or "")
-        if not s or "\x00" in s:
+        netloc_raw = parsed.netloc or ""
+        if "\\" in netloc_raw or "%5c" in netloc_raw.lower():
             return ""
+        s = urllib.parse.unquote(parsed.path or "")
+        if not s or "\x00" in s or _has_double_leading_slash(s):
+            return ""
+        s = _strip_file_uri_drive_slash(s)
         if wsl and _is_wsl_slow_mount_str(s):
             return ""
+    if _is_win_drive_abs_path(s):
+        return _normalize_win_drive_path(s)
     if len(s) > 1:
         s = s.rstrip("/")
     return s
@@ -744,20 +850,31 @@ def _expand_remote_path(raw_path: str, home: Path) -> str:
         return ""
     if s == "~":
         return _normalize_cwd(str(home))
-    if s.startswith("~/"):
-        return _normalize_cwd(str(home / s[2:]))
+    if s.startswith(("~/", "~\\")):
+        return _normalize_cwd(str(home / s[2:].replace("\\", "/")))
     return _normalize_cwd(s)
 
 
 def _safe_realpath(path_str: str, *, wsl: bool = False) -> str:
-    """Resolve symlinks without ever calling ``lstat``/``stat`` on WSL2 ``/mnt/`` slow mounts."""
-    if not path_str or "\x00" in path_str or (wsl and _is_wsl_slow_mount_str(path_str)):
+    """Resolve symlinks without ever calling ``lstat``/``stat`` on WSL2 ``/mnt/`` slow mounts or UNC paths."""
+    if (
+        not path_str
+        or "\x00" in path_str
+        or _is_unc_or_device_path_str(path_str)
+        or (wsl and _is_wsl_slow_mount_str(path_str))
+    ):
         return ""
     if not wsl:
+        # On POSIX hosts, Windows drive strings are not os.path.isabs(); avoid prepending os.getcwd().
+        if _is_win_drive_abs_path(path_str) and not os.path.isabs(path_str):
+            return ""
         try:
-            return _normalize_cwd(os.path.realpath(path_str))
+            rp = os.path.realpath(path_str)
         except OSError:
             return ""
+        if not rp or _is_unc_or_device_path_str(rp):
+            return ""
+        return _normalize_cwd(rp)
     abs_p = path_str if path_str.startswith("/") else os.path.abspath(path_str)
     if _is_wsl_slow_mount_str(abs_p):
         return ""
@@ -800,9 +917,9 @@ def _safe_realpath(path_str: str, *, wsl: bool = False) -> str:
 
 
 def _cwd_variants(cwd: str, *, wsl: bool = False) -> set[str]:
-    if wsl and _is_wsl_slow_mount_str(cwd):
+    if _is_unc_or_device_path_str(cwd) or (wsl and _is_wsl_slow_mount_str(cwd)):
         return set()
-    norm = _normalize_cwd(cwd)
+    norm = _normalize_cwd(cwd, wsl=wsl)
     if not norm or (wsl and _is_wsl_slow_mount_str(norm)):
         return set()
     out = {norm}
@@ -817,13 +934,13 @@ def _cwd_variants(cwd: str, *, wsl: bool = False) -> set[str]:
 def _is_broad_or_unsafe_workspace_dir(
     dir_path: str, home: Path | None = None, *, wsl: bool = False
 ) -> bool:
-    if not dir_path or (wsl and _is_wsl_slow_mount_str(dir_path)):
+    if not dir_path or _is_unc_or_device_path_str(dir_path) or (wsl and _is_wsl_slow_mount_str(dir_path)):
         return True
-    raw_norm = _normalize_cwd(dir_path)
+    raw_norm = _normalize_cwd(dir_path, wsl=wsl)
     if not raw_norm or (wsl and _is_wsl_slow_mount_str(raw_norm)):
         return True
-    norm = posixpath.normpath(raw_norm)
-    if not norm or norm == "." or not norm.startswith("/"):
+    norm = _norm_posix_or_win_path(raw_norm)
+    if not norm or norm == ".":
         return True
     if wsl and _is_wsl_slow_mount_str(norm):
         return True
@@ -833,31 +950,42 @@ def _is_broad_or_unsafe_workspace_dir(
     if wsl and not real:
         return True
     if real:
-        real_norm = posixpath.normpath(real)
-        if real_norm and real_norm.startswith("/"):
+        real_norm = _norm_posix_or_win_path(real)
+        if real_norm:
             cands.add(real_norm)
 
     h_vars: set[str] = set()
     if home is not None:
-        h_raw = _normalize_cwd(str(home))
+        h_raw = _normalize_cwd(str(home), wsl=wsl)
         if h_raw:
-            h_norm = posixpath.normpath(h_raw)
+            h_norm = _norm_posix_or_win_path(h_raw)
             if h_norm and h_norm != ".":
                 h_vars.add(h_norm)
             h_real = _safe_realpath(h_raw, wsl=wsl)
             if h_real:
-                h_real_norm = posixpath.normpath(h_real)
+                h_real_norm = _norm_posix_or_win_path(h_real)
                 if h_real_norm and h_real_norm != ".":
                     h_vars.add(h_real_norm)
     h_vars_low = {p.lower() for p in h_vars}
 
     for cand in cands:
         cand_low = cand.lower()
+        if cand in h_vars or cand_low in h_vars_low:
+            return True
+        if _is_win_drive_abs_path(cand):
+            rel_low = cand[2:].lower()
+            if rel_low == "/":
+                return True
+            if rel_low.lstrip("/") in _WIN_BROAD_DRIVE_REL_DIRS_LOW:
+                return True
+            if rel_low.startswith(_WIN_BROAD_DRIVE_SUBTREES_LOW):
+                return True
+            if posixpath.dirname(rel_low) == "/users":
+                return True
+            continue
         if cand_low in _BROAD_SYSTEM_DIRS_LOW:
             return True
         if posixpath.dirname(cand).lower() in ("/home", "/users"):
-            return True
-        if cand in h_vars or cand_low in h_vars_low:
             return True
     return False
 
@@ -874,16 +1002,18 @@ def _cwd_match_rank(
     c_vars = _cwd_variants(cand_cwd, wsl=wsl)
     if not t_vars or not c_vars:
         return 0
-    if t_vars & c_vars:
+    if {_cwd_key(v) for v in t_vars} & {_cwd_key(v) for v in c_vars}:
         return 2
     for tv in t_vars:
+        tk = _cwd_key(tv)
         for cv in c_vars:
+            ck = _cwd_key(cv)
             if (
                 not _is_broad_or_unsafe_workspace_dir(cv, home, wsl=wsl)
-                and tv.startswith(cv + "/")
+                and tk.startswith(ck.rstrip("/") + "/")
             ) or (
                 not _is_broad_or_unsafe_workspace_dir(tv, home, wsl=wsl)
-                and cv.startswith(tv + "/")
+                and ck.startswith(tk.rstrip("/") + "/")
             ):
                 return 1
     return 0
@@ -891,15 +1021,25 @@ def _cwd_match_rank(
 
 def encode_claude_project_dir(cwd: str, *, wsl: bool = False) -> list[str]:
     """Return deduplicated Claude project directory names for logical and real ``cwd``."""
-    if wsl and _is_wsl_slow_mount_str(cwd):
+    if _is_unc_or_device_path_str(cwd) or (wsl and _is_wsl_slow_mount_str(cwd)):
         return []
-    norm = _normalize_cwd(cwd)
+    norm = _normalize_cwd(cwd, wsl=wsl)
     if not norm or (wsl and _is_wsl_slow_mount_str(norm)):
         return []
     candidates: list[str] = [norm]
+    raw_stripped = (cwd or "").strip()
+    if _is_win_drive_abs_path(raw_stripped):
+        raw_trim = raw_stripped.rstrip("/\\")
+        if len(raw_trim) == 2:
+            raw_trim += "/"
+        candidates.append(raw_trim)
+    if _is_win_drive_abs_path(norm):
+        candidates.append(norm[0].lower() + norm[1:])
     real = _safe_realpath(norm, wsl=wsl)
     if real:
         candidates.append(real)
+        if _is_win_drive_abs_path(real):
+            candidates.append(real[0].lower() + real[1:])
         for pfx in ("/private/var/", "/private/tmp/", "/private/etc/"):
             if real.startswith(pfx):
                 unprefixed = real[len("/private") :]
@@ -964,17 +1104,38 @@ def _read_bounded_line(
 def _is_path_under_dir(
     target_path: str | Path, root_dir: Path, *, wsl: bool = False
 ) -> bool:
+    t_str = str(target_path)
+    r_str = str(root_dir)
+    if (
+        not t_str
+        or not r_str
+        or "\x00" in t_str
+        or "\x00" in r_str
+        or _is_unc_or_device_path_str(t_str)
+        or _is_unc_or_device_path_str(r_str)
+    ):
+        return False
     if wsl:
-        real_t = _safe_realpath(str(target_path), wsl=True)
-        real_r = _safe_realpath(str(root_dir), wsl=True)
+        real_t = _safe_realpath(t_str, wsl=True)
+        real_r = _safe_realpath(r_str, wsl=True)
         if not real_t or not real_r:
             return False
         return real_t == real_r or real_t.startswith(real_r.rstrip("/") + "/")
+    if _is_win_drive_abs_path(t_str) and _is_win_drive_abs_path(r_str) and not os.path.isabs(t_str):
+        nt = _norm_posix_or_win_path(t_str).lower()
+        nr = _norm_posix_or_win_path(r_str).lower()
+        return bool(nt and nr and (nt == nr or nt.startswith(nr.rstrip("/") + "/")))
     try:
         real_t = os.path.realpath(target_path)
         real_r = os.path.realpath(root_dir)
     except OSError:
         return False
+    if _is_unc_or_device_path_str(real_t) or _is_unc_or_device_path_str(real_r):
+        return False
+    if _is_win_drive_abs_path(real_t) and _is_win_drive_abs_path(real_r):
+        nt = _norm_posix_or_win_path(real_t).lower()
+        nr = _norm_posix_or_win_path(real_r).lower()
+        return bool(nt and nr and (nt == nr or nt.startswith(nr.rstrip("/") + "/")))
     return real_t == real_r or real_t.startswith(real_r.rstrip(os.sep) + os.sep)
 
 
@@ -983,7 +1144,7 @@ def _resolve_safe_transcript_path(
 ) -> str:
     """Validate transcript path is an owned regular ``.jsonl`` file inside the CLI's transcript root."""
     s = str(raw_path or "").strip()
-    if not s or "\x00" in s:
+    if not s or "\x00" in s or _is_unc_or_device_path_str(s):
         return ""
     if cli == "codex":
         root = home / ".codex" / "sessions"
@@ -997,12 +1158,13 @@ def _resolve_safe_transcript_path(
         return ""
     try:
         real_p = _safe_realpath(s, wsl=True) if wsl else os.path.realpath(s)
-        if not real_p or not real_p.endswith(".jsonl"):
+        if not real_p or _is_unc_or_device_path_str(real_p) or not real_p.lower().endswith(".jsonl"):
             return ""
         st = os.stat(real_p)
     except OSError:
         return ""
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+    uid = _current_posix_uid()
+    if not stat.S_ISREG(st.st_mode) or (uid is not None and st.st_uid != uid):
         return ""
     return real_p
 
@@ -1850,7 +2012,7 @@ def _load_codex_thread_names(home: Path, *, wsl: bool = False) -> dict[str, str]
 
 
 def _candidate_runtime_dirs(home: Path, env: Mapping[str, str]) -> list[Path]:
-    uid = os.getuid()
+    uid = _current_posix_uid()
     cands: list[Path] = []
     v = (env.get("AGENT_VOICE_INPUT_RUNTIME_DIR") or "").strip()
     if v:
@@ -1859,7 +2021,8 @@ def _candidate_runtime_dirs(home: Path, env: Mapping[str, str]) -> list[Path]:
     if xdg:
         xp = Path(_expand_remote_path(xdg, home))
         cands.append(xp / "agent-voice-input")
-    cands.append(Path(f"/run/user/{uid}/agent-voice-input"))
+    if uid is not None:
+        cands.append(Path(f"/run/user/{uid}/agent-voice-input"))
     cache_base = Path(_expand_remote_path(env.get("XDG_CACHE_HOME") or "", home) or (home / ".cache"))
     cands.append(cache_base / "agent-voice-input")
     out: list[Path] = []
@@ -1870,6 +2033,9 @@ def _candidate_runtime_dirs(home: Path, env: Mapping[str, str]) -> list[Path]:
 
 
 def _is_trusted_runtime_dir(rt_dir: Path) -> bool:
+    uid = _current_posix_uid()
+    if uid is None:
+        return False
     try:
         st = os.lstat(rt_dir)
     except OSError:
@@ -1878,16 +2044,18 @@ def _is_trusted_runtime_dir(rt_dir: Path) -> bool:
         return False
     if (st.st_mode & 0o077) != 0 or (st.st_mode & 0o700) != 0o700:
         return False
-    return st.st_uid == os.getuid()
+    return st.st_uid == uid
 
 
 def _read_trusted_registry_json(reg_file: Path) -> dict[str, Any] | None:
     """Verify parent ``sessions/`` & runtime dir ``0700``/owner/non-symlink, ``O_NOFOLLOW`` ``0600`` file, and loop-read up to 256 KiB."""
+    uid = _current_posix_uid()
+    if uid is None:
+        return None
     if not _is_trusted_runtime_dir(reg_file.parent) or not _is_trusted_runtime_dir(
         reg_file.parent.parent
     ):
         return None
-    uid = os.getuid()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(reg_file), flags)
@@ -2828,12 +2996,12 @@ def _stat_file_fingerprint(path: str | Path) -> tuple[int, int, float] | None:
 
 
 def _decode_agy_cli_workspace_uri(raw_u: str, *, wsl: bool = False) -> str:
-    """Decode a local ``file://`` URI (or absolute POSIX path) from agy CLI ``workspace_uris``."""
+    """Decode a local ``file://`` URI (or absolute POSIX / Windows drive path) from agy CLI ``workspace_uris``."""
     s = (raw_u or "").strip()
-    if not s:
+    if not s or "\x00" in s or _is_unc_or_device_path_str(s):
         return ""
-    if s.startswith("/"):
-        if "\x00" in s or (wsl and _is_wsl_slow_mount_str(s)):
+    if s.startswith("/") or _is_win_drive_abs_path(s):
+        if wsl and _is_wsl_slow_mount_str(s):
             return ""
         return _normalize_cwd(s, wsl=wsl)
     try:
@@ -2845,6 +3013,9 @@ def _decode_agy_cli_workspace_uri(raw_u: str, *, wsl: bool = False) -> str:
         if parts.netloc and parts.netloc.lower() != "localhost":
             return ""
         path = urllib.parse.unquote(parts.path or "")
+        if _is_unc_or_device_path_str(path):
+            return ""
+        path = _strip_file_uri_drive_slash(path)
     elif scheme == "vscode-remote" and wsl:
         netloc = urllib.parse.unquote(parts.netloc or "").lower()
         if not netloc.startswith("wsl+"):
@@ -2852,7 +3023,7 @@ def _decode_agy_cli_workspace_uri(raw_u: str, *, wsl: bool = False) -> str:
         path = urllib.parse.unquote(parts.path or "")
     else:
         return ""
-    if not path.startswith("/") or "\x00" in path:
+    if not (path.startswith("/") or _is_win_drive_abs_path(path)) or "\x00" in path or _is_unc_or_device_path_str(path):
         return ""
     if wsl and _is_wsl_slow_mount_str(path):
         return ""
@@ -2907,7 +3078,7 @@ def _build_agy_workspace_like_patterns(target_cwd: str, *, wsl: bool = False) ->
     for p in (norm_t, real_t):
         if not p:
             continue
-        b = os.path.basename(p.rstrip("/"))
+        b = os.path.basename(p.rstrip("/\\"))
         if b:
             for cand in (
                 b,
@@ -2919,9 +3090,16 @@ def _build_agy_workspace_like_patterns(target_cwd: str, *, wsl: bool = False) ->
     pats: list[str] = []
     for tok in bases:
         esc = _escape_sql_like(tok)
-        # workspace_uris is JSON-encoded; anchor on `/<basename>"` and `/<basename>/"` so
-        # sibling prefixes like `/other/app-server` are rejected directly in SQLite C layer.
-        for pat in (f"%/{esc}\"%", f"%/{esc}/\"%"):
+        # workspace_uris is JSON-encoded; anchor on `/<basename>"`, `/<basename>/"`, and Windows
+        # JSON-escaped `\\<basename>"` / `\\<basename>\\"` so sibling prefixes like `app-server`
+        # are rejected directly in SQLite C layer.
+        bs_json = "\\\\\\\\"  # 4 literal backslashes -> SQLite LIKE (ESCAPE '\') matches JSON '\\'
+        for pat in (
+            f'%/{esc}"%',
+            f'%/{esc}/"%',
+            f'%{bs_json}{esc}"%',
+            f'%{bs_json}{esc}{bs_json}"%',
+        ):
             if pat not in pats:
                 pats.append(pat)
     return pats
@@ -3070,11 +3248,12 @@ def _scan_agy_cli_db_for_prior(
     where ``db_status`` is ``"absent" | "ok" | "unsupported_schema" | "transient_error" | "scan_incomplete"``.
     """
     db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
-    if not os.path.lexists(db_path):
-        return [], set(), "absent"
-    if wsl and _is_wsl_slow_mount_str(str(db_path)):
+    db_str = str(db_path)
+    if _is_unc_or_device_path_str(db_str) or (wsl and _is_wsl_slow_mount_str(db_str)):
         budget.transient_error = True
         return [], set(), "transient_error"
+    if not os.path.lexists(db_path):
+        return [], set(), "absent"
     try:
         lst = os.lstat(db_path)
     except OSError:
@@ -4886,7 +5065,8 @@ def _clean_jsonl_file(
         return [], "", 0
     try:
         st_f = os.fstat(fd)
-        if not stat.S_ISREG(st_f.st_mode) or st_f.st_uid != os.getuid():
+        uid = _current_posix_uid()
+        if not stat.S_ISREG(st_f.st_mode) or (uid is not None and st_f.st_uid != uid):
             os.close(fd)
             _mark_incomplete()
             return [], "", 0

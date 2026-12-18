@@ -11,9 +11,14 @@ import stat
 import time
 from typing import Mapping, Sequence
 
+from . import _os_compat
 from .cancel import CancelToken, OperationCancelled
 
 from ._remote_probe import (
+    _cwd_key,
+    _is_path_under_dir,
+    _is_unc_or_device_path_str,
+    _is_win_drive_abs_path,
     _read_bounded_line,
     _safe_realpath,
 )
@@ -25,7 +30,7 @@ from .workspace_ctx import (
     _get_sqlite_table_cols,
     _is_safe_agy_cid,
     _parse_iso_timestamp,
-    _resolve_safe_local_dir,
+    _resolve_safe_data_dir,
     _validate_codex_local_cwd,
     is_wsl_slow_mount_path,
     open_readonly_sqlite,
@@ -95,29 +100,102 @@ def _validate_codex_rollout_meta(
             return False
     return True
 
+def _split_abs_path_parts(raw: str) -> tuple[str, tuple[str, ...]] | None:
+    s = (raw or "").strip()
+    if not s or "\x00" in s or _is_unc_or_device_path_str(s):
+        return None
+    if _is_win_drive_abs_path(s):
+        segs = tuple(seg for seg in s[2:].replace("\\", "/").split("/") if seg)
+        return (f"{s[0].lower()}:", segs)
+    if s.startswith("/"):
+        segs = tuple(seg for seg in s.split("/") if seg)
+        return ("/", segs)
+    return None
+
+
+def _extract_codex_rollout_rel_parts(
+    raw_path: str,
+    sessions_root: Path,
+    *,
+    wsl: bool,
+    alias_roots: Sequence[Path] = (),
+) -> tuple[str, ...] | None:
+    """Resolve relative segments of ``raw_path`` under ``sessions_root`` or caller-supplied ``alias_roots`` without probing untrusted ancestors."""
+    raw_split = _split_abs_path_parts(raw_path)
+    if raw_split is None:
+        return None
+    t_pfx, t_segs = raw_split
+    is_win_drive = t_pfx != "/"
+
+    def _seg_eq(a: str, b: str) -> bool:
+        return a.lower() == b.lower() if is_win_drive else a == b
+
+    for cand_root in (sessions_root, *alias_roots):
+        r_split = _split_abs_path_parts(str(cand_root))
+        if r_split is None or r_split[0] != t_pfx:
+            continue
+        r_segs = r_split[1]
+        if len(t_segs) <= len(r_segs):
+            continue
+        if all(_seg_eq(a, b) for a, b in zip(t_segs[: len(r_segs)], r_segs)):
+            rel = t_segs[len(r_segs) :]
+            return None if any(seg in (".", "..") for seg in rel) else rel
+
+    canon_sessions = _resolve_safe_data_dir(sessions_root, wsl=wsl, check_base=True)
+    if canon_sessions:
+        r_split = _split_abs_path_parts(canon_sessions)
+        if r_split is not None and r_split[0] == t_pfx and len(t_segs) > len(r_split[1]):
+            r_segs = r_split[1]
+            if all(_seg_eq(a, b) for a, b in zip(t_segs[: len(r_segs)], r_segs)):
+                rel = t_segs[len(r_segs) :]
+                return None if any(seg in (".", "..") for seg in rel) else rel
+    return None
+
+
 def _validate_codex_rollout_path(
-    raw_path: str, sessions_root: Path, expected_thread_id: str, *, wsl: bool
+    raw_path: str,
+    sessions_root: Path,
+    expected_thread_id: str,
+    *,
+    wsl: bool,
+    alias_roots: Sequence[Path] = (),
 ) -> tuple[str, tuple[Path, os.stat_result] | None]:
     """Validate a Codex rollout file is non-symlink, non-empty, under ``sessions_root``, and has matching root ``session_meta``."""
     s = (raw_path or "").strip()
-    if not s or "\x00" in s or is_wsl_slow_mount_path(s, wsl=wsl):
+    if not s or "\x00" in s or _is_unc_or_device_path_str(s) or is_wsl_slow_mount_path(s, wsl=wsl):
         return "rejected", None
-    rp = Path(s)
+    rel_parts = _extract_codex_rollout_rel_parts(
+        s, sessions_root, wsl=wsl, alias_roots=alias_roots
+    )
+    if not rel_parts:
+        return "rejected", None
+    dir_parts, file_name = rel_parts[:-1], rel_parts[-1]
+    dir_status: list[str] = []
+    safe_parent = _resolve_safe_data_dir(
+        sessions_root,
+        *dir_parts,
+        wsl=wsl,
+        check_base=True,
+        status_out=dir_status,
+    )
+    if not safe_parent:
+        return ("missing" if dir_status and dir_status[0] == "missing" else "rejected"), None
+    rp = Path(safe_parent) / file_name
     try:
         lst = os.lstat(rp)
     except FileNotFoundError:
         return "missing", None
     except OSError:
         return "rejected", None
-    if not stat.S_ISREG(lst.st_mode) or lst.st_size <= 0:
+    if _os_compat.is_reparse_link(lst) or not stat.S_ISREG(lst.st_mode) or lst.st_size <= 0:
         return "rejected", None
-    if hasattr(os, "getuid") and lst.st_uid != os.getuid():
+    if not _os_compat.is_owned_by_current_user(lst, path=rp):
         return "rejected", None
     real_rp = _safe_realpath(str(rp), wsl=wsl)
     if not real_rp:
         return "rejected", None
     real_rp_path = Path(real_rp)
-    if not real_rp_path.is_relative_to(sessions_root):
+    if not _is_path_under_dir(real_rp_path, sessions_root, wsl=wsl):
         return "rejected", None
     if not _validate_codex_rollout_meta(real_rp_path, expected_thread_id):
         return "rejected", None
@@ -145,10 +223,13 @@ def _find_codex_rollout_in_sessions(
                     if not name or name.startswith("."):
                         continue
                     try:
-                        if entry.is_dir(follow_symlinks=False):
+                        est = entry.stat(follow_symlinks=False)
+                        if _os_compat.is_reparse_link(est):
+                            continue
+                        if stat.S_ISDIR(est.st_mode):
                             subdirs.append(Path(entry.path))
                             continue
-                        if not entry.is_file(follow_symlinks=False):
+                        if not stat.S_ISREG(est.st_mode):
                             continue
                     except OSError:
                         continue
@@ -190,6 +271,17 @@ def _lookup_codex_state_rollout(
     """
     if cancel_token is not None and cancel_token.is_cancelled():
         raise OperationCancelled(cancel_token.reason or "cancelled")
+    codex_dir_str = str(codex_dir)
+    if _is_unc_or_device_path_str(codex_dir_str) or is_wsl_slow_mount_path(codex_dir_str, wsl=wsl):
+        return "unverifiable", ""
+    try:
+        dir_lst = os.lstat(codex_dir)
+    except FileNotFoundError:
+        return "missing", ""
+    except OSError:
+        return "unverifiable", ""
+    if _os_compat.is_reparse_link(dir_lst) or not stat.S_ISDIR(dir_lst.st_mode):
+        return "unverifiable", ""
     state_db = codex_dir / "state_5.sqlite"
     if not os.path.lexists(state_db):
         return "missing", ""
@@ -231,21 +323,23 @@ def _resolve_codex_rollout_for_thread(
     wsl: bool,
     deadline: float | None = None,
     cancel_token: CancelToken | None = None,
+    alias_sessions_roots: Sequence[Path] = (),
 ) -> tuple[Path, os.stat_result] | None:
     if cancel_token is not None and cancel_token.is_cancelled():
         raise OperationCancelled(cancel_token.reason or "cancelled")
     if not _is_safe_agy_cid(thread_id):
         return None
-    safe_sessions = _resolve_safe_local_dir(str(codex_dir / "sessions"), wsl=wsl)
+    safe_sessions = _resolve_safe_data_dir(codex_dir, "sessions", wsl=wsl, check_base=True)
     if not safe_sessions:
         return None
     sessions_root = Path(safe_sessions)
+    all_alias_roots = (codex_dir / "sessions", *alias_sessions_roots)
 
     if explicit_rollout_path is not None:
         rp_str = explicit_rollout_path.strip()
         if rp_str:
             status, hit = _validate_codex_rollout_path(
-                rp_str, sessions_root, thread_id, wsl=wsl
+                rp_str, sessions_root, thread_id, wsl=wsl, alias_roots=all_alias_roots
             )
             if status == "ok":
                 return hit
@@ -260,7 +354,7 @@ def _resolve_codex_rollout_for_thread(
         return None
     if db_status == "found":
         status, hit = _validate_codex_rollout_path(
-            db_rp, sessions_root, thread_id, wsl=wsl
+            db_rp, sessions_root, thread_id, wsl=wsl, alias_roots=all_alias_roots
         )
         if status == "ok":
             return hit
@@ -482,6 +576,15 @@ def _query_codex_archived_thread_ids(
     unique_ids = list(dict.fromkeys(tid for tid in thread_ids if tid))
     if not unique_ids:
         return set()
+    codex_dir_str = str(codex_dir)
+    if _is_unc_or_device_path_str(codex_dir_str) or is_wsl_slow_mount_path(codex_dir_str, wsl=wsl):
+        return None
+    try:
+        dir_lst = os.lstat(codex_dir)
+    except OSError:
+        return None
+    if _os_compat.is_reparse_link(dir_lst) or not stat.S_ISDIR(dir_lst.st_mode):
+        return None
     state_db = codex_dir / "state_5.sqlite"
     if not os.path.lexists(state_db):
         return None
@@ -537,16 +640,34 @@ def resolve_codex_desktop_session_by_title(
     if not win_title or win_title.lower() in _CODEX_DESKTOP_REJECT_TITLES:
         return None
     eff_env = os.environ if env is None else env
-    eff_home = home if home is not None else Path((eff_env.get("HOME") or "").strip() or Path.home())
+    eff_home = home if home is not None else Path(_os_compat.resolve_env_home(eff_env) or Path.home())
     eff_wsl = _effective_is_wsl(wsl, env)
 
-    safe_codex_dir = _resolve_safe_local_dir(str(eff_home / ".codex"), wsl=eff_wsl)
+    safe_codex_dir = _resolve_safe_data_dir(eff_home, ".codex", wsl=eff_wsl)
     if not safe_codex_dir:
         return None
     codex_dir = Path(safe_codex_dir)
 
-    codex_db_path = codex_dir / "sqlite" / "codex.db"
-    from_codex_db = os.path.lexists(codex_db_path)
+    sqlite_dir = codex_dir / "sqlite"
+    codex_db_path = sqlite_dir / "codex.db"
+    from_codex_db = False
+    try:
+        sqlite_lst = os.lstat(sqlite_dir)
+    except FileNotFoundError:
+        sqlite_lst = None
+    except OSError:
+        return None
+    if sqlite_lst is not None:
+        # Reject reparse/non-dir sqlite/ before touching codex.db and never bypass to state_5.sqlite.
+        if _os_compat.is_reparse_link(sqlite_lst) or not stat.S_ISDIR(sqlite_lst.st_mode):
+            return None
+        try:
+            os.lstat(codex_db_path)
+            from_codex_db = True
+        except FileNotFoundError:
+            from_codex_db = False
+        except OSError:
+            return None
     if from_codex_db:
         # Present codex.db is authoritative: lock/corruption/missing columns must fail closed (never bypass cloud veto).
         rows = _query_codex_catalog_rows(
@@ -585,7 +706,7 @@ def resolve_codex_desktop_session_by_title(
         if not safe_cwd:
             return None
         validated.append((row, is_exact, safe_cwd))
-        distinct_cwds.add(safe_cwd)
+        distinct_cwds.add(_cwd_key(safe_cwd))
     if len(distinct_cwds) != 1:
         return None
 
@@ -618,6 +739,7 @@ def resolve_codex_desktop_session_by_title(
         wsl=eff_wsl,
         deadline=deadline,
         cancel_token=cancel_token,
+        alias_sessions_roots=(eff_home / ".codex" / "sessions",),
     )
     if resolved is None:
         return None

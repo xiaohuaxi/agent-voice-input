@@ -16,6 +16,7 @@ import time
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 import urllib.parse
 
+from . import _os_compat
 from .cancel import CancelToken, OperationCancelled, remaining, step_timeout
 
 from ._remote_probe import (
@@ -30,11 +31,14 @@ from ._remote_probe import (
     _decode_nul_git_paths,
     _file_stems_for_hotwords_pure,
     _is_broad_or_unsafe_workspace_dir,
+    _is_unc_or_device_path_str,
+    _is_win_drive_abs_path,
     _is_wsl_slow_mount_str,
     _keep_tech_token,
     _normalize_cwd,
     _safe_realpath,
     _scan_local_skill_names_dir,
+    _strip_file_uri_drive_slash,
     select_repo_structure_from_git,
 )
 from .app_scope import (
@@ -225,6 +229,70 @@ def _resolve_safe_local_dir(path_str: str, *, wsl: bool) -> str:
         return ""
 
 
+def _resolve_safe_data_dir(
+    base: Path,
+    *parts: str,
+    wsl: bool,
+    check_base: bool = False,
+    status_out: list[str] | None = None,
+) -> str:
+    """Resolve a controlled desktop data directory step-by-step, verifying each segment is non-UNC and non-reparse before descending."""
+    def _fail(status: str) -> str:
+        if status_out is not None:
+            status_out.append(status)
+        return ""
+
+    base_str = str(base)
+    if (
+        not base_str
+        or "\x00" in base_str
+        or _is_unc_or_device_path_str(base_str)
+        or is_wsl_slow_mount_path(base_str, wsl=wsl)
+    ):
+        return _fail("rejected")
+
+    def _check_dir(target: Path) -> str:
+        t_str = str(target)
+        if _is_unc_or_device_path_str(t_str) or is_wsl_slow_mount_path(t_str, wsl=wsl):
+            return "rejected"
+        try:
+            lst = os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            return "missing"
+        except OSError:
+            return "io_error"
+        if _os_compat.is_reparse_link(lst) or not stat.S_ISDIR(lst.st_mode):
+            return "rejected"
+        return "ok"
+
+    if check_base or not parts:
+        base_st = _check_dir(base)
+        if base_st != "ok":
+            return _fail(base_st)
+
+    cur = base
+    for part in parts:
+        if (
+            not part
+            or part in (".", "..")
+            or "\x00" in part
+            or "/" in part
+            or "\\" in part
+        ):
+            return _fail("rejected")
+        cur = cur / part
+        seg_st = _check_dir(cur)
+        if seg_st != "ok":
+            return _fail(seg_st)
+
+    resolved = _resolve_safe_local_dir(str(cur), wsl=wsl)
+    if not resolved:
+        return _fail("rejected")
+    if status_out is not None:
+        status_out.append("ok")
+    return resolved
+
+
 def _has_git_marker(dir_path: str) -> bool:
     try:
         return bool(dir_path) and os.path.exists(os.path.join(dir_path, ".git"))
@@ -265,7 +333,8 @@ def read_workspace_shallow_files(
 ) -> list[str]:
     """Bounded ``os.scandir`` fallback (root + 1 subdir level) for non-Git folders."""
     eff_wsl = _effective_is_wsl(wsl, env)
-    eff_home = home if home is not None else Path(((env or os.environ).get("HOME") or "").strip() or Path.home())
+    eff_env = os.environ if env is None else env
+    eff_home = home if home is not None else Path(_os_compat.resolve_env_home(eff_env) or Path.home())
     if _is_broad_or_unsafe_workspace_dir(cwd, eff_home, wsl=eff_wsl):
         return []
     real_cwd = _resolve_safe_local_dir(cwd, wsl=eff_wsl)
@@ -340,7 +409,11 @@ _IDE_HOME_SKIP_NAMES: frozenset[str] = frozenset({
 
 def _expand_home_prefix(raw_path: str, home: Path) -> str:
     s = raw_path.strip()
-    return str(home) if s == "~" else (str(home / s[2:]) if s.startswith("~/") else s)
+    if s == "~":
+        return str(home)
+    if s.startswith(("~/", "~\\")):
+        return str(home / s[2:].replace("\\", "/"))
+    return s
 
 
 def _collect_bounded_ancestors(start_path: str, *, home: Path, wsl: bool, max_levels: int = 12) -> list[str]:
@@ -396,7 +469,10 @@ def resolve_ide_workspace_cwd(
         return ""
     eff_wsl = _effective_is_wsl(wsl, env)
     title_info = parse_ide_window_title(win)
-    if title_info is not None and title_info.remote_kind == "remote":
+    if title_info is not None and (
+        title_info.remote_kind == "remote"
+        or (title_info.remote_kind == "wsl" and not eff_wsl)
+    ):
         return ""
 
     root_name = title_info.root_name.strip() if title_info is not None else ""
@@ -404,24 +480,37 @@ def resolve_ide_workspace_cwd(
         root_name = ""
     want_low = root_name.lower()
 
-    # 1. macOS AXDocument file:// URL
+    # 1. macOS AXDocument file:// URL (and fail-closed on UNC/device paths or non-WSL vscode-remote://)
     raw_doc = (getattr(win, "document", "") or "").strip()
+    if raw_doc:
+        if raw_doc.lower().startswith("vscode-remote://") and not eff_wsl:
+            return ""
+        if _is_unc_or_device_path_str(raw_doc):
+            return ""
     if raw_doc.lower().startswith("file://") and not is_wsl_slow_mount_path(raw_doc, wsl=eff_wsl):
-        parsed_doc = urllib.parse.urlparse(raw_doc)
-        if not parsed_doc.netloc or parsed_doc.netloc.lower() == "localhost":
-            ancestors = _collect_bounded_ancestors(urllib.parse.unquote(parsed_doc.path or ""), home=home, wsl=eff_wsl)
-            if want_low:
-                if hit := next((a for a in ancestors if os.path.basename(a).lower() == want_low), ""):
+        try:
+            parsed_doc = urllib.parse.urlsplit(raw_doc)
+        except ValueError:
+            parsed_doc = None
+        if parsed_doc is not None and (not parsed_doc.netloc or parsed_doc.netloc.lower() == "localhost"):
+            raw_doc_path = urllib.parse.unquote(parsed_doc.path or "")
+            if _is_unc_or_device_path_str(raw_doc_path):
+                return ""
+            doc_path = _strip_file_uri_drive_slash(raw_doc_path)
+            if not is_wsl_slow_mount_path(doc_path, wsl=eff_wsl):
+                ancestors = _collect_bounded_ancestors(doc_path, home=home, wsl=eff_wsl)
+                if want_low:
+                    if hit := next((a for a in ancestors if os.path.basename(a).lower() == want_low), ""):
+                        return hit
+                    # External document outside named workspace (e.g. ~/.zshrc): ignore document and fall through.
+                elif hit := next((a for a in ancestors if _has_git_marker(a)), ""):
                     return hit
-                # External document outside named workspace (e.g. ~/.zshrc): ignore document and fall through.
-            elif hit := next((a for a in ancestors if _has_git_marker(a)), ""):
-                return hit
 
     # 2. Explicit path in IDE title (e.g. JetBrains [~/repos/proj] or Sublime ~/repos/proj/a.py):
     # authoritative for that window — never fall back to guessing same-named local folders if invalid/slow-mount.
     if title_info is not None and title_info.explicit_path:
         exp_expanded = _expand_home_prefix(title_info.explicit_path, home)
-        if is_wsl_slow_mount_path(exp_expanded, wsl=eff_wsl):
+        if _is_unc_or_device_path_str(exp_expanded) or is_wsl_slow_mount_path(exp_expanded, wsl=eff_wsl):
             return ""
         exp_dir = _resolve_safe_local_dir(exp_expanded, wsl=eff_wsl)
         if exp_dir and not _is_broad_or_unsafe_workspace_dir(exp_dir, home, wsl=eff_wsl) and _has_git_marker(exp_dir):
@@ -439,7 +528,10 @@ def resolve_ide_workspace_cwd(
     # 3. Combine known active session CWDs and fixed 1-level candidate roots under unified inode/conflict rules.
     probe_cands = [
         c for c in known_cwds
-        if c and not is_wsl_slow_mount_path(c, wsl=eff_wsl) and os.path.basename(c.rstrip("/\\")).lower() == want_low
+        if c
+        and not _is_unc_or_device_path_str(c)
+        and not is_wsl_slow_mount_path(c, wsl=eff_wsl)
+        and os.path.basename(c.rstrip("/\\")).lower() == want_low
     ]
     probe_cands.extend(str(home / sub / root_name) for sub in _IDE_SEARCH_SUBDIRS)
     if want_low not in _IDE_HOME_SKIP_NAMES:
@@ -533,14 +625,37 @@ def _open_readonly_sqlite(
         if raise_on_error:
             raise TimeoutError("readonly sqlite deadline exceeded")
         return None
-    if is_wsl_slow_mount_path(str(db_path), wsl=wsl):
+    db_str = str(db_path)
+    parent_str = str(db_path.parent)
+    if (
+        _is_unc_or_device_path_str(db_str)
+        or _is_unc_or_device_path_str(parent_str)
+        or is_wsl_slow_mount_path(db_str, wsl=wsl)
+        or is_wsl_slow_mount_path(parent_str, wsl=wsl)
+    ):
+        return None
+    try:
+        parent_lst = os.lstat(db_path.parent)
+    except OSError:
+        return None
+    if _os_compat.is_reparse_link(parent_lst) or not stat.S_ISDIR(parent_lst.st_mode):
         return None
     try:
         lst = os.lstat(db_path)
     except OSError:
         return None
-    if not stat.S_ISREG(lst.st_mode):
+    if _os_compat.is_reparse_link(lst) or not stat.S_ISREG(lst.st_mode):
         return None
+    for sidecar_suffix in ("-wal", "-shm"):
+        sidecar_path = f"{db_path}{sidecar_suffix}"
+        try:
+            sc_lst = os.lstat(sidecar_path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        if _os_compat.is_reparse_link(sc_lst) or not stat.S_ISREG(sc_lst.st_mode):
+            return None
     safe_db = _safe_realpath(str(db_path), wsl=wsl)
     if not safe_db:
         return None
@@ -676,10 +791,14 @@ def _get_sqlite_table_cols(conn: sqlite3.Connection, table_name: str) -> set[str
 def _decode_structured_workspace_uri(
     raw_u: str, *, wsl: bool, env: Mapping[str, str] | None = None
 ) -> str:
-    """Parse structured local ``file://`` (and WSL-host ``vscode-remote://wsl+...``) URIs without stripping trailing punctuation."""
+    """Parse structured local ``file://`` / WSL-host ``vscode-remote://wsl+...`` URIs or bare Windows drive paths."""
     s = (raw_u or "").strip()
-    if not s:
+    if not s or "\x00" in s or _is_unc_or_device_path_str(s):
         return ""
+    if _is_win_drive_abs_path(s):
+        if is_wsl_slow_mount_path(s, wsl=wsl):
+            return ""
+        return _normalize_cwd(s, wsl=wsl)
     try:
         parts = urllib.parse.urlsplit(s)
     except ValueError:
@@ -689,16 +808,25 @@ def _decode_structured_workspace_uri(
         if parts.netloc and parts.netloc.lower() != "localhost":
             return ""
         path = urllib.parse.unquote(parts.path or "")
+        if _is_unc_or_device_path_str(path):
+            return ""
+        path = _strip_file_uri_drive_slash(path)
     elif scheme == "vscode-remote":
         path = _decode_vscode_remote_wsl_path(parts, wsl=wsl, env=env)
         if not path:
             return ""
     else:
         return ""
-    if not path.startswith("/") or "\x00" in path:
+    if (
+        not (path.startswith("/") or _is_win_drive_abs_path(path))
+        or "\x00" in path
+        or _is_unc_or_device_path_str(path)
+    ):
         return ""
     if is_wsl_slow_mount_path(path, wsl=wsl):
         return ""
+    if _is_win_drive_abs_path(path):
+        return _normalize_cwd(path, wsl=wsl)
     return path
 
 def _validate_codex_local_cwd(
@@ -706,13 +834,17 @@ def _validate_codex_local_cwd(
 ) -> str:
     """Validate a structured absolute local workspace path (or ``file://`` URI) from Codex DB."""
     s = (raw_cwd or "").strip()
-    if not s or "\x00" in s:
+    if not s or "\x00" in s or _is_unc_or_device_path_str(s):
         return ""
     if s.lower().startswith(("file://", "vscode-remote://")):
         s = _decode_structured_workspace_uri(s, wsl=wsl, env=env)
         if not s:
             return ""
-    if not os.path.isabs(s) or is_wsl_slow_mount_path(s, wsl=wsl):
+    if (
+        not (os.path.isabs(s) or _is_win_drive_abs_path(s))
+        or _is_unc_or_device_path_str(s)
+        or is_wsl_slow_mount_path(s, wsl=wsl)
+    ):
         return ""
     safe_dir = _resolve_safe_local_dir(s, wsl=wsl)
     if not safe_dir or _is_broad_or_unsafe_workspace_dir(safe_dir, home, wsl=wsl):
@@ -773,6 +905,7 @@ def read_repo_structure(
                 timeout=eff_to,
                 check=False,
                 env=git_env,
+                **_os_compat.hidden_subprocess_kwargs(),
             )
         except subprocess.TimeoutExpired:
             return [], True
@@ -862,6 +995,7 @@ def read_git_status_summary(
             timeout=eff_to,
             check=False,
             env=git_env,
+            **_os_compat.hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:
         if timed_out_out is not None:

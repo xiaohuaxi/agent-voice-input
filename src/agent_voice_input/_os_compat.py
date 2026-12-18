@@ -877,6 +877,99 @@ def default_cache_dir(
     return base_cache / "agent-voice-input"
 
 
+def _is_unc_or_device_path_str(raw: str) -> bool:
+    """Return True if ``raw`` starts with any pair of slashes (``\\\\``, ``//``, ``/\\``, ``\\/``)."""
+    s = (raw or "").strip()
+    return len(s) >= 2 and s[0] in ("/", "\\") and s[1] in ("/", "\\")
+
+
+def claude_desktop_data_roots(
+    home: Path, env: Mapping[str, str] | None = None
+) -> tuple[Path, ...]:
+    """Return platform-specific Claude Desktop data roots (official, 3P, and Windows MSIX if present)."""
+    home_str = str(home)
+    home_is_unc = _is_unc_or_device_path_str(home_str)
+    if not is_windows():
+        if home_is_unc:
+            return ()
+        app_support = home / "Library" / "Application Support"
+        return (app_support / "Claude", app_support / "Claude-3p")
+
+    src_env = os.environ if env is None else env
+    raw_cands: list[Path] = []
+    appdata = _env_get_ci(src_env, "APPDATA")
+    if appdata and not _is_unc_or_device_path_str(appdata) and _is_abs_path_str(appdata):
+        ap = Path(appdata)
+        raw_cands.extend((ap / "Claude", ap / "Claude-3p"))
+    if not home_is_unc:
+        roaming_home = home / "AppData" / "Roaming"
+        raw_cands.extend((roaming_home / "Claude", roaming_home / "Claude-3p"))
+
+    # Optional Windows Store / MSIX virtualized Roaming AppData under %LOCALAPPDATA%\Packages\Claude_*
+    local_appdata = _env_get_ci(src_env, "LOCALAPPDATA")
+    if local_appdata and not _is_unc_or_device_path_str(local_appdata) and _is_abs_path_str(local_appdata):
+        local_base: Path | None = Path(local_appdata)
+    elif not home_is_unc:
+        local_base = home / "AppData" / "Local"
+    else:
+        local_base = None
+
+    if local_base is not None and not _is_unc_or_device_path_str(str(local_base)):
+        try:
+            local_st = os.lstat(local_base)
+            local_ok = not is_reparse_link(local_st) and stat.S_ISDIR(local_st.st_mode)
+        except OSError:
+            local_ok = False
+        if local_ok:
+            pkgs_dir = local_base / "Packages"
+            try:
+                pkgs_st = os.lstat(pkgs_dir)
+                if not is_reparse_link(pkgs_st) and stat.S_ISDIR(pkgs_st.st_mode):
+                    matched_pkgs = 0
+                    with os.scandir(pkgs_dir) as it:
+                        for entry in it:
+                            ename = entry.name
+                            if not ename or not ename.lower().startswith("claude_"):
+                                continue
+                            matched_pkgs += 1
+                            if matched_pkgs > 128:
+                                break
+                            try:
+                                est = entry.stat(follow_symlinks=False)
+                                if is_reparse_link(est) or not stat.S_ISDIR(est.st_mode):
+                                    continue
+                            except OSError:
+                                continue
+                            msix_cur = Path(entry.path)
+                            msix_ok = True
+                            for seg in ("LocalCache", "Roaming", "Claude"):
+                                msix_cur = msix_cur / seg
+                                try:
+                                    mst = os.lstat(msix_cur)
+                                    if is_reparse_link(mst) or not stat.S_ISDIR(mst.st_mode):
+                                        msix_ok = False
+                                        break
+                                except OSError:
+                                    msix_ok = False
+                                    break
+                            if msix_ok:
+                                raw_cands.append(msix_cur)
+            except OSError:
+                pass
+
+    out: list[Path] = []
+    seen_keys: set[str] = set()
+    for cand in raw_cands:
+        cand_str = str(cand)
+        if _is_unc_or_device_path_str(cand_str):
+            continue
+        key = cand_str.replace("\\", "/").rstrip("/").lower()
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            out.append(cand)
+    return tuple(out)
+
+
 def current_posix_uid() -> int | None:
     """Return ``os.getuid()`` on POSIX or ``None`` on Windows."""
     if is_windows():
@@ -1018,6 +1111,7 @@ __all__ = [
     "Win32JobObject",
     "acquire_dir_lock",
     "chmod_private",
+    "claude_desktop_data_roots",
     "current_posix_uid",
     "default_app_home_dir",
     "default_cache_dir",

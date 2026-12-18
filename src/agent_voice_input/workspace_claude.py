@@ -13,9 +13,13 @@ import time
 from typing import Any, Mapping, Sequence
 import urllib.parse
 
+from . import _os_compat
 from ._remote_probe import (
     _clean_claude_record,
+    _cwd_key,
     _is_path_under_dir,
+    _is_unc_or_device_path_str,
+    _is_win_drive_abs_path,
     _normalize_cwd,
     encode_claude_project_dir,
 )
@@ -26,8 +30,10 @@ from .workspace_ctx import (
     _effective_is_wsl,
     _is_safe_agy_cid,
     _parse_iso_timestamp,
+    _resolve_safe_data_dir,
     _resolve_safe_local_dir,
     _validate_codex_local_cwd,
+    is_wsl_slow_mount_path,
 )
 
 
@@ -80,10 +86,11 @@ class _ClaudeMetaSummary:
 _CLAUDE_META_CACHE: OrderedDict[str, tuple[int, int, _ClaudeMetaSummary | None]] = OrderedDict()
 
 
-def _iter_claude_desktop_roots(home: Path) -> tuple[Path, Path]:
-    """Return official and 3P Claude Desktop Application Support roots."""
-    app_support = home / "Library" / "Application Support"
-    return (app_support / "Claude", app_support / "Claude-3p")
+def _iter_claude_desktop_roots(
+    home: Path, env: Mapping[str, str] | None = None
+) -> tuple[Path, ...]:
+    """Return official, 3P, and platform-specific Claude Desktop data roots."""
+    return _os_compat.claude_desktop_data_roots(home, env)
 
 
 def _parse_claude_desktop_page_url(page_url: str) -> tuple[str, str]:
@@ -135,7 +142,11 @@ def _parse_claude_desktop_window_title(window_title: str) -> tuple[str, str]:
 
 
 def _iter_claude_account_dirs(
-    home: Path, subdir_name: str, *, wsl: bool
+    home: Path,
+    subdir_name: str,
+    *,
+    wsl: bool,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[list[tuple[Path, Path]], bool]:
     """Bounded 2-level enumeration of ``<root>/<subdir>/<org>/<account>`` across Claude & Claude-3p.
 
@@ -145,17 +156,14 @@ def _iter_claude_account_dirs(
     """
     out: list[tuple[Path, Path]] = []
     had_io_error = False
-    for root in _iter_claude_desktop_roots(home):
-        sub_path = root / subdir_name
-        try:
-            os.lstat(sub_path)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            had_io_error = True
-            continue
-        safe_sub = _resolve_safe_local_dir(str(sub_path), wsl=wsl)
+    for root in _iter_claude_desktop_roots(home, env):
+        st_out: list[str] = []
+        safe_sub = _resolve_safe_data_dir(
+            root, subdir_name, wsl=wsl, check_base=True, status_out=st_out
+        )
         if not safe_sub:
+            if st_out and st_out[0] == "io_error":
+                had_io_error = True
             continue
         base_dir = Path(safe_sub)
         org_dirs: list[Path] = []
@@ -166,7 +174,8 @@ def _iter_claude_account_dirs(
                     if not oname or oname.startswith(".") or oname.lower() == "skills-plugin":
                         continue
                     try:
-                        if org_e.is_dir(follow_symlinks=False):
+                        org_st = org_e.stat(follow_symlinks=False)
+                        if not _os_compat.is_reparse_link(org_st) and stat.S_ISDIR(org_st.st_mode):
                             org_dirs.append(Path(org_e.path))
                     except (FileNotFoundError, NotADirectoryError):
                         continue
@@ -187,7 +196,8 @@ def _iter_claude_account_dirs(
                         if not aname or aname.startswith(".") or aname.lower() == "skills-plugin":
                             continue
                         try:
-                            if acct_e.is_dir(follow_symlinks=False):
+                            acct_st = acct_e.stat(follow_symlinks=False)
+                            if not _os_compat.is_reparse_link(acct_st) and stat.S_ISDIR(acct_st.st_mode):
                                 out.append((base_dir, Path(acct_e.path)))
                         except (FileNotFoundError, NotADirectoryError):
                             continue
@@ -270,26 +280,32 @@ def _stat_valid_claude_meta_file(
     except OSError:
         return None, True
     if (
-        not stat.S_ISREG(lst.st_mode)
+        _os_compat.is_reparse_link(lst)
+        or not stat.S_ISREG(lst.st_mode)
         or lst.st_size <= 0
         or lst.st_size > _CLAUDE_DESKTOP_META_MAX_BYTES
     ):
         return None, False
-    if cur_uid is not None and lst.st_uid != cur_uid:
+    if not _os_compat.is_owned_by_current_user(lst, expected_uid=cur_uid, path=fpath):
         return None, False
     return lst, False
 
 
 def _find_claude_meta_by_local_id(
-    home: Path, subdir_name: str, local_sid: str, *, wsl: bool
+    home: Path,
+    subdir_name: str,
+    local_sid: str,
+    *,
+    wsl: bool,
+    env: Mapping[str, str] | None = None,
 ) -> list[_ClaudeMetaSummary]:
     """Direct O(accounts) lookup of ``<local_sid>.json`` verifying internal ``sessionId == local_sid``."""
     if not _is_safe_agy_cid(local_sid):
         return []
     want_local_low = local_sid.strip().lower()
-    cur_uid = os.getuid() if hasattr(os, "getuid") else None
+    cur_uid = _os_compat.current_posix_uid()
     fname = f"{local_sid}.json"
-    acct_dirs, dir_io_err = _iter_claude_account_dirs(home, subdir_name, wsl=wsl)
+    acct_dirs, dir_io_err = _iter_claude_account_dirs(home, subdir_name, wsl=wsl, env=env)
     if dir_io_err:
         return []
     hits: list[_ClaudeMetaSummary] = []
@@ -315,6 +331,7 @@ def _scan_claude_session_metas(
     subdir_name: str,
     *,
     wsl: bool,
+    env: Mapping[str, str] | None = None,
     deadline: float | None = None,
 ) -> tuple[list[_ClaudeMetaSummary], bool]:
     """Incremental stat-cached scan of ``local_*.json`` across Claude & Claude-3p.
@@ -324,11 +341,11 @@ def _scan_claude_session_metas(
     """
     if deadline is not None and time.monotonic() >= deadline:
         return [], True
-    cur_uid = os.getuid() if hasattr(os, "getuid") else None
+    cur_uid = _os_compat.current_posix_uid()
     out: list[_ClaudeMetaSummary] = []
     scanned_bases: list[str] = []
     live_paths: set[str] = set()
-    acct_dirs, had_io_error = _iter_claude_account_dirs(home, subdir_name, wsl=wsl)
+    acct_dirs, had_io_error = _iter_claude_account_dirs(home, subdir_name, wsl=wsl, env=env)
     for base_dir, acct_dir in acct_dirs:
         if deadline is not None and time.monotonic() >= deadline:
             return [], True
@@ -454,11 +471,11 @@ def _resolve_claude_desktop_code_transcript(
 ) -> tuple[Path, os.stat_result] | None:
     if not _is_safe_agy_cid(cli_sid):
         return None
-    safe_projects = _resolve_safe_local_dir(str(home / ".claude" / "projects"), wsl=wsl)
+    safe_projects = _resolve_safe_data_dir(home, ".claude", "projects", wsl=wsl)
     if not safe_projects:
         return None
     projects_root = Path(safe_projects)
-    cur_uid = os.getuid() if hasattr(os, "getuid") else None
+    cur_uid = _os_compat.current_posix_uid()
     enc_dirs: list[str] = []
     for raw_c in cwd_hints:
         if not raw_c:
@@ -467,16 +484,25 @@ def _resolve_claude_desktop_code_transcript(
             if enc not in enc_dirs:
                 enc_dirs.append(enc)
     for enc in enc_dirs:
-        cand_tp = projects_root / enc / f"{cli_sid}.jsonl"
+        enc_dir = projects_root / enc
+        try:
+            enc_lst = os.lstat(enc_dir)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        if _os_compat.is_reparse_link(enc_lst) or not stat.S_ISDIR(enc_lst.st_mode):
+            return None
+        cand_tp = enc_dir / f"{cli_sid}.jsonl"
         try:
             tp_lst = os.lstat(cand_tp)
         except FileNotFoundError:
             continue
         except OSError:
             return None
-        if not stat.S_ISREG(tp_lst.st_mode) or tp_lst.st_size <= 0:
+        if _os_compat.is_reparse_link(tp_lst) or not stat.S_ISREG(tp_lst.st_mode) or tp_lst.st_size <= 0:
             return None
-        if cur_uid is not None and tp_lst.st_uid != cur_uid:
+        if not _os_compat.is_owned_by_current_user(tp_lst, expected_uid=cur_uid, path=cand_tp):
             return None
         if not _is_path_under_dir(cand_tp, projects_root, wsl=wsl):
             return None
@@ -540,6 +566,26 @@ def _normalize_cowork_folder_sig(raw: str, *, wsl: bool) -> str:
     return _normalize_cwd(s, wsl=wsl) or s
 
 
+def _cowork_folder_key(raw: str, *, wsl: bool) -> str:
+    """Return comparison/dedup key for a Cowork folder path/URI (case-folding Windows drive paths)."""
+    sig = _normalize_cowork_folder_sig(raw, wsl=wsl)
+    if not sig or _is_non_local_uri(sig):
+        return sig
+    return _cwd_key(sig)
+
+
+def _dedup_cowork_sigs(items: Sequence[str], *, wsl: bool) -> tuple[str, ...]:
+    out: list[str] = []
+    seen_keys: set[str] = set()
+    for raw in items:
+        sig = _normalize_cowork_folder_sig(raw, wsl=wsl)
+        key = _cowork_folder_key(raw, wsl=wsl)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            out.append(sig)
+    return tuple(out)
+
+
 def _cowork_folder_basename(raw: str, norm: str) -> str:
     target = norm or raw
     if "://" in target:
@@ -581,9 +627,7 @@ def _extract_cowork_folders_detailed(
     if not selected:
         return (), (), (), has_malformed
 
-    all_raw_unresolved = tuple(
-        dict.fromkeys(_normalize_cowork_folder_sig(f, wsl=wsl) for f in selected)
-    )
+    all_raw_unresolved = _dedup_cowork_sigs(selected, wsl=wsl)
     local_selected: list[str] = []
     non_local_selected: list[str] = []
 
@@ -601,13 +645,13 @@ def _extract_cowork_folders_detailed(
             if k_str in kind_map and kind_map[k_str] != k_kind:
                 return (), all_raw_unresolved, (), True
             kind_map[k_str] = k_kind
-            norm_k = _normalize_cowork_folder_sig(k_str, wsl=wsl)
+            norm_k = _cowork_folder_key(k_str, wsl=wsl)
             if norm_k:
                 if norm_k in kind_map and kind_map[norm_k] != k_kind:
                     return (), all_raw_unresolved, (), True
                 kind_map[norm_k] = k_kind
         for f_str in selected:
-            norm_f = _normalize_cowork_folder_sig(f_str, wsl=wsl)
+            norm_f = _cowork_folder_key(f_str, wsl=wsl)
             exact_kind = kind_map.get(f_str, "")
             norm_kind = kind_map.get(norm_f, "") if norm_f else ""
             if exact_kind and norm_kind and exact_kind != norm_kind:
@@ -636,6 +680,8 @@ def _extract_cowork_folders_detailed(
         elif all(isinstance(x, Mapping) for x in raw_kinds):
             explicit_path_map: dict[str, str] = {}
             display_map: dict[str, str] = {}
+            display_folded_map: dict[str, str] = {}
+            _DISPLAY_CONFLICT = "::display_conflict::"
             for item in raw_kinds:
                 k_kind = _extract_kind_str(item)
                 if not k_kind:
@@ -650,7 +696,7 @@ def _extract_cowork_folders_detailed(
                     if p_val in explicit_path_map and explicit_path_map[p_val] != k_kind:
                         return (), all_raw_unresolved, (), True
                     explicit_path_map[p_val] = k_kind
-                    norm_p = _normalize_cowork_folder_sig(p_val, wsl=wsl)
+                    norm_p = _cowork_folder_key(p_val, wsl=wsl)
                     if norm_p:
                         if norm_p in explicit_path_map and explicit_path_map[norm_p] != k_kind:
                             return (), all_raw_unresolved, (), True
@@ -662,24 +708,42 @@ def _extract_cowork_folders_detailed(
                     if disp in display_map and display_map[disp] != k_kind:
                         return (), all_raw_unresolved, (), True
                     display_map[disp] = k_kind
-                    norm_d = _normalize_cowork_folder_sig(disp, wsl=wsl)
+                    norm_d = _cowork_folder_key(disp, wsl=wsl)
                     if norm_d:
                         if norm_d in display_map and display_map[norm_d] != k_kind:
                             return (), all_raw_unresolved, (), True
                         display_map[norm_d] = k_kind
+                    if "/" not in disp and "\\" not in disp and "://" not in disp:
+                        d_low = disp.lower()
+                        prev_fold = display_folded_map.get(d_low, "")
+                        if prev_fold and prev_fold != k_kind:
+                            display_folded_map[d_low] = _DISPLAY_CONFLICT
+                        else:
+                            display_folded_map[d_low] = k_kind
 
-            all_norms = [_normalize_cowork_folder_sig(f, wsl=wsl) for f in selected]
-            all_basenames = [
-                _cowork_folder_basename(f, norm_f) for f, norm_f in zip(selected, all_norms)
+            def _lookup_display_bname(bname_key: str, *, is_win: bool) -> str:
+                if not bname_key:
+                    return ""
+                return display_folded_map.get(bname_key, "") if is_win else display_map.get(bname_key, "")
+
+            all_sigs = [_normalize_cowork_folder_sig(f, wsl=wsl) for f in selected]
+            all_norms = [_cowork_folder_key(f, wsl=wsl) for f in selected]
+            is_win_flags = [_is_win_drive_abs_path(sig) for sig in all_sigs]
+            all_bname_keys = [
+                (b.lower() if (b and is_win) else b)
+                for f, sig, is_win in zip(selected, all_sigs, is_win_flags)
+                for b in (_cowork_folder_basename(f, sig),)
             ]
             all_bname_ids: dict[str, set[str]] = {}
-            for f_str, norm_f, bname in zip(selected, all_norms, all_basenames):
+            for f_str, norm_f, bname in zip(selected, all_norms, all_bname_keys):
                 if bname:
                     all_bname_ids.setdefault(bname, set()).add(norm_f or f_str)
             resolved_kinds: list[str] = [""] * len(selected)
-            matched_indices: list[tuple[int, str, str, str]] = []
-            unmatched: list[tuple[int, str, str, str]] = []
-            for idx, (f_str, norm_f, bname) in enumerate(zip(selected, all_norms, all_basenames)):
+            matched_indices: list[tuple[int, str, str, str, bool]] = []
+            unmatched: list[tuple[int, str, str, str, bool]] = []
+            for idx, (f_str, norm_f, bname, is_win) in enumerate(
+                zip(selected, all_norms, all_bname_keys, is_win_flags)
+            ):
                 exact_kind = explicit_path_map.get(f_str, "")
                 norm_kind = explicit_path_map.get(norm_f, "") if norm_f else ""
                 if exact_kind and norm_kind and exact_kind != norm_kind:
@@ -687,12 +751,12 @@ def _extract_cowork_folders_detailed(
                 kind = exact_kind or norm_kind
                 if kind:
                     resolved_kinds[idx] = kind
-                    matched_indices.append((idx, f_str, norm_f, bname))
+                    matched_indices.append((idx, f_str, norm_f, bname, is_win))
                 else:
-                    unmatched.append((idx, f_str, norm_f, bname))
+                    unmatched.append((idx, f_str, norm_f, bname, is_win))
 
             # Cross-check explicit-path matches against display entries that can refer to them.
-            for idx, f_str, norm_f, bname in matched_indices:
+            for idx, f_str, norm_f, bname, is_win in matched_indices:
                 kind = resolved_kinds[idx]
                 disp_exact = display_map.get(f_str, "")
                 disp_norm = display_map.get(norm_f, "") if norm_f else ""
@@ -701,27 +765,29 @@ def _extract_cowork_folders_detailed(
                 if disp_norm and disp_norm != kind:
                     return (), all_raw_unresolved, (), True
                 if bname and len(all_bname_ids.get(bname, ())) == 1:
-                    disp_bname = display_map.get(bname, "")
+                    disp_bname = _lookup_display_bname(bname, is_win=is_win)
                     if disp_bname and disp_bname != kind:
                         return (), all_raw_unresolved, (), True
 
             if unmatched:
                 rem_bname_ids: dict[str, set[str]] = {}
-                for _, f_str, norm_f, bname in unmatched:
+                for _, f_str, norm_f, bname, _ in unmatched:
                     if bname:
                         rem_bname_ids.setdefault(bname, set()).add(norm_f or f_str)
                 dup_basenames = {b for b, fids in rem_bname_ids.items() if len(fids) > 1}
-                for idx, f_str, norm_f, bname in unmatched:
+                for idx, f_str, norm_f, bname, is_win in unmatched:
                     disp_exact = display_map.get(f_str, "")
                     disp_norm = display_map.get(norm_f, "") if norm_f else ""
                     if disp_exact and disp_norm and disp_exact != disp_norm:
                         return (), all_raw_unresolved, (), True
                     disp_path = disp_exact or disp_norm
                     disp_bname = (
-                        display_map.get(bname, "")
+                        _lookup_display_bname(bname, is_win=is_win)
                         if (bname and bname not in dup_basenames)
                         else ""
                     )
+                    if disp_bname == _DISPLAY_CONFLICT:
+                        return (), all_raw_unresolved, (), True
                     if (
                         disp_path
                         and disp_bname
@@ -734,13 +800,13 @@ def _extract_cowork_folders_detailed(
                         return (), all_raw_unresolved, (), True
                     resolved_kinds[idx] = kind
 
-            resolved_kinds_by_bname: dict[str, set[str]] = {}
-            for bname, kind in zip(all_basenames, resolved_kinds):
+            resolved_kinds_by_bname: dict[tuple[str, bool], set[str]] = {}
+            for bname, is_win, kind in zip(all_bname_keys, is_win_flags, resolved_kinds):
                 if bname and kind:
-                    resolved_kinds_by_bname.setdefault(bname, set()).add(kind)
-            for bname, rkinds in resolved_kinds_by_bname.items():
-                disp_bname = display_map.get(bname, "")
-                if disp_bname and disp_bname not in rkinds:
+                    resolved_kinds_by_bname.setdefault((bname, is_win), set()).add(kind)
+            for (bname, is_win), rkinds in resolved_kinds_by_bname.items():
+                disp_bname = _lookup_display_bname(bname, is_win=is_win)
+                if disp_bname and (disp_bname == _DISPLAY_CONFLICT or disp_bname not in rkinds):
                     return (), all_raw_unresolved, (), True
 
             for f_str, kind in zip(selected, resolved_kinds):
@@ -754,19 +820,23 @@ def _extract_cowork_folders_detailed(
         return (), all_raw_unresolved, (), True
 
     valid: list[str] = []
+    seen_valid_keys: set[str] = set()
     unresolved: list[str] = []
+    seen_unres_keys: set[str] = set()
     for f_str in local_selected:
         safe_dir = _validate_codex_local_cwd(f_str, home=home, wsl=wsl, env=env)
         if safe_dir:
-            if safe_dir not in valid:
+            vkey = _cwd_key(safe_dir)
+            if vkey not in seen_valid_keys:
+                seen_valid_keys.add(vkey)
                 valid.append(safe_dir)
         else:
             norm_u = _normalize_cowork_folder_sig(f_str, wsl=wsl)
-            if norm_u not in unresolved:
+            ukey = _cowork_folder_key(f_str, wsl=wsl)
+            if ukey not in seen_unres_keys:
+                seen_unres_keys.add(ukey)
                 unresolved.append(norm_u)
-    non_local_raw = tuple(
-        dict.fromkeys(_normalize_cowork_folder_sig(f, wsl=wsl) for f in non_local_selected)
-    )
+    non_local_raw = _dedup_cowork_sigs(non_local_selected, wsl=wsl)
     return tuple(valid), tuple(unresolved), non_local_raw, has_malformed
 
 
@@ -803,41 +873,59 @@ def _resolve_claude_desktop_cowork_transcript(
         sd_lst = os.lstat(session_dir)
     except OSError:
         return None
-    if not stat.S_ISDIR(sd_lst.st_mode) or not _is_path_under_dir(session_dir, summary.base_dir, wsl=wsl):
+    if (
+        _os_compat.is_reparse_link(sd_lst)
+        or not stat.S_ISDIR(sd_lst.st_mode)
+        or not _is_path_under_dir(session_dir, summary.base_dir, wsl=wsl)
+    ):
         return None
 
-    cur_uid = os.getuid() if hasattr(os, "getuid") else None
+    cur_uid = _os_compat.current_posix_uid()
     cli_sid = summary.cli_session_id
     if cli_sid:
         if not _is_safe_agy_cid(cli_sid):
             return None
-        primary_tp = session_dir / ".claude" / "projects" / "session" / f"{cli_sid}.jsonl"
-        try:
-            p_lst = os.lstat(primary_tp)
-        except FileNotFoundError:
-            p_lst = None
-        except OSError:
-            return None
-        if p_lst is not None:
-            if not stat.S_ISREG(p_lst.st_mode) or p_lst.st_size <= 0:
+        primary_dir_missing = False
+        cur_dir = session_dir
+        for seg in (".claude", "projects", "session"):
+            cur_dir = cur_dir / seg
+            try:
+                seg_lst = os.lstat(cur_dir)
+            except FileNotFoundError:
+                primary_dir_missing = True
+                break
+            except OSError:
                 return None
-            if cur_uid is not None and p_lst.st_uid != cur_uid:
+            if _os_compat.is_reparse_link(seg_lst) or not stat.S_ISDIR(seg_lst.st_mode):
                 return None
-            if not _is_path_under_dir(primary_tp, summary.base_dir, wsl=wsl):
+        if not primary_dir_missing:
+            primary_tp = cur_dir / f"{cli_sid}.jsonl"
+            try:
+                p_lst = os.lstat(primary_tp)
+            except FileNotFoundError:
+                p_lst = None
+            except OSError:
                 return None
-            ok, resolved_sid = _validate_claude_desktop_jsonl(primary_tp, cli_sid)
-            if not ok:
-                return None
-            return primary_tp, p_lst, resolved_sid
+            if p_lst is not None:
+                if _os_compat.is_reparse_link(p_lst) or not stat.S_ISREG(p_lst.st_mode) or p_lst.st_size <= 0:
+                    return None
+                if not _os_compat.is_owned_by_current_user(p_lst, expected_uid=cur_uid, path=primary_tp):
+                    return None
+                if not _is_path_under_dir(primary_tp, summary.base_dir, wsl=wsl):
+                    return None
+                ok, resolved_sid = _validate_claude_desktop_jsonl(primary_tp, cli_sid)
+                if not ok:
+                    return None
+                return primary_tp, p_lst, resolved_sid
 
     audit_tp = session_dir / "audit.jsonl"
     try:
         a_lst = os.lstat(audit_tp)
     except OSError:
         return None
-    if not stat.S_ISREG(a_lst.st_mode) or a_lst.st_size <= 0:
+    if _os_compat.is_reparse_link(a_lst) or not stat.S_ISREG(a_lst.st_mode) or a_lst.st_size <= 0:
         return None
-    if cur_uid is not None and a_lst.st_uid != cur_uid:
+    if not _os_compat.is_owned_by_current_user(a_lst, expected_uid=cur_uid, path=audit_tp):
         return None
     if not _is_path_under_dir(audit_tp, summary.base_dir, wsl=wsl):
         return None
@@ -870,7 +958,7 @@ def _finalize_claude_code_candidates(
                     break
         if not safe_cwd or not summary.cli_session_id:
             return None
-        distinct_cwds.add(safe_cwd)
+        distinct_cwds.add(_cwd_key(safe_cwd))
         distinct_sids.add(summary.cli_session_id.lower())
         code_cands.append(
             (summary, is_exact, safe_cwd, (summary.cwd, summary.fp_real, summary.fp_cwd, safe_cwd, summary.origin_cwd))
@@ -948,9 +1036,9 @@ def _finalize_claude_cowork_candidates(
             has_missing_cli_sid = True
         distinct_folder_sigs.add(
             (
-                frozenset(valid_folders),
-                frozenset(unresolved_raw),
-                frozenset(non_local_raw),
+                frozenset(_cwd_key(f) for f in valid_folders),
+                frozenset(_cowork_folder_key(f, wsl=wsl) for f in unresolved_raw),
+                frozenset(_cowork_folder_key(f, wsl=wsl) for f in non_local_raw),
                 has_malformed,
             )
         )
@@ -1004,10 +1092,21 @@ def _finalize_claude_cowork_candidates(
         if resolved_cowork is None:
             return None
     tp_path, tp_stat, eff_sid = resolved_cowork
-    sandbox_roots: list[Path] = [
-        *(root / "local-agent-mode-sessions" for root in _iter_claude_desktop_roots(home)),
-        *(item[0].base_dir for item in cowork_cands),
-    ]
+    sandbox_roots: list[Path] = []
+    seen_sroots: set[Path] = set()
+    for item in cowork_cands:
+        if item[0].base_dir not in seen_sroots:
+            seen_sroots.add(item[0].base_dir)
+            sandbox_roots.append(item[0].base_dir)
+    for root in _iter_claude_desktop_roots(home, env):
+        safe_sroot = _resolve_safe_data_dir(
+            root, "local-agent-mode-sessions", wsl=wsl, check_base=True
+        )
+        if safe_sroot:
+            sp = Path(safe_sroot)
+            if sp not in seen_sroots:
+                seen_sroots.add(sp)
+                sandbox_roots.append(sp)
     in_sandbox = bool(
         len(chosen_folders) == 1
         and any(
@@ -1058,21 +1157,25 @@ def resolve_claude_desktop_session_by_title(
     if deadline is not None and time.monotonic() >= deadline:
         return None
     eff_env = os.environ if env is None else env
-    eff_home = home if home is not None else Path((eff_env.get("HOME") or "").strip() or Path.home())
+    eff_home = home if home is not None else Path(_os_compat.resolve_env_home(eff_env) or Path.home())
     eff_wsl = _effective_is_wsl(wsl, env)
 
     route_kind, route_local_sid = _parse_claude_desktop_page_url(page_url)
     if route_kind == "non_session":
         return None
     if route_kind == "code":
-        hits = _find_claude_meta_by_local_id(eff_home, "claude-code-sessions", route_local_sid, wsl=eff_wsl)
+        hits = _find_claude_meta_by_local_id(
+            eff_home, "claude-code-sessions", route_local_sid, wsl=eff_wsl, env=eff_env
+        )
         if deadline is not None and time.monotonic() >= deadline:
             return None
         return _finalize_claude_code_candidates(
             [(h, True) for h in hits], home=eff_home, wsl=eff_wsl, env=eff_env
         )
     if route_kind == "cowork":
-        hits = _find_claude_meta_by_local_id(eff_home, "local-agent-mode-sessions", route_local_sid, wsl=eff_wsl)
+        hits = _find_claude_meta_by_local_id(
+            eff_home, "local-agent-mode-sessions", route_local_sid, wsl=eff_wsl, env=eff_env
+        )
         if deadline is not None and time.monotonic() >= deadline:
             return None
         return _finalize_claude_cowork_candidates(
@@ -1085,7 +1188,7 @@ def resolve_claude_desktop_session_by_title(
     if mode_kind != "code" or not stripped_title:
         return None
     summaries, had_io_error = _scan_claude_session_metas(
-        eff_home, "claude-code-sessions", wsl=eff_wsl, deadline=deadline
+        eff_home, "claude-code-sessions", wsl=eff_wsl, env=eff_env, deadline=deadline
     )
     if had_io_error or not summaries or (deadline is not None and time.monotonic() >= deadline):
         return None

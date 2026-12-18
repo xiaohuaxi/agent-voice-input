@@ -17,6 +17,8 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_windows_m1a_ipc_and_transport",
     "tests.test_windows_m1b_runtime",
     "tests.test_windows_m1b2_service",
+    # Native Windows M2-A desktop routing, cross-platform paths/URIs, and SQLite WAL guards
+    "tests.test_windows_m2a_desktop_paths",
     # Architecture boundaries and packaging / 7-bit ASCII PowerShell checks
     "tests.test_arch_boundaries",
     "tests.test_check_package",
