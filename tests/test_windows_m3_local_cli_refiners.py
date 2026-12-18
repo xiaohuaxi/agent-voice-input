@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -22,6 +24,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input import config as config_mod  # noqa: E402
+from agent_voice_input import refiner_codex_cli  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     Config,
     ConfigError,
@@ -30,6 +33,7 @@ from agent_voice_input.config import (  # noqa: E402
     find_agy_bin,
     find_codex_bin,
     is_hermetic_env,
+    resolve_credentials,
 )
 from agent_voice_input.cancel import CancelToken  # noqa: E402
 from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
@@ -420,9 +424,10 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
                     self.assertIsNotNone(err)
                     assert err is not None
                     self.assertIn("unsafe Windows CLI path", err)
-                    self.assertIsNone(_os_compat.resolve_explicit_local_cli_bin(Path(unc_noext), env=win_env))
-                    with self.assertRaises(ValueError):
+                    self.assertNotIn(unc_noext, err)
+                    with self.assertRaises(ValueError) as cm_unc:
                         _os_compat.resolve_local_cli_command(unc_noext, env=win_env, allow_js_entry=True)
+                    self.assertNotIn(unc_noext, str(cm_unc.exception))
 
     def test_explicit_unsafe_cli_env_fails_closed_no_path_or_paid_api_fallback(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-m3-p11-") as td:
@@ -452,8 +457,6 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
-                mock.patch("agent_voice_input.config.supports_local_cli_refiners", return_value=True),
-                mock.patch("agent_voice_input.refiner_codex_cli.supports_local_cli_refiners", return_value=True),
                 mock.patch(
                     "agent_voice_input.refiner_codex_cli.subprocess.Popen",
                     side_effect=AssertionError("must never spawn when CODEX_BIN is unsafe"),
@@ -475,14 +478,16 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
                             self.assertIsNone(find_codex_bin(env))
                             self.assertIsNone(find_agy_bin(env))
 
-                            # resolve_codex_cli_status returns state="error" (not missing_cli)
+                            # resolve_codex_cli_status returns state="error" (not missing_cli) without echoing illegal path
                             auto_cfg = Config(refiner=RefinerConfig(provider="auto"))
                             st = resolve_codex_cli_status(auto_cfg, env=env)
                             self.assertIsNotNone(st)
                             assert st is not None
                             self.assertEqual(st["state"], "error")
-                            self.assertEqual(st["bin"], str(bad_bat))
+                            self.assertEqual(st["bin"], "")
+                            self.assertIn("CODEX_BIN", st["reason"])
                             self.assertIn("BatBadBut", st["reason"])
+                            self.assertNotIn(str(bad_bat), st["reason"])
 
                             # resolve_pipeline_snapshot locks codex-cli and NEVER falls back to paid deepseek
                             snap = resolve_pipeline_snapshot(auto_cfg, env=env)
@@ -496,11 +501,15 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
                                 Config(refiner=RefinerConfig(provider="codex-cli")), env=env
                             )
                             self.assertFalse(exp_codex["refiner"]["ready"])
+                            self.assertNotIn("codex_cli_bin", exp_codex["refiner"])
+                            self.assertNotIn(str(bad_bat), exp_codex["refiner"]["reason"])
                             exp_agy = explain_pipeline_selection(
                                 Config(refiner=RefinerConfig(provider="agy")), env=env
                             )
                             self.assertFalse(exp_agy["refiner"]["ready"])
+                            self.assertIn("AGY_BIN", exp_agy["refiner"]["reason"])
                             self.assertIn("BatBadBut", exp_agy["refiner"]["reason"])
+                            self.assertNotIn(str(bad_bat), exp_agy["refiner"]["reason"])
 
                             # create_refiner raises ConfigError fail-closed for auto, codex-cli, and agy
                             with self.assertRaises(ConfigError):
@@ -561,20 +570,27 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
                             }
                             self.assertIsNone(find_codex_bin(tilde_env))
                             self.assertIsNone(find_agy_bin(tilde_env))
-                            c_path, c_err, c_raw = config_mod.inspect_codex_bin(tilde_env)
-                            a_path, a_err, a_raw = config_mod.inspect_agy_bin(tilde_env)
+                            c_path, c_err = config_mod.inspect_codex_bin(tilde_env)
+                            a_path, a_err = config_mod.inspect_agy_bin(tilde_env)
                             self.assertIsNone(c_path)
                             self.assertIsNotNone(c_err)
-                            self.assertTrue(c_raw)
+                            assert c_err is not None
+                            self.assertIn("refusing", c_err)
+                            self.assertNotIn(raw_tilde, c_err)
                             self.assertIsNone(a_path)
                             self.assertIsNotNone(a_err)
-                            self.assertTrue(a_raw)
+                            assert a_err is not None
+                            self.assertIn("refusing", a_err)
+                            self.assertNotIn(raw_tilde, a_err)
 
                             auto_cfg = Config(refiner=RefinerConfig(provider="auto"))
                             st_t = resolve_codex_cli_status(auto_cfg, env=tilde_env)
                             self.assertIsNotNone(st_t)
                             assert st_t is not None
                             self.assertEqual(st_t["state"], "error")
+                            self.assertEqual(st_t["bin"], "")
+                            self.assertIn("CODEX_BIN", st_t["reason"])
+                            self.assertNotIn(raw_tilde, st_t["reason"])
                             snap_t = resolve_pipeline_snapshot(auto_cfg, env=tilde_env)
                             self.assertEqual(snap_t.provider, "codex-cli")
                             with self.assertRaises(ConfigError):
@@ -600,7 +616,7 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
                     "PATH": str(path_dir),
                     "CODEX_BIN": "~other/bad.bat",
                 }
-                self.assertEqual(config_mod.inspect_codex_bin(posix_tilde_env), (None, None, ""))
+                self.assertEqual(config_mod.inspect_codex_bin(posix_tilde_env), (None, None))
 
 
 class TestWindowsM3EnvIsolationAndFiltering(unittest.TestCase):
@@ -1775,8 +1791,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
-                mock.patch("agent_voice_input.refiner_codex_cli.find_codex_bin", return_value=stub_bin),
-                mock.patch("agent_voice_input.refiner_codex_cli.supports_local_cli_refiners", return_value=True),
+                mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(stub_bin, None)),
             ):
                 # 1. resolve_codex_cli_status probes cleanly via spawn_process_tree
                 st_ok = resolve_codex_cli_status(
@@ -1887,7 +1902,6 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
             bad_bat.write_text("@echo off\r\n", encoding="ascii")
             with (
                 mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
-                mock.patch("agent_voice_input.refiner_codex_cli.supports_local_cli_refiners", return_value=True),
                 mock.patch(
                     "agent_voice_input.refiner_codex_cli.subprocess.Popen",
                     side_effect=AssertionError("must never spawn .bat"),
@@ -1917,7 +1931,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
-                mock.patch("agent_voice_input.refiner_agy.find_agy_bin", return_value=stub_bin),
+                mock.patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=(stub_bin, None)),
             ):
                 ref = AgyRefiner(
                     Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
@@ -2063,8 +2077,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
-                mock.patch("agent_voice_input.refiner_codex_cli.find_codex_bin", return_value=stub_bin),
-                mock.patch("agent_voice_input.refiner_codex_cli.supports_local_cli_refiners", return_value=True),
+                mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(stub_bin, None)),
                 mock.patch("agent_voice_input.refiner_codex_cli._codex_unwrap_rpc", side_effect=_spy_unwrap),
             ):
                 ref = CodexCliRefiner(
@@ -2188,7 +2201,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
-                mock.patch("agent_voice_input.refiner_agy.find_agy_bin", return_value=stub_bin),
+                mock.patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=(stub_bin, None)),
                 mock.patch("agent_voice_input.refiner_agy._os_compat.StdinPipeWriter", side_effect=_threaded_writer),
             ):
                 ref = AgyRefiner(
@@ -2283,6 +2296,584 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                     self.assertEqual(st.turn_count, 3)
                 finally:
                     ref.close()
+
+
+class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
+    """Targeted regression tests for M3 Cycle 2 path validation, junctions, stdin EOF, and login cleanup."""
+
+    def test_posix_explicit_cli_stat_permission_error_fails_closed_without_paid_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-posix-perm-") as td:
+            root = Path(td)
+            path_dir = root / "pathbin"
+            path_dir.mkdir()
+            valid_codex = path_dir / "codex"
+            valid_agy = path_dir / "agy"
+            valid_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            valid_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            if os.name != "nt":
+                valid_codex.chmod(0o755)
+                valid_agy.chmod(0o755)
+
+            secret_dir = root / "RestrictedDirTok4419"
+            secret_dir.mkdir()
+            blocked_codex = secret_dir / "codex"
+            blocked_agy = secret_dir / "agy"
+            blocked_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            blocked_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            real_stat = os.stat
+            blocked_abs = {os.path.abspath(str(blocked_codex)), os.path.abspath(str(blocked_agy))}
+
+            def _stat_perm_denied(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                if isinstance(path, (str, os.PathLike)) and os.path.abspath(os.fspath(path)) in blocked_abs:
+                    raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+                return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+            env = {
+                "HOME": str(root / "iso_home"),
+                "PATH": str(path_dir),
+                "CODEX_BIN": str(blocked_codex),
+                "AGY_BIN": str(blocked_agy),
+                "DEEPSEEK_API_KEY": "dummy-deepseek-paid-key",
+            }
+            with (
+                mock.patch("agent_voice_input._os_compat.is_windows", return_value=False),
+                mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_perm_denied),
+                mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn subprocess")),
+            ):
+                res_p, res_err = _os_compat.inspect_explicit_local_cli_bin(blocked_codex, env=env)
+                self.assertIsNone(res_p)
+                self.assertIsNotNone(res_err)
+                assert res_err is not None
+                self.assertIn("cannot access local CLI path", res_err)
+                self.assertIn("Permission denied", res_err)
+                self.assertNotIn("RestrictedDirTok4419", res_err)
+
+                # Missing path still returns (None, None) on POSIX (preserving missing_cli contract)
+                self.assertEqual(
+                    _os_compat.inspect_explicit_local_cli_bin(root / "does_not_exist", env=env),
+                    (None, None),
+                )
+
+                # auto routing MUST fail closed on codex-cli and NEVER slip to paid DeepSeek API key
+                cfg_auto = Config(refiner=RefinerConfig(provider="auto"))
+                creds = resolve_credentials(cfg_auto, env)
+                self.assertEqual(
+                    config_mod.select_refiner_provider(cfg_auto, creds, env),
+                    "codex-cli",
+                )
+                pipe = explain_pipeline_selection(cfg_auto, creds, env)
+                ref_d = pipe["refiner"]
+                self.assertEqual(ref_d["provider"], "codex-cli")
+                self.assertFalse(ref_d["ready"])
+                self.assertEqual(ref_d["unsafe_cli_var"], "CODEX_BIN")
+                self.assertIn("Permission denied", ref_d["unsafe_cli_error"])
+                self.assertNotIn("RestrictedDirTok4419", json.dumps(pipe))
+
+                st = resolve_codex_cli_status(cfg_auto, env=env)
+                self.assertIsNotNone(st)
+                assert st is not None
+                self.assertEqual(st["state"], "error")
+                self.assertIn("Permission denied", st["reason"])
+
+                with self.assertRaises(ConfigError) as cm:
+                    config_mod.validate_local_cli_refiner_config(cfg_auto, env=env, creds=creds)
+                self.assertIn("CODEX_BIN", str(cm.exception))
+                self.assertIn("Permission denied", str(cm.exception))
+
+    def test_windows_path_node_exe_skips_inaccessible_dir_and_fails_closed_when_none_found(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-node-path-") as td:
+            root = Path(td)
+            blocked_dir = root / "WindowsAppsSecretTok771"
+            good_node_dir = root / "nodejs"
+            empty_dir = root / "empty"
+            npm_dir = root / "npm"
+            for d in (blocked_dir, good_node_dir, empty_dir):
+                d.mkdir()
+            (good_node_dir / "node.exe").write_bytes(b"MZ-good-node")
+
+            entry_js = npm_dir / "node_modules" / "pkg" / "bin" / "cli.js"
+            entry_js.parent.mkdir(parents=True)
+            entry_js.write_text("console.log('ok');\n", encoding="ascii")
+            cmd_f = npm_dir / "codex.cmd"
+            cmd_f.write_text(
+                '"%_prog%" "%dp0%\\node_modules\\pkg\\bin\\cli.js" %*\r\n',
+                encoding="ascii",
+            )
+
+            blocked_node_abs = os.path.abspath(str(blocked_dir / "node.exe"))
+            real_stat = os.stat
+
+            def _stat_denying_windowsapps(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                if isinstance(path, (str, os.PathLike)) and os.path.abspath(os.fspath(path)) == blocked_node_abs:
+                    raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+                return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_denying_windowsapps),
+            ):
+                # 1. Inaccessible first PATH dir (e.g. WindowsApps) MUST NOT block valid later nodejs\node.exe
+                env_ok = {"PATH": f"{blocked_dir};{good_node_dir}"}
+                argv = _os_compat.resolve_local_cli_command(str(cmd_f), env=env_ok)
+                self.assertEqual(
+                    argv,
+                    [os.path.abspath(str(good_node_dir / "node.exe")), os.path.abspath(str(entry_js))],
+                )
+
+                # 2. When NO valid node.exe exists and an entry hit PermissionError -> fail closed without path echo
+                env_fail = {"PATH": f"{blocked_dir};{empty_dir}"}
+                with self.assertRaises(ValueError) as cm:
+                    _os_compat.resolve_local_cli_command(str(cmd_f), env=env_fail)
+                err = str(cm.exception)
+                self.assertIn("unable to verify Windows node.exe", err)
+                self.assertIn("Permission denied", err)
+                self.assertNotIn("WindowsAppsSecretTok771", err)
+
+                # 3. os.path.realpath OSError is wrapped into ValueError without echoing path
+                exe_f = npm_dir / "native.exe"
+                exe_f.write_bytes(b"MZ-exe")
+                with mock.patch(
+                    "agent_voice_input._os_compat.os.path.realpath",
+                    side_effect=PermissionError(errno.EACCES, "Permission denied", str(exe_f)),
+                ):
+                    for target, allow_js in ((str(exe_f), False), (str(cmd_f), False), (str(entry_js), True)):
+                        with self.assertRaises(ValueError) as cm_rp:
+                            _os_compat.resolve_local_cli_command(target, env=env_ok, allow_js_entry=allow_js)
+                        self.assertIn("Permission denied", str(cm_rp.exception))
+                        self.assertNotIn(str(npm_dir), str(cm_rp.exception))
+
+    def test_windows_extensionless_exe_permission_error_does_not_fall_through_to_com_or_cmd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-extless-perm-") as td:
+            root = Path(td)
+            node_dir = root / "nodebin"
+            cli_dir = root / "clidir"
+            node_dir.mkdir()
+            (node_dir / "node.exe").write_bytes(b"MZ-node")
+            entry_js = cli_dir / "node_modules" / "pkg" / "bin" / "cli.js"
+            entry_js.parent.mkdir(parents=True)
+            entry_js.write_text("console.log('ok');\n", encoding="ascii")
+            (cli_dir / "codex.exe").write_bytes(b"MZ-blocked")
+            (cli_dir / "codex.com").write_bytes(b"MZ-com")
+            (cli_dir / "codex.cmd").write_text(
+                '"%_prog%" "%dp0%\\node_modules\\pkg\\bin\\cli.js" %*\r\n',
+                encoding="ascii",
+            )
+            win_env = {"PATH": str(node_dir)}
+            blocked_exe_abs = os.path.abspath(str(cli_dir / "codex.exe"))
+            real_stat = os.stat
+
+            def _stat_denying_exe(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                if isinstance(path, (str, os.PathLike)) and os.path.abspath(os.fspath(path)) == blocked_exe_abs:
+                    raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+                return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch("agent_voice_input._os_compat.is_windows", return_value=True):
+                with mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_denying_exe):
+                    # Both resolve_local_cli_command and inspect_explicit_local_cli_bin fail closed immediately
+                    with self.assertRaises(ValueError) as cm:
+                        _os_compat.resolve_local_cli_command(str(cli_dir / "codex"), env=win_env)
+                    self.assertIn("Permission denied", str(cm.exception))
+                    self.assertNotIn(str(cli_dir), str(cm.exception))
+
+                    res_p, res_err = _os_compat.inspect_explicit_local_cli_bin(cli_dir / "codex", env=win_env)
+                    self.assertIsNone(res_p)
+                    self.assertIsNotNone(res_err)
+                    assert res_err is not None
+                    self.assertIn("Permission denied", res_err)
+                    self.assertNotIn(str(cli_dir), res_err)
+
+                # When .exe and .com are absent, both resolve_local_cli_command and inspect_explicit_local_cli_bin
+                # consistently resolve the safe .cmd shim
+                (cli_dir / "codex.exe").unlink()
+                (cli_dir / "codex.com").unlink()
+                argv = _os_compat.resolve_local_cli_command(str(cli_dir / "codex"), env=win_env)
+                self.assertEqual(
+                    argv,
+                    [os.path.abspath(str(node_dir / "node.exe")), os.path.abspath(str(entry_js))],
+                )
+                res_p2, res_err2 = _os_compat.inspect_explicit_local_cli_bin(cli_dir / "codex", env=win_env)
+                self.assertEqual(res_p2, os.path.abspath(str(cli_dir / "codex.cmd")))
+                self.assertIsNone(res_err2)
+
+    def test_windows_local_dir_junction_allowed_for_nvm_scoop_pnpm_while_escape_and_unc_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-junction-") as td:
+            root = Path(td)
+            real_nvm = root / "nvm" / "v22"
+            pnpm_pkg_bin = real_nvm / "node_modules" / ".pnpm" / "codex@1" / "node_modules" / "codex" / "bin"
+            pnpm_pkg_bin.mkdir(parents=True)
+            real_entry = pnpm_pkg_bin / "cli.js"
+            real_entry.write_text("console.log('ok');\n", encoding="ascii")
+            (real_nvm / "node.exe").write_bytes(b"MZ-node")
+            (real_nvm / "codex.cmd").write_text(
+                '"%~dp0\\node.exe" "%~dp0\\node_modules\\codex\\bin\\cli.js" %*\r\n',
+                encoding="ascii",
+            )
+            outside_dir = root / "outside"
+            (outside_dir / "bin").mkdir(parents=True)
+            (outside_dir / "bin" / "evil.js").write_text("console.log('evil');\n", encoding="ascii")
+            (real_nvm / "evil.cmd").write_text(
+                '"%~dp0\\node.exe" "%~dp0\\node_modules\\evil\\bin\\evil.js" %*\r\n',
+                encoding="ascii",
+            )
+
+            win_env = {"PATH": ""}
+            mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+            with mock.patch("agent_voice_input._os_compat.is_windows", return_value=True):
+                # 1. Real filesystem symlinks (nvm ancestor dir + pnpm node_modules/codex + escaping evil link)
+                can_symlink = True
+                nodejs_link = root / "nodejs"
+                pnpm_link = real_nvm / "node_modules" / "codex"
+                evil_link = real_nvm / "node_modules" / "evil"
+                try:
+                    os.symlink(real_nvm, nodejs_link, target_is_directory=True)
+                    os.symlink(pnpm_pkg_bin.parent, pnpm_link, target_is_directory=True)
+                    os.symlink(outside_dir, evil_link, target_is_directory=True)
+                except OSError:
+                    can_symlink = False
+
+                if can_symlink:
+                    argv_ok = _os_compat.resolve_local_cli_command(str(nodejs_link / "codex.cmd"), env=win_env)
+                    self.assertEqual(
+                        argv_ok,
+                        [
+                            os.path.abspath(str(nodejs_link / "node.exe")),
+                            os.path.abspath(str(nodejs_link / "node_modules" / "codex" / "bin" / "cli.js")),
+                        ],
+                    )
+                    argv_js = _os_compat.resolve_local_cli_command(
+                        str(nodejs_link / "node_modules" / "codex" / "bin" / "cli.js"),
+                        env={"PATH": str(nodejs_link)},
+                        allow_js_entry=True,
+                    )
+                    self.assertEqual(
+                        argv_js,
+                        [
+                            os.path.abspath(str(nodejs_link / "node.exe")),
+                            os.path.abspath(str(nodejs_link / "node_modules" / "codex" / "bin" / "cli.js")),
+                        ],
+                    )
+                    # Symlink escaping node_modules MUST still be rejected
+                    with self.assertRaises(ValueError) as cm_esc:
+                        _os_compat.resolve_local_cli_command(str(nodejs_link / "evil.cmd"), env=win_env)
+                    self.assertIn("escapes node_modules", str(cm_esc.exception))
+
+                # 2. Simulated NTFS junction metadata (runs on unprivileged Windows CI too)
+                sim_dir = root / "scoop_current"
+                sim_bin = sim_dir / "node_modules" / "pkg" / "bin"
+                sim_bin.mkdir(parents=True)
+                sim_js = sim_bin / "cli.js"
+                sim_js.write_text("console.log('ok');\n", encoding="ascii")
+                (sim_dir / "node.exe").write_bytes(b"MZ-node")
+                sim_cmd = sim_dir / "codex.cmd"
+                sim_cmd.write_text(
+                    '"%~dp0\\node.exe" "%~dp0\\node_modules\\pkg\\bin\\cli.js" %*\r\n',
+                    encoding="ascii",
+                )
+                real_lstat = os.lstat
+                real_rp = os.path.realpath
+
+                def _sim_junction_lstat(p: object) -> Any:
+                    st = real_lstat(p)  # type: ignore[arg-type]
+                    if os.path.abspath(str(p)) in (
+                        os.path.abspath(str(sim_dir)),
+                        os.path.abspath(str(sim_dir / "node_modules" / "pkg")),
+                    ):
+                        return SimpleNamespace(
+                            st_mode=st.st_mode,
+                            st_size=st.st_size,
+                            st_reparse_tag=mount_tag,
+                            st_file_attributes=reparse_flag,
+                        )
+                    return st
+
+                with mock.patch("agent_voice_input._os_compat.os.lstat", side_effect=_sim_junction_lstat):
+                    argv_sim = _os_compat.resolve_local_cli_command(str(sim_cmd), env=win_env)
+                    self.assertEqual(
+                        argv_sim,
+                        [os.path.abspath(str(sim_dir / "node.exe")), os.path.abspath(str(sim_js))],
+                    )
+
+                    # Same junction resolving to UNC MUST still be rejected
+                    def _unc_rp(p: object) -> str:
+                        if os.path.abspath(str(p)).startswith(os.path.abspath(str(sim_dir))):
+                            return r"\\evil-host\share\scoop\cli.js"
+                        return real_rp(p)  # type: ignore[arg-type]
+
+                    with mock.patch("agent_voice_input._os_compat.os.path.realpath", side_effect=_unc_rp):
+                        with self.assertRaises(ValueError):
+                            _os_compat.resolve_local_cli_command(str(sim_cmd), env=win_env)
+
+    def test_agy_send_rpc_fails_fast_when_stdin_writer_returns_false(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-agy-stdin-false-") as td:
+            root = Path(td)
+            # Child sleeps with stdout open (never emits EOF on its own) to prove _send_rpc does NOT wait for hard_timeout
+            sleeper = root / "sleeper.py"
+            sleeper.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            stub_bin = str(root / "agy.exe")
+            argv_stub = [sys.executable, "-I", str(sleeper)]
+            env = _python_child_base_env({"HOME": str(root), "USERPROFILE": str(root), "AGY_BIN": stub_bin})
+            cfg = Config(refiner=RefinerConfig(provider="agy", timeout_sec=12.0, max_retries=0))
+
+            with (
+                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                mock.patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=(stub_bin, None)),
+                mock.patch.object(_os_compat.StdinPipeWriter, "write", return_value=False),
+            ):
+                ref = AgyRefiner(cfg, env=env, runtime_dir=root / "rt")
+                try:
+                    t0 = time.monotonic()
+                    res = ref.refine("测试 stdin 断管快速失败", session_key="agy-stdin-false")
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertIn("stdin pipe closed", res.warning)
+                    self.assertLess(elapsed, 4.0, f"expected fast failure, took {elapsed:.2f}s")
+                    self.assertIsNone(ref._worker)
+                finally:
+                    ref.close()
+
+    def test_codex_login_status_keyboard_interrupt_terminates_process_tree(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-login-kbint-") as td:
+            root = Path(td)
+            sleeper = root / "codex_login_sleep.py"
+            sleeper.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            stub_bin = str(root / "codex.exe")
+            argv_stub = [sys.executable, "-I", str(sleeper)]
+            env = _python_child_base_env({"HOME": str(root), "USERPROFILE": str(root), "CODEX_BIN": stub_bin})
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli"))
+
+            orig_spawn = _os_compat.spawn_process_tree
+            spawned: list[_os_compat.ChildProcessTree] = []
+            stop_calls: list[bool] = []
+            orig_stop = refiner_codex_cli.stop_process_group
+
+            def _tracked_spawn(*args: Any, **kwargs: Any) -> _os_compat.ChildProcessTree:
+                tree = orig_spawn(*args, **kwargs)
+                spawned.append(tree)
+                tree.proc.communicate = mock.MagicMock(side_effect=KeyboardInterrupt("user ctrl-c"))  # type: ignore[method-assign]
+                return tree
+
+            def _tracked_stop(tree: Any, **kwargs: Any) -> None:
+                stop_calls.append(bool(kwargs.get("fast")))
+                orig_stop(tree, **kwargs)
+
+            with (
+                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(stub_bin, None)),
+                mock.patch("agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree", side_effect=_tracked_spawn),
+                mock.patch("agent_voice_input.refiner_codex_cli.stop_process_group", side_effect=_tracked_stop),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    resolve_codex_cli_status(cfg, env=env, codex_bin=stub_bin, timeout_sec=10.0)
+
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(stop_calls, [True])
+            self.assertFalse(spawned[0].is_alive())
+            self.assertIsNotNone(spawned[0].proc.poll())
+
+    def test_windows_auto_discovered_broken_npm_shim_fails_closed_without_paid_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-autodisc-broken-") as td:
+            root = Path(td)
+            app_home = root / "app_home"
+            npm_dir = root / "SecretNpmDir442"
+            appdata = root / "AppDataRoaming"
+            default_npm = appdata / "npm"
+            blocked_node_dir = root / "BlockedNodeDir773"
+            good_exe_dir = root / "GoodNativeDir"
+            inaccessible_path_dir = root / "WindowsAppsNoAccess"
+            for d in (app_home, npm_dir, default_npm, blocked_node_dir, good_exe_dir, inaccessible_path_dir):
+                d.mkdir(parents=True)
+
+            entry_js = npm_dir / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+            entry_js.parent.mkdir(parents=True)
+            entry_js.write_text("console.log('ok');\n", encoding="ascii")
+            shim_body = '"%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n'
+            (npm_dir / "codex.cmd").write_text(shim_body, encoding="ascii")
+            (npm_dir / "agy.cmd").write_text(shim_body, encoding="ascii")
+
+            def_entry_js = default_npm / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+            def_entry_js.parent.mkdir(parents=True)
+            def_entry_js.write_text("console.log('ok');\n", encoding="ascii")
+            (default_npm / "codex.cmd").write_text(shim_body, encoding="ascii")
+
+            synth_paid_key = "synthPaidKey" + "AutoDisc8821"
+            base_host_env = {
+                "USERPROFILE": str(root),
+                "HOME": str(root),
+                "APPDATA": str(appdata),
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "OPENAI_API_KEY": synth_paid_key,
+            }
+            blocked_node_abs = os.path.abspath(str(blocked_node_dir / "node.exe"))
+            inaccessible_prefix = os.path.abspath(str(inaccessible_path_dir))
+            real_stat = os.stat
+            real_lstat = os.lstat
+
+            def _stat_denying_node(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                if isinstance(path, (str, os.PathLike)) and os.path.abspath(os.fspath(path)) == blocked_node_abs:
+                    raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+                return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+            def _lstat_denying_winapps(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                if isinstance(path, (str, os.PathLike)) and os.path.abspath(os.fspath(path)).startswith(inaccessible_prefix):
+                    raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+                return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+            cfg_auto = Config(refiner=RefinerConfig(provider="auto"))
+            with (
+                mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_denying_node),
+                mock.patch("agent_voice_input._os_compat.os.lstat", side_effect=_lstat_denying_winapps),
+            ):
+                # 1. Broken PATH npm shims (missing node.exe, PermissionError on node.exe) & default %APPDATA%\npm
+                for label, path_val, exp_substr in (
+                    ("path_missing_node", str(npm_dir), "requires node.exe"),
+                    ("path_blocked_node", f"{npm_dir};{blocked_node_dir}", "Permission denied"),
+                    ("appdata_default_npm", "", "requires node.exe"),
+                ):
+                    case_env = {**base_host_env, "PATH": path_val}
+                    with self.subTest(case=label), mock.patch.dict(os.environ, case_env, clear=True):
+                        c_bin, c_err = config_mod.inspect_codex_bin(case_env)
+                        self.assertIsNone(c_bin)
+                        self.assertIsNotNone(c_err)
+                        assert c_err is not None
+                        self.assertIn(exp_substr, c_err)
+                        self.assertNotIn("SecretNpmDir442", c_err)
+                        self.assertNotIn("BlockedNodeDir773", c_err)
+                        self.assertNotIn(synth_paid_key, c_err)
+
+                        snap = resolve_pipeline_snapshot(cfg_auto, env=case_env)
+                        self.assertIsNotNone(snap.codex_cli_status)
+                        assert snap.codex_cli_status is not None
+                        self.assertEqual(snap.codex_cli_status["state"], "error")
+                        self.assertEqual(snap.provider, "codex-cli")
+
+                        with self.assertRaises(ConfigError) as cm_create:
+                            create_refiner(cfg_auto, env=case_env)
+                        self.assertIn(exp_substr, str(cm_create.exception))
+                        with self.assertRaises(ConfigError) as cm_val:
+                            config_mod.validate_local_cli_refiner_config(cfg_auto, env=case_env)
+                        self.assertIn(exp_substr, str(cm_val.exception))
+
+                # 2. Broken PATH npm shim with missing JS target -> fail-closed
+                entry_js.unlink()
+                env_missing_js = {**base_host_env, "PATH": str(npm_dir)}
+                with mock.patch.dict(os.environ, env_missing_js, clear=True):
+                    c_bin_js, c_err_js = config_mod.inspect_codex_bin(env_missing_js)
+                    self.assertIsNone(c_bin_js)
+                    self.assertIsNotNone(c_err_js)
+                    assert c_err_js is not None
+                    self.assertIn("npm shim target component missing", c_err_js)
+                    snap_js = resolve_pipeline_snapshot(cfg_auto, env=env_missing_js)
+                    self.assertEqual(snap_js.provider, "codex-cli")
+
+                    # agy auto-discovery also surfaces broken npm shim reason
+                    a_bin, a_err = config_mod.inspect_agy_bin(env_missing_js)
+                    self.assertIsNone(a_bin)
+                    self.assertIsNotNone(a_err)
+                    assert a_err is not None
+                    self.assertIn("npm shim target component missing", a_err)
+
+                # 3. Broken shim earlier in PATH MUST NOT block valid native .exe later in PATH
+                good_exe = good_exe_dir / "codex.exe"
+                good_exe.write_bytes(b"MZ-valid-codex")
+                env_with_good = {**base_host_env, "PATH": f"{npm_dir};{good_exe_dir}"}
+                with mock.patch.dict(os.environ, env_with_good, clear=True):
+                    self.assertEqual(
+                        config_mod.inspect_codex_bin(env_with_good),
+                        (os.path.abspath(str(good_exe)), None),
+                    )
+
+                # 4. Truly uninstalled (even with inaccessible WindowsApps dir in PATH) -> (None, None) & legal openai fallback
+                (default_npm / "codex.cmd").unlink()
+                env_uninstalled = {**base_host_env, "PATH": str(inaccessible_path_dir)}
+                with mock.patch.dict(os.environ, env_uninstalled, clear=True):
+                    self.assertEqual(config_mod.inspect_codex_bin(env_uninstalled), (None, None))
+                    self.assertEqual(config_mod.inspect_agy_bin(env_uninstalled), (None, None))
+                    snap_ok = resolve_pipeline_snapshot(cfg_auto, env=env_uninstalled)
+                    self.assertIsNotNone(snap_ok.codex_cli_status)
+                    assert snap_ok.codex_cli_status is not None
+                    self.assertEqual(snap_ok.codex_cli_status["state"], "missing_cli")
+                    self.assertEqual(snap_ok.provider, "openai")
+
+    def test_verified_codex_target_spawn_file_not_found_fails_closed_without_paid_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-spawn-fnf-") as td:
+            root = Path(td)
+            app_home = root / "app_home"
+            app_home.mkdir()
+            fake_codex = root / "codex"
+            fake_codex.write_text("#!/nonexistent/interp\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(fake_codex, 0o700)
+            env = {
+                "HOME": str(root),
+                "USERPROFILE": str(root),
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "PATH": "",
+                "CODEX_BIN": str(fake_codex),
+                "OPENAI_API_KEY": "synthPaidKey" + "SpawnFnf3319",
+            }
+            cfg_auto = Config(refiner=RefinerConfig(provider="auto"))
+
+            # 1. Verified target failing at spawn_process_tree with FileNotFoundError -> state="error", no openai fallback
+            with (
+                mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(str(fake_codex), None)),
+                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=[str(fake_codex)]),
+                mock.patch(
+                    "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
+                    side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory", "/nonexistent/interp"),
+                ),
+            ):
+                snap = resolve_pipeline_snapshot(cfg_auto, env=env)
+                self.assertIsNotNone(snap.codex_cli_status)
+                assert snap.codex_cli_status is not None
+                self.assertEqual(snap.codex_cli_status["state"], "error")
+                self.assertEqual(snap.provider, "codex-cli")
+
+            # 2. Verified target vanishing before resolve_local_cli_command -> state="error", no openai fallback
+            with (
+                mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(str(fake_codex), None)),
+                mock.patch(
+                    "agent_voice_input._os_compat.resolve_local_cli_command",
+                    side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory", str(fake_codex)),
+                ),
+            ):
+                st_resolve_fnf = resolve_codex_cli_status(cfg_auto, env=env)
+                self.assertIsNotNone(st_resolve_fnf)
+                assert st_resolve_fnf is not None
+                self.assertEqual(st_resolve_fnf["state"], "error")
+
+            # 3. Direct codex_bin kwarg pointing to nonexistent path preserves missing_cli contract
+            with mock.patch(
+                "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
+                side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory", str(root / "missing-bin")),
+            ):
+                st_direct_missing = resolve_codex_cli_status(
+                    None, env=env, codex_bin=str(root / "missing-bin")
+                )
+                self.assertIsNotNone(st_direct_missing)
+                assert st_direct_missing is not None
+                self.assertEqual(st_direct_missing["state"], "missing_cli")
+
+    def test_posix_explicit_cli_bin_nul_byte_fails_closed_without_crash(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m3c2-posix-nul-") as td:
+            bad_path = f"/tmp/SecretNulTok991\x00codex"
+            env = {"HOME": td, "PATH": "", "CODEX_BIN": bad_path}
+            with mock.patch("agent_voice_input._os_compat.is_windows", return_value=False):
+                resolved, err = _os_compat.inspect_explicit_local_cli_bin(Path(bad_path), env=env)
+                self.assertIsNone(resolved)
+                self.assertIsNotNone(err)
+                assert err is not None
+                self.assertIn("ValueError", err)
+                self.assertNotIn("SecretNulTok991", err)
+
+                c_bin, c_err = config_mod.inspect_codex_bin(env)
+                self.assertIsNone(c_bin)
+                self.assertIsNotNone(c_err)
+                assert c_err is not None
+                self.assertIn("ValueError", c_err)
+                self.assertNotIn("SecretNulTok991", c_err)
 
 
 if __name__ == "__main__":

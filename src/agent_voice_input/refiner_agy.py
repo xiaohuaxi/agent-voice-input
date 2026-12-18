@@ -30,7 +30,6 @@ from .config import (
     ConfigError,
     ProviderCredentials,
     ensure_secure_dir,
-    find_agy_bin,
     get_runtime_dir,
     inspect_agy_bin,
     redact_secrets,
@@ -1039,7 +1038,7 @@ class AgyRefiner(BaseRefiner):
                     )
 
             try:
-                worker.stdin_writer.write(
+                wrote = worker.stdin_writer.write(
                     data,
                     deadline=eff_deadline,
                     check_write=_check_write,
@@ -1048,6 +1047,9 @@ class AgyRefiner(BaseRefiner):
                 )
             except _os_compat.StdinPipeWriteError as exc:
                 raise _AgyRpcError(f"agy {exc}", source="protocol") from None
+            if not wrote:
+                _check_tools_and_denial()
+                raise _AgyRpcError("agy stdin pipe closed", source="protocol")
 
         def _handle_server_msg(msg: Mapping[str, Any]) -> None:
             nonlocal emergency_kill, thought_chunks, thought_chars
@@ -1509,7 +1511,7 @@ class AgyRefiner(BaseRefiner):
         try:
             if self._closed or self._idle_ttl_sec <= 0:
                 return
-            agy_bin = find_agy_bin(self.env)
+            agy_bin, _ = inspect_agy_bin(self.env)
             if not agy_bin or self._closed:
                 return
             if not self._worker_lock.acquire(blocking=False):
@@ -1574,11 +1576,12 @@ class AgyRefiner(BaseRefiner):
     ) -> tuple[str, int, str]:
         """Probe ``agy acp`` (``initialize`` only when ``allow_inference=False``, or minimal live inference turn)."""
         t0 = self.clock_fn()
-        agy_bin = find_agy_bin(self.env)
+        agy_bin, explicit_err = inspect_agy_bin(self.env)
         if not agy_bin:
-            _, explicit_err, _ = inspect_agy_bin(self.env)
             if explicit_err:
-                safe = redact_secrets(f"agy unsafe CLI entry: {explicit_err}", self.env, cfg=self.cfg)[:160]
+                safe = redact_secrets(
+                    f"agy unsafe CLI entry (AGY_BIN: {explicit_err})", self.env, cfg=self.cfg
+                )[:160]
                 return "FAIL", 0, f"FAIL ({safe})"
             return "FAIL", 0, "FAIL (agy CLI not found in PATH)"
         requested_model = self.cfg.refiner.effective_model("agy")
@@ -1661,12 +1664,11 @@ class AgyRefiner(BaseRefiner):
         if c_kind := _cancel_fallback_kind(cancel_token, is_cancelled):
             return _fallback_result(clean_draft, self.provider_name, requested_model, t0, self.clock_fn, c_kind)
 
-        agy_bin = find_agy_bin(self.env)
+        agy_bin, explicit_err = inspect_agy_bin(self.env)
         if not agy_bin:
-            _, explicit_err, _ = inspect_agy_bin(self.env)
             if explicit_err:
                 unsafe_reason = redact_secrets(
-                    f"agy unsafe CLI entry: {explicit_err}", self.env, cfg=self.cfg
+                    f"agy unsafe CLI entry (AGY_BIN: {explicit_err})", self.env, cfg=self.cfg
                 )
                 return _fallback_result(
                     clean_draft,

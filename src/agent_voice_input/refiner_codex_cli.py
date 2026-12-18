@@ -23,8 +23,6 @@ from .config import (
     Config,
     ProviderCredentials,
     ensure_secure_dir,
-    find_codex_bin,
-    format_unsupported_local_cli_refiner_message,
     get_runtime_dir,
     inspect_codex_bin,
     is_hermetic_env,
@@ -32,7 +30,6 @@ from .config import (
     normalize_refiner_provider,
     redact_secrets,
     resolve_credentials,
-    supports_local_cli_refiners,
     validate_effort_value,
 )
 from .http_retry import make_rate_pacer_key
@@ -345,14 +342,6 @@ def resolve_codex_cli_status(
     Otherwise returns ``{"state": ..., "bin": ..., "reason": ...}`` where ``state`` is one of:
     ``"chatgpt"``, ``"not_logged_in"``, ``"other_auth"``, ``"missing_cli"``, ``"skipped"``, ``"error"``.
     """
-    if not supports_local_cli_refiners():
-        if cfg is not None and normalize_refiner_provider(cfg.refiner.provider) != "codex-cli":
-            return None
-        return {
-            "state": "unsupported_platform",
-            "bin": "",
-            "reason": format_unsupported_local_cli_refiner_message("codex-cli"),
-        }
     if cfg is not None:
         prov = normalize_refiner_provider(cfg.refiner.provider)
         if prov not in ("auto", "codex-cli"):
@@ -369,26 +358,37 @@ def resolve_codex_cli_status(
             "reason": "codex CLI probe skipped in isolated environment",
         }
 
-    eff_bin = explicit_bin or (find_codex_bin(env) or "")
-    if not eff_bin:
-        _, explicit_err, explicit_target = inspect_codex_bin(env)
+    if explicit_bin:
+        eff_bin = explicit_bin
+        target_verified = False
+    else:
+        found_bin, explicit_err = inspect_codex_bin(env)
         if explicit_err:
             return {
                 "state": "error",
-                "bin": explicit_target,
-                "reason": explicit_err,
+                "bin": "",
+                "reason": f"CODEX_BIN: {redact_secrets(explicit_err, eff_env, cfg=cfg)}",
             }
-        return {
-            "state": "missing_cli",
-            "bin": "",
-            "reason": "codex CLI not found in PATH",
-        }
+        if not found_bin:
+            return {
+                "state": "missing_cli",
+                "bin": "",
+                "reason": "codex CLI not found in PATH",
+            }
+        eff_bin = found_bin
+        target_verified = True
 
     try:
         argv_prefix = _os_compat.resolve_local_cli_command(
             eff_bin, env=eff_env, allow_js_entry=True
         )
     except FileNotFoundError:
+        if target_verified:
+            return {
+                "state": "error",
+                "bin": redact_secrets(eff_bin, eff_env, cfg=cfg),
+                "reason": "failed to execute codex login status",
+            }
         return {
             "state": "missing_cli",
             "bin": "",
@@ -397,8 +397,8 @@ def resolve_codex_cli_status(
     except ValueError as exc:
         return {
             "state": "error",
-            "bin": eff_bin,
-            "reason": str(exc),
+            "bin": "",
+            "reason": redact_secrets(f"CODEX_BIN: {exc}", eff_env, cfg=cfg),
         }
 
     tmo = max(0.05, float(timeout_sec))
@@ -418,6 +418,12 @@ def resolve_codex_cli_status(
         out_txt, err_txt = tree.proc.communicate(timeout=tmo)
         rc = tree.proc.returncode
     except FileNotFoundError:
+        if target_verified:
+            return {
+                "state": "error",
+                "bin": redact_secrets(eff_bin, eff_env, cfg=cfg),
+                "reason": "failed to execute codex login status",
+            }
         return {
             "state": "missing_cli",
             "bin": "",
@@ -433,7 +439,7 @@ def resolve_codex_cli_status(
             _codex_close_pipes(tree.proc)
         return {
             "state": "error",
-            "bin": eff_bin,
+            "bin": redact_secrets(eff_bin, eff_env, cfg=cfg),
             "reason": f"codex login status timed out after {tmo:.1f}s",
         }
     except OSError:
@@ -442,11 +448,13 @@ def resolve_codex_cli_status(
             _codex_close_pipes(tree.proc)
         return {
             "state": "error",
-            "bin": eff_bin,
+            "bin": redact_secrets(eff_bin, eff_env, cfg=cfg),
             "reason": "failed to execute codex login status",
         }
     finally:
         if tree is not None:
+            if tree.is_alive():
+                stop_process_group(tree, fast=True)
             tree.close()
             _codex_close_pipes(tree.proc)
 
@@ -2451,7 +2459,7 @@ class CodexCliRefiner(BaseRefiner):
         try:
             if self._closed or self._idle_ttl_sec <= 0:
                 return
-            codex_bin = find_codex_bin(self.env)
+            codex_bin, _ = inspect_codex_bin(self.env)
             if self._closed:
                 return
             if not codex_bin:
@@ -2535,11 +2543,12 @@ class CodexCliRefiner(BaseRefiner):
     ) -> tuple[str, int, str]:
         """Probe ``codex app-server`` (4-step handshake when ``allow_inference=False``, or minimal live turn)."""
         t0 = self.clock_fn()
-        codex_bin = find_codex_bin(self.env)
+        codex_bin, explicit_err = inspect_codex_bin(self.env)
         if not codex_bin:
-            _, explicit_err, _ = inspect_codex_bin(self.env)
             if explicit_err:
-                safe = redact_secrets(f"codex-cli unsafe CLI entry: {explicit_err}", self.env, cfg=self.cfg)[:160]
+                safe = redact_secrets(
+                    f"codex-cli unsafe CLI entry (CODEX_BIN: {explicit_err})", self.env, cfg=self.cfg
+                )[:160]
                 return "FAIL", 0, f"FAIL ({safe})"
             return "FAIL", 0, "FAIL (codex CLI not found in PATH)"
         try:
@@ -2666,16 +2675,15 @@ class CodexCliRefiner(BaseRefiner):
 
         with self._state_lock:
             missing_seq_at_start = self._missing_cli_seq
-        codex_bin = find_codex_bin(self.env)
+        codex_bin, explicit_err = inspect_codex_bin(self.env)
         if c_kind := _cancel_fallback_kind(cancel_token, is_cancelled):
             return _fallback_result(
                 clean_draft, self.provider_name, requested_model, t0, self.clock_fn, c_kind
             )
         if not codex_bin:
-            _, explicit_err, _ = inspect_codex_bin(self.env)
             if explicit_err:
                 unsafe_reason = redact_secrets(
-                    f"codex-cli unsafe CLI entry: {explicit_err}", self.env, cfg=self.cfg
+                    f"codex-cli unsafe CLI entry (CODEX_BIN: {explicit_err})", self.env, cfg=self.cfg
                 )
                 if not self._closed:
                     self._record_runtime_status(

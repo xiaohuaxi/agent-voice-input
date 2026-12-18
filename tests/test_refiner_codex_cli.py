@@ -4223,8 +4223,8 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                 with (
                     mock.patch.object(ref, "_run_app_server_session", side_effect=_wrapped_run_session),
                     mock.patch(
-                        "agent_voice_input.refiner_codex_cli.find_codex_bin",
-                        side_effect=lambda _env: bin_box[0],
+                        "agent_voice_input.refiner_codex_cli.inspect_codex_bin",
+                        side_effect=lambda _env: (bin_box[0], None),
                     ),
                 ):
                     t1 = threading.Thread(target=_run_t1)
@@ -4328,7 +4328,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                         codex_mod, "acquire_lock_until", side_effect=_wrapped_acquire_lock_until
                     ),
                     mock.patch.object(
-                        codex_mod, "find_codex_bin", side_effect=lambda _env: bin_box[0]
+                        codex_mod, "inspect_codex_bin", side_effect=lambda _env: (bin_box[0], None)
                     ),
                 ):
                     # Scenario A: prewarm holds _worker_lock after handshake; t1 passes find_codex_bin()
@@ -4440,10 +4440,10 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
 
                 def _missing_and_cancel(_env):
                     tok2.cancel("cancelled")
-                    return None
+                    return None, None
 
                 with mock.patch(
-                    "agent_voice_input.refiner_codex_cli.find_codex_bin",
+                    "agent_voice_input.refiner_codex_cli.inspect_codex_bin",
                     side_effect=_missing_and_cancel,
                 ):
                     r_c2 = ref.refine("cancel missing", session_key="s-c2", cancel_token=tok2)
@@ -4728,7 +4728,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                         ref.evict_connections()
                         base_t = now[0]
                         if category == "missing_cli":
-                            with mock.patch.object(codex_mod, "find_codex_bin", return_value=None):
+                            with mock.patch.object(codex_mod, "inspect_codex_bin", return_value=(None, None)):
                                 res = ref.refine("trigger missing cli", session_key=f"s-{category}")
                             self.assertEqual(res.used_fallback, "asr_draft")
                         elif category == "auth_error":
@@ -4874,7 +4874,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                 # 3. missing_cli sets 30s cooldown; probe_ping(allow_inference=True) bypasses & clears cooldown
                 ref.evict_connections()
                 now[0] = 220.0
-                with mock.patch.object(codex_mod, "find_codex_bin", return_value=None):
+                with mock.patch.object(codex_mod, "inspect_codex_bin", return_value=(None, None)):
                     r_miss = ref.refine("missing fail", session_key="s-miss-fail")
                 self.assertEqual(r_miss.used_fallback, "asr_draft")
                 self.assertEqual(ref._prewarm_retry_after, 220.0 + _PREWARM_COOLDOWN_SEC)
@@ -5158,7 +5158,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                 self.assertIsNone(ref.runtime_status())
                 prewarm_done.clear()
                 with (
-                    mock.patch.object(codex_mod, "find_codex_bin", return_value=None),
+                    mock.patch.object(codex_mod, "inspect_codex_bin", return_value=(None, None)),
                     mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm),
                 ):
                     ref.prepare_session("s-pw-missing")

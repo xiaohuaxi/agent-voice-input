@@ -13,9 +13,10 @@
 | :--- | :--- | :---: | :--- |
 | **宿主机** | **macOS** *（Apple Silicon / Intel）* | `✅` | 日常主力；原生 `mac_shim` 胶囊 + 系统麦克风 |
 | **宿主机** | **Windows + WSL2** | `✅` | 日常主力；`win_shim` 原生 WASAPI 采集 + Per-Monitor V2 高分屏胶囊 |
+| **宿主机** | **原生 Windows** *（Windows 10/11，无需 WSL 2）* | `🧪` | 完整 M0–M3 能力：本机全局右 Ctrl 守护进程、原生 WASAPI 采集与 Per-Monitor V2 高分屏胶囊、零 UAC `install-service` 开机自启、Windows Terminal / PowerShell / 桌面 IDE 与 Agent 只读会话路由（`integrate`），以及 API Key、官方 ChatGPT OAuth 与本地 `codex-cli` / `agy` 订阅精修（已纳入 `windows-latest` CI 验证，待更多真机反馈） |
 | **宿主机** | **SSH 远端 Linux 主机** | `✅` | 零远端安装探针（仅需 Python `>= 3.10`）+ 本地防串台；Ubuntu CI 真实 `sshd` E2E 验证 |
 | **宿主机** | **Ubuntu 桌面** *（GNOME & KDE Plasma 5/6）* | `🧪` | Ubuntu 22.04 / 24.04 LTS 无头 CI 全链路验证，前向兼容 26.04 LTS（Wayland & X11）；PulseAudio/PipeWire 采集、`hotkey setup`（`F9` / `Shift+F9`）与 `🔴` 桌面通知；已绑定 `tmux` pane（`Alt+V`）享精准上下文与零剪贴板直投；X11 `F9` 自动粘贴并恢复剪贴板；Wayland `F9` 走 `wl-copy` |
-| **宿主机** | **无头 Linux / 纯原生 Windows（无 WSL 2）** | `—` | 无本机热键守护进程；无头 Linux 支持单次文件转写（`once --file <wav> --dry-run`，仍调用已配置的云端 ASR/精修渠道，`--dry-run` 仅跳过粘贴）及作为零安装 SSH 远端目标主机；纯原生 Windows（无 WSL 2）不支持 |
+| **宿主机** | **无头 Linux** | `—` | 无本机热键守护进程；支持单次文件转写（`once --file <wav> --dry-run`，仍调用已配置的云端 ASR/精修渠道，`--dry-run` 仅跳过粘贴）及作为零安装 SSH 远端目标主机 |
 | **终端** | **macOS Ghostty** | `✅` | JXA（`stdin`）零剪贴板直投 + 同分屏切 `tmux` pane 防串台 + 零钩子完整上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
 | **终端** | **Windows Terminal (WSL2)** | `✅` | `win_shim` 瞬态剪贴板 + 快捷键粘贴（不污染原剪贴板）+ 同窗切 Tab 防串台 + 钩子/`tmux` 精准上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
 | **终端** | **本地 & 远端 `tmux`** | `✅` | **macOS** 与 **Linux 已绑定 `tmux` pane** 零剪贴板直投 / **WSL2** 走 `win_shim` 瞬态剪贴板粘贴；进程树按焦点窗格隔离；Linux & macOS CI 真实 `tmux` E2E 验证 |
@@ -39,7 +40,7 @@
 
 ---
 
-## 三平台机制细节（macOS、Windows WSL 2 与 Ubuntu 桌面）
+## 平台机制细节（macOS、原生 Windows / WSL 2 与 Ubuntu 桌面）
 
 ### macOS（`Ghostty`、`tmux` 与其他终端）
 
@@ -51,11 +52,12 @@
   - **辅助功能（Accessibility）**（向桌面 GUI 应用及非 `tmux` 下的非 Ghostty 终端发送 `Cmd+V`，以及第三方终端/桌面端读取窗口标题与会话绑定时必需；仅在 Ghostty 或 `tmux` 内直投时无需）。
   - **输入监控（Input Monitoring）**：默认修饰键热键（`RControl` / `RCommand` / `ROption` / `Fn`）**不需要**。
 
-### Windows Terminal + WSL2（含远程桌面与 `tmux`）
+### Windows（原生与 WSL 2，含远程桌面与 `tmux`）
 
+- **原生 Windows（无需 WSL 2，`🧪`）**：直接运行于 Windows 10/11（`%LOCALAPPDATA%\agent-voice-input`、回环反向 TCP `win_shim` 桥接、零 UAC `install-service` 开机自启），支持 Windows Terminal / PowerShell / 桌面 IDE 与 Agent 只读会话路由（`agent-voice-input integrate`），并完整支持 API Key、官方 ChatGPT OAuth 及本地 `codex-cli` / `agy` 订阅精修（原生 `.exe`/`.com` 与安全解包 npm `cmd-shim`、防 BatBadBut 注入与 Win32 Job Object 进程树回收）。
 - **全局作用域、远程桌面让行与高分屏胶囊**：默认单击右 Ctrl（`RControl`）在终端、IDE 与桌面应用中开/停录音（`hotkey.scope = "all"`，可选 `"coding"` / `"terminals"`；组合键如 `RControl+C` 原样放行），显示 Per-Monitor V2 高分屏胶囊。聚焦远程桌面/虚拟机客户端（`mstsc`、`vmconnect`、Parsec、RustDesk 等）时静默让行热键（`yield_remote_desktop = true`；默认放行裸 `msrdc` 保护 Win11 WSLg，非 WSLg 的 AVD/Windows 365 用户可加 `ignore_apps = ["msrdc"]`）。WSL2 下即便在 `tmux` 内也走 `win_shim` 瞬态剪贴板快照 + 按进程路由快捷键（`Ctrl+V`、`Ctrl+Shift+V` 或 `Shift+Insert`）且不污染原剪贴板。
 - **原生 WASAPI 采集**：常驻 `win_shim` 调用 Windows WASAPI 16 kHz 采集，避开 WSLg `RDPSource` 休眠零包死锁；起止提示音默认关闭以免触发 RDP 音频唤醒延迟。首次 C# 编译 + Defender 扫描约需 15–60 秒+。
-- **零配置 `tmux` 与可选钩子**：无需改 `~/.tmux.conf` 即追踪焦点 `tmux` 窗格。仅在不用 `tmux` 且**同一目录多开独立窗口**时才需按需执行 `agent-voice-input integrate`（见 [`integrations/README.zh-CN.md`](../integrations/README.zh-CN.md)）。
+- **零配置 `tmux` 与终端钩子**：WSL 2 下无需改 `~/.tmux.conf` 即追踪焦点 `tmux` 窗格，仅在不用 `tmux` 且**同一目录多开独立窗口**时才需按需执行 `agent-voice-input integrate`；**原生 Windows** 建议执行 `agent-voice-input integrate` 安装 PowerShell `$PROFILE` 提示符标题复位与 CLI OSC 2 钩子（见 [`integrations/README.zh-CN.md`](../integrations/README.zh-CN.md)）。
 
 ### Ubuntu 桌面（GNOME & KDE Plasma 5/6，Wayland & X11）
 
@@ -136,28 +138,32 @@
   fi
   ```
   > **警告（macOS）**：切勿用 `launchd`（LaunchAgent）在后台拉起守护进程。经 `launchd` 启动会丢失 GUI 终端的麦克风与自动化 TCC 权限归属，导致录音静默全 0 静音；请务必在本机已授权的独立图形终端内启动。
-- **升级**：`uv tool upgrade agent-voice-input && agent-voice-input restart`（或重跑 `install.sh`；源码直跑用户执行 `git pull && agent-voice-input restart`）。
+- **升级**：`uv tool upgrade agent-voice-input && agent-voice-input restart`（或重跑 `install.sh`；源码直跑用户执行 `git pull && agent-voice-input restart`）。**原生 Windows（PowerShell 5.1+）**避免使用 `&&`，改用 `uv tool upgrade agent-voice-input; if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`（或重跑 `install.ps1`）。
 - **卸载**：
   1. **卸载程序**（默认保留个人配置与热词，便于日后重装）：
-     ```bash
-     agent-voice-input stop
-     agent-voice-input hotkey remove           # 可选（Linux）：移除受管桌面快捷键
-     agent-voice-input integrate --uninstall   # 可选：移除受管 CLI 钩子
-     uv tool uninstall agent-voice-input       # 或 rm ~/.local/bin/agent-voice-input
-     ```
-  2. **可选彻底清理**（如不再使用，手动删除以下个人配置、`.env` API Key、缓存与 shell 自启行）：
-     - `~/.agent-voice-input/`（含 `config.toml`、`.env` API Key、`hotwords/personal.txt` 及可选 `audio/`、`transcripts/`）
+     - **macOS / Linux / WSL 2**：
+       ```bash
+       agent-voice-input stop
+       agent-voice-input hotkey remove           # 可选（Linux）：移除受管桌面快捷键
+       agent-voice-input integrate --uninstall   # 可选：移除受管 CLI 钩子
+       uv tool uninstall agent-voice-input       # 或 rm ~/.local/bin/agent-voice-input
+       ```
+     - **原生 Windows（PowerShell 5.1+）**：运行 `uninstall.ps1`（停止守护进程，通过 `agent-voice-input uninstall-service` 及直接 HKCU 清理移除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgentVoiceInput` 登录自启项，并卸载程序；可先按需执行 `agent-voice-input integrate --uninstall`，或传入 `-Purge` 一并清理默认 `%LOCALAPPDATA%\agent-voice-input` 数据，详见 [`agent-setup.md`](agent-setup.md)）。
+  2. **可选彻底清理**（如不再使用，手动删除以下个人配置、`.env` API Key、`auth/` OAuth 凭据、缓存与登录/shell 自启项）：
+     - 可先执行 `agent-voice-input auth logout --forget-client`
+     - `~/.agent-voice-input/`*（POSIX / WSL 2）* 或 `%LOCALAPPDATA%\agent-voice-input\`*（原生 Windows 默认应用目录，含 `config.toml`、`.env`、`auth/chatgpt.json`、`hotwords/personal.txt`、可选 `audio/`、`transcripts/`、`runtime/` 与 `cache\`；可经 `uninstall.ps1 -Purge` 一并删除）*
      - `~/.cache/agent-voice-input/`（或 `$XDG_RUNTIME_DIR/agent-voice-input`）
      - `~/Library/Caches/agent-voice-input/`（macOS）
-     - `%LOCALAPPDATA%\agent-voice-input\cache`（Windows/WSL2 原生桥接缓存）
-     - 如曾在 `~/.zshrc` / `~/.bashrc` 添加过随终端自启行，请一并移除
+     - `%LOCALAPPDATA%\agent-voice-input\cache`（WSL 2 原生桥接缓存）
+     - 如曾在 `~/.zshrc` / `~/.bashrc` 添加过随终端自启行，请一并移除；原生 Windows 若单独配置过登录自启，运行 `agent-voice-input uninstall-service` 移除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgentVoiceInput`
 - **文件存放位置**：
   | 路径 | 用途 |
   | :--- | :--- |
-  | `~/.agent-voice-input/` | 应用家目录（`config.toml`、`.env`、`auth/chatgpt.json`、`hotwords/personal.txt`、可选 `audio/` 与 `transcripts/`） |
-  | `~/.cache/agent-voice-input/` *（或 `$XDG_RUNTIME_DIR/agent-voice-input`）* | 运行目录（`control.sock`、`daemon.lock`、`daemon.log`、`diag.jsonl`、`failed/`、`sessions/`、`integrate-backups/`） |
+  | `~/.agent-voice-input/` *（POSIX / WSL 2）* / `%LOCALAPPDATA%\agent-voice-input\` *（原生 Windows）* | 应用家目录（`config.toml`、`.env`、`auth/chatgpt.json`、`hotwords/personal.txt`、可选 `audio/` 与 `transcripts/`） |
+  | `~/.cache/agent-voice-input/` *（或 `$XDG_RUNTIME_DIR/agent-voice-input`）* / `%LOCALAPPDATA%\agent-voice-input\runtime\` *（原生 Windows）* | 运行目录（`control.sock` / `control.json`、`daemon.lock`、`daemon.log`、`diag.jsonl`、`failed/`、`sessions/`） |
+  | `~/.cache/agent-voice-input/integrate-backups/` *（POSIX / WSL 2，或 `$XDG_CACHE_HOME/agent-voice-input/integrate-backups/`）* / `%LOCALAPPDATA%\agent-voice-input\cache\integrate-backups\` *（原生 Windows）* | `agent-voice-input integrate` 修改配置前的自动备份目录 |
   | `~/Library/Caches/agent-voice-input/` *（macOS）* | 编译后的 `mac_shim` 缓存目录 |
-  | `%LOCALAPPDATA%\agent-voice-input\cache` *（Windows/WSL2）* | 编译后的 `win_shim` 缓存目录 |
+  | `%LOCALAPPDATA%\agent-voice-input\cache\` *（Windows / WSL 2）* | 编译后的 `win_shim` 缓存目录 |
 
 <details>
 <summary>国内网络安装排错（下载 <code>uv</code>、Python 或 PyPI 较慢/超时时）</summary>

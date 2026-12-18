@@ -715,20 +715,9 @@ def resolve_pipeline_snapshot(
         if oauth_status is not None
         else _config_mod.inspect_chatgpt_oauth_status(env=env)
     )
-    if not _config_mod.supports_local_cli_refiners():
-        raw_prov = _config_mod.normalize_refiner_provider(cfg.refiner.provider)
-        if raw_prov == "codex-cli":
-            codex_status: dict[str, Any] | None = {
-                "state": "unsupported_platform",
-                "bin": "",
-                "reason": _config_mod.format_unsupported_local_cli_refiner_message("codex-cli"),
-            }
-        else:
-            codex_status = None
-    else:
-        codex_status = resolve_codex_cli_status(
-            cfg, env=env, oauth_status=resolved_oauth
-        )
+    codex_status = resolve_codex_cli_status(
+        cfg, env=env, oauth_status=resolved_oauth
+    )
     provider = _config_mod.select_refiner_provider(
         cfg,
         resolved_creds,
@@ -797,11 +786,11 @@ def create_refiner(
         return OpenAIResponsesRefiner(
             cfg, eff_creds, provider_name="chatgpt", auth_dir=auth_dir, **common_kw
         )
-    _config_mod.validate_refiner_platform_support(cfg, resolved_provider=prov)
+    if prov in ("agy", "codex-cli"):
+        _config_mod.validate_local_cli_refiner_config(
+            cfg, env, creds=eff_creds, resolved_provider=prov
+        )
     if prov == "agy":
-        _, agy_err, _ = _config_mod.inspect_agy_bin(env)
-        if agy_err:
-            raise ConfigError(f"agy unsafe CLI entry: {agy_err}")
         return AgyRefiner(
             cfg,
             eff_creds,
@@ -812,9 +801,6 @@ def create_refiner(
             rand_fn=rand_fn,
         )
     if prov == "codex-cli":
-        _, codex_err, _ = _config_mod.inspect_codex_bin(env)
-        if codex_err:
-            raise ConfigError(f"codex-cli unsafe CLI entry: {codex_err}")
         return CodexCliRefiner(
             cfg,
             eff_creds,

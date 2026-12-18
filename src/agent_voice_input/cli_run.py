@@ -134,7 +134,7 @@ def _run_wav_or_live(
         get_runtime_dir,
         redact_secrets,
         resolve_credentials,
-        validate_refiner_platform_support,
+        validate_local_cli_refiner_config,
     )
     from .refiner import resolve_pipeline_snapshot
     from .control_ipc import (
@@ -154,8 +154,7 @@ def _run_wav_or_live(
         print("error: --file path cannot be empty", file=sys.stderr)
         return 1
 
-    validate_refiner_platform_support(cfg)
-
+    validate_local_cli_refiner_config(cfg, env)
     pipe_snap_pre = resolve_pipeline_snapshot(cfg, env=env)
     creds_pre = pipe_snap_pre.creds
     pipe_pre = pipe_snap_pre.explain(cfg, env)
@@ -708,7 +707,7 @@ def _cmd_start(
         redact_secrets,
         resolve_config_source_path,
         resolve_credentials,
-        validate_refiner_platform_support,
+        validate_local_cli_refiner_config,
     )
     from .refiner import resolve_pipeline_snapshot
     from .control_ipc import (
@@ -721,14 +720,14 @@ def _cmd_start(
     from .diagnose import read_redacted_log_tail
     from .platform_macos import classify_macos_mic_permission
 
-    if cfg is not None:
-        validate_refiner_platform_support(cfg)
-    rt_dir_probe = get_runtime_dir(env, create=False)
-    if os.path.lexists(rt_dir_probe):
-        ensure_secure_dir(rt_dir_probe)
     passed_flags = [f for f, attr in _CLI_OVERRIDE_FLAGS if getattr(args, attr, None)]
     has_overrides = bool(passed_flags)
     creds: ProviderCredentials | None = resolve_credentials(cfg, env) if cfg is not None else None
+    if cfg is not None:
+        validate_local_cli_refiner_config(cfg, env, creds=creds)
+    rt_dir_probe = get_runtime_dir(env, create=False)
+    if os.path.lexists(rt_dir_probe):
+        ensure_secure_dir(rt_dir_probe)
     pipe_info: dict[str, Any] | None = None
     asr_ready: bool | None = None
     empty_ph = _PlaceholderState(hits=(), keys=frozenset(), asr_key=None, refiner_key=None)

@@ -1174,7 +1174,6 @@ def main(argv: list[str] | None = None) -> int:
         load_config,
         load_env_files,
         redact_secrets,
-        validate_refiner_platform_support,
     )
     from .control_ipc import DaemonAlreadyRunningError, managed_daemon_log_context
 
@@ -1419,13 +1418,15 @@ def main(argv: list[str] | None = None) -> int:
             is_macbook=_is_macbook_laptop(),
         )
         if args.subcmd == "daemon":
-            validate_refiner_platform_support(cfg)
             from .cli_run import _sanitize_daemon_tmux_env
+            from .config import validate_local_cli_refiner_config
             from .daemon import VoiceInputDaemon
 
+            daemon_env = _sanitize_daemon_tmux_env(env)
+            validate_local_cli_refiner_config(cfg, daemon_env)
             VoiceInputDaemon(
                 cfg,
-                env=_sanitize_daemon_tmux_env(env),
+                env=daemon_env,
                 config_sig=pre_load_cfg_sig,
                 config_path=pre_load_cfg_source,
             ).serve_forever()
@@ -1435,7 +1436,6 @@ def main(argv: list[str] | None = None) -> int:
 
             return _cmd_start(args, env, cfg=cfg)
         if args.subcmd == "restart":
-            validate_refiner_platform_support(cfg)
             from .cli_run import (
                 _build_daemon_child_env,
                 _cmd_start,
@@ -1447,7 +1447,9 @@ def main(argv: list[str] | None = None) -> int:
                 _read_pid_file,
                 _wait_daemon_lock_free,
             )
+            from .config import validate_local_cli_refiner_config
 
+            validate_local_cli_refiner_config(cfg, env)
             mac_preflight = _macos_gui_preflight(cfg, env, _build_daemon_child_env(os.environ))
             if mac_preflight.blocked_non_gui:
                 print(mac_preflight.block_error, file=sys.stderr, flush=True)

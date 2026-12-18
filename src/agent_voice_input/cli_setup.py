@@ -274,6 +274,7 @@ def _format_init_unready_refiner_row(
     *,
     cfg: Config,
     creds: ProviderCredentials,
+    env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Format the ``Refiner`` line during ``init`` when Stage 1 ASR is not ready yet."""
     ref_info = pipe.get("refiner")
@@ -296,18 +297,21 @@ def _format_init_unready_refiner_row(
         )
     base = f"{prov_lbl} / {r_model}" if r_model else prov_lbl
     if ref_info.get("ready") is False:
-        if r_prov == "agy":
-            from .config import format_unsupported_local_cli_refiner_message, supports_local_cli_refiners
+        unsafe_err = str(ref_info.get("unsafe_cli_error") or "").strip()
+        unsafe_var = str(ref_info.get("unsafe_cli_var") or "").strip()
+        if unsafe_err:
+            from .config import redact_secrets
 
-            if not supports_local_cli_refiners():
-                return _kv_line("Refiner", f"{base} ({format_unsupported_local_cli_refiner_message('agy')})")
+            extra_secrets = creds.all_secret_values() if creds is not None else ()
+            unsafe_err = redact_secrets(unsafe_err, env, cfg=cfg, extra_secrets=extra_secrets)
+        if r_prov == "agy":
+            if unsafe_err:
+                return _kv_line("Refiner", f"{base} (unsafe {unsafe_var or 'AGY_BIN'}: {unsafe_err})")
             return _kv_line("Refiner", f"{base} (agy CLI not found)")
         if r_prov == "codex-cli":
             c_st = str(ref_info.get("codex_cli_state") or "").strip().lower()
-            if c_st == "unsupported_platform":
-                from .config import format_unsupported_local_cli_refiner_message
-
-                detail = format_unsupported_local_cli_refiner_message("codex-cli")
+            if unsafe_err:
+                detail = f"unsafe {unsafe_var or 'CODEX_BIN'}: {unsafe_err}"
             elif c_st == "missing_cli":
                 detail = "codex CLI not found; install Codex CLI, run 'agent-voice-input auth login', or switch [refiner].provider"
             elif c_st == "not_logged_in":
@@ -1180,23 +1184,52 @@ def _cmd_init(
         if plat_tag == "windows"
         else f"{doc_cmd} && {start_cmd}"
     )
+    ref_info = pipe.get("refiner") if isinstance(pipe.get("refiner"), Mapping) else {}
+    ref_unsafe_err = str(ref_info.get("unsafe_cli_error") or "").strip()
+    ref_unsafe_var = str(ref_info.get("unsafe_cli_var") or "").strip()
+    if str(ref_info.get("provider") or "") != "agy":
+        from .config import inspect_agy_bin
+
+        _, agy_env_err = inspect_agy_bin(eff_env)
+        if agy_env_err:
+            print(
+                _kv_line(
+                    "Warning",
+                    f'AGY_BIN is unsafe ({agy_env_err}); fix or unset AGY_BIN before enabling refiner.provider = "agy"',
+                )
+            )
     print()
     if asr_ready:
-        if host_dep_missing:
+        if ref_unsafe_err:
+            unsafe_var = ref_unsafe_var or ("AGY_BIN" if str(ref_info.get("provider") or "") == "agy" else "CODEX_BIN")
+            print(
+                _kv_line(
+                    "Status",
+                    f"Stage 1 key found, but Stage 2 {unsafe_var} path is unsafe (fix before starting)",
+                )
+            )
+        elif host_dep_missing:
             print(_kv_line("Status", "Stage 1 key found, but host dependency missing (see Warning above)"))
         else:
             print(_kv_line("Status", "ready out of the box (local check; run 'doctor --ping' to verify connectivity)"))
-        for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds, show_auto_source=True):
+        for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds, env=eff_env, show_auto_source=True):
             print(row)
-        ref_info = pipe.get("refiner") if isinstance(pipe.get("refiner"), Mapping) else {}
-        if (
+        if ref_unsafe_err:
+            unsafe_var = ref_unsafe_var or ("AGY_BIN" if str(ref_info.get("provider") or "") == "agy" else "CODEX_BIN")
+            print(
+                _kv_line(
+                    "Note",
+                    f"Fix unsafe {unsafe_var} (use a safe absolute executable path) or switch [refiner].provider before starting.",
+                )
+            )
+        elif (
             str(ref_info.get("configured_provider") or "") == "auto"
             and str(ref_info.get("provider") or "") == "off"
             and not bool(ref_info.get("bypassed"))
         ):
             agy_tail = (
                 ""
-                if (agy_tip or plat_tag == "windows")
+                if agy_tip
                 else ' (for Antigravity CLI, set refiner.provider = "agy" explicitly)'
             )
             print(
@@ -1218,12 +1251,21 @@ def _cmd_init(
             print(_kv_line("Tip", codex_tip))
         if agy_tip:
             print(_kv_line("Tip", agy_tip))
-        print(
-            _kv_line(
-                "Next",
-                verify_and_start_cmd,
+        if ref_unsafe_err:
+            unsafe_var = "AGY_BIN" if str(ref_info.get("provider") or "") == "agy" else "CODEX_BIN"
+            print(
+                _kv_line(
+                    "Next",
+                    f"fix {unsafe_var} (or switch [refiner].provider), then run '{doc_cmd}'",
+                )
             )
-        )
+        else:
+            print(
+                _kv_line(
+                    "Next",
+                    verify_and_start_cmd,
+                )
+            )
     else:
         if stage2_only := _stage2_only_key_labels(eff_cfg, creds):
             key_names = ", ".join(stage2_only)
@@ -1234,7 +1276,7 @@ def _cmd_init(
                     "Stage 1 speech — still add 1 Stage 1 speech key below.",
                 )
             )
-        if ref_row := _format_init_unready_refiner_row(pipe, cfg=eff_cfg, creds=creds):
+        if ref_row := _format_init_unready_refiner_row(pipe, cfg=eff_cfg, creds=creds, env=eff_env):
             print(ref_row)
         if codex_tip:
             print(_kv_line("Tip", codex_tip))

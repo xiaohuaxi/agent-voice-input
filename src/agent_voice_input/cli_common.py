@@ -75,10 +75,7 @@ def _format_agy_opt_in_tip(
         return None
     if bool(ref_info.get("bypassed")):
         return None
-    from .config import find_agy_bin, supports_local_cli_refiners
-
-    if not supports_local_cli_refiners():
-        return None
+    from .config import find_agy_bin
 
     resolved = str(ref_info.get("provider") or "").strip().lower()
     if resolved == "codex-cli":
@@ -563,6 +560,7 @@ def _format_pipeline_rows(
     *,
     cfg: Config | None = None,
     creds: ProviderCredentials | None = None,
+    env: Mapping[str, str] | None = None,
     include_effort: bool = False,
     show_auto_source: bool = False,
 ) -> list[str]:
@@ -621,18 +619,24 @@ def _format_pipeline_rows(
             if show_auto_source and raw_prov == "auto" and r_prov:
                 r_notes.append(f"auto -> {r_prov}")
             if ref.get("ready") is False:
-                if r_prov == "agy":
-                    from .config import supports_local_cli_refiners
+                unsafe_err = str(ref.get("unsafe_cli_error") or "").strip()
+                unsafe_var = str(ref.get("unsafe_cli_var") or "").strip()
+                if unsafe_err:
+                    from .config import redact_secrets
 
-                    if not supports_local_cli_refiners():
-                        r_notes.append("not yet supported on native Windows (planned for M3)")
-                    else:
-                        r_notes.append("agy CLI not found")
+                    extra_secrets = creds.all_secret_values() if creds is not None else ()
+                    unsafe_err = redact_secrets(unsafe_err, env, cfg=cfg, extra_secrets=extra_secrets)
+                if r_prov == "agy":
+                    r_notes.append(
+                        f"unsafe {unsafe_var or 'AGY_BIN'}: {unsafe_err}"
+                        if unsafe_err
+                        else "agy CLI not found"
+                    )
                 elif r_prov == "codex-cli":
                     status_cat = str(ref.get("status_category") or "").strip().lower()
                     c_st = str(ref.get("codex_cli_state") or "").strip().lower()
-                    if c_st == "unsupported_platform":
-                        r_notes.append("not yet supported on native Windows (planned for M3)")
+                    if unsafe_err:
+                        r_notes.append(f"unsafe {unsafe_var or 'CODEX_BIN'}: {unsafe_err}")
                     elif status_cat == "usage_limit":
                         r_notes.append("ChatGPT usage limit reached")
                     elif status_cat == "missing_cli" or c_st == "missing_cli":

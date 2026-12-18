@@ -59,7 +59,6 @@ from .config import (
     resolve_config_source_path,
     resolve_credentials,
     resolve_oauth_auth_dir,
-    validate_refiner_platform_support,
 )
 from .control_ipc import (
     CONTROL_REQUEST_MAX_BYTES,
@@ -410,8 +409,6 @@ class VoiceInputDaemon:
         general_history: GeneralHistoryStore | None = None,
     ) -> None:
         self.cfg, self.env = cfg, dict(os.environ if env is None else env)
-        if refiner is None:
-            validate_refiner_platform_support(cfg)
         self.config_sig: str = (
             config_sig
             if config_sig is not None

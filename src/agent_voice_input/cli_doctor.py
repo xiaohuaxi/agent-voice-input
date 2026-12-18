@@ -353,7 +353,7 @@ class _DoctorState:
     eff_ref_model: str = ""
     eff_ref_url: str = ""
     ref_ping_needed: bool = False
-    refiner_platform_unsupported: bool = False
+    refiner_unsafe_cli_error: str = ""
     oauth_status: Mapping[str, Any] | None = None
     codex_cli_status: Mapping[str, Any] | None = None
     pipeline: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -1454,37 +1454,11 @@ def _doctor_check_hotwords(st: _DoctorState) -> None:
         st.emit(f"[hotwords]  OK {hw_path}{sym_note} (not created yet; optional){s1_note}")
 
 
-def _is_refiner_platform_unsupported(
-    cfg: Config, pipeline: Mapping[str, Any] | None = None
-) -> bool:
-    """Return True when the effective refiner provider is unsupported on this platform."""
-    from .config import ConfigError, validate_refiner_platform_support
-
-    ref_info = pipeline.get("refiner") if isinstance(pipeline, Mapping) else None
-    if isinstance(ref_info, Mapping):
-        raw_ref_prov = str(ref_info.get("configured_provider") or "").strip().lower()
-        if raw_ref_prov == "off":
-            return False
-        resolved_ref_prov = str(ref_info.get("provider") or "").strip() or None
-    else:
-        resolved_ref_prov = None
-    try:
-        validate_refiner_platform_support(cfg, resolved_provider=resolved_ref_prov)
-    except ConfigError:
-        return True
-    return False
-
-
 def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
     from .config import compute_config_signature, resolve_config_source_path
     from .control_ipc import describe_daemon_drift, probe_daemon_status
     from .session_ctx import SessionTracker
 
-    ref_platform_unsupported = st.refiner_platform_unsupported or _is_refiner_platform_unsupported(
-        st.cfg, st.pipeline
-    )
-    if ref_platform_unsupported:
-        st.refiner_platform_unsupported = True
     cfg_flag = _format_cli_config_flag(st.config_arg, st.env)
     dst = probe_daemon_status(st.rt_dir, timeout_sec=0.5)
     if dst.get("ok"):
@@ -1519,10 +1493,9 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
             st.mark_failed("daemon")
             shim_err_txt = st.daemon_shim_error or "native hotkey/HUD bridge unavailable"
             st.emit(f"[daemon]    FAIL native hotkey/HUD bridge unavailable ({shim_err_txt})")
-            if ref_platform_unsupported:
+            if st.refiner_unsafe_cli_error:
                 st.emit_fix(
-                    "fix the native bridge/permission error above "
-                    "(also resolve the unsupported [refiner] provider below)"
+                    "fix the native bridge/permission error and the unsafe local CLI refiner path above before restarting"
                 )
             else:
                 st.emit_fix(
@@ -1534,9 +1507,9 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         ):
             if not drifted:
                 continue
-            if ref_platform_unsupported:
+            if st.refiner_unsafe_cli_error:
                 st.emit(
-                    f"[daemon]    WARN {reason}; fix unsupported [refiner] configuration below before applying changes"
+                    f"[daemon]    WARN {reason}; fix the unsafe local CLI refiner path below before restarting to {action}"
                 )
             else:
                 st.emit(
@@ -1547,15 +1520,16 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.daemon_pid = int(dst.get("pid") or 0) or None
         st.daemon_state = "unresponsive"
         st.daemon_error = str(dst.get("error") or "control socket unresponsive")
-        unresponsive_action = (
-            "run 'agent-voice-input diagnose' and fix [refiner] configuration below"
-            if ref_platform_unsupported
-            else f"try 'agent-voice-input restart{cfg_flag}'"
-        )
-        st.emit(
-            f"[daemon]    WARN unresponsive (pid={st.daemon_pid or '-'}, {st.daemon_error}; "
-            f"{unresponsive_action})"
-        )
+        if st.refiner_unsafe_cli_error:
+            st.emit(
+                f"[daemon]    WARN unresponsive (pid={st.daemon_pid or '-'}, {st.daemon_error}; "
+                "run 'agent-voice-input diagnose' and fix the unsafe local CLI refiner path below)"
+            )
+        else:
+            st.emit(
+                f"[daemon]    WARN unresponsive (pid={st.daemon_pid or '-'}, {st.daemon_error}; "
+                f"try 'agent-voice-input restart{cfg_flag}')"
+            )
     elif dst.get("state") == "error":
         st.daemon_running = False
         st.daemon_state = "error"
@@ -1564,8 +1538,8 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.emit(f"[daemon]    FAIL {st.daemon_error}")
     else:
         st.daemon_state = "stopped"
-        if ref_platform_unsupported:
-            st.emit("[daemon]    stopped (blocked by unsupported [refiner] provider below)")
+        if st.refiner_unsafe_cli_error:
+            st.emit("[daemon]    stopped (fix the unsafe local CLI refiner path below before starting)")
         else:
             st.emit(f"[daemon]    stopped (start via 'agent-voice-input start{cfg_flag}')")
 
@@ -1655,11 +1629,8 @@ def _doctor_check_remote_ssh(st: _DoctorState) -> None:
 
 def _doctor_check_refiner(st: _DoctorState) -> None:
     from .config import (
-        ConfigError,
         classify_chatgpt_status,
-        find_agy_bin,
         inspect_chatgpt_oauth_status,
-        validate_refiner_platform_support,
     )
     from .llm_common import _missing_key_hint
 
@@ -1675,38 +1646,10 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         st.emit("[refiner]   off")
         _emit_doctor_pipeline(st)
         return
-    try:
-        validate_refiner_platform_support(cfg, resolved_provider=st.resolved_ref_prov)
-    except ConfigError as exc:
-        raw_api = str(ref_info.get("api") or "").strip()
-        eff_ref_api = (
-            raw_api
-            if (raw_api and raw_api != "off")
-            else cfg.refiner.effective_api(st.resolved_ref_prov)
-        )
-        eff_ref_effort = _format_effort_display(
-            str(ref_info.get("effort") or cfg.refiner.effective_effort(st.resolved_ref_prov)),
-            cfg.refiner.has_explicit_effort(st.resolved_ref_prov),
-        )
-        st.eff_ref_model = str(
-            ref_info.get("model") or cfg.refiner.effective_model(st.resolved_ref_prov)
-        )
-        ref_info["ready"] = False
-        ref_info["bypassed"] = False
-        st.refiner_platform_unsupported = True
-        st.mark_failed("refiner")
-        st.emit(
-            f"[refiner]   FAIL {st.resolved_ref_prov} (model={st.eff_ref_model}, api={eff_ref_api}, "
-            f"effort={eff_ref_effort}{extra_tag}) -> {exc}"
-        )
-        st.emit_fix(
-            "run 'agent-voice-input auth login' for ChatGPT OAuth, "
-            "configure an API key provider under [refiner], "
-            'or pass --refiner off (or set refiner.provider = "off" in config.toml)'
-        )
-        _emit_doctor_pipeline(st)
-        return
-    if ref_info["bypassed"]:
+    ref_unsafe_var = str(ref_info.get("unsafe_cli_var") or "").strip()
+    ref_unsafe_err = str(ref_info.get("unsafe_cli_error") or "").strip() or st.refiner_unsafe_cli_error
+    st.refiner_unsafe_cli_error = st.clean(ref_unsafe_err)
+    if ref_info["bypassed"] and not ref_unsafe_err:
         target_lbl = st.resolved_ref_prov if raw_ref_prov != "auto" else "Stage 2"
         st.emit(
             f"[refiner]   bypassed (single-hop ASR passthrough{extra_tag}; set refiner.force_on_single_hop=true to run {target_lbl})"
@@ -1827,7 +1770,7 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         c_state = str(ref_info.get("codex_cli_state") or c_st.get("state") or "").strip().lower()
         c_bin = str(ref_info.get("codex_cli_bin") or c_st.get("bin") or "").strip()
         c_reason = str(c_st.get("reason") or ref_info.get("reason") or "").strip()
-        if bool(ref_info.get("ready")):
+        if bool(ref_info.get("ready")) and not ref_unsafe_err:
             st.ref_ping_needed = True
             bin_tag = f", bin={c_bin}" if c_bin else ""
             st.emit(
@@ -1837,7 +1780,13 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         else:
             ref_info["ready"] = False
             st.mark_failed("refiner")
-            if c_state == "missing_cli":
+            if ref_unsafe_err:
+                detail = f"{ref_unsafe_var or 'CODEX_BIN'}: {ref_unsafe_err}"
+                fix = (
+                    "set CODEX_BIN to a safe absolute executable path (.exe/.com or npm .cmd), "
+                    "unset CODEX_BIN, or switch refiner.provider"
+                )
+            elif c_state == "missing_cli":
                 detail = "codex CLI not found in PATH"
                 fix = (
                     "install Codex CLI ('codex'), set CODEX_BIN, run 'agent-voice-input auth login', "
@@ -1877,19 +1826,30 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
             str(ref_info["effort"]), cfg.refiner.has_explicit_effort("agy")
         )
         st.eff_ref_model = str(ref_info["model"])
-        agy_bin = find_agy_bin(st.env)
-        if agy_bin:
+        agy_bin = str(ref_info.get("agy_bin") or "").strip()
+        if bool(ref_info.get("ready")) and agy_bin and not ref_unsafe_err:
             st.ref_ping_needed = True
             st.emit(
                 f"[refiner]   OK agy (model={st.eff_ref_model}, api={eff_ref_api}, "
                 f"effort={eff_ref_effort}, bin={agy_bin}{extra_tag})"
             )
         else:
+            detail = (
+                f"{ref_unsafe_var or 'AGY_BIN'}: {ref_unsafe_err}"
+                if ref_unsafe_err
+                else "agy CLI not found in PATH"
+            )
             st.emit(
                 f"[refiner]   FAIL agy (model={st.eff_ref_model}, api={eff_ref_api}, "
-                f"effort={eff_ref_effort}{extra_tag}) -> agy CLI not found in PATH"
+                f"effort={eff_ref_effort}{extra_tag}) -> {detail}"
             )
-            st.emit_fix("install Antigravity CLI ('agy'), set AGY_BIN, or switch refiner.provider")
+            if ref_unsafe_err:
+                st.emit_fix(
+                    "set AGY_BIN to a safe absolute executable path (.exe/.com or npm .cmd), "
+                    "unset AGY_BIN, or switch refiner.provider"
+                )
+            else:
+                st.emit_fix("install Antigravity CLI ('agy'), set AGY_BIN, or switch refiner.provider")
             st.mark_failed("refiner")
         _emit_doctor_pipeline(st)
         return
@@ -2143,7 +2103,10 @@ def _doctor_emit_json_report(st: _DoctorState, *, include_ping: bool) -> None:
             "resolved_provider": st.resolved_ref_prov,
             "model": st.eff_ref_model,
             "bypassed": bool(
-                st.asr_is_single_hop and not cfg.refiner.force_on_single_hop and st.raw_ref_prov != "off"
+                st.asr_is_single_hop
+                and not cfg.refiner.force_on_single_hop
+                and st.raw_ref_prov != "off"
+                and not st.refiner_unsafe_cli_error
             ),
         },
         "remote": {
@@ -2178,13 +2141,12 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
     cfg_flag = _format_cli_config_flag(st.config_arg, st.env)
     mac_note = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
     if not st.ok_all:
-        if st.refiner_platform_unsupported and st.failed_sections == {"refiner"}:
+        if st.refiner_unsafe_cli_error:
             return (
-                "Next: switch [refiner] to ChatGPT OAuth ('agent-voice-input auth login') or an API key provider, "
-                'or pass --refiner off (or set refiner.provider = "off" in config.toml); '
+                "Next: fix the unsafe local CLI refiner path above (see Fix:), "
                 f"then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
             )
-        if st.daemon_running and st.daemon_config_drift and not st.refiner_platform_unsupported:
+        if st.daemon_running and st.daemon_config_drift:
             reason_txt = st.daemon_config_drift_reason
             suffix = f" ({reason_txt})" if reason_txt else ""
             return (
@@ -2192,13 +2154,8 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
                 f"fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
             )
         if st.daemon_state == "unresponsive":
-            unresp_cmd = (
-                "run 'agent-voice-input diagnose'"
-                if st.refiner_platform_unsupported
-                else f"run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}'"
-            )
             return (
-                f"Next: daemon is unresponsive; {unresp_cmd}, "
+                f"Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}', "
                 f"fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
             )
         if st.failed_sections == {"refiner"} and st.asr_ready and not (st.daemon_running and st.daemon_code_drift):
@@ -2225,7 +2182,7 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
                 f"Next: fix the Stage 2 refiner FAIL above (see Fix:), or run 'agent-voice-input start{cfg_flag}' now "
                 "(Stage 1 ASR is ready; failed refinement automatically falls back to delivering the raw transcript)"
             )
-        if st.daemon_running and st.daemon_shim_ok is False and not st.refiner_platform_unsupported:
+        if st.daemon_running and st.daemon_shim_ok is False:
             return (
                 f"Next: fix the native bridge/permission error above (see Fix:), "
                 f"run 'agent-voice-input restart{cfg_flag}'{mac_note}, "
@@ -2299,6 +2256,12 @@ def _cmd_doctor(
     pipeline = pipe_snap.explain(cfg, env)
     ph_state = _resolve_placeholder_state(cfg, env, creds, pipeline)
     inv_state = _resolve_invalid_credential_state(cfg, env, creds, pipeline)
+    ref_section = pipeline.get("refiner")
+    init_unsafe_cli_err = (
+        str(ref_section.get("unsafe_cli_error") or "").strip()
+        if isinstance(ref_section, Mapping)
+        else ""
+    )
     st = _DoctorState(
         cfg=cfg,
         env=env,
@@ -2309,6 +2272,7 @@ def _cmd_doctor(
         oauth_status=pipe_snap.oauth_status,
         codex_cli_status=pipe_snap.codex_cli_status,
         pipeline=pipeline,
+        refiner_unsafe_cli_error=init_unsafe_cli_err,
         config_arg=str(config_arg).strip() if config_arg is not None else "",
         placeholder_hits=list(ph_state.hits),
         placeholder_keys=ph_state.keys,
@@ -2316,7 +2280,6 @@ def _cmd_doctor(
         ref_placeholder_key=ph_state.refiner_key,
         asr_invalid_key=inv_state.asr_key,
         ref_invalid_key=inv_state.refiner_key,
-        refiner_platform_unsupported=_is_refiner_platform_unsupported(cfg, pipeline),
     )
     _doctor_check_env_and_ffmpeg(st)
     _doctor_check_platform(st)

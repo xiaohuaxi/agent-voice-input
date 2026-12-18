@@ -13,9 +13,10 @@
 | :--- | :--- | :---: | :--- |
 | **Host OS** | **macOS** *(Apple Silicon / Intel)* | `✅` | Daily driver; native `mac_shim` HUD capsule + system microphone |
 | **Host OS** | **Windows + WSL2** | `✅` | Daily driver; `win_shim` native WASAPI capture + Per-Monitor V2 HiDPI capsule |
+| **Host OS** | **Native Windows** *(Windows 10/11, no WSL 2)* | `🧪` | Full M0–M3 support without WSL 2: local global Right Ctrl daemon, native WASAPI capture & Per-Monitor V2 HiDPI capsule, zero-UAC `install-service` autostart, Windows Terminal / PowerShell / desktop IDE & Agent read-only session routing (`integrate`), plus API keys, ChatGPT OAuth, and local `codex-cli` / `agy` refiners (`windows-latest` CI verified, seeking field reports) |
 | **Host OS** | **SSH Remote Linux Host** | `✅` | Zero-install remote probe (Python `>= 3.10` only) + local crosstalk blocking; Ubuntu CI real `sshd` E2E |
 | **Host OS** | **Ubuntu Desktop** *(GNOME & KDE Plasma 5/6)* | `🧪` | Ubuntu 22.04 / 24.04 LTS headless CI-verified, forward-compatible with 26.04 LTS (Wayland & X11); PulseAudio/PipeWire capture, `hotkey setup` (`F9` / `Shift+F9`), `🔴` desktop notifications; bound `tmux` pane (`Alt+V`) gives exact repo context & zero-clipboard direct paste; X11 `F9` auto-pastes with clipboard restore; Wayland `F9` copies via `wl-copy` |
-| **Host OS** | **Headless Linux / Standalone Windows (no WSL 2)** | `—` | No local hotkey daemon; headless Linux supports one-shot file transcription (`once --file <wav> --dry-run` — still calls your configured cloud ASR/refiner provider; `--dry-run` only skips pasting) and zero-install SSH remote targets; standalone Windows without WSL 2 is not supported |
+| **Host OS** | **Headless Linux** | `—` | No local hotkey daemon; supports one-shot file transcription (`once --file <wav> --dry-run` — still calls your configured cloud ASR/refiner provider; `--dry-run` only skips pasting) and zero-install SSH remote targets |
 | **Terminal** | **macOS Ghostty** | `✅` | JXA (`stdin`) zero-clipboard direct injection + same-split `tmux` pane anti-crosstalk + zero-hook full context *(Codex / Claude Code / AGY CLI hardware-verified)* |
 | **Terminal** | **Windows Terminal (WSL2)** | `✅` | `win_shim` transient clipboard + shortcut paste (preserves clipboard) + same-window tab anti-crosstalk + hook/`tmux` precision context *(Codex / Claude Code / AGY CLI hardware-verified)* |
 | **Terminal** | **Local & Remote `tmux`** | `✅` | **macOS** & **Linux bound `tmux` pane**: zero-clipboard direct injection / **WSL2**: `win_shim` transient clipboard + paste; process tree isolated by focused pane; Linux & macOS CI real `tmux` E2E |
@@ -39,7 +40,7 @@
 
 ---
 
-## Platform Details (macOS, Windows WSL 2 & Ubuntu Desktop)
+## Platform Details (macOS, Windows Native & WSL 2, and Ubuntu Desktop)
 
 ### macOS (`Ghostty`, `tmux` & Other Terminals)
 
@@ -51,11 +52,12 @@
   - **Accessibility** (required for `Cmd+V` paste into desktop GUI apps / non-Ghostty terminals outside `tmux` and reading window titles/session bindings in third-party terminals & desktop apps; not needed inside Ghostty or `tmux`).
   - **Input Monitoring** is **not required** for modifier hotkeys (`RControl` / `RCommand` / `ROption` / `Fn`).
 
-### Windows Terminal + WSL2 (Including Remote Desktop & `tmux`)
+### Windows (Native & WSL 2, Including Remote Desktop & `tmux`)
 
+- **Native Windows (No WSL 2 Required, `🧪`)**: Runs directly on Windows 10/11 (`%LOCALAPPDATA%\agent-voice-input`, loopback TCP `win_shim` bridge, zero-UAC `install-service` login autostart) with Windows Terminal / PowerShell / desktop IDE & Agent read-only session routing (`agent-voice-input integrate`), plus API keys, official ChatGPT OAuth, and local `codex-cli` / `agy` refiners (native `.exe`/`.com` and verified npm `cmd-shim` unwrapping with anti-BatBadBut fail-closed validation and Win32 Job Object process-tree cleanup).
 - **Global Scope, Remote-Desktop Yielding & HiDPI Capsule**: Isolated Right Ctrl tap toggles recording across terminals, IDEs, and desktop apps (`hotkey.scope = "all"`, or `"coding"` / `"terminals"`; chords like `RControl+C` pass through untouched) with a Per-Monitor V2 HiDPI capsule. Remote desktop / VM clients (`mstsc`, `vmconnect`, Parsec, RustDesk, etc.) automatically yield triggers (`yield_remote_desktop = true`; bare `msrdc` stays unblocked for Win11 WSLg—non-WSLg AVD / Windows 365 users can add `ignore_apps = ["msrdc"]`). Even inside `tmux`, WSL2 delivers via `win_shim` transient clipboard snapshots + per-process paste shortcuts (`Ctrl+V`, `Ctrl+Shift+V` for WezTerm/Alacritty/Ghostty/Tabby/Hyper/Rio/Warp/WindTerm/SecureCRT/Termius/Electerm, `Shift+Insert` for mintty/PuTTY/KiTTY/MobaXterm/Xshell) without clobbering existing clipboard contents.
 - **Native WASAPI Capture**: Resident `win_shim` captures 16 kHz audio via Windows WASAPI, avoiding WSLg `RDPSource` zero-packet deadlocks; start/stop beeps default to off to avoid RDP audio wake-up lag. First compilation + Defender scan takes ~15–60s+.
-- **Zero-Config `tmux` & Optional Hooks**: Tracks active `tmux` panes without editing `~/.tmux.conf`. Only if you run multiple standalone non-`tmux` windows in the **same directory** do you need `agent-voice-input integrate` (see [`integrations/README.md`](../integrations/README.md)).
+- **Zero-Config `tmux` & Terminal Hooks**: On WSL 2, tracks active `tmux` panes without editing `~/.tmux.conf`, and `agent-voice-input integrate` is only needed when running multiple standalone non-`tmux` windows in the **same directory**. On **native Windows**, `agent-voice-input integrate` is recommended to install the PowerShell `$PROFILE` prompt title reset and CLI OSC 2 hooks (see [`integrations/README.md`](../integrations/README.md)).
 
 ### Ubuntu Desktop (GNOME & KDE Plasma 5/6, Wayland & X11)
 
@@ -136,28 +138,32 @@ For periodic AI-driven incremental review from real transcripts and sessions (wi
   fi
   ```
   > **Warning (macOS):** Never use `launchd` (`LaunchAgent`) to launch the daemon on macOS. Background `launchd` agents lose the GUI terminal's Microphone & Automation TCC attribution and silently record all-zero audio; always start from your authorized standalone GUI terminal.
-- **Upgrade**: `uv tool upgrade agent-voice-input && agent-voice-input restart` (or re-run `install.sh`; git clone users: `git pull && agent-voice-input restart`).
+- **Upgrade**: `uv tool upgrade agent-voice-input && agent-voice-input restart` (or re-run `install.sh`; git clone users: `git pull && agent-voice-input restart`). On **native Windows (PowerShell 5.1+)**, avoid `&&`: run `uv tool upgrade agent-voice-input; if ($LASTEXITCODE -eq 0) { agent-voice-input restart }` (or re-run `install.ps1`).
 - **Uninstall**:
   1. **Uninstall program** *(preserves personal config & hotwords by default)*:
-     ```bash
-     agent-voice-input stop
-     agent-voice-input hotkey remove           # optional (Linux): remove managed desktop shortcuts
-     agent-voice-input integrate --uninstall   # optional: remove managed CLI hooks
-     uv tool uninstall agent-voice-input       # or rm ~/.local/bin/agent-voice-input
-     ```
-  2. **Optional complete cleanup** *(if removing all personal config, `.env` API keys, hotwords, caches, and shell auto-start)*:
-     - `~/.agent-voice-input/` (contains `config.toml`, `.env` API keys, `hotwords/personal.txt`, and optional `audio/` & `transcripts/`)
-     - `~/.cache/agent-voice-input/` (or `$XDG_RUNTIME_DIR/agent-voice-input`)
-     - `~/Library/Caches/agent-voice-input/` (macOS)
-     - `%LOCALAPPDATA%\agent-voice-input\cache` (Windows/WSL2 compiled `win_shim` cache)
-     - Remove the shell auto-start snippet from `~/.zshrc` or `~/.bashrc` if added
+     - **macOS / Linux / WSL 2**:
+       ```bash
+       agent-voice-input stop
+       agent-voice-input hotkey remove           # optional (Linux): remove managed desktop shortcuts
+       agent-voice-input integrate --uninstall   # optional: remove managed CLI hooks
+       uv tool uninstall agent-voice-input       # or rm ~/.local/bin/agent-voice-input
+       ```
+     - **Native Windows (PowerShell 5.1+)**: run `uninstall.ps1` (stops the daemon, removes the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgentVoiceInput` login autostart entry via `agent-voice-input uninstall-service` + direct HKCU cleanup, and uninstalls the package; optionally run `agent-voice-input integrate --uninstall` first, or pass `-Purge` to also remove default `%LOCALAPPDATA%\agent-voice-input` data — see [`agent-setup.md`](agent-setup.md)).
+  2. **Optional complete cleanup** *(if removing all personal config, `.env` API keys, `auth/` OAuth tokens, hotwords, caches, and login/shell auto-start)*:
+     - Optionally run `agent-voice-input auth logout --forget-client` first
+     - `~/.agent-voice-input/` *(POSIX / WSL 2)* or `%LOCALAPPDATA%\agent-voice-input\` *(native Windows — default app home including `config.toml`, `.env`, `auth/chatgpt.json`, `hotwords/personal.txt`, optional `audio/` & `transcripts/`, `runtime/`, and `cache\`; removable via `uninstall.ps1 -Purge`)*
+     - `~/.cache/agent-voice-input/` *(or `$XDG_RUNTIME_DIR/agent-voice-input`)*
+     - `~/Library/Caches/agent-voice-input/` *(macOS)*
+     - `%LOCALAPPDATA%\agent-voice-input\cache` *(WSL 2 compiled `win_shim` cache)*
+     - Remove the shell auto-start snippet from `~/.zshrc` or `~/.bashrc` *(POSIX / WSL 2)*, or remove the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgentVoiceInput` entry via `agent-voice-input uninstall-service` *(native Windows)*
 - **Where files live**:
   | Path | Purpose |
   | :--- | :--- |
-  | `~/.agent-voice-input/` | App home (`config.toml`, `.env`, `auth/chatgpt.json`, `hotwords/personal.txt`, opt-in `audio/` & `transcripts/`) |
-  | `~/.cache/agent-voice-input/` *(or `$XDG_RUNTIME_DIR/agent-voice-input`)* | Runtime dir (`control.sock`, `daemon.lock`, `daemon.log`, `diag.jsonl`, `failed/`, `sessions/`, `integrate-backups/`) |
+  | `~/.agent-voice-input/` *(POSIX / WSL 2)* / `%LOCALAPPDATA%\agent-voice-input\` *(native Windows)* | App home (`config.toml`, `.env`, `auth/chatgpt.json`, `hotwords/personal.txt`, opt-in `audio/` & `transcripts/`) |
+  | `~/.cache/agent-voice-input/` *(or `$XDG_RUNTIME_DIR/agent-voice-input`)* / `%LOCALAPPDATA%\agent-voice-input\runtime\` *(native Windows)* | Runtime dir (`control.sock` / `control.json`, `daemon.lock`, `daemon.log`, `diag.jsonl`, `failed/`, `sessions/`) |
+  | `~/.cache/agent-voice-input/integrate-backups/` *(POSIX / WSL 2, or `$XDG_CACHE_HOME/agent-voice-input/integrate-backups/`)* / `%LOCALAPPDATA%\agent-voice-input\cache\integrate-backups\` *(native Windows)* | Pre-edit backups created by `agent-voice-input integrate` |
   | `~/Library/Caches/agent-voice-input/` *(macOS)* | Cached compiled `mac_shim` binary |
-  | `%LOCALAPPDATA%\agent-voice-input\cache` *(Windows/WSL2)* | Cached compiled `win_shim` binary |
+  | `%LOCALAPPDATA%\agent-voice-input\cache\` *(Windows / WSL 2)* | Cached compiled `win_shim` binary |
 
 ### Common Gotchas & FAQ
 

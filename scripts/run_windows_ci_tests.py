@@ -3,7 +3,8 @@
 
 Runs all offline test modules verified to pass natively on Windows with zero
 false-green full-module skips, zero timeouts, and strict ResourceWarning checks.
-Append new modules here as M2/M3 Windows capabilities land.
+Covers native Windows M0-M3 capabilities (runtime/IPC/service, desktop & terminal
+session routing, SQLite zero-interference gates, and local codex-cli/agy refiners).
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_windows_m2a_desktop_paths",
     # Native Windows M2-B terminal routing, OSC 2/CONOUT$, registry, and PowerShell $PROFILE integration
     "tests.test_windows_m2b_terminal_integrate",
-    # Native Windows M3-A local CLI refiner primitives, BatBadBut guard, StdinPipeWriter & Job tree
+    # Native Windows M3 local CLI refiner primitives, BatBadBut guard, StdinPipeWriter & Job tree
     "tests.test_windows_m3_local_cli_refiners",
     # Cross-platform third-party SQLite zero-interference behavioral gate (WAL, checkpoint, handle release)
     "tests.test_sqlite_zero_interference",

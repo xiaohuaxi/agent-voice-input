@@ -223,11 +223,6 @@ def host_platform_tag(env: Mapping[str, str] | None = None) -> str:
     return "linux" if sys.platform.startswith("linux") else sys.platform
 
 
-def supports_local_cli_refiners() -> bool:
-    """Return True on platforms supporting local CLI refiner subprocesses (native Windows planned for M3)."""
-    return sys.platform != "win32"
-
-
 def is_reparse_link(st: os.stat_result) -> bool:
     """Return True if ``st`` represents a POSIX symlink or Windows symlink/junction."""
     if stat.S_ISLNK(st.st_mode):
@@ -1937,6 +1932,14 @@ def _split_windows_path_dirs(raw_path: str) -> list[str]:
     return dirs
 
 
+def _is_windows_node_exe_file(cand: Path) -> bool:
+    try:
+        st = os.stat(cand)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
 def _find_windows_node_exe(
     dp0: Path,
     *,
@@ -1944,22 +1947,48 @@ def _find_windows_node_exe(
     which_fn: Callable[..., str | None] = shutil.which,
 ) -> str | None:
     sibling = dp0 / "node.exe"
-    if sibling.is_file() and not _is_unc_or_device_path_str(str(sibling)):
-        real_sib = os.path.realpath(str(sibling))
-        if not _is_unc_or_device_path_str(real_sib):
-            return os.path.abspath(str(sibling))
+    if not _is_unc_or_device_path_str(str(sibling)):
+        try:
+            if _is_windows_node_exe_file(sibling):
+                real_sib = os.path.realpath(str(sibling))
+                if not _is_unc_or_device_path_str(real_sib):
+                    return os.path.abspath(str(sibling))
+        except OSError as exc:
+            raise ValueError(
+                f"unable to verify Windows node.exe ({exc.strerror or type(exc).__name__})"
+            ) from None
 
+    first_os_err: OSError | None = None
     src_env = os.environ if env is None else env
     raw_path = env_lookup_ci(src_env, "PATH")
     if raw_path:
         for d in _split_windows_path_dirs(raw_path):
             cand = Path(d) / "node.exe"
-            if cand.is_file():
-                real_c = os.path.realpath(str(cand))
-                if not _is_unc_or_device_path_str(real_c):
-                    return os.path.abspath(str(cand))
+            try:
+                if _is_windows_node_exe_file(cand):
+                    real_c = os.path.realpath(str(cand))
+                    if not _is_unc_or_device_path_str(real_c):
+                        return os.path.abspath(str(cand))
+            except OSError as exc:
+                if first_os_err is None:
+                    first_os_err = exc
+                continue
         if which_fn is not shutil.which:
-            found = which_fn("node.exe", path=raw_path)
+            try:
+                found = which_fn("node.exe", path=raw_path)
+                if (
+                    found
+                    and found.lower().endswith(".exe")
+                    and not _is_unc_or_device_path_str(found)
+                    and not _is_unc_or_device_path_str(os.path.realpath(found))
+                ):
+                    return os.path.abspath(found)
+            except OSError as exc:
+                if first_os_err is None:
+                    first_os_err = exc
+    elif raw_path is None and env is None:
+        try:
+            found = which_fn("node.exe")
             if (
                 found
                 and found.lower().endswith(".exe")
@@ -1967,99 +1996,95 @@ def _find_windows_node_exe(
                 and not _is_unc_or_device_path_str(os.path.realpath(found))
             ):
                 return os.path.abspath(found)
-    elif raw_path is None and env is None:
-        found = which_fn("node.exe")
-        if (
-            found
-            and found.lower().endswith(".exe")
-            and not _is_unc_or_device_path_str(found)
-            and not _is_unc_or_device_path_str(os.path.realpath(found))
-        ):
-            return os.path.abspath(found)
+        except OSError as exc:
+            if first_os_err is None:
+                first_os_err = exc
+    if first_os_err is not None:
+        raise ValueError(
+            f"unable to verify Windows node.exe ({first_os_err.strerror or type(first_os_err).__name__})"
+        ) from None
     return None
 
 
+def _safe_windows_realpath(path: str, label: str) -> str:
+    try:
+        real = os.path.realpath(path)
+    except OSError as exc:
+        raise ValueError(
+            f"cannot resolve {label} ({exc.strerror or type(exc).__name__})"
+        ) from None
+    if not real or _is_unc_or_device_path_str(real):
+        raise ValueError(f"refusing UNC/device {label}")
+    return real
+
+
 def _verify_windows_local_cli_dir(dir_path: Path) -> str:
-    """Verify a Windows CLI parent directory is local, non-UNC, and free of reparse points."""
+    """Verify a Windows CLI parent directory resolves to an existing local non-UNC directory."""
     raw = str(dir_path).strip()
     if not raw or "\x00" in raw or "\r" in raw or "\n" in raw or _is_unc_or_device_path_str(raw):
-        raise ValueError(f"refusing unsafe Windows CLI directory: {dir_path}")
+        raise ValueError("refusing unsafe Windows CLI directory")
     abs_dir = os.path.abspath(raw)
-    if _is_unc_or_device_path_str(abs_dir):
-        raise ValueError(f"refusing UNC/device Windows CLI directory: {dir_path}")
-    target = Path(abs_dir)
-    if ".." in target.parts:
-        raise ValueError(f"refusing unsafe Windows CLI directory: {dir_path}")
-    chain: list[Path] = []
-    cur = target
-    while len(chain) < 64:
-        chain.append(cur)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    else:
-        raise ValueError(f"refusing deeply nested Windows CLI directory: {dir_path}")
-    chain.reverse()
-    for anc in chain:
-        anc_str = str(anc)
-        if _is_unc_or_device_path_str(anc_str):
-            raise ValueError(f"refusing UNC/device Windows CLI directory: {dir_path}")
-        if is_posix_system_symlink_root(anc_str):
-            continue
-        try:
-            st = os.lstat(anc)
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            raise ValueError(f"cannot stat Windows CLI directory: {exc}") from None
-        if _is_any_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f"refusing non-directory or reparse Windows CLI directory: {dir_path}")
-    real_dir = validate_local_windows_dir(abs_dir)
-    if not real_dir or _is_unc_or_device_path_str(real_dir):
-        raise ValueError(f"refusing non-local or reparse Windows CLI directory: {dir_path}")
+    if not _is_local_abs_windows_cli_path(abs_dir) or ".." in Path(abs_dir).parts:
+        raise ValueError("refusing unsafe Windows CLI directory")
+    # Single-user desktop boundary: allow local directory junctions (nvm-windows/scoop/fnm/pnpm);
+    # realpath still enforces local non-UNC containment.
+    real_dir = _safe_windows_realpath(abs_dir, "Windows CLI directory")
+    if not _is_local_abs_windows_cli_path(real_dir):
+        raise ValueError("refusing non-local Windows CLI directory")
+    try:
+        st = os.stat(real_dir)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(
+            f"cannot stat Windows CLI directory ({exc.strerror or type(exc).__name__})"
+        ) from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError("refusing non-directory Windows CLI directory")
     return real_dir
 
 
-def _verify_windows_non_reparse_entry(base_dir: Path, rel_parts: Sequence[str]) -> str:
-    """Verify ``base_dir`` and every component under ``base_dir / rel_parts`` exist and are local non-reparse."""
+def _verify_windows_npm_shim_entry(base_dir: Path, rel_parts: Sequence[str]) -> str:
+    """Verify ``base_dir / rel_parts`` resolves to a regular local file inside ``node_modules``."""
     if not rel_parts:
         raise ValueError("empty relative JS entry path")
     real_base = _verify_windows_local_cli_dir(base_dir)
     cur = base_dir
     for idx, part in enumerate(rel_parts):
         if not part or part in (".", "..") or any(ch in _WIN_SHELL_META_CHARS for ch in part):
-            raise ValueError(f"unsafe path segment in npm shim: {part!r}")
+            raise ValueError("unsafe path segment in npm shim")
         if ":" in part:
-            raise ValueError(f"drive/stream specifier forbidden in npm shim: {part!r}")
+            raise ValueError("drive/stream specifier forbidden in npm shim")
         cur = cur / part
         try:
-            st = os.lstat(cur)
+            st = os.stat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            raise ValueError("npm shim target component missing") from None
         except OSError as exc:
-            raise ValueError(f"npm shim target component missing: {cur}") from exc
-        if _is_any_reparse_point(st):
-            raise ValueError(f"refusing reparse point inside npm shim target: {cur}")
+            raise ValueError(
+                f"cannot access npm shim target ({exc.strerror or type(exc).__name__})"
+            ) from None
         is_last = idx == len(rel_parts) - 1
         if is_last:
             if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"npm shim target is not a regular file: {cur}")
+                raise ValueError("npm shim target is not a regular file")
         elif not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f"npm shim intermediate component is not a directory: {cur}")
-    # Literal containment check under <dp0>/node_modules/ and final realpath non-UNC check
+            raise ValueError("npm shim intermediate component is not a directory")
+    # Literal containment check under <dp0>/node_modules/ and resolved realpath non-UNC containment.
     nm_norm = _norm_win_path_key(str(base_dir / "node_modules"))
     target_norm = _norm_win_path_key(str(cur))
     if not (target_norm.startswith(nm_norm + "\\") or target_norm.startswith(nm_norm + "/")):
-        raise ValueError(f"npm shim target escapes node_modules: {cur}")
-    real_target = os.path.realpath(str(cur))
-    if not real_target or _is_unc_or_device_path_str(real_target):
-        raise ValueError(f"refusing UNC/device npm shim target: {cur}")
+        raise ValueError("npm shim target escapes node_modules")
+    real_target = _safe_windows_realpath(str(cur), "npm shim target")
+    if not _is_local_abs_windows_cli_path(real_target):
+        raise ValueError("refusing non-local npm shim target")
     real_nm_norm = _norm_win_path_key(os.path.join(real_base, "node_modules"))
     real_target_norm = _norm_win_path_key(real_target)
     if not (
         real_target_norm.startswith(real_nm_norm + "\\")
         or real_target_norm.startswith(real_nm_norm + "/")
     ):
-        raise ValueError(f"npm shim realpath escapes node_modules: {cur}")
+        raise ValueError("npm shim realpath escapes node_modules")
     return os.path.abspath(str(cur))
 
 
@@ -2067,11 +2092,11 @@ def _resolve_codex_fixed_package_entry(dp0: Path) -> str | None:
     """Fallback for ``codex.cmd`` via fixed sibling ``node_modules/@openai/codex/package.json``."""
     pkg_parts = ("node_modules", "@openai", "codex", "package.json")
     try:
-        pkg_json_path = _verify_windows_non_reparse_entry(dp0, pkg_parts)
+        pkg_json_path = _verify_windows_npm_shim_entry(dp0, pkg_parts)
     except ValueError:
         return None
     try:
-        st = os.lstat(pkg_json_path)
+        st = os.stat(pkg_json_path)
         if st.st_size <= 0 or st.st_size > _WIN_PKG_JSON_MAX_BYTES:
             return None
         data = json.loads(Path(pkg_json_path).read_bytes().decode("utf-8"))
@@ -2096,7 +2121,7 @@ def _resolve_codex_fixed_package_entry(dp0: Path) -> str | None:
     if Path(raw_segs[-1]).suffix.lower() not in _WIN_JS_EXTS:
         return None
     try:
-        return _verify_windows_non_reparse_entry(dp0, ("node_modules", "@openai", "codex", *raw_segs))
+        return _verify_windows_npm_shim_entry(dp0, ("node_modules", "@openai", "codex", *raw_segs))
     except ValueError:
         return None
 
@@ -2113,7 +2138,7 @@ def _unpack_windows_npm_cmd_shim(
     or unsafe wrapper.
     """
     if _is_unc_or_device_path_str(cmd_path):
-        raise ValueError(f"refusing UNC/device .cmd shim: {cmd_path}")
+        raise ValueError("refusing UNC/device .cmd shim")
     abs_cmd = os.path.abspath(cmd_path)
     dp0 = Path(os.path.dirname(abs_cmd))
     _verify_windows_local_cli_dir(dp0)
@@ -2122,18 +2147,20 @@ def _unpack_windows_npm_cmd_shim(
     except FileNotFoundError:
         raise
     except OSError as exc:
-        raise ValueError(f"cannot stat Windows .cmd shim: {exc}") from None
+        raise ValueError(
+            f"cannot stat Windows .cmd shim ({exc.strerror or type(exc).__name__})"
+        ) from None
     if _is_any_reparse_point(st) or not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"refusing non-regular or reparse .cmd shim: {cmd_path}")
-    real_cmd = os.path.realpath(abs_cmd)
-    if not real_cmd or _is_unc_or_device_path_str(real_cmd):
-        raise ValueError(f"refusing UNC/device .cmd shim target: {cmd_path}")
+        raise ValueError("refusing non-regular or reparse .cmd shim")
+    _safe_windows_realpath(abs_cmd, ".cmd shim target")
     if st.st_size <= 0 or st.st_size > _WIN_CMD_SHIM_MAX_BYTES:
         raise ValueError(f"refusing oversized or empty .cmd shim ({st.st_size} bytes)")
     try:
         raw_bytes = Path(cmd_path).read_bytes()
     except OSError as exc:
-        raise ValueError(f"cannot read .cmd shim: {exc}") from None
+        raise ValueError(
+            f"cannot read .cmd shim ({exc.strerror or type(exc).__name__})"
+        ) from None
     if len(raw_bytes) > _WIN_CMD_SHIM_MAX_BYTES or b"\x00" in raw_bytes:
         raise ValueError("refusing invalid binary .cmd shim")
     try:
@@ -2152,13 +2179,13 @@ def _unpack_windows_npm_cmd_shim(
             if not parts or parts[0].lower() != "node_modules" or any(
                 not seg or seg in (".", "..") for seg in parts
             ):
-                raise ValueError(f"refusing unsafe relative path in .cmd shim: {raw_rel!r}")
+                raise ValueError("refusing unsafe relative path in .cmd shim")
             norm_key = "/".join(parts).lower()
             norm_targets.add(norm_key)
             chosen_parts = parts
         if len(norm_targets) != 1:
             raise ValueError("refusing .cmd shim with conflicting target entries")
-        entry_js = _verify_windows_non_reparse_entry(dp0, chosen_parts)
+        entry_js = _verify_windows_npm_shim_entry(dp0, chosen_parts)
     else:
         low_text = text.lower()
         if (
@@ -2169,13 +2196,64 @@ def _unpack_windows_npm_cmd_shim(
             entry_js = _resolve_codex_fixed_package_entry(dp0)
         if entry_js is None:
             raise ValueError(
-                f"refusing non-standard Windows .cmd wrapper (BatBadBut protection): {cmd_path}"
+                "refusing non-standard Windows .cmd wrapper (BatBadBut protection)"
             )
 
     node_exe = _find_windows_node_exe(dp0, env=env, which_fn=which_fn)
     if not node_exe:
-        raise ValueError(f"Windows npm shim {cmd_path} requires node.exe (not found in dp0 or PATH)")
+        raise ValueError("Windows npm shim requires node.exe (not found in dp0 or PATH)")
     return [node_exe, entry_js]
+
+
+def _is_local_abs_windows_cli_path(raw: str) -> bool:
+    """Return True iff ``raw`` is an absolute non-UNC local path for Windows CLI execution.
+
+    On real Windows (``os.name == 'nt'``), requires a drive-letter absolute path (``C:\\...`` or
+    ``C:/...``), rejecting relative, drive-relative (``C:foo``), and root-relative (``\\foo``/``/foo``)
+    paths. On POSIX hosts with ``is_windows()`` mocked in tests, also allows single-slash POSIX
+    absolute paths (``/...``) so temp-dir fixtures remain cross-platform testable.
+    """
+    s = (raw or "").strip()
+    if not s or _is_unc_or_device_path_str(s):
+        return False
+    if len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("\\", "/"):
+        return True
+    return os.name != "nt" and s.startswith("/")
+
+
+def _probe_windows_extensionless_cli(
+    raw: str,
+    *,
+    env: Mapping[str, str] | None,
+    which_fn: Callable[..., str | None],
+) -> tuple[str, list[str]]:
+    """Probe ``raw`` + (``.exe``, ``.com``, ``.cmd``), failing closed on the first existing or inaccessible match."""
+    try:
+        os.lstat(raw)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError as exc:
+        raise ValueError(
+            f"cannot access Windows CLI path ({exc.strerror or type(exc).__name__})"
+        ) from None
+    else:
+        raise ValueError("refusing extensionless Windows CLI file (BatBadBut protection)")
+
+    for suf in (".exe", ".com", ".cmd"):
+        cand = raw + suf
+        try:
+            st = os.stat(cand)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise ValueError(
+                f"cannot access Windows CLI path ({exc.strerror or type(exc).__name__})"
+            ) from None
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Windows CLI path is not a regular executable")
+        argv = resolve_local_cli_command(cand, env=env, which_fn=which_fn, allow_js_entry=False)
+        return os.path.abspath(cand), argv
+    raise FileNotFoundError(errno.ENOENT, "local CLI executable not found", raw)
 
 
 def resolve_local_cli_command(
@@ -2188,10 +2266,11 @@ def resolve_local_cli_command(
     """Resolve a local CLI binary path into a shell-free argv prefix.
 
     - POSIX: returns ``[target]`` directly.
-    - Windows: accepts native ``.exe``/``.com`` directly, statically unpacks standard npm/pnpm/yarn
-      ``.cmd`` shims into ``[node.exe, entry.js]`` (never invoking ``cmd.exe``), optionally allows
-      explicit ``.js``/``.cjs``/``.mjs`` entries when ``allow_js_entry=True``, and fails closed on
-      arbitrary ``.cmd``/``.bat``/``.ps1``/extensionless wrappers.
+    - Windows: requires an absolute non-UNC local path, accepts native ``.exe``/``.com`` directly,
+      statically unpacks standard npm/pnpm/yarn ``.cmd`` shims into ``[node.exe, entry.js]``
+      (never invoking ``cmd.exe``), optionally allows explicit ``.js``/``.cjs``/``.mjs`` entries
+      when ``allow_js_entry=True``, and fails closed on relative paths or arbitrary
+      ``.cmd``/``.bat``/``.ps1``/extensionless wrappers.
     """
     raw = (target or "").strip()
     if not raw or "\x00" in raw:
@@ -2200,7 +2279,11 @@ def resolve_local_cli_command(
         return [raw]
 
     if _is_unc_or_device_path_str(raw) or "\r" in raw or "\n" in raw:
-        raise ValueError(f"refusing unsafe Windows CLI path: {raw}")
+        raise ValueError("refusing unsafe Windows CLI path")
+    if not _is_local_abs_windows_cli_path(raw):
+        raise ValueError(
+            "refusing non-absolute Windows CLI path (must be an absolute local path)"
+        )
 
     p = Path(raw)
     ext = p.suffix.lower()
@@ -2208,18 +2291,20 @@ def resolve_local_cli_command(
     if ext in _WIN_NATIVE_EXE_EXTS:
         abs_exe = os.path.abspath(raw)
         if _is_unc_or_device_path_str(abs_exe):
-            raise ValueError(f"refusing UNC/device executable target: {raw}")
+            raise ValueError("refusing UNC/device executable target")
         try:
             st = os.stat(raw)
         except FileNotFoundError:
             raise
         except OSError as exc:
-            raise ValueError(f"cannot access Windows CLI executable: {exc}") from None
+            raise ValueError(
+                f"cannot access Windows CLI executable ({exc.strerror or type(exc).__name__})"
+            ) from None
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Windows CLI path is not a regular executable: {raw}")
-        real = os.path.realpath(raw)
-        if _is_unc_or_device_path_str(real):
-            raise ValueError(f"refusing UNC/device executable target: {raw}")
+            raise ValueError("Windows CLI path is not a regular executable")
+        real = _safe_windows_realpath(raw, "executable target")
+        if not _is_local_abs_windows_cli_path(real):
+            raise ValueError("refusing non-local executable target")
         return [abs_exe]
 
     if ext == ".cmd":
@@ -2227,45 +2312,71 @@ def resolve_local_cli_command(
 
     if ext in _WIN_JS_EXTS:
         if not allow_js_entry:
-            raise ValueError(f"refusing direct JS entry without explicit *_BIN override: {raw}")
+            raise ValueError("refusing direct JS entry without explicit *_BIN override")
         abs_js = os.path.abspath(raw)
         if _is_unc_or_device_path_str(abs_js):
-            raise ValueError(f"refusing UNC/device JS CLI entry: {raw}")
+            raise ValueError("refusing UNC/device JS CLI entry")
         _verify_windows_local_cli_dir(Path(abs_js).parent)
         try:
             st = os.lstat(raw)
         except FileNotFoundError:
             raise
         except OSError as exc:
-            raise ValueError(f"cannot stat JS CLI entry: {exc}") from None
+            raise ValueError(
+                f"cannot stat JS CLI entry ({exc.strerror or type(exc).__name__})"
+            ) from None
         if _is_any_reparse_point(st) or not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"refusing non-regular or reparse JS CLI entry: {raw}")
-        real_js = os.path.realpath(abs_js)
-        if not real_js or _is_unc_or_device_path_str(real_js):
-            raise ValueError(f"refusing UNC/device JS CLI entry: {raw}")
+            raise ValueError("refusing non-regular or reparse JS CLI entry")
+        real_js = _safe_windows_realpath(abs_js, "JS CLI entry")
+        if not _is_local_abs_windows_cli_path(real_js):
+            raise ValueError("refusing non-local JS CLI entry")
         node_exe = _find_windows_node_exe(Path(abs_js).parent, env=env, which_fn=which_fn)
         if not node_exe:
-            raise ValueError(f"JS CLI entry {raw} requires node.exe (not found in directory or PATH)")
+            raise ValueError("JS CLI entry requires node.exe (not found in directory or PATH)")
         return [node_exe, abs_js]
 
     if ext == "":
-        try:
-            os.lstat(raw)
-        except FileNotFoundError:
-            for suf in (".exe", ".com"):
-                cand = raw + suf
-                if os.path.isfile(cand):
-                    return resolve_local_cli_command(
-                        cand, env=env, which_fn=which_fn, allow_js_entry=allow_js_entry
-                    )
-            raise FileNotFoundError(errno.ENOENT, "local CLI executable not found", raw) from None
-        raise ValueError(
-            f"refusing extensionless Windows CLI file (BatBadBut protection): {raw}"
-        )
+        _, argv = _probe_windows_extensionless_cli(raw, env=env, which_fn=which_fn)
+        return argv
 
     raise ValueError(
-        f"refusing unsupported Windows CLI wrapper {ext!r} (BatBadBut protection): {raw}"
+        "refusing unsupported Windows CLI wrapper extension (BatBadBut protection)"
     )
+
+
+def inspect_local_cli_candidate(
+    path: PathLike,
+    *,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[..., str | None] = shutil.which,
+    allow_js_entry: bool = False,
+) -> tuple[str | None, str | None]:
+    """Inspect an auto-discovered local CLI candidate, returning ``(resolved_path, broken_reason)``.
+
+    Missing candidates and inaccessible unrelated PATH directories return ``(None, None)``.
+    Existing Windows candidates that fail safety or npm shim verification return ``(None, reason)``
+    without echoing raw paths so callers can fail closed when no valid installation is found.
+    """
+    raw = os.fspath(path)
+    if not raw:
+        return None, None
+    if not is_windows():
+        if os.path.isfile(raw) and os.access(raw, os.X_OK):
+            return os.path.abspath(raw), None
+        return None, None
+    try:
+        os.lstat(raw)
+    except (OSError, ValueError):
+        return None, None
+    try:
+        resolve_local_cli_command(
+            raw, env=env, which_fn=which_fn, allow_js_entry=allow_js_entry
+        )
+        return os.path.abspath(raw), None
+    except ValueError as exc:
+        return None, str(exc)
+    except OSError as exc:
+        return None, f"cannot access Windows CLI path ({exc.strerror or type(exc).__name__})"
 
 
 def is_launchable_local_cli(
@@ -2299,26 +2410,55 @@ def expand_explicit_local_cli_path(
     eff_home: str,
     expand_fn: Callable[..., Path],
 ) -> tuple[Path | None, str | None]:
-    """Expand explicit ``*_BIN`` honoring Windows fail-closed tilde and hermetic isolation.
+    """Expand explicit ``*_BIN`` honoring Windows fail-closed tilde, absolute-path, and hermetic checks.
 
     Returns ``(expanded_path, explicit_error)``:
     - ``(Path, None)``: ready for ``inspect_explicit_local_cli_bin``.
-    - ``(None, error)``: Windows fail-closed rejection (unexpandable tilde / missing isolated home).
+    - ``(None, error)``: Windows fail-closed rejection (unsafe/relative/unexpandable path).
     - ``(None, None)``: POSIX explicit unexpandable tilde (legacy missing_cli behavior).
     """
-    if raw_bin.startswith("~"):
-        if is_windows() and _is_other_user_tilde_str(raw_bin):
-            return None, f"refusing unexpandable Windows CLI path: {raw_bin}"
-        if explicit and (not eff_home or _is_other_user_tilde_str(raw_bin)):
+    raw_stripped = (raw_bin or "").strip()
+    if is_windows():
+        if (
+            not raw_stripped
+            or "\x00" in raw_stripped
+            or "\r" in raw_stripped
+            or "\n" in raw_stripped
+            or _is_unc_or_device_path_str(raw_stripped)
+        ):
+            return None, "refusing unsafe Windows CLI path"
+    if raw_stripped.startswith("~"):
+        if is_windows() and _is_other_user_tilde_str(raw_stripped):
+            return None, "refusing unexpandable Windows CLI path"
+        if explicit and (not eff_home or _is_other_user_tilde_str(raw_stripped)):
             if is_windows():
                 return (
                     None,
-                    f"refusing unexpandable Windows CLI path without isolated home: {raw_bin}",
+                    "refusing unexpandable Windows CLI path without isolated home",
                 )
             return None, None
         if hermetic and eff_home:
-            return expand_fn(raw_bin, home_dir=eff_home), None
-    return expand_fn(raw_bin, env=env), None
+            expanded = expand_fn(raw_stripped, home_dir=eff_home)
+        else:
+            expanded = expand_fn(raw_stripped, env=env)
+    else:
+        expanded = expand_fn(raw_stripped, env=env)
+    if is_windows():
+        exp_str = str(expanded).strip()
+        if (
+            not exp_str
+            or "\x00" in exp_str
+            or "\r" in exp_str
+            or "\n" in exp_str
+            or _is_unc_or_device_path_str(exp_str)
+        ):
+            return None, "refusing unsafe Windows CLI path"
+        if not _is_local_abs_windows_cli_path(exp_str):
+            return (
+                None,
+                "refusing non-absolute Windows CLI path (must be an absolute local path)",
+            )
+    return expanded, None
 
 
 def inspect_explicit_local_cli_bin(
@@ -2329,40 +2469,46 @@ def inspect_explicit_local_cli_bin(
 ) -> tuple[str | None, str | None]:
     """Validate an explicit ``*_BIN`` path, returning ``(resolved_path, unsafe_error)``.
 
-    - POSIX: returns ``(abspath, None)`` when executable, else ``(None, None)`` (preserving fallback).
-    - Windows: rejects literal UNC/device paths purely by string before touching the filesystem,
-      returns ``(abspath, None)`` for safe ``.exe``/``.com``/``.cmd``/``.js`` targets,
-      ``(None, None)`` only when the target does not exist, and ``(None, error_reason)`` when an
-      explicit path fails safety/unpacking validation (callers MUST fail closed without falling back).
+    - POSIX: uses ``os.stat`` so missing paths return ``(None, None)`` (preserving fallback),
+      non-missing ``OSError`` (e.g. ``PermissionError``) fails closed with ``(None, error)``,
+      and regular executable files return ``(abspath, None)``.
+    - Windows: rejects literal UNC/device and non-absolute paths purely by string before touching the
+      filesystem, returns ``(abspath, None)`` for safe ``.exe``/``.com``/``.cmd``/``.js`` targets,
+      ``(None, None)`` only when an absolute local target does not exist, and ``(None, error_reason)``
+      when an explicit path fails safety/unpacking validation (callers MUST fail closed without falling back).
     """
     raw = str(bin_path)
     if not is_windows():
-        if bin_path.is_file() and os.access(raw, os.X_OK):
+        try:
+            st = os.stat(raw)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, None
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+            return None, f"cannot access local CLI path ({detail})"
+        if stat.S_ISREG(st.st_mode) and os.access(raw, os.X_OK):
             return os.path.abspath(raw), None
         return None, None
 
     stripped = raw.strip()
     if not stripped or "\x00" in stripped or "\r" in stripped or "\n" in stripped or _is_unc_or_device_path_str(stripped):
-        return None, f"refusing unsafe Windows CLI path: {stripped}"
+        return None, "refusing unsafe Windows CLI path"
+    if not _is_local_abs_windows_cli_path(stripped):
+        return (
+            None,
+            "refusing non-absolute Windows CLI path (must be an absolute local path)",
+        )
 
     if not bin_path.suffix:
         try:
-            os.lstat(stripped)
+            resolved_cand, _ = _probe_windows_extensionless_cli(
+                stripped, env=env, which_fn=which_fn
+            )
+            return resolved_cand, None
         except FileNotFoundError:
-            first_err: str | None = None
-            for suf in (".exe", ".com", ".cmd"):
-                cand = stripped + suf
-                try:
-                    resolve_local_cli_command(cand, env=env, which_fn=which_fn, allow_js_entry=False)
-                    return os.path.abspath(cand), None
-                except FileNotFoundError:
-                    continue
-                except ValueError as exc:
-                    if first_err is None:
-                        first_err = str(exc)
-            return None, first_err
-        except OSError as exc:
-            return None, f"cannot access Windows CLI path: {exc}"
+            return None, None
+        except ValueError as exc:
+            return None, str(exc)
 
     try:
         resolve_local_cli_command(stripped, env=env, which_fn=which_fn, allow_js_entry=True)
@@ -2371,17 +2517,8 @@ def inspect_explicit_local_cli_bin(
         return None, None
     except ValueError as exc:
         return None, str(exc)
-
-
-def resolve_explicit_local_cli_bin(
-    bin_path: Path,
-    *,
-    env: Mapping[str, str] | None = None,
-    which_fn: Callable[..., str | None] = shutil.which,
-) -> str | None:
-    """Validate an explicit ``*_BIN`` path (POSIX X_OK; Windows safe .exe/.com/.cmd/.js)."""
-    resolved, _err = inspect_explicit_local_cli_bin(bin_path, env=env, which_fn=which_fn)
-    return resolved
+    except OSError as exc:
+        return None, f"cannot access Windows CLI path ({exc.strerror or type(exc).__name__})"
 
 
 def _host_windows_cli_install_dir_keys(
@@ -2411,6 +2548,52 @@ def _host_windows_cli_install_dir_keys(
     return keys
 
 
+def inspect_local_cli_in_path(
+    name: str,
+    *,
+    raw_path: str | None,
+    hermetic: bool,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[..., str | None] = shutil.which,
+) -> tuple[str | None, str | None]:
+    """Find ``name`` in ``PATH``, returning ``(resolved_path, first_broken_reason)``."""
+    if not is_windows():
+        if raw_path is not None:
+            found = which_fn(name, path=raw_path) if raw_path else None
+        elif not hermetic:
+            found = which_fn(name)
+        else:
+            found = None
+        return (os.path.abspath(found), None) if found else (None, None)
+
+    if raw_path is not None:
+        search_path = raw_path
+    elif not hermetic:
+        search_path = env_lookup_ci(os.environ, "PATH") or ""
+    else:
+        search_path = ""
+    if not search_path:
+        return None, None
+
+    dirs = _split_windows_path_dirs(search_path)
+    if hermetic:
+        excluded_dirs = _host_windows_cli_install_dir_keys()
+        if excluded_dirs:
+            dirs = [d for d in dirs if _norm_win_path_key(d) not in excluded_dirs]
+    first_err: str | None = None
+    for ext in (".exe", ".com", ".cmd"):
+        for d in dirs:
+            cand = Path(d) / f"{name}{ext}"
+            resolved, err = inspect_local_cli_candidate(
+                cand, env=env, which_fn=which_fn, allow_js_entry=False
+            )
+            if resolved:
+                return resolved, None
+            if err and first_err is None:
+                first_err = err
+    return None, first_err
+
+
 def find_local_cli_in_path(
     name: str,
     *,
@@ -2420,39 +2603,9 @@ def find_local_cli_in_path(
     which_fn: Callable[..., str | None] = shutil.which,
 ) -> str | None:
     """Find ``name`` in ``PATH`` (POSIX ``which``; Windows native ``.exe``/``.com`` first, then safe ``.cmd``)."""
-    if not is_windows():
-        if raw_path is not None:
-            found = which_fn(name, path=raw_path) if raw_path else None
-        elif not hermetic:
-            found = which_fn(name)
-        else:
-            found = None
-        return os.path.abspath(found) if found else None
-
-    if raw_path is not None:
-        search_path = raw_path
-    elif not hermetic:
-        search_path = env_lookup_ci(os.environ, "PATH") or ""
-    else:
-        search_path = ""
-    if not search_path:
-        return None
-
-    dirs = _split_windows_path_dirs(search_path)
-    if hermetic:
-        excluded_dirs = _host_windows_cli_install_dir_keys()
-        if excluded_dirs:
-            dirs = [d for d in dirs if _norm_win_path_key(d) not in excluded_dirs]
-    for ext in (".exe", ".com"):
-        for d in dirs:
-            cand = Path(d) / f"{name}{ext}"
-            if is_launchable_local_cli(cand, env=env, which_fn=which_fn, allow_js_entry=False):
-                return os.path.abspath(str(cand))
-    for d in dirs:
-        cand = Path(d) / f"{name}.cmd"
-        if is_launchable_local_cli(cand, env=env, which_fn=which_fn, allow_js_entry=False):
-            return os.path.abspath(str(cand))
-    return None
+    return inspect_local_cli_in_path(
+        name, raw_path=raw_path, hermetic=hermetic, env=env, which_fn=which_fn
+    )[0]
 
 
 def local_cli_fallback_candidates(
@@ -3580,6 +3733,8 @@ __all__ = [
     "hidden_subprocess_kwargs",
     "host_platform_tag",
     "inspect_explicit_local_cli_bin",
+    "inspect_local_cli_candidate",
+    "inspect_local_cli_in_path",
     "is_hermetic_env",
     "is_launchable_local_cli",
     "is_owned_by_current_user",
@@ -3598,13 +3753,11 @@ __all__ = [
     "read_windows_process_cmdlines",
     "resolve_detached_python_executable",
     "resolve_env_home",
-    "resolve_explicit_local_cli_bin",
     "resolve_isolated_home",
     "resolve_local_cli_command",
     "spawn_detached_daemon",
     "spawn_process_tree",
     "stop_ipc_failed_grace_wait_sec",
-    "supports_local_cli_refiners",
     "terminate_process",
     "termination_signal_label",
     "try_read_native_process_cmdline",

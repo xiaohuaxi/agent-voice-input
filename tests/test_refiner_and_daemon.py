@@ -13384,7 +13384,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             )
             daemon_agy._make_probe_tracker = lambda _t=tr_agy: (_t, False)  # type: ignore[method-assign]
             try:
-                with mock.patch("agent_voice_input.refiner_agy.find_agy_bin", return_value="/usr/bin/agy"):
+                with mock.patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=("/usr/bin/agy", None)):
                     resp_agy = daemon_agy.handle_control(
                         {
                             "cmd": "selftest_wav",
