@@ -182,11 +182,15 @@ class PersonalHotwordsPathAndParserTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected ValueError for alias {bad_al!r}"):
                 validate_hotword_alias(bad_al)  # type: ignore[arg-type]
 
-        # validate_hotword_aliases splitting, dedupe, 2-char non-blocking warning, >5 & conflict checks
+        # validate_hotword_aliases splitting, dedupe, 2-char ASCII non-blocking warning (2-char CJK passes clean), >5 & conflict checks
         clean, warns = validate_hotword_aliases("Harness", ["哈尼, 哈尼斯，哈尼"])
         self.assertEqual(clean, ("哈尼", "哈尼斯"))
-        self.assertEqual(len(warns), 1)
-        self.assertIn("哈尼", warns[0])
+        self.assertEqual(warns, ())
+
+        clean_ascii, warns_ascii = validate_hotword_aliases("Harness", ["hn, 哈尼斯"])
+        self.assertEqual(clean_ascii, ("hn", "哈尼斯"))
+        self.assertEqual(len(warns_ascii), 1)
+        self.assertIn("hn", warns_ascii[0])
 
         for bad_batch in (
             [123],  # type: ignore[list-item]
@@ -656,12 +660,16 @@ class ReadEditSeparationLockAndSymlinkTests(unittest.TestCase):
             # Re-adding existing plain term without pin is no-op
             self.assertFalse(add_hotword(p, "BrandNew").changed)
 
-            # New aliased term append
+            # New aliased term append (2-char CJK passes clean; 2-char ASCII warns)
             r_new_al = add_hotword(p, "Ghostty", aliases=["高斯"], pin=True)
             self.assertTrue(r_new_al.changed)
             self.assertEqual(r_new_al.added, ("Ghostty",))
             self.assertEqual(r_new_al.pinned, ("Ghostty",))
-            self.assertEqual(len(r_new_al.warnings), 1)  # 2-char alias warning
+            self.assertEqual(r_new_al.warnings, ())
+
+            r_ascii_al = add_hotword(p, "Ghostty", aliases=["gt"])
+            self.assertTrue(r_ascii_al.changed)
+            self.assertEqual(len(r_ascii_al.warnings), 1)  # 2-char pure-ASCII alias warning
 
             # Remove deletes ALL duplicate CI lines ('PlainOne' and 'plainone') and escaped '!\!important'
             rm = remove_hotwords(p, ["PLAINONE", "!important", "NotHere"])

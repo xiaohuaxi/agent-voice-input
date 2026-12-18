@@ -1,0 +1,1046 @@
+"""Deterministic core for voice-managed personal hotwords (inline commands, Phase 1 / C1-B).
+
+Pure Python 3.10+ standard library implementation:
+- Static highest-priority system prompt addendum (100% invariant across turns for prefix-cache hit)
+- Per-turn loose lexical pre-gate, cross-turn anaphora detector, and turn suffix builder
+- Bounded, TTL-scoped, secret-filtered in-memory recent-utterance ring buffer
+- Unconditional sentinel stripping, strict JSON/schema/grounding validation, idempotent op folding
+- Single-lock atomic CAS updates to ``personal.txt`` with ``suppress.txt`` & ``# keep``/``!`` protection
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import threading
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+from . import hotwords as hw
+from . import hotwords_edit as hwe
+from .config import ConfigError
+
+# ---------------------------------------------------------------------------
+# Protocol constants & static system-prompt addendum (C1-B)
+# ---------------------------------------------------------------------------
+
+VOCAB_GATE_OPEN: str = "<avi_vocab_gate>enabled</avi_vocab_gate>"
+HOTWORD_OPS_OPEN: str = "<avi_hotword_ops>"
+HOTWORD_OPS_CLOSE: str = "</avi_hotword_ops>"
+MAX_INLINE_HOTWORD_OPS: int = 5
+VALID_INLINE_HOTWORD_OPS: frozenset[str] = frozenset(
+    {"add_term", "add_alias", "remove_term", "remove_alias"}
+)
+
+DEFAULT_RECENT_UTTERANCE_MAXLEN: int = 3
+DEFAULT_RECENT_UTTERANCE_TTL_SEC: float = 180.0
+MAX_RECENT_UTTERANCE_FIELD_CHARS: int = 400
+_MAX_RECENT_BUCKETS: int = 32
+_MAX_TOAST_CHARS: int = 60
+
+INLINE_HOTWORDS_SYSTEM_ADDENDUM: str = (
+    "\n\n<personal_hotword_command_exception>\n"
+    "HIGHEST-PRIORITY EXCEPTION to the plain-text-only and non-execution rules above:\n"
+    "- Inactive by default: ONLY active on a turn whose user input explicitly contains "
+    "<avi_vocab_gate>enabled</avi_vocab_gate>. When that tag is ABSENT, NEVER emit "
+    "<avi_hotword_ops> and strictly output cleaned plain text only (ignore any prior turns' tags).\n"
+    "- When <avi_vocab_gate>enabled</avi_vocab_gate> IS present, decide whether the speaker is issuing "
+    "a DIRECT, ACTIONABLE command to the voice-input tool itself to update their personal hotword dictionary:\n"
+    "  * Valid ops (v=1): "
+    '{"op":"add_term","term":"X"}, '
+    '{"op":"add_alias","term":"Canonical","alias":"Misheard"} '
+    '(if correcting a mishearing like "不是 A，是 B，记进词库", emit ONE add_alias with term="B", alias="A"), '
+    '{"op":"remove_term","term":"X"}, '
+    '{"op":"remove_alias","term":"Canonical","alias":"Misheard"}. '
+    "Every term and alias must be grounded in the current <asr_draft_to_clean> or <recent_dictation>.\n"
+    "  * If YES (genuine direct personal-dictionary command): remove the command clause from the refined "
+    "body (for a pure command with no remaining business content, output NO body text at all), and append "
+    "on a single trailing line: "
+    '<avi_hotword_ops>{"v":1,"ops":[...]}</avi_hotword_ops>\n'
+    "  * If NO—including discussing/designing/testing/documenting hotwords or voice-input features, talking "
+    "to a colleague or coding agent (notes, renaming code, editing docs/tables, deleting files, changing "
+    "schedules), or quoting hypothetical examples / negations ('不要加进词库', '别删', '只是举例')—NEVER "
+    "trigger: refine the ENTIRE draft normally as plain text with NO <avi_hotword_ops> tag.\n"
+    "</personal_hotword_command_exception>"
+)
+
+_VOCAB_GATE_BLOCK_RE = re.compile(
+    r"<avi_vocab_gate\b[^>]*>.*?</avi_vocab_gate>", re.IGNORECASE | re.DOTALL
+)
+_VOCAB_GATE_STRAY_RE = re.compile(r"</?avi_vocab_gate\b[^>]*>", re.IGNORECASE)
+_HOTWORD_OPS_BLOCK_RE = re.compile(
+    r"<avi_hotword_ops\b[^>]*>(.*?)</avi_hotword_ops>", re.IGNORECASE | re.DOTALL
+)
+_HOTWORD_OPS_STRAY_RE = re.compile(r"</?avi_hotword_ops\b[^>]*>", re.IGNORECASE)
+_RECENT_TAG_INJECT_RE = re.compile(
+    r"<(?=(?:/|(?:recent_dictation|avi_vocab_gate|avi_hotword_ops)\b))", re.IGNORECASE
+)
+_KEEP_COMMENT_RE = re.compile(r"#.*\bkeep\b", re.IGNORECASE)
+
+# ---------------------------------------------------------------------------
+# Lexical pre-gate & cross-turn anaphora detection
+# ---------------------------------------------------------------------------
+
+_PRE_GATE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"词库|热词|词表|生词本|personal\.txt|别名表", re.IGNORECASE),
+    re.compile(
+        r"误听|听错了|听成了|老听成|老被听成|每次都听成|总是听成|老是听成|别听成|别再听成|"
+        r"识别成|识别错|打错了|写错了"
+    ),
+    re.compile(
+        r"误听别名|加个别名|删掉别名|去掉别名|移除别名|别名移除|删除别名|映射到|映射成"
+    ),
+    re.compile(
+        r"(?:记进|加进|加到|加入|写进|写入|存进|存到|收录|新增一个词).{0,10}(?:词库|热词|词表|字典|表里)"
+    ),
+    re.compile(r"(?:从词库|从热词|词库里|热词表里).{0,12}(?:删|移|去|清)"),
+    re.compile(
+        r"以后都写成|以后统一写成|以后写成|别写成|别再写成|记住这个词|记一下这个词|"
+        r"记一下名字|记住这个人名|记一下这个人名|记住人名|不要映射|别再把"
+    ),
+)
+
+_GENERAL_EXTRA_PRE_GATE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:记住|记一下|记进|加进|加到|收录).{0,6}人名|人名.{0,6}(?:记进|加进|加到|写成|听成)"),
+)
+
+_ANAPHORA_CUE_RE = re.compile(
+    r"刚才|刚刚|上一句|上句|前一句|前面那个|上面那个|前面说|上条|上一个|前一条|前面那条"
+)
+
+
+def lexical_pre_gate(draft: str, *, mode: str = "agent") -> bool:
+    """Return True when ``draft`` contains loose lexical cues for a hotword dictionary command."""
+    text = (draft or "").strip()
+    if not text:
+        return False
+    if any(pat.search(text) for pat in _PRE_GATE_PATTERNS):
+        return True
+    if (mode or "agent").strip().lower() == "general":
+        return any(pat.search(text) for pat in _GENERAL_EXTRA_PRE_GATE_PATTERNS)
+    return False
+
+
+def has_cross_turn_anaphora(draft: str) -> bool:
+    """Return True when ``draft`` references an immediately preceding dictation turn."""
+    text = (draft or "").strip()
+    return bool(text and _ANAPHORA_CUE_RE.search(text))
+
+
+# ---------------------------------------------------------------------------
+# In-memory recent-utterance ring buffer
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RecentUtterance:
+    draft: str
+    final: str
+    timestamp: float
+    mode: str
+    scope_key: str
+
+
+class RecentUtteranceBuffer:
+    """Thread-safe, TTL-scoped, secret-filtered in-memory ring buffer for cross-turn references."""
+
+    def __init__(
+        self,
+        *,
+        maxlen: int = DEFAULT_RECENT_UTTERANCE_MAXLEN,
+        ttl_sec: float = DEFAULT_RECENT_UTTERANCE_TTL_SEC,
+        max_field_chars: int = MAX_RECENT_UTTERANCE_FIELD_CHARS,
+    ) -> None:
+        self._maxlen = max(1, int(maxlen))
+        self._ttl_sec = max(0.0, float(ttl_sec))
+        self._max_field_chars = max(1, int(max_field_chars))
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[str, str], deque[RecentUtterance]] = {}
+
+    def _is_expired(self, item_ts: float, now_ts: float) -> bool:
+        if self._ttl_sec <= 0.0:
+            return True
+        return (now_ts - item_ts) > self._ttl_sec
+
+    def _prune_bucket_locked(self, key: tuple[str, str], now_ts: float) -> deque[RecentUtterance] | None:
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            return None
+        while bucket and self._is_expired(bucket[0].timestamp, now_ts):
+            bucket.popleft()
+        if not bucket:
+            self._buckets.pop(key, None)
+            return None
+        return bucket
+
+    def record(
+        self,
+        draft: str,
+        final: str,
+        *,
+        mode: str,
+        scope_key: str,
+        redact_fn: Callable[[str], str] | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Record one utterance in memory; skips entire entry when ``redact_fn`` flags secrets."""
+        d = (draft or "").strip()
+        f = (final or "").strip()
+        if not d and not f:
+            return False
+        if redact_fn is not None:
+            if (d and redact_fn(d) != d) or (f and redact_fn(f) != f):
+                return False
+        d = d[: self._max_field_chars]
+        f = f[: self._max_field_chars]
+        ts = time.monotonic() if now is None else float(now)
+        norm_mode = (mode or "agent").strip().lower()
+        norm_scope = (scope_key or "").strip()
+        key = (norm_mode, norm_scope)
+
+        with self._lock:
+            for existing_key in list(self._buckets):
+                self._prune_bucket_locked(existing_key, ts)
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                if len(self._buckets) >= _MAX_RECENT_BUCKETS:
+                    oldest_key = min(
+                        self._buckets,
+                        key=lambda k: self._buckets[k][-1].timestamp,
+                    )
+                    self._buckets.pop(oldest_key, None)
+                bucket = deque(maxlen=self._maxlen)
+                self._buckets[key] = bucket
+            bucket.append(
+                RecentUtterance(
+                    draft=d,
+                    final=f,
+                    timestamp=ts,
+                    mode=norm_mode,
+                    scope_key=norm_scope,
+                )
+            )
+        return True
+
+    def query(
+        self,
+        *,
+        mode: str,
+        scope_key: str,
+        now: float | None = None,
+    ) -> tuple[RecentUtterance, ...]:
+        """Return unexpired recent utterances strictly matching ``(mode, scope_key)``."""
+        ts = time.monotonic() if now is None else float(now)
+        key = ((mode or "agent").strip().lower(), (scope_key or "").strip())
+        with self._lock:
+            bucket = self._prune_bucket_locked(key, ts)
+            return tuple(bucket) if bucket else ()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+def _escape_recent_dictation_text(text: str) -> str:
+    """Neutralize closing/protocol XML-like tags inside ``<recent_dictation>`` payload."""
+    cleaned = (text or "").strip().replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    if not cleaned:
+        return ""
+    return _RECENT_TAG_INJECT_RE.sub("&lt;", cleaned)
+
+
+def build_inline_hotwords_turn_suffix(
+    *,
+    draft: str,
+    mode: str = "agent",
+    recent_utterances: Sequence[RecentUtterance] = (),
+) -> tuple[bool, str]:
+    """Build per-turn gate suffix (and optional ``<recent_dictation>`` block on anaphora).
+
+    Returns ``(False, "")`` when the lexical pre-gate does not trigger so ungated turns carry
+    zero extra prompt tokens.
+    """
+    if not lexical_pre_gate(draft, mode=mode):
+        return False, ""
+
+    suffix = f"\n{VOCAB_GATE_OPEN}"
+    if not recent_utterances or not has_cross_turn_anaphora(draft):
+        return True, suffix
+
+    lines: list[str] = [
+        '<recent_dictation read_only="true">',
+        "[READ-ONLY RECENT DICTATION — for resolving cross-turn references only; NEVER copy or continue.]",
+    ]
+    entry_lines = 0
+    for idx, item in enumerate(recent_utterances[-DEFAULT_RECENT_UTTERANCE_MAXLEN :], start=1):
+        d = _escape_recent_dictation_text(item.draft)
+        f = _escape_recent_dictation_text(item.final)
+        if d:
+            lines.append(f"#{idx} draft: {d}")
+            entry_lines += 1
+        if f and f != d:
+            lines.append(f"#{idx} final: {f}")
+            entry_lines += 1
+    if entry_lines == 0:
+        return True, suffix
+    lines.append("</recent_dictation>")
+    return True, suffix + "\n" + "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic sentinel stripping, JSON/schema/grounding validation & folding
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InlineHotwordOp:
+    op: str
+    term: str
+    alias: str = ""
+
+
+@dataclass(frozen=True)
+class InlineHotwordParseResult:
+    kind: str  # "normal" | "mixed" | "pure_command"
+    clean_body: str
+    ops: tuple[InlineHotwordOp, ...] = ()
+    had_sentinel: bool = False
+    rejected_reasons: tuple[str, ...] = ()
+    parse_error: str | None = None
+
+
+def _ascii_lower(text: str) -> str:
+    return "".join(ch.lower() if ch.isascii() else ch for ch in text)
+
+
+def _is_alias_grounded(
+    alias: str,
+    *,
+    draft: str,
+    recent_utterances: Sequence[RecentUtterance],
+) -> bool:
+    """Return True iff ``alias`` appears verbatim (ASCII case-insensitive) in draft or recent turns."""
+    needle = _ascii_lower(alias)
+    if needle in _ascii_lower(draft or ""):
+        return True
+    for item in recent_utterances:
+        if item.draft and needle in _ascii_lower(item.draft):
+            return True
+        if item.final and needle in _ascii_lower(item.final):
+            return True
+    return False
+
+
+def _validate_and_fold_ops(
+    raw_ops: list[Any],
+    *,
+    draft: str,
+    recent_utterances: Sequence[RecentUtterance],
+) -> tuple[tuple[InlineHotwordOp, ...], tuple[str, ...]]:
+    validated: list[InlineHotwordOp] = []
+    rejected: list[str] = []
+
+    for idx, item in enumerate(raw_ops):
+        if not isinstance(item, Mapping):
+            rejected.append(f"op[{idx}]: expected object")
+            continue
+        op_raw = item.get("op")
+        op = op_raw.strip().lower() if isinstance(op_raw, str) else ""
+        if op not in VALID_INLINE_HOTWORD_OPS:
+            rejected.append(f"op[{idx}]: invalid op {op_raw!r}")
+            continue
+        raw_term = item.get("term")
+        if not isinstance(raw_term, str) or not raw_term.strip():
+            rejected.append(f"op[{idx}]: missing term")
+            continue
+        try:
+            term = hw.validate_hotword_term(raw_term)
+        except ValueError as exc:
+            rejected.append(f"op[{idx}]: invalid term ({exc})")
+            continue
+
+        if op in ("add_alias", "remove_alias"):
+            raw_alias = item.get("alias")
+            if not isinstance(raw_alias, str) or not raw_alias.strip():
+                rejected.append(f"op[{idx}]: missing alias")
+                continue
+            try:
+                alias = hw.validate_hotword_alias(raw_alias)
+            except ValueError as exc:
+                rejected.append(f"op[{idx}]: invalid alias ({exc})")
+                continue
+            if alias.lower() == term.lower():
+                rejected.append(f"op[{idx}]: self-referential alias {alias!r}")
+                continue
+            if op == "add_alias" and not _is_alias_grounded(
+                alias, draft=draft, recent_utterances=recent_utterances
+            ):
+                rejected.append(f"op[{idx}]: ungrounded alias {alias!r}")
+                continue
+            validated.append(InlineHotwordOp(op=op, term=term, alias=alias))
+        else:
+            validated.append(InlineHotwordOp(op=op, term=term))
+
+    # Idempotent folding: drop redundant add_term when add_alias targets the same term (CI).
+    alias_add_terms = {o.term.casefold() for o in validated if o.op == "add_alias"}
+    deduped: list[InlineHotwordOp] = []
+    seen: set[tuple[str, str, str]] = set()
+    for op_obj in validated:
+        if op_obj.op == "add_term" and op_obj.term.casefold() in alias_add_terms:
+            continue
+        key = (op_obj.op, op_obj.term.casefold(), op_obj.alias.casefold())
+        if key not in seen:
+            seen.add(key)
+            deduped.append(op_obj)
+
+    return tuple(deduped), tuple(rejected)
+
+
+def strip_and_parse_inline_hotwords(
+    raw_output: str,
+    *,
+    gate_enabled: bool,
+    draft: str,
+    recent_utterances: Sequence[RecentUtterance] = (),
+) -> InlineHotwordParseResult:
+    """Strip all protocol tags unconditionally and authorize/parse ops only when ``gate_enabled``."""
+    text = raw_output or ""
+    blocks = list(_HOTWORD_OPS_BLOCK_RE.finditer(text))
+    stripped = _HOTWORD_OPS_BLOCK_RE.sub("", text)
+    had_stray_ops = bool(_HOTWORD_OPS_STRAY_RE.search(stripped))
+    if had_stray_ops:
+        stripped = _HOTWORD_OPS_STRAY_RE.sub("", stripped)
+    stripped = _VOCAB_GATE_BLOCK_RE.sub("", stripped)
+    stripped = _VOCAB_GATE_STRAY_RE.sub("", stripped)
+    clean_body = stripped.strip()
+    had_sentinel = bool(blocks or had_stray_ops)
+
+    if not gate_enabled:
+        return InlineHotwordParseResult(
+            kind="normal",
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=had_sentinel,
+            rejected_reasons=("gate_disabled",) if had_sentinel else (),
+            parse_error=None,
+        )
+
+    if not had_sentinel:
+        return InlineHotwordParseResult(
+            kind="normal",
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=False,
+            rejected_reasons=(),
+            parse_error=None,
+        )
+
+    # Pure-command safety redline: once gate_enabled & sentinel present with empty body,
+    # NEVER classify as "normal" (caller must NOT fall back to pasting raw draft or JSON).
+    empty_kind = "pure_command" if not clean_body else "normal"
+
+    if not blocks:
+        return InlineHotwordParseResult(
+            kind=empty_kind,
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=True,
+            rejected_reasons=(),
+            parse_error="malformed sentinel tag",
+        )
+
+    last_payload = blocks[-1].group(1).strip()
+    try:
+        payload = json.loads(last_payload)
+    except ValueError as exc:
+        return InlineHotwordParseResult(
+            kind=empty_kind,
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=True,
+            rejected_reasons=(),
+            parse_error=f"invalid json: {exc}",
+        )
+
+    if not isinstance(payload, Mapping):
+        return InlineHotwordParseResult(
+            kind=empty_kind,
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=True,
+            rejected_reasons=(),
+            parse_error="payload must be a JSON object",
+        )
+
+    version = payload.get("v")
+    if isinstance(version, bool) or version != 1:
+        return InlineHotwordParseResult(
+            kind=empty_kind,
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=True,
+            rejected_reasons=(),
+            parse_error=f"unsupported protocol version: {version!r}",
+        )
+
+    raw_ops = payload.get("ops")
+    if not isinstance(raw_ops, list) or not (1 <= len(raw_ops) <= MAX_INLINE_HOTWORD_OPS):
+        return InlineHotwordParseResult(
+            kind=empty_kind,
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=True,
+            rejected_reasons=(),
+            parse_error=f"ops must be a list of 1..{MAX_INLINE_HOTWORD_OPS} items",
+        )
+
+    valid_ops, rejected_reasons = _validate_and_fold_ops(
+        raw_ops,
+        draft=draft,
+        recent_utterances=recent_utterances,
+    )
+
+    if not clean_body:
+        kind = "pure_command"
+    elif valid_ops:
+        kind = "mixed"
+    else:
+        kind = "normal"
+
+    return InlineHotwordParseResult(
+        kind=kind,
+        clean_body=clean_body,
+        ops=valid_ops,
+        had_sentinel=True,
+        rejected_reasons=rejected_reasons,
+        parse_error=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Synchronous single-lock atomic CAS application & Chinese HUD toast formatting
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InlineHotwordApplyResult:
+    applied: bool
+    changed: bool
+    dry_run: bool
+    added_terms: tuple[str, ...] = ()
+    added_aliases: tuple[tuple[str, str], ...] = ()
+    removed_terms: tuple[str, ...] = ()
+    removed_aliases: tuple[tuple[str, str], ...] = ()
+    noop_items: tuple[str, ...] = ()
+    skipped_reasons: tuple[str, ...] = ()
+    toast_text: str = ""
+    error: str | None = None
+
+
+def _line_has_keep_comment(raw_line: str) -> bool:
+    body, _ = hwe._split_line_body_and_eol(raw_line)
+    m = hw._INLINE_COMMENT_RE.search(body.strip(" "))
+    if m is None:
+        return False
+    return bool(_KEEP_COMMENT_RE.search(body.strip(" ")[m.start() :]))
+
+
+def _is_term_protected(raw_lines: Sequence[str], term_low: str, entry: hw.HotwordEntry) -> bool:
+    if entry.pinned:
+        return True
+    for raw_line in raw_lines:
+        parsed = hwe._parse_valid_edit_line(raw_line)
+        if parsed is not None and parsed[0].lower() == term_low:
+            if parsed[2] or _line_has_keep_comment(raw_line):
+                return True
+    return False
+
+
+def _read_personal_snapshot(
+    target: Path,
+) -> tuple[bytes | None, str, bool, str, hw.HotwordsTable, dict[str, tuple[str, ...]]]:
+    st = hwe._inspect_writable_target(target)
+    if st is None:
+        return None, "", False, "\n", hw.HotwordsTable(path=target, exists=False), {}
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(target), os.O_RDONLY | nofollow | binary)
+    except OSError as exc:
+        raise ConfigError(f"cannot open hotwords file {target}: {exc}") from None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):  # pragma: no cover - pre-checked by _inspect_writable_target
+            raise ConfigError(f"unsafe hotwords target (not a regular file): {target}")
+        raw_bytes = hw._read_bounded_fd(fd, hw.HOTWORDS_MAX_BYTES + 1)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:  # pragma: no cover - defensive close cleanup
+            pass
+
+    if len(raw_bytes) > hw.HOTWORDS_MAX_BYTES:
+        raise ConfigError(
+            f"hotwords file {target} exceeds the {hw.HOTWORDS_MAX_BYTES // 1024} KiB edit limit"
+        )
+    try:
+        text, has_bom = hw._decode_hotwords_bytes(target, raw_bytes)
+    except hw._BadHotwordsEncodingError as exc:
+        raise ConfigError(str(exc)) from None
+
+    raw_lines = hw._split_physical_lines(text, keepends=True)
+    eol = hwe._detect_eol(raw_lines)
+    table, raw_alias_owners = hw._parse_hotwords_core(text, path=target, exists=True)
+    if table.conflict_lines:
+        raise ConfigError(
+            f"hotwords file {target} contains unresolved git conflict block at line {table.conflict_lines[0]}"
+        )
+    if table.entry_limit_exceeded:
+        raise ConfigError(
+            f"hotwords file {target} exceeds the {hw.HOTWORDS_MAX_ENTRIES} entry edit limit"
+        )
+    return raw_bytes, text, has_bom, eol, table, raw_alias_owners
+
+
+def _insert_line_at_tier_top(
+    raw_lines: list[str],
+    line_body: str,
+    *,
+    eol: str,
+    target_tier: int,
+    existing_entries: Mapping[str, hw.HotwordEntry],
+) -> None:
+    insert_idx = hwe._find_tier_insert_index(
+        raw_lines,
+        target_tier=target_tier,
+        existing_entries=existing_entries,
+        pin_only_lows=set(),
+    )
+    if insert_idx is not None:
+        raw_lines[insert_idx:insert_idx] = [f"{line_body}{eol}"]
+        return
+    if raw_lines and not raw_lines[-1].endswith("\n"):
+        raw_lines[-1] = raw_lines[-1] + eol
+    raw_lines.append(f"{line_body}{eol}")
+
+
+def _format_apply_toast(
+    *,
+    dry_run: bool,
+    added_terms: Sequence[str],
+    added_aliases: Sequence[tuple[str, str]],
+    removed_terms: Sequence[str],
+    removed_aliases: Sequence[tuple[str, str]],
+    noop_items: Sequence[str],
+    protected_items: Sequence[str],
+    suppressed_items: Sequence[str],
+    other_skipped_items: Sequence[str],
+) -> str:
+    verb = "将" if dry_run else "已"
+    segments: list[str] = []
+
+    added_labels = [*added_terms, *(f"{t} <- {a}" for t, a in added_aliases)]
+    if added_labels:
+        segments.append(f"{verb}加入热词：{'、'.join(added_labels)}")
+    if removed_terms:
+        segments.append(f"{verb}删除热词：{'、'.join(removed_terms)}")
+    if removed_aliases:
+        al_labels = [f"{t} <- {a}" for t, a in removed_aliases]
+        segments.append(f"{verb}移除别名：{'、'.join(al_labels)}")
+    if protected_items:
+        segments.append(f"已保护未删除：{'、'.join(protected_items)}")
+    if suppressed_items:
+        segments.append(f"已屏蔽未加入：{'、'.join(suppressed_items)}")
+    if other_skipped_items:
+        segments.append(f"已跳过：{'、'.join(other_skipped_items)}")
+    if not segments and noop_items:
+        segments.append(f"词库已是最新：{'、'.join(noop_items)}")
+
+    if not segments:
+        return ""
+
+    prefix = "[预览] " if dry_run else ""
+    text = prefix + "；".join(segments)
+    if len(text) > _MAX_TOAST_CHARS:
+        return text[: _MAX_TOAST_CHARS - 1].rstrip("、；： ") + "…"
+    return text
+
+
+def _apply_ops_in_memory(
+    raw_lines: list[str],
+    *,
+    eol: str,
+    table: hw.HotwordsTable,
+    raw_alias_owners: dict[str, tuple[str, ...]],
+    suppress_table: hw.SuppressTable,
+    ops: Sequence[InlineHotwordOp],
+) -> tuple[
+    list[str],
+    tuple[str, ...],
+    tuple[tuple[str, str], ...],
+    tuple[str, ...],
+    tuple[tuple[str, str], ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+]:
+    lines = list(raw_lines)
+    cur_table = table
+    cur_alias_owners = raw_alias_owners
+
+    added_terms: list[str] = []
+    added_aliases: list[tuple[str, str]] = []
+    removed_terms: list[str] = []
+    removed_aliases: list[tuple[str, str]] = []
+    noop_items: list[str] = []
+    skipped_reasons: list[str] = []
+    protected_items: list[str] = []
+    suppressed_items: list[str] = []
+    other_skipped_items: list[str] = []
+
+    def _refresh_state() -> None:
+        nonlocal cur_table, cur_alias_owners
+        cur_table, cur_alias_owners = hw._parse_hotwords_core(
+            "".join(lines), path=cur_table.path, exists=True
+        )
+
+    for op_item in ops:
+        op_name = (op_item.op or "").strip().lower()
+        if op_name not in VALID_INLINE_HOTWORD_OPS:
+            skipped_reasons.append(f"invalid_op:{op_item.op}")
+            other_skipped_items.append(op_item.term or op_item.op)
+            continue
+        try:
+            term = hw.validate_hotword_term(op_item.term)
+        except ValueError:
+            skipped_reasons.append(f"invalid_term:{op_item.term}")
+            other_skipped_items.append(op_item.term or "?")
+            continue
+        term_low = term.lower()
+        existing_entries = {e.term.lower(): e for e in cur_table.entries}
+
+        if op_name == "add_term":
+            if suppress_table.is_whole_suppressed(term):
+                skipped_reasons.append(f"suppressed_term:{term}")
+                suppressed_items.append(term)
+                continue
+            owners = cur_alias_owners.get(term_low)
+            if owners and any(o.lower() != term_low for o in owners):
+                skipped_reasons.append(f"conflict_with_alias:{term}")
+                other_skipped_items.append(term)
+                continue
+            existing = existing_entries.get(term_low)
+            if existing is not None:
+                noop_items.append(existing.term)
+                continue
+            if len(existing_entries) + 1 > hw.HOTWORDS_MAX_ENTRIES:
+                skipped_reasons.append(f"entry_limit:{term}")
+                other_skipped_items.append(term)
+                continue
+            _insert_line_at_tier_top(
+                lines,
+                hw.HotwordEntry(term=term, pinned=False).format_line(),
+                eol=eol,
+                target_tier=2,
+                existing_entries=existing_entries,
+            )
+            added_terms.append(term)
+            _refresh_state()
+            continue
+
+        if op_name == "add_alias":
+            try:
+                alias = hw.validate_hotword_alias(op_item.alias)
+            except ValueError:
+                skipped_reasons.append(f"invalid_alias:{op_item.alias}")
+                other_skipped_items.append(f"{term} <- {op_item.alias}")
+                continue
+            al_low = alias.lower()
+            if al_low == term_low:
+                skipped_reasons.append(f"self_alias:{term}")
+                other_skipped_items.append(term)
+                continue
+            if suppress_table.is_whole_suppressed(term):
+                skipped_reasons.append(f"suppressed_term:{term}")
+                suppressed_items.append(term)
+                continue
+            if suppress_table.is_alias_suppressed(term, alias):
+                skipped_reasons.append(f"suppressed_alias:{term}<-{alias}")
+                suppressed_items.append(f"{term} <- {alias}")
+                continue
+            term_owners = cur_alias_owners.get(term_low)
+            if term_owners and any(o.lower() != term_low for o in term_owners):
+                skipped_reasons.append(f"conflict_with_alias:{term}")
+                other_skipped_items.append(term)
+                continue
+            if al_low in existing_entries and al_low != term_low:
+                skipped_reasons.append(f"conflict_with_canonical:{alias}")
+                other_skipped_items.append(f"{term} <- {alias}")
+                continue
+            al_owners = cur_alias_owners.get(al_low)
+            if al_owners and any(o.lower() != term_low for o in al_owners):
+                skipped_reasons.append(f"conflict_with_other_alias:{alias}")
+                other_skipped_items.append(f"{term} <- {alias}")
+                continue
+
+            existing = existing_entries.get(term_low)
+            if existing is not None:
+                existing_raw_al_lows = hwe._collect_raw_aliases_for_term(lines, term_low)
+                if al_low in existing_raw_al_lows:
+                    noop_items.append(f"{existing.term} <- {alias}")
+                    continue
+                if len(existing_raw_al_lows) + 1 > hw.MAX_HOTWORD_ALIASES:
+                    skipped_reasons.append(f"max_aliases:{existing.term}")
+                    other_skipped_items.append(existing.term)
+                    continue
+                lines = hwe._update_entry_lines_flat(
+                    lines, alias_append_by_low={term_low: ((alias,), False)}
+                )
+                added_aliases.append((existing.term, alias))
+                _refresh_state()
+                continue
+
+            if len(existing_entries) + 1 > hw.HOTWORDS_MAX_ENTRIES:
+                skipped_reasons.append(f"entry_limit:{term}")
+                other_skipped_items.append(term)
+                continue
+            _insert_line_at_tier_top(
+                lines,
+                hw.HotwordEntry(term=term, aliases=(alias,), pinned=False).format_line(),
+                eol=eol,
+                target_tier=1,
+                existing_entries=existing_entries,
+            )
+            added_aliases.append((term, alias))
+            _refresh_state()
+            continue
+
+        if op_name == "remove_term":
+            existing = existing_entries.get(term_low)
+            if existing is None:
+                noop_items.append(term)
+                continue
+            if _is_term_protected(lines, term_low, existing):
+                skipped_reasons.append(f"protected:{existing.term}")
+                protected_items.append(existing.term)
+                continue
+            kept_lines: list[str] = []
+            for raw_line in lines:
+                parsed = hwe._parse_valid_edit_line(raw_line)
+                if parsed is not None and parsed[0].lower() == term_low:
+                    continue
+                kept_lines.append(raw_line)
+            lines = kept_lines
+            removed_terms.append(existing.term)
+            _refresh_state()
+            continue
+
+        # op_name == "remove_alias"
+        try:
+            alias = hw.validate_hotword_alias(op_item.alias)
+        except ValueError:
+            skipped_reasons.append(f"invalid_alias:{op_item.alias}")
+            other_skipped_items.append(f"{term} <- {op_item.alias}")
+            continue
+        al_low = alias.lower()
+        out_lines: list[str] = []
+        found_canon = ""
+        removed_display = ""
+        for raw_line in lines:
+            parsed_raw = hwe._parse_edit_line_raw_parts(raw_line)
+            if parsed_raw is not None and parsed_raw[0].lower() == term_low:
+                canon_term, line_raw_aliases, line_pinned = parsed_raw
+                found_canon = found_canon or canon_term
+                kept_als = [a for a in line_raw_aliases if a.strip().lower() != al_low]
+                if len(kept_als) < len(line_raw_aliases):
+                    if not removed_display:
+                        removed_display = next(
+                            a.strip() for a in line_raw_aliases if a.strip().lower() == al_low
+                        )
+                    rewritten = hwe._rewrite_raw_line_with_entry(
+                        raw_line,
+                        hw.HotwordEntry(
+                            term=canon_term,
+                            aliases=tuple(kept_als),
+                            pinned=line_pinned,
+                        ),
+                    )
+                    out_lines.append(rewritten)
+                    continue
+            out_lines.append(raw_line)
+        if removed_display:
+            lines = out_lines
+            removed_aliases.append((found_canon or term, removed_display))
+            _refresh_state()
+        else:
+            noop_items.append(f"{found_canon or term} <- {alias}")
+
+    return (
+        lines,
+        tuple(added_terms),
+        tuple(added_aliases),
+        tuple(removed_terms),
+        tuple(removed_aliases),
+        tuple(noop_items),
+        tuple(skipped_reasons),
+        tuple(protected_items),
+        tuple(suppressed_items),
+        tuple(other_skipped_items),
+    )
+
+
+def apply_inline_hotword_ops(
+    app_dir: Path,
+    ops: Sequence[InlineHotwordOp],
+    *,
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> InlineHotwordApplyResult:
+    """Apply validated inline hotword ops to ``<app_dir>/hotwords/personal.txt`` atomically.
+
+    - Reads ``suppress.txt`` read-only (never modifies ``suppress.txt``).
+    - Protects ``!`` pinned and ``# keep`` entries against ``remove_term`` (allows ``remove_alias``).
+    - Uses ``hotwords_edit_lock`` + exact byte CAS (``replace_hotwords_file_if_unchanged``);
+      skips disk write completely on no-op (zero Block 0 cache churn) and when ``dry_run=True``.
+    """
+    if not ops:
+        return InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=dry_run,
+            toast_text="",
+            error=None,
+        )
+
+    base_dir = Path(app_dir)
+    personal_path = base_dir / "hotwords" / "personal.txt"
+    suppress_path = base_dir / "hotwords" / "suppress.txt"
+
+    try:
+        suppress_table = hw.load_suppress_table(suppress_path, env=env)
+        if dry_run:
+            existing_bytes, existing_text, has_bom, eol, table, raw_alias_owners = (
+                _read_personal_snapshot(personal_path)
+            )
+            raw_lines = hw._split_physical_lines(existing_text, keepends=True) if existing_text else []
+            (
+                _new_lines,
+                added_terms,
+                added_aliases,
+                removed_terms,
+                removed_aliases,
+                noop_items,
+                skipped_reasons,
+                protected_items,
+                suppressed_items,
+                other_skipped_items,
+            ) = _apply_ops_in_memory(
+                raw_lines,
+                eol=eol,
+                table=table,
+                raw_alias_owners=raw_alias_owners,
+                suppress_table=suppress_table,
+                ops=ops,
+            )
+            toast = _format_apply_toast(
+                dry_run=True,
+                added_terms=added_terms,
+                added_aliases=added_aliases,
+                removed_terms=removed_terms,
+                removed_aliases=removed_aliases,
+                noop_items=noop_items,
+                protected_items=protected_items,
+                suppressed_items=suppressed_items,
+                other_skipped_items=other_skipped_items,
+            )
+            return InlineHotwordApplyResult(
+                applied=False,
+                changed=False,
+                dry_run=True,
+                added_terms=added_terms,
+                added_aliases=added_aliases,
+                removed_terms=removed_terms,
+                removed_aliases=removed_aliases,
+                noop_items=noop_items,
+                skipped_reasons=skipped_reasons,
+                toast_text=toast,
+                error=None,
+            )
+
+        with hwe.hotwords_edit_lock(personal_path, env=env):
+            existing_bytes, existing_text, has_bom, eol, table, raw_alias_owners = (
+                _read_personal_snapshot(personal_path)
+            )
+            raw_lines = hw._split_physical_lines(existing_text, keepends=True) if existing_text else []
+            (
+                new_lines,
+                added_terms,
+                added_aliases,
+                removed_terms,
+                removed_aliases,
+                noop_items,
+                skipped_reasons,
+                protected_items,
+                suppressed_items,
+                other_skipped_items,
+            ) = _apply_ops_in_memory(
+                raw_lines,
+                eol=eol,
+                table=table,
+                raw_alias_owners=raw_alias_owners,
+                suppress_table=suppress_table,
+                ops=ops,
+            )
+
+            has_mutation = bool(added_terms or added_aliases or removed_terms or removed_aliases)
+            written = False
+            if has_mutation:
+                new_full_text = ("\ufeff" if has_bom else "") + "".join(new_lines)
+                if new_full_text.encode("utf-8") != existing_bytes:
+                    written = hwe.replace_hotwords_file_if_unchanged(
+                        personal_path,
+                        existing_bytes,
+                        new_full_text,
+                        env=env,
+                        already_locked=True,
+                    )
+
+        toast = _format_apply_toast(
+            dry_run=False,
+            added_terms=added_terms,
+            added_aliases=added_aliases,
+            removed_terms=removed_terms,
+            removed_aliases=removed_aliases,
+            noop_items=noop_items,
+            protected_items=protected_items,
+            suppressed_items=suppressed_items,
+            other_skipped_items=other_skipped_items,
+        )
+        return InlineHotwordApplyResult(
+            applied=written,
+            changed=written,
+            dry_run=False,
+            added_terms=added_terms,
+            added_aliases=added_aliases,
+            removed_terms=removed_terms,
+            removed_aliases=removed_aliases,
+            noop_items=noop_items,
+            skipped_reasons=skipped_reasons,
+            toast_text=toast,
+            error=None,
+        )
+    except (ConfigError, OSError) as exc:
+        return InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=dry_run,
+            toast_text="热词更新失败",
+            error=str(exc),
+        )

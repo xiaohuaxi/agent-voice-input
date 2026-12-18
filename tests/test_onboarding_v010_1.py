@@ -3348,7 +3348,8 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertFalse(dup_js["changed"])
                 self.assertEqual(dup_js["skipped"], ["Harness"])
 
-                # 5. 2-character alias emits non-blocking Warning in text & JSON (with --pin support)
+                # 5. 2-character pure-ASCII alias emits non-blocking Warning in text & JSON (with --pin support);
+                #    2-character CJK alias passes cleanly with zero warnings
                 rc, out, err = _run_cli(
                     [
                         "hotwords",
@@ -3356,16 +3357,16 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                         "豆包",
                         "--pin",
                         "--alias",
-                        "兜包",
+                        "db",
                         "--config",
                         str(cfg_path),
                     ],
                     env,
                 )
                 self.assertEqual(rc, 0, err)
-                self.assertIn("Added (1):   豆包 <- 兜包 (pinned)", out)
+                self.assertIn("Added (1):   豆包 <- db (pinned)", out)
                 self.assertIn("Warning:", out)
-                self.assertIn("兜包", out)
+                self.assertIn("db", out)
 
                 rc, out, err = _run_cli(
                     [
@@ -3373,7 +3374,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                         "add",
                         "GrokBot",
                         "--alias",
-                        "格克",
+                        "gb",
                         "--json",
                         "--config",
                         str(cfg_path),
@@ -3383,9 +3384,9 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 warn_js = json.loads(out)
                 self.assertEqual(warn_js["added"], ["GrokBot"])
-                self.assertEqual(warn_js["aliases_added"], ["格克"])
+                self.assertEqual(warn_js["aliases_added"], ["gb"])
                 self.assertEqual(len(warn_js["warnings"]), 1)
-                self.assertIn("格克", warn_js["warnings"][0])
+                self.assertIn("gb", warn_js["warnings"][0])
 
                 # 6. Guardrail rejections return exit code 2
                 for bad_argv, expected_err in (
@@ -3417,7 +3418,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 # 7. Populated list: renders '!Term <- alias1, ...', Stage 1 100% & 70/30 sim, Stage 2 budget, JSON
                 rc, out, err = _run_cli(["hotwords", "list", "--config", str(cfg_path)], env)
                 self.assertEqual(rc, 0, err)
-                self.assertIn("!豆包 <- 兜包", out)
+                self.assertIn("!豆包 <- db", out)
                 self.assertIn("Harness <- 哈尼丝, 哈尼五, 哈尼四, 哈尼思, 哈尼斯", out)
                 self.assertIn("3 total, 1 pinned, 3 with aliases", out)
                 self.assertIn("[general 100% personal]", out)

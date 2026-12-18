@@ -431,7 +431,7 @@ def validate_hotword_aliases(
 
     Returns ``(clean_aliases, warnings)``. Raises ``ValueError`` on empty aliases, <2 or >24 char aliases,
     >5 aliases, self-conflicts, or conflicts with any canonical term in ``existing_canonical_lows``.
-    Emits a non-blocking warning for 2-character aliases.
+    Emits a non-blocking warning for 2-character pure-ASCII aliases.
     """
     term_clean = term.strip()
     term_low = term_clean.lower()
@@ -462,7 +462,9 @@ def validate_hotword_aliases(
         )
 
     for alias in clean:
-        if len(alias) == 2:
+        # Deliberate boundary: 2-character non-ASCII aliases (e.g. CJK "千问"/"黑盒"/"私信") are normal
+        # phonetic mishearings; warn only on 2-character pure-ASCII aliases (e.g. "ai"/"go") with high collision risk.
+        if len(alias) == 2 and alias.isascii():
             warnings.append(
                 f"2-character mishearing alias {alias!r} for {term_clean!r} may risk colliding with common words; "
                 "keep only if you observe repeated ASR mishearings"
@@ -1450,7 +1452,8 @@ def _scan_hotwords_raw_text(
                     c_msg = f"{term!r}: mishearing alias {al!r} conflicts with an existing canonical hotword"
                     write_errors.append(c_msg)
                     term_errors_mut.setdefault(term_low, []).append(c_msg)
-                if len(al) == 2:
+                # Same boundary as validate_hotword_aliases: warn only on 2-character pure-ASCII aliases.
+                if len(al) == 2 and al.isascii():
                     write_warnings.append(
                         f"2-character mishearing alias {al!r} for {term!r} may risk colliding with common words; "
                         "keep only if you observe repeated ASR mishearings"

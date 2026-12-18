@@ -548,6 +548,11 @@ class DeliveryConfig:
     deferred_paste_timeout_sec: int = DEFAULT_DEFERRED_PASTE_TIMEOUT_SEC
 
 
+@dataclass
+class HotwordsConfig:
+    inline_commands: bool = True
+
+
 def format_archive_status_dict(archive: ArchiveConfig | Mapping[str, Any]) -> dict[str, Any]:
     """Return a JSON-safe, text-free summary dict for ``[archive]`` configuration."""
     if isinstance(archive, Mapping):
@@ -858,6 +863,7 @@ class Config:
     audio: AudioConfig = field(default_factory=AudioConfig)
     archive: ArchiveConfig = field(default_factory=ArchiveConfig)
     delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
+    hotwords: HotwordsConfig = field(default_factory=HotwordsConfig)
     asr: AsrConfig = field(default_factory=AsrConfig)
     refiner: RefinerConfig = field(default_factory=RefinerConfig)
     remote: RemoteConfig = field(default_factory=RemoteConfig)
@@ -1940,6 +1946,22 @@ def _apply_delivery_section(cfg: Config, deliv: Any) -> None:
             raise ConfigError(f"unknown delivery option {k!r}")
 
 
+def _apply_hotwords_section(cfg: Config, hw: Any) -> None:
+    if not isinstance(hw, Mapping):
+        raise ConfigError("[hotwords] must be a table/object")
+    for k, v in hw.items():
+        if v is None:
+            continue
+        if k == "inline_commands":
+            if not isinstance(v, bool):
+                raise ConfigError(
+                    f"hotwords.inline_commands: expected boolean (true/false), got {v!r}"
+                )
+            cfg.hotwords.inline_commands = v
+        else:
+            raise ConfigError(f"unknown hotwords option {k!r}")
+
+
 def _apply_asr_section(
     cfg: Config,
     asr: Any,
@@ -2156,6 +2178,7 @@ _SECTION_APPLIERS: dict[str, Callable[[Config, Any], None]] = {
     "audio": _apply_audio_section,
     "archive": _apply_archive_section,
     "delivery": _apply_delivery_section,
+    "hotwords": _apply_hotwords_section,
     "asr": _apply_asr_section,
     "refiner": _apply_refiner_section,
     "remote": _apply_remote_section,
@@ -2937,12 +2960,22 @@ def _validate_delivery_config(cfg: Config) -> None:
         )
 
 
+def _validate_hotwords_config(cfg: Config) -> None:
+    if not isinstance(cfg.hotwords, HotwordsConfig):
+        raise ConfigError("[hotwords] must be a HotwordsConfig")
+    if not isinstance(cfg.hotwords.inline_commands, bool):
+        raise ConfigError(
+            f"hotwords.inline_commands: invalid boolean value {cfg.hotwords.inline_commands!r}"
+        )
+
+
 def _validate_config(cfg: Config, *, env: Mapping[str, str] | None = None) -> None:
     _validate_hotkey_config(cfg)
     _validate_ui_config(cfg)
     _validate_audio_config(cfg)
     _validate_archive_config(cfg)
     _validate_delivery_config(cfg)
+    _validate_hotwords_config(cfg)
     _validate_asr_config(cfg, env=env)
     _validate_refiner_config(cfg, env=env)
     _validate_remote_config(cfg)

@@ -59,6 +59,7 @@ TIER_1_MODULES: tuple[str, ...] = (
     "config",
     "hotwords",
     "hotwords_budget",
+    "inline_hotwords",
     "linux_env",
     "general_history",
 )

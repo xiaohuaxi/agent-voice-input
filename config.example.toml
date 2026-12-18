@@ -263,6 +263,15 @@ extra_instructions = []
 
 
 # =============================================================================
+# [hotwords] Personal hotwords voice management (~/.agent-voice-input/hotwords/personal.txt)
+# =============================================================================
+[hotwords]
+# Allow direct spoken hotword commands during dictation (e.g., "把 Qdrant 加进个人词库",
+# "不是黑盒，是 headless，记进词库") to update personal.txt automatically with a HUD toast.
+inline_commands = true
+
+
+# =============================================================================
 # [audio] Capture source, audio cue & pre-ASR acoustic processing
 # =============================================================================
 [audio]

@@ -286,7 +286,7 @@ class TestHotwordsRawValidationAndCheckCoreV019(unittest.TestCase):
             "[legacy]\n"
             "Bad<Term>\n"
             "Alpha <- , 单, Alpha, Beta, 哈一, 哈二, 哈三, 哈四, 哈五, 哈六, 共享误听\n"
-            "Beta <- 共享误听, 短词\n"
+            "Beta <- 共享误听, ab\n"
             "SoloClean\n"
         )
         errs_d, warns_d = validate_hotwords_raw_text(dirty)
@@ -299,16 +299,18 @@ class TestHotwordsRawValidationAndCheckCoreV019(unittest.TestCase):
         self.assertIn("claimed by multiple entries", joined_errs)
         self.assertIn("2-character mishearing alias", joined_warns)
 
-        # Also cover >5 aliases (with 2-char warning) AND canonical collision + 2-char warning
-        overflow_only = "OwnerSix <- 误一二, 误二三, 误三四, 误四五, 误五六, 双字\n"
+        # Also cover >5 aliases (with 2-char ASCII warning) AND canonical collision + 2-char ASCII warning
+        overflow_only = "OwnerSix <- 误一二, 误二三, 误三四, 误四五, 误五六, 双字, ax\n"
         errs_six, warns_six = validate_hotwords_raw_text(overflow_only)
         self.assertTrue(any("exceeds maximum of 5" in e for e in errs_six))
-        self.assertTrue(any("双字" in w for w in warns_six))
+        self.assertTrue(any("ax" in w for w in warns_six))
+        self.assertFalse(any("双字" in w for w in warns_six))
 
-        coll_and_short = "TargetCanon\nOwnerColl <- TargetCanon, 双字\n"
+        coll_and_short = "TargetCanon\nOwnerColl <- TargetCanon, 双字, bx\n"
         errs_cc, warns_cc = validate_hotwords_raw_text(coll_and_short)
         self.assertTrue(any("conflicts with an existing canonical hotword" in e for e in errs_cc))
-        self.assertTrue(any("双字" in w for w in warns_cc))
+        self.assertTrue(any("bx" in w for w in warns_cc))
+        self.assertFalse(any("双字" in w for w in warns_cc))
 
     def test_check_hotwords_file_clean_missing_and_read_errors(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -575,8 +577,14 @@ class TestHotwordsCliV019(unittest.TestCase):
             self.assertTrue(s355["canonical"]["selection"]["both_dropped"])
             self.assertFalse(q_js["queries"][1]["found"])
 
-            # 3. File with write warning (2-char alias) -> strict check exits 1!
+            # 3. File with write warning (2-char pure-ASCII alias) -> strict check exits 1!
+            #    (2-char CJK alias passes with 0 warnings)
             hw_path.write_text("!Codex <- 科德\n", encoding="utf-8")
+            rc_cjk, out_cjk, err_cjk = _run_cli(["hotwords", "check", "--config", str(cfg_path)], env)
+            self.assertEqual(rc_cjk, 0, err_cjk)
+            self.assertIn("[OK] Hotwords check:", out_cjk)
+
+            hw_path.write_text("!Codex <- cx\n", encoding="utf-8")
             rc, out, err = _run_cli(["hotwords", "check", "--config", str(cfg_path)], env)
             self.assertEqual(rc, 1)
             self.assertIn("[FAIL] Hotwords check:", out)
