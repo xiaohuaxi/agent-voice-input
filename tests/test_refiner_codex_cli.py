@@ -1871,22 +1871,24 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
             self.assertEqual(len(ts_calls), 4)
             ts_agent, ts_gen_plain, ts_gen_hist, ts_probe = ts_calls
 
-            for params in ts_calls:
-                self.assertEqual(params["developerInstructions"], codex_cli_mod._CODEX_DEVELOPER_OVERRIDE)
-                self.assertIn(codex_cli_mod._CODEX_BASE_OVERRIDE, params["baseInstructions"])
+            for params in (ts_agent, ts_gen_plain, ts_gen_hist):
+                self.assertEqual(params["developerInstructions"], codex_cli_mod._CODEX_DEVELOPER_OVERRIDE_INLINE)
+                self.assertIn(codex_cli_mod._CODEX_BASE_OVERRIDE_INLINE, params["baseInstructions"])
+            self.assertEqual(ts_probe["developerInstructions"], codex_cli_mod._CODEX_DEVELOPER_OVERRIDE)
+            self.assertIn(codex_cli_mod._CODEX_BASE_OVERRIDE, ts_probe["baseInstructions"])
 
             self.assertIn(addendum, ts_agent["baseInstructions"])
             self.assertIn("点 harness -> .harness", ts_agent["baseInstructions"])
             self.assertEqual(
                 ts_agent["baseInstructions"],
-                f"{resolve_refiner_prompt(cfg_gh, mode='agent').strip()}{addendum}{codex_cli_mod._CODEX_BASE_OVERRIDE}",
+                f"{resolve_refiner_prompt(cfg_gh, mode='agent').strip()}{addendum}{codex_cli_mod._CODEX_BASE_OVERRIDE_INLINE}",
             )
 
             self.assertNotIn(addendum, ts_gen_plain["baseInstructions"])
             self.assertNotIn("Long-monologue fidelity", ts_gen_plain["baseInstructions"])
             self.assertEqual(
                 ts_gen_plain["baseInstructions"],
-                f"{resolve_refiner_prompt(cfg_gh, mode='general', has_personal_history=False).strip()}{codex_cli_mod._CODEX_BASE_OVERRIDE}",
+                f"{resolve_refiner_prompt(cfg_gh, mode='general', has_personal_history=False).strip()}{codex_cli_mod._CODEX_BASE_OVERRIDE_INLINE}",
             )
 
             self.assertIn("<personal_dictation_log>", ts_gen_hist["baseInstructions"])
@@ -1894,7 +1896,7 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
             self.assertNotIn("Long-monologue fidelity", ts_gen_hist["baseInstructions"])
             self.assertEqual(
                 ts_gen_hist["baseInstructions"],
-                f"{resolve_refiner_prompt(cfg_gh, mode='general', has_personal_history=True).strip()}{codex_cli_mod._CODEX_BASE_OVERRIDE}",
+                f"{resolve_refiner_prompt(cfg_gh, mode='general', has_personal_history=True).strip()}{codex_cli_mod._CODEX_BASE_OVERRIDE_INLINE}",
             )
 
             self.assertIn("probe responder", ts_probe["baseInstructions"])

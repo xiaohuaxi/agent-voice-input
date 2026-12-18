@@ -308,6 +308,13 @@ def _run_wav_or_live(
         summary.setdefault("build_id", pkg_build_id)
         append_diag_record(rt_dir, summary)
         if not res.ok:
+            if res.asr_missed_chunks > 0:
+                miss_msg = (
+                    f"[agent-voice-input] WARN: {res.asr_missed_chunks} voiced audio chunk(s) returned empty ASR"
+                )
+                if res.saved_audio:
+                    miss_msg += f" (saved: {res.saved_audio}; recover via 'agent-voice-input retry')"
+                print(miss_msg, file=sys.stderr)
             msg = f"[agent-voice-input] skipped: {res.skipped_reason}"
             if res.skipped_reason == "too_short":
                 msg += " (recording too short; speak a short phrase before stopping, or increase --duration)"
@@ -361,6 +368,12 @@ def _run_wav_or_live(
                 f"[stage2]  ({r_tag}): {res.final_text}",
                 file=sys.stderr,
             )
+        inline_hw = res.refined.inline_hotwords if res.refined is not None else None
+        inline_apply = res.inline_hotwords_apply
+        if inline_apply is not None and inline_apply.toast_text:
+            print(f"[hotwords] {inline_apply.toast_text}", file=sys.stderr)
+        if inline_hw is not None and inline_hw.kind == "pure_command":
+            return 0
         if res.paste is not None and res.paste.pasted:
             if suppress_stdout_on_paste:
                 print(f"[agent-voice-input] pasted ({len(res.final_text)} chars)", file=sys.stderr)

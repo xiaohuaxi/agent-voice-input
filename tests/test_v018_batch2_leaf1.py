@@ -190,16 +190,32 @@ class TestD4ExtraInstructions(unittest.TestCase):
             SINGLE_HOP_GENERAL_SYSTEM_PROMPT,
         )
 
-        from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE
+        from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE, INLINE_HOTWORDS_SYSTEM_ADDENDUM
 
         extras = ("Keep acronyms uppercase", "Use half-width code punctuation")
         expected_tail = f"\n\n{EXTRA_INSTRUCTIONS_HEADER}\n- {extras[0]}\n- {extras[1]}"
         self.assertEqual(
             resolve_refiner_prompt(Config(refiner=RefinerConfig(extra_instructions=extras)), mode="agent"),
-            REFINER_SYSTEM_PROMPT + expected_tail + CODEX_NO_TOOLS_NOTE,
+            REFINER_SYSTEM_PROMPT + expected_tail + CODEX_NO_TOOLS_NOTE + INLINE_HOTWORDS_SYSTEM_ADDENDUM,
         )
         self.assertEqual(
             resolve_refiner_prompt(Config(refiner=RefinerConfig(extra_instructions=extras)), mode="general"),
+            REFINER_GENERAL_SYSTEM_PROMPT + expected_tail + CODEX_NO_TOOLS_NOTE + INLINE_HOTWORDS_SYSTEM_ADDENDUM,
+        )
+        self.assertEqual(
+            resolve_refiner_prompt(
+                Config(refiner=RefinerConfig(extra_instructions=extras)),
+                mode="agent",
+                inline_hotwords_enabled=False,
+            ),
+            REFINER_SYSTEM_PROMPT + expected_tail + CODEX_NO_TOOLS_NOTE,
+        )
+        self.assertEqual(
+            resolve_refiner_prompt(
+                Config(refiner=RefinerConfig(extra_instructions=extras)),
+                mode="general",
+                inline_hotwords_enabled=False,
+            ),
             REFINER_GENERAL_SYSTEM_PROMPT + expected_tail + CODEX_NO_TOOLS_NOTE,
         )
 

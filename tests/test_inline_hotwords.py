@@ -14,6 +14,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input import hotwords as hw
+from agent_voice_input import hotwords_edit as hwe
 from agent_voice_input.config import (
     Config,
     ConfigError,
@@ -27,6 +28,8 @@ from agent_voice_input.inline_hotwords import (
     HOTWORD_OPS_OPEN,
     INLINE_HOTWORDS_SYSTEM_ADDENDUM,
     MAX_INLINE_HOTWORD_OPS,
+    SECRET_REJECTED_REASON,
+    SECRET_REJECTED_TOAST,
     VOCAB_GATE_OPEN,
     InlineHotwordOp,
     RecentUtterance,
@@ -383,14 +386,18 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
         self.assertEqual(res_mrej.ops, ())
         self.assertEqual(len(res_mrej.rejected_reasons), 2)
 
-        # remove_alias and remove_term valid
+        # remove_alias and remove_term valid when grounded in draft (ASCII case-insensitive)
         raw_rm = (
             '<avi_hotword_ops>{"v":1,"ops":['
             '{"op":"remove_term","term":"LegacyTool"},'
             '{"op":"remove_alias","term":"Worktree","alias":"工作树"}'
             "]}</avi_hotword_ops>"
         )
-        res_rm = strip_and_parse_inline_hotwords(raw_rm, gate_enabled=True, draft="删掉旧词和别名")
+        res_rm = strip_and_parse_inline_hotwords(
+            raw_rm,
+            gate_enabled=True,
+            draft="把 legacytool 从词库删掉，另外去掉 Worktree 的误听别名工作树",
+        )
         self.assertEqual(res_rm.kind, "pure_command")
         self.assertEqual(
             res_rm.ops,
@@ -399,6 +406,275 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
                 InlineHotwordOp("remove_alias", "Worktree", "工作树"),
             ),
         )
+
+    def test_delete_target_grounding_and_add_term_exemption(self) -> None:
+        # Hallucinated delete from vague discussion ("讲讲词库的结构") MUST be rejected
+        raw_hallucinated = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"LegacyTool"},'
+            '{"op":"remove_alias","term":"Worktree","alias":"工作树"}'
+            "]}</avi_hotword_ops>"
+        )
+        res_rej = strip_and_parse_inline_hotwords(
+            raw_hallucinated,
+            gate_enabled=True,
+            draft="讲讲词库的结构",
+        )
+        self.assertEqual(res_rej.kind, "pure_command")
+        self.assertEqual(res_rej.ops, ())
+        self.assertEqual(len(res_rej.rejected_reasons), 2)
+        self.assertIn("ungrounded remove_term", res_rej.rejected_reasons[0])
+        self.assertIn("ungrounded remove_alias", res_rej.rejected_reasons[1])
+
+        # remove_alias requires BOTH term AND alias grounded (not OR)
+        recent = [
+            RecentUtterance(draft="之前加过 OldSvc", final="之前加过 OldSvc", timestamp=1.0, mode="agent", scope_key="s"),
+            RecentUtterance(draft="上次提到 Antigravity", final="上次提到 Antigravity", timestamp=2.0, mode="agent", scope_key="s"),
+        ]
+        raw_mixed_grounding = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"OldSvc"},'
+            '{"op":"remove_alias","term":"Antigravity","alias":"安提重力"},'
+            '{"op":"remove_alias","term":"PyTorch","alias":"派拓池"},'
+            '{"op":"remove_alias","term":"GhostTool","alias":"鬼工具"},'
+            '{"op":"add_alias","term":"SessionID","alias":"私信"}'
+            "]}</avi_hotword_ops>"
+        )
+        res_ok = strip_and_parse_inline_hotwords(
+            raw_mixed_grounding,
+            gate_enabled=True,
+            draft="把刚才那个删掉，去掉安提重力这个别名，把 PyTorch 的别名派托吃删了，去掉鬼工具，再把私信加进词库",
+            recent_utterances=recent,
+        )
+        # Accepted: OldSvc (in recent), Antigravity<-安提重力 (term in recent + alias in draft),
+        #           add_alias SessionID<-私信 (alias in draft)
+        # Rejected: PyTorch<-派拓池 (term grounded, alias ungrounded), GhostTool<-鬼工具 (alias grounded, term ungrounded)
+        self.assertEqual(
+            res_ok.ops,
+            (
+                InlineHotwordOp("remove_term", "OldSvc"),
+                InlineHotwordOp("remove_alias", "Antigravity", "安提重力"),
+                InlineHotwordOp("add_alias", "SessionID", "私信"),
+            ),
+        )
+        self.assertEqual(len(res_ok.rejected_reasons), 2)
+        self.assertTrue(all("ungrounded remove_alias" in r for r in res_ok.rejected_reasons))
+        # add_term remains exempt from verbatim grounding
+        res_add = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"KestrelDB"}]}</avi_hotword_ops>',
+            gate_enabled=True,
+            draft="把刚才那个词加进词库",
+        )
+        self.assertEqual(res_add.ops, (InlineHotwordOp("add_term", "KestrelDB"),))
+
+        # ASCII word-boundary matching prevents "GoLand" from grounding "Go"
+        raw_go = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"Go"},'
+            '{"op":"remove_term","term":"GoLand"}'
+            "]}</avi_hotword_ops>"
+        )
+        res_go_blocked = strip_and_parse_inline_hotwords(
+            raw_go,
+            gate_enabled=True,
+            draft="从词库删掉 GoLand",
+        )
+        self.assertEqual(res_go_blocked.ops, (InlineHotwordOp("remove_term", "GoLand"),))
+        self.assertEqual(len(res_go_blocked.rejected_reasons), 1)
+        self.assertIn("ungrounded remove_term", res_go_blocked.rejected_reasons[0])
+
+        # CJK adjacent to ASCII word ("把Go从词库删掉") and second-occurrence boundary ("GoLand 和 Go") still ground
+        for valid_draft in ("把Go从词库删掉", "从词库删掉 GoLand 和 Go"):
+            res_go_ok = strip_and_parse_inline_hotwords(
+                '<avi_hotword_ops>{"v":1,"ops":[{"op":"remove_term","term":"Go"}]}</avi_hotword_ops>',
+                gate_enabled=True,
+                draft=valid_draft,
+            )
+            self.assertEqual(res_go_ok.ops, (InlineHotwordOp("remove_term", "Go"),), valid_draft)
+
+        # Protocol tag examples inside draft/recent MUST be stripped before grounding
+        proto_example = '<avi_hotword_ops>{"v":1,"ops":[{"op":"remove_term","term":"PyTorch"}]}</avi_hotword_ops>'
+        res_proto_draft = strip_and_parse_inline_hotwords(
+            proto_example,
+            gate_enabled=True,
+            draft=f"在文档里说明热词标签，附操作示例：{proto_example}",
+            recent_utterances=[
+                RecentUtterance(
+                    draft=f"示例 <avi_vocab_gate>PyTorch</avi_vocab_gate>",
+                    final=f"示例 {proto_example}",
+                    timestamp=1.0,
+                    mode="agent",
+                    scope_key="s",
+                )
+            ],
+        )
+        self.assertEqual(res_proto_draft.ops, ())
+        self.assertEqual(len(res_proto_draft.rejected_reasons), 1)
+        self.assertIn("ungrounded remove_term", res_proto_draft.rejected_reasons[0])
+
+    def test_cjk_adjacent_secret_detection_blocks_write_buffer_and_toast(self) -> None:
+        syn_sk = "sk-" + "proj-" + "X" * 24
+        syn_gsk = "gsk_" + "Y" * 20
+        syn_ghp = "gh" + "p_" + "Z" * 24
+        syn_aiza = "AIza" + "Sy" + "W" * 16
+
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td) / ".agent-voice-input"
+            env = {"HOME": td}
+            buf = RecentUtteranceBuffer()
+
+            for idx, (draft, term) in enumerate(
+                (
+                    (f"把{syn_sk}加进词库", f"词{syn_sk}尾"),
+                    (f"词条是{syn_ghp}别漏", f"词{syn_ghp}尾"),
+                    (f"把{syn_gsk}加到词库", syn_gsk),
+                    (f"把{syn_aiza}加入热词", f"前{syn_aiza}后"),
+                )
+            ):
+                raw = f'<avi_hotword_ops>{{"v":1,"ops":[{{"op":"add_term","term":"{term}"}}]}}</avi_hotword_ops>'
+                parsed = strip_and_parse_inline_hotwords(
+                    raw,
+                    gate_enabled=True,
+                    draft=draft,
+                    redact_fn=lambda s: redact_secrets(s, {}),
+                )
+                self.assertEqual(parsed.ops, (), f"case {idx} ops should be blocked")
+                self.assertIn(SECRET_REJECTED_REASON, parsed.rejected_reasons, f"case {idx}")
+
+                applied = apply_inline_hotword_ops(
+                    app_dir,
+                    [InlineHotwordOp("add_term", term)],
+                    env=env,
+                    redact_fn=lambda s: redact_secrets(s, {}),
+                )
+                self.assertFalse(applied.applied, f"case {idx} should not write disk")
+                self.assertEqual(applied.toast_text, SECRET_REJECTED_TOAST, f"case {idx}")
+                self.assertNotIn(term, applied.toast_text, f"case {idx} leaked secret into toast")
+                self.assertFalse((app_dir / "hotwords" / "personal.txt").exists())
+
+                self.assertFalse(
+                    buf.record(
+                        draft,
+                        draft,
+                        mode="general",
+                        scope_key="app:test|hwnd:1|title:t",
+                        redact_fn=lambda s: redact_secrets(s, {}),
+                    ),
+                    f"case {idx} should not enter RecentUtteranceBuffer",
+                )
+
+    def test_unclosed_truncated_whitespace_and_empty_shell_stripping(self) -> None:
+        # 1. Closing tag with whitespace parses cleanly
+        raw_ws = '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"KestrelDB"}]}</avi_hotword_ops  >'
+        res_ws = strip_and_parse_inline_hotwords(raw_ws, gate_enabled=True, draft="把 KestrelDB 加进词库")
+        self.assertEqual(res_ws.kind, "pure_command")
+        self.assertEqual(res_ws.clean_body, "")
+        self.assertEqual(res_ws.ops, (InlineHotwordOp("add_term", "KestrelDB"),))
+
+        # 2. Unclosed truncated JSON -> pure_command, ZERO JSON leaked into clean_body
+        raw_trunc = '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"Kest'
+        res_trunc = strip_and_parse_inline_hotwords(raw_trunc, gate_enabled=True, draft="把 KestrelDB 加进词库")
+        self.assertEqual(res_trunc.kind, "pure_command")
+        self.assertEqual(res_trunc.clean_body, "")
+        self.assertEqual(res_trunc.ops, ())
+        self.assertEqual(res_trunc.parse_error, "unclosed sentinel tag")
+
+        # 3. Unclosed complete JSON -> still rejected as unclosed, ZERO JSON leaked
+        raw_unclosed_json = '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"KestrelDB"}]}'
+        res_uc = strip_and_parse_inline_hotwords(raw_unclosed_json, gate_enabled=True, draft="把 KestrelDB 加进词库")
+        self.assertEqual(res_uc.kind, "pure_command")
+        self.assertEqual(res_uc.clean_body, "")
+        self.assertEqual(res_uc.ops, ())
+        self.assertEqual(res_uc.parse_error, "unclosed sentinel tag")
+
+        # 4. Mixed + unclosed truncated JSON -> preserves body, strips trailing JSON
+        raw_mixed_trunc = '帮我看下配置。\n<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term"'
+        res_mt = strip_and_parse_inline_hotwords(raw_mixed_trunc, gate_enabled=True, draft="帮我看下配置，把词加进词库")
+        self.assertEqual(res_mt.kind, "normal")
+        self.assertEqual(res_mt.clean_body, "帮我看下配置。")
+        self.assertEqual(res_mt.ops, ())
+
+        # 5. Ungated forged unclosed JSON -> strips trailing JSON, gate_disabled
+        res_uf = strip_and_parse_inline_hotwords(raw_mixed_trunc, gate_enabled=False, draft="帮我看下配置")
+        self.assertEqual(res_uf.kind, "normal")
+        self.assertEqual(res_uf.clean_body, "帮我看下配置。")
+        self.assertEqual(res_uf.ops, ())
+        self.assertEqual(res_uf.rejected_reasons, ("gate_disabled",))
+
+        # 6. Code-fence wrapped complete & truncated pure_command + mixed
+        raw_fenced = '```json\n<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"KestrelDB"}]}</avi_hotword_ops>\n```'
+        res_f = strip_and_parse_inline_hotwords(raw_fenced, gate_enabled=True, draft="把 KestrelDB 加进词库")
+        self.assertEqual(res_f.kind, "pure_command")
+        self.assertEqual(res_f.clean_body, "")
+        self.assertEqual(res_f.ops, (InlineHotwordOp("add_term", "KestrelDB"),))
+
+        raw_fenced_trunc = '```json\n<avi_hotword_ops>{"v":1,"ops":['
+        res_ft = strip_and_parse_inline_hotwords(raw_fenced_trunc, gate_enabled=True, draft="把 KestrelDB 加进词库")
+        self.assertEqual(res_ft.kind, "pure_command")
+        self.assertEqual(res_ft.clean_body, "")
+        self.assertEqual(res_ft.ops, ())
+
+        raw_mixed_fenced = (
+            '帮我看下配置。\n```xml\n'
+            '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"KestrelDB"}]}</avi_hotword_ops>\n'
+            "```"
+        )
+        res_mf = strip_and_parse_inline_hotwords(raw_mixed_fenced, gate_enabled=True, draft="帮我看下配置，把 KestrelDB 加进词库")
+        self.assertEqual(res_mf.kind, "mixed")
+        self.assertEqual(res_mf.clean_body, "帮我看下配置。")
+        self.assertEqual(res_mf.ops, (InlineHotwordOp("add_term", "KestrelDB"),))
+
+        # 7. Empty <asr_draft_to_clean></asr_draft_to_clean> shell + all-invalid ops -> pure_command
+        raw_shell = (
+            "<asr_draft_to_clean>\n</asr_draft_to_clean>\n"
+            '<avi_hotword_ops>{"v":1,"ops":[{"op":"unknown","term":"X"}]}</avi_hotword_ops>'
+        )
+        res_sh = strip_and_parse_inline_hotwords(raw_shell, gate_enabled=True, draft="把词加进词库")
+        self.assertEqual(res_sh.kind, "pure_command")
+        self.assertEqual(res_sh.clean_body, "")
+        self.assertEqual(res_sh.ops, ())
+
+    def test_secret_detection_rejects_whole_batch_without_echo(self) -> None:
+        syn_sk = "sk-" + "proj-" + "A" * 32
+        syn_gsk = "gsk" + "_" + "B" * 24
+        custom_secret = "MY_PRIVATE_TOKEN_987654"
+
+        # Secret in op term alongside a harmless op -> whole batch rejected
+        raw_op_secret = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_term","term":"HarmlessTerm"},'
+            f'{{"op":"add_term","term":"{syn_sk}"}}'
+            "]}</avi_hotword_ops>"
+        )
+        res_op = strip_and_parse_inline_hotwords(raw_op_secret, gate_enabled=True, draft="把词加进词库")
+        self.assertEqual(res_op.kind, "pure_command")
+        self.assertEqual(res_op.ops, ())
+        self.assertEqual(res_op.rejected_reasons, (SECRET_REJECTED_REASON,))
+        self.assertNotIn(syn_sk, " ".join(res_op.rejected_reasons))
+
+        # Secret in op alias -> whole batch rejected
+        raw_alias_secret = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            f'{{"op":"add_alias","term":"Groq","alias":"{syn_gsk}"}}'
+            "]}</avi_hotword_ops>"
+        )
+        res_al = strip_and_parse_inline_hotwords(
+            raw_alias_secret, gate_enabled=True, draft=f"把 {syn_gsk} 记成 Groq 别名"
+        )
+        self.assertEqual(res_al.ops, ())
+        self.assertEqual(res_al.rejected_reasons, (SECRET_REJECTED_REASON,))
+
+        # Secret in draft detected via custom redact_fn -> whole batch rejected (even if op looks clean)
+        raw_draft_secret = '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"HarmlessTerm"}]}</avi_hotword_ops>'
+        res_dr = strip_and_parse_inline_hotwords(
+            raw_draft_secret,
+            gate_enabled=True,
+            draft=f"我的令牌是 {custom_secret}，顺便把 HarmlessTerm 加进词库",
+            redact_fn=lambda s: s.replace(custom_secret, "[REDACTED]"),
+        )
+        self.assertEqual(res_dr.kind, "pure_command")
+        self.assertEqual(res_dr.ops, ())
+        self.assertEqual(res_dr.rejected_reasons, (SECRET_REJECTED_REASON,))
 
 
 class TestApplyInlineHotwordOps(unittest.TestCase):
@@ -444,12 +720,13 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
             hw_dir = app_dir / "hotwords"
             hw_dir.mkdir(parents=True, mode=0o700)
             personal = hw_dir / "personal.txt"
-            personal.write_text(
-                "\ufeff# header\r\n"
-                "!PinnedOne\r\n"
-                "ExistingAlias <- 旧别名\r\n"
-                "PlainOne",  # intentionally no trailing newline
-                encoding="utf-8",
+            personal.write_bytes(
+                (
+                    "\ufeff# header\r\n"
+                    "!PinnedOne\r\n"
+                    "ExistingAlias <- 旧别名\r\n"
+                    "PlainOne"  # intentionally no trailing newline
+                ).encode("utf-8")
             )
 
             # Add plain term + new aliased term (2-char Chinese alias) + append alias to existing
@@ -470,6 +747,8 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
 
             raw_bytes = personal.read_bytes()
             self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertIn(b"\r\n", raw_bytes)
+            self.assertNotIn(b"\r\r\n", raw_bytes)
             lines = personal.read_text(encoding="utf-8-sig").splitlines()
             # Pinned stays first, new aliased inserted at top of aliased tier, new plain inserted at top of plain tier
             self.assertEqual(lines[1], "!PinnedOne")
@@ -625,6 +904,97 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
             )
             self.assertTrue(res_ok.applied)
             self.assertEqual(res_ok.added_aliases, (("ScopedTerm", "合法别名"),))
+
+    def test_suppress_read_inside_edit_lock_and_fail_closed_on_read_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td) / ".agent-voice-input"
+            env = {"HOME": td, "AGENT_VOICE_INPUT_HOME": str(app_dir)}
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, mode=0o700)
+            personal = hw_dir / "personal.txt"
+            personal.write_text("OldTerm <- 旧别名\n", encoding="utf-8")
+            suppress = hw_dir / "suppress.txt"
+            suppress.write_text("BlockedTerm\n", encoding="utf-8")
+
+            # 1. Verify load_suppress_table runs INSIDE hotwords_edit_lock when dry_run=False
+            events: list[str] = []
+            orig_lock = hwe.hotwords_edit_lock
+            orig_load_sup = hw.load_suppress_table
+
+            class _LockSpy:
+                def __init__(self, *args, **kwargs):
+                    self._cm = orig_lock(*args, **kwargs)
+
+                def __enter__(self):
+                    events.append("lock_enter")
+                    return self._cm.__enter__()
+
+                def __exit__(self, *exc):
+                    events.append("lock_exit")
+                    return self._cm.__exit__(*exc)
+
+            def _load_sup_spy(*args, **kwargs):
+                events.append("load_suppress")
+                return orig_load_sup(*args, **kwargs)
+
+            with (
+                mock.patch.object(hwe, "hotwords_edit_lock", side_effect=_LockSpy),
+                mock.patch.object(hw, "load_suppress_table", side_effect=_load_sup_spy),
+            ):
+                r_locked = apply_inline_hotword_ops(
+                    app_dir, [InlineHotwordOp("add_term", "NewLockedTerm")], env=env
+                )
+            self.assertTrue(r_locked.applied)
+            self.assertEqual(events, ["lock_enter", "load_suppress", "lock_exit"])
+
+            # 2. Unreadable suppress.txt (invalid UTF-8) -> fail-closed for add_term/add_alias (live & dry_run)
+            suppress.write_bytes(b"\xff\xfe\x00\x01")
+            for is_dry in (True, False):
+                r_fail = apply_inline_hotword_ops(
+                    app_dir,
+                    [
+                        InlineHotwordOp("add_term", "ShouldNotAdd"),
+                        InlineHotwordOp("add_alias", "ShouldNotAlias", "别名甲"),
+                    ],
+                    dry_run=is_dry,
+                    env=env,
+                )
+                self.assertFalse(r_fail.applied)
+                self.assertFalse(r_fail.changed)
+                self.assertEqual(len(r_fail.skipped_reasons), 2)
+                self.assertTrue(all(r.startswith("suppress_unreadable:") for r in r_fail.skipped_reasons))
+                self.assertIn("屏蔽表异常未加入", r_fail.toast_text)
+
+            # remove_term still works when suppress.txt is unreadable
+            r_rm = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("remove_term", "OldTerm")], env=env
+            )
+            self.assertTrue(r_rm.applied)
+            self.assertEqual(r_rm.removed_terms, ("OldTerm",))
+            self.assertNotIn("ShouldNotAdd", personal.read_text(encoding="utf-8"))
+
+    def test_apply_rejects_secret_batch_before_disk_and_never_echoes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td) / ".agent-voice-input"
+            env = {"HOME": td, "AGENT_VOICE_INPUT_HOME": str(app_dir)}
+            syn_sk = "sk-" + "proj-" + "Z" * 32
+
+            for is_dry in (False, True):
+                res = apply_inline_hotword_ops(
+                    app_dir,
+                    [
+                        InlineHotwordOp("add_term", "HarmlessOne"),
+                        InlineHotwordOp("add_term", syn_sk),
+                    ],
+                    dry_run=is_dry,
+                    env=env,
+                )
+                self.assertFalse(res.applied)
+                self.assertFalse(res.changed)
+                self.assertEqual(res.skipped_reasons, (SECRET_REJECTED_REASON,))
+                self.assertEqual(res.toast_text, SECRET_REJECTED_TOAST)
+                self.assertNotIn(syn_sk, res.toast_text)
+                self.assertFalse((app_dir / "hotwords" / "personal.txt").exists())
 
     def test_collisions_limits_invalid_ops_and_toast_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -887,15 +887,17 @@ class TestHotwordsTailRecallIntegration(unittest.TestCase):
 
                 # Turn 5: existing Block 0 dropped on tight cold turn MUST still block CID commit
                 # even when recalled_vocabulary is present in final_block!
+                from agent_voice_input.refiner_core import resolve_refiner_prompt
+
                 big_vocab = format_stage2_vocabulary_hints([f"Term{i:03d}" for i in range(80)])
-                sys_full = prompts.REFINER_SYSTEM_PROMPT
+                sys_full = resolve_refiner_prompt(ref.cfg, mode="agent")
                 tight_cold = (
                     len(
                         f"{_AGY_PROMPT_PREFIX}{sys_full}\n\n{build_final_refiner_block('极长测试', recalled_vocabulary='FastAPI')}".encode(
                             "utf-8"
                         )
                     )
-                    + 400
+                    + 200
                 )
                 with patch("agent_voice_input.refiner_agy._AGY_MAX_PROMPT_BYTES", tight_cold):
                     r5 = ref.refine(

@@ -465,6 +465,65 @@ class TestDiagnoseStartupFields(unittest.TestCase):
                 d_mac.close()
                 d_lin.close()
 
+    def test_inline_command_delivery_ok_flags_and_diag_allowlist(self) -> None:
+        from agent_voice_input.diagnose import (
+            _is_record_delivered_ok,
+            diagnose_record_flags,
+            summarize_diag_records,
+        )
+
+        rec_pure = {
+            "seq_id": 1,
+            "ok": True,
+            "mode": "general",
+            "pasted": False,
+            "clipboard": False,
+            "dry_run": False,
+            "paste_reason": "inline_command",
+            "delivery_status": "inline_command",
+            "asr_ms": 300,
+            "refine_ms": 400,
+            "total_ms": 750,
+            "inline_hotwords_kind": "pure_command",
+            "inline_hotwords_ops": 1,
+            "inline_hotwords_changed": True,
+            "inline_hotwords_error": False,
+        }
+        san = _sanitize_diag_record(rec_pure, lambda s: s)
+        self.assertEqual(san["delivery_status"], "inline_command")
+        self.assertEqual(san["inline_hotwords_kind"], "pure_command")
+        self.assertEqual(san["inline_hotwords_ops"], 1)
+        self.assertIs(san["inline_hotwords_changed"], True)
+        self.assertIs(san["inline_hotwords_error"], False)
+
+        # Delivered OK, zero SKIP flags, counted as ok_count in summary
+        self.assertTrue(_is_record_delivered_ok(san))
+        self.assertEqual(diagnose_record_flags(san, is_first_for_session=True), [])
+        summary = summarize_diag_records([{**san, "diag_flags": []}])
+        self.assertEqual(summary["ok_count"], 1)
+        self.assertEqual(summary["failed_or_skipped"], 0)
+
+        # Legacy record with empty delivery_status + paste_reason="inline_command" is also delivered OK
+        rec_legacy = {**rec_pure, "delivery_status": ""}
+        self.assertTrue(_is_record_delivered_ok(rec_legacy))
+        self.assertFalse(_is_record_delivered_ok({**rec_pure, "ok": False}))
+
+        # Invalid enum value for inline_hotwords_kind is blanked; wrong types are dropped
+        san_bad = _sanitize_diag_record(
+            {
+                "delivery_status": "inline_command",
+                "inline_hotwords_kind": "bogus_kind",
+                "inline_hotwords_ops": "not-an-int",
+                "inline_hotwords_changed": "yes",
+                "inline_hotwords_error": 1,
+            },
+            lambda s: s,
+        )
+        self.assertEqual(san_bad["inline_hotwords_kind"], "")
+        self.assertNotIn("inline_hotwords_ops", san_bad)
+        self.assertNotIn("inline_hotwords_changed", san_bad)
+        self.assertNotIn("inline_hotwords_error", san_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,22 +63,35 @@ _DELIVERY_FAIL_REASONS: frozenset[str] = frozenset(
     {"clipboard_failed", "paste_failed", "delivery_failed", "delivery_error"}
 )
 _VALID_DELIVERY_STATUS_ENUMS: frozenset[str] = frozenset(
-    {"", "pasted", "copied", "dry_run", "undelivered_recoverable", "undelivered_unrecoverable"}
+    {
+        "",
+        "pasted",
+        "copied",
+        "dry_run",
+        "inline_command",
+        "undelivered_recoverable",
+        "undelivered_unrecoverable",
+    }
+)
+_VALID_INLINE_HOTWORDS_KIND_ENUMS: frozenset[str] = frozenset(
+    {"", "pure_command", "mixed", "normal"}
 )
 _DELIVER_STALL_MS: int = 600
 
 
 def _is_record_delivered_ok(rec: Mapping[str, Any]) -> bool:
-    """Return True iff the local diagnostic record represents a genuinely delivered/dry-run success."""
+    """Return True iff the local diagnostic record represents a genuinely delivered/dry-run/inline-command success."""
     if not rec.get("ok", False):
         return False
     ds = str(rec.get("delivery_status") or "").strip().lower()
     if ds in ("undelivered_recoverable", "undelivered_unrecoverable"):
         return False
+    pr = str(rec.get("paste_reason") or "").strip().lower()
+    if ds == "inline_command" or (not ds and pr == "inline_command"):
+        return True
     if rec.get("pasted") is False and not rec.get("dry_run", False):
         if rec.get("clipboard") is False:
             return False
-        pr = str(rec.get("paste_reason") or "").strip().lower()
         if pr in _DELIVERY_FAIL_REASONS:
             return False
     return True
@@ -193,6 +206,7 @@ _DIAG_NUMERIC_FIELDS: frozenset[str] = frozenset(
         "rec_start_ms",
         "startup_first_byte_ms",
         "startup_deadzone_ms",
+        "inline_hotwords_ops",
     }
 )
 _DIAG_BOOL_FIELDS: frozenset[str] = frozenset(
@@ -207,6 +221,8 @@ _DIAG_BOOL_FIELDS: frozenset[str] = frozenset(
         "recitation_rescued",
         "steady_noise_gated",
         "startup_nonzero_timeout",
+        "inline_hotwords_changed",
+        "inline_hotwords_error",
     }
 )
 _DIAG_ENUM_FIELDS: frozenset[str] = frozenset(
@@ -223,6 +239,7 @@ _DIAG_ENUM_FIELDS: frozenset[str] = frozenset(
         "delivery_status",
         "ctx_fallback",
         "matched_by",
+        "inline_hotwords_kind",
     }
 )
 _VALID_CTX_FALLBACK_ENUMS: frozenset[str] = frozenset(
@@ -289,6 +306,8 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
             if k == "ctx_fallback" and val not in _VALID_CTX_FALLBACK_ENUMS:
                 val = ""
             elif k == "delivery_status" and val not in _VALID_DELIVERY_STATUS_ENUMS:
+                val = ""
+            elif k == "inline_hotwords_kind" and val not in _VALID_INLINE_HOTWORDS_KIND_ENUMS:
                 val = ""
             elif k == "matched_by":
                 val = _sanitize_diag_matched_by(val)

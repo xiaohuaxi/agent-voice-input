@@ -53,6 +53,13 @@ from .http_transport import (
     make_urllib_http_transport,
     urllib_http_transport,
 )
+from .inline_hotwords import (
+    DEFAULT_RECENT_UTTERANCE_MAXLEN,
+    InlineHotwordParseResult,
+    RecentUtterance,
+    build_inline_hotwords_turn_suffix,
+    strip_and_parse_inline_hotwords,
+)
 from .llm_common import (
     AsrContext,
     AsrResult,
@@ -68,6 +75,7 @@ from .prompts import (
     REFINER_SYSTEM_PROMPT,
     REFINER_TASK_REMINDER,
     append_extra_instructions,
+    append_inline_hotwords_addendum,
     strip_vocabulary_hints_echo,
 )
 from .session_ctx import SessionTracker
@@ -97,6 +105,7 @@ class RefinerResult:
     thought_chunks: int = 0
     thought_chars: int = 0
     draft_backfilled: bool = False
+    inline_hotwords: InlineHotwordParseResult | None = None
 
 
 class _RefinerAttemptError(RuntimeError):
@@ -180,16 +189,17 @@ _PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
     "[read-only background log",
     "[read-only prior session reference",
     "[read-only personal dictation log",
+    "[read-only recent dictation",
     "additional context terms (read-only):",
     "skills (spelling reference only):",
 )
 _PROTOCOL_BLOCK_OPEN_RE = re.compile(
-    r"<(session_reference_log|prior_session_reference|personal_dictation_log|workspace_git_status)"
+    r"<(session_reference_log|prior_session_reference|personal_dictation_log|recent_dictation|workspace_git_status)"
     r"\b[^>\n]*\bread_only\s*=\s*['\"]true['\"][^>\n]*>",
     re.IGNORECASE,
 )
 _PROTOCOL_WHOLE_BLOCK_RE = re.compile(
-    r"^\s*<(session_reference_log|prior_session_reference|personal_dictation_log|workspace_git_status)"
+    r"^\s*<(session_reference_log|prior_session_reference|personal_dictation_log|recent_dictation|workspace_git_status)"
     r"(?:\s[^>\n]*)?>.*</\1>\s*$",
     re.IGNORECASE | re.DOTALL,
 )
@@ -242,6 +252,53 @@ def _is_protocol_block_echo(
             if (m := _PERSONAL_LOG_ENTRY_PREFIX_RE.match(line)) and m.group(1).lower() not in draft_low:
                 return True
     return False
+
+
+_PROTOCOL_ECHO_PAIR_RE = re.compile(
+    r"<(session_reference_log|prior_session_reference|personal_dictation_log|"
+    r"recent_dictation|workspace_git_status|vocabulary_hints|task_reminder)"
+    r"(?:\s[^>\n]*)?>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_PROTOCOL_ECHO_STRAY_CLOSE_RE = re.compile(
+    r"</(session_reference_log|prior_session_reference|personal_dictation_log|"
+    r"recent_dictation|workspace_git_status|vocabulary_hints|task_reminder)\s*>",
+    re.IGNORECASE,
+)
+_PROTOCOL_ECHO_DRAFT_TAG_RE = re.compile(
+    r"</?asr_draft_to_clean(?:\s[^>\n]*)?>",
+    re.IGNORECASE,
+)
+
+
+def _is_pure_protocol_block_echo(text: str, clean_draft: str = "") -> bool:
+    """Return True when stripping echoed protocol blocks/empty shells leaves no extra body text."""
+    cur = strip_lenticular_artifacts(text)
+    draft_low = clean_draft.lower()
+    has_echo = False
+
+    def _strip_pair(m: re.Match[str]) -> str:
+        nonlocal has_echo
+        if f"<{m.group(1).lower()}" in draft_low:
+            return m.group(0)
+        has_echo = True
+        return ""
+
+    def _strip_close(m: re.Match[str]) -> str:
+        nonlocal has_echo
+        if f"</{m.group(1).lower()}" in draft_low:
+            return m.group(0)
+        has_echo = True
+        return ""
+
+    while True:
+        nxt = _PROTOCOL_ECHO_PAIR_RE.sub(_strip_pair, cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    cur = _PROTOCOL_ECHO_STRAY_CLOSE_RE.sub(_strip_close, cur)
+    cur = _PROTOCOL_ECHO_DRAFT_TAG_RE.sub("", cur)
+    return has_echo and not cur.strip()
 
 
 def _fallback_result(
@@ -332,6 +389,7 @@ def resolve_refiner_prompt(
     *,
     mode: str = "agent",
     has_personal_history: bool = False,
+    inline_hotwords_enabled: bool | None = None,
 ) -> str:
     if mode == "general":
         base = (
@@ -342,7 +400,35 @@ def resolve_refiner_prompt(
     else:
         base = REFINER_SYSTEM_PROMPT
     extra = cfg.refiner.extra_instructions if cfg is not None else ()
-    return _compose_codex_instructions(append_extra_instructions(base, extra))
+    prompt = _compose_codex_instructions(append_extra_instructions(base, extra))
+    if inline_hotwords_enabled is None:
+        eff_inline = bool(cfg.hotwords.inline_commands) if cfg is not None else False
+    else:
+        eff_inline = bool(inline_hotwords_enabled)
+    return append_inline_hotwords_addendum(prompt, enabled=eff_inline)
+
+
+def _prepare_inline_hotwords_turn(
+    cfg: Config,
+    clean_draft: str,
+    *,
+    mode: str,
+    recent_utterances: Sequence[RecentUtterance] = (),
+) -> tuple[bool, str, tuple[RecentUtterance, ...]]:
+    """Return ``(gate_enabled, turn_suffix, injected_recent_utterances)`` for Stage 2 text refinement turns."""
+    if not cfg.hotwords.inline_commands:
+        return False, "", ()
+    gate_enabled, suffix = build_inline_hotwords_turn_suffix(
+        draft=clean_draft,
+        mode=mode,
+        recent_utterances=recent_utterances,
+    )
+    injected_recent = (
+        tuple(recent_utterances[-DEFAULT_RECENT_UTTERANCE_MAXLEN :])
+        if (gate_enabled and "<recent_dictation" in suffix)
+        else ()
+    )
+    return gate_enabled, suffix, injected_recent
 
 
 def _compose_codex_instructions(sys_prompt: str) -> str:
@@ -406,6 +492,7 @@ def build_final_refiner_block(
     git_context: str = "",
     tail_vocabulary: str = "",
     recalled_vocabulary: str = "",
+    inline_hotwords_suffix: str = "",
 ) -> str:
     parts: list[str] = []
     ws_body = "\n\n".join(
@@ -417,7 +504,10 @@ def build_final_refiner_block(
         parts.append(recalled_blk)
     parts.append(f"<asr_draft_to_clean>\n{draft_text.strip()}\n</asr_draft_to_clean>")
     parts.append(REFINER_TASK_REMINDER)
-    return "\n".join(parts)
+    out = "\n".join(parts)
+    if inline_hotwords_suffix:
+        out = f"{out}{inline_hotwords_suffix}"
+    return out
 
 
 def build_refiner_context_chunks(
@@ -558,6 +648,7 @@ def build_refiner_request_blocks(
     tail_vocabulary: str = "",
     recalled_vocabulary: str = "",
     general_history: Sequence[str] = (),
+    inline_hotwords_suffix: str = "",
 ) -> tuple[list[str], str]:
     vocab_blk = vocabulary_hints.strip()
     if mode == "general":
@@ -567,7 +658,10 @@ def build_refiner_request_blocks(
                 if formatted := format_personal_dictation_chunk(chunk):
                     blocks.append(formatted)
         return blocks, build_final_refiner_block(
-            clean_draft, git_context="", recalled_vocabulary=recalled_vocabulary
+            clean_draft,
+            git_context="",
+            recalled_vocabulary=recalled_vocabulary,
+            inline_hotwords_suffix=inline_hotwords_suffix,
         )
     context_blocks, git_ctx = build_refiner_context_chunks(
         cfg,
@@ -584,6 +678,7 @@ def build_refiner_request_blocks(
         git_context=git_ctx,
         tail_vocabulary=tail_vocabulary,
         recalled_vocabulary=recalled_vocabulary,
+        inline_hotwords_suffix=inline_hotwords_suffix,
     )
 
 
@@ -759,6 +854,8 @@ def _run_refiner_retry_loop(
     thought_stats_fn: Callable[[], tuple[int, int]] | None = None,
     has_vocabulary_hints: bool = False,
     has_personal_history: bool = False,
+    inline_hotwords_gate_enabled: bool = False,
+    inline_hotwords_recent_utterances: Sequence[RecentUtterance] = (),
 ) -> RefinerResult:
     deadline = t0 + tsec
     max_retries = max(0, int(cfg.refiner.max_retries))
@@ -843,19 +940,85 @@ def _run_refiner_retry_loop(
                         f"Refiner HTTP response exceeded timeout budget ({tsec:.2f}s)",
                         retry_kind="transient",
                     )
-                if _is_protocol_block_echo(
-                    out_txt,
-                    clean_draft,
-                    has_personal_history=has_personal_history,
-                    strip_vocab_echo=has_vocabulary_hints,
-                ):
-                    raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
                 thought_chunks, thought_chars = (
                     thought_stats_fn() if thought_stats_fn is not None else (0, 0)
                 )
-                cleaned_out, draft_backfilled = _clean_model_out(
-                    out_txt, clean_draft, strip_vocab_echo=has_vocabulary_hints
-                )
+                inline_res: InlineHotwordParseResult | None
+                if not cfg.hotwords.inline_commands:
+                    if _is_protocol_block_echo(
+                        out_txt,
+                        clean_draft,
+                        has_personal_history=has_personal_history,
+                        strip_vocab_echo=has_vocabulary_hints,
+                    ):
+                        raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
+                    cleaned_out, draft_backfilled = _clean_model_out(
+                        out_txt, clean_draft, strip_vocab_echo=has_vocabulary_hints
+                    )
+                    inline_res = None
+                else:
+                    parse_res = strip_and_parse_inline_hotwords(
+                        out_txt,
+                        gate_enabled=inline_hotwords_gate_enabled,
+                        draft=clean_draft,
+                        recent_utterances=inline_hotwords_recent_utterances,
+                        redact_fn=lambda s: redact_secrets(s, env, cfg=cfg, extra_secrets=secrets),
+                    )
+                    if inline_hotwords_gate_enabled and parse_res.had_sentinel:
+                        if parse_res.kind == "pure_command":
+                            cleaned_out, draft_backfilled, inline_res = "", False, parse_res
+                        elif _is_pure_protocol_block_echo(parse_res.clean_body, clean_draft):
+                            cleaned_out, draft_backfilled = "", False
+                            inline_res = replace(
+                                parse_res,
+                                kind="pure_command",
+                                clean_body="",
+                                ops=(),
+                                parse_error="protocol_echo",
+                            )
+                        else:
+                            cleaned_body, body_empty = _clean_model_out(
+                                parse_res.clean_body,
+                                "",
+                                strip_vocab_echo=(
+                                    has_vocabulary_hints
+                                    and "<vocabulary_hints" not in clean_draft.lower()
+                                    and "</vocabulary_hints>" not in clean_draft.lower()
+                                ),
+                            )
+                            if body_empty:
+                                cleaned_out, draft_backfilled = "", False
+                                inline_res = replace(parse_res, kind="pure_command", clean_body="")
+                            elif _is_protocol_block_echo(
+                                cleaned_body,
+                                clean_draft,
+                                has_personal_history=has_personal_history,
+                                strip_vocab_echo=has_vocabulary_hints,
+                            ):
+                                raise _RefinerAttemptError(
+                                    "refiner echoed protocol block", retry_kind="never"
+                                )
+                            else:
+                                cleaned_out, draft_backfilled = cleaned_body, False
+                                inline_res = (
+                                    parse_res
+                                    if cleaned_body == parse_res.clean_body
+                                    else replace(parse_res, clean_body=cleaned_body)
+                                )
+                    else:
+                        if parse_res.clean_body and _is_protocol_block_echo(
+                            parse_res.clean_body,
+                            clean_draft,
+                            has_personal_history=has_personal_history,
+                            strip_vocab_echo=has_vocabulary_hints,
+                        ):
+                            raise _RefinerAttemptError(
+                                "refiner echoed protocol block", retry_kind="never"
+                            )
+                        cleaned_out, draft_backfilled = _clean_model_out(
+                            parse_res.clean_body, clean_draft, strip_vocab_echo=has_vocabulary_hints
+                        )
+                        inline_res = parse_res if parse_res.had_sentinel else None
                 return RefinerResult(
                     cleaned_out,
                     provider_name,
@@ -873,6 +1036,7 @@ def _run_refiner_retry_loop(
                     thought_chunks=max(0, int(thought_chunks)),
                     thought_chars=max(0, int(thought_chars)),
                     draft_backfilled=draft_backfilled,
+                    inline_hotwords=inline_res,
                 )
             except _RefinerAttemptError as err:
                 _check_cancel()
@@ -964,6 +1128,7 @@ class BaseRefiner:
         recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
+        recent_utterances: Sequence[RecentUtterance] = (),
     ) -> RefinerResult:
         raise NotImplementedError
 
@@ -1015,6 +1180,8 @@ class _HttpTransportRefiner(BaseRefiner):
         used_prior_session: bool = False,
         has_vocabulary_hints: bool = False,
         has_personal_history: bool = False,
+        inline_hotwords_gate_enabled: bool = False,
+        inline_hotwords_recent_utterances: Sequence[RecentUtterance] = (),
     ) -> RefinerResult:
         if is_forbidden_chatgpt_backend_api_url(url):
             return _fallback_result(
@@ -1073,6 +1240,8 @@ class _HttpTransportRefiner(BaseRefiner):
             cancel_token=cancel_token,
             has_vocabulary_hints=has_vocabulary_hints,
             has_personal_history=has_personal_history,
+            inline_hotwords_gate_enabled=inline_hotwords_gate_enabled,
+            inline_hotwords_recent_utterances=inline_hotwords_recent_utterances,
         )
 
 
@@ -1096,7 +1265,9 @@ class NoopRefiner(BaseRefiner):
         recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
+        recent_utterances: Sequence[RecentUtterance] = (),
     ) -> RefinerResult:
+        _ = recent_utterances
         draft, single_hop = _unpack(asr_input)
         if single_hop and isinstance(asr_input, AsrResult):
             return RefinerResult(

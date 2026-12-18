@@ -50,6 +50,7 @@ from .config import (
     Config,
     ProviderCredentials,
     redact_secrets,
+    resolve_app_home_dir,
     resolve_archive_audio_dir,
     resolve_archive_transcripts_dir,
     resolve_credentials,
@@ -62,7 +63,7 @@ from .control_ipc import (
     format_local_iso_ts,
     generate_utterance_id,
 )
-from .general_history import GeneralHistoryStore
+from .general_history import GeneralHistoryStore, normalize_app_bucket_id
 from .hotwords import (
     HotwordEntry,
     load_hotwords_table,
@@ -82,6 +83,17 @@ from .hud import (
     is_toast_hud_state,
     plan_main_hud_transition,
     resolve_ui_language,
+)
+from .inline_hotwords import (
+    InlineHotwordApplyResult,
+    InlineHotwordParseResult,
+    RecentUtterance,
+    RecentUtteranceBuffer,
+    SECRET_REJECTED_REASON,
+    SECRET_REJECTED_TOAST,
+    _contains_secret,
+    apply_inline_hotword_ops,
+    lexical_pre_gate,
 )
 from .llm_common import AsrResult
 from .platform_common import (
@@ -198,6 +210,7 @@ class PipelineResult:
     workspace_cwd: str = ""
     utterance_id: str = ""
     record_ts_iso: str = ""
+    inline_hotwords_apply: InlineHotwordApplyResult | None = None
 
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
@@ -223,8 +236,15 @@ def sanitize_model_display(
     return txt[:max_len]
 
 
+def _is_pure_inline_hotword_command(ref_res: RefinerResult | None) -> bool:
+    inline_hw = ref_res.inline_hotwords if ref_res is not None else None
+    return bool(inline_hw is not None and inline_hw.kind == "pure_command")
+
+
 def _derive_delivery_status(res: PipelineResult, *, dry_run: bool) -> str:
     if res.ok:
+        if _is_pure_inline_hotword_command(res.refined) and res.asr_missed_chunks == 0:
+            return "inline_command"
         if res.paste is None:
             return "dry_run" if dry_run else "pasted"
         if res.paste.pasted:
@@ -276,7 +296,15 @@ def build_pipeline_summary(
         "refiner_fallback": res.refined.used_fallback if res.refined else "",
         "pasted": res.paste.pasted if res.paste else False,
         "clipboard": res.paste.clipboard if res.paste else False,
-        "paste_reason": res.paste.reason if res.paste else ("dry_run" if dry_run and res.ok else ""),
+        "paste_reason": (
+            res.paste.reason
+            if res.paste
+            else (
+                "inline_command"
+                if (res.ok and _is_pure_inline_hotword_command(res.refined) and res.asr_missed_chunks == 0)
+                else ("dry_run" if dry_run and res.ok else "")
+            )
+        ),
         "delivery_status": _derive_delivery_status(res, dry_run=dry_run),
         "raw_audio_sec": round(res.gate.duration_sec, 3) if res.gate else 0.0,
         "voiced_audio_sec": round(res.gate.voiced_sec, 3) if res.gate else 0.0,
@@ -363,6 +391,17 @@ def build_pipeline_summary(
         summary["startup_deadzone_ms"] = max(0, int(startup_deadzone_ms))
     if startup_nonzero_timeout:
         summary["startup_nonzero_timeout"] = True
+    inline_hw = res.refined.inline_hotwords if res.refined is not None else None
+    if inline_hw is not None and (
+        inline_hw.kind in ("pure_command", "mixed") or inline_hw.had_sentinel
+    ):
+        # Strictly privacy-safe enums & counts only — NEVER log terms, aliases, draft, or toast copy.
+        summary["inline_hotwords_kind"] = inline_hw.kind
+        summary["inline_hotwords_ops"] = len(inline_hw.ops)
+        if res.inline_hotwords_apply is not None:
+            summary["inline_hotwords_changed"] = bool(res.inline_hotwords_apply.changed)
+            if res.inline_hotwords_apply.error:
+                summary["inline_hotwords_error"] = True
     return summary
 
 
@@ -946,6 +985,7 @@ class _Stage1State:
     record_ts_iso: str = ""
     ref_res: RefinerResult | None = None
     deliver_ms: int = 0
+    inline_hotwords_apply: InlineHotwordApplyResult | None = None
 
 
 def _make_desktop_same_window_verifier(
@@ -1122,6 +1162,7 @@ def _make_pipeline_result(
     deliver_ms: int = 0,
     saved_audio: str = "",
     error: str = "",
+    inline_hotwords_apply: InlineHotwordApplyResult | None = None,
 ) -> PipelineResult:
     eff_ctx_fb = ""
     if st.eff_mode != "general":
@@ -1162,6 +1203,7 @@ def _make_pipeline_result(
         workspace_cwd=st.workspace_cwd,
         utterance_id=st.utterance_id,
         record_ts_iso=st.record_ts_iso,
+        inline_hotwords_apply=inline_hotwords_apply,
     )
 
 
@@ -2194,6 +2236,140 @@ def _maybe_commit_general_history(
     return stored
 
 
+def _resolve_recent_utterance_scope_key(st: _Stage1State, *, history_gen: int = 0) -> str:
+    """Derive isolated scope key for in-memory ``RecentUtteranceBuffer`` (empty disables cross-turn reuse)."""
+    if st.win.origin_drifted:
+        return ""
+    if st.eff_mode != "general":
+        if skey := _snap_state_key(st.snap):
+            return f"session:{skey}"
+        if ws := (st.workspace_cwd or "").strip():
+            return f"ws:{ws}"
+        return ""
+    app_scope = normalize_app_bucket_id(process=st.win.process, bundle_id=st.win.bundle_id)
+    if not app_scope:
+        return ""
+    win_title = " ".join((st.win.title or "").split())[:80]
+    has_hwnd = st.win.hwnd > 0
+    if not has_hwnd and not win_title:
+        return ""
+    parts = [f"app:{app_scope}"]
+    if has_hwnd:
+        parts.append(f"hwnd:{st.win.hwnd}")
+    if win_title:
+        parts.append(f"title:{win_title}")
+    if history_gen > 0:
+        parts.append(f"gen:{history_gen}")
+    return "|".join(parts)
+
+
+def _apply_inline_hotwords_outcome(
+    parse_res: InlineHotwordParseResult | None,
+    *,
+    env: Mapping[str, str],
+    dry_run: bool,
+    draft: str = "",
+    redact_fn: Callable[[str], str] | None = None,
+) -> InlineHotwordApplyResult | None:
+    """Synchronously apply validated inline hotword ops under single-lock CAS (never raises)."""
+    if parse_res is None:
+        return None
+    eff_redact = redact_fn if redact_fn is not None else (lambda s: redact_secrets(s, env))
+    if SECRET_REJECTED_REASON in parse_res.rejected_reasons or (
+        parse_res.ops and draft and _contains_secret(draft, eff_redact)
+    ):
+        return InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=dry_run,
+            skipped_reasons=(SECRET_REJECTED_REASON,),
+            toast_text=SECRET_REJECTED_TOAST,
+            error=None,
+        )
+    if parse_res.kind not in ("pure_command", "mixed"):
+        return None
+    if not parse_res.ops:
+        if parse_res.kind == "pure_command":
+            err_msg = parse_res.parse_error or "; ".join(parse_res.rejected_reasons) or None
+            return InlineHotwordApplyResult(
+                applied=False,
+                changed=False,
+                dry_run=dry_run,
+                toast_text="热词指令未生效",
+                error=err_msg,
+            )
+        return None
+    try:
+        app_dir = resolve_app_home_dir(env)
+        if app_dir is None:
+            return InlineHotwordApplyResult(
+                applied=False,
+                changed=False,
+                dry_run=dry_run,
+                toast_text="热词更新失败",
+                error="cannot resolve app home directory",
+            )
+        apply_res = apply_inline_hotword_ops(
+            app_dir,
+            parse_res.ops,
+            dry_run=dry_run,
+            env=env,
+            redact_fn=eff_redact,
+        )
+    except Exception as exc:
+        return InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=dry_run,
+            toast_text="热词更新失败",
+            error=str(exc),
+        )
+    if parse_res.kind == "pure_command" and not apply_res.toast_text:
+        return replace(apply_res, toast_text="热词指令未生效")
+    return apply_res
+
+
+_HIGH_PRIORITY_DELIVERY_HUD_STATES: frozenset[str] = frozenset(
+    {
+        "paste_failed",
+        "paste_failed_retry",
+        "partial_asr",
+        "partial_asr_unsaved",
+        "partial_asr_copied",
+        "partial_asr_copied_unsaved",
+    }
+)
+
+
+def _should_emit_inline_hotwords_toast(
+    apply_res: InlineHotwordApplyResult | None,
+    *,
+    hud_st: str,
+    asr_missed_chunks: int = 0,
+) -> bool:
+    """Suppress secondary hotword toast when a delivery failure or partial-ASR warning owns the toast slot."""
+    if apply_res is None or not apply_res.toast_text:
+        return False
+    if asr_missed_chunks > 0 or hud_st in _HIGH_PRIORITY_DELIVERY_HUD_STATES:
+        return False
+    return True
+
+
+def _inline_hotwords_toast_hud_state(apply_res: InlineHotwordApplyResult) -> str:
+    """Choose existing cross-platform HUD toast visual state ('done' vs 'error') for hotword feedback."""
+    if apply_res.error:
+        return "error"
+    if (
+        apply_res.added_terms
+        or apply_res.added_aliases
+        or apply_res.removed_terms
+        or apply_res.removed_aliases
+        or apply_res.noop_items
+    ):
+        return "done"
+    return "error"
+
+
 def _build_refine_kwargs(
     st: _Stage1State,
     *,
@@ -2206,6 +2382,7 @@ def _build_refine_kwargs(
     general_history_cache_key: str = "",
     general_history_eviction_epoch: int = 0,
     general_history_enabled: bool = False,
+    recent_utterances: Sequence[RecentUtterance] = (),
     oauth_pinned_profile: str = "",
     oauth_expected_account_sub: str = "",
     supports_oauth_account_pin: bool = False,
@@ -2261,6 +2438,8 @@ def _build_refine_kwargs(
     if general_eligible and general_history_chunks:
         refine_kw["general_history"] = general_history_chunks
         refine_kw["general_history_eviction_epoch"] = general_history_eviction_epoch
+    if recent_utterances:
+        refine_kw["recent_utterances"] = tuple(recent_utterances)
     if (
         general_eligible
         and (general_history_enabled or bool(general_history_chunks))
@@ -2284,6 +2463,9 @@ def _execute_stage2_refine(
     isolate_refiner_session: bool = False,
     general_history: GeneralHistoryStore | None = None,
     will_run_stage2: bool = True,
+    recent_utterances: RecentUtteranceBuffer | None = None,
+    recent_utterances_gen: int = 0,
+    inline_commands_enabled: bool = False,
     oauth_pinned_profile: str = "",
     oauth_expected_account_sub: str = "",
 ) -> RefinerResult:
@@ -2318,6 +2500,20 @@ def _execute_stage2_refine(
         recalled_vocabulary = recall_stage2_overflow_vocabulary_hints(
             st.asr_res.text, st.stage2_overflow_entries
         )
+    recent_items: tuple[RecentUtterance, ...] = ()
+    if (
+        will_run_stage2
+        and inline_commands_enabled
+        and recent_utterances is not None
+        and st.asr_res.text
+        and lexical_pre_gate(st.asr_res.text, mode=st.eff_mode)
+    ):
+        scope_key = _resolve_recent_utterance_scope_key(st, history_gen=recent_utterances_gen)
+        if scope_key:
+            recent_items = recent_utterances.query(
+                mode=st.eff_mode,
+                scope_key=scope_key,
+            )
     refine_kw = _build_refine_kwargs(
         st,
         tracker=tracker,
@@ -2329,6 +2525,7 @@ def _execute_stage2_refine(
         general_history_cache_key=gh_cache_key,
         general_history_eviction_epoch=gh_eviction_epoch,
         general_history_enabled=general_history_eligible,
+        recent_utterances=recent_items,
         oauth_pinned_profile=oauth_pinned_profile,
         oauth_expected_account_sub=oauth_expected_account_sub,
         supports_oauth_account_pin=bool(getattr(refiner, "_supports_oauth_account_pin", False)),
@@ -2374,6 +2571,7 @@ def run_pipeline_once(
     origin_probe: _OriginWindowProbe | None = None,
     build_id: str | None = None,
     resolved_refiner_provider: str | None = None,
+    recent_utterances: RecentUtteranceBuffer | None = None,
 ) -> PipelineResult:
     eff_env = os.environ if env is None else env
     eff_creds = creds or resolve_credentials(cfg, eff_env)
@@ -2515,7 +2713,58 @@ def run_pipeline_once(
                 cancel_reason_fn=_cancel_reason,
                 isolate_refiner_session=isolate_refiner_session,
                 will_run_stage2=will_refine,
+                recent_utterances=recent_utterances,
+                inline_commands_enabled=bool(cfg.hotwords.inline_commands),
             )
+            eff_redact_str = lambda s: redact_secrets(
+                s, eff_env, cfg=cfg, extra_secrets=eff_creds.all_secret_values()
+            )
+            inline_hw = ref_res.inline_hotwords if ref_res is not None else None
+            is_pure_inline_cmd = bool(inline_hw is not None and inline_hw.kind == "pure_command")
+            is_mixed_inline_cmd = bool(inline_hw is not None and inline_hw.kind == "mixed")
+            has_secret_reject = bool(
+                inline_hw is not None and SECRET_REJECTED_REASON in inline_hw.rejected_reasons
+            )
+            if is_pure_inline_cmd:
+                if cancel_token is not None and not cancel_token.try_commit():
+                    raise OperationCancelled(cancel_token.reason or "cancelled")
+                if st.asr_missed_chunks > 0:
+                    st.inline_hotwords_apply = None
+                    saved_p = _stash_failed()
+                    return _make_pipeline_result(
+                        seq_id,
+                        audio_source,
+                        st,
+                        ok=False,
+                        final_text="",
+                        skipped_reason="partial_asr",
+                        refined=ref_res,
+                        paste=None,
+                        deliver_ms=0,
+                        saved_audio=saved_p,
+                        inline_hotwords_apply=None,
+                    )
+                apply_res = _apply_inline_hotwords_outcome(
+                    inline_hw,
+                    env=eff_env,
+                    dry_run=dry_run,
+                    draft=st.asr_res.text,
+                    redact_fn=eff_redact_str,
+                )
+                st.inline_hotwords_apply = apply_res
+                return _make_pipeline_result(
+                    seq_id,
+                    audio_source,
+                    st,
+                    ok=True,
+                    final_text="",
+                    skipped_reason="",
+                    refined=ref_res,
+                    paste=None,
+                    deliver_ms=0,
+                    saved_audio="",
+                    inline_hotwords_apply=apply_res,
+                )
             cand_text = (ref_res.text.strip() if ref_res else "") or st.asr_res.text.strip()
 
             deliver_ms = 0
@@ -2567,6 +2816,18 @@ def run_pipeline_once(
                 raise OperationCancelled(_cancel_reason() or "cancelled")
             if cancel_token is not None:
                 cancel_token.try_commit()
+            apply_res = (
+                _apply_inline_hotwords_outcome(
+                    inline_hw,
+                    env=eff_env,
+                    dry_run=dry_run,
+                    draft=st.asr_res.text,
+                    redact_fn=eff_redact_str,
+                )
+                if (st.asr_missed_chunks == 0 and (is_mixed_inline_cmd or has_secret_reject))
+                else None
+            )
+            st.inline_hotwords_apply = apply_res
             delivery_failed = paste_out is not None and not paste_out.pasted and not paste_out.clipboard
             saved_p = _stash_failed() if (delivery_failed or st.asr_missed_chunks > 0) else ""
             eff_skip = (
@@ -2589,7 +2850,27 @@ def run_pipeline_once(
                 paste=paste_out,
                 deliver_ms=deliver_ms,
                 saved_audio=saved_p,
+                inline_hotwords_apply=apply_res,
             )
+            if (
+                recent_utterances is not None
+                and cfg.hotwords.inline_commands
+                and not dry_run
+                and not delivery_failed
+                and st.asr_missed_chunks == 0
+                and audio_source not in ("selftest_wav", "probe_route")
+                and ref_res is not None
+                and not ref_res.used_fallback
+                and cand_text.strip()
+            ):
+                if rec_scope := _resolve_recent_utterance_scope_key(st):
+                    recent_utterances.record(
+                        st.asr_res.text.strip(),
+                        cand_text,
+                        mode=st.eff_mode,
+                        scope_key=rec_scope,
+                        redact_fn=eff_redact_str,
+                    )
             if not delivery_failed:
                 _maybe_spawn_utterance_archive(
                     cfg=cfg,
@@ -2612,8 +2893,12 @@ def run_pipeline_once(
         except OperationCancelled as cancel_exc:
             rsn = cancel_exc.reason or _cancel_reason() or "cancelled"
             cand_draft = (
-                (st.ref_res.text.strip() if st.ref_res else "")
-                or (st.asr_res.text.strip() if st.asr_res else "")
+                ""
+                if _is_pure_inline_hotword_command(st.ref_res)
+                else (
+                    (st.ref_res.text.strip() if st.ref_res else "")
+                    or (st.asr_res.text.strip() if st.asr_res else "")
+                )
             )
             return _cancel_res(
                 rsn,
@@ -3157,6 +3442,10 @@ def finalize_commit_slot_outcome(
     redact_text_fn: Callable[[str], str] | None = None,
     can_commit_history_fn: Callable[[], bool] | None = None,
     on_history_committed: Callable[[], None] | None = None,
+    recent_utterances: RecentUtteranceBuffer | None = None,
+    inline_commands_enabled: bool = False,
+    recent_utterances_gen: int = 0,
+    can_record_recent_fn: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, Any], str, int, str] | None:
     """Finalize one completed commit slot into ``(summary, hud_state, hud_duration_ms, beep_kind)``."""
     hud_st, hud_dur_ms, beep_k = "", 0, ""
@@ -3241,6 +3530,59 @@ def finalize_commit_slot_outcome(
         return _cancelled_outcome()
 
     assert st.asr_res is not None
+    eff_redact_text = (
+        redact_text_fn if redact_text_fn is not None else (lambda s: redact_secrets(s, env))
+    )
+    inline_hw = ref_res.inline_hotwords if ref_res is not None else None
+    is_pure_inline_cmd = bool(inline_hw is not None and inline_hw.kind == "pure_command")
+    is_mixed_inline_cmd = bool(inline_hw is not None and inline_hw.kind == "mixed")
+    has_secret_reject = bool(
+        inline_hw is not None and SECRET_REJECTED_REASON in inline_hw.rejected_reasons
+    )
+    if is_pure_inline_cmd:
+        if not task.cancel_token.try_commit():
+            return _cancelled_outcome()
+        if st.asr_missed_chunks > 0:
+            st.inline_hotwords_apply = None
+            saved_p = stash_fn()
+            hud_st = "partial_asr" if saved_p else "partial_asr_unsaved"
+            res_cmd_partial = _make_pipeline_result(
+                task.seq_id,
+                task.audio_source,
+                st,
+                ok=False,
+                final_text="",
+                skipped_reason="partial_asr",
+                refined=ref_res,
+                paste=None,
+                deliver_ms=0,
+                saved_audio=saved_p,
+                inline_hotwords_apply=None,
+            )
+            return summarize_fn(res_cmd_partial), hud_st, 0, ""
+        apply_res = _apply_inline_hotwords_outcome(
+            inline_hw,
+            env=env,
+            dry_run=bool(task.no_paste),
+            draft=st.asr_res.text,
+            redact_fn=eff_redact_text,
+        )
+        st.inline_hotwords_apply = apply_res
+        res_cmd = _make_pipeline_result(
+            task.seq_id,
+            task.audio_source,
+            st,
+            ok=True,
+            final_text="",
+            skipped_reason="",
+            refined=ref_res,
+            paste=None,
+            deliver_ms=0,
+            saved_audio="",
+            inline_hotwords_apply=apply_res,
+        )
+        return summarize_fn(res_cmd), "", 0, ""
+
     final_text = (ref_res.text.strip() if ref_res else "") or st.asr_res.text.strip()
 
     deliver_ms = 0
@@ -3283,6 +3625,19 @@ def finalize_commit_slot_outcome(
             return _cancelled_outcome()
         task.cancel_token.try_commit()
 
+    apply_res = (
+        _apply_inline_hotwords_outcome(
+            inline_hw,
+            env=env,
+            dry_run=bool(task.no_paste),
+            draft=st.asr_res.text,
+            redact_fn=eff_redact_text,
+        )
+        if (st.asr_missed_chunks == 0 and (is_mixed_inline_cmd or has_secret_reject))
+        else None
+    )
+    st.inline_hotwords_apply = apply_res
+
     delivery_failed = paste_out is not None and not paste_out.pasted and not paste_out.clipboard
     saved_p = stash_fn() if (delivery_failed or st.asr_missed_chunks > 0) else ""
     delivery_failed, eff_skip, hud_st, beep_k = classify_delivered_commit_hud(
@@ -3306,6 +3661,7 @@ def finalize_commit_slot_outcome(
         paste=paste_out,
         deliver_ms=deliver_ms,
         saved_audio=saved_p,
+        inline_hotwords_apply=apply_res,
     )
     _maybe_commit_general_history(
         general_history=general_history,
@@ -3323,6 +3679,26 @@ def finalize_commit_slot_outcome(
         can_commit_fn=can_commit_history_fn,
         on_committed=on_history_committed,
     )
+    if (
+        recent_utterances is not None
+        and inline_commands_enabled
+        and not task.no_paste
+        and not delivery_failed
+        and st.asr_missed_chunks == 0
+        and task.audio_source not in ("selftest_wav", "probe_route")
+        and ref_res is not None
+        and not ref_res.used_fallback
+        and final_text.strip()
+        and (can_record_recent_fn is None or can_record_recent_fn())
+    ):
+        if rec_scope := _resolve_recent_utterance_scope_key(st, history_gen=recent_utterances_gen):
+            recent_utterances.record(
+                st.asr_res.text.strip(),
+                final_text,
+                mode=st.eff_mode,
+                scope_key=rec_scope,
+                redact_fn=eff_redact_text,
+            )
     if not delivery_failed and on_archive_ready is not None:
         try:
             on_archive_ready(res_ok)

@@ -32,8 +32,10 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     # Standalone ChatGPT OAuth client and auth CLI (cross-platform + Windows ACL/browser)
     "tests.test_openai_oauth",
     "tests.test_cli_auth",
-    # Cross-platform pure-logic cancel, pipeline, HUD/status, and ASR/VAD suites
+    # Cross-platform pure-logic cancel, pipeline, HUD/status, inline hotwords, and ASR/VAD suites
     "tests.test_cancel",
+    "tests.test_inline_hotwords",
+    "tests.test_inline_hotwords_pipeline",
     "tests.test_phase3a_pipeline_cancel",
     "tests.test_phase3b_linear_pipeline",
     "tests.test_v018_ping_hud_status",

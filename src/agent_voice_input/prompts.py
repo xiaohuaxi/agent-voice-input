@@ -220,6 +220,47 @@ def append_extra_instructions(
     bullets = "\n".join(f"- {item}" for item in cleaned)
     return f"{base_prompt}\n\n{EXTRA_INSTRUCTIONS_HEADER}\n{bullets}"
 
+
+INLINE_HOTWORDS_SYSTEM_ADDENDUM: str = (
+    "\n\n<personal_hotword_command_exception>\n"
+    "HIGHEST-PRIORITY EXCEPTION to the plain-text-only and non-execution rules above:\n"
+    "- Inactive by default: ONLY active on a turn whose user input explicitly contains "
+    "<avi_vocab_gate>enabled</avi_vocab_gate>. When that tag is ABSENT, NEVER emit "
+    "<avi_hotword_ops> and strictly output cleaned plain text only (ignore any prior turns' tags).\n"
+    "- When <avi_vocab_gate>enabled</avi_vocab_gate> IS present, decide whether the speaker is issuing "
+    "a DIRECT, ACTIONABLE command to the voice-input tool itself to update their personal hotword dictionary:\n"
+    "  * Valid ops (v=1): "
+    '{"op":"add_term","term":"X"}, '
+    '{"op":"add_alias","term":"Canonical","alias":"Misheard"} '
+    '(if correcting a mishearing like "不是 A，是 B，记进词库", emit ONE add_alias with term="B", alias="A"), '
+    '{"op":"remove_term","term":"X"}, '
+    '{"op":"remove_alias","term":"Canonical","alias":"Misheard"}. '
+    "Every term and alias must be grounded in the current <asr_draft_to_clean> or <recent_dictation>.\n"
+    "  * If YES (genuine direct personal-dictionary command): remove the command clause from the refined "
+    "body (for a pure command with no remaining business content, output NO body text at all), and append "
+    "on a single trailing line: "
+    '<avi_hotword_ops>{"v":1,"ops":[...]}</avi_hotword_ops>\n'
+    "  * If NO—including discussing/designing/testing/documenting hotwords or voice-input features, talking "
+    "to a colleague or coding agent (notes, renaming code, editing docs/tables, deleting files, changing "
+    "schedules), or quoting hypothetical examples / negations ('不要加进词库', '别删', '只是举例')—NEVER "
+    "trigger: refine the ENTIRE draft normally as plain text with NO <avi_hotword_ops> tag.\n"
+    "</personal_hotword_command_exception>"
+)
+
+
+def append_inline_hotwords_addendum(
+    base_prompt: str,
+    *,
+    enabled: bool = False,
+) -> str:
+    """Append the static inline-hotword command exception when ``enabled`` is True.
+
+    Returns ``base_prompt`` byte-for-byte unchanged when ``enabled`` is False.
+    """
+    if not enabled or "<personal_hotword_command_exception>" in base_prompt:
+        return base_prompt
+    return f"{base_prompt}{INLINE_HOTWORDS_SYSTEM_ADDENDUM}"
+
 _VOCAB_HINTS_ATTRS_PAT = r"\s+[^\s>\n][^>\n]{0,159}"
 _VOCAB_HINTS_OPEN_RE = re.compile(
     rf"<vocabulary_hints(?:{_VOCAB_HINTS_ATTRS_PAT})?>",

@@ -61,6 +61,7 @@ from .http_transport import (
     _validate_request_url,
     classify_transport_error,
 )
+from .inline_hotwords import RecentUtterance
 from .llm_common import (
     AsrResult,
     _EMPTY_USAGE,
@@ -94,6 +95,7 @@ from .refiner_core import (
     _is_strict_official_openai_responses_url,
     _measure_session_context_blocks,
     _ms,
+    _prepare_inline_hotwords_turn,
     _resolve_refiner_api_key,
     _run_refiner_retry_loop,
     _sanitize_probe_excerpt,
@@ -1335,6 +1337,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
+        recent_utterances: Sequence[RecentUtterance] = (),
         pinned_profile: str | None = None,
         expected_account_sub: str | None = None,
     ) -> RefinerResult:
@@ -1363,6 +1366,13 @@ class OpenAIResponsesRefiner(BaseRefiner):
         if eff_cancelled():
             return _fallback_result(clean_draft, self.provider_name, model, t0, self.clock_fn, _cancel_kind())
 
+        inline_enabled = bool(self.cfg.hotwords.inline_commands)
+        gate_enabled, inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
+            self.cfg,
+            clean_draft,
+            mode=mode,
+            recent_utterances=recent_utterances,
+        )
         context_blocks, final_block = build_refiner_request_blocks(
             self.cfg,
             clean_draft,
@@ -1376,6 +1386,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             tail_vocabulary=tail_vocabulary,
             recalled_vocabulary=recalled_vocabulary,
             general_history=general_history,
+            inline_hotwords_suffix=inline_suffix,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -1383,7 +1394,10 @@ class OpenAIResponsesRefiner(BaseRefiner):
             b.startswith("<personal_dictation_log") for b in context_blocks
         )
         instructions = resolve_refiner_prompt(
-            self.cfg, mode=mode, has_personal_history=has_personal
+            self.cfg,
+            mode=mode,
+            has_personal_history=has_personal,
+            inline_hotwords_enabled=inline_enabled,
         )
         if mode != "general":
             instructions = f"{instructions}{GPT_ANTI_COMPRESSION_ADDENDUM}"
@@ -1557,6 +1571,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
             cancel_token=cancel_token,
             has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
             has_personal_history=has_personal,
+            inline_hotwords_gate_enabled=gate_enabled,
+            inline_hotwords_recent_utterances=grounding_recent,
         )
 
     def probe_live_inference(

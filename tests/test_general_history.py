@@ -944,6 +944,12 @@ class TestPromptsTagsAndEchoProtection(unittest.TestCase):
         # Disabled -> byte-identical to baseline general prompt & blocks even if chunks passed
         self.assertEqual(
             resolve_refiner_prompt(cfg_off, mode="general", has_personal_history=False),
+            f"{prompts.REFINER_GENERAL_SYSTEM_PROMPT}{prompts.CODEX_NO_TOOLS_NOTE}{prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM}",
+        )
+        self.assertEqual(
+            resolve_refiner_prompt(
+                cfg_off, mode="general", has_personal_history=False, inline_hotwords_enabled=False
+            ),
             f"{prompts.REFINER_GENERAL_SYSTEM_PROMPT}{prompts.CODEX_NO_TOOLS_NOTE}",
         )
         blks_base, fin_base = build_refiner_request_blocks(

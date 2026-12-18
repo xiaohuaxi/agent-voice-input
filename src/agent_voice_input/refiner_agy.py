@@ -37,6 +37,7 @@ from .config import (
     validate_effort_value,
 )
 from .http_retry import make_rate_pacer_key
+from .inline_hotwords import RecentUtterance
 from .llm_common import AsrResult, _EMPTY_USAGE, _TokenUsageTuple, _opt_int
 from .prompts import AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, REFINER_TASK_REMINDER
 from .refiner_core import (
@@ -52,6 +53,7 @@ from .refiner_core import (
     _is_vocab_hints_block,
     _measure_session_context_blocks,
     _ms,
+    _prepare_inline_hotwords_turn,
     _run_refiner_retry_loop,
     _unpack,
     acquire_lock_until,
@@ -171,9 +173,15 @@ def _agy_should_use_fidelity_reminder(eff_mode: str, clean_draft: str, ctx_chars
 
 
 def _agy_replace_task_reminder(block: str, task_reminder: str) -> str:
-    if task_reminder == REFINER_TASK_REMINDER or not block.endswith(REFINER_TASK_REMINDER):
+    if task_reminder == REFINER_TASK_REMINDER:
         return block
-    return block[: -len(REFINER_TASK_REMINDER)] + task_reminder
+    if block.endswith(REFINER_TASK_REMINDER):
+        return block[: -len(REFINER_TASK_REMINDER)] + task_reminder
+    marker = f"\n{REFINER_TASK_REMINDER}\n"
+    idx = block.rfind(marker)
+    if idx >= 0:
+        return block[: idx + 1] + task_reminder + block[idx + 1 + len(REFINER_TASK_REMINDER) :]
+    return block
 
 
 def _agy_head_cut_reference_block(block: str, max_bytes: int) -> str:
@@ -244,18 +252,26 @@ def _agy_final_block_candidates(
     *,
     recalled_vocabulary: str = "",
     task_reminder: str = REFINER_TASK_REMINDER,
+    inline_hotwords_suffix: str = "",
 ) -> list[str]:
     """Return ordered fallback candidates for ``final_block``: full -> recalled-only -> draft-only."""
     candidates = [_agy_replace_task_reminder(final_block, task_reminder)]
     if (recalled_vocabulary or "").strip():
         recalled_only = _agy_replace_task_reminder(
-            build_final_refiner_block(clean_draft, recalled_vocabulary=recalled_vocabulary),
+            build_final_refiner_block(
+                clean_draft,
+                recalled_vocabulary=recalled_vocabulary,
+                inline_hotwords_suffix=inline_hotwords_suffix,
+            ),
             task_reminder,
         )
         if recalled_only not in candidates:
             candidates.append(recalled_only)
     draft_only = _agy_replace_task_reminder(
-        build_final_refiner_block(clean_draft),
+        build_final_refiner_block(
+            clean_draft,
+            inline_hotwords_suffix=inline_hotwords_suffix,
+        ),
         task_reminder,
     )
     if draft_only not in candidates:
@@ -272,6 +288,7 @@ def _agy_fit_full_prompt(
     *,
     recalled_vocabulary: str = "",
     task_reminder: str = REFINER_TASK_REMINDER,
+    inline_hotwords_suffix: str = "",
 ) -> tuple[str, bool, bool, bool]:
     """Assemble a cold-turn AGY prompt within ``max_bytes`` UTF-8 bytes.
 
@@ -288,6 +305,7 @@ def _agy_fit_full_prompt(
         clean_draft,
         recalled_vocabulary=recalled_vocabulary,
         task_reminder=task_reminder,
+        inline_hotwords_suffix=inline_hotwords_suffix,
     )
     eff_final = ""
     base_bytes = 0
@@ -1653,6 +1671,7 @@ class AgyRefiner(BaseRefiner):
         recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
+        recent_utterances: Sequence[RecentUtterance] = (),
     ) -> RefinerResult:
         requested_model = self.cfg.refiner.effective_model("agy")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -1690,6 +1709,13 @@ class AgyRefiner(BaseRefiner):
             )
 
         eff_mode = (mode or "agent").strip().lower() or "agent"
+        inline_enabled = bool(self.cfg.hotwords.inline_commands)
+        gate_enabled, inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
+            self.cfg,
+            clean_draft,
+            mode=eff_mode,
+            recent_utterances=recent_utterances,
+        )
         context_blocks, final_block = build_refiner_request_blocks(
             self.cfg,
             clean_draft,
@@ -1703,6 +1729,7 @@ class AgyRefiner(BaseRefiner):
             tail_vocabulary=tail_vocabulary,
             recalled_vocabulary=recalled_vocabulary,
             general_history=general_history,
+            inline_hotwords_suffix=inline_suffix,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         has_input_vocab = bool(context_blocks and _is_vocab_hints_block(context_blocks[0]))
@@ -1728,7 +1755,10 @@ class AgyRefiner(BaseRefiner):
             )
 
         sys_prompt = resolve_refiner_prompt(
-            self.cfg, mode=eff_mode, has_personal_history=has_personal_history
+            self.cfg,
+            mode=eff_mode,
+            has_personal_history=has_personal_history,
+            inline_hotwords_enabled=inline_enabled,
         )
         want_fidelity_reminder = _agy_should_use_fidelity_reminder(eff_mode, clean_draft, ctx_chars)
         prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
@@ -1918,6 +1948,7 @@ class AgyRefiner(BaseRefiner):
                         clean_draft,
                         max_bytes=_AGY_MAX_PROMPT_BYTES,
                         recalled_vocabulary=recalled_vocabulary,
+                        inline_hotwords_suffix=inline_suffix,
                     )
                     if trimmed:
                         logger.info(
@@ -1982,6 +2013,7 @@ class AgyRefiner(BaseRefiner):
                             clean_draft,
                             recalled_vocabulary=recalled_vocabulary,
                             task_reminder=warm_reminder,
+                            inline_hotwords_suffix=inline_suffix,
                         )
                         if (
                             len(f"{_AGY_PROMPT_PREFIX}{hot_candidates[-1]}".encode("utf-8"))
@@ -2100,11 +2132,18 @@ class AgyRefiner(BaseRefiner):
                 thought_stats_fn=lambda: (thought_stats_box[0], thought_stats_box[1]),
                 has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
                 has_personal_history=has_personal_history,
+                inline_hotwords_gate_enabled=gate_enabled,
+                inline_hotwords_recent_utterances=grounding_recent,
             )
             if not res.used_fallback:
                 res = replace(res, used_prior_session=effective_used_prior_box[0])
+            inline_protocol_echo = bool(
+                res.inline_hotwords is not None
+                and res.inline_hotwords.parse_error == "protocol_echo"
+            )
             succeeded = (
                 not res.used_fallback
+                and not inline_protocol_echo
                 and not self._closed
                 and not (eff_cancelled is not None and eff_cancelled())
                 and self.clock_fn() <= overall_deadline + 1e-9

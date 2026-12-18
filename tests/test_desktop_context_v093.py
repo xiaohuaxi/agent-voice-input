@@ -854,12 +854,12 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             gem_reqs.append(json.loads(req.body.decode("utf-8")))
             return _json_resp({"candidates": [{"content": {"parts": [{"text": "明天见"}]}}]})
 
-        from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE
+        from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE, INLINE_HOTWORDS_SYSTEM_ADDENDUM
 
         GeminiRefiner(cfg, creds, env=env, transport=_gem_transport).refine("明天见", mode="general")
         self.assertEqual(
             gem_reqs[-1]["systemInstruction"]["parts"][0]["text"],  # type: ignore[index]
-            f"{REFINER_GENERAL_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}",
+            f"{REFINER_GENERAL_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}{INLINE_HOTWORDS_SYSTEM_ADDENDUM}",
         )
         self.assertNotIn("<target_app_hint", gem_reqs[-1]["contents"][0]["parts"][0]["text"])  # type: ignore[index]
 

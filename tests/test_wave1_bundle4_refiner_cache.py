@@ -572,13 +572,18 @@ class TestBundle4AffinityKeysAndProtocolDetails(unittest.TestCase):
         self.assertTrue(p_agent.endswith(CODEX_NO_TOOLS_NOTE))
         cfg_extra = Config(refiner=RefinerConfig(extra_instructions=("Rule A",)))
         p_extra = resolve_refiner_prompt(cfg_extra, mode="agent")
-        self.assertTrue(p_extra.endswith(CODEX_NO_TOOLS_NOTE))
+        self.assertIn(CODEX_NO_TOOLS_NOTE, p_extra)
         self.assertLess(p_extra.index("- Rule A"), p_extra.index("You have no tools available."))
+        self.assertTrue(
+            resolve_refiner_prompt(cfg_extra, mode="agent", inline_hotwords_enabled=False).endswith(
+                CODEX_NO_TOOLS_NOTE
+            )
+        )
 
         cfg_already = Config(refiner=RefinerConfig(extra_instructions=("Remember: No Tools Available here.",)))
         p_already = resolve_refiner_prompt(cfg_already, mode="agent")
         self.assertEqual(p_already.lower().count("no tools available"), 1)
-        self.assertFalse(p_already.endswith(CODEX_NO_TOOLS_NOTE))
+        self.assertNotIn(CODEX_NO_TOOLS_NOTE, p_already)
 
         # 3. Anthropic breakpoints: [vocab, log0] -> (0, 1); [log0] -> (0,) with no negative index bug
         a_model = "anthropic/claude-sonnet-5"

@@ -5577,11 +5577,17 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             )
             cfg_loaded, _ = load_config(config_path=cfg_file, env={"HOME": str(tmp)}, home_dir=tmp)
             self.assertEqual(cfg_loaded.refiner.extra_instructions, extra_items)
-            expected_prompt = (
+            from agent_voice_input.prompts import INLINE_HOTWORDS_SYSTEM_ADDENDUM
+
+            expected_prompt_base = (
                 f"{REFINER_SYSTEM_PROMPT}\n\n{EXTRA_INSTRUCTIONS_HEADER}\n"
                 f"- {extra_items[0]}\n- {extra_items[1]}{CODEX_NO_TOOLS_NOTE}"
             )
+            expected_prompt = f"{expected_prompt_base}{INLINE_HOTWORDS_SYSTEM_ADDENDUM}"
             self.assertEqual(resolve_refiner_prompt(cfg_loaded), expected_prompt)
+            self.assertEqual(
+                resolve_refiner_prompt(cfg_loaded, inline_hotwords_enabled=False), expected_prompt_base
+            )
 
             # Switching refiner.provider via CLI preserves user's refiner.extra_instructions
             cfg_switched, _ = load_config(
@@ -5593,10 +5599,17 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertEqual(cfg_switched.refiner.provider, "openrouter")
             self.assertEqual(resolve_refiner_prompt(cfg_switched), expected_prompt)
 
-            # Empty/blank extra_instructions leaves built-in REFINER_SYSTEM_PROMPT + CODEX_NO_TOOLS_NOTE byte-identical
+            # Empty/blank extra_instructions leaves built-in REFINER_SYSTEM_PROMPT + CODEX_NO_TOOLS_NOTE byte-identical when inline_commands=False
             cfg_blank = Config(refiner=RefinerConfig(extra_instructions="  \n\t  "))
             self.assertEqual(cfg_blank.refiner.extra_instructions, ())
-            self.assertEqual(resolve_refiner_prompt(cfg_blank), f"{REFINER_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}")
+            self.assertEqual(
+                resolve_refiner_prompt(cfg_blank),
+                f"{REFINER_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}{INLINE_HOTWORDS_SYSTEM_ADDENDUM}",
+            )
+            self.assertEqual(
+                resolve_refiner_prompt(cfg_blank, inline_hotwords_enabled=False),
+                f"{REFINER_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}",
+            )
             bad_json = tmp / "bad.json"
             bad_json.write_text(json.dumps({"refiner": {"extra_instructions": 123}}), encoding="utf-8")
             with self.assertRaises(ConfigError):
@@ -6196,8 +6209,11 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             )
             self.assertEqual(oai_res.context_chunks, 0)
             self.assertEqual(oai_res.context_chars, 0)
+            from agent_voice_input.prompts import INLINE_HOTWORDS_SYSTEM_ADDENDUM
+
+            expected_general_cfg = f"{expected_general}{INLINE_HOTWORDS_SYSTEM_ADDENDUM}"
             oai_body = json.loads(oai_reqs[-1].body.decode("utf-8"))
-            self.assertEqual(oai_body["messages"][0]["content"], expected_general)
+            self.assertEqual(oai_body["messages"][0]["content"], expected_general_cfg)
             oai_user = oai_body["messages"][1]["content"]
             self.assertNotIn('read_only="true"', oai_user)
             self.assertNotIn("</session_reference_log>", oai_user)
@@ -6225,7 +6241,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             )
             gem_ref.refine("周末一起吃饭吧", session_key=snap.session_key, tracker=tracker, mode="general")
             gem_body = json.loads(gem_reqs[-1].body.decode("utf-8"))
-            self.assertEqual(gem_body["systemInstruction"]["parts"][0]["text"], expected_general)
+            self.assertEqual(gem_body["systemInstruction"]["parts"][0]["text"], expected_general_cfg)
             gem_txt = json.dumps(gem_body["contents"], ensure_ascii=False)
             self.assertNotIn("</session_reference_log>", gem_txt)
             self.assertNotIn("</workspace_git_status>", gem_txt)

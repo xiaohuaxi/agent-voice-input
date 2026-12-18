@@ -13,7 +13,7 @@
 - **识别与精修分离，复用 ChatGPT / AGY 订阅**：一阶段仅需低成本 ASR Key（OpenRouter、百炼、DeepSeek），二阶段复用 **ChatGPT**（官方 OAuth）或 **Antigravity (`agy`)** 订阅免额外精修 API 费，也可单 Key 通跑两阶段。
 - **口误改口直出清晰指令，永不自动回车**：支持停顿、中途改口与中英混排，精修后填回输入框由你人工核对再发送。
 - **边想边说，内置 VAD 裁静音**：纯标准库 VAD 预裁空白与长停顿，默认最长 10 分钟不断流（可调或不限），兼降延迟与计费时长。
-- **项目与个人热词库，支持 Agent 维护**：在 `personal.txt` 中维护专词与误听别名贯通两阶段，可由 Coding Agent 定期复盘迭代。
+- **项目与个人热词库（支持语音管理与 Agent 维护）**：在 `personal.txt` 中维护专词与误听别名贯通两阶段，二阶段精修期可直接语音增删词条与误听别名（如“把 KestrelDB 加进热词库”或“顺便把卡夫卡识别成 Kafka 记进词库”，默认开启 `[hotwords] inline_commands = true`，纯指令零误贴并弹 toast 提示），也可由 Coding Agent 定期复盘迭代。
 - **纯本地、零遥测、零三方依赖**：录音、裁静音与上下文路由均在本机直连所选渠道，无作者服务器、免 SSH 麦克风转发，纯 Python 标准库运行。
 
 ## 演示
@@ -186,7 +186,7 @@ agent-voice-input install-service|uninstall-service|service-status   # 原生 Wi
 agent-voice-input key-test                                           # 测试按键扫描码与修饰键捕获
 ```
 
-- **热词与升级/卸载**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（原生 Windows 位于 `%LOCALAPPDATA%\agent-voice-input\hotwords\personal.txt`，或运行 `hotwords add 词条 --pin --alias ...`）即时热加载。升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`（PowerShell 5.1 请先运行 `uv tool upgrade agent-voice-input`，再执行 `if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`）。卸载 *（保留配置与热词）*：macOS/Linux/WSL 2 运行 `agent-voice-input stop && uv tool uninstall agent-voice-input`；原生 Windows 运行 `uninstall.ps1`（依次停服、清理 `HKCU\...\Run` 自启项并卸载包；传 `-Purge` 仅清理默认 AVI 数据目录，自定义 `AGENT_VOICE_INPUT_HOME` 路径需手工删除）—— 彻底清理清单见[使用指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)。
+- **热词与升级/卸载**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（原生 Windows 位于 `%LOCALAPPDATA%\agent-voice-input\hotwords\personal.txt`，或运行 `hotwords add 词条 --pin --alias ...`，也可在二阶段精修开启 `[hotwords] inline_commands = true` 时直接语音增删，置顶 `!` 与 `# keep` 词条受保护防整词误删（仍可单删误听别名）、`suppress.txt` 拦截已拒收词条）即时热加载。升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`（PowerShell 5.1 请先运行 `uv tool upgrade agent-voice-input`，再执行 `if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`）。卸载 *（保留配置与热词）*：macOS/Linux/WSL 2 运行 `agent-voice-input stop && uv tool uninstall agent-voice-input`；原生 Windows 运行 `uninstall.ps1`（依次停服、清理 `HKCU\...\Run` 自启项并卸载包；传 `-Purge` 仅清理默认 AVI 数据目录，自定义 `AGENT_VOICE_INPUT_HOME` 路径需手工删除）—— 彻底清理清单见[使用指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)。
 
 <details>
 <summary>可选：随终端自动启动脚本（<code>~/.zshrc</code> 或 <code>~/.bashrc</code>）</summary>

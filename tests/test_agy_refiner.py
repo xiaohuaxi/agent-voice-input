@@ -2652,12 +2652,14 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             )
             big_vocab = format_stage2_vocabulary_hints([f"Term{i:03d}" for i in range(80)])
             try:
-                sys_full = prompts.REFINER_SYSTEM_PROMPT
+                from agent_voice_input.refiner_core import resolve_refiner_prompt
+
+                sys_full = resolve_refiner_prompt(ref.cfg, mode="agent")
                 # Pick a small patched limit where head + final fits, but head + final + big_vocab overflows
                 base_small = len(
                     f"{_AGY_PROMPT_PREFIX}{sys_full}\n\n{build_final_refiner_block('极长草稿测试')}".encode("utf-8")
                 )
-                tight_limit = base_small + 600  # enough for CODEX_NO_TOOLS_NOTE (~150B), smaller than big_vocab
+                tight_limit = base_small + 200  # larger than full sys+final, smaller than big_vocab
                 with patch("agent_voice_input.refiner_agy._AGY_MAX_PROMPT_BYTES", tight_limit):
                     r_omit = ref.refine(
                         "极长草稿测试",

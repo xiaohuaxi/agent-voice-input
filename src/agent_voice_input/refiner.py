@@ -38,6 +38,7 @@ from .http_transport import (
     HttpResponse,
     HttpTransport,
 )
+from .inline_hotwords import RecentUtterance
 from .llm_common import (
     AsrResult,
     GEMINI_DEFAULT_BASE_URL,
@@ -66,6 +67,7 @@ from .refiner_core import (
     _is_codex_model_unsupported_text,
     _is_forbidden_chatgpt_backend_api_url,
     _measure_session_context_blocks,
+    _prepare_inline_hotwords_turn,
     _resolve_refiner_api_key,
     _sanitize_probe_excerpt,
     _unpack,
@@ -113,6 +115,7 @@ class GeminiRefiner(_HttpTransportRefiner):
         recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
+        recent_utterances: Sequence[RecentUtterance] = (),
     ) -> RefinerResult:
         model = self.cfg.refiner.effective_model("gemini")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -146,6 +149,13 @@ class GeminiRefiner(_HttpTransportRefiner):
                 "asr_draft",
                 "refusing forbidden chatgpt.com/backend-api/* URL",
             )
+        inline_enabled = bool(self.cfg.hotwords.inline_commands)
+        gate_enabled, inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
+            self.cfg,
+            clean_draft,
+            mode=mode,
+            recent_utterances=recent_utterances,
+        )
         context_blocks, final_block = build_refiner_request_blocks(
             self.cfg,
             clean_draft,
@@ -159,6 +169,7 @@ class GeminiRefiner(_HttpTransportRefiner):
             tail_vocabulary=tail_vocabulary,
             recalled_vocabulary=recalled_vocabulary,
             general_history=general_history,
+            inline_hotwords_suffix=inline_suffix,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -170,7 +181,10 @@ class GeminiRefiner(_HttpTransportRefiner):
                 "parts": [
                     {
                         "text": resolve_refiner_prompt(
-                            self.cfg, mode=mode, has_personal_history=has_personal
+                            self.cfg,
+                            mode=mode,
+                            has_personal_history=has_personal,
+                            inline_hotwords_enabled=inline_enabled,
                         )
                     }
                 ]
@@ -235,6 +249,8 @@ class GeminiRefiner(_HttpTransportRefiner):
             used_prior_session=used_prior,
             has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
             has_personal_history=has_personal,
+            inline_hotwords_gate_enabled=gate_enabled,
+            inline_hotwords_recent_utterances=grounding_recent,
         )
 
 
@@ -276,6 +292,7 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
         recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
+        recent_utterances: Sequence[RecentUtterance] = (),
     ) -> RefinerResult:
         model = self.cfg.refiner.effective_model(self.provider_name)
         if self.provider_name == "openai-compatible":
@@ -313,6 +330,13 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
 
         if key:
             secrets = (*secrets, key)
+        inline_enabled = bool(self.cfg.hotwords.inline_commands)
+        gate_enabled, inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
+            self.cfg,
+            clean_draft,
+            mode=mode,
+            recent_utterances=recent_utterances,
+        )
         context_blocks, final_block = build_refiner_request_blocks(
             self.cfg,
             clean_draft,
@@ -326,6 +350,7 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             tail_vocabulary=tail_vocabulary,
             recalled_vocabulary=recalled_vocabulary,
             general_history=general_history,
+            inline_hotwords_suffix=inline_suffix,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -355,7 +380,10 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
                 {
                     "role": "system",
                     "content": resolve_refiner_prompt(
-                        self.cfg, mode=mode, has_personal_history=has_personal
+                        self.cfg,
+                        mode=mode,
+                        has_personal_history=has_personal,
+                        inline_hotwords_enabled=inline_enabled,
                     ),
                 },
                 {"role": "user", "content": user_content},
@@ -432,6 +460,8 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             used_prior_session=used_prior,
             has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
             has_personal_history=has_personal,
+            inline_hotwords_gate_enabled=gate_enabled,
+            inline_hotwords_recent_utterances=grounding_recent,
         )
 
 

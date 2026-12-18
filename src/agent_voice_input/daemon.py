@@ -112,6 +112,8 @@ from .daemon_pipeline import (
     _execute_stage2_refine,
     _existing_recoverable_retry_audio,
     _has_window_identity,
+    _inline_hotwords_toast_hud_state,
+    _should_emit_inline_hotwords_toast,
     _is_single_hop_asr_provider,
     _make_desktop_same_window_verifier,
     _make_pipeline_result,
@@ -156,6 +158,7 @@ from .hud import (
     is_toast_hud_state,
     plan_main_hud_transition,
 )
+from .inline_hotwords import RecentUtteranceBuffer
 from .llm_common import AsrResult
 from .openai_oauth import (
     OAuthCancelledError,
@@ -220,11 +223,13 @@ class _UnavailableRefiner(BaseRefiner):
         recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
+        recent_utterances: Sequence[Any] = (),
     ) -> RefinerResult:
         _ = (
             session_key,
             tracker,
             fallback_context,
+            recent_utterances,
             is_cancelled,
             cancel_token,
             mode,
@@ -445,6 +450,7 @@ class VoiceInputDaemon:
                     tracker.context_max_chars = max(0, int(cfg.refiner.context_max_chars))
         self.asr_provider = asr_provider or create_asr_provider(cfg, self.creds, env=self.env)
         self._owns_general_history: bool = general_history is None
+        self._recent_utterances: RecentUtteranceBuffer = RecentUtteranceBuffer()
         self.general_history: GeneralHistoryStore | None = (
             general_history
             if general_history is not None
@@ -578,6 +584,9 @@ class VoiceInputDaemon:
         )
         self._general_history_gen: int = 0
         self._general_history_flushed: bool = False
+        self._recent_receiver_identity: tuple[str, str, str] = (
+            self._compute_recent_receiver_identity_locked()
+        )
         self._general_history_fingerprint: str = self._compute_general_history_fingerprint_locked()
         if isinstance(self.refiner, _UnavailableRefiner):
             asr_pipe = explain_pipeline_selection(
@@ -853,21 +862,28 @@ class VoiceInputDaemon:
             return (prof or "default"), sub
         return "", ""
 
-    def _compute_general_history_fingerprint_locked(self) -> str:
+    def _compute_recent_receiver_identity_locked(self) -> tuple[str, str, str]:
         if (
-            not self.cfg.refiner.general_history.enabled
-            or isinstance(self.refiner, _UnavailableRefiner)
+            isinstance(self.refiner, _UnavailableRefiner)
             or self._general_history_identity_mismatch
         ):
-            return ""
+            return "", "", ""
         prov = self.resolved_refiner_provider
         if self._owns_refiner:
             actual_prov = self._actual_refiner_provider(self.refiner)
             if actual_prov and actual_prov != prov:
-                return ""
+                return "", "", ""
         elif not prov or prov == "off":
             prov = str(getattr(self.refiner, "provider_name", "") or "").strip().lower()
         oauth_prof, oauth_sub = self._current_oauth_identity_locked()
+        return prov, oauth_prof, oauth_sub
+
+    def _compute_general_history_fingerprint_locked(self) -> str:
+        if not self.cfg.refiner.general_history.enabled:
+            return ""
+        prov, oauth_prof, oauth_sub = self._compute_recent_receiver_identity_locked()
+        if not prov:
+            return ""
         return compute_receiver_fingerprint(
             provider=prov,
             base_url=self.cfg.refiner.effective_base_url(prov),
@@ -878,6 +894,7 @@ class VoiceInputDaemon:
 
     def _startup_general_history_after_lock(self) -> bool:
         with self._lock:
+            self._recent_receiver_identity = self._compute_recent_receiver_identity_locked()
             fp = self._compute_general_history_fingerprint_locked()
             self._general_history_fingerprint = fp
             store = self.general_history
@@ -906,6 +923,20 @@ class VoiceInputDaemon:
             if expected_gen is not None and self._general_history_gen != expected_gen:
                 return False
             return True
+
+    def _is_active_recent_utterances(
+        self,
+        utt_recent: RecentUtteranceBuffer | None,
+        *,
+        expected_gen: int,
+    ) -> bool:
+        with self._lock:
+            return (
+                utt_recent is not None
+                and utt_recent is self._recent_utterances
+                and not self._stop_evt.is_set()
+                and self._general_history_gen == expected_gen
+            )
 
     def _on_general_history_committed(
         self, utt_history: GeneralHistoryStore | None, expected_gen: int
@@ -939,6 +970,7 @@ class VoiceInputDaemon:
                 store.freeze()
             fp = self._general_history_fingerprint
             self._general_history_gen += 1
+            self._recent_utterances.clear()
             close_gen = self._general_history_gen
         self._history_persistence.flush_on_close(
             store,
@@ -1287,6 +1319,7 @@ class VoiceInputDaemon:
                     close_now = new_refiner
                 else:
                     old_fp = self._general_history_fingerprint
+                    old_recv_id = self._recent_receiver_identity
                     old_refiner = self.refiner
                     self.refiner = new_refiner
                     self.resolved_refiner_provider = new_prov
@@ -1296,11 +1329,25 @@ class VoiceInputDaemon:
                     )
                     self._oauth_snapshot = None if oauth_drifted else new_snap
                     self._general_history_identity_mismatch = identity_mismatch
+                    new_recv_id = self._compute_recent_receiver_identity_locked()
                     new_fp = self._compute_general_history_fingerprint_locked()
+                    self._recent_receiver_identity = new_recv_id
                     self._general_history_fingerprint = new_fp
-                    if identity_mismatch or had_identity_mismatch or new_fp != old_fp:
+                    receiver_changed = bool(
+                        identity_mismatch
+                        or had_identity_mismatch
+                        or new_recv_id != old_recv_id
+                    )
+                    history_changed = bool(
+                        identity_mismatch
+                        or had_identity_mismatch
+                        or new_fp != old_fp
+                    )
+                    if receiver_changed or history_changed:
                         self._general_history_gen += 1
                         new_hist_gen = self._general_history_gen
+                        self._recent_utterances = RecentUtteranceBuffer()
+                    if history_changed:
                         if self.general_history is not None:
                             self.general_history.freeze()
                             self.general_history = GeneralHistoryStore(
@@ -4398,6 +4445,16 @@ class VoiceInputDaemon:
         play_beep = ""
         with self._hud_lock:
             hud_calls: list[HudCall] = []
+            apply_res = st.inline_hotwords_apply
+            emit_inline_toast = (
+                not task.silent_hud
+                and not self._stop_evt.is_set()
+                and _should_emit_inline_hotwords_toast(
+                    apply_res,
+                    hud_st=hud_st,
+                    asr_missed_chunks=st.asr_missed_chunks,
+                )
+            )
             with self._commit_cv:
                 task.outcome_claimed = True
                 task.commit_done = True
@@ -4419,11 +4476,24 @@ class VoiceInputDaemon:
                         event_duration_ms=hud_dur_ms,
                         event_silent=task.silent_hud,
                     )
-                    if not task.silent_hud and hud_st:
+                    if not task.silent_hud and (hud_st or emit_inline_toast):
                         self._last_visible_result_seq = max(
                             self._last_visible_result_seq, int(task.seq_id)
                         )
                     play_beep = "" if (task.silent_hud or rec_active) else beep_k
+            if emit_inline_toast and apply_res is not None:
+                hud_calls = [
+                    *hud_calls,
+                    (
+                        _inline_hotwords_toast_hud_state(apply_res),
+                        apply_res.toast_text,
+                        3200,
+                        "toast",
+                        False,
+                        None,
+                        0,
+                    ),
+                ]
             self._emit_hud_calls_unlocked(hud_calls)
         if play_beep:
             self.platform.beep(play_beep)
@@ -4452,6 +4522,7 @@ class VoiceInputDaemon:
         run_exc: Exception | None = None
         utt_refiner: BaseRefiner = self.refiner
         utt_history: GeneralHistoryStore | None = None
+        utt_recent: RecentUtteranceBuffer | None = None
         utt_oauth_profile = ""
         utt_oauth_sub = ""
         utt_hist_gen = 0
@@ -4464,6 +4535,7 @@ class VoiceInputDaemon:
             (
                 acquired_ref,
                 utt_history,
+                utt_recent,
                 utt_oauth_profile,
                 utt_oauth_sub,
                 utt_hist_gen,
@@ -4573,6 +4645,9 @@ class VoiceInputDaemon:
                         cancel_reason_fn=reason_fn,
                         general_history=utt_history,
                         will_run_stage2=will_refine,
+                        recent_utterances=utt_recent,
+                        recent_utterances_gen=utt_hist_gen,
+                        inline_commands_enabled=bool(self.cfg.hotwords.inline_commands),
                         oauth_pinned_profile=utt_oauth_profile,
                         oauth_expected_account_sub=utt_oauth_sub,
                     )
@@ -4645,6 +4720,13 @@ class VoiceInputDaemon:
                 ),
                 on_history_committed=lambda: self._on_general_history_committed(
                     utt_history, utt_hist_gen
+                ),
+                recent_utterances=utt_recent,
+                inline_commands_enabled=bool(self.cfg.hotwords.inline_commands),
+                recent_utterances_gen=utt_hist_gen,
+                can_record_recent_fn=lambda: (
+                    task.cancel_token.is_committed()
+                    and self._is_active_recent_utterances(utt_recent, expected_gen=utt_hist_gen)
                 ),
             )
             if outcome is None:
@@ -5044,20 +5126,29 @@ class VoiceInputDaemon:
 
     def _acquire_pinned_utterance_context(
         self,
-    ) -> tuple[BaseRefiner | None, GeneralHistoryStore | None, str, str, int]:
+    ) -> tuple[
+        BaseRefiner | None,
+        GeneralHistoryStore | None,
+        RecentUtteranceBuffer | None,
+        str,
+        str,
+        int,
+    ]:
         with self._lock:
             if self._stop_evt.is_set() or self._refiner_closed:
-                return None, None, "", "", self._general_history_gen
+                return None, None, None, "", "", self._general_history_gen
             ref = self._pin_refiner_locked()
             oauth_prof, oauth_sub = self._current_oauth_identity_locked()
             utt_history = self.general_history
+            utt_recent: RecentUtteranceBuffer | None = self._recent_utterances
             if self._owns_refiner and (
                 self._general_history_identity_mismatch
                 or isinstance(ref, _UnavailableRefiner)
                 or (self.resolved_refiner_provider == "chatgpt" and not oauth_sub)
             ):
                 utt_history = None
-            return ref, utt_history, oauth_prof, oauth_sub, self._general_history_gen
+                utt_recent = None
+            return ref, utt_history, utt_recent, oauth_prof, oauth_sub, self._general_history_gen
 
     def _release_pinned_refiner(self, ref: BaseRefiner) -> None:
         with self._lock:
