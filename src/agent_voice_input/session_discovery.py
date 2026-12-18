@@ -171,7 +171,7 @@ def ps_proc_info_with_start(
     pid: int,
 ) -> tuple[str, int, str, list[str], bool, float] | None:
     """Query ``(comm, ppid, tty_path, argv, is_session_leader, proc_start_ts)`` for ``pid``."""
-    if pid <= 0:
+    if pid <= 0 or not _os_compat.is_wsl_or_posix_host():
         return None
     try:
         r = subprocess.run(
@@ -202,7 +202,7 @@ def ps_proc_info(pid: int) -> tuple[str, int, str, list[str], bool] | None:
 
 
 def _is_pid_alive(pid: int) -> bool:
-    return _os_compat.pid_is_alive(pid, treat_perm_as_alive=True)
+    return _os_compat.pid_is_alive(pid, treat_perm_as_alive=_os_compat.is_wsl_or_posix_host())
 
 
 def _query_pids_open_files_cwds_and_observed(
@@ -234,6 +234,9 @@ def _query_pids_open_files_cwds_and_observed(
             if targets:
                 files_by_pid[pid] = targets
         return files_by_pid, cwd_by_pid, observed_pids
+
+    if not _os_compat.is_wsl_or_posix_host():
+        return {}, {}, set()
 
     pid_csv = ",".join(str(p) for p in valid_pids[:32])
     try:
@@ -469,6 +472,7 @@ def _inspect_agy_root_meta(
     proc_root: Path | None = None,
     *,
     owner_pid: int = 0,
+    owner_created_at: int = 0,
 ) -> tuple[str, str, float]:
     """Return ``(status, cwd, pts_mtime)`` for an ``agy`` conversation ID.
 
@@ -525,7 +529,9 @@ def _inspect_agy_root_meta(
         if exc.errno == errno.ELOOP:
             return "invalid", "", 0.0
         return "owner_unverified", "", 0.0
-    if stat.S_ISLNK(lst.st_mode):
+    if _os_compat.is_reparse_link(lst):
+        if not _os_compat.is_wsl_or_posix_host():
+            return "invalid", "", 0.0
         if eff_wsl:
             safe_lock = _safe_realpath(str(lock_candidate), wsl=True)
             if not safe_lock:
@@ -557,6 +563,15 @@ def _inspect_agy_root_meta(
         if not stat.S_ISREG(lst.st_mode):
             return "invalid", "", 0.0
         lock_file = lock_candidate
+
+    if not _os_compat.is_wsl_or_posix_host():
+        win_status = _os_compat.verify_windows_agy_presence_lock(
+            lock_file, owner_pid=owner_pid, owner_created_at=owner_created_at
+        )
+        if win_status != "valid":
+            return win_status, "", 0.0
+        agy_cwd = _extract_agy_transcript_cwd(tp, wsl=eff_wsl) if tp is not None else ""
+        return "valid", agy_cwd, 0.0
 
     if proc_root is not None and proc_root.is_dir():
         if owner_pid > 0:
@@ -845,6 +860,7 @@ def _collect_codex_storage_matches(
     file_glob: str = "rollout-*.jsonl",
     sid_prefix: str = "",
     fallback_sid: str = "",
+    exact_sid: str = "",
     eff_cwd: str = "",
     limit: int = 0,
     codex_names: Mapping[str, str] | None = None,
@@ -858,11 +874,19 @@ def _collect_codex_storage_matches(
     if limit > 0:
         files = files[:limit]
     names = _load_codex_thread_names(home, wsl=eff_wsl) if codex_names is None else codex_names
+    exact_low = exact_sid.strip().lower()
     out: list[SessionMatch] = []
     for cf in files:
         is_cli, sid, meta_cwd = _read_codex_root_meta(cf, wsl=eff_wsl)
-        eff_sid = sid or fallback_sid
-        if not is_cli or not eff_sid or (sid_prefix and not eff_sid.startswith(sid_prefix)):
+        if not is_cli or not sid:
+            continue
+        if exact_low:
+            if sid.lower() != exact_low:
+                continue
+            eff_sid = sid.lower()
+        else:
+            eff_sid = sid
+        if not eff_sid or (sid_prefix and not eff_sid.startswith(sid_prefix)):
             continue
         if eff_cwd and _cwd_match_rank(eff_cwd, meta_cwd, home, wsl=eff_wsl) == 0:
             continue
@@ -1206,7 +1230,7 @@ def _disambiguate_candidates(
             if cli_hint and c.cli == cli_hint:
                 score += 2
             if c.cwd:
-                base = os.path.basename(c.cwd.rstrip("/")).lower()
+                base = os.path.basename(c.cwd.replace("\\", "/").rstrip("/")).lower()
                 if len(base) >= 2 and base in title_low:
                     score += 2
             scored_l1.append((score, c))
@@ -1289,6 +1313,8 @@ def _list_tty_processes_detailed(
     start_by_pid: dict[int, float] = {}
     argv_by_pid: dict[int, list[str]] = {}
     has_mux = False
+    if not _os_compat.is_wsl_or_posix_host() and (proc_root is None or not proc_root.is_dir()):
+        return live_pids, [], has_mux, start_by_pid, argv_by_pid, agent_rows
     tty_arg = norm_tty[5:] if norm_tty.startswith("/dev/") else norm_tty
     try:
         r = subprocess.run(

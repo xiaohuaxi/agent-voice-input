@@ -489,11 +489,9 @@ def _format_integrate_tip_lines(
 ) -> list[str]:
     if _is_confirmed_zero_hook_env(env, platform_name=platform_name) or _is_desktop_ide_integrated_terminal(env):
         return []
-    from .integrate import inspect_integrations
-    from .platform_wsl import is_wsl
+    from .integrate import _detect_platform, inspect_integrations
 
-    eff_plat = platform_name if platform_name is not None else sys.platform
-    plat_tag = "darwin" if eff_plat == "darwin" else ("wsl" if is_wsl(env) else "linux")
+    plat_tag = _detect_platform(platform_name, env)
     statuses = inspect_integrations(
         home_dir=home_dir,
         env=env,
@@ -505,9 +503,19 @@ def _format_integrate_tip_lines(
         return []
     cli_list = ", ".join(missing)
     pad = " " * _KV_LABEL_WIDTH
+    if plat_tag == "windows":
+        reason_line = (
+            "Recommended on native Windows: single- and multi-window terminal session "
+            "binding relies on OSC 2 title hooks and PowerShell $PROFILE (no ConPTY process scan)."
+        )
+    else:
+        reason_line = (
+            "Only needed if running multiple non-tmux windows in the same directory; "
+            "without it, multi-window sessions may lose context or mix up project terms."
+        )
     return [
         _kv_line("Tip", f"run 'agent-voice-input integrate' (for {cli_list})"),
-        f"{pad}Only needed if running multiple non-tmux windows in the same directory; without it, multi-window sessions may lose context or mix up project terms.",
+        f"{pad}{reason_line}",
     ]
 
 

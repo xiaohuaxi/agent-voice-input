@@ -1,0 +1,2494 @@
+"""Cross-platform offline unit tests for native Windows M2-B terminal routing, hooks, and PowerShell integration.
+
+Zero-skip on POSIX and Windows: uses synthetic stat/API mocks instead of OS symlinks so
+native Windows CI runs every test without Developer Mode privileges.
+"""
+from __future__ import annotations
+
+import ast
+import ctypes
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+from agent_voice_input import _os_compat  # noqa: E402
+from agent_voice_input import cli_common  # noqa: E402
+from agent_voice_input import cli_doctor  # noqa: E402
+from agent_voice_input import cli_setup  # noqa: E402
+from agent_voice_input import integrate as integrate_mod  # noqa: E402
+from agent_voice_input import remote_foreground  # noqa: E402
+from agent_voice_input import session_ctx  # noqa: E402
+from agent_voice_input import session_discovery  # noqa: E402
+from agent_voice_input import session_registry  # noqa: E402
+from agent_voice_input import session_title  # noqa: E402
+from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock  # noqa: E402
+from agent_voice_input.config import ConfigError  # noqa: E402
+from agent_voice_input.session_model import TitleHint, parse_window_title_hint  # noqa: E402
+
+
+def _make_win_env(home: Path, local_appdata: Path | None = None) -> dict[str, str]:
+    env = {"USERPROFILE": str(home)}
+    if local_appdata is not None:
+        env["LOCALAPPDATA"] = str(local_appdata)
+    return env
+
+
+def _write_claude_jsonl(path: Path, sid: str, cwd: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "type": "user",
+        "sessionId": sid,
+        "cwd": cwd,
+        "isSidechain": False,
+        "message": {"role": "user", "content": "hello"},
+    }
+    path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+
+def _write_codex_rollout(path: Path, sid: str, cwd: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "type": "session_meta",
+        "payload": {"id": sid, "cwd": cwd, "source": "cli"},
+    }
+    turn = {
+        "type": "response_item",
+        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+    path.write_text(json.dumps(meta) + "\n" + json.dumps(turn) + "\n", encoding="utf-8")
+
+
+def _write_agy_transcript(home: Path, cid: str, cwd: str) -> Path:
+    tp = (
+        home
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / cid
+        / ".system_generated"
+        / "logs"
+        / "transcript_full.jsonl"
+    )
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"role": "user", "content": "working in repo", "cwd": cwd}
+    tp.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    return tp
+
+
+class TestOsCompatWindowsM2BPrimitives(unittest.TestCase):
+    """Tests for Layer-4 CONOUT$ OSC 2, bounded ancestor traversal, AGY lock verification, and platform tags."""
+
+    def test_host_platform_tag_and_posix_host_flag(self) -> None:
+        with mock.patch.object(_os_compat, "is_windows", return_value=True):
+            self.assertEqual(_os_compat.host_platform_tag({}), "windows")
+            self.assertFalse(_os_compat.is_wsl_or_posix_host())
+        with (
+            mock.patch.object(_os_compat, "is_windows", return_value=False),
+            mock.patch.object(_os_compat.sys, "platform", "darwin"),
+        ):
+            self.assertEqual(_os_compat.host_platform_tag({}), "darwin")
+        with (
+            mock.patch.object(_os_compat, "is_windows", return_value=False),
+            mock.patch.object(_os_compat.sys, "platform", "linux"),
+        ):
+            self.assertEqual(_os_compat.host_platform_tag({"WSL_DISTRO_NAME": "Ubuntu"}), "wsl")
+            self.assertEqual(_os_compat.host_platform_tag({}), "linux")
+
+    def test_write_windows_console_osc2_conout_only_and_guards(self) -> None:
+        written_calls: list[tuple[str, int]] = []
+        closed: list[int] = []
+
+        def _make_api(
+            *,
+            handle: int = 77,
+            mode_ok: int = 1,
+            mode_val: int = 0x0004,
+            write_ok: int = 1,
+            short_write: bool = False,
+        ):
+            def _get_mode(_h: int, out_ptr: object) -> int:
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = mode_val
+                return mode_ok
+
+            def _write_console(h: int, text: str, length: int, out_ptr: object, _res: object) -> int:
+                self.assertEqual(h, handle)
+                written_calls.append((text, length))
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = (
+                    max(0, length - 1) if short_write else length
+                )
+                return write_ok
+
+            return _os_compat._Win32ConsoleApi(
+                create_file=lambda *args: handle,
+                get_console_mode=_get_mode,
+                write_console=_write_console,
+                close_handle=lambda h: closed.append(h) or 1,
+                c_uint32=ctypes.c_uint32,
+                byref=ctypes.byref,
+                invalid_handle_value=-1,
+            )
+
+        with mock.patch.object(_os_compat, "is_windows", return_value=False):
+            self.assertFalse(_os_compat.write_windows_console_osc2("claude · app [#12345678]"))
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(_os_compat, "is_windows", return_value=True),
+            mock.patch.object(_os_compat, "_load_win32_console_api", return_value=_make_api()),
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            # Filters C0 + DEL + C1 (\x9d OSC / \x9c ST) and passes UTF-16 code-unit length for non-BMP emoji
+            ok = _os_compat.write_windows_console_osc2("agy · \U0001f680app\x1b\n\x9d\x9c [#12345678]")
+        self.assertTrue(ok)
+        self.assertEqual(stdout_buf.getvalue(), "")
+        expected_payload = "\x1b]2;agy · \U0001f680app [#12345678]\x07"
+        expected_utf16_units = len(expected_payload.encode("utf-16-le")) // 2
+        self.assertEqual(expected_utf16_units, len(expected_payload) + 1)
+        self.assertEqual(written_calls, [(expected_payload, expected_utf16_units)])
+        self.assertEqual(closed, [77])
+
+        # VT mode disabled (0x0000) must return False without calling WriteConsoleW
+        written_calls.clear()
+        with (
+            mock.patch.object(_os_compat, "is_windows", return_value=True),
+            mock.patch.object(_os_compat, "_load_win32_console_api", return_value=_make_api(mode_val=0)),
+        ):
+            self.assertFalse(_os_compat.write_windows_console_osc2("title"))
+        self.assertEqual(written_calls, [])
+
+        # Invalid handle, non-console handle, short write, and empty/C1-only title all fail safely
+        with mock.patch.object(_os_compat, "is_windows", return_value=True):
+            self.assertFalse(_os_compat.write_windows_console_osc2("\x00\x07\x9d\x9c"))
+            with mock.patch.object(_os_compat, "_load_win32_console_api", return_value=_make_api(handle=-1)):
+                self.assertFalse(_os_compat.write_windows_console_osc2("title"))
+            with mock.patch.object(_os_compat, "_load_win32_console_api", return_value=_make_api(mode_ok=0)):
+                self.assertFalse(_os_compat.write_windows_console_osc2("title"))
+            with mock.patch.object(_os_compat, "_load_win32_console_api", return_value=_make_api(short_write=True)):
+                self.assertFalse(_os_compat.write_windows_console_osc2("title"))
+
+    def test_find_windows_ancestor_cli_pid_bounded_parent_walk(self) -> None:
+        # Process tree: 100 (wt.exe) -> 200 (pwsh.exe) -> 300 (claude.exe) -> 400 (powershell.exe) -> 500 (python.exe)
+        # Unrelated sibling: 999 (claude.exe) under 100 must NEVER be returned!
+        fake_table = {
+            500: (400, "python.exe"),
+            400: (300, "powershell.exe"),
+            300: (200, "claude.exe"),
+            200: (100, "pwsh.exe"),
+            100: (1, "WindowsTerminal.exe"),
+            999: (100, "claude.exe"),
+        }
+        with (
+            mock.patch.object(_os_compat, "is_windows", return_value=True),
+            mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=fake_table),
+        ):
+            self.assertEqual(
+                _os_compat.find_windows_ancestor_cli_pid(("claude",), start_pid=500),
+                300,
+            )
+            self.assertEqual(
+                _os_compat.find_windows_ancestor_cli_pid(("agy", "antigravity"), start_pid=500),
+                0,
+            )
+            chain = _os_compat.iter_windows_ancestor_chain(start_pid=500, max_hops=3)
+            self.assertEqual(chain, [(500, "python.exe"), (400, "powershell.exe"), (300, "claude.exe")])
+
+        # Cycle protection
+        cyclic = {10: (20, "a.exe"), 20: (10, "b.exe")}
+        with (
+            mock.patch.object(_os_compat, "is_windows", return_value=True),
+            mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=cyclic),
+        ):
+            self.assertEqual(_os_compat.find_windows_ancestor_cli_pid(("claude",), start_pid=10), 0)
+
+    def test_verify_windows_agy_presence_lock_fail_closed_matrix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-agylock-") as td:
+            lock_f = Path(td) / "aaaa1111-2222-3333-4444-555566667777.lock"
+            lock_f.write_text("", encoding="utf-8")
+
+            with mock.patch.object(_os_compat, "is_windows", return_value=True):
+                # Missing owner_pid or owner_created_at -> owner_unverified (fail-closed)
+                self.assertEqual(
+                    _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=0, owner_created_at=100),
+                    "owner_unverified",
+                )
+                self.assertEqual(
+                    _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=4242, owner_created_at=0),
+                    "owner_unverified",
+                )
+                # UNC path -> invalid
+                self.assertEqual(
+                    _os_compat.verify_windows_agy_presence_lock(r"\\server\share\a.lock", owner_pid=100, owner_created_at=1),
+                    "invalid",
+                )
+                # Missing lock file -> lock_released
+                self.assertEqual(
+                    _os_compat.verify_windows_agy_presence_lock(Path(td) / "missing.lock", owner_pid=100, owner_created_at=1),
+                    "lock_released",
+                )
+                # Dead PID -> lock_released
+                with mock.patch.object(_os_compat, "probe_pid_liveness", return_value="gone"):
+                    self.assertEqual(
+                        _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=4242, owner_created_at=100),
+                        "lock_released",
+                    )
+                # Creation time lookup failure -> owner_unverified (fail-closed)
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=0),
+                ):
+                    self.assertEqual(
+                        _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=4242, owner_created_at=100),
+                        "owner_unverified",
+                    )
+                # Snapshot failure -> owner_unverified (MUST fail closed, never valid!)
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=100),
+                    mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value={}),
+                ):
+                    self.assertEqual(
+                        _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=4242, owner_created_at=100),
+                        "owner_unverified",
+                    )
+                # PID recycled to unrelated executable -> lock_released
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=100),
+                    mock.patch.object(
+                        _os_compat,
+                        "_snapshot_windows_process_parents",
+                        return_value={4242: (1, "notepad.exe")},
+                    ),
+                ):
+                    self.assertEqual(
+                        _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=4242, owner_created_at=100),
+                        "lock_released",
+                    )
+                # Unlocked empty file with alive agy.exe -> lock_released (P1-1: real lock required!)
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=100),
+                    mock.patch.object(
+                        _os_compat,
+                        "_snapshot_windows_process_parents",
+                        return_value={4242: (1, "agy.exe")},
+                    ),
+                ):
+                    self.assertEqual(
+                        _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=4242, owner_created_at=100),
+                        "lock_released",
+                    )
+                # Real held exclusive lock + alive agy.exe + matching creation time -> valid;
+                # mismatched creation time (recycled PID) -> lock_released; after release -> lock_released!
+                held_lock = _zerokit_file_lock.acquire(lock_f, blocking=False, shared=False)
+                try:
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                        mock.patch.object(
+                            _os_compat,
+                            "_snapshot_windows_process_parents",
+                            return_value={4242: (1, "agy.exe")},
+                        ),
+                        mock.patch.object(
+                            _os_compat, "get_windows_process_creation_time", return_value=133700000000000000
+                        ),
+                    ):
+                        self.assertEqual(
+                            _os_compat.verify_windows_agy_presence_lock(
+                                lock_f, owner_pid=4242, owner_created_at=133700000000000000
+                            ),
+                            "valid",
+                        )
+                        self.assertEqual(
+                            _os_compat.verify_windows_agy_presence_lock(
+                                lock_f, owner_pid=4242, owner_created_at=133600000000000000
+                            ),
+                            "lock_released",
+                        )
+                finally:
+                    held_lock.release()
+                # After lock released (e.g. switched CID), even alive agy.exe returns lock_released
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=100),
+                    mock.patch.object(
+                        _os_compat,
+                        "_snapshot_windows_process_parents",
+                        return_value={4242: (1, "agy.exe")},
+                    ),
+                ):
+                    self.assertEqual(
+                        _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=4242, owner_created_at=100),
+                        "lock_released",
+                    )
+                # Reparse point lock file -> invalid
+                fake_junc = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_reparse_tag=0xA000000C)
+                with mock.patch.object(_os_compat.os, "lstat", return_value=fake_junc):
+                    self.assertEqual(
+                        _os_compat.verify_windows_agy_presence_lock(lock_f, owner_pid=4242, owner_created_at=100),
+                        "invalid",
+                    )
+
+                # P1-A: Native Win32 _probe_windows_file_lock_held uses sentinel 0x7FFFFFFF (len 1),
+                # maps ERROR_LOCK_VIOLATION (33) -> 'held', ERROR_SHARING_VIOLATION (32) -> 'error' (NOT 'held')!
+                class _FakeOv:
+                    Offset: int = 0
+                    OffsetHigh: int = 0
+
+                last_err_box = [0]
+                lock_calls: list[tuple[int, int, int, int, int, int]] = []
+                unlock_calls: list[tuple[int, int, int, int, int]] = []
+
+                def _make_lock_api(*, create_ret: int, create_err: int, lock_ret: int, lock_err: int):
+                    def _create(*args: object) -> int:
+                        # Verify FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE and OPEN_EXISTING
+                        self.assertEqual(args[2], 0x07)
+                        self.assertEqual(args[4], 3)
+                        last_err_box[0] = create_err
+                        return create_ret
+
+                    def _lock(h: int, flags: int, res: int, low: int, high: int, ov: _FakeOv) -> int:
+                        lock_calls.append((h, flags, low, high, ov.Offset, ov.OffsetHigh))
+                        last_err_box[0] = lock_err
+                        return lock_ret
+
+                    def _unlock(h: int, res: int, low: int, high: int, ov: _FakeOv) -> int:
+                        unlock_calls.append((h, low, high, ov.Offset, ov.OffsetHigh))
+                        return 1
+
+                    return _os_compat._Win32LockProbeApi(
+                        create_file=_create,
+                        lock_file_ex=_lock,
+                        unlock_file_ex=_unlock,
+                        close_handle=lambda _h: 1,
+                        overlapped_cls=_FakeOv,
+                        byref=lambda obj: obj,
+                        get_last_error=lambda: last_err_box[0],
+                        set_last_error=lambda v: last_err_box.__setitem__(0, int(v)),
+                        invalid_handle_value=-1,
+                    )
+
+                with mock.patch.object(_os_compat.os, "name", "nt"):
+                    # ERROR_SHARING_VIOLATION (32) must NEVER be treated as 'held'
+                    with mock.patch.object(
+                        _os_compat,
+                        "_load_win32_lock_probe_api",
+                        return_value=_make_lock_api(create_ret=-1, create_err=32, lock_ret=0, lock_err=0),
+                    ):
+                        self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_f), "error")
+                    # ERROR_LOCK_VIOLATION (33) on 0x7FFFFFFF (1 byte) -> 'held'
+                    lock_calls.clear()
+                    with mock.patch.object(
+                        _os_compat,
+                        "_load_win32_lock_probe_api",
+                        return_value=_make_lock_api(create_ret=88, create_err=0, lock_ret=0, lock_err=33),
+                    ):
+                        self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_f), "held")
+                    self.assertEqual(lock_calls, [(88, 0x03, 1, 0, 0x7FFFFFFF, 0)])
+                    # LockFileEx succeeds -> unlocks exact sentinel (0x7FFFFFFF, len 1) and returns 'unlocked'
+                    lock_calls.clear()
+                    unlock_calls.clear()
+                    with mock.patch.object(
+                        _os_compat,
+                        "_load_win32_lock_probe_api",
+                        return_value=_make_lock_api(create_ret=99, create_err=0, lock_ret=1, lock_err=0),
+                    ):
+                        self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_f), "unlocked")
+                    self.assertEqual(lock_calls, [(99, 0x03, 1, 0, 0x7FFFFFFF, 0)])
+                    self.assertEqual(unlock_calls, [(99, 1, 0, 0x7FFFFFFF, 0)])
+
+    def test_windows_documents_dir_known_folder_onedrive_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-docs-") as td:
+            root = Path(td)
+            home = root / "home"
+            od = root / "OneDrive"
+            known = root / "CustomDocs"
+            (od / "Documents" / "PowerShell").mkdir(parents=True)
+            known.mkdir(parents=True)
+            home.mkdir()
+            with mock.patch.object(_os_compat, "is_windows", return_value=True):
+                # Known Folder takes precedence for BOTH env=None AND dict(os.environ) copy (P1-C)
+                with mock.patch.object(
+                    _os_compat, "_query_windows_known_documents_dir", return_value=str(known)
+                ):
+                    self.assertEqual(
+                        _os_compat.windows_documents_dir(home, None, home_explicit=False),
+                        known,
+                    )
+                    self.assertEqual(
+                        _os_compat.windows_documents_dir(home, dict(os.environ), home_explicit=False),
+                        known,
+                    )
+                    # Explicit home or sandbox-overridden env stays isolated from host Known Folder
+                    self.assertEqual(
+                        _os_compat.windows_documents_dir(home, None, home_explicit=True),
+                        home / "Documents",
+                    )
+                    self.assertEqual(
+                        _os_compat.windows_documents_dir(
+                            home, {"USERPROFILE": str(home), "OneDrive": str(od)}, home_explicit=False
+                        ),
+                        od / "Documents",
+                    )
+                    self.assertEqual(
+                        _os_compat.windows_documents_dir(home, {}, home_explicit=False),
+                        home / "Documents",
+                    )
+                # UNC Known Folder rejected safely
+                with mock.patch.object(
+                    _os_compat, "_query_windows_known_documents_dir", return_value=r"\\srv\share\Docs"
+                ):
+                    self.assertEqual(
+                        _os_compat.windows_documents_dir(home, None, home_explicit=False),
+                        home / "Documents",
+                    )
+                # UNC OneDrive ignored
+                self.assertEqual(
+                    _os_compat.windows_documents_dir(home, {"OneDrive": r"\\srv\share"}, home_explicit=True),
+                    home / "Documents",
+                )
+
+
+class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
+    """Tests for session_registry, session_discovery, and session_title under mocked native Windows."""
+
+    def test_registry_write_read_prune_unc_and_reparse_guards_on_windows(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-reg-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "runtime"
+            home.mkdir()
+            cl_sid = "11112222-3333-4444-5555-666677778888"
+            cl_tp = home / ".claude" / "projects" / "c-repos-app" / f"{cl_sid}.jsonl"
+            _write_claude_jsonl(cl_tp, cl_sid, r"C:\repos\MyApp")
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl") as m_harden,
+                mock.patch.object(_os_compat, "fchmod_private", wraps=_os_compat.fchmod_private) as m_fchmod,
+            ):
+                # P1-7: UNC runtime_dir refused BEFORE calling ensure_secure_dir
+                with (
+                    mock.patch.object(
+                        session_registry,
+                        "ensure_secure_dir",
+                        side_effect=AssertionError("must reject UNC runtime_dir before ensure_secure_dir"),
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    session_registry.write_session_registry_entry(
+                        r"\\evil\share\runtime",
+                        cli="claude",
+                        session_id=cl_sid,
+                        jsonl_path=str(cl_tp),
+                        cwd=r"C:\repos\MyApp",
+                        agent_pid=5001,
+                    )
+
+                # UNC jsonl_path refused on write
+                with self.assertRaises(ValueError):
+                    session_registry.write_session_registry_entry(
+                        rt,
+                        cli="claude",
+                        session_id=cl_sid,
+                        jsonl_path=r"\\evil\share\s.jsonl",
+                        cwd=r"C:\repos\MyApp",
+                        agent_pid=5001,
+                    )
+
+                # P0-1: Native Windows refuses agent_pid=0 for claude & agy
+                with self.assertRaises(ValueError):
+                    session_registry.write_session_registry_entry(
+                        rt,
+                        cli="claude",
+                        session_id=cl_sid,
+                        jsonl_path=str(cl_tp),
+                        cwd=r"C:\repos\MyApp",
+                        agent_pid=0,
+                    )
+
+                with mock.patch.object(
+                    _os_compat, "get_windows_process_creation_time", return_value=999000111
+                ):
+                    reg_file = session_registry.write_session_registry_entry(
+                        rt,
+                        cli="claude",
+                        session_id=cl_sid,
+                        jsonl_path=str(cl_tp),
+                        cwd=r"c:\repos\MyApp",
+                        agent_pid=5001,
+                    )
+                self.assertTrue(reg_file.is_file())
+                self.assertTrue(m_fchmod.called)
+                self.assertTrue(m_harden.called)
+                rec = session_registry._read_trusted_local_registry_json(reg_file)
+                self.assertIsNotNone(rec)
+                assert rec is not None
+                self.assertEqual(rec["cwd"], "C:/repos/MyApp")
+                self.assertEqual(rec["agent_pid"], 5001)
+                self.assertEqual(rec["pid_created_at"], 999000111)
+
+                # Lookup succeeds when agent_pid is alive with matching exe & creation time
+                hint = TitleHint(session_token="11112222", is_full_uuid=False, cli="claude", explicit_cli=True)
+                nonproc = root / "no-proc"
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(
+                        _os_compat, "_snapshot_windows_process_parents", return_value={5001: (1, "claude.exe")}
+                    ),
+                    mock.patch.object(
+                        _os_compat, "get_windows_process_creation_time", return_value=999000111
+                    ),
+                ):
+                    hit, verdict = session_registry._lookup_in_registry_detailed(
+                        hint, [rt], home, nonproc
+                    )
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                self.assertEqual(hit.match.session_id, cl_sid)
+                self.assertEqual(hit.agent_pid, 5001)
+                self.assertFalse(verdict.stale_exited)
+
+                # P0-1: perm liveness, PID recycled (different creation time), or wrong exe -> stale_exited
+                for liveness, table, ctime in (
+                    ("perm", {5001: (1, "claude.exe")}, 999000111),
+                    ("alive", {5001: (1, "claude.exe")}, 888000222),
+                    ("alive", {5001: (1, "notepad.exe")}, 999000111),
+                    ("gone", {}, 0),
+                ):
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value=liveness),
+                        mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=table),
+                        mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=ctime),
+                    ):
+                        bad_hit, bad_verdict = session_registry._lookup_in_registry_detailed(
+                            hint, [rt], home, nonproc
+                        )
+                    self.assertIsNone(bad_hit)
+                    self.assertTrue(bad_verdict.stale_exited)
+
+                # P0-1: Hand-crafted registry JSON with no PID (agent_pid=0) MUST fail closed on Windows
+                no_pid_file = rt / "sessions" / "claude-22223333.json"
+                no_pid_file.write_text(
+                    json.dumps(
+                        {
+                            "cli": "claude",
+                            "session_id": "22223333-4444-5555-6666-777788889999",
+                            "jsonl_path": str(cl_tp),
+                            "cwd": "C:/repos/MyApp",
+                            "updated_at": 1_000_000.0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                no_pid_hint = TitleHint(
+                    session_token="22223333", is_full_uuid=False, cli="claude", explicit_cli=True
+                )
+                np_hit, np_verdict = session_registry._lookup_in_registry_detailed(
+                    no_pid_hint, [rt], home, nonproc
+                )
+                self.assertIsNone(np_hit)
+                self.assertTrue(np_verdict.stale_exited)
+                no_pid_file.unlink()
+
+                # P1-4: Prune uses os.lstat (never DirEntry.stat's Windows (0, 0)) & avoids ps
+                stale_tmp = rt / "sessions" / ".claude-dead.1.tmp"
+                stale_tmp.write_text("x", encoding="utf-8")
+                old_ts = 1_000_000.0
+                os.utime(reg_file, (old_ts, old_ts))
+                os.utime(stale_tmp, (old_ts, old_ts))
+                orig_scandir = os.scandir
+
+                class _FakeWinZeroInoEntry:
+                    def __init__(self, inner: os.DirEntry[str]) -> None:
+                        self._inner = inner
+                        self.name = inner.name
+                        self.path = inner.path
+
+                    def stat(self, *, follow_symlinks: bool = True) -> object:
+                        real_st = self._inner.stat(follow_symlinks=follow_symlinks)
+                        return SimpleNamespace(
+                            st_mode=real_st.st_mode,
+                            st_dev=0,
+                            st_ino=0,
+                            st_mtime=real_st.st_mtime,
+                            st_uid=getattr(real_st, "st_uid", 0),
+                        )
+
+                class _FakeWinScandir:
+                    def __init__(self, inner: object) -> None:
+                        self._inner = inner
+
+                    def __enter__(self) -> "_FakeWinScandir":
+                        self._inner.__enter__()  # type: ignore[attr-defined]
+                        return self
+
+                    def __exit__(self, *args: object) -> None:
+                        self._inner.__exit__(*args)  # type: ignore[attr-defined]
+
+                    def __iter__(self):
+                        for e in self._inner:  # type: ignore[attr-defined]
+                            yield _FakeWinZeroInoEntry(e)
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="gone"),
+                    mock.patch.object(
+                        session_registry.os,
+                        "scandir",
+                        side_effect=lambda p: _FakeWinScandir(orig_scandir(p)),
+                    ),
+                    mock.patch.object(
+                        session_registry, "ps_proc_info", side_effect=AssertionError("must not invoke ps")
+                    ),
+                ):
+                    removed = session_registry.prune_stale_session_registry(
+                        rt, now_ts=old_ts + 8 * 86400.0, proc_root=nonproc
+                    )
+                self.assertEqual(removed, 2)
+                self.assertFalse(reg_file.exists())
+                self.assertFalse(stale_tmp.exists())
+
+    def test_session_title_short_cwd_and_conout_without_polluting_agy_stdout(self) -> None:
+        self.assertEqual(session_title._short_cwd(r"C:\Users\Alice", r"C:\Users\Alice"), "~")
+        self.assertEqual(session_title._short_cwd(r"c:\users\alice\repos\my-app", r"C:\Users\Alice"), "~/repos/my-app")
+        self.assertEqual(session_title._short_cwd(r"C:\Users\Alice\a\b\my-app", r"C:\Users\Alice"), "~/…/my-app")
+        self.assertEqual(session_title._short_cwd(r"C:\repos\my-app", r"C:\Users\Alice"), "…/my-app")
+        self.assertEqual(session_title._short_cwd("C:\\", r"C:\Users\Alice"), "C:/")
+
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-hook-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "runtime"
+            cid = "aaaa1111-2222-3333-4444-555566667777"
+            pres = home / ".gemini" / "antigravity-cli" / "presence"
+            pres.mkdir(parents=True)
+            lock_f = pres / f"{cid}.lock"
+            lock_f.write_text("", encoding="utf-8")
+            _write_agy_transcript(home, cid, r"C:\repos\中文项目")
+
+            osc_payloads: list[str] = []
+            stdout_raw = io.BytesIO()
+            stdout_wrapper = SimpleNamespace(buffer=stdout_raw, write=lambda s: None, flush=lambda: None)
+            stdin_payload = json.dumps(
+                {"conversationId": cid, "cwd": r"C:\repos\中文项目"}, ensure_ascii=False
+            ).encode("utf-8")
+            stdin_wrapper = SimpleNamespace(buffer=io.BytesIO(stdin_payload))
+            env = {
+                "USERPROFILE": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+
+            def _fake_get_mode(_h: int, out_ptr: object) -> int:
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = 0x0004
+                return 1
+
+            def _fake_write_console(_h: int, text: str, length: int, out_ptr: object, _res: object) -> int:
+                osc_payloads.append(text)
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = length
+                return 1
+
+            fake_console_api = _os_compat._Win32ConsoleApi(
+                create_file=lambda *args: 55,
+                get_console_mode=_fake_get_mode,
+                write_console=_fake_write_console,
+                close_handle=lambda _h: 1,
+                c_uint32=ctypes.c_uint32,
+                byref=ctypes.byref,
+                invalid_handle_value=-1,
+            )
+            cur_pid = os.getpid()
+            fake_proc_table = {
+                cur_pid: (8800, "python.exe"),
+                8800: (7788, "powershell.exe"),
+                7788: (100, "agy.exe"),
+            }
+
+            held_lock = _zerokit_file_lock.acquire(lock_f, blocking=False, shared=False)
+            try:
+                with (
+                    mock.patch.object(_os_compat, "is_windows", return_value=True),
+                    mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                    mock.patch.object(_os_compat, "harden_private_acl"),
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=778800001),
+                    mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=fake_proc_table),
+                    mock.patch.object(_os_compat, "read_windows_process_cmdline", return_value=["agy.exe"]),
+                    mock.patch.object(_os_compat, "_load_win32_console_api", return_value=fake_console_api),
+                    mock.patch.object(
+                        session_discovery,
+                        "ps_proc_info_with_start",
+                        side_effect=AssertionError("must not invoke ps on Windows"),
+                    ),
+                    mock.patch.object(
+                        session_discovery,
+                        "is_agy_presence_lock_held_nonproc",
+                        side_effect=AssertionError("must not invoke fcntl flock on Windows"),
+                    ),
+                    mock.patch.object(sys, "stdin", stdin_wrapper),
+                    mock.patch.object(sys, "stdout", stdout_wrapper),
+                ):
+                    rc = session_title.run_session_hook("agy", env=env)
+            finally:
+                held_lock.release()
+
+            self.assertEqual(rc, 0)
+            # P1-5 hard contract: raw stdout bytes MUST be exact b"{}\n" (LF-only, no CRLF, zero OSC 2 bytes)
+            self.assertEqual(stdout_raw.getvalue(), b"{}\n")
+            self.assertEqual(len(osc_payloads), 1)
+            self.assertTrue(osc_payloads[0].startswith("\x1b]2;"))
+            self.assertTrue(osc_payloads[0].endswith("\x07"))
+            self.assertIn("[#aaaa1111]", osc_payloads[0])
+            self.assertIn("中文项目", osc_payloads[0])
+
+            # Registry recorded real agent_pid=7788, pid_created_at, and lossless UTF-8 cwd
+            reg_path = rt / "sessions" / "agy-aaaa1111.json"
+            self.assertTrue(reg_path.is_file())
+            saved = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["agent_pid"], 7788)
+            self.assertEqual(saved["pid_created_at"], 778800001)
+            self.assertEqual(saved["cwd"], "C:/repos/中文项目")
+
+            # P0-1: Claude under node.exe wrapper on Windows is identified after stripping .exe,
+            # while missing ancestor PID fails closed without writing registry or OSC 2!
+            cl_sid = "bbbb2222-3333-4444-5555-666677778888"
+            cl_tp = home / ".claude" / "projects" / "proj" / f"{cl_sid}.jsonl"
+            _write_claude_jsonl(cl_tp, cl_sid, r"C:\repos\demo")
+            node_table = {
+                cur_pid: (9100, "python.exe"),
+                9100: (9200, "powershell.exe"),
+                9200: (100, "node.exe"),
+            }
+            osc_payloads.clear()
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=920000001),
+                mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=node_table),
+                mock.patch.object(
+                    _os_compat,
+                    "read_windows_process_cmdline",
+                    return_value=[r"C:\Program Files\nodejs\node.exe", r"C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js"],
+                ),
+                mock.patch.object(_os_compat, "_load_win32_console_api", return_value=fake_console_api),
+            ):
+                ok_cl = session_title.update_claude_session(
+                    {"session_id": cl_sid, "transcript_path": str(cl_tp), "cwd": r"C:\repos\demo"},
+                    home=home,
+                    runtime_dir=rt,
+                    start_pid=cur_pid,
+                    env=env,
+                )
+            self.assertTrue(ok_cl)
+            self.assertEqual(len(osc_payloads), 1)
+            cl_reg = json.loads((rt / "sessions" / "claude-bbbb2222.json").read_text(encoding="utf-8"))
+            self.assertEqual(cl_reg["agent_pid"], 9200)
+            self.assertEqual(cl_reg["pid_created_at"], 920000001)
+
+            # Missing ancestor -> fail closed (False, no registry file, no OSC 2)
+            osc_payloads.clear()
+            cl_sid_missing = "cccc3333-4444-5555-6666-777788889999"
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value={cur_pid: (100, "python.exe")}),
+                mock.patch.object(_os_compat, "_load_win32_console_api", return_value=fake_console_api),
+            ):
+                ok_missing = session_title.update_claude_session(
+                    {"session_id": cl_sid_missing, "transcript_path": str(cl_tp), "cwd": r"C:\repos\demo"},
+                    home=home,
+                    runtime_dir=rt,
+                    start_pid=cur_pid,
+                    env=env,
+                )
+            self.assertFalse(ok_missing)
+            self.assertEqual(osc_payloads, [])
+            self.assertFalse((rt / "sessions" / "claude-cccc3333.json").exists())
+
+
+class TestWindowsSessionCtxRoutingAndIsolation(unittest.TestCase):
+    """Tests for native Windows terminal session routing, Layer 0 shell cwd, and fail-closed guarantees."""
+
+    def test_native_windows_tier1_registry_stale_exited_and_zero_conpty_scan(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-ctx-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "runtime"
+            repo = home / "repos" / "my-app"
+            repo.mkdir(parents=True)
+            nonproc = root / "no-proc"
+
+            cl_sid = "12345678-aaaa-bbbb-cccc-111122223333"
+            cl_tp = home / ".claude" / "projects" / "proj" / f"{cl_sid}.jsonl"
+            _write_claude_jsonl(cl_tp, cl_sid, str(repo))
+
+            agy_cid = "87654321-aaaa-bbbb-cccc-444455556666"
+            (home / ".gemini" / "antigravity-cli" / "presence").mkdir(parents=True)
+            agy_lock_path = home / ".gemini" / "antigravity-cli" / "presence" / f"{agy_cid}.lock"
+            agy_lock_path.write_text("", encoding="utf-8")
+            _write_agy_transcript(home, agy_cid, str(repo))
+
+            codex_sid = "abcdef12-3456-7890-abcd-ef1234567890"
+            codex_tp = home / ".codex" / "sessions" / "2026" / "12" / "18" / f"rollout-2026-{codex_sid}.jsonl"
+            _write_codex_rollout(codex_tp, codex_sid, str(repo))
+
+            # P1-8: Mismatched Codex rollout (filename has UUID A, session_meta.id has UUID B)
+            fake_uuid_a = "fedcba98-7654-3210-fedc-ba9876543210"
+            fake_uuid_b = "00001111-2222-3333-4444-555566667777"
+            bad_codex_tp = home / ".codex" / "sessions" / "2026" / "12" / "18" / f"rollout-2026-{fake_uuid_a}.jsonl"
+            _write_codex_rollout(bad_codex_tp, fake_uuid_b, str(repo))
+
+            # P1-2: Even when a fake /proc directory exists AND a tmux override is configured,
+            # native Windows MUST never touch /proc, tmux, or fallback scanner!
+            fake_proc_dir = root / "proc"
+            fake_proc_dir.mkdir()
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=55550001),
+            ):
+                session_registry.write_session_registry_entry(
+                    rt, cli="claude", session_id=cl_sid, jsonl_path=str(cl_tp), cwd=str(repo), agent_pid=6001
+                )
+                session_registry.write_session_registry_entry(
+                    rt, cli="agy", session_id=agy_cid, jsonl_path="", cwd=str(repo), agent_pid=6002
+                )
+
+                tracker = session_ctx.SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=fake_proc_dir,
+                    tmux_probe_fn=lambda: (_ for _ in ()).throw(AssertionError("must not call tmux on Windows")),
+                    env=_make_win_env(home),
+                )
+
+                with mock.patch.object(
+                    session_ctx,
+                    "_scan_nonproc_fallback_sessions",
+                    side_effect=AssertionError("native Windows must never call fallback scanner"),
+                ):
+                    # 1. Live registered Claude session matches O(1)
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                        mock.patch.object(
+                            _os_compat,
+                            "_snapshot_windows_process_parents",
+                            return_value={6001: (1, "claude.exe"), 6002: (1, "agy.exe")},
+                        ),
+                    ):
+                        m_cl = tracker.resolve_session("claude · ~/repos/my-app [#12345678]", window_process="WindowsTerminal.exe")
+                    self.assertIsNotNone(m_cl)
+                    assert m_cl is not None
+                    self.assertEqual(m_cl.cli, "claude")
+                    self.assertEqual(m_cl.session_id, cl_sid)
+                    self.assertFalse(tracker.last_sync_remote_vetoed)
+
+                    # P0-2: PowerShell directory name containing live [#12345678] or Codex UUID
+                    # MUST NEVER hijack Claude or Codex sessions!
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                        mock.patch.object(
+                            _os_compat,
+                            "_snapshot_windows_process_parents",
+                            return_value={6001: (1, "claude.exe")},
+                        ),
+                    ):
+                        for forged_title in (
+                            "pwsh | C:/work/[#12345678]",
+                            f"pwsh | ~/work/{codex_sid}",
+                            r"PS C:\work\[#12345678]",
+                            "[1/2] Administrator: pwsh | C:/work/[claude:#12345678]",
+                            "pwsh | C:/work/[@prodbox]",
+                        ):
+                            self.assertIsNone(parse_window_title_hint(forged_title), msg=forged_title)
+                            self.assertIsNone(
+                                tracker.resolve_session(forged_title, window_process="WindowsTerminal.exe"),
+                                msg=forged_title,
+                            )
+                            self.assertFalse(tracker.last_sync_remote_vetoed, msg=forged_title)
+
+                    # 2. Exited Claude agent_pid -> immediate stale_exited fail-closed (None)
+                    with mock.patch.object(_os_compat, "probe_pid_liveness", return_value="gone"):
+                        m_cl_dead = tracker.resolve_session("claude · ~/repos/my-app [#12345678]", window_process="WindowsTerminal.exe")
+                    self.assertIsNone(m_cl_dead)
+                    self.assertFalse(tracker.last_sync_remote_vetoed)
+
+                    # 3. Live registered AGY session matches ONLY when presence lock is truly held
+                    agy_held = _zerokit_file_lock.acquire(agy_lock_path, blocking=False, shared=False)
+                    try:
+                        with (
+                            mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                            mock.patch.object(
+                                _os_compat,
+                                "_snapshot_windows_process_parents",
+                                return_value={6002: (1, "agy.exe")},
+                            ),
+                        ):
+                            m_agy = tracker.resolve_session("agy · ~/repos/my-app [#87654321]", window_process="WindowsTerminal.exe")
+                    finally:
+                        agy_held.release()
+                    self.assertIsNotNone(m_agy)
+                    assert m_agy is not None
+                    self.assertEqual(m_agy.cli, "agy")
+                    self.assertEqual(m_agy.session_id, agy_cid)
+
+                    # 4. Exited AGY agent_pid or released lock -> immediate fail-closed
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                        mock.patch.object(
+                            _os_compat,
+                            "_snapshot_windows_process_parents",
+                            return_value={6002: (1, "agy.exe")},
+                        ),
+                    ):
+                        m_agy_unheld = tracker.resolve_session("agy · ~/repos/my-app [#87654321]", window_process="WindowsTerminal.exe")
+                    self.assertIsNone(m_agy_unheld)
+
+                    # 5. Unregistered Codex full 36-char thread-id UUID matches rollout ONLY when session_meta.id matches
+                    m_cx = tracker.resolve_session(f"codex · my-app {codex_sid}", window_process="WindowsTerminal.exe")
+                    self.assertIsNotNone(m_cx)
+                    assert m_cx is not None
+                    self.assertEqual(m_cx.cli, "codex")
+                    self.assertEqual(m_cx.session_id, codex_sid)
+
+                    # P1-8: Mismatched session_meta.id rejected; Claude/AGY title with Codex UUID does NOT hit Codex!
+                    self.assertIsNone(
+                        tracker.resolve_session(f"codex · my-app {fake_uuid_a}", window_process="WindowsTerminal.exe")
+                    )
+                    self.assertIsNone(
+                        tracker.resolve_session(f"claude · my-app {codex_sid}", window_process="WindowsTerminal.exe")
+                    )
+                    self.assertIsNone(
+                        tracker.resolve_session(f"agy · my-app {codex_sid}", window_process="WindowsTerminal.exe")
+                    )
+
+                    # 6. No title fingerprint -> fail-closed None (never guesses from disk/ConPTY),
+                    #    and exposes verified local shell cwd for Layer 0 without remote veto!
+                    m_shell = tracker.resolve_session("pwsh | ~/repos/my-app", window_process="WindowsTerminal.exe")
+                    self.assertIsNone(m_shell)
+                    self.assertFalse(tracker.last_sync_remote_vetoed)
+                    self.assertEqual(
+                        Path(tracker.last_route_evidence.resolved_cwd).resolve(),
+                        repo.resolve(),
+                    )
+
+                    # P1-7 / P1-D: Layer 0 checks ancestors strictly TOP-DOWN so `junc/sub` is NEVER lstat'd!
+                    junc_sub = repo / "junc" / "sub"
+                    junc_sub.mkdir(parents=True)
+                    real_lstat = os.lstat
+                    lstat_order: list[str] = []
+
+                    def _fake_junc_lstat(p: object) -> object:
+                        p_norm = str(p).replace("\\", "/")
+                        lstat_order.append(p_norm)
+                        if p_norm.endswith("/junc"):
+                            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_reparse_tag=0xA0000003)
+                        return real_lstat(p)  # type: ignore[arg-type]
+
+                    with (
+                        mock.patch.object(_os_compat.os, "lstat", side_effect=_fake_junc_lstat),
+                        mock.patch.object(
+                            _os_compat.os.path,
+                            "realpath",
+                            side_effect=AssertionError("must reject junction before realpath"),
+                        ),
+                    ):
+                        self.assertIsNone(
+                            tracker.resolve_session("pwsh | ~/repos/my-app/junc/sub", window_process="WindowsTerminal.exe")
+                        )
+                        self.assertEqual(tracker.last_route_evidence.resolved_cwd, "")
+                    self.assertTrue(any(p.endswith("/junc") for p in lstat_order))
+                    self.assertFalse(
+                        any(p.endswith("/junc/sub") for p in lstat_order),
+                        msg=f"must inspect ancestors top-down before descendant: {lstat_order}",
+                    )
+
+                    # 7. Native PowerShell `PS C:\repos\app` MUST NOT set remote_vetoed on native Windows
+                    m_ps = tracker.resolve_session(r"PS C:\repos\app", window_process="powershell.exe")
+                    self.assertIsNone(m_ps)
+                    self.assertFalse(tracker.last_sync_remote_vetoed)
+
+                    # 8. Remote SSH & UNC titles (including P1-3 tab/elevation prefixes & mixed slashes) MUST set remote_vetoed = True
+                    for rem_title, rem_proc in (
+                        ("dev@prodbox: ~/app", "WindowsTerminal.exe"),
+                        ("claude · app [#12345678] [@prodbox]", "WindowsTerminal.exe"),
+                        (r"PS \\fileserver\share\repo", "powershell.exe"),
+                        (r"\\fileserver\share\repo", "cmd.exe"),
+                        (r"[1/2] PS \\srv\repo [#12345678]", "WindowsTerminal.exe"),
+                        (r"PS /\srv\repo [#12345678]", "powershell.exe"),
+                        (r"PS \/srv\repo [#12345678]", "powershell.exe"),
+                        ("管理员: ssh user@prodbox [#12345678]", "WindowsTerminal.exe"),
+                        ("[1/2] 管理员: ssh user@prodbox [#12345678]", "WindowsTerminal.exe"),
+                        ("prodbox - PuTTY", "putty.exe"),
+                    ):
+                        m_rem = tracker.resolve_session(rem_title, window_process=rem_proc)
+                        self.assertIsNone(m_rem, msg=rem_title)
+                        self.assertTrue(tracker.last_sync_remote_vetoed, msg=f"expected remote_vetoed for {rem_title}")
+
+    def test_wsl2_posix_still_vetoes_native_windows_powershell_titles(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-wsl-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "runtime"
+            repo = home / "repos" / "my-app"
+            repo.mkdir(parents=True)
+            cl_sid = "12345678-aaaa-bbbb-cccc-111122223333"
+            cl_tp = home / ".claude" / "projects" / "proj" / f"{cl_sid}.jsonl"
+            _write_claude_jsonl(cl_tp, cl_sid, str(repo))
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=False),
+                mock.patch.object(_os_compat, "current_posix_uid", return_value=1000),
+            ):
+                tracker = session_ctx.SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=root / "no-proc",
+                    env={"HOME": str(home), "WSL_DISTRO_NAME": "Ubuntu"},
+                )
+                # P0-2: WSL2 must veto BOTH traditional `PS C:\...` AND new `pwsh | ...` titles
+                # even when a background WSL session with matching basename exists!
+                for win_title, proc in (
+                    (r"PS C:\repos\my-app", "powershell.exe"),
+                    ("pwsh | ~/repos/my-app", "WindowsTerminal.exe"),
+                    ("pwsh | C:/repos/my-app", "WindowsTerminal.exe"),
+                    ("[1/2] Administrator: pwsh | ~/repos/my-app", "WindowsTerminal.exe"),
+                ):
+                    self.assertIsNone(tracker.resolve_session(win_title, window_process=proc), msg=win_title)
+                    self.assertTrue(tracker.last_sync_remote_vetoed, msg=f"expected WSL2 veto for {win_title}")
+
+    def test_extract_local_prompt_cwd_windows_shell_and_guards(self) -> None:
+        self.assertIsNone(remote_foreground.extract_local_prompt_cwd(r"PS C:\repos\app", (), allow_windows_shell=False))
+        self.assertEqual(
+            remote_foreground.extract_local_prompt_cwd(r"PS C:\repos\app", (), allow_windows_shell=True),
+            r"C:\repos\app",
+        )
+        self.assertEqual(
+            remote_foreground.extract_local_prompt_cwd(r"Administrator: PS C:\repos\app>", (), allow_windows_shell=True),
+            r"C:\repos\app",
+        )
+        self.assertEqual(
+            remote_foreground.extract_local_prompt_cwd("pwsh | ~/repos/app", (), allow_windows_shell=True),
+            "~/repos/app",
+        )
+        # Truncated ellipsis or UNC must return None
+        self.assertIsNone(remote_foreground.extract_local_prompt_cwd("pwsh | .../my-app", (), allow_windows_shell=True))
+        self.assertIsNone(remote_foreground.extract_local_prompt_cwd(r"pwsh | \\srv\share", (), allow_windows_shell=True))
+
+
+class TestWindowsPowerShellAndIntegrate(unittest.TestCase):
+    """Tests for voice-prompt.ps1 ASCII/PS5.1 syntax and integrate.py Windows $PROFILE & hooks."""
+
+    def test_powershell_scripts_are_pure_7bit_ascii_no_bom_and_ps51_compatible(self) -> None:
+        for fname in ("voice-prompt.ps1", "session-hook.ps1"):
+            ps1_path = REPO_ROOT / "integrations" / "powershell" / fname
+            self.assertTrue(ps1_path.is_file(), msg=fname)
+            raw = ps1_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM forbidden in {fname}")
+            self.assertTrue(all(b <= 0x7F for b in raw), f"Non-ASCII bytes forbidden in {fname}")
+            text = raw.decode("ascii")
+            # Must NOT use PowerShell 7-only operators/escapes
+            self.assertNotIn("`e", text, msg=fname)
+            self.assertNotIn("??", text, msg=fname)
+            self.assertNotIn("&&", text, msg=fname)
+            self.assertNotIn("||", text, msg=fname)
+
+        prompt_text = (REPO_ROOT / "integrations" / "powershell" / "voice-prompt.ps1").read_text(encoding="ascii")
+        # Must include managed markers, StrictMode-safe reload guard, C1 filter, and PS 5.1 ESC/BEL
+        self.assertIn(integrate_mod.PS_PROFILE_BEGIN_MARKER, prompt_text)
+        self.assertIn(integrate_mod.PS_PROFILE_END_MARKER, prompt_text)
+        self.assertIn("Get-Variable -Scope Global -Name __AviOrigPromptFn", prompt_text)
+        self.assertIn(r"[\x00-\x1f\x7f-\x9f]", prompt_text)
+        self.assertIn("[char]27", prompt_text)
+        self.assertIn("[char]7", prompt_text)
+        # Embedded block must match standalone voice-prompt.ps1 block
+        b_start = prompt_text.index(integrate_mod.PS_PROFILE_BEGIN_MARKER)
+        self.assertEqual(prompt_text[b_start:].strip(), integrate_mod.PS_PROFILE_MANAGED_BLOCK.strip())
+
+        hook_text = (REPO_ROOT / "integrations" / "powershell" / "session-hook.ps1").read_text(encoding="ascii")
+        self.assertEqual(hook_text, integrate_mod.WINDOWS_SESSION_HOOK_SCRIPT)
+        self.assertIn("-I -X utf8 -m agent_voice_input._entry", hook_text)
+        self.assertNotIn("-m agent_voice_input ", hook_text)
+        self.assertIn("0x7B, 0x7D, 0x0A", hook_text)
+        self.assertIn("OpenStandardInput", hook_text)
+        self.assertIn("OpenStandardOutput", hook_text)
+
+        blk_bytes = integrate_mod.PS_PROFILE_MANAGED_BLOCK.encode("utf-8")
+        self.assertTrue(all(b <= 0x7F for b in blk_bytes))
+        self.assertTrue(all(b <= 0x7F for b in integrate_mod.WINDOWS_SESSION_HOOK_SCRIPT.encode("utf-8")))
+
+    def test_powershell_dual_profile_install_idempotent_encoding_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-psprof-") as td:
+            root = Path(td)
+            home = root / "home"
+            cache = root / "cache"
+            ps5 = home / "Documents" / "WindowsPowerShell" / "Microsoft.PowerShell_profile.ps1"
+            ps7 = home / "Documents" / "PowerShell" / "Microsoft.PowerShell_profile.ps1"
+            ps5.parent.mkdir(parents=True)
+            ps7.parent.mkdir(parents=True)
+
+            # PS 5.1 profile with UTF-16 LE BOM + custom prompt; PS 7 profile with UTF-8 + custom alias
+            orig_ps5_text = "function prompt { 'CUSTOM> ' }\r\n"
+            ps5.write_bytes(b"\xff\xfe" + orig_ps5_text.encode("utf-16-le"))
+            orig_ps7_text = "Set-Alias g git\n"
+            ps7.write_text(orig_ps7_text, encoding="utf-8")
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat.os, "fchmod", side_effect=AssertionError("no fchmod on Windows"), create=True
+                ),
+            ):
+                # Status before install
+                st_before = {
+                    s.cli: s
+                    for s in integrate_mod.inspect_integrations(
+                        home_dir=home, platform="windows", which_fn=lambda _: None
+                    )
+                }
+                self.assertIn("powershell", st_before)
+                self.assertTrue(st_before["powershell"].installed)
+                self.assertFalse(st_before["powershell"].configured)
+
+                # Dry-run does not modify files
+                dry = integrate_mod.apply_integrations(
+                    "powershell", dry_run=True, home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                )
+                self.assertEqual(dry[0].action, "would_install")
+                self.assertEqual(ps5.read_bytes(), b"\xff\xfe" + orig_ps5_text.encode("utf-16-le"))
+
+                # Real install updates both PS 5.1 and PS 7 profiles while preserving UTF-16 LE BOM
+                res = integrate_mod.apply_integrations(
+                    "powershell", home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                )
+                self.assertEqual(res[0].action, "installed")
+                self.assertIn("ps5.1", res[0].detail)
+                self.assertIn("ps7", res[0].detail)
+
+                ps5_bytes = ps5.read_bytes()
+                self.assertTrue(ps5_bytes.startswith(b"\xff\xfe"), "must preserve UTF-16 LE BOM")
+                ps5_decoded = ps5_bytes[2:].decode("utf-16-le")
+                self.assertIn("function prompt { 'CUSTOM> ' }", ps5_decoded)
+                self.assertIn(integrate_mod.PS_PROFILE_BEGIN_MARKER, ps5_decoded)
+                self.assertIn(integrate_mod.PS_PROFILE_END_MARKER, ps5_decoded)
+
+                ps7_decoded = ps7.read_text(encoding="utf-8")
+                self.assertIn("Set-Alias g git", ps7_decoded)
+                self.assertIn(integrate_mod.PS_PROFILE_BEGIN_MARKER, ps7_decoded)
+
+                # Idempotent second install -> already_configured
+                res2 = integrate_mod.apply_integrations(
+                    "powershell", home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                )
+                self.assertEqual(res2[0].action, "already_configured")
+
+                # Status after install + doctor summary
+                st_after = {
+                    s.cli: s
+                    for s in integrate_mod.inspect_integrations(
+                        home_dir=home, platform="windows", which_fn=lambda _: None
+                    )
+                }
+                self.assertTrue(st_after["powershell"].configured)
+                self.assertIn("ps5.1", st_after["powershell"].detected_via)
+                self.assertIn("ps7", st_after["powershell"].detected_via)
+
+                doc_summary = cli_doctor._inspect_hook_summary(
+                    {"USERPROFILE": str(home)}, root / "rt", platform_kind="windows"
+                )
+                self.assertIn("powershell", doc_summary)
+
+                # Uninstall cleanly removes only the managed block and keeps UTF-16 LE BOM + user lines
+                un = integrate_mod.apply_integrations(
+                    "powershell", uninstall=True, home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                )
+                self.assertEqual(un[0].action, "uninstalled")
+                ps5_after = ps5.read_bytes()
+                self.assertTrue(ps5_after.startswith(b"\xff\xfe"))
+                self.assertEqual(ps5_after[2:].decode("utf-16-le"), orig_ps5_text)
+                self.assertEqual(ps7.read_text(encoding="utf-8"), orig_ps7_text)
+
+                # Second uninstall -> not_configured
+                un2 = integrate_mod.apply_integrations(
+                    "powershell", uninstall=True, home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                )
+                self.assertEqual(un2[0].action, "not_configured")
+
+    def test_powershell_profile_rejects_reparse_point_unc_and_malformed_markers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-psbad-") as td:
+            root = Path(td)
+            home = root / "home"
+            cache = root / "cache"
+            ps7 = home / "Documents" / "PowerShell" / "Microsoft.PowerShell_profile.ps1"
+            ps7.parent.mkdir(parents=True)
+            ps7.write_text(f"{integrate_mod.PS_PROFILE_BEGIN_MARKER}\n# missing end marker\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+            ):
+                # Malformed single-sided marker fails closed
+                bad_mark = integrate_mod.apply_integrations(
+                    "powershell", home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                )
+                self.assertEqual(bad_mark[0].action, "error")
+                self.assertIn("malformed", bad_mark[0].detail)
+
+                # Reparse point on profile file rejected
+                ps7.write_text("Write-Host ok\n", encoding="utf-8")
+                real_lstat = os.lstat
+
+                def _fake_lstat(p: object) -> object:
+                    if str(p) == str(ps7):
+                        return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_reparse_tag=0xA000000C)
+                    return real_lstat(p)  # type: ignore[arg-type]
+
+                with mock.patch.object(integrate_mod.os, "lstat", side_effect=_fake_lstat):
+                    bad_rep = integrate_mod.apply_integrations(
+                        "powershell", home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                    )
+                self.assertEqual(bad_rep[0].action, "error")
+                self.assertIn("symlink/reparse", bad_rep[0].detail)
+
+                # UNC target path rejected
+                unc_err = integrate_mod._check_safe_ps_profile_ancestors(
+                    Path(r"\\server\share\PowerShell\profile.ps1"), home
+                )
+                self.assertIn("UNC", unc_err)
+
+    def test_windows_claude_and_agy_hooks_and_cli_common_tip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-winhooks-") as td:
+            root = Path(td)
+            home = root / "home"
+            cache = root / "cache"
+            (home / ".claude").mkdir(parents=True)
+            (home / ".gemini" / "config").mkdir(parents=True)
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl") as m_harden,
+            ):
+                # Tip lines include powershell & detected CLIs with Windows-accurate single/multi-window wording
+                tip = cli_common._format_integrate_tip_lines(
+                    {"USERPROFILE": str(home)}, home_dir=home, platform_name="windows", which_fn=lambda _: None
+                )
+                self.assertTrue(tip)
+                self.assertIn("claude", tip[0])
+                self.assertIn("powershell", tip[0])
+                self.assertIn("single- and multi-window", tip[1])
+
+                acts = {
+                    a.cli: a
+                    for a in integrate_mod.apply_integrations(
+                        "all", home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                    )
+                }
+                self.assertEqual(acts["claude"].action, "installed")
+                self.assertEqual(acts["agy"].action, "installed")
+                self.assertEqual(acts["powershell"].action, "installed")
+                self.assertEqual(acts["codex"].action, "not_installed")
+
+                managed_script = home / ".agent-voice-input" / "hooks" / "session-hook.ps1"
+                self.assertTrue(managed_script.is_file())
+                self.assertEqual(managed_script.read_text(encoding="ascii"), integrate_mod.WINDOWS_SESSION_HOOK_SCRIPT)
+
+                claude_cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+                cl_cmd = claude_cfg["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+                # P0-3 & P0-4: zero `$` in command string, invokes managed -File script, no `-m agent_voice_input`
+                self.assertNotIn("$", cl_cmd)
+                self.assertNotIn("sh -c", cl_cmd)
+                self.assertIn("-File", cl_cmd)
+                self.assertIn("session-hook.ps1", cl_cmd)
+                self.assertIn("-Mode claude", cl_cmd)
+
+                agy_cfg = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+                ag_cmd = agy_cfg[integrate_mod.AGY_NAMESPACE_KEY]["SessionStart"][0]["command"]
+                self.assertNotIn("$", ag_cmd)
+                self.assertNotIn("sh -c", ag_cmd)
+                self.assertIn("-File", ag_cmd)
+                self.assertIn("session-hook.ps1", ag_cmd)
+                self.assertIn("-Mode agy", ag_cmd)
+
+                # Clean uninstall removes managed Windows hooks AND cleans up unused session-hook.ps1
+                un = {
+                    a.cli: a
+                    for a in integrate_mod.apply_integrations(
+                        ["claude", "agy"],
+                        uninstall=True,
+                        home_dir=home,
+                        cache_dir=cache,
+                        platform="windows",
+                        which_fn=lambda _: None,
+                    )
+                }
+                self.assertEqual(un["claude"].action, "uninstalled")
+                self.assertEqual(un["agy"].action, "uninstalled")
+                self.assertEqual(json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8")), {})
+                self.assertEqual(json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8")), {})
+                self.assertFalse(managed_script.exists())
+
+                # P1-9: Legacy top-level AGY SessionStart upgraded on Windows MUST be cleanly removable on uninstall
+                hooks_path = home / ".gemini" / "config" / "hooks.json"
+                hooks_path.write_text(
+                    json.dumps(
+                        {
+                            "SessionStart": [{"type": "command", "command": integrate_mod.AGY_HOOK_COMMAND, "timeout": 5}],
+                            "custom-other": {"SessionStart": [{"type": "command", "command": "echo keep"}]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                up_agy = integrate_mod.apply_integrations(
+                    "agy", home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                )
+                self.assertEqual(up_agy[0].action, "installed")
+                upgraded = json.loads(hooks_path.read_text(encoding="utf-8"))
+                self.assertIn("session-hook.ps1", upgraded["SessionStart"][0]["command"])
+                self.assertTrue(managed_script.is_file())
+                # Existing file write on Windows still hardened ACL even when st_mode != 0o600
+                self.assertTrue(m_harden.called)
+
+                un_legacy = integrate_mod.apply_integrations(
+                    "agy", uninstall=True, home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                )
+                self.assertEqual(un_legacy[0].action, "uninstalled")
+                after_legacy_un = json.loads(hooks_path.read_text(encoding="utf-8"))
+                self.assertNotIn("SessionStart", after_legacy_un)
+                self.assertEqual(
+                    after_legacy_un["custom-other"]["SessionStart"][0]["command"],
+                    "echo keep",
+                )
+                self.assertFalse(managed_script.exists())
+
+    def test_p2_profile_verbatim_roundtrip_partial_status_cache_dir_and_backup_error(self) -> None:
+        # P2: Mixed newlines & trailing blank lines outside managed block survive install + uninstall verbatim
+        mixed_orig = "Set-Alias g git\r\nWrite-Host 'hi'\n\n"
+        installed_txt, ch1, err1 = integrate_mod._patch_ps_profile_text(mixed_orig, uninstall=False)
+        self.assertEqual(err1, "")
+        self.assertTrue(ch1)
+        assert installed_txt is not None
+        self.assertTrue(installed_txt.startswith(mixed_orig))
+        uninstalled_txt, ch2, err2 = integrate_mod._patch_ps_profile_text(installed_txt, uninstall=True)
+        self.assertEqual(err2, "")
+        self.assertTrue(ch2)
+        self.assertEqual(uninstalled_txt, mixed_orig)
+
+        # P2: Cache dir on Windows ignores XDG_CACHE_HOME (aligned with _os_compat.default_cache_dir)
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-p2-") as td:
+            root = Path(td)
+            home = root / "home"
+            local_ad = root / "LocalAppData"
+            ps5 = home / "Documents" / "WindowsPowerShell" / "Microsoft.PowerShell_profile.ps1"
+            ps5.parent.mkdir(parents=True)
+            ps5.write_text(integrate_mod.PS_PROFILE_MANAGED_BLOCK + "\r\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+            ):
+                resolved_cache = integrate_mod._resolve_cache_dir(
+                    None,
+                    home,
+                    {
+                        "USERPROFILE": str(home),
+                        "LOCALAPPDATA": str(local_ad),
+                        "XDG_CACHE_HOME": str(root / "xdg_ignored"),
+                    },
+                )
+                self.assertEqual(resolved_cache, local_ad / "agent-voice-input" / "cache")
+
+                # P2: Partial PS 5.1-only config reports configured=False + partial status in text & doctor
+                st_partial = integrate_mod.inspect_integrations(
+                    home_dir=home, platform="windows", targets=("powershell",), which_fn=lambda _: None
+                )[0]
+                self.assertFalse(st_partial.configured)
+                self.assertIn("partial: missing ps7", st_partial.detected_via)
+                txt_status = integrate_mod.format_status_text([st_partial])
+                self.assertIn("partially configured", txt_status)
+
+                doc_partial = cli_doctor._inspect_hook_summary(
+                    {"USERPROFILE": str(home)}, root / "rt", platform_kind="windows"
+                )
+                self.assertIn("powershell (partial:", doc_partial)
+
+                # P2: ConfigError from backup ensure_secure_dir is caught into structured IntegrationAction(error)
+                with mock.patch.object(
+                    integrate_mod, "ensure_secure_dir", side_effect=ConfigError("unsafe backup dir")
+                ):
+                    err_res = integrate_mod.apply_integrations(
+                        "powershell",
+                        uninstall=True,
+                        home_dir=home,
+                        cache_dir=root / "cache",
+                        platform="windows",
+                        which_fn=lambda _: None,
+                    )
+                self.assertEqual(err_res[0].action, "error")
+                self.assertIn("unsafe backup dir", err_res[0].detail)
+
+
+class TestWindowsM2BR2Fixes(unittest.TestCase):
+    """Focused regression tests for all M2-B R2 P0, P1, and P2 fixes."""
+
+    def test_p0a_win_shim_get_title_session_token_blocks_explicit_windows_shell_titles(self) -> None:
+        ps1_text = (REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1").read_text(encoding="ascii")
+        # Extract Get-TitleSessionToken body and verify exact parity on explicit Windows shell titles
+        fn_start = ps1_text.index("function Get-TitleSessionToken([string]$title) {")
+        fn_end = ps1_text.index("\ntry {", fn_start)
+        fn_body = ps1_text[fn_start:fn_end]
+        # Verify ASCII-only Unicode escapes for elevation & middle-dot are present in win_shim.ps1
+        self.assertIn(r"\u7ba1\u7406\u5458:", fn_body)
+        self.assertIn(r"[\u00b7|]", fn_body)
+        self.assertIn(r"[A-Za-z]:[/\\]", fn_body)
+
+        # Simulate PowerShell Get-TitleSessionToken using the exact regex literals extracted from win_shim.ps1
+        tab_re = re.compile(r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+")
+        elev_re = re.compile(r"^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)", re.IGNORECASE)
+        shell_re = re.compile(
+            r"^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
+            re.IGNORECASE,
+        )
+        # Ensure the exact regex strings appear verbatim in win_shim.ps1
+        self.assertIn(r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+", fn_body)
+        self.assertIn(r"(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)", fn_body)
+        self.assertIn(
+            r"(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
+            fn_body,
+        )
+
+        def _eval_ps_token(title: str) -> str:
+            body = title.strip()
+            while body:
+                nxt = elev_re.sub("", tab_re.sub("", body).strip()).strip()
+                if nxt == body:
+                    break
+                body = nxt
+            if not body or shell_re.match(body):
+                return ""
+            hint = parse_window_title_hint(title)
+            return hint.session_token if hint is not None else ""
+
+        for forged in (
+            "pwsh | C:/work/[#12345678]",
+            "[1/2] Administrator: pwsh | C:/work/[#12345678]",
+            "管理员: powershell | C:\\work\\[claude:#12345678]",
+            "cmd | C:/work/12345678-1234-1234-1234-1234567890ab",
+            r"PS C:\work\[#12345678]",
+            "PS C:/work/[#12345678]",
+            r"C:\work\[#12345678]",
+            "C:/work/[#12345678]",
+            "[2/3] 管理员: C:/work/[#12345678]",
+        ):
+            self.assertEqual(_eval_ps_token(forged), "", msg=forged)
+            self.assertIsNone(parse_window_title_hint(forged), msg=forged)
+
+        # Legitimate agent titles still extract token identically
+        self.assertEqual(_eval_ps_token("claude · ~/repo [#12345678]"), "12345678")
+        self.assertEqual(_eval_ps_token("agy · ~/repo [§abcdef] [@devbox]"), "abcdef")
+
+    def test_p0b_windows_mandatory_pid_created_at_and_no_forged_cmdline(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-p0b-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "runtime"
+            cl_sid = "11112222-3333-4444-5555-666677778888"
+            cl_tp = home / ".claude" / "projects" / "proj" / f"{cl_sid}.jsonl"
+            _write_claude_jsonl(cl_tp, cl_sid, r"C:\repos\app")
+            agy_cid = "87654321-aaaa-bbbb-cccc-444455556666"
+            pres = home / ".gemini" / "antigravity-cli" / "presence"
+            pres.mkdir(parents=True)
+            lock_f = pres / f"{agy_cid}.lock"
+            lock_f.write_text("", encoding="utf-8")
+            _write_agy_transcript(home, agy_cid, r"C:\repos\app")
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+            ):
+                # 1. Write fails closed if pid_created_at cannot be obtained (0)
+                with (
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=0),
+                    self.assertRaises(ValueError),
+                ):
+                    session_registry.write_session_registry_entry(
+                        rt,
+                        cli="claude",
+                        session_id=cl_sid,
+                        jsonl_path=str(cl_tp),
+                        cwd=r"C:\repos\app",
+                        agent_pid=5001,
+                    )
+
+                # 2. Read fails closed when registry JSON omits pid_created_at or has pid_created_at=0
+                sdir = rt / "sessions"
+                sdir.mkdir(parents=True)
+                for bad_ct in (None, 0):
+                    rec: dict[str, object] = {
+                        "cli": "claude",
+                        "session_id": cl_sid,
+                        "jsonl_path": str(cl_tp),
+                        "cwd": "C:/repos/app",
+                        "agent_pid": 5001,
+                        "updated_at": 1_700_000_000.0,
+                    }
+                    if bad_ct is not None:
+                        rec["pid_created_at"] = bad_ct
+                    (sdir / "claude-11112222.json").write_text(json.dumps(rec), encoding="utf-8")
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                        mock.patch.object(
+                            _os_compat, "_snapshot_windows_process_parents", return_value={5001: (1, "claude.exe")}
+                        ),
+                        mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=444),
+                    ):
+                        hit, verdict = session_registry._lookup_in_registry_detailed(
+                            TitleHint("11112222", False, cli="claude", explicit_cli=True),
+                            [rt],
+                            home,
+                            root / "no-proc",
+                        )
+                        self.assertIsNone(hit, msg=f"bad_ct={bad_ct}")
+                        self.assertTrue(verdict.stale_exited, msg=f"bad_ct={bad_ct}")
+                        v_hit, _ = session_registry._validate_registry_record(
+                            rec, expected_cli="claude", home=home, proc_root=root / "no-proc"
+                        )
+                        self.assertIsNone(v_hit, msg=f"bad_ct={bad_ct}")
+
+                # 3. Unreadable native Windows cmdline MUST NOT forge [target_cli]
+                cur_pid = os.getpid()
+                table = {cur_pid: (7000, "powershell.exe"), 7000: (100, "claude.exe")}
+                with (
+                    mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=table),
+                    mock.patch.object(_os_compat, "read_windows_process_cmdline", return_value=None),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=999),
+                ):
+                    self.assertEqual(
+                        session_title._find_ancestor_cli(cur_pid, root / "no-proc", "claude"),
+                        (0, []),
+                    )
+                    self.assertFalse(
+                        session_title.update_claude_session(
+                            {"session_id": cl_sid, "transcript_path": str(cl_tp), "cwd": r"C:\repos\app"},
+                            home=home,
+                            runtime_dir=rt,
+                            start_pid=cur_pid,
+                            env=_make_win_env(home),
+                        )
+                    )
+
+                # 4. Readable cmdline but pid_created_at == 0 fails closed in both Claude & AGY hook updates
+                with (
+                    mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=table),
+                    mock.patch.object(_os_compat, "read_windows_process_cmdline", return_value=["claude.exe"]),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=0),
+                ):
+                    self.assertFalse(
+                        session_title.update_claude_session(
+                            {"session_id": cl_sid, "transcript_path": str(cl_tp), "cwd": r"C:\repos\app"},
+                            home=home,
+                            runtime_dir=rt,
+                            start_pid=cur_pid,
+                            env=_make_win_env(home),
+                        )
+                    )
+
+                agy_table = {cur_pid: (7001, "powershell.exe"), 7001: (100, "agy.exe")}
+                held = _zerokit_file_lock.acquire(lock_f, blocking=False, shared=False)
+                try:
+                    with (
+                        mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=agy_table),
+                        mock.patch.object(_os_compat, "read_windows_process_cmdline", return_value=["agy.exe"]),
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                        mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=0),
+                    ):
+                        self.assertFalse(
+                            session_title.update_agy_session(
+                                {"conversationId": agy_cid, "cwd": r"C:\repos\app"},
+                                home=home,
+                                runtime_dir=rt,
+                                start_pid=cur_pid,
+                                env=_make_win_env(home),
+                            )
+                        )
+                finally:
+                    held.release()
+
+    def test_p0c_managed_hook_script_header_protection_and_cleanup_error_safety(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-p0c-") as td:
+            root = Path(td)
+            home = root / "home"
+            cache = root / "cache"
+            (home / ".claude").mkdir(parents=True)
+            (home / ".gemini" / "config").mkdir(parents=True)
+            script = home / ".agent-voice-input" / "hooks" / "session-hook.ps1"
+            script.parent.mkdir(parents=True)
+            user_custom = "# my custom user hook script\nWrite-Host 'keep me'\n"
+            script.write_text(user_custom, encoding="ascii")
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+            ):
+                # 1. Refuses to overwrite non-managed user script
+                with self.assertRaises(ConfigError) as cm:
+                    integrate_mod._ensure_windows_hook_script(script)
+                self.assertIn("non-managed", str(cm.exception))
+                self.assertEqual(script.read_text(encoding="ascii"), user_custom)
+
+                # 2. Cleanup refuses to delete non-managed user script even if configs have no references
+                integrate_mod._cleanup_windows_hook_script_if_unused(
+                    script, home=home, env=None, home_explicit=True
+                )
+                self.assertTrue(script.is_file())
+                self.assertEqual(script.read_text(encoding="ascii"), user_custom)
+
+                # 3. Replace with managed script, then simulate broken/unreadable Claude config -> MUST NOT delete!
+                script.write_text(integrate_mod.WINDOWS_SESSION_HOOK_SCRIPT, encoding="ascii")
+                (home / ".claude" / "settings.json").write_text("{not valid json", encoding="utf-8")
+                integrate_mod._cleanup_windows_hook_script_if_unused(
+                    script, home=home, env=None, home_explicit=True
+                )
+                self.assertTrue(script.is_file())
+
+                # Also when _resolve_target_file returns an error (e.g. directory at settings.json) -> MUST NOT delete!
+                (home / ".claude" / "settings.json").unlink()
+                (home / ".claude" / "settings.json").mkdir()
+                integrate_mod._cleanup_windows_hook_script_if_unused(
+                    script, home=home, env=None, home_explicit=True
+                )
+                self.assertTrue(script.is_file())
+
+                # Once Claude config is clean/absent and AGY config is clean/absent, managed script IS cleaned up
+                (home / ".claude" / "settings.json").rmdir()
+                integrate_mod._cleanup_windows_hook_script_if_unused(
+                    script, home=home, env=None, home_explicit=True
+                )
+                self.assertFalse(script.exists())
+
+    def test_p1b_custom_agent_voice_input_home_install_idempotent_and_uninstall_symmetry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-p1b-") as td:
+            root = Path(td)
+            home = root / "home"
+            custom_app = root / "avi_home"
+            cache = root / "cache"
+            (home / ".claude").mkdir(parents=True)
+            (home / ".gemini" / "config").mkdir(parents=True)
+            env = {
+                "USERPROFILE": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(custom_app),
+            }
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+            ):
+                # 1. First install writes script under custom AGENT_VOICE_INPUT_HOME
+                a1 = {
+                    a.cli: a
+                    for a in integrate_mod.apply_integrations(
+                        ["claude", "agy"], env=env, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                    )
+                }
+                self.assertEqual(a1["claude"].action, "installed")
+                self.assertEqual(a1["agy"].action, "installed")
+                custom_script = custom_app / "hooks" / "session-hook.ps1"
+                self.assertTrue(custom_script.is_file())
+                self.assertTrue(
+                    custom_script.read_text(encoding="ascii").startswith(
+                        integrate_mod.WINDOWS_SESSION_HOOK_MANAGED_HEADER
+                    )
+                )
+
+                # 2. inspect_integrations recognizes custom home hooks as configured
+                st = {
+                    s.cli: s
+                    for s in integrate_mod.inspect_integrations(
+                        env=env, platform="windows", targets=("claude", "agy"), which_fn=lambda _: None
+                    )
+                }
+                self.assertTrue(st["claude"].configured)
+                self.assertTrue(st["agy"].configured)
+
+                # 3. Second install is 100% idempotent (no duplicate Claude entry, no AGY namespace conflict!)
+                a2 = {
+                    a.cli: a
+                    for a in integrate_mod.apply_integrations(
+                        ["claude", "agy"], env=env, cache_dir=cache, platform="windows", which_fn=lambda _: None
+                    )
+                }
+                self.assertEqual(a2["claude"].action, "already_configured")
+                self.assertEqual(a2["agy"].action, "already_configured")
+                cl_data = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(cl_data["hooks"]["SessionStart"]), 1)
+
+                # 4. Uninstall cleanly removes both configs AND deletes custom_script
+                u1 = {
+                    a.cli: a
+                    for a in integrate_mod.apply_integrations(
+                        ["claude", "agy"],
+                        uninstall=True,
+                        env=env,
+                        cache_dir=cache,
+                        platform="windows",
+                        which_fn=lambda _: None,
+                    )
+                }
+                self.assertEqual(u1["claude"].action, "uninstalled")
+                self.assertEqual(u1["agy"].action, "uninstalled")
+                self.assertEqual(json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8")), {})
+                self.assertEqual(json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8")), {})
+                self.assertFalse(custom_script.exists())
+
+    def test_p1d_ps_profile_ancestors_checked_strictly_top_down(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-p1d-") as td:
+            root = Path(td)
+            home = root / "home"
+            ps7_dir = home / "Documents" / "PowerShell"
+            ps7_dir.mkdir(parents=True)
+            ps7 = ps7_dir / "Microsoft.PowerShell_profile.ps1"
+            real_lstat = os.lstat
+            seen: list[str] = []
+
+            def _fake_lstat(p: object) -> object:
+                p_norm = str(p).replace("\\", "/")
+                seen.append(p_norm)
+                if p_norm.endswith("/Documents"):
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_reparse_tag=0xA0000003)
+                return real_lstat(p)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(integrate_mod.os, "lstat", side_effect=_fake_lstat),
+            ):
+                err = integrate_mod._check_safe_ps_profile_ancestors(ps7, home)
+            self.assertIn("symlink/reparse", err)
+            self.assertTrue(any(p.endswith("/Documents") for p in seen))
+            self.assertFalse(
+                any(p.endswith("/Documents/PowerShell") for p in seen),
+                msg=f"must reject parent reparse dir before probing child: {seen}",
+            )
+
+    def test_p1e_codex_uuid_blocked_for_claude_agy_titles_and_empty_meta_sid_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-p1e-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "runtime"
+            repo = home / "repos" / "my-app"
+            repo.mkdir(parents=True)
+            codex_sid = "abcdef12-3456-7890-abcd-ef1234567890"
+            codex_tp = home / ".codex" / "sessions" / "2026" / "12" / "18" / f"rollout-2026-{codex_sid}.jsonl"
+            _write_codex_rollout(codex_tp, codex_sid, str(repo))
+
+            # Codex file with source="cli" but missing/empty session_meta.id
+            empty_sid = "11112222-3333-4444-5555-666677778888"
+            empty_meta_tp = home / ".codex" / "sessions" / "2026" / "12" / "18" / f"rollout-2026-{empty_sid}.jsonl"
+            empty_meta_tp.parent.mkdir(parents=True, exist_ok=True)
+            empty_meta_tp.write_text(
+                json.dumps({"type": "session_meta", "payload": {"source": "cli", "cwd": str(repo)}}) + "\n",
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                mock.patch.object(
+                    _os_compat, "_snapshot_windows_process_parents", return_value={6003: (1, "codex.exe")}
+                ),
+                mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=60030001),
+            ):
+                # Write live Codex registry entry for codex_sid
+                session_registry.write_session_registry_entry(
+                    rt,
+                    cli="codex",
+                    session_id=codex_sid,
+                    jsonl_path=str(codex_tp),
+                    cwd=str(repo),
+                    agent_pid=6003,
+                )
+                tracker = session_ctx.SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=root / "no-proc",
+                    env=_make_win_env(home),
+                )
+                # Claude/AGY inferred title containing live registered Codex UUID MUST NOT hit Codex!
+                self.assertIsNone(
+                    tracker.resolve_session(f"claude · demo {codex_sid}", window_process="WindowsTerminal.exe")
+                )
+                self.assertIsNone(
+                    tracker.resolve_session(f"agy · demo {codex_sid}", window_process="WindowsTerminal.exe")
+                )
+                # Direct codex title DOES match
+                m_cx = tracker.resolve_session(f"codex · demo {codex_sid}", window_process="WindowsTerminal.exe")
+                self.assertIsNotNone(m_cx)
+                assert m_cx is not None
+                self.assertEqual(m_cx.cli, "codex")
+
+                # Codex record with source="cli" and empty meta_sid MUST be blocked in both registry & storage
+                bad_rec = {
+                    "cli": "codex",
+                    "session_id": empty_sid,
+                    "jsonl_path": str(empty_meta_tp),
+                    "cwd": str(repo),
+                    "agent_pid": 6003,
+                    "pid_created_at": 60030001,
+                    "updated_at": 1_700_000_000.0,
+                }
+                v_bad, _ = session_registry._validate_registry_record(
+                    bad_rec, expected_cli="codex", home=home, proc_root=root / "no-proc"
+                )
+                self.assertIsNone(v_bad)
+                storage_bad = session_discovery._collect_codex_storage_matches(
+                    home,
+                    matched_by="title_uuid",
+                    file_glob=f"rollout-*-{empty_sid}.jsonl",
+                    fallback_sid=empty_sid,
+                    codex_names={},
+                )
+                self.assertEqual(storage_bad, [])
+
+    def test_p1f_bare_drive_forward_slash_unc_prompt_and_dim_suffix_preservation(self) -> None:
+        # Bare drive titles are explicit Windows shell titles -> no fingerprint parsing
+        for bare in (r"C:\work\[#12345678]", "C:/work/[#12345678]", r"[1/2] Administrator: C:\work\[#12345678]"):
+            self.assertTrue(remote_foreground.is_explicit_windows_shell_title(bare), msg=bare)
+            self.assertIsNone(parse_window_title_hint(bare), msg=bare)
+
+        # extract_local_prompt_cwd supports forward slashes AND preserves `-800x600` in path components
+        self.assertEqual(
+            remote_foreground.extract_local_prompt_cwd("C:/repos/my-app", (), allow_windows_shell=True),
+            "C:/repos/my-app",
+        )
+        self.assertEqual(
+            remote_foreground.extract_local_prompt_cwd(
+                "pwsh | C:/work/project-800x600", (), allow_windows_shell=True
+            ),
+            "C:/work/project-800x600",
+        )
+        self.assertEqual(
+            remote_foreground.extract_local_prompt_cwd(
+                r"PS C:\work\project-800x600>", (), allow_windows_shell=True
+            ),
+            r"C:\work\project-800x600",
+        )
+
+        # voice-prompt.ps1 uses 'pwsh | \\unc' for UNC (triggers is_windows_unc_title remote veto) and 'pwsh | -' fallback
+        prompt_text = (REPO_ROOT / "integrations" / "powershell" / "voice-prompt.ps1").read_text(encoding="ascii")
+        self.assertIn(r"$title = 'pwsh | \\unc'", prompt_text)
+        self.assertIn("$title = 'pwsh | -'", prompt_text)
+        self.assertNotIn("$title = 'pwsh'\n", prompt_text)
+        self.assertTrue(remote_foreground.is_windows_unc_title(r"pwsh | \\unc"))
+        self.assertIsNone(remote_foreground.extract_local_prompt_cwd(r"pwsh | \\unc", (), allow_windows_shell=True))
+        self.assertIsNone(remote_foreground.extract_local_prompt_cwd("pwsh | -", (), allow_windows_shell=True))
+
+        # WSL2 vetoes bare forward-slash drive title, UNC managed title, and fallback managed title
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-p1f-wsl-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=False),
+                mock.patch.object(_os_compat, "current_posix_uid", return_value=1000),
+            ):
+                tracker = session_ctx.SessionTracker(
+                    home_dir=home,
+                    runtime_dir=root / "rt",
+                    proc_root=root / "no-proc",
+                    env={"HOME": str(home), "WSL_DISTRO_NAME": "Ubuntu"},
+                )
+                for title in ("C:/repos/my-app", r"pwsh | \\unc", "pwsh | -"):
+                    self.assertIsNone(tracker.resolve_session(title, window_process="WindowsTerminal.exe"), msg=title)
+                    self.assertTrue(tracker.last_sync_remote_vetoed, msg=title)
+
+    def test_p1_lifecycle_uninstall_ps1_purge_removes_external_hooks_and_is_ascii(self) -> None:
+        raw = (REPO_ROOT / "uninstall.ps1").read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(all(b <= 0x7F for b in raw))
+        text = raw.decode("ascii")
+        self.assertNotIn("`e", text)
+        self.assertNotIn("??", text)
+        self.assertNotIn("&&", text)
+        self.assertNotIn("||", text)
+        # Help text documents hook failure / remaining managed hook script blocking -Purge
+        self.assertIn("hooks\\session-hook.ps1 remains on disk", text)
+        # -DryRun -Purge checks Find-ManagedHookScripts when CLI is absent and records dryErrors
+        idx_dry = text.index("if ($DryRun) {")
+        idx_live = text.index("# 1. Gracefully stop running daemon")
+        dry_block = text[idx_dry:idx_live]
+        self.assertIn("$dryManagedHooks = Find-ManagedHookScripts $purgeSnapshot", dry_block)
+        self.assertIn("$dryErrors.Add($msg)", dry_block)
+        # Live flow: integrate --uninstall for claude, agy, powershell BEFORE Step 3 package removal,
+        # re-checks Find-ManagedHookScripts AFTER integrate --uninstall even on exit 0,
+        # skips Step 3 package uninstall when $hookUninstallFailed, and blocks -Purge in Step 4.
+        idx_hook = text.index('Arguments @("integrate", "--uninstall", "--cli", $hookCli, "--json")')
+        idx_post_check = text.index("$remainingManagedHooks = Find-ManagedHookScripts $purgeSnapshot")
+        idx_pkg = text.index("# 3. Uninstall package")
+        idx_skip_pkg = text.index("if ($hookUninstallFailed) {", idx_pkg)
+        idx_purge = text.index("# 4. Preserve or purge verified default AVI directories")
+        self.assertLess(idx_hook, idx_post_check)
+        self.assertLess(idx_post_check, idx_pkg)
+        self.assertLess(idx_pkg, idx_skip_pkg)
+        self.assertLess(idx_skip_pkg, idx_purge)
+        self.assertIn('@("claude", "agy", "powershell")', text)
+        self.assertIn("$hookUninstallFailed = $false", text)
+        self.assertIn("if ($hookRes.timed_out -or $hookRes.exit_code -ne 0)", text)
+        self.assertIn("$managedHooks = Find-ManagedHookScripts $purgeSnapshot", text)
+        self.assertIn("# agent-voice-input managed session-hook", text)
+        self.assertIn("if ($Purge -and ($pkgUninstallFailed -or $hookUninstallFailed))", text)
+        # Docs stay in sync on legacy AGY configs and uninstall.ps1 -Purge blocking behavior
+        readme_en = (REPO_ROOT / "integrations" / "README.md").read_text(encoding="utf-8")
+        readme_zh = (REPO_ROOT / "integrations" / "README.zh-CN.md").read_text(encoding="utf-8")
+        self.assertIn("blocking package uninstall and data purge", readme_en)
+        self.assertIn("~/.gemini/hooks.json", readme_en)
+        self.assertIn("阻断包卸载与数据目录清理", readme_zh)
+        self.assertIn("~/.gemini/hooks.json", readme_zh)
+
+    def test_r4_p1_01_legacy_agy_all_uninstall_exit_zero_keeps_script_and_cleans_on_retry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-r4-p101-") as td:
+            root = Path(td)
+            home = root / "home"
+            local_app = root / "localappdata"
+            app_dir = local_app / "agent-voice-input"
+            home.mkdir()
+            env = {
+                "USERPROFILE": str(home),
+                "LOCALAPPDATA": str(local_app),
+                "PATH": "",
+            }
+            script = app_dir / "hooks" / "session-hook.ps1"
+            agy_cmd, err = integrate_mod._build_windows_hook_command(script, "agy")
+            self.assertEqual(err, "")
+            assert agy_cmd is not None
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(_os_compat, "_query_windows_known_documents_dir", return_value=""),
+                mock.patch.dict(os.environ, env, clear=True),
+            ):
+                acts = integrate_mod.apply_integrations(
+                    ["claude"],
+                    env=env,
+                    cache_dir=root / "cache",
+                    platform="windows",
+                    which_fn=lambda c: f"C:/bin/{c}.exe",
+                )
+                self.assertEqual([a.action for a in acts], ["installed"])
+                self.assertTrue(script.is_file())
+
+                # Legacy .gemini/hooks.json references managed script while primary AGY config is absent
+                legacy_hooks = home / ".gemini" / "hooks.json"
+                legacy_hooks.parent.mkdir(parents=True, exist_ok=True)
+                legacy_hooks.write_text(
+                    json.dumps({"SessionStart": [{"type": "command", "command": agy_cmd}]}),
+                    encoding="utf-8",
+                )
+
+                # Simulate uninstall.ps1 invoking all three `integrate --uninstall --cli <x> --json` commands
+                exit_codes: dict[str, int] = {}
+                for target_cli in ("claude", "agy", "powershell"):
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf):
+                        exit_codes[target_cli] = cli_setup._cmd_integrate(
+                            cli_targets=[target_cli],
+                            uninstall=True,
+                            as_json=True,
+                            env=env,
+                            cache_dir=root / "cache",
+                            platform="windows",
+                            which_fn=lambda c: f"C:/bin/{c}.exe",
+                        )
+                    payload = json.loads(buf.getvalue())
+                    self.assertTrue(payload["ok"], msg=target_cli)
+                # All three CLI commands exit 0, yet managed script MUST remain on disk so
+                # uninstall.ps1's post-loop Find-ManagedHookScripts check blocks package/data purge!
+                self.assertEqual(exit_codes, {"claude": 0, "agy": 0, "powershell": 0})
+                self.assertTrue(script.is_file())
+
+                # Once the user removes the legacy AGY reference and retries, `integrate --uninstall --cli agy`
+                # (even when primary config is not_configured) cleans up the orphaned managed script so
+                # uninstall.ps1 -Purge can proceed on retry.
+                legacy_hooks.unlink()
+                retry_acts = integrate_mod.apply_integrations(
+                    ["agy"],
+                    uninstall=True,
+                    env=env,
+                    cache_dir=root / "cache",
+                    platform="windows",
+                    which_fn=lambda c: f"C:/bin/{c}.exe",
+                )
+                self.assertEqual([a.action for a in retry_acts], ["not_configured"])
+                self.assertFalse(script.exists())
+
+    def test_r3_p1_03_agy_legacy_configs_prevent_unlinking_windows_hook_script(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-r3-p103-") as td:
+            root = Path(td)
+            home = root / "home"
+            custom_app = root / "custom-voice-home"
+            home.mkdir()
+            env = {
+                "USERPROFILE": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(custom_app),
+            }
+            script = custom_app / "hooks" / "session-hook.ps1"
+            agy_cmd, err = integrate_mod._build_windows_hook_command(script, "agy")
+            self.assertEqual(err, "")
+            assert agy_cmd is not None
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+            ):
+                # Install Claude hook -> writes managed session-hook.ps1
+                acts = integrate_mod.apply_integrations(
+                    ["claude"],
+                    env=env,
+                    cache_dir=root / "cache",
+                    platform="windows",
+                    which_fn=lambda c: f"C:/bin/{c}.exe",
+                )
+                self.assertEqual([a.action for a in acts], ["installed"])
+                self.assertTrue(script.is_file())
+
+                # 1. Legacy .gemini/hooks.json references managed script -> uninstalling Claude MUST keep script
+                legacy_hooks = home / ".gemini" / "hooks.json"
+                legacy_hooks.parent.mkdir(parents=True, exist_ok=True)
+                legacy_hooks.write_text(
+                    json.dumps({"SessionStart": [{"type": "command", "command": agy_cmd}]}),
+                    encoding="utf-8",
+                )
+                acts_rm = integrate_mod.apply_integrations(
+                    ["claude"],
+                    uninstall=True,
+                    env=env,
+                    cache_dir=root / "cache",
+                    platform="windows",
+                    which_fn=lambda c: f"C:/bin/{c}.exe",
+                )
+                self.assertEqual([a.action for a in acts_rm], ["uninstalled"])
+                self.assertTrue(script.is_file(), "legacy .gemini/hooks.json reference must block unlink")
+
+                # 2. Legacy .gemini/settings.json reference OR corrupt legacy JSON also blocks unlink
+                legacy_hooks.write_text("{not valid json", encoding="utf-8")
+                integrate_mod._cleanup_windows_hook_script_if_unused(
+                    script, home=home, env=env, home_explicit=False
+                )
+                self.assertTrue(script.is_file(), "corrupt legacy .gemini/hooks.json must fail-closed")
+
+                legacy_hooks.unlink()
+                legacy_settings = home / ".gemini" / "settings.json"
+                legacy_settings.write_text(
+                    json.dumps({"hooks": {"SessionStart": [{"type": "command", "command": agy_cmd}]}}),
+                    encoding="utf-8",
+                )
+                integrate_mod._cleanup_windows_hook_script_if_unused(
+                    script, home=home, env=env, home_explicit=False
+                )
+                self.assertTrue(script.is_file(), "legacy .gemini/settings.json reference must block unlink")
+
+                # 3. Once legacy configs are cleared, cleanup safely removes the managed script
+                legacy_settings.unlink()
+                integrate_mod._cleanup_windows_hook_script_if_unused(
+                    script, home=home, env=env, home_explicit=False
+                )
+                self.assertFalse(script.exists())
+
+    def test_r3_p1_04_windows_documents_dir_rejects_child_reparse_before_is_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-r3-p104-") as td:
+            root = Path(td)
+            home = root / "home"
+            home_docs = home / "Documents"
+            od_root = root / "OneDrive"
+            od_docs = od_root / "Documents"
+            od_ps = od_docs / "PowerShell"
+            home_docs.mkdir(parents=True)
+            od_ps.mkdir(parents=True)
+            env = {"USERPROFILE": str(home), "OneDrive": str(od_root)}
+
+            real_lstat = os.lstat
+            real_is_dir = Path.is_dir
+            is_dir_seen: list[str] = []
+
+            def _tracking_is_dir(self_path: Path) -> bool:
+                is_dir_seen.append(str(self_path).replace("\\", "/"))
+                return real_is_dir(self_path)
+
+            def _reparse_od_ps_lstat(p: object) -> object:
+                p_norm = str(p).replace("\\", "/")
+                if p_norm.endswith("/OneDrive/Documents/PowerShell"):
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_reparse_tag=0xA0000003)
+                return real_lstat(p)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "_query_windows_known_documents_dir", return_value=""),
+                mock.patch.object(_os_compat.os, "lstat", side_effect=_reparse_od_ps_lstat),
+                mock.patch.object(Path, "is_dir", autospec=True, side_effect=_tracking_is_dir),
+            ):
+                resolved = _os_compat.windows_documents_dir(home, env, home_explicit=False)
+            self.assertEqual(resolved, home_docs)
+            self.assertFalse(
+                any(p.endswith("/OneDrive/Documents/PowerShell") for p in is_dir_seen),
+                msg=f"must not call is_dir on reparse child before lstat check: {is_dir_seen}",
+            )
+
+            # Also verify home/Documents reparse point is rejected before Path.is_dir()
+            is_dir_seen.clear()
+
+            def _reparse_home_docs_lstat(p: object) -> object:
+                p_norm = str(p).replace("\\", "/")
+                if p_norm.endswith("/OneDrive/Documents/PowerShell") or p_norm.endswith("/home/Documents"):
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_reparse_tag=0xA0000003)
+                return real_lstat(p)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "_query_windows_known_documents_dir", return_value=""),
+                mock.patch.object(_os_compat.os, "lstat", side_effect=_reparse_home_docs_lstat),
+                mock.patch.object(Path, "is_dir", autospec=True, side_effect=_tracking_is_dir),
+            ):
+                resolved2 = _os_compat.windows_documents_dir(home, env, home_explicit=False)
+            self.assertEqual(resolved2, od_docs)
+            self.assertFalse(
+                any(p.endswith("/home/Documents") for p in is_dir_seen),
+                msg=f"must not call is_dir on reparse home/Documents: {is_dir_seen}",
+            )
+
+    def test_r3_p2_02_custom_app_home_detected_by_inspect_and_doctor(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-r3-p202-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "runtime"
+            custom_app = root / "custom_voice_dir"
+            home.mkdir()
+            rt.mkdir()
+            env = {
+                "USERPROFILE": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(custom_app),
+                "PATH": "",
+            }
+            custom_script = custom_app / "hooks" / "session-hook.ps1"
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(_os_compat, "_query_windows_known_documents_dir", return_value=""),
+            ):
+                acts = integrate_mod.apply_integrations(
+                    ["claude", "agy"],
+                    env=env,
+                    cache_dir=root / "cache",
+                    platform="windows",
+                    which_fn=lambda c: f"C:/bin/{c}.exe",
+                )
+                self.assertEqual([a.action for a in acts], ["installed", "installed"])
+                self.assertTrue(custom_script.is_file())
+
+                insp = {
+                    s.cli: s
+                    for s in integrate_mod.inspect_integrations(
+                        env=env,
+                        platform="windows",
+                        which_fn=lambda c: f"C:/bin/{c}.exe",
+                    )
+                }
+                self.assertTrue(insp["claude"].configured)
+                self.assertTrue(insp["agy"].configured)
+
+                summary = cli_doctor._inspect_hook_summary(env, rt, platform_kind="windows")
+                self.assertIn("claude", summary)
+                self.assertIn("gemini/agy", summary)
+
+                # Invalid AGENT_VOICE_INPUT_HOME must degrade gracefully without raising in doctor summary
+                bad_env = {**env, "AGENT_VOICE_INPUT_HOME": "relative/bad"}
+                bad_summary = cli_doctor._inspect_hook_summary(bad_env, rt, platform_kind="windows")
+                self.assertIn("hooks=", bad_summary)
+
+    def test_r3_p2_03_codex_free_title_with_claude_or_agy_word_still_hits_codex(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-r3-p203-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "runtime"
+            repo = home / "repos" / "my-app"
+            repo.mkdir(parents=True)
+            codex_sid = "abcdef12-3456-7890-abcd-ef1234567890"
+            codex_tp = home / ".codex" / "sessions" / "2026" / "12" / "18" / f"rollout-2026-{codex_sid}.jsonl"
+            _write_codex_rollout(codex_tp, codex_sid, str(repo))
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                mock.patch.object(
+                    _os_compat, "_snapshot_windows_process_parents", return_value={6009: (1, "codex.exe")}
+                ),
+                mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=60090001),
+            ):
+                session_registry.write_session_registry_entry(
+                    rt,
+                    cli="codex",
+                    session_id=codex_sid,
+                    jsonl_path=str(codex_tp),
+                    cwd=str(repo),
+                    agent_pid=6009,
+                )
+                tracker = session_ctx.SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=root / "no-proc",
+                    env=_make_win_env(home),
+                )
+                # Free-text Codex thread titles mentioning "Claude" or "AGY" MUST still resolve Codex
+                for free_title in (
+                    f"\u280b my-app \u00b7 Fix Claude integration \u00b7 {codex_sid}",
+                    f"my-app \u00b7 Review AGY hooks \u00b7 {codex_sid}",
+                    f"\u280b Claude integration notes \u00b7 {codex_sid}",
+                ):
+                    hint = parse_window_title_hint(free_title)
+                    self.assertIsNotNone(hint, msg=free_title)
+                    assert hint is not None
+                    self.assertFalse(hint.structured_cli_prefix, msg=free_title)
+                    m = tracker.resolve_session(free_title, window_process="WindowsTerminal.exe")
+                    self.assertIsNotNone(m, msg=free_title)
+                    assert m is not None
+                    self.assertEqual(m.cli, "codex", msg=free_title)
+                    self.assertEqual(m.session_id, codex_sid, msg=free_title)
+
+                # Structured Claude/AGY prefixes MUST still block Codex cross-match
+                for blocked_title in (
+                    f"claude \u00b7 demo {codex_sid}",
+                    f"agy \u00b7 demo {codex_sid}",
+                    f"\u2733 Claude Code \u00b7 demo {codex_sid}",
+                    f"Antigravity \u00b7 demo {codex_sid}",
+                    f"[claude:{codex_sid}]",
+                ):
+                    hint_b = parse_window_title_hint(blocked_title)
+                    self.assertIsNotNone(hint_b, msg=blocked_title)
+                    assert hint_b is not None
+                    self.assertTrue(hint_b.structured_cli_prefix, msg=blocked_title)
+                    self.assertIsNone(
+                        tracker.resolve_session(blocked_title, window_process="WindowsTerminal.exe"),
+                        msg=blocked_title,
+                    )
+
+    def test_r4_p1_02_and_p2_03_prefixed_structured_titles_and_hookless_codex_uuid(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-r4-titles-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt_empty = root / "runtime-empty"
+            rt_reg = root / "runtime-reg"
+            repo = home / "repos" / "my-app"
+            repo.mkdir(parents=True)
+            codex_sid = "11223344-5566-7788-99aa-bbccddeeff00"
+            codex_tp = home / ".codex" / "sessions" / "2026" / "12" / "18" / f"rollout-2026-{codex_sid}.jsonl"
+            _write_codex_rollout(codex_tp, codex_sid, str(repo))
+
+            # Unregistered Claude transcript on disk: native Windows MUST stay fail-closed for Claude/AGY
+            claude_sid = "aa11bb22-3344-5566-7788-9900aabbccdd"
+            claude_tp = home / ".claude" / "projects" / "my-app" / f"{claude_sid}.jsonl"
+            _write_claude_jsonl(claude_tp, claude_sid, str(repo))
+
+            free_codex_titles = (
+                f"my-app \u00b7 Fix CLI integration {codex_sid}",
+                f"my-app \u00b7 Fix Claude integration {codex_sid}",
+                f"my-app \u00b7 Review AGY hooks {codex_sid}",
+                f"Claude integration notes {codex_sid}",
+                f"Claude Code integration notes \u00b7 {codex_sid}",
+                f"claude-tools \u00b7 demo {codex_sid}",
+                f"agy-cli \u00b7 demo {codex_sid}",
+                f"Administrator: claude-tools \u00b7 demo {codex_sid}",
+                f"1:2* agy-cli \u00b7 demo {codex_sid}",
+            )
+            blocked_structured_titles = (
+                f"claude \u00b7 demo {codex_sid}",
+                f"agy \u00b7 demo {codex_sid}",
+                f"[1/2] claude \u00b7 demo {codex_sid}",
+                f"Administrator: claude \u00b7 demo {codex_sid}",
+                f"\u7ba1\u7406\u5458: agy \u00b7 demo {codex_sid}",
+                f"[1/2] Administrator: agy \u00b7 demo {codex_sid}",
+                f"1:2* agy \u00b7 demo {codex_sid}",
+                f"Administrator: \u2733 Claude Code \u00b7 demo {codex_sid}",
+                f"claude - demo {codex_sid}",
+                f"agy | demo {codex_sid}",
+                f"claude: demo {codex_sid}",
+                f"Administrator: [claude:{codex_sid}]",
+                f"[agy:{codex_sid}]",
+            )
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                mock.patch.object(
+                    _os_compat, "_snapshot_windows_process_parents", return_value={6010: (1, "codex.exe")}
+                ),
+                mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=60100001),
+            ):
+                # 1. Hookless native Windows (NO registry entry at all)
+                tracker_hookless = session_ctx.SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt_empty,
+                    proc_root=root / "no-proc",
+                    env=_make_win_env(home),
+                )
+                for title in free_codex_titles:
+                    hint = parse_window_title_hint(title)
+                    self.assertIsNotNone(hint, msg=title)
+                    assert hint is not None
+                    self.assertFalse(hint.structured_cli_prefix, msg=title)
+                    self.assertIn("codex", session_registry._candidate_clis_for_hint(hint), msg=title)
+                    m = tracker_hookless.resolve_session(title, window_process="WindowsTerminal.exe")
+                    self.assertIsNotNone(m, msg=f"hookless Codex should match: {title}")
+                    assert m is not None
+                    self.assertEqual(m.cli, "codex", msg=title)
+                    self.assertEqual(m.session_id, codex_sid, msg=title)
+
+                for title in blocked_structured_titles:
+                    hint = parse_window_title_hint(title)
+                    self.assertIsNotNone(hint, msg=title)
+                    assert hint is not None
+                    self.assertTrue(hint.structured_cli_prefix, msg=title)
+                    self.assertNotIn("codex", session_registry._candidate_clis_for_hint(hint), msg=title)
+                    self.assertIsNone(
+                        session_registry._lookup_by_full_uuid(hint, home, root / "no-proc"),
+                        msg=f"disk UUID lookup must exclude codex: {title}",
+                    )
+                    self.assertIsNone(
+                        tracker_hookless.resolve_session(title, window_process="WindowsTerminal.exe"),
+                        msg=f"hookless lookup must block codex: {title}",
+                    )
+
+                # Unregistered Claude UUID on native Windows MUST NOT fall back to disk
+                for claude_title in (
+                    f"claude \u00b7 demo {claude_sid}",
+                    f"Administrator: claude \u00b7 demo {claude_sid}",
+                    f"[claude:{claude_sid}]",
+                ):
+                    self.assertIsNone(
+                        tracker_hookless.resolve_session(claude_title, window_process="WindowsTerminal.exe"),
+                        msg=f"unregistered Claude UUID must fail closed: {claude_title}",
+                    )
+
+                # 2. With live Codex registry entry: structured prefixed Claude/AGY titles still MUST NOT hijack Codex
+                session_registry.write_session_registry_entry(
+                    rt_reg,
+                    cli="codex",
+                    session_id=codex_sid,
+                    jsonl_path=str(codex_tp),
+                    cwd=str(repo),
+                    agent_pid=6010,
+                )
+                tracker_reg = session_ctx.SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt_reg,
+                    proc_root=root / "no-proc",
+                    env=_make_win_env(home),
+                )
+                for title in free_codex_titles:
+                    m = tracker_reg.resolve_session(title, window_process="WindowsTerminal.exe")
+                    self.assertIsNotNone(m, msg=f"registered Codex should match: {title}")
+                    assert m is not None
+                    self.assertEqual(m.cli, "codex", msg=title)
+                    self.assertEqual(m.session_id, codex_sid, msg=title)
+
+                for title in blocked_structured_titles:
+                    self.assertIsNone(
+                        tracker_reg.resolve_session(title, window_process="WindowsTerminal.exe"),
+                        msg=f"registered Codex must be excluded for structured title: {title}",
+                    )
+
+    def test_p2_profile_no_newline_whitespace_roundtrip_config_error_and_hook_budget(self) -> None:
+        # 1. Exact roundtrip across all 4 encodings for no-trailing-newline & whitespace-only profiles
+        for orig in ("ls", "   ", "   \r\n", "\r\n", "\n", "", "ls\r\n"):
+            for enc in ("utf-8", "utf-8-sig", "utf-16-le-bom", "utf-16-be-bom"):
+                orig_bytes = integrate_mod._encode_ps_profile_text(orig, enc)
+                patched, ch1, err1 = integrate_mod._patch_ps_profile_text(orig, uninstall=False)
+                self.assertEqual(err1, "", msg=(orig, enc))
+                self.assertTrue(ch1, msg=(orig, enc))
+                assert patched is not None
+                unpatched, ch2, err2 = integrate_mod._patch_ps_profile_text(patched, uninstall=True)
+                self.assertEqual(err2, "", msg=(orig, enc))
+                self.assertTrue(ch2, msg=(orig, enc))
+                self.assertEqual(unpatched, orig, msg=(orig, enc))
+                self.assertEqual(
+                    integrate_mod._encode_ps_profile_text(unpatched or "", enc),
+                    orig_bytes,
+                    msg=(orig, enc),
+                )
+
+        # 2. Invalid relative AGENT_VOICE_INPUT_HOME must NOT break independent powershell/codex dry-run,
+        #    and claude/agy return structured IntegrationAction(error) instead of uncaught ConfigError
+        with tempfile.TemporaryDirectory(prefix="avi-m2b-p2-cfg-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            bad_env = {
+                "USERPROFILE": str(home),
+                "AGENT_VOICE_INPUT_HOME": "relative/not-abs",
+            }
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+            ):
+                ps_dry = integrate_mod.apply_integrations(
+                    ["powershell", "codex"],
+                    dry_run=True,
+                    env=bad_env,
+                    cache_dir=root / "cache",
+                    platform="windows",
+                    which_fn=lambda _: None,
+                )
+                self.assertEqual([a.action for a in ps_dry], ["would_install", "would_install"])
+                # JSON serialization works cleanly
+                json.dumps(integrate_mod.format_actions_json(ps_dry))
+
+                cl_err = integrate_mod.apply_integrations(
+                    ["claude", "agy"],
+                    dry_run=True,
+                    env=bad_env,
+                    cache_dir=root / "cache",
+                    platform="windows",
+                    which_fn=lambda _: None,
+                )
+                self.assertEqual([a.action for a in cl_err], ["error", "error"])
+                self.assertIn("absolute path", cl_err[0].detail)
+
+        # 3. session-hook.ps1 starts async output reads BEFORE bounded async stdin write under shared budget
+        hook_text = (REPO_ROOT / "integrations" / "powershell" / "session-hook.ps1").read_text(encoding="ascii")
+        self.assertTrue(hook_text.startswith(integrate_mod.WINDOWS_SESSION_HOOK_MANAGED_HEADER))
+        self.assertLess(hook_text.index("ReadToEndAsync()"), hook_text.index("WriteAsync("))
+        self.assertIn("Stopwatch", hook_text)
+        self.assertIn("$budgetMs = 4000", hook_text)
+        self.assertEqual(hook_text, integrate_mod.WINDOWS_SESSION_HOOK_SCRIPT)
+
+
+if __name__ == "__main__":
+    unittest.main()

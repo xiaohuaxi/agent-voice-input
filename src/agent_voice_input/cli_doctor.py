@@ -108,24 +108,28 @@ def _is_macos_modifier_hotkey(raw_key: str) -> bool:
     return k in _MACOS_MODIFIER_HOTKEYS
 
 
-def _command_matches_voice_hook(val: Any) -> bool:
+def _command_matches_voice_hook(val: Any, *, managed_script_path: Path | None = None) -> bool:
     from .integrate import _is_any_voice_hook
 
-    return _is_any_voice_hook(val)
+    return _is_any_voice_hook(val, managed_script_path=managed_script_path)
 
 
-def _event_entries_have_voice_hook(entries: Any) -> bool:
+def _event_entries_have_voice_hook(
+    entries: Any, *, managed_script_path: Path | None = None
+) -> bool:
     if not isinstance(entries, list):
         return False
     for item in entries:
         if not isinstance(item, Mapping):
             continue
-        if _command_matches_voice_hook(item.get("command")):
+        if _command_matches_voice_hook(item.get("command"), managed_script_path=managed_script_path):
             return True
         nested = item.get("hooks")
         if isinstance(nested, list):
             for sub in nested:
-                if isinstance(sub, Mapping) and _command_matches_voice_hook(sub.get("command")):
+                if isinstance(sub, Mapping) and _command_matches_voice_hook(
+                    sub.get("command"), managed_script_path=managed_script_path
+                ):
                     return True
     return False
 
@@ -158,26 +162,34 @@ _KNOWN_HOOK_EVENT_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _hook_map_has_voice_hook(obj: Any) -> bool:
+def _hook_map_has_voice_hook(obj: Any, *, managed_script_path: Path | None = None) -> bool:
     if not isinstance(obj, Mapping):
         return False
     for key, val in obj.items():
-        if key in _KNOWN_HOOK_EVENT_NAMES and _event_entries_have_voice_hook(val):
+        if key in _KNOWN_HOOK_EVENT_NAMES and _event_entries_have_voice_hook(
+            val, managed_script_path=managed_script_path
+        ):
             return True
         if isinstance(val, Mapping):
             for sub_key, sub_val in val.items():
-                if sub_key in _KNOWN_HOOK_EVENT_NAMES and _event_entries_have_voice_hook(sub_val):
+                if sub_key in _KNOWN_HOOK_EVENT_NAMES and _event_entries_have_voice_hook(
+                    sub_val, managed_script_path=managed_script_path
+                ):
                     return True
     return False
 
 
-def _json_has_voice_hook_command(data: Any, *, is_hooks_file: bool) -> bool:
+def _json_has_voice_hook_command(
+    data: Any, *, is_hooks_file: bool, managed_script_path: Path | None = None
+) -> bool:
     if not isinstance(data, Mapping):
         return False
-    if "hooks" in data and _hook_map_has_voice_hook(data.get("hooks")):
+    if "hooks" in data and _hook_map_has_voice_hook(
+        data.get("hooks"), managed_script_path=managed_script_path
+    ):
         return True
     if is_hooks_file:
-        return _hook_map_has_voice_hook(data)
+        return _hook_map_has_voice_hook(data, managed_script_path=managed_script_path)
     return False
 
 
@@ -195,7 +207,8 @@ def _toml_has_codex_voice_hook(raw_text: str) -> bool:
 def _count_active_session_registry(rt_dir: Path) -> int:
     sdir = rt_dir / "sessions"
     try:
-        if sdir.is_dir() and not sdir.is_symlink():
+        st = os.lstat(sdir)
+        if not _os_compat.is_reparse_link(st) and stat.S_ISDIR(st.st_mode):
             return sum(
                 1
                 for e in sdir.iterdir()
@@ -206,8 +219,22 @@ def _count_active_session_registry(rt_dir: Path) -> int:
     return 0
 
 
-def _inspect_hook_summary(env: Mapping[str, str], rt_dir: Path) -> str:
-    from .config import expand_user_path
+def _inspect_hook_summary(
+    env: Mapping[str, str], rt_dir: Path, *, platform_kind: str | None = None
+) -> str:
+    from .config import ConfigError, expand_user_path
+
+    eff_plat = platform_kind if platform_kind is not None else _os_compat.host_platform_tag(env)
+    win_hook_script: Path | None = None
+    if eff_plat == "windows":
+        from .integrate import _resolve_home, _windows_hook_script_path
+
+        try:
+            win_hook_script = _windows_hook_script_path(
+                _resolve_home(None, env), env, home_explicit=False
+            )
+        except ConfigError:
+            win_hook_script = None
 
     codex_home_raw = (env.get("CODEX_HOME") or "").strip()
     codex_cfg_path = (
@@ -239,7 +266,9 @@ def _inspect_hook_summary(env: Mapping[str, str], rt_dir: Path) -> str:
                         except ValueError:
                             parsed_json = None
                         matched = _json_has_voice_hook_command(
-                            parsed_json, is_hooks_file=(p.name.lower() == "hooks.json")
+                            parsed_json,
+                            is_hooks_file=(p.name.lower() == "hooks.json"),
+                            managed_script_path=win_hook_script,
                         )
                     else:
                         matched = _toml_has_codex_voice_hook(hook_txt)
@@ -248,6 +277,21 @@ def _inspect_hook_summary(env: Mapping[str, str], rt_dir: Path) -> str:
                         break
             except OSError:
                 continue
+    if eff_plat == "windows":
+        from .integrate import inspect_integrations
+
+        ps_statuses = inspect_integrations(
+            env=env,
+            platform="windows",
+            targets=("powershell",),
+            which_fn=_which_from_env(env),
+        )
+        if ps_statuses:
+            ps_st = ps_statuses[0]
+            if ps_st.configured:
+                configured.append("powershell")
+            elif ps_st.detected_via and not ps_st.error:
+                configured.append(f"powershell (partial: {ps_st.detected_via})")
     active_reg = _count_active_session_registry(rt_dir)
     hooks_txt = ", ".join(configured) if configured else "none configured (optional)"
     return f"hooks={hooks_txt}, active_registry_entries={active_reg}"
@@ -1549,7 +1593,7 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         else:
             sess_base = f"{sess_base} | tmux=not installed (optional)"
     st.emit(f"[session]   {sess_base}")
-    st.emit(f"[hooks]     {_inspect_hook_summary(st.env, st.rt_dir)}")
+    st.emit(f"[hooks]     {_inspect_hook_summary(st.env, st.rt_dir, platform_kind=st.platform_kind)}")
     from .integrate import inspect_integrations
 
     hook_statuses = inspect_integrations(

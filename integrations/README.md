@@ -22,21 +22,21 @@ agent-voice-input integrate              # Safely install hooks for all detected
 ```
 
 Supported flags:
-- `--cli all|claude|codex|agy`: Target a specific CLI (default: `all` detected CLIs).
-- `--uninstall`: Idempotently remove only `agent-voice-input` entries (leaving all other user hooks intact).
+- `--cli all|claude|codex|agy|powershell`: Target a specific CLI or Windows PowerShell `$PROFILE` (default: `all` detected targets; on native Windows `all` includes `powershell`).
+- `--uninstall`: Idempotently remove only `agent-voice-input` entries (leaving all other user hooks and custom `prompt` functions intact).
 - `--json`: Machine-readable output for AI agents and scripts.
 
 **Built-in safety guarantees**:
-1. **Dotfiles symlink preservation**: If a target config (e.g., `~/.claude/settings.json`) is a symlink managed by Stow, chezmoi, or a dotfiles repo, `integrate` resolves it and atomically writes to the real target without replacing the symlink.
-2. **Clean out-of-tree backups**: Pre-edit snapshots are saved under `~/.cache/agent-voice-input/integrate-backups/` (`0700`/`0600`), never leaving untracked `.bak` files inside dotfiles git repositories.
-3. **Idempotent merge & comment-safe TOML**: Existing user hooks (such as `PreToolUse` / `Stop`) and Codex TOML comments/tables are preserved; Codex edits are validated via `parse_toml()` before atomic replacement.
-4. **Zero extra `.sh` files & uninstall-safe inline commands**: Claude Code and AGY use self-contained inline `sh -c` commands with `PATH` / `$HOME/.local/bin` fallback—if `agent-voice-input` is later uninstalled, hooks fail silently without errors, Claude `stdout` stays empty, and AGY hooks always emit `{}`.
+1. **Dotfiles symlink preservation**: If a target config (e.g., `~/.claude/settings.json`) is a symlink managed by Stow, chezmoi, or a dotfiles repo, `integrate` resolves it and atomically writes to the real target without replacing the symlink (Windows PowerShell `$PROFILE` targets reject reparse points and UNC paths).
+2. **Clean out-of-tree backups**: Pre-edit snapshots are saved under `<cache_dir>/integrate-backups/` (`0700`/`0600` on POSIX, private user DACL on Windows), never leaving untracked `.bak` files inside dotfiles git repositories.
+3. **Idempotent merge & comment-safe TOML**: Existing user hooks (such as `PreToolUse` / `Stop`), custom PowerShell `prompt` functions & original file encodings (including UTF-16 LE BOM), and Codex TOML comments/tables are preserved; Codex edits are validated via `parse_toml()` before atomic replacement.
+4. **Uninstall-safe hooks & managed Windows runner**: On POSIX (macOS/Linux/WSL2), Claude Code and AGY use self-contained `sh -c` inline commands with zero extra script dependencies. On native Windows, `integrate` deploys a managed 7-bit ASCII PowerShell runner at `<app_home>/hooks/session-hook.ps1` (default `%LOCALAPPDATA%\agent-voice-input\hooks\session-hook.ps1`, standalone copy in [`powershell/session-hook.ps1`](powershell/session-hook.ps1)) invoked via `powershell.exe -File` (no `$` variables in the outer command line), verifies its managed header (`# agent-voice-input managed session-hook`) before updating or deleting so custom user scripts are never overwritten, removes the script automatically once neither Claude nor AGY (including legacy `~/.gemini/hooks.json` and `~/.gemini/settings.json`) references it (and `uninstall.ps1 -Purge` removes external hook references first, blocking package uninstall and data purge if hook removal fails or a managed `hooks\session-hook.ps1` still remains on disk). In both modes, hooks fail silently if `agent-voice-input` is absent, Claude `stdout` stays empty, AGY always emits exact LF-terminated `{}\n`, and native Windows writes OSC 2 titles directly to `CONOUT$`.
 
 ---
 
 ## Manual Configuration Examples
 
-If you prefer managing configs by hand (for example, inside a shared dotfiles repo), the sections below show the exact equivalent configuration for each CLI.
+If you prefer managing configs by hand (for example, inside a shared dotfiles repo), the sections below show the exact equivalent configuration for each CLI (note: the `sh -c` JSON examples in sections 2–3 target POSIX shells on macOS/Linux/WSL2; on native Windows, run `agent-voice-input integrate` to deploy the managed [`powershell/session-hook.ps1`](powershell/session-hook.ps1) runner and PowerShell `$PROFILE` block).
 
 ### 1. Codex CLI (`~/.codex/config.toml`)
 
@@ -118,7 +118,16 @@ The hook checks `presence/<cid>.lock` file locks, the opening JSONL record, and 
 
 ---
 
-## 4. `tmux` Split Panes (Zero `~/.tmux.conf` Changes Needed)
+### 4. Native Windows PowerShell `$PROFILE` (`powershell/voice-prompt.ps1`)
+
+On native Windows, `agent-voice-input` never scans ConPTY process trees. Running `agent-voice-input integrate` (or `agent-voice-input integrate --cli powershell`) injects a pure 7-bit ASCII, PowerShell 5.1 & 7+ compatible managed block into both `Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1` and `Documents\PowerShell\Microsoft.PowerShell_profile.ps1` (standalone copy in [`powershell/voice-prompt.ps1`](powershell/voice-prompt.ps1)):
+
+- Idempotently wraps any existing user `prompt` function (safe across repeated `. $PROFILE` reloads without recursion);
+- Emits an OSC 2 title (`pwsh | <short_cwd>`) via `[Console]::Out` only in interactive non-redirected terminals, clearing stale CLI session tags when returning to the shell prompt and enabling Layer 0 workspace context.
+
+---
+
+## 5. `tmux` Split Panes (Zero `~/.tmux.conf` Changes Needed)
 
 `agent-voice-input` tracks `tmux` multi-pane workflows out of the box without enabling `set-titles on` or modifying `~/.tmux.conf`:
 
@@ -129,7 +138,7 @@ The hook checks `presence/<cid>.lock` file locks, the opening JSONL record, and 
 
 ---
 
-## 5. SSH Remote Linux Hosts (Zero-Install + Optional Title Hook)
+## 6. SSH Remote Linux Hosts (Zero-Install + Optional Title Hook)
 
 When dictating from a local macOS or Windows+WSL2 machine into a headless remote Linux server over SSH:
 

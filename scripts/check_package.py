@@ -68,6 +68,8 @@ CORE_SDIST_SUFFIXES: tuple[str, ...] = (
     "/docs/architecture/context-routing.md",
     "/scripts/check_coverage.py",
     "/scripts/check_package.py",
+    "/integrations/powershell/session-hook.ps1",
+    "/integrations/powershell/voice-prompt.ps1",
     "/integrations/remote/remote-title-hook.sh",
     "/.github/workflows/ci.yml",
     "/.github/workflows/publish.yml",
@@ -271,7 +273,7 @@ def validate_ascii_bytes(data: bytes, label: str) -> None:
 
 
 def check_source_win_shim_ascii(repo_root: Path) -> list[str]:
-    """Validate ``win_shim.ps1``, ``win_shim/*.cs``, and root ``*.ps1`` scripts are 7-bit ASCII."""
+    """Validate ``win_shim.ps1``, ``win_shim/*.cs``, root ``*.ps1``, and ``integrations/powershell/*.ps1`` are 7-bit ASCII."""
     pkg_root = repo_root / "src" / "agent_voice_input"
     shim_ps1 = pkg_root / "win_shim.ps1"
     if not shim_ps1.is_file():
@@ -285,8 +287,14 @@ def check_source_win_shim_ascii(repo_root: Path) -> list[str]:
         if not p.is_file():
             raise PackageCheckError(f"missing root PowerShell script: {p}")
         root_ps1_files.append(p)
+    ps_integ_dir = repo_root / "integrations" / "powershell"
+    for ps_name in ("voice-prompt.ps1", "session-hook.ps1"):
+        ps_file = ps_integ_dir / ps_name
+        if not ps_file.is_file():
+            raise PackageCheckError(f"missing PowerShell integration script: {ps_file}")
+    ps_integ_files = sorted(p for p in ps_integ_dir.glob("*.ps1") if p.is_file())
     checked: list[str] = []
-    for path in (shim_ps1, *cs_files, *root_ps1_files):
+    for path in (shim_ps1, *cs_files, *root_ps1_files, *ps_integ_files):
         rel = path.relative_to(repo_root).as_posix()
         validate_ascii_bytes(path.read_bytes(), rel)
         checked.append(rel)
@@ -514,6 +522,8 @@ def verify_distributions(
         for rel in (
             "/install.ps1",
             "/uninstall.ps1",
+            "/integrations/powershell/session-hook.ps1",
+    "/integrations/powershell/voice-prompt.ps1",
             "/src/agent_voice_input/win_shim.ps1",
             *(f"/src/agent_voice_input/{r}" for r in win_shim_files),
         ):

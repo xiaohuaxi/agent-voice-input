@@ -20,13 +20,12 @@ from ._remote_probe import (
     _classify_interactive_cli,
     _classify_proc_cli,
     _extract_claude_cmdline_sid,
-    _is_trusted_runtime_dir,
+    _is_unc_or_device_path_str,
     _load_codex_thread_names,
     _normalize_cwd,
     _ordered_clis,
     _read_claude_root_meta,
     _read_codex_root_meta,
-    _read_trusted_registry_json,
     _readlink_clean,
     _resolve_agy_transcript_path,
     _safe_mtime,
@@ -72,7 +71,7 @@ from .workspace_ctx import (
 
 _REG_SID_RE = re.compile(r"^[0-9a-f]{8}[0-9a-f-]{0,56}$")
 _LOOKUP_TOKEN_RE = re.compile(r"^[0-9a-f]{6}[0-9a-f-]{0,58}$")
-_CTRL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CTRL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 # ---------------------------------------------------------------------------
@@ -87,12 +86,84 @@ def _extract_record_pid(rec: Mapping[str, Any]) -> int:
     return _clean_pos_int(rec.get("agent_pid")) or _clean_pos_int(rec.get("pid"))
 
 
+def _is_trusted_local_runtime_dir(rt_dir: Path) -> bool:
+    """Verify ``rt_dir`` is a local non-reparse directory owned by the current user (0700 on POSIX)."""
+    if _is_unc_or_device_path_str(str(rt_dir)):
+        return False
+    try:
+        st = os.lstat(rt_dir)
+    except OSError:
+        return False
+    if _os_compat.is_reparse_link(st) or not stat.S_ISDIR(st.st_mode):
+        return False
+    posix_uid = _os_compat.current_posix_uid()
+    if posix_uid is not None:
+        if (st.st_mode & 0o077) != 0 or (st.st_mode & 0o700) != 0o700:
+            return False
+    return _os_compat.is_owned_by_current_user(st, expected_uid=posix_uid, path=rt_dir)
+
+
+def _read_trusted_local_registry_json(reg_file: Path) -> dict[str, Any] | None:
+    """Verify parent dirs, non-reparse regular file, owner & mode, and bounded-read JSON (<= 256 KiB)."""
+    if _is_unc_or_device_path_str(str(reg_file)):
+        return None
+    if not _is_trusted_local_runtime_dir(reg_file.parent) or not _is_trusted_local_runtime_dir(
+        reg_file.parent.parent
+    ):
+        return None
+    try:
+        lst = os.lstat(reg_file)
+    except OSError:
+        return None
+    if _os_compat.is_reparse_link(lst) or not stat.S_ISREG(lst.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(reg_file), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or not _os_compat.is_owned_by_current_user(st, path=reg_file)
+            or _os_compat.has_open_posix_mode(st)
+            or st.st_size > 262144
+        ):
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 16384)
+            if not buf:
+                break
+            total += len(buf)
+            if total > 262144:
+                return None
+            chunks.append(buf)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        obj = json.loads(b"".join(chunks).decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+_read_trusted_registry_json = _read_trusted_local_registry_json
+
+
 def _iter_trusted_sessions_dirs(runtime_dirs: Sequence[Path]) -> list[tuple[int, Path]]:
     out: list[tuple[int, Path]] = []
     for dir_idx, rt_dir in enumerate(runtime_dirs):
-        if _is_trusted_runtime_dir(rt_dir):
+        if _is_trusted_local_runtime_dir(rt_dir):
             sdir = rt_dir / "sessions"
-            if _is_trusted_runtime_dir(sdir):
+            if _is_trusted_local_runtime_dir(sdir):
                 out.append((dir_idx, sdir))
     return out
 
@@ -135,6 +206,14 @@ def _release_registry_flock(lock: _zerokit_file_lock.FileLock | None) -> None:
 
 def _touch_prune_stamp_locked(sessions_dir: Path, ts: float) -> None:
     stamp_path = sessions_dir / _REGISTRY_PRUNE_STAMP_FILENAME
+    try:
+        lst = os.lstat(stamp_path)
+        if _os_compat.is_reparse_link(lst) or not stat.S_ISREG(lst.st_mode):
+            return
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
     flags = (
         os.O_WRONLY
         | os.O_CREAT
@@ -176,7 +255,11 @@ def _is_prune_throttled(sessions_dir: Path, now_wall: float) -> bool:
         st = os.lstat(stamp_path)
     except OSError:
         return False
-    if not stat.S_ISREG(st.st_mode) or not _os_compat.is_owned_by_current_user(st):
+    if (
+        _os_compat.is_reparse_link(st)
+        or not stat.S_ISREG(st.st_mode)
+        or not _os_compat.is_owned_by_current_user(st)
+    ):
         return False
     elapsed = now_wall - st.st_mtime
     return 0.0 <= elapsed < SESSION_REGISTRY_PRUNE_INTERVAL_SEC
@@ -198,8 +281,26 @@ def _try_claim_prune_slot(sessions_dir: Path, now_wall: float) -> bool:
         _release_registry_flock(lfd)
 
 
-def _is_nonproc_cli_pid_alive_or_indeterminate(pid: int, expected_cli: str) -> bool:
-    if not expected_cli or not _is_same_user_pid_alive(pid):
+def _is_windows_record_pid_live(rec: Mapping[str, Any], cli: str) -> bool:
+    pid = _extract_record_pid(rec)
+    if pid <= 0:
+        return False
+    created_at = _clean_pos_int(rec.get("pid_created_at"))
+    if created_at <= 0:
+        return False
+    return _os_compat.verify_windows_cli_process(pid, cli, expected_created_at=created_at)
+
+
+def _is_nonproc_cli_pid_alive_or_indeterminate(
+    pid: int, expected_cli: str, *, pid_created_at: int = 0
+) -> bool:
+    if not expected_cli:
+        return False
+    if not _os_compat.is_wsl_or_posix_host():
+        return _os_compat.verify_windows_cli_process(
+            pid, expected_cli, expected_created_at=pid_created_at
+        )
+    if not _is_same_user_pid_alive(pid):
         return False
     pinfo = ps_proc_info(pid)
     if pinfo is None:
@@ -212,7 +313,8 @@ def _unlink_if_same_inode(path: str, expected_id: tuple[int, int], cutoff_mtime:
     try:
         st_cur = os.lstat(path)
         if (
-            not stat.S_ISREG(st_cur.st_mode)
+            _os_compat.is_reparse_link(st_cur)
+            or not stat.S_ISREG(st_cur.st_mode)
             or (st_cur.st_dev, st_cur.st_ino) != expected_id
             or st_cur.st_mtime > cutoff_mtime
         ):
@@ -234,13 +336,13 @@ def prune_stale_session_registry(
     """Prune expired (>7d) dead-PID session registry JSONs and stale (>10m) ``.tmp`` files."""
     rt_path = Path(runtime_dir)
     sdir = rt_path / "sessions"
-    if not _is_trusted_runtime_dir(rt_path) or not _is_trusted_runtime_dir(sdir):
+    if not _is_trusted_local_runtime_dir(rt_path) or not _is_trusted_local_runtime_dir(sdir):
         return 0
 
     now = float(time.time() if now_ts is None else now_ts)
     eff_max_age = max(0.0, float(max_age_sec))
-    my_uid = os.getuid()
-    use_proc = proc_root is not None and proc_root.is_dir()
+    my_uid = _os_compat.current_posix_uid()
+    use_proc = _os_compat.is_wsl_or_posix_host() and proc_root is not None and proc_root.is_dir()
     candidates: list[tuple[str, tuple[int, int], float]] = []
     scanned = 0
 
@@ -255,10 +357,16 @@ def prune_stale_session_registry(
                 break
             scanned += 1
             try:
-                st = entry.stat(follow_symlinks=False)
+                # Use os.lstat() (not DirEntry.stat()) so Windows returns real NTFS (st_dev, st_ino)
+                # matching _unlink_if_same_inode() instead of FindFirstFile's synthetic (0, 0).
+                st = os.lstat(entry.path)
             except OSError:
                 continue
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+            if (
+                _os_compat.is_reparse_link(st)
+                or not stat.S_ISREG(st.st_mode)
+                or not _os_compat.is_owned_by_current_user(st, expected_uid=my_uid, path=entry.path)
+            ):
                 continue
             name = entry.name
             age = now - st.st_mtime
@@ -274,13 +382,14 @@ def prune_stale_session_registry(
             if age <= eff_max_age:
                 continue
 
-            rec = _read_trusted_registry_json(Path(entry.path))
+            rec = _read_trusted_local_registry_json(Path(entry.path))
             if rec is None:
                 candidates.append((entry.path, inode_id, now - eff_max_age))
                 continue
 
             agent_pid = _extract_record_pid(rec)
             cli = str(rec.get("cli") or "").strip().lower()
+            pid_created_at = _clean_pos_int(rec.get("pid_created_at"))
             alive = False
             if agent_pid > 0:
                 if use_proc and proc_root is not None:
@@ -292,12 +401,14 @@ def prune_stale_session_registry(
                     else:
                         alive = (
                             stat.S_ISDIR(pst.st_mode)
-                            and pst.st_uid == my_uid
+                            and (my_uid is None or pst.st_uid == my_uid)
                             and bool(cli)
                             and _classify_proc_cli(pdir) == cli
                         )
                 else:
-                    alive = _is_nonproc_cli_pid_alive_or_indeterminate(agent_pid, cli)
+                    alive = _is_nonproc_cli_pid_alive_or_indeterminate(
+                        agent_pid, cli, pid_created_at=pid_created_at
+                    )
             if alive:
                 continue
 
@@ -334,6 +445,7 @@ def write_session_registry_entry(
     tty: str = "",
     agent_pid: int = 0,
     pid: int = 0,
+    pid_created_at: int = 0,
 ) -> Path:
     """Atomically write ``${runtime_dir}/sessions/<cli>-<sid[:8]>.json`` (0700 dirs, 0600 file)."""
     cli_low = cli.strip().lower()
@@ -342,6 +454,24 @@ def write_session_registry_entry(
     sid_low = session_id.strip().lower()
     if not _REG_SID_RE.match(sid_low):
         raise ValueError(f"invalid session_id for session registry: {session_id!r}")
+
+    if _is_unc_or_device_path_str(str(runtime_dir)):
+        raise ValueError(f"refusing UNC/device runtime_dir for session registry: {runtime_dir!r}")
+    if jsonl_path and _is_unc_or_device_path_str(jsonl_path):
+        raise ValueError(f"refusing UNC/device jsonl_path for session registry: {jsonl_path!r}")
+
+    is_native_win = not _os_compat.is_wsl_or_posix_host()
+    eff_pid = _clean_pos_int(agent_pid) or _clean_pos_int(pid)
+    eff_created_at = _clean_pos_int(pid_created_at)
+    if is_native_win:
+        if eff_pid <= 0:
+            raise ValueError(f"native Windows {cli_low} session registry entry requires positive agent_pid")
+        if eff_created_at <= 0:
+            eff_created_at = _clean_pos_int(_os_compat.get_windows_process_creation_time(eff_pid))
+        if eff_created_at <= 0:
+            raise ValueError(
+                f"native Windows {cli_low} session registry entry requires positive pid_created_at"
+            )
 
     rt_path = ensure_secure_dir(runtime_dir)
     sessions_dir = ensure_secure_dir(rt_path / "sessions")
@@ -352,7 +482,6 @@ def write_session_registry_entry(
     tmp = sessions_dir / f".{cli_low}-{prefix8}.{os.getpid()}.{nonce}.tmp"
     tty_clean = _CTRL_STRIP_RE.sub("", (tty or "").strip())
     eff_tty = normalize_tty_path(tty_clean) or tty_clean
-    eff_pid = _clean_pos_int(agent_pid) or _clean_pos_int(pid)
     payload: dict[str, Any] = {
         "cli": cli_low,
         "session_id": sid_low,
@@ -371,14 +500,22 @@ def write_session_registry_entry(
     if eff_pid > 0:
         payload["agent_pid"] = eff_pid
         payload["pid"] = eff_pid
+    if eff_created_at > 0:
+        payload["pid_created_at"] = eff_created_at
     lfd = _acquire_registry_flock(sessions_dir, exclusive=False, blocking=True)
     if lfd is None:
         raise OSError(f"cannot acquire session registry lock in {sessions_dir}")
     try:
-        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        open_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         fd = os.open(str(tmp), open_flags, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            _os_compat.fchmod_private(fd, 0o600)
             os.write(fd, (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         except Exception:
             try:
@@ -393,6 +530,7 @@ def write_session_registry_entry(
         else:
             os.close(fd)
         try:
+            _os_compat.harden_private_acl(tmp, is_dir=False)
             os.replace(str(tmp), str(target))
         except Exception:
             try:
@@ -417,7 +555,7 @@ def _iter_trusted_registry_records(
 ) -> Iterator[tuple[int, Path, dict[str, Any]]]:
     for dir_idx, sdir in _iter_trusted_sessions_dirs(runtime_dirs):
         for reg_file in sdir.glob(pattern):
-            rec = _read_trusted_registry_json(reg_file)
+            rec = _read_trusted_local_registry_json(reg_file)
             if rec is not None:
                 yield dir_idx, reg_file, rec
 
@@ -473,7 +611,18 @@ def _validate_registry_record(
     if not sid:
         return None, EMPTY_REGISTRY_VERDICT
     agent_pid = _extract_record_pid(rec)
-    if agent_pid > 0 and proc_root is not None:
+    pid_created_at = _clean_pos_int(rec.get("pid_created_at"))
+    is_native_win = not _os_compat.is_wsl_or_posix_host()
+    if is_native_win:
+        if agent_pid <= 0 or pid_created_at <= 0:
+            return None, (
+                RegistryVerdict(agy_owner_unverified=True)
+                if expected_cli == "agy"
+                else EMPTY_REGISTRY_VERDICT
+            )
+        if expected_cli != "agy" and not _is_windows_record_pid_live(rec, expected_cli):
+            return None, EMPTY_REGISTRY_VERDICT
+    elif agent_pid > 0 and proc_root is not None:
         if proc_root.is_dir():
             if _classify_proc_cli(proc_root / str(agent_pid)) != expected_cli:
                 return None, EMPTY_REGISTRY_VERDICT
@@ -482,6 +631,17 @@ def _validate_registry_record(
 
     eff_wsl = _effective_is_wsl()
     raw_path = str(rec.get("jsonl_path") or rec.get("transcript_path") or "").strip()
+    if raw_path and _is_unc_or_device_path_str(raw_path):
+        return None, EMPTY_REGISTRY_VERDICT
+    if raw_path and not _os_compat.is_wsl_or_posix_host():
+        try:
+            rp_lst = os.lstat(raw_path)
+            if _os_compat.is_reparse_link(rp_lst):
+                return None, EMPTY_REGISTRY_VERDICT
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None, EMPTY_REGISTRY_VERDICT
     if eff_wsl and raw_path:
         safe_raw = _safe_realpath(raw_path, wsl=True)
         if not safe_raw:
@@ -495,7 +655,7 @@ def _validate_registry_record(
 
     if expected_cli == "agy":
         agy_status, live_cwd, _ = _inspect_agy_root_meta(
-            sid, home, proc_root, owner_pid=agent_pid
+            sid, home, proc_root, owner_pid=agent_pid, owner_created_at=pid_created_at
         )
         if agy_status != "valid":
             if agy_status == "lock_released":
@@ -518,7 +678,9 @@ def _validate_registry_record(
             return None, EMPTY_REGISTRY_VERDICT
         if os.path.isfile(raw_path) and os.path.getsize(raw_path) > 0:
             is_cli, meta_sid, meta_cwd = _read_codex_root_meta(raw_path, wsl=eff_wsl)
-            if not is_cli:
+            if not is_cli or not meta_sid:
+                return None, EMPTY_REGISTRY_VERDICT
+            if sid and meta_sid.lower() != sid:
                 return None, EMPTY_REGISTRY_VERDICT
             sid = sid or meta_sid
             if not reg_cwd and meta_cwd:
@@ -532,6 +694,8 @@ def _validate_registry_record(
                 raw_path, allow_empty_or_meta_only=True, wsl=eff_wsl
             )
             if not is_root:
+                return None, EMPTY_REGISTRY_VERDICT
+            if meta_sid and sid and meta_sid.lower() != sid:
                 return None, EMPTY_REGISTRY_VERDICT
             sid = sid or meta_sid
             if not reg_cwd and meta_cwd:
@@ -634,6 +798,15 @@ def _iter_matching_registry_files(sdir: Path, cli: str, prefix: str) -> list[Pat
     return matched
 
 
+def _candidate_clis_for_hint(hint: TitleHint) -> tuple[str, ...]:
+    if hint.explicit_cli and hint.cli:
+        return (hint.cli,)
+    ordered = _ordered_clis(hint.cli)
+    if hint.is_full_uuid and hint.structured_cli_prefix and hint.cli in ("claude", "agy"):
+        return tuple(c for c in ordered if c != "codex")
+    return ordered
+
+
 def _lookup_in_registry_detailed(
     hint: TitleHint,
     runtime_dirs: Sequence[Path],
@@ -651,14 +824,15 @@ def _lookup_in_registry_detailed(
     prefix = token[:8]
     if not _HEX_PREFIX_RE.match(prefix):
         return None, EMPTY_REGISTRY_VERDICT
-    clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
+    clis = _candidate_clis_for_hint(hint)
     hits: list[tuple[int, int, int, float, _RegistryHit]] = []
     saw_stale_exited = False
     saw_agy_owner_unverified = False
     saw_agy_lock_released = False
     saw_agy_switch_unresolved = False
     saw_agy_rejected = False
-    has_proc = proc_root is not None and proc_root.is_dir()
+    is_native_win = not _os_compat.is_wsl_or_posix_host()
+    has_proc = (not is_native_win) and (proc_root is not None and proc_root.is_dir())
 
     matched_records: list[tuple[int, int, str, dict[str, Any]]] = []
     distinct_sessions: set[tuple[str, str]] = set()
@@ -667,7 +841,7 @@ def _lookup_in_registry_detailed(
             if cli not in ("codex", "claude", "agy"):
                 continue
             for reg_file in _iter_matching_registry_files(sdir, cli, prefix):
-                rec = _read_trusted_registry_json(reg_file)
+                rec = _read_trusted_local_registry_json(reg_file)
                 if rec is None:
                     continue
                 rec_cli = str(rec.get("cli") or "").strip().lower()
@@ -690,7 +864,18 @@ def _lookup_in_registry_detailed(
 
     for dir_idx, cli_rank, cli, rec in matched_records:
         rec_pid = _extract_record_pid(rec)
-        if rec_pid > 0 and proc_root is not None:
+        rec_created_at = _clean_pos_int(rec.get("pid_created_at"))
+        if is_native_win:
+            if rec_pid <= 0 or rec_created_at <= 0:
+                saw_stale_exited = True
+                if cli == "agy":
+                    saw_agy_owner_unverified = True
+                    saw_agy_rejected = True
+                continue
+            if cli != "agy" and not _is_windows_record_pid_live(rec, cli):
+                saw_stale_exited = True
+                continue
+        elif rec_pid > 0 and proc_root is not None:
             if has_proc:
                 if _classify_proc_cli(proc_root / str(rec_pid)) != cli:
                     saw_stale_exited = True
@@ -710,7 +895,9 @@ def _lookup_in_registry_detailed(
             matched_by=matched_by,
         )
         if validated is None:
-            track_agy_lock_status = cli == "agy" and rec_pid > 0 and proc_root is not None
+            track_agy_lock_status = (
+                cli == "agy" and rec_pid > 0 and (is_native_win or proc_root is not None)
+            )
             if cli == "agy" and rec_verdict.agy_owner_unverified:
                 saw_agy_owner_unverified = True
                 saw_agy_rejected = True
@@ -813,7 +1000,7 @@ def _collect_stale_registry_ttys(
             if cli not in ("codex", "claude", "agy"):
                 continue
             for reg_file in _iter_matching_registry_files(sdir, cli, prefix):
-                rec = _read_trusted_registry_json(reg_file)
+                rec = _read_trusted_local_registry_json(reg_file)
                 if rec is None:
                     continue
                 rec_cli = str(rec.get("cli") or "").strip().lower()
@@ -837,18 +1024,20 @@ def _collect_live_claimed_claude_sids(
 ) -> dict[str, int]:
     """Return ``{session_id: agent_pid}`` for Claude sessions actively owned by a live PID."""
     claimed: dict[str, int] = {}
-    if proc_root is None:
+    is_native_win = not _os_compat.is_wsl_or_posix_host()
+    if not is_native_win and proc_root is None:
         return claimed
-    has_proc = proc_root.is_dir()
+    has_proc = (not is_native_win) and proc_root is not None and proc_root.is_dir()
     for _, _, rec in _iter_trusted_registry_records(runtime_dirs, "claude-*.json"):
         sid = str(rec.get("session_id") or "").strip().lower()
         agent_pid = _extract_record_pid(rec)
         if sid and agent_pid > 0 and sid not in claimed:
-            is_live = (
-                (_classify_proc_cli(proc_root / str(agent_pid)) == "claude")
-                if has_proc
-                else _is_pid_alive(agent_pid)
-            )
+            if is_native_win:
+                is_live = _is_windows_record_pid_live(rec, "claude")
+            elif has_proc and proc_root is not None:
+                is_live = _classify_proc_cli(proc_root / str(agent_pid)) == "claude"
+            else:
+                is_live = _is_pid_alive(agent_pid)
             if is_live:
                 claimed[sid] = agent_pid
     if has_proc:
@@ -899,7 +1088,7 @@ def _lookup_by_full_uuid(
     proc_root: Path | None,
 ) -> SessionMatch | None:
     uid = hint.session_token.lower()
-    clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
+    clis = _candidate_clis_for_hint(hint)
 
     for cli in clis:
         if cli == "codex":
@@ -907,7 +1096,7 @@ def _lookup_by_full_uuid(
                 home,
                 matched_by="title_uuid",
                 file_glob=f"rollout-*-{uid}.jsonl",
-                fallback_sid=uid,
+                exact_sid=uid,
                 codex_names={},
             )
             if hits:
@@ -939,7 +1128,7 @@ def _lookup_by_short_prefix(
 ) -> tuple[SessionMatch | None, RegistryVerdict]:
     prefix = hint.session_token.lower()
     is_short_tag = len(prefix) < 8
-    clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
+    clis = _candidate_clis_for_hint(hint)
 
     # 1. Prefer live /proc foreground root sessions matching the prefix
     proc_hits = [

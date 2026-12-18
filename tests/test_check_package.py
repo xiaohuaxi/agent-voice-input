@@ -58,6 +58,8 @@ def _create_minimal_repo(
         "docs/architecture/context-routing.md",
         "scripts/check_coverage.py",
         "scripts/check_package.py",
+        "integrations/powershell/session-hook.ps1",
+        "integrations/powershell/voice-prompt.ps1",
         "integrations/remote/remote-title-hook.sh",
         ".github/workflows/ci.yml",
         ".github/workflows/publish.yml",
@@ -163,6 +165,7 @@ class CheckPackageTests(unittest.TestCase):
         self.assertIn("src/agent_voice_input/win_shim.ps1", checked)
         self.assertIn("install.ps1", checked)
         self.assertIn("uninstall.ps1", checked)
+        self.assertIn("integrations/powershell/voice-prompt.ps1", checked)
         self.assertTrue(any(p.endswith(".cs") for p in checked))
 
     def test_release_tag_validation_and_notes_extraction(self) -> None:

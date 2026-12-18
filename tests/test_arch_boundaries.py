@@ -918,16 +918,22 @@ class TestM0BRegressionContracts(unittest.TestCase):
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(
-                    session_registry.os, "getuid", side_effect=AssertionError("no getuid on Windows"), create=True
+                    _os_compat.os, "getuid", side_effect=AssertionError("no getuid on Windows"), create=True
                 ),
             ):
                 self.assertTrue(session_registry._is_prune_throttled(sdir, ts + 10.0))
 
-            # session_discovery._is_pid_alive delegates to _os_compat.pid_is_alive(treat_perm_as_alive=True)
+            # session_discovery._is_pid_alive delegates to _os_compat.pid_is_alive(treat_perm_as_alive=is_wsl_or_posix_host())
             with mock.patch.object(_os_compat, "probe_pid_liveness", return_value="perm") as m_probe:
-                self.assertTrue(session_discovery._is_pid_alive(9876))
+                with mock.patch.object(session_discovery._os_compat, "is_wsl_or_posix_host", return_value=True):
+                    self.assertTrue(session_discovery._is_pid_alive(9876))
+                with mock.patch.object(session_discovery._os_compat, "is_wsl_or_posix_host", return_value=False):
+                    self.assertFalse(session_discovery._is_pid_alive(9876))
                 self.assertFalse(session_registry._is_same_user_pid_alive(9876))
-            self.assertEqual(m_probe.call_args_list, [mock.call(9876), mock.call(9876)])
+            self.assertEqual(
+                m_probe.call_args_list,
+                [mock.call(9876), mock.call(9876), mock.call(9876)],
+            )
 
     def test_wait_daemon_lock_free_unlock_error_still_returns_true(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-dlock-") as td:

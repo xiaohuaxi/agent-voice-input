@@ -11,6 +11,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Mapping
 
+from . import _os_compat
 from . import _tmux
 from .config import get_runtime_dir
 
@@ -31,7 +32,7 @@ def _ensure_session_helpers() -> None:
         _sreg = mod_sreg
 
 _SID_RE = re.compile(r"^[0-9a-f]{8}[0-9a-f-]{0,56}$")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _HOST_TAG_VAL_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
 
 
@@ -63,8 +64,31 @@ def _resolve_ssh_host_tag(
     return ""
 
 
+def _is_win_drive_str(raw: str) -> bool:
+    return len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":" and (len(raw) == 2 or raw[2] in ("/", "\\"))
+
+
 def _short_cwd(cwd: str, home: str) -> str:
-    p, h = (cwd or "").rstrip("/"), (home or "").rstrip("/")
+    raw_cwd = (cwd or "").strip()
+    raw_home = (home or "").strip()
+    if _is_win_drive_str(raw_cwd) or ("\\" in raw_cwd and not raw_cwd.startswith("/")):
+        p_norm = raw_cwd.replace("\\", "/")
+        p = p_norm.rstrip("/")
+        if len(p) == 2 and p[1] == ":":
+            p = p + "/"
+        h_norm = raw_home.replace("\\", "/").rstrip("/") if raw_home else ""
+        if not p or (h_norm and p.lower() == h_norm.lower()):
+            return "~"
+        if h_norm and p.lower().startswith(h_norm.lower() + "/"):
+            parts = [x for x in p[len(h_norm) + 1 :].split("/") if x]
+            p = ("~/" + "/".join(parts)) if len(parts) <= 2 else ("~/…/" + parts[-1])
+        else:
+            parts = [x for x in p.split("/") if x]
+            if len(parts) > 2:
+                p = "…/" + parts[-1]
+        return _CTRL_RE.sub("", p)[:48] or "~"
+
+    p, h = raw_cwd.rstrip("/"), raw_home.rstrip("/")
     if not p or (h and p == h):
         return "~"
     if h and p.startswith(h + "/"):
@@ -159,7 +183,37 @@ def _walk_ancestor(
     return 0, []
 
 
+_WIN_DIRECT_CLI_NAMES: dict[str, tuple[str, ...]] = {
+    "claude": ("claude", "claude.exe"),
+    "agy": ("agy", "agy.exe", "antigravity", "antigravity.exe"),
+    "codex": ("codex", "codex.exe"),
+}
+_WIN_RUNTIME_WRAPPERS: frozenset[str] = frozenset({"node", "bun", "deno"})
+
+
 def _find_ancestor_cli(pid0: int, proc_root: Path, target_cli: str) -> tuple[int, list[str]]:
+    _ensure_session_helpers()
+    if not _os_compat.is_wsl_or_posix_host():
+        direct_names = _WIN_DIRECT_CLI_NAMES.get(target_cli, (target_cli,))
+        direct_pid = _os_compat.find_windows_ancestor_cli_pid(direct_names, start_pid=pid0)
+        if direct_pid > 0:
+            argv = _os_compat.read_windows_process_cmdline(direct_pid)
+            if argv:
+                return direct_pid, argv
+            return 0, []
+        for anc_pid, exe_name in _os_compat.iter_windows_ancestor_chain(start_pid=pid0):
+            base = exe_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            stem = base[:-4] if base.endswith(".exe") else base
+            if stem not in _WIN_RUNTIME_WRAPPERS:
+                continue
+            argv = _os_compat.read_windows_process_cmdline(anc_pid)
+            if not argv:
+                continue
+            cli_k, eff = _rprobe._match_cli_process(stem, argv)
+            if cli_k == target_cli:
+                return anc_pid, eff
+        return 0, []
+
     eff_box: list[str] = []
 
     def _pred(comm: str, argv: list[str]) -> bool:
@@ -175,6 +229,8 @@ def _find_ancestor_cli(pid0: int, proc_root: Path, target_cli: str) -> tuple[int
 
 def _find_tty(start_pid: int, proc_root: Path) -> str:
     _ensure_session_helpers()
+    if not _os_compat.is_wsl_or_posix_host():
+        return ""
     if not proc_root.is_dir():
         cur, seen = start_pid, set()
         for _ in range(32):
@@ -229,12 +285,23 @@ def _find_tty(start_pid: int, proc_root: Path) -> str:
 
 
 def write_osc2(tty_path: str, title: str) -> bool:
+    clean_title = _CTRL_RE.sub("", title)
+    if not tty_path:
+        if not _os_compat.is_wsl_or_posix_host():
+            return _os_compat.write_windows_console_osc2(clean_title)
+        return False
     try:
-        if not tty_path or not stat.S_ISCHR(os.stat(tty_path).st_mode):
+        if not stat.S_ISCHR(os.stat(tty_path).st_mode):
             return False
-        fd = os.open(tty_path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        flags = (
+            os.O_WRONLY
+            | getattr(os, "O_NOCTTY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(tty_path, flags)
         try:
-            os.write(fd, f"\033]2;{_CTRL_RE.sub('', title)}\007".encode("utf-8"))
+            os.write(fd, f"\033]2;{clean_title}\007".encode("utf-8"))
         finally:
             os.close(fd)
         return True
@@ -362,13 +429,19 @@ def update_agy_session(
     )
     if not _SID_RE.match(cid):
         return False
-    eff_home = home or Path((eff_env.get("HOME") or "").strip() or os.path.expanduser("~"))
+    eff_home = home or Path(_os_compat.resolve_env_home(eff_env) or os.path.expanduser("~"))
     lock_file = eff_home / ".gemini" / "antigravity-cli" / "presence" / f"{cid}.lock"
-    if not lock_file.is_file():
+    try:
+        lock_lst = os.lstat(lock_file)
+    except OSError:
+        return False
+    if _os_compat.is_reparse_link(lock_lst) or not stat.S_ISREG(lock_lst.st_mode):
         return False
     _ensure_session_helpers()
     resolved = _rprobe._resolve_agy_transcript_path(eff_home, cid)
     raw_tp = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+    if raw_tp and _rprobe._is_unc_or_device_path_str(raw_tp):
+        raw_tp = ""
     tp_str = (
         str(resolved)
         if resolved
@@ -382,7 +455,24 @@ def update_agy_session(
         return False
     cwd, pid0 = _payload_cwd(payload), (os.getpid() if start_pid is None else start_pid)
     agent_pid = 0
-    if proc_root.is_dir():
+    pid_created_at = 0
+    if not _os_compat.is_wsl_or_posix_host():
+        agy_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "agy")
+        if agy_pid <= 0 or _sdisc._is_headless_cli_invocation("agy", eff_args):
+            return False
+        pid_created_at = _os_compat.get_windows_process_creation_time(agy_pid)
+        if pid_created_at <= 0:
+            return False
+        if (
+            _os_compat.verify_windows_agy_presence_lock(
+                lock_file, owner_pid=agy_pid, owner_created_at=pid_created_at
+            )
+            != "valid"
+        ):
+            return False
+        agent_pid = agy_pid
+        tty_path = ""
+    elif proc_root.is_dir():
         tty0 = _find_tty(pid0, proc_root)
         agy_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "agy")
         if not agy_pid or _sdisc._is_headless_cli_invocation("agy", eff_args):
@@ -452,6 +542,7 @@ def update_agy_session(
         tmux_socket=tmux_sock,
         tty=tty_path,
         agent_pid=agent_pid,
+        pid_created_at=pid_created_at,
     )
     write_osc2(tty_path, title)
     return True
@@ -471,9 +562,11 @@ def update_claude_session(
     if (payload.get("agent_id") or payload.get("agentId") or "") or not _SID_RE.match(sid):
         return False
     _ensure_session_helpers()
-    eff_home = home or Path((eff_env.get("HOME") or "").strip() or os.path.expanduser("~"))
+    eff_home = home or Path(_os_compat.resolve_env_home(eff_env) or os.path.expanduser("~"))
     cwd = _payload_cwd(payload)
     tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+    if tp and _rprobe._is_unc_or_device_path_str(tp):
+        return False
     if not tp and cwd:
         encs = _rprobe.encode_claude_project_dir(cwd)
         tp = str(eff_home / ".claude" / "projects" / encs[0] / f"{sid}.jsonl") if encs else ""
@@ -488,30 +581,41 @@ def update_claude_session(
         return False
     pid0 = os.getpid() if start_pid is None else start_pid
     agent_pid = 0
-    tty0 = _find_tty(pid0, proc_root)
-    tty_path = tty0
-    cl_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "claude")
-    if cl_pid:
-        anc_tty = _find_tty(cl_pid, proc_root)
-        # Ignore ancestor across a setsid + fresh PTY boundary (e.g. isolated PTY unit tests)
-        if not (tty0 and anc_tty and not _tmux._norm_same_path(tty0, anc_tty)):
-            if _sdisc._is_headless_cli_invocation("claude", eff_args):
-                return False
-            agent_pid = cl_pid
-            tty_path = anc_tty or tty0
-            if not cwd:
-                cwd = (
-                    _rprobe._readlink_clean(proc_root / str(cl_pid) / "cwd")
-                    if proc_root.is_dir()
-                    else _sdisc._query_pid_cwd_nonproc(cl_pid)
-                )
-                if not tp and cwd:
-                    encs = _rprobe.encode_claude_project_dir(cwd)
-                    tp = (
-                        str(eff_home / ".claude" / "projects" / encs[0] / f"{sid}.jsonl")
-                        if encs
-                        else ""
+    pid_created_at = 0
+    if not _os_compat.is_wsl_or_posix_host():
+        cl_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "claude")
+        if cl_pid <= 0 or _sdisc._is_headless_cli_invocation("claude", eff_args):
+            return False
+        pid_created_at = _os_compat.get_windows_process_creation_time(cl_pid)
+        if pid_created_at <= 0:
+            return False
+        agent_pid = cl_pid
+        tty_path = ""
+    else:
+        tty0 = _find_tty(pid0, proc_root)
+        tty_path = tty0
+        cl_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "claude")
+        if cl_pid:
+            anc_tty = _find_tty(cl_pid, proc_root)
+            # Ignore ancestor across a setsid + fresh PTY boundary (e.g. isolated PTY unit tests)
+            if not (tty0 and anc_tty and not _tmux._norm_same_path(tty0, anc_tty)):
+                if _sdisc._is_headless_cli_invocation("claude", eff_args):
+                    return False
+                agent_pid = cl_pid
+                tty_path = anc_tty or tty0
+                if not cwd:
+                    cwd = (
+                        _rprobe._readlink_clean(proc_root / str(cl_pid) / "cwd")
+                        if proc_root.is_dir()
+                        else _sdisc._query_pid_cwd_nonproc(cl_pid)
                     )
+                    if not tp and cwd:
+                        encs = _rprobe.encode_claude_project_dir(cwd)
+                        tp = (
+                            str(eff_home / ".claude" / "projects" / encs[0] / f"{sid}.jsonl")
+                            if encs
+                            else ""
+                        )
     host_sfx = _resolve_ssh_host_tag(eff_env, explicit_env=(env is not None), proc_root=proc_root)
     title = f"claude · {_short_cwd(cwd, str(eff_home))} [#{sid[:8]}]{host_sfx}"
     tmux_sock, tmux_pane = _resolve_and_sync_tmux_pane(
@@ -533,6 +637,7 @@ def update_claude_session(
             tmux_socket=tmux_sock,
             tty=tty_path,
             agent_pid=agent_pid,
+            pid_created_at=pid_created_at,
         )
     write_osc2(tty_path, title)
     return True
@@ -549,7 +654,14 @@ def run_session_hook(
     mode = (cli_mode or "auto").strip().lower()
     emit_json = mode in ("agy", "gemini")
     try:
-        raw = sys.stdin.read() if stdin_text is None else stdin_text
+        if stdin_text is None:
+            in_buf = getattr(sys.stdin, "buffer", None)
+            if in_buf is not None:
+                raw = in_buf.read().decode("utf-8", errors="replace")
+            else:
+                raw = sys.stdin.read()
+        else:
+            raw = stdin_text
         data = json.loads(raw) if raw.strip() else {}
         if isinstance(data, dict):
             if mode in ("agy", "gemini"):
@@ -566,8 +678,13 @@ def run_session_hook(
     except Exception:
         pass
     if emit_json and not quiet_stdout:
-        sys.stdout.write("{}\n")
-        sys.stdout.flush()
+        out_buf = getattr(sys.stdout, "buffer", None)
+        if out_buf is not None:
+            out_buf.write(b"{}\n")
+            out_buf.flush()
+        else:
+            sys.stdout.write("{}\n")
+            sys.stdout.flush()
     return 0
 
 

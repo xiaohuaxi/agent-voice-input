@@ -105,7 +105,9 @@ from .remote_foreground import (
     detect_remote_foreground,
     extract_local_prompt_cwd,
     extract_ssh_target_from_argv,
+    is_windows_unc_title,
     strip_host_tags_from_title,
+    strip_window_title_prefixes,
 )
 from .remote_ssh import RemoteSshManager
 from .session_discovery import (
@@ -152,6 +154,7 @@ from .session_model import (
 )
 from .session_registry import (
     EMPTY_REGISTRY_VERDICT,
+    _candidate_clis_for_hint,
     _collect_live_claimed_claude_sids,
     _collect_registry_tmux_sockets,
     _collect_stale_registry_ttys,
@@ -219,7 +222,7 @@ def _compact_git_hotwords(
 # ---------------------------------------------------------------------------
 
 _WIN_EXPLICIT_NON_WSL_TITLE_RE = re.compile(
-    r"^(?:Administrator:\s+|管理员:\s*)?(?:Command Prompt|命令提示符|PS\s+[A-Za-z]:\\|[A-Za-z]:\\)",
+    r"^(?:Command Prompt|命令提示符|(?:pwsh|powershell|cmd)\s*[·|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$))|[A-Za-z]:[/\\])",
     re.IGNORECASE,
 )
 _GENERIC_LOCAL_TERM_TITLE_RE = re.compile(
@@ -476,6 +479,7 @@ class _ResolveCtx:
     tty_matches_tmux_client: bool = False
     allow_unscoped_fallback: bool = True
     pinned_tmux: bool = False
+    is_native_windows: bool = False
     route_evidence: RouteEvidence = field(default_factory=RouteEvidence)
 
 
@@ -540,7 +544,7 @@ class SessionTracker:
         self.home = (
             Path(home_dir)
             if home_dir is not None
-            else Path((self.env.get("HOME") or "").strip() or Path.home())
+            else Path(_os_compat.resolve_env_home(self.env) or Path.home())
         )
         self._explicit_runtime_dir = runtime_dir is not None
         self.runtime_dir = (
@@ -649,13 +653,13 @@ class SessionTracker:
     def _probe_tmux(
         self, rt_dirs: Sequence[Path] = (), *, explicit_socket: str = ""
     ) -> TmuxServerSnapshot:
+        if not _os_compat.is_wsl_or_posix_host():
+            return TmuxServerSnapshot()
         if self._tmux_probe_fn is not None:
             try:
                 return self._tmux_probe_fn()
             except Exception:
                 return TmuxServerSnapshot()
-        if _os_compat.current_posix_uid() is None and not self._has_explicit_tmux_override():
-            return TmuxServerSnapshot()
         eff_sock = (explicit_socket or "").strip()
         if eff_sock and _is_live_owned_socket(eff_sock):
             return probe_tmux_snapshot(env=self.env, tmux_socket=eff_sock)
@@ -1413,13 +1417,24 @@ class SessionTracker:
         dirs: list[Path] = [self.runtime_dir]
         if not self._explicit_runtime_dir:
             fallbacks: list[Path] = []
-            xdg = (self.env.get("XDG_RUNTIME_DIR") or "").strip()
-            if xdg:
-                fallbacks.append(Path(xdg) / "agent-voice-input")
-            cache_base = Path(
-                (self.env.get("XDG_CACHE_HOME") or "").strip() or (self.home / ".cache")
-            )
-            fallbacks.append(cache_base / "agent-voice-input")
+            if _os_compat.is_wsl_or_posix_host():
+                xdg = (self.env.get("XDG_RUNTIME_DIR") or "").strip()
+                if xdg:
+                    fallbacks.append(Path(xdg) / "agent-voice-input")
+                cache_base = Path(
+                    (self.env.get("XDG_CACHE_HOME") or "").strip() or (self.home / ".cache")
+                )
+                fallbacks.append(cache_base / "agent-voice-input")
+            else:
+                def _exp_win(raw: str) -> Path:
+                    s = (raw or "").strip()
+                    if s == "~":
+                        return self.home
+                    if s.startswith(("~/", "~\\")):
+                        return self.home / s[2:]
+                    return Path(s)
+
+                fallbacks.append(_os_compat.default_runtime_dir(self.env, expand_fn=_exp_win))
             for cand in fallbacks:
                 if cand not in dirs:
                     dirs.append(cand)
@@ -1783,7 +1798,7 @@ class SessionTracker:
         s_title = eff_title.strip()
         if not s_title:
             return list(candidates)
-        if _WIN_EXPLICIT_NON_WSL_TITLE_RE.match(s_title):
+        if _WIN_EXPLICIT_NON_WSL_TITLE_RE.match(strip_window_title_prefixes(s_title)):
             return []
         local_prompt_cwd = extract_local_prompt_cwd(s_title, self._local_hostnames)
         if scoped and local_prompt_cwd is None:
@@ -1829,7 +1844,7 @@ class SessionTracker:
         s_title = (eff_title or "").strip()
         if not s_title or _GENERIC_LOCAL_TERM_TITLE_RE.match(s_title):
             return True
-        if _WIN_EXPLICIT_NON_WSL_TITLE_RE.match(s_title):
+        if _WIN_EXPLICIT_NON_WSL_TITLE_RE.match(strip_window_title_prefixes(s_title)):
             return False
         if (
             _WORD_TMUX_RE.search(s_title)
@@ -2140,28 +2155,34 @@ class SessionTracker:
         if early_remote.is_remote:
             return True, self._return_remote_fg(early_remote)
 
-        if _WIN_EXPLICIT_NON_WSL_TITLE_RE.match((window_title or "").strip()):
+        stripped_title = (window_title or "").strip()
+        if is_windows_unc_title(stripped_title):
             self._tls.last_sync_remote_vetoed = True
             return True, None
-        proc_base_low = (
-            os.path.basename(window_process.replace("\\", "/")).lower()
-            if window_process
-            else ""
-        )
-        if proc_base_low in ("cmd", "cmd.exe") and parse_window_title_hint(window_title) is None:
-            self._tls.last_sync_remote_vetoed = True
-            return True, None
-        if (
-            proc_base_low in ("powershell", "powershell.exe", "pwsh", "pwsh.exe")
-            and parse_window_title_hint(window_title) is None
-            and re.match(
-                r"^(?:Administrator:\s+|管理员:\s*)?(?:Windows\s+)?PowerShell(?:\s+[\d.]+)?\s*$",
-                (window_title or "").strip(),
-                re.IGNORECASE,
+
+        if _os_compat.is_wsl_or_posix_host():
+            if _WIN_EXPLICIT_NON_WSL_TITLE_RE.match(strip_window_title_prefixes(stripped_title)):
+                self._tls.last_sync_remote_vetoed = True
+                return True, None
+            proc_base_low = (
+                os.path.basename(window_process.replace("\\", "/")).lower()
+                if window_process
+                else ""
             )
-        ):
-            self._tls.last_sync_remote_vetoed = True
-            return True, None
+            if proc_base_low in ("cmd", "cmd.exe") and parse_window_title_hint(window_title) is None:
+                self._tls.last_sync_remote_vetoed = True
+                return True, None
+            if (
+                proc_base_low in ("powershell", "powershell.exe", "pwsh", "pwsh.exe")
+                and parse_window_title_hint(window_title) is None
+                and re.match(
+                    r"^(?:Administrator:\s+|管理员:\s*)?(?:Windows\s+)?PowerShell(?:\s+[\d.]+)?\s*$",
+                    stripped_title,
+                    re.IGNORECASE,
+                )
+            ):
+                self._tls.last_sync_remote_vetoed = True
+                return True, None
         return False, None
 
     def _ensure_resolve_darwin_ptys(self, rctx: _ResolveCtx) -> None:
@@ -2315,6 +2336,10 @@ class SessionTracker:
             return True, None
 
         if verdict.stale_exited:
+            if rctx.is_native_windows:
+                # Native Windows (no /proc, no ConPTY process-tree scan): a dead registered
+                # agent_pid MUST fail closed immediately rather than guessing on disk.
+                return True, None
             # Single-user WSL2 Windows Terminal boundary (no per-tab TTY, allow_unscoped_fallback=True):
             # recover a full 36-char UUID only from a unique live non-tmux process (checked pre-dedupe,
             # no Claude mtime heuristics); 0-hit or multi-process ambiguity fails closed immediately.
@@ -2369,6 +2394,22 @@ class SessionTracker:
             if verdict.agy_reg_rejected:
                 rctx.agy_reg_rejected = True
             return False, None
+
+        if rctx.is_native_windows:
+            # Native Windows (no /proc, no ConPTY scan): unregistered full 36-char UUIDs are
+            # allowed only for hookless Codex `thread-id` titles (whenever Codex remains an
+            # eligible candidate for the title hint); claude/agy & short prefixes require a
+            # live verified session registry entry (fail-closed otherwise).
+            if hint.is_full_uuid and "codex" in _candidate_clis_for_hint(hint):
+                codex_uuid_hit = _lookup_by_full_uuid(
+                    replace(hint, cli="codex", explicit_cli=True), self.home, self.proc_root
+                )
+                if codex_uuid_hit is not None:
+                    resolved_codex = self._with_fallback_cwd(codex_uuid_hit, rctx.norm_cwd)
+                    if resolved_codex is not None and resolved_codex.cwd:
+                        rctx.route_evidence = RouteEvidence(resolved_cwd=resolved_codex.cwd)
+                    return True, resolved_codex
+            return True, None
 
         all_proc_cands = (
             scan_proc_root_sessions(
@@ -2793,6 +2834,8 @@ class SessionTracker:
         )
 
     def _resolve_non_tmux_proc_or_fallback(self, rctx: _ResolveCtx) -> SessionMatch | None:
+        if rctx.is_native_windows:
+            return None
         if rctx.has_proc and self.proc_root is not None:
             allowed_stale_pids: set[int] | None = None
             if rctx.stale_hint_fallthrough:
@@ -2930,12 +2973,73 @@ class SessionTracker:
         with self._lock:
             rctx: _ResolveCtx | None = None
             try:
-                has_proc = self.proc_root is not None and self.proc_root.is_dir()
-                if (
-                    _os_compat.current_posix_uid() is None
-                    and not has_proc
-                    and not self._has_explicit_tmux_override()
-                ):
+                is_native_windows = not _os_compat.is_wsl_or_posix_host()
+                has_proc = (
+                    (not is_native_windows)
+                    and self.proc_root is not None
+                    and self.proc_root.is_dir()
+                )
+                if is_native_windows:
+                    done_p0, res_p0 = self._resolve_phase0_window_veto(
+                        window_title,
+                        window_process=window_process,
+                        bundle_id=bundle_id,
+                        document=document,
+                    )
+                    if done_p0:
+                        return res_p0
+                    rt_dirs = self._candidate_runtime_dirs()
+                    norm_cwd = _normalize_cwd(window_cwd, wsl=False)
+                    hint = parse_window_title_hint(window_title)
+                    rctx = _ResolveCtx(
+                        window_title=window_title,
+                        window_pid=window_pid,
+                        window_process=window_process,
+                        bundle_id=bundle_id,
+                        document=document,
+                        rt_dirs=rt_dirs,
+                        norm_tty="",
+                        norm_cwd=norm_cwd,
+                        hint=hint,
+                        tmux_snap=TmuxServerSnapshot(),
+                        has_proc=False,
+                        is_real_proc=False,
+                        is_real_darwin=False,
+                        claimed_claude={},
+                        all_tmux_pids=set(),
+                        allow_unscoped_fallback=allow_unscoped_fallback,
+                        pinned_tmux=False,
+                        is_native_windows=True,
+                    )
+                    if hint is not None:
+                        done_h, res_h = self._resolve_explicit_title_hint(
+                            rctx, early_tty_is_tmux_client=False
+                        )
+                        if done_h and res_h is not None:
+                            return res_h
+                    # Native Windows fail-closed boundary: never fall back to ConPTY /proc scans
+                    # or _scan_nonproc_fallback_sessions; expose verified local shell cwd for Layer 0.
+                    if not self._tls.last_sync_remote_vetoed and not rctx.route_evidence.resolved_cwd:
+                        shell_cwd_raw = norm_cwd or (
+                            extract_local_prompt_cwd(
+                                window_title,
+                                self._local_hostnames,
+                                allow_windows_shell=True,
+                            )
+                            or ""
+                        )
+                        if shell_cwd_raw:
+                            expanded_shell = _expand_home_prefix(shell_cwd_raw, self.home)
+                            cand_shell = _normalize_cwd(expanded_shell, wsl=False)
+                            safe_shell = (
+                                _os_compat.validate_local_windows_dir(
+                                    cand_shell, stop_at=self.home
+                                )
+                                if cand_shell
+                                else ""
+                            )
+                            if safe_shell:
+                                rctx.route_evidence = RouteEvidence(resolved_cwd=safe_shell)
                     return None
                 orig_tmux_pane = (tmux_pane or "").strip()
                 orig_tmux_sock = (tmux_socket or "").strip()

@@ -19,6 +19,8 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_windows_m1b2_service",
     # Native Windows M2-A desktop routing, cross-platform paths/URIs, and SQLite WAL guards
     "tests.test_windows_m2a_desktop_paths",
+    # Native Windows M2-B terminal routing, OSC 2/CONOUT$, registry, and PowerShell $PROFILE integration
+    "tests.test_windows_m2b_terminal_integrate",
     # Architecture boundaries and packaging / 7-bit ASCII PowerShell checks
     "tests.test_arch_boundaries",
     "tests.test_check_package",

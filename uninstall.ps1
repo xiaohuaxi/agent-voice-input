@@ -25,9 +25,12 @@ Usage: uninstall.ps1 [-Purge] [-DryRun] [-Json] [-Help]
 
 Options:
   -Purge   Also remove default AVI data directories (%LOCALAPPDATA%\agent-voice-input,
-           %LOCALAPPDATA%\agent-voice-input\runtime, or %USERPROFILE%\.agent-voice-input).
-           Custom AGENT_VOICE_INPUT_HOME / AGENT_VOICE_INPUT_RUNTIME_DIR paths are refused
-           and must be removed manually.
+           %LOCALAPPDATA%\agent-voice-input\runtime, or %USERPROFILE%\.agent-voice-input)
+           after removing external Claude/AGY/PowerShell hooks. Refuses custom
+           AGENT_VOICE_INPUT_HOME / AGENT_VOICE_INPUT_RUNTIME_DIR paths, and blocks
+           package uninstall and data purge if hook uninstall fails or a managed
+           hooks\session-hook.ps1 remains on disk (e.g. still referenced by legacy AGY
+           configs or missing CLI).
   -DryRun  Preview actions without stopping processes or deleting files/registry entries.
   -Json    Emit a single structured JSON result to stdout.
   -Help    Show this help message and exit.
@@ -317,6 +320,27 @@ function Test-RegularLeafFile([string]$FilePath) {
     } catch { return $false }
 }
 
+function Find-ManagedHookScripts([System.Collections.IList]$PurgeSnapshot) {
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($snap in $PurgeSnapshot) {
+        if (-not $snap.should_delete -or [string]::IsNullOrWhiteSpace($snap.resolved_path)) { continue }
+        $hookPath = Join-Path $snap.resolved_path "hooks\session-hook.ps1"
+        if (Test-RegularLeafFile $hookPath) {
+            try {
+                $firstLine = (Get-Content -LiteralPath $hookPath -TotalCount 1 -ErrorAction Stop)
+                $trimmed = if ($null -eq $firstLine) { "" } else { ([string]$firstLine).Trim() }
+                if ($trimmed -eq "# agent-voice-input managed session-hook" -or $trimmed.StartsWith("# agent-voice-input managed Windows CLI hook runner")) {
+                    $found.Add($hookPath)
+                }
+            } catch {
+                # Fail-closed: cannot inspect hook script; assume external configs may still reference it.
+                $found.Add($hookPath)
+            }
+        }
+    }
+    return ,$found
+}
+
 function Find-DaemonRunningTraces([System.Collections.IList]$Entries) {
     $traces = New-Object System.Collections.Generic.List[string]
     $candDirs = New-Object System.Collections.Generic.List[string]
@@ -530,6 +554,21 @@ try {
             }
         }
         $plan.Add("Remove HKCU\Software\Microsoft\Windows\CurrentVersion\Run\" + $RunValueName)
+        if ($Purge) {
+            if (-not [string]::IsNullOrWhiteSpace($aviBin)) {
+                foreach ($hookCli in @("claude", "agy", "powershell")) {
+                    $plan.Add($aviBin + " integrate --uninstall --cli " + $hookCli + " --json (required before package uninstall and -Purge)")
+                }
+                $plan.Add("Verify no managed hooks\session-hook.ps1 remains on disk before package uninstall and -Purge")
+            } else {
+                $dryManagedHooks = Find-ManagedHookScripts $purgeSnapshot
+                if ($dryManagedHooks.Count -gt 0) {
+                    $msg = "Cannot safely -Purge without agent-voice-input CLI while managed hook script exists (" + ($dryManagedHooks -join ", ") + "); manually remove external Claude/AGY/PowerShell hooks before deleting data directories"
+                    $result.warnings.Add($msg)
+                    $dryErrors.Add($msg)
+                }
+            }
+        }
         if (-not [string]::IsNullOrWhiteSpace($uvBin)) {
             $plan.Add($uvBin + " tool uninstall " + $PkgName + " (if installed via uv)")
         }
@@ -604,10 +643,59 @@ try {
         Write-Info ("Removed autostart entry: " + $RunKeyPath + "\" + $RunValueName)
     }
 
+    # 2b. When -Purge is requested, remove external managed hooks before package uninstall
+    #     and default data directory deletion (which owns hooks\session-hook.ps1).
+    #     Fail closed if any external hook uninstall fails/times out, if CLI is missing while
+    #     a managed hooks\session-hook.ps1 exists, or if a managed hooks\session-hook.ps1
+    #     still remains on disk after integrate --uninstall (e.g. legacy AGY configs still
+    #     reference it). Blocking package uninstall too keeps the CLI available to retry.
+    $hookUninstallFailed = $false
+    if ($Purge) {
+        if (-not [string]::IsNullOrWhiteSpace($aviBin)) {
+            foreach ($hookCli in @("claude", "agy", "powershell")) {
+                Write-Info ("Removing managed " + $hookCli + " integration before -Purge...")
+                $hookRes = Invoke-NativeCapture -FilePath $aviBin -Arguments @("integrate", "--uninstall", "--cli", $hookCli, "--json") -TimeoutSec 30
+                if ($hookRes.timed_out -or $hookRes.exit_code -ne 0) {
+                    $hookUninstallFailed = $true
+                    $hadFailure = $true
+                    $hookErr = Protect-RedactedText (($hookRes.stderr + " " + $hookRes.stdout).Trim())
+                    $msg = "integrate --uninstall --cli " + $hookCli + " failed (rc=" + $hookRes.exit_code + ", timed_out=" + $hookRes.timed_out + "): " + $hookErr
+                    $result.warnings.Add($msg)
+                    $failureReasons.Add($msg)
+                }
+            }
+            if (-not $hookUninstallFailed) {
+                $remainingManagedHooks = Find-ManagedHookScripts $purgeSnapshot
+                if ($remainingManagedHooks.Count -gt 0) {
+                    $hookUninstallFailed = $true
+                    $hadFailure = $true
+                    $msg = "Refused -Purge because managed hook script still exists after hook uninstall (" + ($remainingManagedHooks -join ", ") + "); external or legacy Claude/AGY configs (such as ~/.gemini/hooks.json or ~/.gemini/settings.json) may still reference it; remove those references and retry"
+                    $result.warnings.Add($msg)
+                    $failureReasons.Add($msg)
+                }
+            }
+        } else {
+            $managedHooks = Find-ManagedHookScripts $purgeSnapshot
+            if ($managedHooks.Count -gt 0) {
+                $hookUninstallFailed = $true
+                $hadFailure = $true
+                $msg = "Refused -Purge because agent-voice-input CLI was not found while managed hook script exists (" + ($managedHooks -join ", ") + "); manually remove external Claude/AGY/PowerShell hooks before deleting data directories"
+                $result.warnings.Add($msg)
+                $failureReasons.Add($msg)
+            }
+        }
+    }
+
     # 3. Uninstall package with strict three-state probing and unambiguous ownership
+    #    Skip package uninstall when -Purge hook removal failed or left managed scripts on disk.
     $pkgUninstallFailed = $false
     $checkPipUser = $true
-    if (-not [string]::IsNullOrWhiteSpace($uvBin)) {
+    if ($hookUninstallFailed) {
+        $checkPipUser = $false
+        $msg = "Skipped package uninstall because external hook uninstall failed or managed hook scripts still remain"
+        $result.warnings.Add($msg)
+        $failureReasons.Add($msg)
+    } elseif (-not [string]::IsNullOrWhiteSpace($uvBin)) {
         $uvProbe = Test-UvToolInstall $uvBin
         if ($uvProbe.status -eq "probe_failed") {
             $pkgUninstallFailed = $true
@@ -706,9 +794,12 @@ try {
         }
     }
 
-    # 4. Preserve or purge verified default AVI directories (never purge if package probe/uninstall failed)
-    if ($Purge -and $pkgUninstallFailed) {
-        $msg = "Skipped -Purge because package probe or uninstall failed"
+    # 4. Preserve or purge verified default AVI directories (never purge if package or hook uninstall failed)
+    if ($Purge -and ($pkgUninstallFailed -or $hookUninstallFailed)) {
+        $skipReasons = New-Object System.Collections.Generic.List[string]
+        if ($pkgUninstallFailed) { $skipReasons.Add("package probe or uninstall failed") }
+        if ($hookUninstallFailed) { $skipReasons.Add("external hook uninstall failed or could not be verified") }
+        $msg = "Skipped -Purge because " + ($skipReasons -join " and ")
         $result.warnings.Add($msg)
         $failureReasons.Add($msg)
         foreach ($entry in $dataEntries) {

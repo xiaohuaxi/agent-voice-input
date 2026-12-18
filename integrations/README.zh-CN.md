@@ -22,21 +22,21 @@ agent-voice-input integrate              # 为本机检测到的 CLI 安全写�
 ```
 
 常用参数：
-- `--cli all|claude|codex|agy`：仅针对指定 CLI 操作（默认 `all`）。
-- `--uninstall`：幂等摘除 `agent-voice-input` 条目，不动任何其他用户钩子。
+- `--cli all|claude|codex|agy|powershell`：仅针对指定 CLI 或 Windows PowerShell `$PROFILE` 操作（默认 `all`；原生 Windows 上 `all` 自动包含 `powershell`）。
+- `--uninstall`：幂等摘除 `agent-voice-input` 条目，不动任何其他用户钩子与既有 `prompt` 函数。
 - `--json`：输出结构化 JSON，供 AI Agent 与脚本可靠解析。
 
 **内置安全保障**：
-1. **保护 dotfiles 软链**：若目标配置文件（如 `~/.claude/settings.json`）是指向 dotfiles 仓库的软链（GNU Stow、chezmoi 或自建软链），`integrate` 会自动解析真实路径并原子写回真身，绝不破坏软链。
-2. **仓外安全备份**：首次修改前自动备份原文件至 `~/.cache/agent-voice-input/integrate-backups/`（`0700`/`0600` 权限），绝不在 dotfiles git 仓库里留下未追踪 `.bak` 文件污染 `git status`。
-3. **幂等合并与保注释 TOML**：绝不覆盖用户既有的 `PreToolUse` / `Stop` 等钩子，也保留 Codex TOML 原有注释与结构（修改后经 `parse_toml()` 校验通过再原子替换）。
-4. **免维护独立 `.sh` 文件、卸载零报错**：Claude Code 与 AGY 均使用内置容错内联命令（自动回退 `$HOME/.local/bin/agent-voice-input`），日后即使卸载 `agent-voice-input` 也绝不报错，Claude 标准输出严格为空，AGY 恒定输出 `{}`。
+1. **保护 dotfiles 软链**：若目标配置文件（如 `~/.claude/settings.json`）是指向 dotfiles 仓库的软链（GNU Stow、chezmoi 或自建软链），`integrate` 会自动解析真实路径并原子写回真身，绝不破坏软链（Windows PowerShell `$PROFILE` 拒绝重解析点与 UNC 路径）。
+2. **仓外安全备份**：首次修改前自动备份原文件至 `<cache_dir>/integrate-backups/`（POSIX `0700`/`0600` 权限，Windows 私有用户 DACL），绝不在 dotfiles git 仓库里留下未追踪 `.bak` 文件污染 `git status`。
+3. **幂等合并与保注释 TOML**：绝不覆盖用户既有的 `PreToolUse` / `Stop` 等钩子、自定义 PowerShell `prompt` 函数与原文件编码（含 UTF-16 LE BOM），也保留 Codex TOML 原有注释与结构（修改后经 `parse_toml()` 校验通过再原子替换）。
+4. **卸载安全与受管 Windows 钩子脚本**：POSIX（macOS/Linux/WSL2）下 Claude Code 与 AGY 使用零额外脚本依赖的 `sh -c` 容错内联命令；原生 Windows 下 `integrate` 会部署受管的纯 7-bit ASCII 脚本 `<app_home>/hooks/session-hook.ps1`（默认 `%LOCALAPPDATA%\agent-voice-input\hooks\session-hook.ps1`，独立模板见 [`powershell/session-hook.ps1`](powershell/session-hook.ps1)），由 `powershell.exe -File` 调用（外层命令行不含 `$` 变量），更新或清理前严格校验受管文件头（`# agent-voice-input managed session-hook`）绝不覆写用户自定义脚本，待 Claude 与 AGY（含旧版 `~/.gemini/hooks.json` 与 `~/.gemini/settings.json`）均无引用时自动清理（`uninstall.ps1 -Purge` 亦会先卸载外部钩子引用；若卸钩失败或磁盘仍残留受管 `hooks\session-hook.ps1`，则阻断包卸载与数据目录清理并保留脚本）。双端均保证主程序缺失时静默退出不报错、Claude 标准输出严格为空、AGY 恒定输出 LF 结尾的 `{}\n`，且原生 Windows 写 OSC 2 标题直连 `CONOUT$`。
 
 ---
 
 ## 手动配置示例
 
-若你希望手工管理配置（例如在共享 dotfiles 仓库中统一维护），下方列出与 `integrate` 等价的标准配置片段。
+若你希望手工管理配置（例如在共享 dotfiles 仓库中统一维护），下方列出与 `integrate` 等价的标准配置片段（注：第 2–3 节中的 `sh -c` JSON 示例适用于 macOS/Linux/WSL2 等 POSIX 环境；原生 Windows 请使用 `agent-voice-input integrate` 自动部署受管 [`powershell/session-hook.ps1`](powershell/session-hook.ps1) 与 PowerShell `$PROFILE` 区块）。
 
 ### 1. Codex CLI (`~/.codex/config.toml`)
 
@@ -118,7 +118,16 @@ Codex 会在终端窗口标题末尾输出当前根会话的 `thread-id` UUID，
 
 ---
 
-## 4. `tmux` 分屏支持（无需修改 `~/.tmux.conf`）
+### 4. 原生 Windows PowerShell `$PROFILE`（`powershell/voice-prompt.ps1`）
+
+原生 Windows 终端路由不做 ConPTY 进程树扫描。执行 `agent-voice-input integrate`（或 `agent-voice-input integrate --cli powershell`）会向 PowerShell 5.1（`Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1`）与 PowerShell 7+（`Documents\PowerShell\Microsoft.PowerShell_profile.ps1`）两份 Profile 注入纯 7-bit ASCII、无 BOM 的托管区块（独立模板见 [`powershell/voice-prompt.ps1`](powershell/voice-prompt.ps1)）：
+
+- 幂等包装用户既有 `prompt` 函数（多次 `. $PROFILE` 重载零递归爆栈），完整保留文件原编码（含 UTF-16 LE BOM）；
+- 仅在交互且未重定向的终端中通过 `[Console]::Out` 发送 `pwsh | <short_cwd>` OSC 2 标题，在退出 Codex/Claude/AGY 回到提示符时自动清除残留会话标签，并为 Layer 0 工作区骨架提供安全本地目录线索。
+
+---
+
+## 5. `tmux` 分屏支持（无需修改 `~/.tmux.conf`）
 
 `agent-voice-input` 原生支持在 `tmux` 多分屏下并发运行多个 Agent，无需开启 `set-titles on` 或改动 `~/.tmux.conf`：
 
@@ -129,7 +138,7 @@ Codex 会在终端窗口标题末尾输出当前根会话的 `thread-id` UUID，
 
 ---
 
-## 5. SSH 远端 Linux 主机（零安装直连 + 可选单文件标题钩子）
+## 6. SSH 远端 Linux 主机（零安装直连 + 可选单文件标题钩子）
 
 当你在本地 macOS 或 Windows+WSL2 上按热键说话、向远端无头 Linux 服务器上的 CLI Agent 输入时：
 

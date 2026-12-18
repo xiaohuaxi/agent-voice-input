@@ -414,7 +414,7 @@ def _cmd_integrate(
 
     try:
         parsed_targets = _parse_integrate_cli_targets(cli_targets)
-        is_all, selected = _normalize_targets(parsed_targets)
+        is_all, selected = _normalize_targets(parsed_targets, platform=platform, env=env)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -422,11 +422,12 @@ def _cmd_integrate(
     eff_which = which_fn if which_fn is not None else _which_from_env(env)
     if status:
         statuses = inspect_integrations(
-            home_dir=home_dir, env=env, platform=platform, which_fn=eff_which
+            home_dir=home_dir,
+            env=env,
+            platform=platform,
+            which_fn=eff_which,
+            targets=(None if is_all else selected),
         )
-        if not is_all:
-            sel_set = set(selected)
-            statuses = [s for s in statuses if s.cli in sel_set]
         ok = not any(s.error for s in statuses)
         if as_json:
             payload = {

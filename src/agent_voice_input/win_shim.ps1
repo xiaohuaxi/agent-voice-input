@@ -300,6 +300,17 @@ function Set-ClipboardTransient([string]$val, [long]$startTick = 0L, [int]$deadl
 }
 function Get-TitleSessionToken([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return "" }
+    $body = $title.Trim()
+    while ($body.Length -gt 0) {
+        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
+        if ($next -eq $body) { break }
+        $body = $next
+    }
+    if ([string]::IsNullOrWhiteSpace($body)) { return "" }
+    if ([regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
+        return ""
+    }
     $clean = [regex]::Replace($title, '\s*\[@[^\]]*\]', '').Trim()
     if ([string]::IsNullOrWhiteSpace($clean)) { return "" }
     $m1 = [regex]::Matches($clean, '(?i)\[(agy|claude|codex):#?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,36})\]')
@@ -336,6 +347,11 @@ if ($Mode -eq "self-check") {
         if ((Get-TitleSessionToken "claude [claude:#DEADBEEF]") -ne "deadbeef") { throw "Get-TitleSessionToken prefixed tag failed" }
         if ((Get-TitleSessionToken "feat/codex-config") -ne "") { throw "Get-TitleSessionToken false positive" }
         if ((Get-TitleSessionToken "old [#11112222] new [#33334444]") -ne "33334444") { throw "Get-TitleSessionToken multi-tag tail failed" }
+        if ((Get-TitleSessionToken "pwsh | C:/work/[#12345678]") -ne "") { throw "Get-TitleSessionToken pwsh shell veto failed" }
+        if ((Get-TitleSessionToken "[1/2] Administrator: pwsh | C:/work/[#12345678]") -ne "") { throw "Get-TitleSessionToken admin pwsh shell veto failed" }
+        if ((Get-TitleSessionToken "PS C:\work\[#12345678]") -ne "") { throw "Get-TitleSessionToken PS drive veto failed" }
+        if ((Get-TitleSessionToken "C:\work\[#12345678]") -ne "") { throw "Get-TitleSessionToken bare drive backslash veto failed" }
+        if ((Get-TitleSessionToken "C:/work/[#12345678]") -ne "") { throw "Get-TitleSessionToken bare drive slash veto failed" }
         $protoSample = (@{ type = "reply"; reply = "ping"; seq_id = 1; ok = $true } | ConvertTo-Json -Compress) | ConvertFrom-Json
         if ((-not $protoSample.ok) -or ($protoSample.reply -ne "ping") -or ([int]$protoSample.seq_id -ne 1)) {
             throw "JSON roundtrip check failed"

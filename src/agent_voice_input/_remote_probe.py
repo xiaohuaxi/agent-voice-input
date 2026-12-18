@@ -1189,9 +1189,13 @@ def _match_cli_process(comm: str, argv: Sequence[str]) -> tuple[str | None, list
     args_list = list(argv)
     c_base = os.path.basename((comm or "").replace("\\", "/")).strip()
     c_low = c_base.lower()
+    if c_low.endswith(".exe"):
+        c_low = c_low[:-4]
     a0_norm = args_list[0].replace("\\", "/") if args_list else ""
     a0_norm_low = a0_norm.lower()
     a0_low = os.path.basename(a0_norm).lstrip("-").lower() if a0_norm else ""
+    if a0_low.endswith(".exe"):
+        a0_low = a0_low[:-4]
 
     for tok in (c_low, a0_low):
         if tok == "codex" or tok.startswith(("codex-aarch64-", "codex-x86_64-")):

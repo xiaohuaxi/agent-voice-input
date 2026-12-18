@@ -12,12 +12,13 @@ from dataclasses import dataclass
 import errno
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import stat
 import subprocess
 import sys
-from typing import Any, Callable, Iterator, Mapping, Union
+from typing import Any, Callable, Collection, Iterator, Mapping, Union
 
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
 
@@ -49,6 +50,28 @@ _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 _SDDL_REVISION_1 = 1
 _ERROR_INSUFFICIENT_BUFFER = 122
 
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
+_FILE_SHARE_DELETE = 0x00000004
+_OPEN_EXISTING = 3
+_ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PATH_NOT_FOUND = 3
+_ERROR_LOCK_VIOLATION = 33
+_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+_LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+_WIN_LOCK_SENTINEL_OFFSET = 0x7FFFFFFF
+_WIN_LOCK_SENTINEL_LENGTH = 1
+_TH32CS_SNAPPROCESS = 0x00000002
+_MAX_PATH = 260
+_OSC2_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_AGY_ALLOWED_WIN_EXES = frozenset(
+    {"agy", "antigravity", "antigravity-cli", "node", "nodejs", "bun", "deno", "python", "pythonw"}
+)
+_WIN_CLI_WRAPPER_EXES = frozenset({"node", "nodejs", "bun", "deno"})
+
 _WIN_REPARSE_LINK_TAGS = frozenset({
     getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
     getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
@@ -66,6 +89,8 @@ class _Win32ProcessApi:
     c_uint32: Any
     byref: Any
     terminate_process: Any = None
+    get_process_times: Any = None
+    c_uint64: Any = None
 
 
 @dataclass(frozen=True)
@@ -106,11 +131,66 @@ class _Win32SecurityApi:
 _WIN32_PROCESS_API: _Win32ProcessApi | None = None
 _WIN32_JOB_API: _Win32JobApi | None = None
 _WIN32_SECURITY_API: _Win32SecurityApi | None = None
+_WIN32_CONSOLE_API: _Win32ConsoleApi | None = None
+_WIN32_SNAPSHOT_API: _Win32SnapshotApi | None = None
+_WIN32_LOCK_PROBE_API: _Win32LockProbeApi | None = None
+
+
+@dataclass(frozen=True)
+class _Win32LockProbeApi:
+    create_file: Any
+    lock_file_ex: Any
+    unlock_file_ex: Any
+    close_handle: Any
+    overlapped_cls: Any
+    byref: Any
+    get_last_error: Any
+    set_last_error: Any
+    invalid_handle_value: int
+
+
+@dataclass(frozen=True)
+class _Win32ConsoleApi:
+    create_file: Any
+    get_console_mode: Any
+    write_console: Any
+    close_handle: Any
+    c_uint32: Any
+    byref: Any
+    invalid_handle_value: int
+
+
+@dataclass(frozen=True)
+class _Win32SnapshotApi:
+    create_toolhelp32_snapshot: Any
+    process32_first: Any
+    process32_next: Any
+    close_handle: Any
+    make_entry: Callable[[], Any]
+    byref: Any
+    invalid_handle_value: int
 
 
 def is_windows() -> bool:
     """Return True when running on native Windows (``os.name == 'nt'``)."""
     return os.name == "nt"
+
+
+def is_wsl_or_posix_host() -> bool:
+    """Return True on POSIX hosts (Linux, WSL2, macOS) and False on native Windows."""
+    return current_posix_uid() is not None
+
+
+def host_platform_tag(env: Mapping[str, str] | None = None) -> str:
+    """Return normalized host platform tag: ``'windows'``, ``'darwin'``, ``'wsl'``, or ``'linux'``."""
+    if is_windows():
+        return "windows"
+    if sys.platform == "darwin":
+        return "darwin"
+    src_env = os.environ if env is None else env
+    if (src_env.get("WSL_DISTRO_NAME") or "").strip() or (src_env.get("WSL_INTEROP") or "").strip():
+        return "wsl"
+    return "linux" if sys.platform.startswith("linux") else sys.platform
 
 
 def supports_local_cli_refiners() -> bool:
@@ -433,6 +513,11 @@ def _load_win32_process_api() -> _Win32ProcessApi:  # pragma: no cover - Windows
     terminate_proc.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     terminate_proc.restype = ctypes.c_int
 
+    p_u64 = ctypes.POINTER(ctypes.c_uint64)
+    get_proc_times = kernel32.GetProcessTimes
+    get_proc_times.argtypes = [ctypes.c_void_p, p_u64, p_u64, p_u64, p_u64]
+    get_proc_times.restype = ctypes.c_int
+
     api = _Win32ProcessApi(
         open_process=open_process,
         get_exit_code_process=get_exit_code,
@@ -443,6 +528,8 @@ def _load_win32_process_api() -> _Win32ProcessApi:  # pragma: no cover - Windows
         c_uint32=ctypes.c_uint32,
         byref=ctypes.byref,
         terminate_process=terminate_proc,
+        get_process_times=get_proc_times,
+        c_uint64=ctypes.c_uint64,
     )
     _WIN32_PROCESS_API = api
     return api
@@ -985,6 +1072,612 @@ def has_open_posix_mode(st: os.stat_result) -> bool:
     return stat.S_ISREG(st.st_mode) and (st.st_mode & 0o077) != 0
 
 
+def _load_win32_console_api() -> _Win32ConsoleApi:  # pragma: no cover - Windows Win32 DLL loader
+    global _WIN32_CONSOLE_API
+    if _WIN32_CONSOLE_API is not None:
+        return _WIN32_CONSOLE_API
+    import ctypes
+
+    c_int, c_u32, c_vp, c_wp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p
+    p_u32 = ctypes.POINTER(c_u32)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def _bind(name: str, argtypes: list[Any], restype: Any) -> Any:
+        fn = getattr(k32, name)
+        fn.argtypes, fn.restype = argtypes, restype
+        return fn
+
+    invalid_h = c_vp(-1).value
+    api = _Win32ConsoleApi(
+        create_file=_bind("CreateFileW", [c_wp, c_u32, c_u32, c_vp, c_u32, c_u32, c_vp], c_vp),
+        get_console_mode=_bind("GetConsoleMode", [c_vp, p_u32], c_int),
+        write_console=_bind("WriteConsoleW", [c_vp, c_wp, c_u32, p_u32, c_vp], c_int),
+        close_handle=_bind("CloseHandle", [c_vp], c_int),
+        c_uint32=c_u32,
+        byref=ctypes.byref,
+        invalid_handle_value=int(invalid_h if invalid_h is not None else -1),
+    )
+    _WIN32_CONSOLE_API = api
+    return api
+
+
+def write_windows_console_osc2(title: str) -> bool:
+    """Write an OSC 2 title directly to ``CONOUT$`` via ``WriteConsoleW`` (never touches stdout)."""
+    if not is_windows():
+        return False
+    clean = _OSC2_CTRL_RE.sub("", title or "")
+    if not clean:
+        return False
+    payload = f"\x1b]2;{clean}\x07"
+    try:
+        api = _load_win32_console_api()
+    except Exception:
+        return False
+    handle = api.create_file(
+        "CONOUT$",
+        _GENERIC_READ | _GENERIC_WRITE,
+        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+        None,
+        _OPEN_EXISTING,
+        0,
+        None,
+    )
+    if not handle or int(handle) in (-1, api.invalid_handle_value):
+        return False
+    try:
+        mode = api.c_uint32(0)
+        if not api.get_console_mode(handle, api.byref(mode)):
+            return False
+        if (int(mode.value) & _ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0:
+            return False
+        utf16_units = len(payload.encode("utf-16-le")) // 2
+        written = api.c_uint32(0)
+        ok = api.write_console(handle, payload, utf16_units, api.byref(written), None)
+        return bool(ok) and int(written.value) == utf16_units
+    except Exception:
+        return False
+    finally:
+        try:
+            api.close_handle(handle)
+        except Exception:  # pragma: no cover - defensive handle close
+            pass
+
+
+def _load_win32_snapshot_api() -> _Win32SnapshotApi:  # pragma: no cover - Windows Win32 DLL loader
+    global _WIN32_SNAPSHOT_API
+    if _WIN32_SNAPSHOT_API is not None:
+        return _WIN32_SNAPSHOT_API
+    import ctypes
+
+    c_int, c_u32, c_vp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p
+    c_long = ctypes.c_long
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", c_u32),
+            ("cntUsage", c_u32),
+            ("th32ProcessID", c_u32),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", c_u32),
+            ("cntThreads", c_u32),
+            ("th32ParentProcessID", c_u32),
+            ("pcPriClassBase", c_long),
+            ("dwFlags", c_u32),
+            ("szExeFile", ctypes.c_wchar * _MAX_PATH),
+        ]
+
+    def _make_entry() -> Any:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        return entry
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def _bind(name: str, argtypes: list[Any], restype: Any) -> Any:
+        fn = getattr(k32, name)
+        fn.argtypes, fn.restype = argtypes, restype
+        return fn
+
+    invalid_h = c_vp(-1).value
+    api = _Win32SnapshotApi(
+        create_toolhelp32_snapshot=_bind("CreateToolhelp32Snapshot", [c_u32, c_u32], c_vp),
+        process32_first=_bind("Process32FirstW", [c_vp, c_vp], c_int),
+        process32_next=_bind("Process32NextW", [c_vp, c_vp], c_int),
+        close_handle=_bind("CloseHandle", [c_vp], c_int),
+        make_entry=_make_entry,
+        byref=ctypes.byref,
+        invalid_handle_value=int(invalid_h if invalid_h is not None else -1),
+    )
+    _WIN32_SNAPSHOT_API = api
+    return api
+
+
+def _snapshot_windows_process_parents() -> dict[int, tuple[int, str]]:
+    """Build lightweight ``{pid: (ppid, exe_name)}`` map via ``CreateToolhelp32Snapshot``."""
+    if not is_windows():
+        return {}
+    try:
+        api = _load_win32_snapshot_api()
+    except Exception:
+        return {}
+    snap = api.create_toolhelp32_snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or int(snap) in (-1, api.invalid_handle_value):
+        return {}
+    table: dict[int, tuple[int, str]] = {}
+    try:
+        entry = api.make_entry()
+        ok = api.process32_first(snap, api.byref(entry))
+        while ok:
+            pid = int(getattr(entry, "th32ProcessID", 0) or 0)
+            ppid = int(getattr(entry, "th32ParentProcessID", 0) or 0)
+            exe = str(getattr(entry, "szExeFile", "") or "").strip()
+            if pid > 0:
+                table[pid] = (ppid, exe)
+            ok = api.process32_next(snap, api.byref(entry))
+    except Exception:
+        return {}
+    finally:
+        try:
+            api.close_handle(snap)
+        except Exception:  # pragma: no cover - defensive handle close
+            pass
+    return table
+
+
+def iter_windows_ancestor_chain(
+    start_pid: int | None = None, *, max_hops: int = 16
+) -> list[tuple[int, str]]:
+    """Walk only the ancestor ``ppid`` chain from ``start_pid`` (bounded by ``max_hops``)."""
+    if not is_windows():
+        return []
+    cur = int(os.getpid() if start_pid is None else start_pid)
+    if cur <= 0:
+        return []
+    table = _snapshot_windows_process_parents()
+    if not table:
+        return []
+    chain: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    limit = max(1, int(max_hops))
+    for _ in range(limit):
+        if cur <= 0 or cur in seen:
+            break
+        seen.add(cur)
+        info = table.get(cur)
+        if info is None:
+            break
+        ppid, exe_name = info
+        chain.append((cur, exe_name))
+        if ppid <= 0 or ppid == cur:
+            break
+        cur = ppid
+    return chain
+
+
+def find_windows_ancestor_cli_pid(
+    allowed_names: Collection[str],
+    *,
+    start_pid: int | None = None,
+    max_hops: int = 16,
+) -> int:
+    """Return nearest ancestor PID matching ``allowed_names`` along ``start_pid``'s parent chain."""
+    if not is_windows():
+        return 0
+    norm_allowed: set[str] = set()
+    for raw in allowed_names:
+        low = (raw or "").strip().lower()
+        if not low:
+            continue
+        norm_allowed.add(low)
+        if low.endswith(".exe"):
+            norm_allowed.add(low[:-4])
+        else:
+            norm_allowed.add(low + ".exe")
+    if not norm_allowed:
+        return 0
+    for pid, exe_name in iter_windows_ancestor_chain(start_pid=start_pid, max_hops=max_hops):
+        base = exe_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        stem = base[:-4] if base.endswith(".exe") else base
+        if base in norm_allowed or stem in norm_allowed:
+            return pid
+    return 0
+
+
+def get_windows_process_creation_time(pid: int) -> int:
+    """Return Win32 FILETIME 100ns creation timestamp (>0) for ``pid``, or ``0`` if unavailable."""
+    if not is_windows() or pid <= 0 or pid > _WIN32_MAX_PID:
+        return 0
+    try:
+        api = _load_win32_process_api()
+    except Exception:
+        return 0
+    if api.get_process_times is None or api.c_uint64 is None:
+        return 0
+    api.set_last_error(0)
+    handle = api.open_process(_PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+    if not handle:
+        return 0
+    try:
+        ct = api.c_uint64(0)
+        et = api.c_uint64(0)
+        kt = api.c_uint64(0)
+        ut = api.c_uint64(0)
+        if not api.get_process_times(
+            handle, api.byref(ct), api.byref(et), api.byref(kt), api.byref(ut)
+        ):
+            return 0
+        val = int(ct.value)
+        return val if val > 0 else 0
+    except Exception:
+        return 0
+    finally:
+        api.close_handle(handle)
+
+
+def _exe_stem_matches_windows_cli(exe_stem: str, expected_cli: str) -> bool:
+    if not exe_stem:
+        return False
+    if expected_cli == "agy":
+        return exe_stem in _AGY_ALLOWED_WIN_EXES
+    if expected_cli == "claude":
+        return exe_stem == "claude" or exe_stem in _WIN_CLI_WRAPPER_EXES
+    if expected_cli == "codex":
+        return (
+            exe_stem == "codex"
+            or exe_stem.startswith(("codex-x86_64-", "codex-aarch64-"))
+            or exe_stem in _WIN_CLI_WRAPPER_EXES
+        )
+    return False
+
+
+def verify_windows_cli_process(
+    pid: int,
+    expected_cli: str,
+    *,
+    expected_created_at: int = 0,
+) -> bool:
+    """Fail-closed Windows PID liveness, mandatory creation-time, and executable identity check."""
+    if (
+        not is_windows()
+        or pid <= 0
+        or expected_created_at <= 0
+        or expected_cli not in ("claude", "codex", "agy")
+    ):
+        return False
+    if probe_pid_liveness(pid) != "alive":
+        return False
+    actual_ct = get_windows_process_creation_time(pid)
+    if actual_ct <= 0 or actual_ct != expected_created_at:
+        return False
+    table = _snapshot_windows_process_parents()
+    if not table:
+        return False
+    info = table.get(int(pid))
+    if info is None:
+        return False
+    exe_base = info[1].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    exe_stem = exe_base[:-4] if exe_base.endswith(".exe") else exe_base
+    return _exe_stem_matches_windows_cli(exe_stem, expected_cli)
+
+
+def _load_win32_lock_probe_api() -> _Win32LockProbeApi:  # pragma: no cover - Windows Win32 DLL loader
+    global _WIN32_LOCK_PROBE_API
+    if _WIN32_LOCK_PROBE_API is not None:
+        return _WIN32_LOCK_PROBE_API
+    import ctypes
+
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        ]
+
+    c_int, c_u32, c_vp, c_wp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p
+    ov_ptr = ctypes.POINTER(_OVERLAPPED)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def _bind(name: str, argtypes: list[Any], restype: Any) -> Any:
+        fn = getattr(k32, name)
+        fn.argtypes, fn.restype = argtypes, restype
+        return fn
+
+    invalid_h = c_vp(-1).value
+    api = _Win32LockProbeApi(
+        create_file=_bind("CreateFileW", [c_wp, c_u32, c_u32, c_vp, c_u32, c_u32, c_vp], c_vp),
+        lock_file_ex=_bind("LockFileEx", [c_vp, c_u32, c_u32, c_u32, c_u32, ov_ptr], c_int),
+        unlock_file_ex=_bind("UnlockFileEx", [c_vp, c_u32, c_u32, c_u32, ov_ptr], c_int),
+        close_handle=_bind("CloseHandle", [c_vp], c_int),
+        overlapped_cls=_OVERLAPPED,
+        byref=ctypes.byref,
+        get_last_error=ctypes.get_last_error,
+        set_last_error=ctypes.set_last_error,
+        invalid_handle_value=int(invalid_h if invalid_h is not None else -1),
+    )
+    _WIN32_LOCK_PROBE_API = api
+    return api
+
+
+def _probe_windows_file_lock_held(path: PathLike) -> str:
+    """Non-blocking probe for an active lock on existing ``path``: ``'held'``, ``'unlocked'``, or ``'error'``."""
+    raw = os.fspath(path)
+    if os.name == "nt":
+        try:
+            api = _load_win32_lock_probe_api()
+        except Exception:
+            return "error"
+        api.set_last_error(0)
+        handle = api.create_file(
+            raw,
+            _GENERIC_READ | _GENERIC_WRITE,
+            _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE,
+            None,
+            _OPEN_EXISTING,
+            0,
+            None,
+        )
+        if not handle or int(handle) in (-1, api.invalid_handle_value):
+            err = int(api.get_last_error())
+            if err in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+                return "unlocked"
+            # Do not treat ERROR_SHARING_VIOLATION (32) as lock evidence: it only reflects
+            # share-mode mismatch rather than an active sentinel byte-range lock.
+            return "error"
+        try:
+            ov = api.overlapped_cls()
+            ov.Offset = _WIN_LOCK_SENTINEL_OFFSET
+            ov.OffsetHigh = 0
+            api.set_last_error(0)
+            ok = api.lock_file_ex(
+                handle,
+                _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                _WIN_LOCK_SENTINEL_LENGTH,
+                0,
+                api.byref(ov),
+            )
+            if ok:
+                try:
+                    api.unlock_file_ex(handle, 0, _WIN_LOCK_SENTINEL_LENGTH, 0, api.byref(ov))
+                except Exception:  # pragma: no cover - defensive unlock
+                    pass
+                return "unlocked"
+            err = int(api.get_last_error())
+            return "held" if err == _ERROR_LOCK_VIOLATION else "error"
+        except Exception:
+            return "error"
+        finally:
+            try:
+                api.close_handle(handle)
+            except Exception:  # pragma: no cover - defensive handle close
+                pass
+
+    try:
+        fl = _zerokit_file_lock.acquire(raw, blocking=False, shared=False)
+    except _zerokit_file_lock.LockBusyError:
+        return "held"
+    except OSError:
+        return "error"
+    try:
+        fl.release()
+    except OSError:  # pragma: no cover - defensive unlock
+        pass
+    return "unlocked"
+
+
+def verify_windows_agy_presence_lock(
+    lock_path: PathLike, *, owner_pid: int = 0, owner_created_at: int = 0
+) -> str:
+    """Fail-closed verification of an ``agy`` presence lock on native Windows.
+
+    Returns ``'valid'``, ``'lock_released'``, ``'owner_unverified'``, or ``'invalid'``.
+    """
+    if not is_windows():
+        return "owner_unverified"
+    raw = os.fspath(lock_path)
+    if not raw or _is_unc_or_device_path_str(raw):
+        return "invalid"
+    try:
+        lst = os.lstat(raw)
+    except FileNotFoundError:
+        return "lock_released"
+    except NotADirectoryError:
+        return "invalid"
+    except OSError:
+        return "owner_unverified"
+    if is_reparse_link(lst) or not stat.S_ISREG(lst.st_mode):
+        return "invalid"
+    if owner_pid <= 0 or owner_created_at <= 0:
+        return "owner_unverified"
+    liveness = probe_pid_liveness(owner_pid)
+    if liveness == "gone":
+        return "lock_released"
+    if liveness != "alive":
+        return "owner_unverified"
+    actual_ct = get_windows_process_creation_time(owner_pid)
+    if actual_ct <= 0:
+        return "owner_unverified"
+    if actual_ct != owner_created_at:
+        return "lock_released"
+    table = _snapshot_windows_process_parents()
+    if not table:
+        return "owner_unverified"
+    info = table.get(int(owner_pid))
+    if info is None:
+        return "lock_released"
+    exe_base = info[1].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    exe_stem = exe_base[:-4] if exe_base.endswith(".exe") else exe_base
+    if not exe_stem or exe_stem not in _AGY_ALLOWED_WIN_EXES:
+        return "lock_released"
+    lock_state = _probe_windows_file_lock_held(raw)
+    if lock_state == "held":
+        return "valid"
+    if lock_state == "unlocked":
+        return "lock_released"
+    return "owner_unverified"
+
+
+def is_posix_system_symlink_root(path_str: str) -> bool:
+    """Return True for macOS/POSIX top-level system symlinks (``/var``, ``/tmp``, ``/etc``) on non-NT hosts."""
+    return os.name != "nt" and path_str in ("/var", "/tmp", "/etc")
+
+
+def validate_local_windows_dir(path_str: str, *, stop_at: Path | None = None) -> str:
+    """Verify ``path_str`` is a local non-UNC, non-reparse directory top-down before calling ``realpath``/``isdir``."""
+    raw = (path_str or "").strip()
+    if not raw or "\x00" in raw or _is_unc_or_device_path_str(raw):
+        return ""
+    if not _is_abs_path_str(raw):
+        return ""
+    target = Path(raw)
+    if ".." in target.parts:
+        return ""
+    chain: list[Path] = []
+    cur = target
+    while len(chain) < 64:
+        chain.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    else:
+        return ""
+    chain.reverse()
+    start_idx = 0
+    if stop_at is not None:
+        stop_key = str(stop_at).replace("\\", "/").rstrip("/").lower()
+        for idx, anc in enumerate(chain):
+            if str(anc).replace("\\", "/").rstrip("/").lower() == stop_key:
+                start_idx = idx
+                break
+    for anc in chain[start_idx:]:
+        anc_str = str(anc)
+        if _is_unc_or_device_path_str(anc_str):
+            return ""
+        if is_posix_system_symlink_root(anc_str):
+            continue
+        try:
+            st = os.lstat(anc)
+        except OSError:
+            return ""
+        if is_reparse_link(st) or not stat.S_ISDIR(st.st_mode):
+            return ""
+    try:
+        real = os.path.realpath(raw)
+    except OSError:
+        return ""
+    if not real or _is_unc_or_device_path_str(real):
+        return ""
+    try:
+        rst = os.lstat(real)
+        if is_reparse_link(rst) or not stat.S_ISDIR(rst.st_mode):
+            return ""
+    except OSError:
+        return ""
+    return real
+
+
+def _query_windows_known_documents_dir() -> str:  # pragma: no cover - Windows Win32 Shell API
+    """Query Win32 ``SHGetKnownFolderPath(FOLDERID_Documents)``, returning ``''`` on failure."""
+    if os.name != "nt":
+        return ""
+    import ctypes
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    # FOLDERID_Documents: {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+    folder_id = _GUID(
+        0xFDD39AD0,
+        0x238F,
+        0x46AF,
+        (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7),
+    )
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    sh_get = shell32.SHGetKnownFolderPath
+    sh_get.argtypes = [ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    sh_get.restype = ctypes.c_long
+    co_free = ole32.CoTaskMemFree
+    co_free.argtypes = [ctypes.c_void_p]
+    co_free.restype = None
+
+    psz_path = ctypes.c_void_p(0)
+    try:
+        hr = int(sh_get(ctypes.byref(folder_id), 0, None, ctypes.byref(psz_path)))
+        if hr != 0 or not psz_path.value:
+            return ""
+        return str(ctypes.wstring_at(psz_path.value)).strip()
+    except Exception:
+        return ""
+    finally:
+        if psz_path.value:
+            try:
+                co_free(psz_path.value)
+            except Exception:
+                pass
+
+
+_WIN_DOCS_ISOLATION_ENV_KEYS: tuple[str, ...] = (
+    "USERPROFILE",
+    "HOME",
+    "OneDrive",
+    "OneDriveCommercial",
+    "OneDriveConsumer",
+)
+
+
+def _env_matches_host_for_windows_docs(env: Mapping[str, str] | None) -> bool:
+    """Return True when ``env`` is host environment (or a copy without sandbox overrides on user/OneDrive keys)."""
+    if env is None or env is os.environ:
+        return True
+    if not env:
+        return False
+    for key in _WIN_DOCS_ISOLATION_ENV_KEYS:
+        if _env_get_ci(env, key) != _env_get_ci(os.environ, key):
+            return False
+    return True
+
+
+def windows_documents_dir(
+    home: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    home_explicit: bool = False,
+) -> Path:
+    """Resolve Windows user Documents directory (Known Folder API, OneDrive redirection, and test isolation)."""
+    if is_windows() and not home_explicit and _env_matches_host_for_windows_docs(env):
+        known = _query_windows_known_documents_dir()
+        if known and validate_local_windows_dir(known):
+            return Path(known)
+    src_env = None if (home_explicit and env is None) else (os.environ if env is None else env)
+    if src_env is not None:
+        for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+            od_raw = _env_get_ci(src_env, key)
+            if not od_raw or _is_unc_or_device_path_str(od_raw) or not _is_abs_path_str(od_raw):
+                continue
+            od_docs = Path(od_raw) / "Documents"
+            if validate_local_windows_dir(str(od_docs)):
+                has_ps = any(
+                    bool(validate_local_windows_dir(str(od_docs / sub), stop_at=od_docs))
+                    and (od_docs / sub).is_dir()
+                    for sub in ("PowerShell", "WindowsPowerShell")
+                )
+                home_docs = home / "Documents"
+                if has_ps or not (
+                    bool(validate_local_windows_dir(str(home_docs))) and home_docs.is_dir()
+                ):
+                    return od_docs
+    return home / "Documents"
+
+
 def stop_ipc_failed_grace_wait_sec(graceful_timeout_sec: float) -> float:
     """Return Phase-1 grace wait after failed stop IPC (0 on POSIX; full graceful timeout on Windows before TerminateProcess)."""
     if not is_windows():
@@ -1118,12 +1811,16 @@ __all__ = [
     "default_runtime_dir",
     "detached_daemon_popen_kwargs",
     "fchmod_private",
+    "find_windows_ancestor_cli_pid",
     "harden_private_acl",
     "has_open_posix_mode",
     "hidden_subprocess_kwargs",
+    "host_platform_tag",
     "is_owned_by_current_user",
     "is_reparse_link",
     "is_windows",
+    "is_wsl_or_posix_host",
+    "iter_windows_ancestor_chain",
     "mkdir_private",
     "pid_is_alive",
     "probe_pid_liveness",
@@ -1137,4 +1834,7 @@ __all__ = [
     "termination_signal_label",
     "try_read_native_process_cmdline",
     "verify_private_dir",
+    "verify_windows_agy_presence_lock",
+    "windows_documents_dir",
+    "write_windows_console_osc2",
 ]

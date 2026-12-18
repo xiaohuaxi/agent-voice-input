@@ -46,8 +46,53 @@ _HOST_TAG_RE = re.compile(r"\[@([A-Za-z0-9_][A-Za-z0-9._-]{0,63})\](?=$|[^0-9A-Z
 _RAW_BRACKET_AT_RE = re.compile(r"\[@([^\]]{1,128})\]")
 _SSH_IDE_HOST_RE = re.compile(r"\[\s*SSH\s*:\s*([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\s*\]", re.IGNORECASE)
 _TAB_PREFIX_RE = re.compile(r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+")
-_TERM_DIM_TAIL_RE = re.compile(r"\s*(?:[—–-]|\s)\s*\d+\s*[×x]\s*\d+\s*$")
+_ELEVATION_PREFIX_RE = re.compile(r"^(?:Administrator:\s+|管理员:\s*)", re.IGNORECASE)
+_WIN_SHELL_TAG_PREFIX_RE = re.compile(r"^(?:(?:PS|pwsh|powershell|cmd)\s*(?:[·|]\s*|\s+))", re.IGNORECASE)
+_EXPLICIT_WIN_SHELL_PROMPT_RE = re.compile(
+    r"^(?:(?:pwsh|powershell|cmd)\s*[·|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
+    re.IGNORECASE,
+)
+_TERM_DIM_TAIL_RE = re.compile(r"(?:\s*[—–]\s*|\s+-\s+|\s+)\d+\s*[×x]\s*\d+\s*$")
 _TRAILING_TAGS_RE = re.compile(r"(?:\s*\[(?:#|§|@|(?:agy|gemini|claude|codex):)[^\]]*\])+\s*$", re.IGNORECASE)
+
+
+def strip_window_title_prefixes(window_title: str) -> str:
+    """Strip leading tab counters (e.g. ``[1/2]``) and Windows elevation prefixes (``Administrator:``, ``管理员:``)."""
+    cur = (window_title or "").strip()
+    while cur:
+        nxt = _TAB_PREFIX_RE.sub("", cur).strip()
+        nxt = _ELEVATION_PREFIX_RE.sub("", nxt).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def is_explicit_windows_shell_title(window_title: str) -> bool:
+    """Return True for managed/native Windows shell prompt titles (e.g. ``pwsh | ...``, ``PS C:\\...``)."""
+    body = strip_window_title_prefixes(window_title)
+    return bool(body and _EXPLICIT_WIN_SHELL_PROMPT_RE.match(body))
+
+
+def _starts_with_unc_or_device_prefix(raw: str) -> bool:
+    s = (raw or "").strip()
+    return (
+        len(s) >= 3
+        and s[0] in ("/", "\\")
+        and s[1] in ("/", "\\")
+        and not s[2].isspace()
+    )
+
+
+def is_windows_unc_title(window_title: str) -> bool:
+    """Return True when a window title (with optional tab/elevation/shell prefixes) points to a UNC/device path."""
+    body = strip_window_title_prefixes(window_title)
+    if not body:
+        return False
+    if _starts_with_unc_or_device_prefix(body):
+        return True
+    rest = _WIN_SHELL_TAG_PREFIX_RE.sub("", body, count=1).strip()
+    return bool(rest and rest != body and _starts_with_unc_or_device_prefix(rest))
 
 # Standard prompt: `user@host: ~/path` or `user@host:/srv/app`
 _USER_HOST_COLON_RE = re.compile(
@@ -65,7 +110,7 @@ _PUTTY_STYLE_TITLE_RE = re.compile(
 )
 # Explicit ssh command in title: `ssh devbox`, `ssh -p 2222 user@devbox`, `et user@devbox`, `C:\Program Files\OpenSSH\ssh.exe user@devbox`
 _SSH_CMD_TITLE_RE = re.compile(
-    r'^(?:Administrator:\s+)?(?P<q>")?(?P<prefix>(?=[A-Za-z]:[/\\])[A-Za-z]:[/\\](?:[^/\\:*?"<>|\r\n]+[/\\])*|/?(?:[^\s/\\"]+[/\\])*)'
+    r'^(?:Administrator:\s+|管理员:\s*)?(?P<q>")?(?P<prefix>(?=[A-Za-z]:[/\\])[A-Za-z]:[/\\](?:[^/\\:*?"<>|\r\n]+[/\\])*|/?(?:[^\s/\\"]+[/\\])*)'
     r'(?P<bin>ssh(?:\.exe)?|autossh|mosh(?:-client)?|slogin|et)(?(q)")(?P<rest>(?:\s+.*)?)$',
     re.IGNORECASE,
 )
@@ -366,14 +411,14 @@ def _parse_title_remote_hints(
     if not raw:
         return False, "", ""
 
-    body = _TAB_PREFIX_RE.sub("", raw).strip()
+    body = strip_window_title_prefixes(raw)
     # Unwrap quoted tmux set-titles format e.g. `0:0.0 "dev@devbox: ~/repo"`
     if '"' in body and body.endswith('"'):
         qpos = body.find('"')
         if 0 <= qpos < len(body) - 2:
             inner = body[qpos + 1 : -1].strip()
             if inner:
-                body = inner
+                body = strip_window_title_prefixes(inner)
 
     body_no_tags = _TERM_DIM_TAIL_RE.sub("", _TRAILING_TAGS_RE.sub("", body)).strip()
 
@@ -425,19 +470,47 @@ def _parse_title_remote_hints(
     return False, "", ""
 
 
-def extract_local_prompt_cwd(window_title: str, local_hostnames: Collection[str]) -> str | None:
+_WIN_SHELL_DRIVE_TITLE_RE = re.compile(
+    r"^(?:PS\s+)?(?P<cwd>[A-Za-z]:[/\\][^\x00-\x1f\x7f-\x9f]*?)(?:\s*>+)?$",
+    re.IGNORECASE,
+)
+_WIN_SHELL_PREFIXED_CWD_RE = re.compile(
+    r"^(?:pwsh|powershell|cmd)\s*[·|]\s*"
+    r"(?P<cwd>(?:~(?:[/\\][^\x00-\x1f\x7f-\x9f]*)?|[A-Za-z]:[/\\][^\x00-\x1f\x7f-\x9f]*?))(?:\s*>+)?$",
+    re.IGNORECASE,
+)
+
+
+def extract_local_prompt_cwd(
+    window_title: str,
+    local_hostnames: Collection[str],
+    *,
+    allow_windows_shell: bool = False,
+) -> str | None:
     """When ``window_title`` is an explicit local shell prompt (e.g. ``dev@MyPC: ~``), return its path."""
     raw = (window_title or "").strip()
     if not raw:
         return None
-    body = _TERM_DIM_TAIL_RE.sub(
-        "", _TRAILING_TAGS_RE.sub("", _TAB_PREFIX_RE.sub("", raw).strip())
-    ).strip()
+    prefixed = strip_window_title_prefixes(raw)
+    body = _TERM_DIM_TAIL_RE.sub("", _TRAILING_TAGS_RE.sub("", prefixed)).strip()
     m_uh = _USER_HOST_COLON_RE.match(body)
     if m_uh:
         h_low = m_uh.group("host").strip().lower().rstrip(".")
         if h_low in local_hostnames:
             return _clean_extracted_cwd(m_uh.group("cwd"))
+    if allow_windows_shell:
+        m_win = _WIN_SHELL_PREFIXED_CWD_RE.match(prefixed) or _WIN_SHELL_DRIVE_TITLE_RE.match(prefixed)
+        if m_win:
+            cand = (m_win.group("cwd") or "").strip()
+            if (
+                cand
+                and not cand.startswith(("\\\\", "//", "/\\", "\\/"))
+                and "\u2026" not in cand
+                and ".../" not in cand
+                and "...\\" not in cand
+                and not cand.startswith("...")
+            ):
+                return cand
     return None
 
 
@@ -468,10 +541,21 @@ def detect_remote_foreground(
 
     eff_title = (pane_title_override or window_title or "").strip()
 
-    # 2. Explicit [@host_tag] in title (or pane_title)
-    host_tag, tag_ambig, tag_malformed = parse_window_host_tag(eff_title)
-    if not host_tag and not tag_ambig and not tag_malformed and pane_title_override and window_title:
-        host_tag, tag_ambig, tag_malformed = parse_window_host_tag(window_title)
+    # 2. Explicit [@host_tag] in title (or pane_title) — skip for explicit local Windows shell prompt titles
+    #    so directory names like `pwsh | C:/work/[@prodbox]` cannot masquerade as SSH host tags.
+    if is_explicit_windows_shell_title(eff_title):
+        host_tag, tag_ambig, tag_malformed = "", False, False
+    else:
+        host_tag, tag_ambig, tag_malformed = parse_window_host_tag(eff_title)
+        if (
+            not host_tag
+            and not tag_ambig
+            and not tag_malformed
+            and pane_title_override
+            and window_title
+            and not is_explicit_windows_shell_title(window_title)
+        ):
+            host_tag, tag_ambig, tag_malformed = parse_window_host_tag(window_title)
 
     if tag_malformed or tag_ambig:
         return RemoteForegroundInfo(

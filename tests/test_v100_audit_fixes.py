@@ -422,6 +422,14 @@ class TestV100AuditFixes(unittest.TestCase):
             ("term [#12345]", ""),
             ("term [\u00a7a1b2c3]tail", ""),
             ("term [@12345678-1234-1234-1234-1234567890ab]", ""),
+            ("pwsh | C:/work/[#12345678]", ""),
+            ("[1/2] Administrator: pwsh | C:/work/[#12345678]", ""),
+            ("管理员: powershell | C:/work/[claude:#12345678]", ""),
+            ("cmd | C:/work/12345678-1234-1234-1234-1234567890ab", ""),
+            (r"PS C:\work\[#12345678]", ""),
+            ("PS C:/work/[#12345678]", ""),
+            (r"C:\work\[#12345678]", ""),
+            ("C:/work/[#12345678]", ""),
         ]
         for title, expected in cases:
             hint = parse_window_title_hint(title)

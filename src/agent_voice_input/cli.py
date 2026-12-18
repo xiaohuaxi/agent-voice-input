@@ -308,7 +308,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--cli",
         action="append",
         default=None,
-        help="Target CLI(s): all, or claude/codex/agy (comma-separated or repeatable; default: all)",
+        help="Target CLI(s): all, or claude/codex/agy/powershell (comma-separated or repeatable; default: all)",
     )
     p_int.add_argument(
         "--uninstall",
