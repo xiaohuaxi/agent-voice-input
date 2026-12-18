@@ -9,12 +9,12 @@ A lightweight local background service (not an IME) for **macOS**, **Windows (WS
 
 ![agent-voice-input example: turns rambling speech like "In oath pie, change login timeout—wait no, refresh token expiry to 7 days and add unit tests" into a clean prompt referencing auth.py and refresh_token using live repo context, with Stage 2 AI refinement reusing ChatGPT (OpenAI OAuth / codex-cli) or Antigravity (agy) subscriptions at zero extra refiner API cost](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-en.png)
 
-- **Grounded in live sessions & repos**: Injects active dialogue, `git status`, and workspace filenames from **Codex**, **Antigravity (`agy`)**, and **Claude Code** (CLI + macOS desktop apps), with repo-aware cold start and zero-install remote SSH awareness so paths and symbols land accurately.
-- **Separate ASR & refinement—reuse your ChatGPT or Antigravity (`agy`) subscription**: Stage 1 speech recognition needs only a low-cost ASR key (e.g., Alibaba DashScope / Bailian, DeepSeek, or OpenRouter). Stage 2 AI refinement reuses your **ChatGPT** subscription via official Sign in with ChatGPT (`agent-voice-input auth login`) or your local **Antigravity (`agy`)** subscription at zero extra refiner API cost—or runs both stages on one API key with stable long-session context reuse.
-- **Rambling speech in, reviewable prompt out**: Pause, backtrack mid-sentence, or mix Chinese and English identifiers; speech is rewritten into clear written instructions and pasted back for review—**never auto-sent**.
-- **Pause-to-think VAD silence trimming**: Built-in pure-stdlib VAD trims dead air and compresses long thinking pauses before ASR (default up to 10 min, configurable or unlimited), cutting latency and billed audio duration.
-- **Evolving personal & project hotword glossary**: Pin domain terms and mishearing aliases in `personal.txt`, and optionally let your coding agent review past records to keep terminology sharp across ASR and refinement.
-- **Local capture, zero-install SSH, zero telemetry**: Audio capture, silence trimming, and context selection run locally and connect straight to your chosen model/subscription provider—no author servers, zero telemetry, no remote mic forwarding over SSH (remote hosts need only Python `>= 3.10`), and no third-party Python runtime dependencies.
+- **Live session, repo & zero-install SSH context**: Injects active dialogue, `git status`, and workspace filenames across **Codex**, **Antigravity (`agy`)**, **Claude Code**, IDEs, and remote SSH hosts (Python `>= 3.10` only).
+- **Split ASR & refinement—reuse ChatGPT / AGY**: Pair one low-cost Stage 1 ASR key (OpenRouter, DashScope, DeepSeek) with your **ChatGPT** (official OAuth) or **Antigravity (`agy`)** subscription at zero extra refiner API cost, or run both stages on one key.
+- **Rambling speech in, reviewable prompt out**: Rewrites mid-sentence corrections and mixed CN/EN identifiers into clean instructions and pastes them back for review—**never auto-sent**.
+- **Pause-to-think VAD trimming**: Pure-stdlib VAD trims dead air and long pauses before ASR (default up to 10 min, configurable or unlimited), cutting latency and billed audio.
+- **Evolving hotword glossary**: Pin project terms and mishearing aliases in `personal.txt` across both stages, with optional coding-agent maintenance.
+- **Pure local, zero telemetry, zero third-party deps**: Capture, VAD, and context routing run locally straight to your chosen providers—no author servers, no SSH mic forwarding, and pure Python stdlib runtime.
 
 ## Demo
 
@@ -23,6 +23,8 @@ Real terminal recording in **Antigravity (`agy`)** (26s, turn sound on): a natur
 https://github.com/user-attachments/assets/7c8babf8-1fb3-45bb-a4ff-4ddf4980a36b
 
 ## Quick Start
+
+> **Using Claude Desktop `Quick Write` too?** Quick Write defaults to **Right Command** (macOS) / **Right Ctrl** (Windows), matching our defaults on MacBook (`RCommand`) and WSL 2 (`RControl`). To run both side by side with zero conflict, change the hotkey in either tool—or set `scope = "coding"` under `[hotkey]` in `~/.agent-voice-input/config.toml` so `agent-voice-input` triggers only in terminals and code editors / IDEs.
 
 ### Option A: Let Your Coding Agent Set It Up (Recommended)
 
@@ -90,6 +92,16 @@ agent-voice-input doctor --ping && agent-voice-input start
 Full **13 built-in providers** (plus `off`), `auto` routing priority, prefix caching, and `config.toml` recipes: [Providers & Models Guide](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.md).
 
 ## Why Not Built-In Voice, or a Free IME + Agent Hook?
+
+Boundary comparison across common coding voice workflows *(verified 2026-12)*:
+
+| Capability | Claude Quick Write | Claude Code `/voice` | `agent-voice-input` |
+| :--- | :--- | :--- | :--- |
+| **Terminals & Remote SSH** | Blocks all terminals; multiline in code editors falls back to a copy button ([Claude Help](https://support.claude.com/en/articles/18981055-use-quick-write-in-claude-desktop)) | Works in local Claude Code CLI; no SSH support and does not cover other terminals or agents | Covers Ghostty, `tmux`, iTerm2, WSL 2, remote SSH hosts, and multiple coding agents |
+| **Dictation Length** | Auto-stops at 2 minutes per recording | Single-turn dictation | Built-in VAD silence trimming; default up to 10 minutes (configurable or unlimited) |
+| **Coding Context** | App type and optional current window / selected text | Leans toward verbatim transcription | Injects active session dialogue, `git status`, and workspace filenames; rewrites mid-sentence corrections |
+| **Custom Vocabulary** | Manual static list; up to 30 terms sent per request | No cross-tool shared glossary | Dynamic project & personal glossary (2,000-entry local cap; up to 1,000 `keyterms` on OpenRouter `MAI-Transcribe-2.5`, 150 on DashScope), maintainable with your agent |
+| **Review Before Send** | Pastes into the input box for manual review | Inserts into the local CLI prompt for review | Pastes back uniformly across terminals, IDEs, and SSH for manual review—never auto-presses Enter |
 
 **Built-in agent voice (as of late 2026)**: **Claude Code**, **Codex**, and **Antigravity** ship built-in voice for single-tool input, but dictation leans toward verbatim transcription or word-level hints rather than rewriting mid-sentence self-corrections against live repo context—with separate shortcuts, no shared glossary, and mic isolation over SSH or WSL 2.
 

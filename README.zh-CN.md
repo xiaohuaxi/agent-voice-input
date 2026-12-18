@@ -9,12 +9,12 @@
 
 ![agent-voice-input 口语精修示例：结合活跃仓库上下文将“把那个奥斯点派里的登录超时……不对，是 refresh token 的过期时间改成七天，顺便补个单测”整理成准确指向 auth.py 与 refresh_token 的书面指令；二阶段精修可复用 ChatGPT（官方 OpenAI OAuth / codex-cli）或 Antigravity (agy) 订阅免额外精修 API 费](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-zh.png)
 
-- **听懂实时对话与代码库**：自动注入 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI + macOS 桌面端）的活跃会话、`git status` 与工作区文件名，配合仓库冷启动与零安装远端 SSH 感知，让文件路径与代码符号准确落字。
-- **语音识别与精修分离——复用 ChatGPT / Antigravity (`agy`) 订阅**：一阶段语音识别只需低成本 ASR Key（如百炼、DeepSeek、OpenRouter）；二阶段 AI 精修可通过官方 Sign in with ChatGPT（`agent-voice-input auth login`）复用 **ChatGPT** 订阅，或复用本机 **Antigravity (`agy`)** 订阅额度，免额外精修 API 费；也可仅凭 1 把 API Key 配合长会话稳定上下文复用跑通全程。
-- **口语碎碎念直出清晰指令，永不自动回车**：支持停顿、中途改口与中英混杂，自动整理成结构清晰的书面指令填回输入框，由你核对后再发送。
-- **边想边说，内置 VAD 自动裁静音**：送识别前由纯标准库 VAD 裁掉头尾空白并压缩中间思考长停顿（单次默认最长 10 分钟，可调或设不限），降低识别延迟与计费时长。
-- **持续演进的个人与项目热词库**：在 `personal.txt` 中固定项目专词与误听别名，还可让 Coding Agent 定期复盘历史记录，让识别与精修越用越准。
-- **本机采集处理、零安装 SSH、零遥测**：在本机完成录音、静音裁剪与上下文选取，再直连你选择的模型或订阅渠道（无作者中转服务器、零遥测）；使用远端 SSH 无需转发麦克风（远端仅需 Python `>= 3.10`）；无第三方 Python 运行时依赖。
+- **活会话、仓库与零安装 SSH 上下文**：自动注入 **Codex**、**Antigravity (`agy`)**、**Claude Code**、IDE 及远端 SSH（仅需 Python `>= 3.10`）的活跃对话、`git status` 与工作区文件名，代码符号准确落字。
+- **识别与精修分离，复用 ChatGPT / AGY 订阅**：一阶段仅需低成本 ASR Key（OpenRouter、百炼、DeepSeek），二阶段复用 **ChatGPT**（官方 OAuth）或 **Antigravity (`agy`)** 订阅免额外精修 API 费，也可单 Key 通跑两阶段。
+- **口误改口直出清晰指令，永不自动回车**：支持停顿、中途改口与中英混排，精修后填回输入框由你人工核对再发送。
+- **边想边说，内置 VAD 裁静音**：纯标准库 VAD 预裁空白与长停顿，默认最长 10 分钟不断流（可调或不限），兼降延迟与计费时长。
+- **项目与个人热词库，支持 Agent 维护**：在 `personal.txt` 中维护专词与误听别名贯通两阶段，可由 Coding Agent 定期复盘迭代。
+- **纯本地、零遥测、零三方依赖**：录音、裁静音与上下文路由均在本机直连所选渠道，无作者服务器、免 SSH 麦克风转发，纯 Python 标准库运行。
 
 ## 演示
 
@@ -23,6 +23,8 @@
 https://github.com/user-attachments/assets/418410b4-9dca-494e-af5a-5e695e78fe42
 
 ## 快速上手
+
+> **同时开着 Claude Desktop `Quick Write`？** Quick Write 默认快捷键为 macOS **右 Command** / Windows **右 Ctrl**，与本工具 MacBook（`RCommand`）和 WSL 2（`RControl`）默认键一致。改掉任意一方快捷键，或在 `~/.agent-voice-input/config.toml` 的 `[hotkey]` 下设置 `scope = "coding"`（仅在终端和代码编辑器 / IDE 生效），即可并行分工、零冲突。
 
 ### 方式 A：让 Coding Agent 帮你装好配好（推荐）
 
@@ -97,6 +99,16 @@ agent-voice-input doctor --ping && agent-voice-input start
 完整 **13 个内置渠道**（另支持 `off`）、`auto` 选路规则、前缀缓存与配置配方见[模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md)。
 
 ## 为什么不止于内置语音，或免费输入法 + Agent Hook？
+
+常见编码语音方案的边界对照 *（核验于 2026-12）*：
+
+| 维度 | Claude Quick Write | Claude Code `/voice` | `agent-voice-input` |
+| :--- | :--- | :--- | :--- |
+| **终端与远端 SSH** | 禁用所有终端；代码编辑器多行文本退化为复制按钮（[Claude Help](https://support.claude.com/en/articles/18981055-use-quick-write-in-claude-desktop)） | 支持本地 Claude Code CLI，不支持 SSH，不覆盖其他终端或 Agent | 覆盖 Ghostty、`tmux`、iTerm2、WSL 2、远端 SSH 与多款 Coding Agent |
+| **单次听写时长** | 单次满 2 分钟自动停止 | 单轮口述 | 内置 VAD 静音裁剪，默认最长 10 分钟（可配置或不限） |
+| **编码上下文** | 仅应用类型及可选当前窗口 / 选中文本 | 偏直译转写 | 注入活跃会话对话、`git status` 与工作区文件名，自动重写中途改口 |
+| **自定义词库** | 手动静态词表，单次请求最多发 30 词 | 无跨工具共享词库 | 动态项目与个人热词表（本地上限 2,000 条；OpenRouter `MAI-Transcribe-2.5` 单次最高 1,000 `keyterms`，百炼 150 词），支持 Agent 协助持续维护 |
+| **发送前核对** | 粘贴回输入框等待人工确认 | 填入本地 CLI 输入框待确认 | 跨终端、IDE 与 SSH 统一粘贴回输入框待人工确认，绝不自动按回车 |
 
 **各家内置语音（截至 2026 年底）**：**Claude Code**、**Codex** 与 **Antigravity** 都内置了单工具语音，但听写偏重逐字转写或词级提示，较少结合活跃会话与仓库上下文把中途改口重写成结构化指令；快捷键、中文能力与账号限制各自割裂，且在远端 SSH 或 WSL 2 下仍面临麦克风隔离。
 
