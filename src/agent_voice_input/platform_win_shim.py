@@ -175,6 +175,7 @@ def probe_win_shim_host(
     resolve_ps_exe: Callable[[Mapping[str, str] | None], str | None],
     to_host_path: Callable[[str | Path], str],
     env: Mapping[str, str] | None = None,
+    cache_dir: Path | str | None = None,
     announce_slow: bool = False,
     slow_notice_sec: float = WIN_SLOW_START_NOTICE_SEC,
     slow_notice_msg: str = WIN_COLD_START_PROGRESS_MSG,
@@ -211,6 +212,8 @@ def probe_win_shim_host(
             "-Mode",
             "probe",
         ]
+        if cache_dir is not None and str(cache_dir).strip():
+            cmd.extend(["-CacheDir", _format_win_shim_cache_dir(cache_dir, to_host_path)])
         run_kw: dict[str, Any] = dict(extra_run_kwargs) if extra_run_kwargs else {}
         p = subprocess_run(
             cmd,
@@ -263,10 +266,16 @@ def build_win_shim_key_test_cmd(
     ps_exe: str,
     script_host_path: str,
     seconds: int = 10,
+    validated_hotkey: str | None = None,
+    cache_dir_host_path: str | None = None,
 ) -> list[str]:
     """Build ``win_shim.ps1 -Mode key-test`` command line for WSL2 or native Windows."""
-    hk = validate_hotkey_for_platform(cfg.hotkey.key, hotkey_platform)
-    return [
+    hk = (
+        validated_hotkey
+        if validated_hotkey is not None
+        else validate_hotkey_for_platform(cfg.hotkey.key, hotkey_platform)
+    )
+    cmd = [
         *build_win_shim_ps_prefix(ps_exe, script_host_path, non_interactive=False),
         "-Mode",
         "key-test",
@@ -285,6 +294,9 @@ def build_win_shim_key_test_cmd(
         "-Seconds",
         str(max(1, seconds)),
     ]
+    if cache_dir_host_path and cache_dir_host_path.strip():
+        cmd.extend(["-CacheDir", cache_dir_host_path.strip()])
+    return cmd
 
 
 def run_win_shim_key_test(
@@ -296,22 +308,29 @@ def run_win_shim_key_test(
     missing_ps_error: str,
     seconds: int = 10,
     env: Mapping[str, str] | None = None,
+    cache_dir: Path | str | None = None,
     script_path: Path = SHIM_SCRIPT,
     stream_fn: Callable[..., int] = stream_key_test_proc,
     extra_popen_kwargs: Mapping[str, Any] | None = None,
 ) -> int:
     """Validate hotkey and stream ``win_shim.ps1 -Mode key-test`` output."""
     hk = validate_hotkey_for_platform(cfg.hotkey.key, hotkey_platform)
-    del hk
     ps_exe = resolve_ps_exe(env)
     if not ps_exe:
         raise RuntimeError(missing_ps_error)
+    cache_dir_host = (
+        _format_win_shim_cache_dir(cache_dir, to_host_path)
+        if cache_dir is not None and str(cache_dir).strip()
+        else None
+    )
     cmd = build_win_shim_key_test_cmd(
         cfg,
         hotkey_platform=hotkey_platform,
         ps_exe=ps_exe,
         script_host_path=to_host_path(script_path),
         seconds=seconds,
+        validated_hotkey=hk,
+        cache_dir_host_path=cache_dir_host,
     )
     if extra_popen_kwargs:
         return stream_fn(cmd, env=env, extra_popen_kwargs=extra_popen_kwargs)
@@ -403,6 +422,9 @@ class WinShimPlatformBase(JsonlShimMixin):
     def _standalone_clock(self) -> Callable[[], float]:
         return time.monotonic
 
+    def _standalone_cache_dir(self) -> Path | str | None:
+        return None
+
     def _resolve_shim_launch_prefix(self) -> list[str]:
         ps_exe = self._resolve_powershell_exe()
         if not ps_exe:
@@ -422,6 +444,15 @@ class WinShimPlatformBase(JsonlShimMixin):
             if rem_path <= 0.0:
                 return ForegroundWindow(origin_drifted=True)
             win_shim_path = self._to_host_path(SHIM_SCRIPT, timeout=rem_path)
+            cache_dir = self._standalone_cache_dir()
+            cache_dir_host = (
+                _format_win_shim_cache_dir(
+                    cache_dir,
+                    lambda p: self._to_host_path(p, timeout=max(0.01, probe_deadline - clock())),
+                )
+                if cache_dir is not None and str(cache_dir).strip()
+                else ""
+            )
             rem_ps = probe_deadline - clock()
             if rem_ps <= 0.0:
                 return ForegroundWindow(origin_drifted=True)
@@ -430,6 +461,8 @@ class WinShimPlatformBase(JsonlShimMixin):
                 "-Mode",
                 "probe",
             ]
+            if cache_dir_host:
+                cmd.extend(["-CacheDir", cache_dir_host])
             p = self._standalone_subprocess_run()(
                 cmd,
                 stdin=subprocess.DEVNULL,

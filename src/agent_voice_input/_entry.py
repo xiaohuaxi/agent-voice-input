@@ -69,9 +69,12 @@ def _env_file_overrides_runtime_dir(env_path):
 
 
 def _resolve_fast_runtime_dir(env):
-    """Resolve default runtime_dir matching ``config.get_runtime_dir(env, create=False)``."""
+    """Resolve default POSIX runtime_dir matching ``config.get_runtime_dir(env, create=False)``."""
     import os
 
+    if os.name == "nt":
+        # Windows does not use Unix control.sock fast-path IPC; keep consistent with _try_fast_control_command.
+        return None
     if (env.get("AGENT_VOICE_INPUT_CONFIG") or "").strip():
         return None
     if (env.get("AGENT_VOICE_INPUT_HOME") or "").strip():
@@ -88,16 +91,6 @@ def _resolve_fast_runtime_dir(env):
         if not os.path.isabs(rt_dir):
             return None
         return rt_dir
-
-    if os.name == "nt":
-        local_app = (env.get("LOCALAPPDATA") or "").strip()
-        if local_app and os.path.isabs(local_app):
-            app_home = os.path.join(local_app, "agent-voice-input")
-        else:
-            app_home = os.path.join(_expand_home_fast("~", env), ".agent-voice-input")
-        if _env_file_overrides_runtime_dir(os.path.join(app_home, ".env")):
-            return None
-        return os.path.join(app_home, "runtime")
 
     default_env_path = os.path.join(_expand_home_fast("~", env), ".agent-voice-input", ".env")
     if _env_file_overrides_runtime_dir(default_env_path):

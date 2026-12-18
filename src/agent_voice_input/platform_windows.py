@@ -325,6 +325,7 @@ def probe_windows_host(
         resolve_ps_exe=resolve_windows_powershell_exe,
         to_host_path=to_native_windows_path,
         env=raw_env,
+        cache_dir=resolve_win_shim_cache_dir(raw_env),
         announce_slow=announce_slow,
         slow_notice_sec=WIN_SLOW_START_NOTICE_SEC,
         slow_notice_msg=WIN_COLD_START_PROGRESS_MSG,
@@ -357,6 +358,7 @@ def run_windows_key_test(
         missing_ps_error=_MISSING_PS_ERR,
         seconds=seconds,
         env=env,
+        cache_dir=resolve_win_shim_cache_dir(env),
         script_path=SHIM_SCRIPT,
         stream_fn=stream_key_test_proc,
         extra_popen_kwargs=_os_compat.hidden_subprocess_kwargs(),
@@ -391,6 +393,9 @@ class WindowsPlatform(WinShimPlatformBase):
 
     def _standalone_subprocess_kwargs(self) -> dict[str, Any]:
         return _os_compat.hidden_subprocess_kwargs()
+
+    def _standalone_cache_dir(self) -> Path | str | None:
+        return resolve_win_shim_cache_dir(self.env)
 
     def _build_shim_cmd(self, *, stop_evt: threading.Event | None = None) -> list[str]:
         cmd = super()._build_shim_cmd(stop_evt=stop_evt)

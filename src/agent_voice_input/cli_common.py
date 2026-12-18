@@ -75,7 +75,10 @@ def _format_agy_opt_in_tip(
         return None
     if bool(ref_info.get("bypassed")):
         return None
-    from .config import find_agy_bin
+    from .config import find_agy_bin, supports_local_cli_refiners
+
+    if not supports_local_cli_refiners():
+        return None
 
     resolved = str(ref_info.get("provider") or "").strip().lower()
     if resolved == "codex-cli":
@@ -608,11 +611,18 @@ def _format_pipeline_rows(
                 r_notes.append(f"auto -> {r_prov}")
             if ref.get("ready") is False:
                 if r_prov == "agy":
-                    r_notes.append("agy CLI not found")
+                    from .config import supports_local_cli_refiners
+
+                    if not supports_local_cli_refiners():
+                        r_notes.append("not yet supported on native Windows (planned for M3)")
+                    else:
+                        r_notes.append("agy CLI not found")
                 elif r_prov == "codex-cli":
                     status_cat = str(ref.get("status_category") or "").strip().lower()
                     c_st = str(ref.get("codex_cli_state") or "").strip().lower()
-                    if status_cat == "usage_limit":
+                    if c_st == "unsupported_platform":
+                        r_notes.append("not yet supported on native Windows (planned for M3)")
+                    elif status_cat == "usage_limit":
                         r_notes.append("ChatGPT usage limit reached")
                     elif status_cat == "missing_cli" or c_st == "missing_cli":
                         r_notes.append("codex CLI not found")

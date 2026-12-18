@@ -16,6 +16,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 from typing import Any, Callable, Iterator, Mapping, Union
 
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
@@ -110,6 +111,11 @@ _WIN32_SECURITY_API: _Win32SecurityApi | None = None
 def is_windows() -> bool:
     """Return True when running on native Windows (``os.name == 'nt'``)."""
     return os.name == "nt"
+
+
+def supports_local_cli_refiners() -> bool:
+    """Return True on platforms supporting local CLI refiner subprocesses (native Windows planned for M3)."""
+    return sys.platform != "win32"
 
 
 def is_reparse_link(st: os.stat_result) -> bool:
@@ -1032,6 +1038,7 @@ __all__ = [
     "resolve_env_home",
     "spawn_detached_daemon",
     "stop_ipc_failed_grace_wait_sec",
+    "supports_local_cli_refiners",
     "terminate_process",
     "termination_signal_label",
     "try_read_native_process_cmdline",

@@ -53,6 +53,7 @@ from .config import (
     resolve_archive_audio_dir,
     resolve_archive_transcripts_dir,
     resolve_credentials,
+    validate_refiner_platform_support,
 )
 from .control_ipc import (
     _has_window_fields,
@@ -2376,6 +2377,8 @@ def run_pipeline_once(
     resolved_refiner_provider: str | None = None,
 ) -> PipelineResult:
     eff_env = os.environ if env is None else env
+    if refiner is None:
+        validate_refiner_platform_support(cfg, resolved_provider=resolved_refiner_provider)
     eff_creds = creds or resolve_credentials(cfg, eff_env)
     owns_tracker = tracker is None
     eff_tracker = tracker or SessionTracker(

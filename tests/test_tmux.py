@@ -31,6 +31,7 @@ def _is_ci() -> bool:
         or os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}
     )
 
+from agent_voice_input import session_ctx  # noqa: E402
 from agent_voice_input import session_title as VST  # noqa: E402
 from agent_voice_input._tmux import (  # noqa: E402
     parse_tmux_clients_output,
@@ -2598,11 +2599,14 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
 
                 # Offline mock test of _scan_darwin_live_non_tmux_sessions: excludes tmux ttys020 & headless workers
                 orig_is_dir = Path.is_dir
-                with mock.patch.object(
-                    Path,
-                    "is_dir",
-                    autospec=True,
-                    side_effect=lambda p: False if p == Path("/proc") else orig_is_dir(p),
+                with (
+                    mock.patch.object(session_ctx.sys, "platform", "darwin"),
+                    mock.patch.object(
+                        Path,
+                        "is_dir",
+                        autospec=True,
+                        side_effect=lambda p: False if p == Path("/proc") else orig_is_dir(p),
+                    ),
                 ):
                     darwin_tracker = SessionTracker(
                         runtime_dir=rt,
@@ -2819,6 +2823,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
 
             orig_is_dir = Path.is_dir
             with (
+                mock.patch.object(session_ctx.sys, "platform", "darwin"),
                 mock.patch("subprocess.run", side_effect=fake_darwin_subproc),
                 mock.patch.object(
                     Path,

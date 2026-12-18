@@ -172,8 +172,9 @@ def _read_full_for_edit(
 ) -> tuple[str, bool, str, HotwordsTable, dict[str, tuple[str, ...]]]:
     """Read and validate the full ``target`` under edit lock; refuse oversized, non-UTF-8, or conflicted files."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(str(target), os.O_RDONLY | nofollow)
+        fd = os.open(str(target), os.O_RDONLY | nofollow | binary)
     except OSError as exc:
         raise ConfigError(f"cannot open hotwords file {target} for editing: {exc}") from None
     try:
@@ -269,8 +270,9 @@ def replace_hotwords_file_if_unchanged(
             current_bytes: bytes | None = None
         else:
             nofollow = getattr(os, "O_NOFOLLOW", 0)
+            binary = getattr(os, "O_BINARY", 0)
             try:
-                fd = os.open(str(target_path), os.O_RDONLY | nofollow)
+                fd = os.open(str(target_path), os.O_RDONLY | nofollow | binary)
             except OSError as exc:
                 raise ConfigError(f"cannot open hotwords file {target_path} for verification: {exc}") from None
             try:

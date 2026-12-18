@@ -1095,7 +1095,7 @@ def get_runtime_dir(
     uid: int | None = None,
     create: bool = False,
 ) -> Path:
-    """Return runtime directory (``AGENT_VOICE_INPUT_RUNTIME_DIR``, Windows ``<app_home>\\runtime``, or POSIX XDG/cache)."""
+    """Return runtime directory (``AGENT_VOICE_INPUT_RUNTIME_DIR``, Windows ``%LOCALAPPDATA%\\agent-voice-input\\runtime``, or POSIX XDG/cache)."""
     src_env = os.environ if env is None else env
     explicit_rt = (src_env.get("AGENT_VOICE_INPUT_RUNTIME_DIR") or "").strip()
     if explicit_rt:
@@ -3357,12 +3357,47 @@ def _chatgpt_oauth_locks_auto(oauth_st: Mapping[str, Any]) -> bool:
     return (oauth_exists and not oauth_clean_logged_out) or oauth_corrupted
 
 
+LOCAL_CLI_REFINER_PROVIDERS: frozenset[str] = frozenset({"codex-cli", "agy"})
+
+
+def supports_local_cli_refiners() -> bool:
+    """Return True on platforms supporting local CLI refiner subprocesses (native Windows planned for M3)."""
+    return _os_compat.supports_local_cli_refiners()
+
+
+def format_unsupported_local_cli_refiner_message(provider: str) -> str:
+    """Format a clear actionable message when a local CLI refiner is configured on native Windows (pre-M3)."""
+    return (
+        f"local CLI refiner '{provider}' is not yet supported on native Windows "
+        "(planned for M3); use ChatGPT OAuth ('agent-voice-input auth login'), "
+        "an API key provider, or '--refiner off' instead"
+    )
+
+
+def validate_refiner_platform_support(
+    cfg: Config,
+    *,
+    resolved_provider: str | None = None,
+) -> None:
+    """Raise ``ConfigError`` when an unsupported local CLI refiner is configured on this platform."""
+    if supports_local_cli_refiners():
+        return
+    if resolved_provider is not None and resolved_provider.strip():
+        prov = _normalize_refiner_provider(resolved_provider)
+    else:
+        prov = _normalize_refiner_provider(cfg.refiner.provider)
+    if prov in LOCAL_CLI_REFINER_PROVIDERS:
+        raise ConfigError(format_unsupported_local_cli_refiner_message(prov))
+
+
 def needs_codex_cli_auto_probe(
     cfg: Config,
     env: Mapping[str, str] | None = None,
     oauth_status: Mapping[str, Any] | None = None,
 ) -> bool:
     """Return True only when ``refiner.provider='auto'`` is eligible to probe local ``codex`` CLI."""
+    if not supports_local_cli_refiners():
+        return False
     if _normalize_refiner_provider(cfg.refiner.provider) != "auto":
         return False
     if _infer_provider_from_explicit_refiner_hints(cfg.refiner) is not None:
@@ -3404,7 +3439,11 @@ def select_refiner_provider(
     if _chatgpt_oauth_locks_auto(oauth_st):
         return "chatgpt"
 
-    if codex_cli_status is not None and (cfg.refiner.api or "auto").strip().lower() == "auto":
+    if (
+        supports_local_cli_refiners()
+        and codex_cli_status is not None
+        and (cfg.refiner.api or "auto").strip().lower() == "auto"
+    ):
         codex_state = str(codex_cli_status.get("state") or "").strip().lower()
         if codex_state in ("chatgpt", "error"):
             return "codex-cli"
@@ -3646,8 +3685,14 @@ def explain_pipeline_selection(
         codex_cli_state = str(codex_cli_status.get("state") or "").strip().lower()
         codex_cli_bin = str(codex_cli_status.get("bin") or "").strip()
     codex_cli_ready = codex_cli_state == "chatgpt"
+    ref_platform_unsupported = (
+        not supports_local_cli_refiners() and resolved_ref in LOCAL_CLI_REFINER_PROVIDERS
+    )
     ref_bypassed = bool(
-        asr_is_single_hop and not cfg.refiner.force_on_single_hop and raw_ref_prov != "off"
+        asr_is_single_hop
+        and not cfg.refiner.force_on_single_hop
+        and raw_ref_prov != "off"
+        and not ref_platform_unsupported
     )
     if resolved_ref == "off" or ref_bypassed:
         eff_ref_model = ""
@@ -3668,7 +3713,11 @@ def explain_pipeline_selection(
         eff_ref_api = cfg.refiner.effective_api("codex-cli")
         eff_ref_effort = cfg.refiner.effective_effort("codex-cli")
         eff_ref_url = ""
-        if codex_cli_status is not None:
+        if not supports_local_cli_refiners():
+            codex_cli_state = "unsupported_platform"
+            codex_cli_bin = ""
+            ref_ready = False
+        elif codex_cli_status is not None:
             if not codex_cli_bin and codex_cli_state not in ("missing_cli", "skipped"):
                 codex_cli_bin = find_codex_bin(env) or ""
             ref_ready = codex_cli_ready
@@ -3682,9 +3731,13 @@ def explain_pipeline_selection(
         eff_ref_api = cfg.refiner.effective_api("agy")
         eff_ref_effort = cfg.refiner.effective_effort("agy")
         eff_ref_url = ""
-        agy_bin = find_agy_bin(env)
-        ref_ready = bool(agy_bin)
-        ref_cred_src = agy_bin or ""
+        if not supports_local_cli_refiners():
+            ref_ready = False
+            ref_cred_src = ""
+        else:
+            agy_bin = find_agy_bin(env)
+            ref_ready = bool(agy_bin)
+            ref_cred_src = agy_bin or ""
     else:
         eff_ref_model = cfg.refiner.effective_model(resolved_ref)
         eff_ref_api = cfg.refiner.effective_api(resolved_ref)
@@ -3729,7 +3782,12 @@ def explain_pipeline_selection(
                     oauth_cat, "explicit refiner.provider=chatgpt (not logged in)"
                 )
         elif resolved_ref == "codex-cli":
-            if codex_cli_state in ("chatgpt", "unprobed") and ref_ready:
+            if codex_cli_state == "unsupported_platform":
+                ref_reason = (
+                    "explicit refiner.provider=codex-cli "
+                    f"({format_unsupported_local_cli_refiner_message('codex-cli')})"
+                )
+            elif codex_cli_state in ("chatgpt", "unprobed") and ref_ready:
                 ref_reason = f"explicit refiner.provider=codex-cli ({ref_cred_src})"
             elif codex_cli_state == "missing_cli":
                 ref_reason = "explicit refiner.provider=codex-cli (codex CLI not found)"
@@ -3745,11 +3803,17 @@ def explain_pipeline_selection(
             else:
                 ref_reason = "explicit refiner.provider=codex-cli (status probe failed)"
         elif resolved_ref == "agy":
-            ref_reason = (
-                f"explicit refiner.provider=agy ({ref_cred_src})"
-                if ref_ready
-                else "explicit refiner.provider=agy (agy CLI not found)"
-            )
+            if not supports_local_cli_refiners():
+                ref_reason = (
+                    "explicit refiner.provider=agy "
+                    f"({format_unsupported_local_cli_refiner_message('agy')})"
+                )
+            else:
+                ref_reason = (
+                    f"explicit refiner.provider=agy ({ref_cred_src})"
+                    if ref_ready
+                    else "explicit refiner.provider=agy (agy CLI not found)"
+                )
         else:
             ref_reason = f"explicit refiner.provider={resolved_ref}"
     elif _infer_provider_from_explicit_refiner_hints(cfg.refiner) is not None:
@@ -3775,7 +3839,7 @@ def explain_pipeline_selection(
     ref_alternatives: list[str] = []
     if chatgpt_ready and (ref_bypassed or resolved_ref != "chatgpt"):
         ref_alternatives.append("chatgpt")
-    if codex_cli_ready and (ref_bypassed or resolved_ref != "codex-cli"):
+    if supports_local_cli_refiners() and codex_cli_ready and (ref_bypassed or resolved_ref != "codex-cli"):
         ref_alternatives.append("codex-cli")
     for p in REFINER_AUTO_PRIORITY:
         if (ref_bypassed or p != resolved_ref) and eff_creds.for_provider(p) is not None:

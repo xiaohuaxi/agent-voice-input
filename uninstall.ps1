@@ -378,6 +378,36 @@ function New-PurgeDecision([bool]$Safe, [string]$ResolvedPath, [bool]$ShouldDele
     return [ordered]@{ safe = $Safe; resolved_path = $ResolvedPath; should_delete = $ShouldDelete; reason = $Reason }
 }
 
+function Test-DirectoryTreeHasNoReparsePoints([string]$RootPath) {
+    # Non-recursive stack walk inspecting every descendant directory/file for ReparsePoint.
+    # Never traverses inside a reparse point; any enumeration/permission error fails closed.
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($RootPath)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        try {
+            $curInfo = New-Object System.IO.DirectoryInfo($cur)
+            if (($curInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return [ordered]@{ safe = $false; reason = ("contains reparse point (symlink/junction): " + $cur) }
+            }
+            foreach ($subDir in $curInfo.EnumerateDirectories()) {
+                if (($subDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return [ordered]@{ safe = $false; reason = ("contains child reparse point (symlink/junction): " + $subDir.FullName) }
+                }
+                $stack.Push($subDir.FullName)
+            }
+            foreach ($fileItem in $curInfo.EnumerateFiles()) {
+                if (($fileItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return [ordered]@{ safe = $false; reason = ("contains file reparse point (symlink): " + $fileItem.FullName) }
+                }
+            }
+        } catch {
+            return [ordered]@{ safe = $false; reason = ("cannot inspect subdirectory '" + $cur + "': " + (Protect-RedactedText $_.Exception.Message)) }
+        }
+    }
+    return [ordered]@{ safe = $true; reason = "ok" }
+}
+
 function Resolve-SafePurgeTarget([string]$PathStr) {
     # -Purge ONLY permits recursive deletion of canonical default AVI directories
     # (%LOCALAPPDATA%\agent-voice-input, %LOCALAPPDATA%\agent-voice-input\runtime,
@@ -428,6 +458,10 @@ function Resolve-SafePurgeTarget([string]$PathStr) {
     }
     if (-not $item.PSIsContainer) {
         return New-PurgeDecision $false $full $false "target path is not a directory"
+    }
+    $treeCheck = Test-DirectoryTreeHasNoReparsePoints $full
+    if (-not $treeCheck.safe) {
+        return New-PurgeDecision $false $full $false $treeCheck.reason
     }
     return New-PurgeDecision $true $full $true "default_avi_dir"
 }
@@ -689,6 +723,15 @@ try {
             if (($finalItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or (-not $finalItem.PSIsContainer)) {
                 $hadFailure = $true
                 $msg = "Refused to purge '" + $snap.path + "': target changed to reparse point or non-directory"
+                $result.refused_purge_paths.Add($snap.path)
+                $result.warnings.Add($msg)
+                $failureReasons.Add($msg)
+                continue
+            }
+            $finalTree = Test-DirectoryTreeHasNoReparsePoints $safeFull
+            if (-not $finalTree.safe) {
+                $hadFailure = $true
+                $msg = "Refused to purge '" + $snap.path + "': " + $finalTree.reason
                 $result.refused_purge_paths.Add($snap.path)
                 $result.warnings.Add($msg)
                 $failureReasons.Add($msg)

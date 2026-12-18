@@ -1168,7 +1168,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     from contextlib import ExitStack
-    from .config import ConfigError, get_runtime_dir, load_config, load_env_files, redact_secrets
+    from .config import (
+        ConfigError,
+        get_runtime_dir,
+        load_config,
+        load_env_files,
+        redact_secrets,
+        validate_refiner_platform_support,
+    )
     from .control_ipc import DaemonAlreadyRunningError, managed_daemon_log_context
 
     if args.subcmd == "auth":
@@ -1412,6 +1419,7 @@ def main(argv: list[str] | None = None) -> int:
             is_macbook=_is_macbook_laptop(),
         )
         if args.subcmd == "daemon":
+            validate_refiner_platform_support(cfg)
             from .cli_run import _sanitize_daemon_tmux_env
             from .daemon import VoiceInputDaemon
 
@@ -1427,6 +1435,7 @@ def main(argv: list[str] | None = None) -> int:
 
             return _cmd_start(args, env, cfg=cfg)
         if args.subcmd == "restart":
+            validate_refiner_platform_support(cfg)
             from .cli_run import (
                 _build_daemon_child_env,
                 _cmd_start,

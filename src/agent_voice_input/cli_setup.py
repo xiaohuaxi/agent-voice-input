@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import _os_compat
 from .cli_common import (
     _KV_LABEL_WIDTH,
     _chatgpt_status_category,
@@ -126,6 +127,7 @@ def _write_init_file_0600(cfg_dir: Path, target: Path, content: str, *, force: b
     from .config import ConfigError
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
     try:
         st = os.lstat(target)
     except FileNotFoundError:
@@ -140,14 +142,18 @@ def _write_init_file_0600(cfg_dir: Path, target: Path, content: str, *, force: b
         if st is not None:
             return "kept"
         try:
-            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+            fd = os.open(
+                str(target),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary,
+                0o600,
+            )
         except FileExistsError:
             return "kept"
         except OSError as exc:
             raise ConfigError(f"cannot create {target}: {exc}") from None
         closed = False
         try:
-            os.fchmod(fd, 0o600)
+            _os_compat.fchmod_private(fd, 0o600, path=target)
             fobj = os.fdopen(fd, "w", encoding="utf-8")
             closed = True
             with fobj as f:
@@ -167,10 +173,14 @@ def _write_init_file_0600(cfg_dir: Path, target: Path, content: str, *, force: b
         return "created"
 
     tmp_path = cfg_dir / f".{target.name}.init.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    fd = os.open(
+        str(tmp_path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary,
+        0o600,
+    )
     closed = False
     try:
-        os.fchmod(fd, 0o600)
+        _os_compat.fchmod_private(fd, 0o600, path=tmp_path)
         fobj = os.fdopen(fd, "w", encoding="utf-8")
         closed = True
         with fobj as f:
@@ -202,8 +212,13 @@ def _write_init_gitignore_0644(target: Path, content: str) -> str:
         return "kept"
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644)
+        fd = os.open(
+            str(target),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary,
+            0o644,
+        )
     except FileExistsError:
         return "kept"
     except OSError as exc:
@@ -211,7 +226,8 @@ def _write_init_gitignore_0644(target: Path, content: str) -> str:
 
     closed = False
     try:
-        os.fchmod(fd, 0o644)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o644)
         fobj = os.fdopen(fd, "w", encoding="utf-8")
         closed = True
         with fobj as f:
@@ -281,10 +297,18 @@ def _format_init_unready_refiner_row(
     base = f"{prov_lbl} / {r_model}" if r_model else prov_lbl
     if ref_info.get("ready") is False:
         if r_prov == "agy":
+            from .config import format_unsupported_local_cli_refiner_message, supports_local_cli_refiners
+
+            if not supports_local_cli_refiners():
+                return _kv_line("Refiner", f"{base} ({format_unsupported_local_cli_refiner_message('agy')})")
             return _kv_line("Refiner", f"{base} (agy CLI not found)")
         if r_prov == "codex-cli":
             c_st = str(ref_info.get("codex_cli_state") or "").strip().lower()
-            if c_st == "missing_cli":
+            if c_st == "unsupported_platform":
+                from .config import format_unsupported_local_cli_refiner_message
+
+                detail = format_unsupported_local_cli_refiner_message("codex-cli")
+            elif c_st == "missing_cli":
                 detail = "codex CLI not found; install Codex CLI, run 'agent-voice-input auth login', or switch [refiner].provider"
             elif c_st == "not_logged_in":
                 detail = "not logged in; run 'codex login' (ChatGPT subscription) or 'agent-voice-input auth login'"
@@ -838,10 +862,15 @@ def _cmd_init(
         resolve_target_config_paths,
         validate_hotkey_for_platform,
     )
+    from .platform_windows import is_native_windows
     from .platform_wsl import is_wsl
 
     src_env = os.environ if env is None else env
-    plat_tag = "darwin" if sys.platform == "darwin" else ("wsl" if is_wsl(src_env) else "linux")
+    plat_tag = (
+        "darwin"
+        if sys.platform == "darwin"
+        else ("windows" if is_native_windows() else ("wsl" if is_wsl(src_env) else "linux"))
+    )
 
     if asr_provider is not None:
         norm_asr = normalize_asr_provider(asr_provider)
@@ -1077,9 +1106,19 @@ def _cmd_init(
     try:
         resolve_ffmpeg_bin(env=eff_env)
     except Exception:
-        host_dep_missing = True
-        ff_cmd = "brew install ffmpeg" if sys.platform == "darwin" else "sudo apt install ffmpeg"
-        print(_kv_line("Warning", f"ffmpeg not found (install via '{ff_cmd}')"))
+        if plat_tag == "windows":
+            print(
+                _kv_line(
+                    "Note",
+                    "ffmpeg not installed (optional on Windows: WASAPI records 16 kHz WAV natively "
+                    "and ASR falls back to WAV upload; install via 'winget install Gyan.FFmpeg' "
+                    "for smaller MP3 uploads)",
+                )
+            )
+        else:
+            host_dep_missing = True
+            ff_cmd = "brew install ffmpeg" if plat_tag == "darwin" else "sudo apt install ffmpeg"
+            print(_kv_line("Warning", f"ffmpeg not found (install via '{ff_cmd}')"))
 
     if sys.platform == "darwin":
         from .platform_macos import check_macos_clt_ready
@@ -1125,7 +1164,21 @@ def _cmd_init(
     codex_tip = _format_codex_cli_upgrade_tip(pipe, cfg=eff_cfg, env=eff_env)
     agy_tip = _format_agy_opt_in_tip(pipe, cfg=eff_cfg, env=eff_env)
 
-    cfg_flag = f" --config {shlex.quote(cli_cfg_str)}" if cli_cfg_str else ""
+    if cli_cfg_str:
+        if plat_tag == "windows":
+            quoted_cfg = f'"{cli_cfg_str}"' if any(ch.isspace() for ch in cli_cfg_str) else cli_cfg_str
+            cfg_flag = f" --config {quoted_cfg}"
+        else:
+            cfg_flag = f" --config {shlex.quote(cli_cfg_str)}"
+    else:
+        cfg_flag = ""
+    doc_cmd = f"agent-voice-input doctor{cfg_flag} --ping"
+    start_cmd = f"agent-voice-input start{cfg_flag}"
+    verify_and_start_cmd = (
+        f"{doc_cmd}; if ($LASTEXITCODE -eq 0) {{ {start_cmd} }}"
+        if plat_tag == "windows"
+        else f"{doc_cmd} && {start_cmd}"
+    )
     print()
     if asr_ready:
         if host_dep_missing:
@@ -1140,7 +1193,11 @@ def _cmd_init(
             and str(ref_info.get("provider") or "") == "off"
             and not bool(ref_info.get("bypassed"))
         ):
-            agy_tail = "" if agy_tip else ' (for Antigravity CLI, set refiner.provider = "agy" explicitly)'
+            agy_tail = (
+                ""
+                if (agy_tip or plat_tag == "windows")
+                else ' (for Antigravity CLI, set refiner.provider = "agy" explicitly)'
+            )
             print(
                 _kv_line(
                     "Note",
@@ -1163,7 +1220,7 @@ def _cmd_init(
         print(
             _kv_line(
                 "Next",
-                f"agent-voice-input doctor{cfg_flag} --ping && agent-voice-input start{cfg_flag}",
+                verify_and_start_cmd,
             )
         )
     else:
@@ -1183,26 +1240,31 @@ def _cmd_init(
         if agy_tip:
             print(_kv_line("Tip", agy_tip))
         pad = " " * _KV_LABEL_WIDTH
-        quoted_env = shlex.quote(cred_target_label)
-        mac_edit_note = (
-            f"\n{pad}   (macOS: avoid TextEdit smart quotes; use nano, vim, or VS Code)"
-            if plat_tag == "darwin"
-            else ""
-        )
+        if plat_tag == "windows":
+            open_line = f'{pad}   Open: notepad "{cred_target_label}"  (or: code "{cred_target_label}")'
+        else:
+            quoted_env = shlex.quote(cred_target_label)
+            mac_edit_note = (
+                f"\n{pad}   (macOS: avoid TextEdit smart quotes; use nano, vim, or VS Code)"
+                if plat_tag == "darwin"
+                else ""
+            )
+            open_line = f"{pad}   Open: nano {quoted_env}  (or: code {quoted_env}){mac_edit_note}"
         print(
             f"{_kv_line('Next', f'1. Edit {cred_target_label} — remove leading # and add 1 Stage 1 speech key:')}\n"
-            f"{pad}   Open: nano {quoted_env}  (or: code {quoted_env}){mac_edit_note}\n"
+            f"{open_line}\n"
             f"{pad}   - Mainland China: DASHSCOPE_API_KEY (https://bailian.console.aliyun.com/) or DEEPSEEK_API_KEY\n"
             f"{pad}   - Global:         OPENROUTER_API_KEY (https://openrouter.ai/keys), OPENAI_API_KEY, or GEMINI_API_KEY\n"
-            f"{pad}2. Verify & start: agent-voice-input doctor{cfg_flag} --ping && agent-voice-input start{cfg_flag}"
+            f"{pad}2. Verify & start: {verify_and_start_cmd}"
         )
 
-    for tip_line in _format_integrate_tip_lines(
-        eff_env,
-        home_dir=home_dir,
-        platform_name=("darwin" if plat_tag == "darwin" else "linux"),
-    ):
-        print(tip_line)
+    if plat_tag != "windows":
+        for tip_line in _format_integrate_tip_lines(
+            eff_env,
+            home_dir=home_dir,
+            platform_name=("darwin" if plat_tag == "darwin" else "linux"),
+        ):
+            print(tip_line)
 
     if plat_tag == "linux":
         _init_linux_desktop_shortcuts(

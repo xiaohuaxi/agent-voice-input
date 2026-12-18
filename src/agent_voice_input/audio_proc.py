@@ -989,7 +989,11 @@ def save_failed_audio(
         clean_lbl = _sanitize_failed_label(label)
         stem = f"{stamp}_{dur_tag}_{clean_lbl}" if clean_lbl else f"{stamp}_{dur_tag}"
         tmp = fdir / f".{stem}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(
+            str(tmp),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(wav_bytes)
@@ -1437,25 +1441,19 @@ def append_transcript_record(
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         with _TRANSCRIPT_WRITE_LOCK:
             with _zerokit_file_lock.acquire(lock_path, blocking=True, mode=0o600):
-                existed_pre = False
                 try:
                     st_pre = os.lstat(month_path)
                     if _os_compat.is_reparse_link(st_pre) or not stat.S_ISREG(st_pre.st_mode):
                         return None
-                    existed_pre = True
                 except FileNotFoundError:
                     pass
-                if existed_pre:
-                    _os_compat.chmod_private(month_path, 0o600)
                 afd = os.open(
                     str(month_path),
                     os.O_CREAT | os.O_RDWR | nofollow | getattr(os, "O_BINARY", 0),
                     0o600,
                 )
                 with os.fdopen(afd, "r+b", buffering=0) as af:
-                    _os_compat.fchmod_private(
-                        af.fileno(), 0o600, path=None if existed_pre else month_path
-                    )
+                    _os_compat.fchmod_private(af.fileno(), 0o600, path=month_path)
                     end_pos = af.seek(0, os.SEEK_END)
                     safe_pos = end_pos
                     prefix = b""

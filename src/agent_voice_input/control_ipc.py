@@ -169,7 +169,13 @@ class ManagedDaemonLogStream:
             pass
         if existed and _os_compat.is_windows():
             _os_compat.chmod_private(self.log_path, 0o600)
-        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_CREAT
+            | os.O_WRONLY
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         fd = os.open(str(self.log_path), flags, 0o600)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -337,7 +343,11 @@ def _rotate_daemon_log_windows_standalone(log_path: Path, *, max_bytes: int) -> 
             _os_compat.chmod_private(backup_path, 0o600)
         except OSError:
             pass
-        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = os.open(
+            str(log_path),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
         try:
             _os_compat.fchmod_private(fd, 0o600)
         finally:
@@ -521,7 +531,11 @@ def append_diag_record(
                 pass
             afd = os.open(
                 str(diag_path),
-                os.O_CREAT | os.O_WRONLY | os.O_APPEND | nofollow,
+                os.O_CREAT
+                | os.O_WRONLY
+                | os.O_APPEND
+                | nofollow
+                | getattr(os, "O_BINARY", 0),
                 0o600,
             )
             with os.fdopen(afd, "wb") as af:
@@ -562,12 +576,13 @@ def read_diag_history(
         return []
     diag_path = runtime_dir / DIAG_FILENAME
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
     try:
         try:
-            fd = os.open(str(diag_path), os.O_RDONLY | nofollow)
+            fd = os.open(str(diag_path), os.O_RDONLY | nofollow | binary)
         except FileNotFoundError:
             # One-shot read-only compatibility for runtimes upgraded from pre-v0.18.0.
-            fd = os.open(str(runtime_dir / _LEGACY_DIAG_FILENAME), os.O_RDONLY | nofollow)
+            fd = os.open(str(runtime_dir / _LEGACY_DIAG_FILENAME), os.O_RDONLY | nofollow | binary)
         with os.fdopen(fd, "rb") as f:
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:

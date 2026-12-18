@@ -877,8 +877,9 @@ def _load_hotwords_core(
         return HotwordsTable(path=target, exists=False, file_warnings=(str(exc),)), None
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(str(target), os.O_RDONLY | nofollow)
+        fd = os.open(str(target), os.O_RDONLY | nofollow | binary)
     except FileNotFoundError:
         _evict_cache_key(cache_key, use_cache=use_cache)
         return HotwordsTable(path=target, exists=False), None
@@ -1172,8 +1173,9 @@ def load_suppress_table(
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
+    binary = getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(str(target), os.O_RDONLY | nofollow | nonblock)
+        fd = os.open(str(target), os.O_RDONLY | nofollow | nonblock | binary)
     except FileNotFoundError:
         return SuppressTable(path=target, exists=False)
     except OSError as exc:

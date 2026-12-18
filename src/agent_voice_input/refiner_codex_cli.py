@@ -26,12 +26,14 @@ from .config import (
     ProviderCredentials,
     ensure_secure_dir,
     find_codex_bin,
+    format_unsupported_local_cli_refiner_message,
     get_runtime_dir,
     is_hermetic_env,
     needs_codex_cli_auto_probe,
     normalize_refiner_provider,
     redact_secrets,
     resolve_credentials,
+    supports_local_cli_refiners,
     validate_effort_value,
 )
 from .http_retry import make_rate_pacer_key
@@ -316,6 +318,14 @@ def resolve_codex_cli_status(
     Otherwise returns ``{"state": ..., "bin": ..., "reason": ...}`` where ``state`` is one of:
     ``"chatgpt"``, ``"not_logged_in"``, ``"other_auth"``, ``"missing_cli"``, ``"skipped"``, ``"error"``.
     """
+    if not supports_local_cli_refiners():
+        if cfg is not None and normalize_refiner_provider(cfg.refiner.provider) != "codex-cli":
+            return None
+        return {
+            "state": "unsupported_platform",
+            "bin": "",
+            "reason": format_unsupported_local_cli_refiner_message("codex-cli"),
+        }
     if cfg is not None:
         prov = normalize_refiner_provider(cfg.refiner.provider)
         if prov not in ("auto", "codex-cli"):

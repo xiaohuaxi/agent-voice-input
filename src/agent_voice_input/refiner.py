@@ -715,9 +715,20 @@ def resolve_pipeline_snapshot(
         if oauth_status is not None
         else _config_mod.inspect_chatgpt_oauth_status(env=env)
     )
-    codex_status = resolve_codex_cli_status(
-        cfg, env=env, oauth_status=resolved_oauth
-    )
+    if not _config_mod.supports_local_cli_refiners():
+        raw_prov = _config_mod.normalize_refiner_provider(cfg.refiner.provider)
+        if raw_prov == "codex-cli":
+            codex_status: dict[str, Any] | None = {
+                "state": "unsupported_platform",
+                "bin": "",
+                "reason": _config_mod.format_unsupported_local_cli_refiner_message("codex-cli"),
+            }
+        else:
+            codex_status = None
+    else:
+        codex_status = resolve_codex_cli_status(
+            cfg, env=env, oauth_status=resolved_oauth
+        )
     provider = _config_mod.select_refiner_provider(
         cfg,
         resolved_creds,
@@ -786,6 +797,7 @@ def create_refiner(
         return OpenAIResponsesRefiner(
             cfg, eff_creds, provider_name="chatgpt", auth_dir=auth_dir, **common_kw
         )
+    _config_mod.validate_refiner_platform_support(cfg, resolved_provider=prov)
     if prov == "agy":
         return AgyRefiner(
             cfg,

@@ -720,6 +720,82 @@ jobs:
             Remove-Item Env:AGENT_VOICE_INPUT_HOME -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $isoProfile -Recurse -Force -ErrorAction SilentlyContinue
           }
+
+          # Child junction inside default AVI directory must be refused BEFORE stop() with sentinel intact
+          $juncRoot = Join-Path $env:RUNNER_TEMP ("avi-junc-purge-" + [Guid]::NewGuid().ToString("N"))
+          $juncLocal = Join-Path $juncRoot "localappdata"
+          $juncAvi = Join-Path $juncLocal "agent-voice-input"
+          $juncChild = Join-Path $juncAvi "hotwords"
+          $extTarget = Join-Path $juncRoot "external-target"
+          $extSentinel = Join-Path $extTarget "sentinel.txt"
+          New-Item -ItemType Directory -Path $juncAvi -Force | Out-Null
+          New-Item -ItemType Directory -Path $extTarget -Force | Out-Null
+          Set-Content -LiteralPath $extSentinel -Value "do-not-delete" -Encoding ASCII
+          & cmd.exe /c mklink /J "`"$juncChild`"" "`"$extTarget`"" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "mklink /J failed (rc=$LASTEXITCODE)" }
+          $prevLocalAppData2 = $env:LOCALAPPDATA
+          $env:LOCALAPPDATA = $juncLocal
+          Remove-Item Env:AGENT_VOICE_INPUT_HOME -ErrorAction SilentlyContinue
+          Remove-Item Env:AGENT_VOICE_INPUT_RUNTIME_DIR -ErrorAction SilentlyContinue
+          try {
+            $juncRaw = powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -Purge -Json
+            $juncRc = $LASTEXITCODE
+            if ($juncRc -eq 0) { throw "uninstall.ps1 -Purge should refuse default AVI dir containing child junction" }
+            $juncJson = $juncRaw | ConvertFrom-Json
+            if ($juncJson.ok -ne $false) { throw "uninstall.ps1 -Purge returned ok!=false for child junction" }
+            if ($juncJson.daemon_stopped -ne $false) { throw "uninstall.ps1 -Purge must abort before stop() on child junction" }
+            if (-not ($juncJson.refused_purge_paths -contains $juncAvi)) { throw "uninstall.ps1 -Purge missing default AVI dir in refused_purge_paths" }
+            if (-not (Test-Path -LiteralPath $extSentinel)) { throw "external sentinel file was deleted across junction" }
+            $sentinelVal = (Get-Content -LiteralPath $extSentinel -Raw).Trim()
+            if ($sentinelVal -ne "do-not-delete") { throw "external sentinel content altered: $sentinelVal" }
+          } finally {
+            if ($null -ne $prevLocalAppData2) { $env:LOCALAPPDATA = $prevLocalAppData2 } else { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $juncChild) {
+              try { [System.IO.Directory]::Delete($juncChild) } catch { }
+            }
+            Remove-Item -LiteralPath $juncRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          # Isolated native Windows CLI init / repeat init / init --force smoke
+          $initRoot = Join-Path $env:RUNNER_TEMP ("avi-win-init-" + [Guid]::NewGuid().ToString("N"))
+          $initLocal = Join-Path $initRoot "localappdata"
+          New-Item -ItemType Directory -Path $initLocal -Force | Out-Null
+          $prevLocalAppData3 = $env:LOCALAPPDATA
+          $prevPyPathInit = $env:PYTHONPATH
+          $env:LOCALAPPDATA = $initLocal
+          $env:PYTHONPATH = "${{ github.workspace }}\src"
+          Remove-Item Env:AGENT_VOICE_INPUT_HOME -ErrorAction SilentlyContinue
+          Remove-Item Env:AGENT_VOICE_INPUT_CONFIG -ErrorAction SilentlyContinue
+          try {
+            $initOut1 = python -m agent_voice_input.cli init
+            if ($LASTEXITCODE -ne 0) { throw "native Windows first init failed (rc=$LASTEXITCODE): $initOut1" }
+            $initAvi = Join-Path $initLocal "agent-voice-input"
+            $initCfg = Join-Path $initAvi "config.toml"
+            $initEnv = Join-Path $initAvi ".env"
+            $initGi = Join-Path $initAvi ".gitignore"
+            $initHw = Join-Path $initAvi "hotwords\personal.txt"
+            foreach ($f in @($initCfg, $initEnv, $initGi, $initHw)) {
+              if (-not (Test-Path -LiteralPath $f)) { throw "native Windows init missing file: $f" }
+            }
+            if (($initOut1 -join "`n") -match "sudo apt install ffmpeg") { throw "native Windows init leaked Linux apt hint" }
+            if (($initOut1 -join "`n") -match "&&") { throw "native Windows init emitted non-PS5.1 '&&' command join" }
+            Set-Content -LiteralPath $initEnv -Value "OPENROUTER_API_KEY=sk-test-keep-123456" -Encoding UTF8
+            Set-Content -LiteralPath $initHw -Value "CustomWinTerm" -Encoding UTF8
+            $initOut2 = python -m agent_voice_input.cli init
+            if ($LASTEXITCODE -ne 0) { throw "native Windows repeat init failed (rc=$LASTEXITCODE): $initOut2" }
+            $initOut3 = python -m agent_voice_input.cli init --force --hotkey F8
+            if ($LASTEXITCODE -ne 0) { throw "native Windows init --force failed (rc=$LASTEXITCODE): $initOut3" }
+            $cfgAfter = Get-Content -LiteralPath $initCfg -Raw -Encoding UTF8
+            if ($cfgAfter -notmatch 'key\s*=\s*"F8"') { throw "init --force did not update config.toml hotkey" }
+            $envAfter = (Get-Content -LiteralPath $initEnv -Raw -Encoding UTF8).Trim()
+            if ($envAfter -ne "OPENROUTER_API_KEY=sk-test-keep-123456") { throw "init --force overwrote .env" }
+            $hwAfter = (Get-Content -LiteralPath $initHw -Raw -Encoding UTF8).Trim()
+            if ($hwAfter -ne "CustomWinTerm") { throw "init --force overwrote personal hotwords" }
+          } finally {
+            if ($null -ne $prevLocalAppData3) { $env:LOCALAPPDATA = $prevLocalAppData3 } else { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue }
+            if ($null -ne $prevPyPathInit) { $env:PYTHONPATH = $prevPyPathInit } else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $initRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
           exit 0
 
   win-shim:

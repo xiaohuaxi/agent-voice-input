@@ -309,6 +309,7 @@ class _DoctorState:
     eff_ref_model: str = ""
     eff_ref_url: str = ""
     ref_ping_needed: bool = False
+    refiner_platform_unsupported: bool = False
     oauth_status: Mapping[str, Any] | None = None
     codex_cli_status: Mapping[str, Any] | None = None
     pipeline: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -1409,11 +1410,37 @@ def _doctor_check_hotwords(st: _DoctorState) -> None:
         st.emit(f"[hotwords]  OK {hw_path}{sym_note} (not created yet; optional){s1_note}")
 
 
+def _is_refiner_platform_unsupported(
+    cfg: Config, pipeline: Mapping[str, Any] | None = None
+) -> bool:
+    """Return True when the effective refiner provider is unsupported on this platform."""
+    from .config import ConfigError, validate_refiner_platform_support
+
+    ref_info = pipeline.get("refiner") if isinstance(pipeline, Mapping) else None
+    if isinstance(ref_info, Mapping):
+        raw_ref_prov = str(ref_info.get("configured_provider") or "").strip().lower()
+        if raw_ref_prov == "off":
+            return False
+        resolved_ref_prov = str(ref_info.get("provider") or "").strip() or None
+    else:
+        resolved_ref_prov = None
+    try:
+        validate_refiner_platform_support(cfg, resolved_provider=resolved_ref_prov)
+    except ConfigError:
+        return True
+    return False
+
+
 def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
     from .config import compute_config_signature, resolve_config_source_path
     from .control_ipc import describe_daemon_drift, probe_daemon_status
     from .session_ctx import SessionTracker
 
+    ref_platform_unsupported = st.refiner_platform_unsupported or _is_refiner_platform_unsupported(
+        st.cfg, st.pipeline
+    )
+    if ref_platform_unsupported:
+        st.refiner_platform_unsupported = True
     cfg_flag = _format_cli_config_flag(st.config_arg, st.env)
     dst = probe_daemon_status(st.rt_dir, timeout_sec=0.5)
     if dst.get("ok"):
@@ -1448,25 +1475,42 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
             st.mark_failed("daemon")
             shim_err_txt = st.daemon_shim_error or "native hotkey/HUD bridge unavailable"
             st.emit(f"[daemon]    FAIL native hotkey/HUD bridge unavailable ({shim_err_txt})")
-            st.emit_fix(
-                f"fix the native bridge/permission error above, then run 'agent-voice-input restart{cfg_flag}'{mac_hint}"
-            )
-        if st.daemon_code_drift:
-            st.emit(
-                f"[daemon]    WARN {st.daemon_drift_reason}; run 'agent-voice-input restart{cfg_flag}'{mac_hint} to update"
-            )
-        if st.daemon_config_drift:
-            st.emit(
-                f"[daemon]    WARN {st.daemon_config_drift_reason}; run 'agent-voice-input restart{cfg_flag}'{mac_hint} to reload"
-            )
+            if ref_platform_unsupported:
+                st.emit_fix(
+                    "fix the native bridge/permission error above "
+                    "(also resolve the unsupported [refiner] provider below)"
+                )
+            else:
+                st.emit_fix(
+                    f"fix the native bridge/permission error above, then run 'agent-voice-input restart{cfg_flag}'{mac_hint}"
+                )
+        for drifted, reason, action in (
+            (st.daemon_code_drift, st.daemon_drift_reason, "update"),
+            (st.daemon_config_drift, st.daemon_config_drift_reason, "reload"),
+        ):
+            if not drifted:
+                continue
+            if ref_platform_unsupported:
+                st.emit(
+                    f"[daemon]    WARN {reason}; fix unsupported [refiner] configuration below before applying changes"
+                )
+            else:
+                st.emit(
+                    f"[daemon]    WARN {reason}; run 'agent-voice-input restart{cfg_flag}'{mac_hint} to {action}"
+                )
     elif dst.get("state") == "unresponsive":
         st.daemon_running = False
         st.daemon_pid = int(dst.get("pid") or 0) or None
         st.daemon_state = "unresponsive"
         st.daemon_error = str(dst.get("error") or "control socket unresponsive")
+        unresponsive_action = (
+            "run 'agent-voice-input diagnose' and fix [refiner] configuration below"
+            if ref_platform_unsupported
+            else f"try 'agent-voice-input restart{cfg_flag}'"
+        )
         st.emit(
             f"[daemon]    WARN unresponsive (pid={st.daemon_pid or '-'}, {st.daemon_error}; "
-            f"try 'agent-voice-input restart{cfg_flag}')"
+            f"{unresponsive_action})"
         )
     elif dst.get("state") == "error":
         st.daemon_running = False
@@ -1476,7 +1520,10 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.emit(f"[daemon]    FAIL {st.daemon_error}")
     else:
         st.daemon_state = "stopped"
-        st.emit(f"[daemon]    stopped (start via 'agent-voice-input start{cfg_flag}')")
+        if ref_platform_unsupported:
+            st.emit("[daemon]    stopped (blocked by unsupported [refiner] provider below)")
+        else:
+            st.emit(f"[daemon]    stopped (start via 'agent-voice-input start{cfg_flag}')")
 
     st.match = SessionTracker(env=st.env, runtime_dir=st.rt_dir, remote_cfg=st.cfg.remote).resolve_session(
         st.fg_title,
@@ -1563,7 +1610,13 @@ def _doctor_check_remote_ssh(st: _DoctorState) -> None:
 
 
 def _doctor_check_refiner(st: _DoctorState) -> None:
-    from .config import classify_chatgpt_status, find_agy_bin, inspect_chatgpt_oauth_status
+    from .config import (
+        ConfigError,
+        classify_chatgpt_status,
+        find_agy_bin,
+        inspect_chatgpt_oauth_status,
+        validate_refiner_platform_support,
+    )
     from .llm_common import _missing_key_hint
 
     cfg = st.cfg
@@ -1576,6 +1629,37 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
 
     if raw_ref_prov == "off":
         st.emit("[refiner]   off")
+        _emit_doctor_pipeline(st)
+        return
+    try:
+        validate_refiner_platform_support(cfg, resolved_provider=st.resolved_ref_prov)
+    except ConfigError as exc:
+        raw_api = str(ref_info.get("api") or "").strip()
+        eff_ref_api = (
+            raw_api
+            if (raw_api and raw_api != "off")
+            else cfg.refiner.effective_api(st.resolved_ref_prov)
+        )
+        eff_ref_effort = _format_effort_display(
+            str(ref_info.get("effort") or cfg.refiner.effective_effort(st.resolved_ref_prov)),
+            cfg.refiner.has_explicit_effort(st.resolved_ref_prov),
+        )
+        st.eff_ref_model = str(
+            ref_info.get("model") or cfg.refiner.effective_model(st.resolved_ref_prov)
+        )
+        ref_info["ready"] = False
+        ref_info["bypassed"] = False
+        st.refiner_platform_unsupported = True
+        st.mark_failed("refiner")
+        st.emit(
+            f"[refiner]   FAIL {st.resolved_ref_prov} (model={st.eff_ref_model}, api={eff_ref_api}, "
+            f"effort={eff_ref_effort}{extra_tag}) -> {exc}"
+        )
+        st.emit_fix(
+            "run 'agent-voice-input auth login' for ChatGPT OAuth, "
+            "configure an API key provider under [refiner], "
+            'or pass --refiner off (or set refiner.provider = "off" in config.toml)'
+        )
         _emit_doctor_pipeline(st)
         return
     if ref_info["bypassed"]:
@@ -2050,7 +2134,13 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
     cfg_flag = _format_cli_config_flag(st.config_arg, st.env)
     mac_note = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
     if not st.ok_all:
-        if st.daemon_running and st.daemon_config_drift:
+        if st.refiner_platform_unsupported and st.failed_sections == {"refiner"}:
+            return (
+                "Next: switch [refiner] to ChatGPT OAuth ('agent-voice-input auth login') or an API key provider, "
+                'or pass --refiner off (or set refiner.provider = "off" in config.toml); '
+                f"then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
+            )
+        if st.daemon_running and st.daemon_config_drift and not st.refiner_platform_unsupported:
             reason_txt = st.daemon_config_drift_reason
             suffix = f" ({reason_txt})" if reason_txt else ""
             return (
@@ -2058,8 +2148,13 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
                 f"fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
             )
         if st.daemon_state == "unresponsive":
+            unresp_cmd = (
+                "run 'agent-voice-input diagnose'"
+                if st.refiner_platform_unsupported
+                else f"run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}'"
+            )
             return (
-                f"Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}', "
+                f"Next: daemon is unresponsive; {unresp_cmd}, "
                 f"fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
             )
         if st.failed_sections == {"refiner"} and st.asr_ready and not (st.daemon_running and st.daemon_code_drift):
@@ -2086,7 +2181,7 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
                 f"Next: fix the Stage 2 refiner FAIL above (see Fix:), or run 'agent-voice-input start{cfg_flag}' now "
                 "(Stage 1 ASR is ready; failed refinement automatically falls back to delivering the raw transcript)"
             )
-        if st.daemon_running and st.daemon_shim_ok is False:
+        if st.daemon_running and st.daemon_shim_ok is False and not st.refiner_platform_unsupported:
             return (
                 f"Next: fix the native bridge/permission error above (see Fix:), "
                 f"run 'agent-voice-input restart{cfg_flag}'{mac_note}, "
@@ -2177,6 +2272,7 @@ def _cmd_doctor(
         ref_placeholder_key=ph_state.refiner_key,
         asr_invalid_key=inv_state.asr_key,
         ref_invalid_key=inv_state.refiner_key,
+        refiner_platform_unsupported=_is_refiner_platform_unsupported(cfg, pipeline),
     )
     _doctor_check_env_and_ffmpeg(st)
     _doctor_check_platform(st)

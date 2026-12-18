@@ -33,15 +33,22 @@ from agent_voice_input import _tmux  # noqa: E402
 from agent_voice_input import asr_providers  # noqa: E402
 from agent_voice_input import audio_proc  # noqa: E402
 from agent_voice_input import cli  # noqa: E402
+from agent_voice_input import cli_common  # noqa: E402
 from agent_voice_input import cli_doctor  # noqa: E402
 from agent_voice_input import cli_run  # noqa: E402
+from agent_voice_input import cli_setup  # noqa: E402
 from agent_voice_input import config as config_mod  # noqa: E402
 from agent_voice_input import control_ipc  # noqa: E402
 from agent_voice_input import daemon  # noqa: E402
 from agent_voice_input import daemon_pipeline  # noqa: E402
+from agent_voice_input import hotwords  # noqa: E402
+from agent_voice_input import hotwords_edit  # noqa: E402
 from agent_voice_input import platform_common  # noqa: E402
+from agent_voice_input import platform_win_shim  # noqa: E402
 from agent_voice_input import platform_windows  # noqa: E402
 from agent_voice_input import platform_wsl  # noqa: E402
+from agent_voice_input import refiner  # noqa: E402
+from agent_voice_input import refiner_codex_cli  # noqa: E402
 from agent_voice_input import session_ctx  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     Config,
@@ -219,21 +226,17 @@ class TestWindowsPowerShellAndPaths(unittest.TestCase):
                 # Hermetic empty env -> None for resolve_app_home_dir
                 self.assertIsNone(resolve_app_home_dir({}))
 
-            # _entry fast-path runtime dir mirrors Windows defaults identically
+            # _entry fast-path is POSIX-only; on Windows both helpers return None immediately
             with mock.patch.object(os, "name", "nt"):
-                self.assertEqual(
-                    _entry._resolve_fast_runtime_dir({"LOCALAPPDATA": local_app}),
-                    os.path.join(local_app, "agent-voice-input", "runtime"),
-                )
-                self.assertEqual(
-                    _entry._resolve_fast_runtime_dir({"USERPROFILE": user_prof}),
-                    os.path.join(user_prof, ".agent-voice-input", "runtime"),
-                )
-                self.assertEqual(
+                self.assertIsNone(_entry._resolve_fast_runtime_dir({"LOCALAPPDATA": local_app}))
+                self.assertIsNone(_entry._resolve_fast_runtime_dir({"USERPROFILE": user_prof}))
+                self.assertIsNone(
                     _entry._resolve_fast_runtime_dir(
                         {"LOCALAPPDATA": local_app, "AGENT_VOICE_INPUT_RUNTIME_DIR": custom_rt}
-                    ),
-                    custom_rt,
+                    )
+                )
+                self.assertIsNone(
+                    _entry._try_fast_control_command(["toggle"], env={"LOCALAPPDATA": local_app})
                 )
 
         # POSIX defaults remain 100% unchanged
@@ -1563,6 +1566,764 @@ class TestGeneralHistoryStoreWindowsPersistence(unittest.TestCase):
                 self.assertTrue(p4.read_only_protected)
                 self.assertTrue(any("symlink" in m for m in logs_link))
                 p4.close_and_release()
+
+
+@contextmanager
+def _without_os_fchmod() -> Iterator[None]:
+    """Temporarily remove ``os.fchmod`` on POSIX hosts to faithfully simulate Windows."""
+    has_orig = hasattr(os, "fchmod")
+    orig = getattr(os, "fchmod", None)
+    if has_orig:
+        delattr(os, "fchmod")
+    try:
+        yield
+    finally:
+        if has_orig:
+            setattr(os, "fchmod", orig)
+
+
+class TestWindowsM1HealthFixes(unittest.TestCase):
+    """Regression coverage for M1 health-check fixes (init, O_BINARY, refiner gating, CacheDir, N1/N2)."""
+
+    def test_windows_init_first_repeat_force_and_optional_ffmpeg(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-win-init-") as td:
+            local_app = Path(td) / "LocalAppData"
+            local_app.mkdir()
+            env_base = {"LOCALAPPDATA": str(local_app), "PATH": ""}
+            acl_paths: list[Path] = []
+
+            def _record_acl(path: os.PathLike[str] | str, *, is_dir: bool = False) -> None:
+                del is_dir
+                acl_paths.append(Path(path))
+
+            with (
+                _without_os_fchmod(),
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl", side_effect=_record_acl),
+                mock.patch.object(cli_setup, "_init_linux_desktop_shortcuts") as mock_linux_sc,
+                mock.patch.object(cli_common, "_format_integrate_tip_lines") as mock_integ_tip,
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")),
+            ):
+                # 1. First init without keys or ffmpeg
+                buf1 = io.StringIO()
+                with mock.patch("sys.stdout", buf1):
+                    rc1 = cli_setup._cmd_init(env=env_base)
+                self.assertEqual(rc1, 0)
+                out1 = buf1.getvalue()
+                app_home = local_app / "agent-voice-input"
+                cfg_file = app_home / "config.toml"
+                env_file = app_home / ".env"
+                gi_file = app_home / ".gitignore"
+                hw_file = app_home / "hotwords" / "personal.txt"
+                for p in (cfg_file, env_file, gi_file, hw_file):
+                    self.assertTrue(p.is_file(), f"missing {p}")
+                self.assertIn(env_file, acl_paths)
+                self.assertIn(cfg_file, acl_paths)
+                self.assertNotIn(gi_file, acl_paths)
+                self.assertNotIn("sudo apt install ffmpeg", out1)
+                self.assertIn("optional on Windows", out1)
+                self.assertNotIn("&&", out1)
+                self.assertNotIn("; agent-voice-input start", out1)
+                self.assertIn(
+                    "agent-voice-input doctor --ping; if ($LASTEXITCODE -eq 0) { agent-voice-input start }",
+                    out1,
+                )
+                self.assertIn(f'notepad "{env_file}"', out1)
+                self.assertNotIn("nano ", out1)
+                mock_linux_sc.assert_not_called()
+                mock_integ_tip.assert_not_called()
+
+                # 2. Repeat init keeps existing files
+                env_file.write_text("OPENROUTER_API_KEY=sk-win-keep-123456\n", encoding="utf-8")
+                hw_file.write_text("WinKeepTerm\n", encoding="utf-8")
+                buf2 = io.StringIO()
+                with mock.patch("sys.stdout", buf2):
+                    rc2 = cli_setup._cmd_init(env=env_base)
+                self.assertEqual(rc2, 0)
+                out2 = buf2.getvalue()
+                self.assertIn("kept", out2)
+                self.assertIn("ready out of the box", out2)
+                self.assertNotIn("host dependency missing", out2)
+                self.assertNotIn("&&", out2)
+                self.assertNotIn("; agent-voice-input start", out2)
+                self.assertIn(
+                    "agent-voice-input doctor --ping; if ($LASTEXITCODE -eq 0) { agent-voice-input start }",
+                    out2,
+                )
+
+                # 3. init --force updates config.toml while preserving .env and personal hotwords
+                buf3 = io.StringIO()
+                with mock.patch("sys.stdout", buf3):
+                    rc3 = cli_setup._cmd_init(force=True, hotkey="F8", env=env_base)
+                self.assertEqual(rc3, 0)
+                self.assertIn('key = "F8"', cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    env_file.read_text(encoding="utf-8"),
+                    "OPENROUTER_API_KEY=sk-win-keep-123456\n",
+                )
+                self.assertEqual(hw_file.read_text(encoding="utf-8"), "WinKeepTerm\n")
+
+                # 4. Custom --config path with spaces uses PowerShell-safe quoting
+                spaced_cfg = Path(td) / "My Configs" / "custom.toml"
+                buf4 = io.StringIO()
+                with mock.patch("sys.stdout", buf4):
+                    rc4 = cli_setup._cmd_init(config_path=spaced_cfg, env=env_base)
+                self.assertEqual(rc4, 0)
+                self.assertIn(f'--config "{spaced_cfg}"', buf4.getvalue())
+                self.assertNotIn("&&", buf4.getvalue())
+                self.assertIn("if ($LASTEXITCODE -eq 0)", buf4.getvalue())
+
+        install_ps1 = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+        self.assertIn('-Arguments @("doctor", "--json") -TimeoutSec 200', install_ps1)
+        self.assertIn("if ($LASTEXITCODE -eq 0)", install_ps1)
+        self.assertNotIn('doctor --ping; " + $runCmd + " start', install_ps1)
+
+    def test_o_binary_preservation_for_failed_audio_diag_and_hotwords(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-obinary-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            # WAV payload containing dense 0x0A (\n), 0x0D 0x0A (\r\n), and 0x1A (Ctrl+Z EOF) bytes
+            tricky_pcm = (b"\x0a\x00\x0d\x0a\x1a\x00\x0a\x0a" * 200)
+            wav_payload = audio_proc.pack_pcm16_mono_wav(tricky_pcm, sample_rate=16000)
+
+            seen_flags: list[tuple[str, int]] = []
+            real_os_open = os.open
+            native_has_o_binary = hasattr(os, "O_BINARY")
+            fake_o_binary = getattr(os, "O_BINARY", 0x8000)
+
+            def _tracking_open(path: str, flags: int, mode: int = 0o777) -> int:
+                seen_flags.append((os.path.basename(path), flags))
+                actual_flags = flags if native_has_o_binary else (flags & ~fake_o_binary)
+                return real_os_open(path, actual_flags, mode)
+
+            with (
+                mock.patch.object(os, "O_BINARY", fake_o_binary, create=True),
+                mock.patch.object(os, "open", side_effect=_tracking_open),
+            ):
+                saved = audio_proc.save_failed_audio(wav_payload, rt, duration_sec=1.0, label="obinary")
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertEqual(saved.read_bytes(), wav_payload)
+
+                for idx in range(12):
+                    control_ipc.append_diag_record(
+                        rt,
+                        {"seq": idx, "note": f"line-{idx}\nsecond", "zh": "语音测试"},
+                    )
+                hist = control_ipc.read_diag_history(rt, limit=5)
+                self.assertEqual([r["seq"] for r in hist], [7, 8, 9, 10, 11])
+                self.assertEqual(hist[-1]["note"], "line-11\nsecond")
+
+                # Hotwords read/edit must also open with O_BINARY so CRLF bytes stay exact
+                app_home = Path(td) / "app_home"
+                hw_dir = app_home / "hotwords"
+                hw_dir.mkdir(parents=True)
+                hw_path = hw_dir / "personal.txt"
+                crlf_bytes = b"AlphaTerm\r\nBetaTerm\r\n"
+                hw_path.write_bytes(crlf_bytes)
+                tbl = hotwords.load_hotwords_table(env={"AGENT_VOICE_INPUT_HOME": str(app_home)}, use_cache=False)
+                self.assertEqual([e.term for e in tbl.entries], ["AlphaTerm", "BetaTerm"])
+                changed = hotwords_edit.replace_hotwords_file_if_unchanged(
+                    hw_path,
+                    crlf_bytes,
+                    "AlphaTerm\r\nBetaTerm\r\nGammaTerm\r\n",
+                    env={"AGENT_VOICE_INPUT_HOME": str(app_home)},
+                )
+                self.assertTrue(changed)
+                self.assertEqual(hw_path.read_bytes(), b"AlphaTerm\r\nBetaTerm\r\nGammaTerm\r\n")
+
+            wav_opens = [fl for name, fl in seen_flags if name.endswith(".tmp") and "obinary" in name]
+            diag_opens = [fl for name, fl in seen_flags if name == control_ipc.DIAG_FILENAME]
+            hw_opens = [fl for name, fl in seen_flags if name == "personal.txt"]
+            self.assertTrue(wav_opens and all(fl & fake_o_binary for fl in wav_opens))
+            self.assertTrue(len(diag_opens) >= 2 and all(fl & fake_o_binary for fl in diag_opens))
+            self.assertTrue(len(hw_opens) >= 2 and all(fl & fake_o_binary for fl in hw_opens))
+
+    def test_windows_m1_refiner_capability_gate_and_oauth_preservation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-win-refgate-") as td:
+            fake_codex = Path(td) / "codex.exe"
+            fake_codex.write_text("stub", encoding="utf-8")
+            fake_agy = Path(td) / "agy.exe"
+            fake_agy.write_text("stub", encoding="utf-8")
+            env_api = {
+                "AGENT_VOICE_INPUT_HOME": td,
+                "OPENROUTER_API_KEY": "sk-or-test-win-123456",
+                "CODEX_BIN": str(fake_codex),
+                "AGY_BIN": str(fake_agy),
+            }
+            cfg_auto = Config()
+            cfg_auto.refiner.provider = "auto"
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn local CLI on Windows")),
+            ):
+                # 1. provider="auto" + CODEX_BIN + API key -> selects API key, never probes/selects codex-cli
+                self.assertFalse(config_mod.needs_codex_cli_auto_probe(cfg_auto, env=env_api))
+                snap = refiner.resolve_pipeline_snapshot(cfg_auto, env=env_api)
+                self.assertIsNone(snap.codex_cli_status)
+                self.assertEqual(snap.provider, "openrouter")
+                # Even if a caller injects codex_cli_status, Windows auto ignores it
+                creds = config_mod.resolve_credentials(cfg_auto, env=env_api)
+                self.assertEqual(
+                    config_mod.select_refiner_provider(
+                        cfg_auto,
+                        creds,
+                        env=env_api,
+                        oauth_status={"exists": False, "connected": False, "status": "not_configured"},
+                        codex_cli_status={"state": "chatgpt", "bin": str(fake_codex)},
+                    ),
+                    "openrouter",
+                )
+                pipe_auto = snap.explain(cfg_auto, env_api)
+                self.assertNotIn("codex-cli", pipe_auto["refiner"]["alternatives"])
+                self.assertIsNone(cli_common._format_agy_opt_in_tip(pipe_auto, cfg=cfg_auto, env=env_api))
+
+                # 2. ChatGPT OAuth priority & fail-closed lock on abnormal OAuth state remain intact
+                oauth_connected = {
+                    "exists": True,
+                    "connected": True,
+                    "status": "connected",
+                    "permissions_ok": True,
+                    "has_required_scope": True,
+                }
+                self.assertEqual(
+                    config_mod.select_refiner_provider(cfg_auto, creds, env=env_api, oauth_status=oauth_connected),
+                    "chatgpt",
+                )
+                oauth_reauth = {
+                    "exists": True,
+                    "connected": False,
+                    "status": "reauth_required",
+                    "permissions_ok": True,
+                }
+                self.assertEqual(
+                    config_mod.select_refiner_provider(cfg_auto, creds, env=env_api, oauth_status=oauth_reauth),
+                    "chatgpt",
+                )
+
+                # 3. Direct resolve_codex_cli_status short-circuits safely on Windows
+                self.assertIsNone(refiner_codex_cli.resolve_codex_cli_status(cfg_auto, env=env_api))
+                cfg_codex = Config()
+                cfg_codex.refiner.provider = "codex-cli"
+                st_codex = refiner_codex_cli.resolve_codex_cli_status(cfg_codex, env=env_api)
+                self.assertIsNotNone(st_codex)
+                assert st_codex is not None
+                self.assertEqual(st_codex["state"], "unsupported_platform")
+                self.assertIn("M3", st_codex["reason"])
+
+                # 4. Explicit codex-cli and agy report clear unsupported messages and raise ConfigError on create_refiner
+                for bad_prov in ("codex-cli", "agy"):
+                    cfg_exp = Config()
+                    cfg_exp.refiner.provider = bad_prov
+                    exp_snap = refiner.resolve_pipeline_snapshot(cfg_exp, env=env_api)
+                    self.assertEqual(exp_snap.provider, bad_prov)
+                    exp_pipe = exp_snap.explain(cfg_exp, env_api)
+                    self.assertFalse(exp_pipe["refiner"]["ready"])
+                    self.assertIn("native Windows", exp_pipe["refiner"]["reason"])
+                    self.assertIn("M3", exp_pipe["refiner"]["reason"])
+                    self.assertIn("auth login", exp_pipe["refiner"]["reason"])
+                    rows = cli_common._format_pipeline_rows(exp_pipe, cfg=cfg_exp, creds=creds)
+                    self.assertTrue(any("native Windows" in r for r in rows))
+                    unready_row = cli_setup._format_init_unready_refiner_row(exp_pipe, cfg=cfg_exp, creds=creds)
+                    self.assertIsNotNone(unready_row)
+                    assert unready_row is not None
+                    self.assertIn("native Windows", unready_row)
+                    with self.assertRaises(config_mod.ConfigError) as cm:
+                        refiner.create_refiner(cfg_exp, creds, env=env_api)
+                    self.assertIn("native Windows", str(cm.exception))
+                    self.assertIn("M3", str(cm.exception))
+
+                    # doctor marks refiner failed with actionable fix
+                    doc_st = cli_doctor._DoctorState(
+                        cfg=cfg_exp,
+                        env=dict(env_api),
+                        creds=creds,
+                        rt_dir=Path(td),
+                        as_json=True,
+                        all_secrets=(),
+                        pipeline=exp_pipe,
+                        oauth_status=exp_snap.oauth_status,
+                        codex_cli_status=exp_snap.codex_cli_status,
+                        raw_ref_prov=bad_prov,
+                        resolved_ref_prov=bad_prov,
+                        asr_is_single_hop=False,
+                    )
+                    cli_doctor._doctor_check_refiner(doc_st)
+                    self.assertIn("refiner", doc_st.failed_sections)
+                    self.assertFalse(doc_st.ref_ping_needed)
+                    self.assertTrue(any("native Windows" in ln for ln in doc_st.lines_out))
+                    self.assertTrue(any("auth login" in fx for fx in doc_st.fixes))
+
+    def test_windows_m1_once_blocks_unsupported_local_cli_before_recording(self) -> None:
+        combos = (
+            ("openai", "agy", {"OPENAI_API_KEY": "sk-test-win-openai-123456"}),
+            ("openai", "codex-cli", {"OPENAI_API_KEY": "sk-test-win-openai-123456"}),
+            ("gemini", "agy", {"GEMINI_API_KEY": "AIzaSyTestWinGemini123456"}),
+            ("gemini", "codex-cli", {"GEMINI_API_KEY": "AIzaSyTestWinGemini123456"}),
+        )
+        for asr_prov, ref_prov, key_env in combos:
+            with self.subTest(asr=asr_prov, refiner=ref_prov):
+                with tempfile.TemporaryDirectory(prefix="avi-win-once-gate-") as td:
+                    app_home = Path(td) / "home"
+                    rt_dir = Path(td) / "rt"
+                    app_home.mkdir()
+                    cfg_path = app_home / "config.toml"
+                    cfg_path.write_text(
+                        f'[asr]\nprovider = "{asr_prov}"\n\n[refiner]\nprovider = "{ref_prov}"\n',
+                        encoding="utf-8",
+                    )
+                    env = {
+                        "AGENT_VOICE_INPUT_HOME": str(app_home),
+                        "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                        **key_env,
+                    }
+                    rec_starts = 0
+                    rec_stops = 0
+
+                    class _FailIfUsedPlatform:
+                        def get_foreground_window(self) -> platform_common.ForegroundWindow:
+                            raise AssertionError("must not probe foreground window before refiner check")
+
+                        def start_recording(self, _rt: Path) -> None:
+                            nonlocal rec_starts
+                            rec_starts += 1
+                            raise AssertionError("must not start recording for unsupported local CLI refiner")
+
+                        def stop_recording(self) -> tuple[bytes, str]:
+                            nonlocal rec_stops
+                            rec_stops += 1
+                            return (b"", "mic")
+
+                        def close(self) -> None:
+                            return None
+
+                    err_buf = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(sys, "platform", "win32"),
+                        mock.patch.object(daemon, "create_platform", return_value=_FailIfUsedPlatform()) as mock_plat,
+                        mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn local CLI")),
+                        mock.patch("sys.stderr", err_buf),
+                    ):
+                        rc = cli.main(["once", "--config", str(cfg_path), "--dry-run"])
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(rec_starts, 0)
+                    self.assertEqual(rec_stops, 0)
+                    mock_plat.assert_not_called()
+                    self.assertFalse((rt_dir / control_ipc.DIAG_FILENAME).exists())
+                    self.assertFalse((rt_dir / "failed").exists())
+                    err_txt = err_buf.getvalue()
+                    self.assertIn("native Windows", err_txt)
+                    self.assertIn("M3", err_txt)
+                    self.assertIn("auth login", err_txt)
+                    self.assertIn("--refiner off", err_txt)
+
+                    # Direct run_pipeline_once also rejects before creating ASR provider or tracker
+                    cfg_direct = Config()
+                    cfg_direct.asr.provider = asr_prov
+                    cfg_direct.refiner.provider = ref_prov
+                    with (
+                        mock.patch.object(sys, "platform", "win32"),
+                        mock.patch.object(daemon_pipeline, "create_asr_provider", side_effect=AssertionError("must not create ASR")),
+                    ):
+                        with self.assertRaises(config_mod.ConfigError):
+                            daemon_pipeline.run_pipeline_once(b"RIFF", cfg=cfg_direct, env=env)
+
+                    # Explicit --refiner off bypasses the M3 gate cleanly
+                    cfg_off = Config()
+                    cfg_off.asr.provider = asr_prov
+                    cfg_off.refiner.provider = "off"
+                    with mock.patch.object(sys, "platform", "win32"):
+                        config_mod.validate_refiner_platform_support(cfg_off)
+
+    def test_windows_m1_restart_start_daemon_block_unsupported_local_cli_before_side_effects(self) -> None:
+        combos = (
+            ("openai", "agy", {"OPENAI_API_KEY": "sk-test-win-openai-123456"}),
+            ("openai", "codex-cli", {"OPENAI_API_KEY": "sk-test-win-openai-123456"}),
+            ("gemini", "agy", {"GEMINI_API_KEY": "AIzaSyTestWinGemini123456"}),
+            ("gemini", "codex-cli", {"GEMINI_API_KEY": "AIzaSyTestWinGemini123456"}),
+        )
+        for asr_prov, ref_prov, key_env in combos:
+            with self.subTest(asr=asr_prov, refiner=ref_prov):
+                with tempfile.TemporaryDirectory(prefix="avi-win-restart-gate-") as td:
+                    app_home = Path(td) / "home"
+                    rt_dir = Path(td) / "rt"
+                    app_home.mkdir()
+                    rt_dir.mkdir()
+                    (rt_dir / "daemon.pid").write_text("424242\n", encoding="utf-8")
+                    cfg_path = app_home / "config.toml"
+                    cfg_path.write_text(
+                        f'[asr]\nprovider = "{asr_prov}"\n\n[refiner]\nprovider = "{ref_prov}"\n',
+                        encoding="utf-8",
+                    )
+                    env = {
+                        "AGENT_VOICE_INPUT_HOME": str(app_home),
+                        "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                        **key_env,
+                    }
+
+                    # 1. restart must reject BEFORE stopping existing running daemon
+                    err_restart = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(sys, "platform", "win32"),
+                        mock.patch.object(cli_run, "_cmd_stop", side_effect=AssertionError("must not stop running daemon")) as mock_stop,
+                        mock.patch.object(cli_run, "_cmd_start", side_effect=AssertionError("must not call _cmd_start")) as mock_start,
+                        mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn subprocess")),
+                        mock.patch("sys.stderr", err_restart),
+                    ):
+                        rc_restart = cli.main(["restart", "--config", str(cfg_path)])
+                    self.assertEqual(rc_restart, 2)
+                    mock_stop.assert_not_called()
+                    mock_start.assert_not_called()
+                    self.assertIn("native Windows", err_restart.getvalue())
+                    self.assertIn("M3", err_restart.getvalue())
+
+                    # 2. start must reject BEFORE spawning detached daemon or probing status
+                    err_start = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(sys, "platform", "win32"),
+                        mock.patch.object(
+                            cli_run._os_compat,
+                            "spawn_detached_daemon",
+                            side_effect=AssertionError("must not spawn daemon"),
+                        ) as mock_spawn,
+                        mock.patch.object(
+                            control_ipc,
+                            "probe_daemon_status",
+                            side_effect=AssertionError("must not probe status before refiner check"),
+                        ) as mock_probe,
+                        mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn subprocess")),
+                        mock.patch("sys.stderr", err_start),
+                    ):
+                        rc_start = cli.main(["start", "--config", str(cfg_path)])
+                    self.assertEqual(rc_start, 2)
+                    mock_spawn.assert_not_called()
+                    mock_probe.assert_not_called()
+                    self.assertIn("M3", err_start.getvalue())
+
+                    # 3. daemon subcommand and direct VoiceInputDaemon() reject BEFORE creating platform
+                    err_daemon = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(sys, "platform", "win32"),
+                        mock.patch.object(daemon, "create_platform", side_effect=AssertionError("must not create platform")) as mock_plat,
+                        mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn subprocess")),
+                        mock.patch("sys.stderr", err_daemon),
+                    ):
+                        rc_daemon = cli.main(["daemon", "--config", str(cfg_path)])
+                    self.assertEqual(rc_daemon, 2)
+                    mock_plat.assert_not_called()
+                    self.assertIn("M3", err_daemon.getvalue())
+
+                    cfg_direct = Config()
+                    cfg_direct.asr.provider = asr_prov
+                    cfg_direct.refiner.provider = ref_prov
+                    with (
+                        mock.patch.object(sys, "platform", "win32"),
+                        mock.patch.object(daemon, "create_platform", side_effect=AssertionError("must not create platform")),
+                    ):
+                        with self.assertRaises(config_mod.ConfigError):
+                            daemon.VoiceInputDaemon(cfg_direct, env=env, runtime_dir=rt_dir)
+
+    def test_windows_m1_doctor_two_stage_unsupported_local_cli_does_not_recommend_start(self) -> None:
+        for ref_prov in ("agy", "codex-cli"):
+            with self.subTest(refiner=ref_prov):
+                with tempfile.TemporaryDirectory(prefix="avi-win-doc-2stage-") as td:
+                    app_home = Path(td) / "home"
+                    rt_dir = Path(td) / "rt"
+                    app_home.mkdir()
+                    rt_dir.mkdir()
+                    env = {
+                        "AGENT_VOICE_INPUT_HOME": str(app_home),
+                        "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                        "OPENAI_API_KEY": "sk-test-win-openai-123456",
+                        "PATH": "",
+                    }
+                    cfg = Config()
+                    cfg.asr.provider = "openai"
+                    cfg.refiner.provider = ref_prov
+                    fake_host = {
+                        "powershell_ok": True,
+                        "powershell_exe": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                        "ps_version": "5.1.19041",
+                        "winmm_devs": 1,
+                        "wasapi_ok": True,
+                        "fg_process": "WindowsTerminal",
+                        "fg_title": "PowerShell",
+                        "bridge_conflicts": [],
+                    }
+                    out_buf = io.StringIO()
+                    with (
+                        mock.patch.object(sys, "platform", "win32"),
+                        mock.patch.object(platform_windows, "is_native_windows", return_value=True),
+                        mock.patch.object(platform_windows, "probe_windows_host", return_value=fake_host),
+                        mock.patch.object(audio_proc, "resolve_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")),
+                        mock.patch.object(session_ctx.SessionTracker, "resolve_session", return_value=None),
+                        mock.patch.object(control_ipc, "probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                        mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn local CLI")),
+                        mock.patch("sys.stdout", out_buf),
+                    ):
+                        rc = cli_doctor._cmd_doctor(cfg, env, ping=False, as_json=False)
+                    self.assertEqual(rc, 1)
+                    out = out_buf.getvalue()
+                    self.assertIn(f"[refiner]   FAIL {ref_prov}", out)
+                    self.assertIn("native Windows", out)
+                    self.assertIn("M3", out)
+                    self.assertNotIn("agent-voice-input start", out)
+                    self.assertNotIn("agent-voice-input restart", out)
+                    self.assertIn("[daemon]    stopped", out)
+                    next_lines = [ln for ln in out.splitlines() if ln.startswith("Next:")]
+                    self.assertEqual(len(next_lines), 1)
+                    next_line = next_lines[0]
+                    self.assertNotIn("agent-voice-input start", next_line)
+                    self.assertNotIn("agent-voice-input restart", next_line)
+                    self.assertIn("agent-voice-input auth login", next_line)
+                    self.assertIn("--refiner off", next_line)
+
+                    # Also verify JSON report lines & fixes for stopped, config/code drift,
+                    # native bridge failure (multi-failure), and unresponsive daemon scenarios.
+                    scenarios = (
+                        (
+                            "stopped",
+                            {"ok": False, "state": "stopped"},
+                            fake_host,
+                            ("agent-voice-input auth login", "--refiner off"),
+                        ),
+                        (
+                            "running_drift",
+                            {
+                                "ok": True,
+                                "pid": 4321,
+                                "state": "idle",
+                                "version": "0.0.1",
+                                "config_sig": "old-sig",
+                                "shim_ok": True,
+                                "pipeline": {"asr": {"ready": True}},
+                            },
+                            fake_host,
+                            ("agent-voice-input auth login", "--refiner off"),
+                        ),
+                        (
+                            "running_bridge_fail_and_drift",
+                            {
+                                "ok": True,
+                                "pid": 4321,
+                                "state": "idle",
+                                "version": "0.0.1",
+                                "config_sig": "old-sig",
+                                "shim_ok": False,
+                                "shim_error": "hotkey hook failed",
+                                "pipeline": {"asr": {"ready": True}},
+                            },
+                            fake_host,
+                            ("fix the FAIL item(s) above",),
+                        ),
+                        (
+                            "unresponsive_and_host_fail",
+                            {
+                                "ok": False,
+                                "state": "unresponsive",
+                                "pid": 4321,
+                                "error": "control pipe timeout",
+                            },
+                            {**fake_host, "wasapi_ok": False, "wasapi_state": "no_default"},
+                            ("agent-voice-input diagnose",),
+                        ),
+                    )
+                    for sc_name, dst_payload, host_payload, expected_next_tokens in scenarios:
+                        with self.subTest(scenario=sc_name):
+                            json_buf = io.StringIO()
+                            with (
+                                mock.patch.object(sys, "platform", "win32"),
+                                mock.patch.object(platform_windows, "is_native_windows", return_value=True),
+                                mock.patch.object(platform_windows, "probe_windows_host", return_value=host_payload),
+                                mock.patch.object(audio_proc, "resolve_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")),
+                                mock.patch.object(session_ctx.SessionTracker, "resolve_session", return_value=None),
+                                mock.patch.object(control_ipc, "probe_daemon_status", return_value=dst_payload),
+                                mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn local CLI")),
+                                mock.patch("sys.stdout", json_buf),
+                            ):
+                                sc_rc = cli_doctor._cmd_doctor(cfg, env, ping=False, as_json=True)
+                            self.assertEqual(sc_rc, 1)
+                            report = json.loads(json_buf.getvalue())
+                            lines_joined = "\n".join(report["lines"])
+                            fixes_joined = "\n".join(report["fixes"])
+                            self.assertNotIn("agent-voice-input start", lines_joined)
+                            self.assertNotIn("agent-voice-input restart", lines_joined)
+                            self.assertNotIn("agent-voice-input start", fixes_joined)
+                            self.assertNotIn("agent-voice-input restart", fixes_joined)
+                            self.assertTrue(
+                                any("auth login" in fx and "--refiner off" in fx for fx in report["fixes"])
+                            )
+                            sc_next = [ln for ln in report["lines"] if ln.startswith("Next:")]
+                            self.assertEqual(len(sc_next), 1)
+                            for tok in expected_next_tokens:
+                                self.assertIn(tok, sc_next[0])
+
+                    # Even when daemon is running with config drift, Next must not recommend bare restart
+                    drift_st = cli_doctor._DoctorState(
+                        cfg=cfg,
+                        env=dict(env),
+                        creds=config_mod.resolve_credentials(cfg, env),
+                        rt_dir=rt_dir,
+                        as_json=True,
+                        all_secrets=(),
+                        ok_all=False,
+                        asr_ready=True,
+                        daemon_running=True,
+                        daemon_config_drift=True,
+                        daemon_config_drift_reason="config.toml changed",
+                        failed_sections={"refiner"},
+                        refiner_platform_unsupported=True,
+                    )
+                    drift_next = cli_doctor._format_doctor_next_line(drift_st)
+                    self.assertNotIn("agent-voice-input restart", drift_next)
+                    self.assertNotIn("agent-voice-input start", drift_next)
+                    self.assertIn("agent-voice-input auth login", drift_next)
+
+    def test_windows_m1_doctor_gemini_single_hop_reports_m3_limit(self) -> None:
+        for ref_prov in ("agy", "codex-cli"):
+            with self.subTest(refiner=ref_prov):
+                with tempfile.TemporaryDirectory(prefix="avi-win-doc-1hop-") as td:
+                    app_home = Path(td) / "home"
+                    rt_dir = Path(td) / "rt"
+                    app_home.mkdir()
+                    rt_dir.mkdir()
+                    env = {
+                        "AGENT_VOICE_INPUT_HOME": str(app_home),
+                        "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                        "GEMINI_API_KEY": "AIzaSyTestWinGemini123456",
+                        "PATH": "",
+                    }
+                    cfg = Config()
+                    cfg.asr.provider = "gemini"
+                    cfg.refiner.provider = ref_prov
+                    cfg.refiner.force_on_single_hop = False
+                    fake_host = {
+                        "powershell_ok": True,
+                        "powershell_exe": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                        "ps_version": "5.1.19041",
+                        "winmm_devs": 1,
+                        "wasapi_ok": True,
+                        "fg_process": "WindowsTerminal",
+                        "fg_title": "PowerShell",
+                        "bridge_conflicts": [],
+                    }
+                    json_buf = io.StringIO()
+                    with (
+                        mock.patch.object(sys, "platform", "win32"),
+                        mock.patch.object(platform_windows, "is_native_windows", return_value=True),
+                        mock.patch.object(platform_windows, "probe_windows_host", return_value=fake_host),
+                        mock.patch.object(audio_proc, "resolve_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")),
+                        mock.patch.object(session_ctx.SessionTracker, "resolve_session", return_value=None),
+                        mock.patch.object(control_ipc, "probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                        mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn local CLI")),
+                        mock.patch("sys.stdout", json_buf),
+                    ):
+                        rc = cli_doctor._cmd_doctor(cfg, env, ping=False, as_json=True)
+                    self.assertEqual(rc, 1)
+                    report = json.loads(json_buf.getvalue())
+                    self.assertFalse(report["ok"])
+                    self.assertTrue(report["pipeline"]["asr"]["single_hop"])
+                    self.assertFalse(report["pipeline"]["refiner"]["bypassed"])
+                    self.assertFalse(report["pipeline"]["refiner"]["ready"])
+                    self.assertIn("native Windows", report["pipeline"]["refiner"]["reason"])
+                    self.assertIn("M3", report["pipeline"]["refiner"]["reason"])
+                    lines_joined = "\n".join(report["lines"])
+                    fixes_joined = "\n".join(report["fixes"])
+                    self.assertIn(f"[refiner]   FAIL {ref_prov}", lines_joined)
+                    self.assertNotIn("[refiner]   bypassed", lines_joined)
+                    self.assertNotIn("agent-voice-input start", lines_joined)
+                    self.assertNotIn("agent-voice-input restart", lines_joined)
+                    self.assertNotIn("agent-voice-input start", fixes_joined)
+                    self.assertNotIn("agent-voice-input restart", fixes_joined)
+                    next_lines = [ln for ln in report["lines"] if ln.startswith("Next:")]
+                    self.assertEqual(len(next_lines), 1)
+                    self.assertNotIn("agent-voice-input start", next_lines[0])
+                    self.assertNotIn("agent-voice-input restart", next_lines[0])
+                    self.assertIn("agent-voice-input auth login", next_lines[0])
+                    self.assertIn("--refiner off", next_lines[0])
+                    self.assertTrue(any("--refiner off" in fx and "auth login" in fx for fx in report["fixes"]))
+
+    def test_windows_oneshot_commands_pass_cache_dir_and_no_double_hotkey_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-win-cachedir-") as td:
+            cache_dir = Path(td) / "shim-cache"
+            env = {"AGENT_VOICE_INPUT_WIN_CACHE_DIR": str(cache_dir)}
+            cfg = Config()
+            seen_cmds: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                payload = json.dumps(
+                    {
+                        "ok": True,
+                        "ps_version": "5.1.19041",
+                        "wave_in_devs": 1,
+                        "hwnd": 42,
+                        "process": "WindowsTerminal",
+                        "title": "PowerShell",
+                    }
+                )
+                return subprocess.CompletedProcess(cmd, 0, payload + "\n", "")
+
+            with (
+                mock.patch.object(platform_windows, "resolve_windows_powershell_exe", return_value=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+                mock.patch.object(platform_windows, "detect_windows_bridge_hotkey_conflicts", return_value=[]),
+                mock.patch.object(platform_windows.subprocess, "run", side_effect=_fake_run),
+            ):
+                info = platform_windows.probe_windows_host(cfg, env=env)
+                self.assertTrue(info["powershell_ok"])
+                self.assertIn("-CacheDir", seen_cmds[-1])
+                self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("-CacheDir") + 1], str(cache_dir))
+
+                win_plat = platform_windows.WindowsPlatform(cfg, env=env)
+                with mock.patch.object(win_plat, "_standalone_subprocess_run", return_value=_fake_run):
+                    fg = win_plat._probe_standalone_without_shim(probe_deadline=time.monotonic() + 5.0)
+                self.assertEqual(fg.process, "WindowsTerminal")
+                self.assertIn("-CacheDir", seen_cmds[-1])
+                self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("-CacheDir") + 1], str(cache_dir))
+
+            kt_cmds: list[list[str]] = []
+            with (
+                mock.patch.object(platform_windows, "resolve_windows_powershell_exe", return_value=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+                mock.patch.object(platform_windows, "stream_key_test_proc", side_effect=lambda cmd, **_kw: kt_cmds.append(list(cmd)) or 0),
+                mock.patch.object(
+                    platform_win_shim,
+                    "validate_hotkey_for_platform",
+                    wraps=platform_win_shim.validate_hotkey_for_platform,
+                ) as mock_val,
+            ):
+                rc = platform_windows.run_windows_key_test(cfg, seconds=5, env=env)
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_val.call_count, 1)
+            self.assertIn("-CacheDir", kt_cmds[0])
+            self.assertEqual(kt_cmds[0][kt_cmds[0].index("-CacheDir") + 1], str(cache_dir))
+
+    @unittest.skipIf(os.name == "nt", "POSIX-only fchmod deduplication check")
+    def test_append_transcript_record_posix_uses_fchmod_without_pre_open_chmod(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-n1-posix-") as td:
+            tdir = Path(td) / "transcripts"
+            rec = {
+                "id": "20261218-100000-abcd",
+                "ts": "2026-12-18T10:00:00+08:00",
+                "asr_text": "hello",
+                "final_text": "hello",
+            }
+            p1 = audio_proc.append_transcript_record(tdir, rec)
+            self.assertIsNotNone(p1)
+            with (
+                mock.patch.object(_os_compat, "chmod_private", wraps=_os_compat.chmod_private) as mock_chmod,
+                mock.patch.object(_os_compat, "fchmod_private", wraps=_os_compat.fchmod_private) as mock_fchmod,
+            ):
+                p2 = audio_proc.append_transcript_record(tdir, rec)
+            self.assertEqual(p2, p1)
+            mock_chmod.assert_not_called()
+            mock_fchmod.assert_called_once()
 
 
 @unittest.skipUnless(os.name == "nt", "native Windows host integration checks")

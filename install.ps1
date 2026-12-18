@@ -497,7 +497,7 @@ try {
 
     # 6. Run optional doctor --json (soft check; missing API keys are expected on fresh install)
     if (-not $SkipDoctor) {
-        $docRes = Invoke-NativeCapture -FilePath $aviBin -Arguments @("doctor", "--json") -TimeoutSec 30
+        $docRes = Invoke-NativeCapture -FilePath $aviBin -Arguments @("doctor", "--json") -TimeoutSec 200
         $result.doctor_exit_code = $docRes.exit_code
         if (-not [string]::IsNullOrWhiteSpace($docRes.stdout)) {
             try {
@@ -522,7 +522,7 @@ try {
             $result.next_steps.Add("Edit " + (Join-Path $result.app_home ".env") + ": uncomment and add 1 Stage 1 ASR API key")
         }
         $result.next_steps.Add("Optional (ChatGPT subscribers): " + $runCmd + " auth login")
-        $result.next_steps.Add($runCmd + " doctor --ping; " + $runCmd + " start")
+        $result.next_steps.Add($runCmd + ' doctor --ping; if ($LASTEXITCODE -eq 0) { ' + $runCmd + ' start }')
     }
 
     if ($serviceFailed) {
