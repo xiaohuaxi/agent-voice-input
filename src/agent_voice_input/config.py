@@ -928,14 +928,14 @@ def expand_user_path(
     env: Mapping[str, str] | None = None,
     home_dir: str | Path | None = None,
 ) -> Path:
-    """Expand leading ``~`` honoring explicit ``home_dir`` or ``env['HOME']`` first."""
+    """Expand leading ``~`` honoring explicit ``home_dir`` or ``env`` user home first."""
     s = str(raw_path).strip()
     if s == "~" or s.startswith("~/") or s.startswith("~\\"):
         home: str | None = None
         if home_dir is not None:
             home = str(home_dir)
-        elif env is not None and env.get("HOME", "").strip():
-            home = env["HOME"].strip()
+        elif env is not None:
+            home = _os_compat.resolve_env_home(env) or None
         if home:
             return Path(home) if len(s) == 1 else Path(home) / s[2:]
     return Path(os.path.expanduser(s))
@@ -1069,12 +1069,12 @@ def resolve_app_home_dir(
     *,
     home_dir: str | Path | None = None,
 ) -> Path | None:
-    """Resolve ``~/.agent-voice-input`` (or ``AGENT_VOICE_INPUT_HOME``) without leaking host ``HOME`` into hermetic dicts."""
+    """Resolve app home (``AGENT_VOICE_INPUT_HOME``, Windows ``%LOCALAPPDATA%\\agent-voice-input``, or ``~/.agent-voice-input``)."""
     if home_dir is not None:
         return Path(home_dir) / ".agent-voice-input"
     explicit = env is not None and env is not os.environ
     src = os.environ if env is None else env
-    raw_home = (src.get("HOME") or "").strip()
+    raw_home = _os_compat.resolve_env_home(src)
     if raw_app_home := (src.get("AGENT_VOICE_INPUT_HOME") or "").strip():
         if explicit and raw_app_home.startswith("~") and (not raw_home or _is_other_user_tilde(raw_app_home)):
             raise ConfigError(
@@ -1086,13 +1086,7 @@ def resolve_app_home_dir(
                 f"AGENT_VOICE_INPUT_HOME must be an absolute path, got {raw_app_home!r}"
             )
         return expanded
-    if raw_home:
-        if explicit and _is_other_user_tilde(raw_home):
-            return None
-        return Path(raw_home) / ".agent-voice-input"
-    if explicit:
-        return None
-    return Path.home() / ".agent-voice-input"
+    return _os_compat.default_app_home_dir(src, explicit=explicit)
 
 
 def get_runtime_dir(
@@ -1101,12 +1095,12 @@ def get_runtime_dir(
     uid: int | None = None,
     create: bool = False,
 ) -> Path:
-    """Return ``${XDG_RUNTIME_DIR}/agent-voice-input`` (or ``~/.cache/agent-voice-input``)."""
+    """Return runtime directory (``AGENT_VOICE_INPUT_RUNTIME_DIR``, Windows ``<app_home>\\runtime``, or POSIX XDG/cache)."""
     src_env = os.environ if env is None else env
     explicit_rt = (src_env.get("AGENT_VOICE_INPUT_RUNTIME_DIR") or "").strip()
     if explicit_rt:
         explicit = env is not None and env is not os.environ
-        raw_home = (src_env.get("HOME") or "").strip()
+        raw_home = _os_compat.resolve_env_home(src_env)
         if explicit and explicit_rt.startswith("~") and (not raw_home or _is_other_user_tilde(explicit_rt)):
             raise ConfigError(
                 f"AGENT_VOICE_INPUT_RUNTIME_DIR must be an absolute path: {explicit_rt!r}"
@@ -1117,21 +1111,28 @@ def get_runtime_dir(
                 f"AGENT_VOICE_INPUT_RUNTIME_DIR must be an absolute path, got {explicit_rt!r}"
             )
     else:
-        xdg = (src_env.get("XDG_RUNTIME_DIR") or "").strip()
-        xdg_path = Path(xdg) if xdg else None
-        if xdg_path is not None and xdg_path.is_absolute():
-            rt_dir = xdg_path / "agent-voice-input"
-        else:
-            cache_home = (src_env.get("XDG_CACHE_HOME") or "").strip()
-            cache_path = expand_user_path(cache_home, env=src_env) if cache_home else None
-            if cache_path is not None and cache_path.is_absolute():
-                base_cache = cache_path
-            else:
-                base_cache = expand_user_path("~", env=src_env) / ".cache"
-            rt_dir = base_cache / "agent-voice-input"
+        rt_dir = _os_compat.default_runtime_dir(
+            src_env, expand_fn=lambda p: expand_user_path(p, env=src_env)
+        )
     if create:
         ensure_secure_dir(rt_dir, expected_uid=uid)
     return rt_dir
+
+
+def get_cache_dir(
+    env: Mapping[str, str] | None = None,
+    *,
+    uid: int | None = None,
+    create: bool = False,
+) -> Path:
+    """Return cache directory (Windows ``%LOCALAPPDATA%\\agent-voice-input\\cache`` or POSIX ``~/.cache/agent-voice-input``)."""
+    src_env = os.environ if env is None else env
+    cache_dir = _os_compat.default_cache_dir(
+        src_env, expand_fn=lambda p: expand_user_path(p, env=src_env)
+    )
+    if create:
+        ensure_secure_dir(cache_dir, expected_uid=uid)
+    return cache_dir
 
 
 def resolve_archive_audio_dir(

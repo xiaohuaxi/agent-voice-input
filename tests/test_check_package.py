@@ -76,6 +76,7 @@ def _create_minimal_repo(
         "http_transport.py",
         "llm_common.py",
         "platform_common.py",
+        "platform_windows.py",
         "workspace_ctx.py",
         "_remote_probe.py",
         "remote_ssh.py",

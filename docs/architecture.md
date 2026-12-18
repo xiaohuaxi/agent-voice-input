@@ -62,6 +62,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `mac_shim/*.swift` | Swift helper (`BridgeMain`, `HotkeyEngine`, `WindowProbe`, `ClipboardGuard`, `AudioMonitor`, `HudPanel`, `HudLayout`, `SelfCheck`). |
 | `platform_win_shim.py` | Shared `win_shim` JSONL RPC base (`WinShimPlatformBase`): WASAPI capture generation tracking, HUD/beep dispatch, clipboard protection, `SendInput` paste choreography, anti-cross-talk foreground rechecks. |
 | `platform_wsl.py` | Thin WSL2 subclass (`WslPlatform(WinShimPlatformBase)`): `powershell.exe` lookup, `wslpath`, standalone probe, optional WSLg PulseAudio fallback. |
+| `platform_windows.py` | Native Windows subclass (`WindowsPlatform(WinShimPlatformBase)`): hard-pinned PS 5.1, reverse-TCP `win_shim` transport, Win32 `KILL_ON_JOB_CLOSE` Job Object, read-only WSL2/dual-bridge hotkey conflict detection. |
 | `win_shim.ps1` + `win_shim/*.cs` | 7-bit ASCII PS 5.1 host + C# DLL (`NativeBridge`, `HotkeyEngine`, `WasapiRecorder`, `ClipboardGuard`, `HudPill`, `SelfCheck`). |
 | `platform_linux.py` | Linux desktop: session validation, PulseAudio, `tmux`/X11/Wayland delivery, `gdbus` HUD. |
 | `linux_env.py` | Pure parsers for Linux session, PulseAudio sources, `gsettings`, `xprop`, X11 modifiers. |
@@ -117,8 +118,8 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 ### Runtime & Host Dependencies
 - **Stdlib-only Python 3.10+**: `src/agent_voice_input/` and `bin/agent-voice-input` use zero third-party Python packages; vendored zero-dependency helpers live under `src/agent_voice_input/_vendor/py_zerokit/` (prefer reuse; upgrade/drift-check via `py-zerokit-vendor sync` / `check`).
 - **Host binaries**:
-  - `ffmpeg`: audio capture, decoding, OpenRouter `/audio/transcriptions` & single-hop 64 kbps MP3 pre-compression (graceful WAV fallback when absent), and optional MP3 archive encoding.
-  - `powershell.exe` (WSL2): native Windows hotkey, WASAPI capture, HUD, and clipboard bridge.
+  - `ffmpeg`: audio capture, decoding, OpenRouter `/audio/transcriptions` & single-hop 64 kbps MP3 pre-compression (graceful WAV fallback when absent), and optional MP3 archive encoding (optional on native Windows where WASAPI captures 16 kHz PCM WAV natively).
+  - `powershell.exe` (Windows / WSL2): Windows PowerShell 5.1 host for native hotkey, WASAPI capture, HUD, and clipboard bridge (hard-pinned to `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` on native Windows; never falls back to `pwsh`).
   - `swiftc` + `osascript` (macOS): on-demand `mac_shim` compilation and Ghostty scripting.
   - `tmux`, `xclip`, `xdotool`, `wl-copy`, `gdbus`, `gsettings` (Linux): delivery, HUD, and shortcuts.
   - Optional Stage 2 CLI refiners: `codex` (`>= 0.177.3`, uses `codex app-server` which upstream currently marks `[experimental]`) and `agy` (`agy acp`).
@@ -129,7 +130,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 - **Env compatibility**: Preserve `nvm`/`fnm`/Homebrew non-interactive `PATH`, macOS system symlinks, inherited `setgid`/`sticky` bits, enterprise/team subscription accounts, and nullable upstream fields.
 - **Transient-error recovery**: Prefer exponential backoff and cooldown recovery for upstream network or local helper process transient errors rather than permanent lockout on a single timeout.
 - **Zero-prose telemetry**: `redact_secrets` scrubs logs, exceptions, `status`, and `diag.jsonl`. Never write speech prose, session context, or hotword terms into `status`, `daemon.log`, or `diag.jsonl`.
-- **App dir** (`~/.agent-voice-input` / `AGENT_VOICE_INPUT_HOME`):
+- **App dir** (`~/.agent-voice-input` on POSIX / `%LOCALAPPDATA%\agent-voice-input` on Windows, or `AGENT_VOICE_INPUT_HOME`):
   - `config.toml`, `.env`, `auth/` (`0700`, containing `0600` `chatgpt.json` and `jwks_cache.json` for official OpenAI OAuth; completely isolated from `~/.codex/auth.json`), `hotwords/personal.txt` (when `init` targets `<app_dir>` and no `.gitignore` exists yet, it creates a default `/*` whitelist `.gitignore` allowing only `.gitignore` and `hotwords/` and ignoring `.env`, `auth/`, `config.toml`, `audio/`, `transcripts/`, and `general/`; external config paths do not create `.gitignore`, and pre-existing user `.gitignore` files are left unmodified).
   - Opt-in `[archive]` (`archive.save_audio` and `archive.save_transcripts` both default `false`, controlled independently):
     - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning; falls back to `.m4a` / `.wav` if `ffmpeg` or MP3 encoding fails).

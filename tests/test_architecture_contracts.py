@@ -328,6 +328,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "ffmpeg_recorder",
             "platform_win_shim",
             "platform_wsl",
+            "platform_windows",
             "platform_macos",
             "platform_linux",
             "linux_hotkeys_common",
@@ -371,6 +372,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "ffmpeg_recorder",
                 "platform_win_shim",
                 "platform_wsl",
+                "platform_windows",
                 "platform_macos",
                 "platform_linux",
                 "linux_hotkeys_common",
@@ -437,6 +439,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             )
         for mod_name in (
             "platform_win_shim",
+            "platform_windows",
             "platform_macos",
             "platform_linux",
             "linux_hotkeys_common",
@@ -475,6 +478,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
         for mod_name in ("platform_common", "ffmpeg_recorder"):
             for forbidden_plat_dep in (
                 "platform_win_shim",
+                "platform_windows",
                 "platform_macos",
                 "platform_linux",
                 "linux_hotkeys_common",
@@ -572,6 +576,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "ffmpeg_recorder",
                 "platform_win_shim",
                 "platform_wsl",
+                "platform_windows",
                 "platform_macos",
                 "platform_linux",
                 "linux_hotkeys_common",
@@ -862,7 +867,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
             "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_codex_cli', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_retry', 'http_transport', "
-            "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', "
+            "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_windows', 'platform_macos', 'platform_linux', "
             "'linux_hotkeys_common', 'linux_hotkeys_gnome', 'linux_hotkeys_kde', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', 'workspace_grokbot', "
             "'session_model', 'session_discovery', 'session_registry', 'session_ctx', "
@@ -963,7 +968,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'asr_base', 'asr_doubao', 'asr_providers', "
                 "'refiner_core', 'refiner_agy', 'refiner_codex_cli', 'refiner_responses', 'refiner', "
                 "'http_retry', 'http_transport', 'llm_common', "
-                "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', "
+                "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_windows', 'platform_macos', 'platform_linux', "
                 "'linux_env', 'linux_hotkeys_common', 'linux_hotkeys_gnome', 'linux_hotkeys_kde', 'linux_hotkeys', "
                 "'audio_proc', 'hud', 'prompts', "
                 "'workspace_agy', 'workspace_codex', 'workspace_claude', 'workspace_grokbot', "

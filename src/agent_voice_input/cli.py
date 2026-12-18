@@ -1127,8 +1127,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.buffer.flush()
         return 0
 
+    from contextlib import ExitStack
     from .config import ConfigError, get_runtime_dir, load_config, load_env_files, redact_secrets
-    from .control_ipc import DaemonAlreadyRunningError
+    from .control_ipc import DaemonAlreadyRunningError, managed_daemon_log_context
 
     if args.subcmd == "auth":
         from .cli_auth import _cmd_auth
@@ -1194,6 +1195,17 @@ def main(argv: list[str] | None = None) -> int:
     }
     cfg: Config | None = None
     env: dict[str, str] | None = None
+    log_stack = ExitStack()
+    if args.subcmd == "daemon":
+        try:
+            try:
+                log_env = load_env_files(None, config_path=getattr(args, "config", None))
+            except (OSError, ConfigError):
+                log_env = dict(os.environ)
+            rt_for_log = get_runtime_dir(log_env, create=False)
+            log_stack.enter_context(managed_daemon_log_context(rt_for_log, env=log_env))
+        except Exception:
+            pass
     try:
         if args.subcmd == "stop":
             from .cli_run import _cmd_stop
@@ -1504,6 +1516,12 @@ def main(argv: list[str] | None = None) -> int:
                 from .platform_macos import run_macos_key_test
 
                 return run_macos_key_test(cfg, seconds=args.seconds, env=env)
+            from .platform_windows import is_native_windows
+
+            if is_native_windows():
+                from .platform_windows import run_windows_key_test
+
+                return run_windows_key_test(cfg, seconds=args.seconds, env=env)
             from .platform_wsl import is_wsl
 
             if is_wsl(env):
@@ -1540,6 +1558,8 @@ def main(argv: list[str] | None = None) -> int:
         eff_env = _load_env_for_redaction(env, load_env_files_fn=load_env_files, config_error_cls=ConfigError)
         print(f"error: {redact_secrets(str(exc), eff_env, cfg=cfg)}", file=sys.stderr)
         return 1
+    finally:
+        log_stack.close()
     return 0
 
 

@@ -24,6 +24,7 @@ from typing import Any, Iterable, Mapping, Sequence
 import wave
 
 from . import __version__
+from . import _os_compat
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
 from .config import (
     UTTERANCE_ID_RE,
@@ -453,6 +454,7 @@ def _decode_pcm16_via_ffmpeg(
             stderr=subprocess.PIPE,
             timeout=timeout_sec,
             check=False,
+            **_os_compat.hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:
         raise AudioError(f"ffmpeg decode timed out after {timeout_sec}s") from None
@@ -554,6 +556,7 @@ def encode_wav_to_mp3_bytes(
             stderr=subprocess.DEVNULL,
             timeout=timeout_sec,
             check=False,
+            **_os_compat.hidden_subprocess_kwargs(),
         )
     except Exception:
         return None
@@ -1180,10 +1183,11 @@ def list_saved_recordings(recordings_dir: Path) -> list[Path]:
 
 def _write_temp_0600(path: Path, data: bytes) -> None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    binary = getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary, 0o600)
     closed = False
     try:
-        os.fchmod(fd, 0o600)
+        _os_compat.fchmod_private(fd, 0o600)
         fobj = os.fdopen(fd, "wb")
         closed = True
         with fobj as f:
@@ -1218,6 +1222,7 @@ def _run_ffmpeg_transcode(
                 stderr=subprocess.DEVNULL,
                 timeout=timeout_sec,
                 check=False,
+                **_os_compat.hidden_subprocess_kwargs(),
             )
             return int(proc.returncode), False
         except (subprocess.TimeoutExpired, OSError):
@@ -1233,6 +1238,7 @@ def _run_ffmpeg_transcode(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            **_os_compat.hidden_subprocess_kwargs(),
         )
     except OSError:
         return None, True
@@ -1431,19 +1437,25 @@ def append_transcript_record(
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         with _TRANSCRIPT_WRITE_LOCK:
             with _zerokit_file_lock.acquire(lock_path, blocking=True, mode=0o600):
+                existed_pre = False
                 try:
                     st_pre = os.lstat(month_path)
-                    if not stat.S_ISREG(st_pre.st_mode):
+                    if _os_compat.is_reparse_link(st_pre) or not stat.S_ISREG(st_pre.st_mode):
                         return None
+                    existed_pre = True
                 except FileNotFoundError:
                     pass
+                if existed_pre:
+                    _os_compat.chmod_private(month_path, 0o600)
                 afd = os.open(
                     str(month_path),
-                    os.O_CREAT | os.O_RDWR | nofollow,
+                    os.O_CREAT | os.O_RDWR | nofollow | getattr(os, "O_BINARY", 0),
                     0o600,
                 )
                 with os.fdopen(afd, "r+b", buffering=0) as af:
-                    os.fchmod(af.fileno(), 0o600)
+                    _os_compat.fchmod_private(
+                        af.fileno(), 0o600, path=None if existed_pre else month_path
+                    )
                     end_pos = af.seek(0, os.SEEK_END)
                     safe_pos = end_pos
                     prefix = b""

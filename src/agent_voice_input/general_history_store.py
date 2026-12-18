@@ -1,9 +1,9 @@
-"""Thin POSIX persistence layer for ``general`` personal dictation history (Tier 2).
+"""Thin cross-platform persistence layer for ``general`` personal dictation history (Tier 2).
 
 Persists ``GeneralHistoryStore`` snapshots to ``<app_home>/general/history.json``
-(``0700`` directory, ``0600`` atomic write via ``py_zerokit.atomic_io``) with
-non-blocking directory-fd ``flock``, receiver-fingerprint isolation, 8 MiB hard
-bounds, and fail-open recovery. Never imports ``refiner*`` or ``daemon*``.
+(private directory/file permissions, atomic write via ``py_zerokit.atomic_io``) with
+non-blocking directory locking via ``_os_compat.acquire_dir_lock``, receiver-fingerprint
+isolation, 8 MiB hard bounds, and fail-open recovery. Never imports ``refiner*`` or ``daemon*``.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import threading
 from typing import Any, Callable, Mapping
 import urllib.parse
 
+from . import _os_compat
 from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io, file_lock as _zerokit_file_lock
 from .config import (
     ConfigError,
@@ -182,7 +183,7 @@ def _format_utc_iso_ts() -> str:
     )
 
 
-def _inspect_existing_general_dir(app_home: Path, *, expected_uid: int) -> Path | None:
+def _inspect_existing_general_dir(app_home: Path, *, expected_uid: int | None) -> Path | None:
     """Inspect ``<app_home>/general`` without creating any directories; return None if absent."""
     try:
         os.lstat(app_home)
@@ -198,52 +199,26 @@ def _inspect_existing_general_dir(app_home: Path, *, expected_uid: int) -> Path 
         return None
     except OSError as exc:
         raise ConfigError(f"cannot inspect general history directory {gen_dir}: {exc}") from None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    if _os_compat.is_reparse_link(st) or not stat.S_ISDIR(st.st_mode):
         raise ConfigError(f"unsafe general history directory (not a real directory): {gen_dir}")
-    if st.st_uid != expected_uid:
+    if not _os_compat.is_owned_by_current_user(st, expected_uid=expected_uid, path=gen_dir):
         raise ConfigError(
-            f"unsafe general history directory owner uid={st.st_uid} (expected {expected_uid}): {gen_dir}"
+            f"unsafe general history directory owner (expected current user): {gen_dir}"
         )
     return gen_dir
 
 
-def _open_verified_dir_fd(gen_dir: Path, *, expected_uid: int) -> int:
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = os.open(str(gen_dir), flags)
-    try:
-        os.set_inheritable(fd, False)
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):  # pragma: no cover - O_DIRECTORY guarantees directory on POSIX
-            raise ConfigError(f"unsafe general history directory (not a directory): {gen_dir}")
-        if st.st_uid != expected_uid:
-            raise ConfigError(
-                f"unsafe general history directory owner uid={st.st_uid} (expected {expected_uid}): {gen_dir}"
-            )
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:  # pragma: no cover - defensive close cleanup
-            pass
-        raise
-    return fd
-
-
-def _safe_unlink_regular_file(path: Path, *, expected_uid: int) -> bool:
-    """Unlink ``path`` only if it is an existing non-symlink regular file owned by ``expected_uid``."""
+def _safe_unlink_regular_file(path: Path, *, expected_uid: int | None) -> bool:
+    """Unlink ``path`` only if it is an existing non-link regular file owned by current user."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return False
     except OSError:
         return False
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    if _os_compat.is_reparse_link(st) or not stat.S_ISREG(st.st_mode):
         return False
-    if st.st_uid != expected_uid:
+    if not _os_compat.is_owned_by_current_user(st, expected_uid=expected_uid, path=path):
         return False
     try:
         os.unlink(path)
@@ -254,7 +229,7 @@ def _safe_unlink_regular_file(path: Path, *, expected_uid: int) -> bool:
         return False
 
 
-def _cleanup_orphan_tmp_files(gen_dir: Path, *, expected_uid: int) -> int:
+def _cleanup_orphan_tmp_files(gen_dir: Path, *, expected_uid: int | None) -> int:
     """Remove leftover ``.pyzk.<pid>.<16hex>.tmp`` regular files inside ``gen_dir`` (non-recursive)."""
     removed = 0
     try:
@@ -271,15 +246,27 @@ def _cleanup_orphan_tmp_files(gen_dir: Path, *, expected_uid: int) -> int:
 def _read_snapshot_bytes(
     path: Path,
     *,
-    expected_uid: int,
+    expected_uid: int | None,
     max_bytes: int = HISTORY_MAX_BYTES,
 ) -> tuple[bytes | None, str]:
-    """Safely read up to ``max_bytes`` from a regular, non-symlink, same-UID file."""
+    """Safely read up to ``max_bytes`` from a regular, non-link, current-user-owned file."""
+    try:
+        pre_st = os.lstat(path)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "open_error"
+    if _os_compat.is_reparse_link(pre_st):
+        return None, "symlink"
+    if not stat.S_ISREG(pre_st.st_mode):
+        return None, "non_regular"
+
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
     )
     try:
         fd = os.open(str(path), flags)
@@ -294,7 +281,7 @@ def _read_snapshot_bytes(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, "non_regular"
-        if st.st_uid != expected_uid:
+        if not _os_compat.is_owned_by_current_user(st, expected_uid=expected_uid, path=path):
             return None, "wrong_uid"
         if st.st_size > max_bytes:
             return None, "oversized"
@@ -369,12 +356,10 @@ class GeneralHistoryPersistence:
         max_bytes: int = HISTORY_MAX_BYTES,
     ) -> None:
         self._env = env
-        getuid = getattr(os, "getuid", None)
-        self._uid = (getuid() if callable(getuid) else None) if uid is None else int(uid)
+        self._uid: int | None = _os_compat.current_posix_uid() if uid is None else int(uid)
         self._log_fn = log_fn
         self._max_bytes = max(1, int(max_bytes))
         self._io_lock = threading.Lock()
-        self._dir_fd: int | None = None
         self._lock_stack: contextlib.ExitStack | None = None
         self._dir_lock_held: bool = False
         self._owned: bool = False
@@ -409,27 +394,28 @@ class GeneralHistoryPersistence:
                 pass
 
     def _acquire_dir_lock(self, gen_dir: Path) -> str:
-        """Acquire non-blocking ``flock`` on ``gen_dir`` fd; return locked|unlocked_fallback|busy|error."""
+        """Acquire non-blocking exclusive directory lock via ``_os_compat``; return locked|unlocked_fallback|busy|error."""
         try:
-            fd = _open_verified_dir_fd(gen_dir, expected_uid=self._uid)
+            _os_compat.verify_private_dir(
+                gen_dir, mode=0o700, expected_uid=self._uid, tighten=False
+            )
         except (ConfigError, OSError):
             return "error"
         stack = contextlib.ExitStack()
         try:
-            stack.enter_context(_zerokit_file_lock.fd_lock(fd, blocking=False))
+            stack.enter_context(
+                _os_compat.acquire_dir_lock(
+                    gen_dir,
+                    blocking=False,
+                    nofollow=True,
+                    expected_uid=self._uid,
+                )
+            )
         except _zerokit_file_lock.LockBusyError:
             stack.close()
-            try:
-                os.close(fd)
-            except OSError:  # pragma: no cover - defensive close cleanup
-                pass
             return "busy"
         except OSError as exc:
             stack.close()
-            try:
-                os.close(fd)
-            except OSError:  # pragma: no cover - defensive close cleanup
-                pass
             if exc.errno in _UNSUPPORTED_LOCK_ERRNOS:
                 self._log(
                     f"general_history directory flock unsupported (errno={exc.errno}); "
@@ -438,33 +424,22 @@ class GeneralHistoryPersistence:
                 self._dir_lock_held = False
                 return "unlocked_fallback"
             return "error"
-        except NotImplementedError:  # pragma: no cover - non-POSIX fallback
+        except NotImplementedError:  # pragma: no cover - non-locking fallback
             stack.close()
-            try:
-                os.close(fd)
-            except OSError:
-                pass
             self._dir_lock_held = False
             return "unlocked_fallback"
 
-        self._dir_fd = fd
         self._lock_stack = stack
         self._dir_lock_held = True
         return "locked"
 
     def _release_dir_lock_unlocked(self) -> None:
         stack, self._lock_stack = self._lock_stack, None
-        fd, self._dir_fd = self._dir_fd, None
         self._dir_lock_held = False
         if stack is not None:
             try:
                 stack.close()
             except OSError:  # pragma: no cover - defensive unlock cleanup
-                pass
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:  # pragma: no cover - defensive close cleanup
                 pass
 
     def startup_after_lock(
@@ -711,6 +686,7 @@ class GeneralHistoryPersistence:
         try:
             ensure_secure_dir(self._general_dir, expected_uid=self._uid)
             _zerokit_atomic_io.atomic_write_bytes(hist_path, raw, mode=0o600)
+            _os_compat.chmod_private(hist_path, 0o600)
         except _zerokit_atomic_io.DirectorySyncError as exc:
             self._log(f"general_history directory fsync warning after atomic replace: {exc}")
             self._dirty = False

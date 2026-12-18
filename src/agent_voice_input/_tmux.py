@@ -99,7 +99,13 @@ def _same_tmux_server(sock_a: str, sock_b: str) -> bool:
 
 
 def _is_live_owned_socket(sock_path: str | Path, *, uid: int | None = None) -> bool:
-    eff_uid = os.getuid() if uid is None else uid
+    if uid is None:
+        getuid = getattr(os, "getuid", None)
+        if not callable(getuid):
+            return False
+        eff_uid = int(getuid())
+    else:
+        eff_uid = uid
     try:
         st = os.stat(sock_path)
     except OSError:
@@ -127,7 +133,10 @@ def preferred_tmux_socket_arg(sock_path: str | Path) -> str:
 
 def _candidate_default_tmux_sockets(env: Mapping[str, str]) -> list[Path]:
     """Return live owned ``tmux-<uid>/*`` server socket paths (``default`` first, bounded)."""
-    uid = os.getuid()
+    getuid = getattr(os, "getuid", None)
+    if not callable(getuid):
+        return []
+    uid = int(getuid())
     tmux_tmpdir = (env.get("TMUX_TMPDIR") or "").strip()
     if tmux_tmpdir:
         base_dirs = [tmux_tmpdir]

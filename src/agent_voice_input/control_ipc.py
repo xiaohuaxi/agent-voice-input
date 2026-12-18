@@ -1,6 +1,7 @@
 """Local IPC (POSIX control.sock / Windows loopback TCP control.json), daemon lock/PID, log rotation, and diag I/O."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
 import hashlib
 import hmac
@@ -13,8 +14,9 @@ import select
 import socket
 import stat
 import sys
+import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence, TextIO
 
 from . import (
     DAEMON_CLOSE_BUDGET_SEC,
@@ -28,6 +30,7 @@ from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io, file_lock as _z
 from .cancel import deadline_after
 from .config import (
     UTTERANCE_ID_RE,
+    ConfigError,
     ensure_secure_dir,
     format_local_iso_ts,
     generate_utterance_id,
@@ -120,15 +123,251 @@ def _validate_unix_socket_path_length(
         )
 
 
+_ACTIVE_MANAGED_LOGS_LOCK = threading.Lock()
+_ACTIVE_MANAGED_LOGS: dict[str, "ManagedDaemonLogStream"] = {}
+
+
+def _managed_log_key(log_path: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(log_path)))
+
+
+class ManagedDaemonLogStream:
+    """Lock-protected internal daemon log stream supporting close-rename-reopen rotation on Windows."""
+
+    encoding: str = "utf-8"
+    errors: str = "replace"
+
+    def __init__(self, log_path: Path) -> None:
+        self.log_path = Path(log_path)
+        self._lock = threading.Lock()
+        self._fh: TextIO | None = None
+        self._closed: bool = False
+        with self._lock:
+            self._open_locked()
+
+    def _open_locked(self) -> None:
+        if self._fh is not None or self._closed:
+            return
+        ensure_secure_dir(self.log_path.parent)
+        existed = False
+        try:
+            st = os.lstat(self.log_path)
+            if _os_compat.is_reparse_link(st) or not stat.S_ISREG(st.st_mode):
+                raise OSError(
+                    errno.ELOOP,
+                    "refusing non-regular or symlink/reparse daemon log file",
+                    str(self.log_path),
+                )
+            if not _os_compat.is_owned_by_current_user(st, path=self.log_path):
+                raise PermissionError(
+                    errno.EPERM,
+                    f"daemon log file not owned by current user: {self.log_path}",
+                    str(self.log_path),
+                )
+            existed = True
+        except FileNotFoundError:
+            pass
+        if existed and _os_compat.is_windows():
+            _os_compat.chmod_private(self.log_path, 0o600)
+        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(self.log_path), flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.ELOOP, "refusing non-regular daemon log file", str(self.log_path))
+            if _os_compat.is_windows():
+                if not existed:
+                    _os_compat.chmod_private(self.log_path, 0o600)
+            else:
+                _os_compat.fchmod_private(fd, 0o600)
+            self._fh = os.fdopen(fd, "a", encoding="utf-8", errors="replace")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    def isatty(self) -> bool:
+        return False
+
+    def write(self, text: str) -> int:
+        if not text:
+            return 0
+        with self._lock:
+            if self._closed:
+                return 0
+            if self._fh is None:
+                self._open_locked()
+            assert self._fh is not None
+            n = self._fh.write(text)
+            self._fh.flush()
+            return n
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._fh is not None:
+                try:
+                    self._fh.flush()
+                except OSError:
+                    pass
+
+    def rotate_if_needed(self, max_bytes: int = DEFAULT_DAEMON_LOG_MAX_BYTES) -> bool:
+        """Close the owned file handle, rename ``daemon.log`` -> ``daemon.log.1``, and reopen cleanly."""
+        if max_bytes <= 0:
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            if self._fh is not None:
+                try:
+                    self._fh.flush()
+                except OSError:
+                    pass
+            try:
+                st = os.lstat(self.log_path)
+                if _os_compat.is_reparse_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size < max_bytes:
+                    return False
+                backup_path = self.log_path.with_name(f"{self.log_path.name}.1")
+                try:
+                    bst = os.lstat(backup_path)
+                    if _os_compat.is_reparse_link(bst) or not stat.S_ISREG(bst.st_mode):
+                        return False
+                except FileNotFoundError:
+                    pass
+            except OSError:
+                return False
+
+            fh, self._fh = self._fh, None
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            rotated = False
+            try:
+                os.replace(self.log_path, backup_path)
+                rotated = True
+                try:
+                    _os_compat.chmod_private(backup_path, 0o600)
+                except OSError:
+                    pass
+            except OSError:
+                rotated = False
+            finally:
+                try:
+                    self._open_locked()
+                except (OSError, ConfigError):
+                    pass
+            return rotated
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            fh, self._fh = self._fh, None
+            if fh is not None:
+                try:
+                    fh.flush()
+                except OSError:
+                    pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
+def get_active_managed_daemon_log(log_path: Path) -> ManagedDaemonLogStream | None:
+    """Return the active ``ManagedDaemonLogStream`` bound to ``log_path`` (if any)."""
+    key = _managed_log_key(log_path)
+    with _ACTIVE_MANAGED_LOGS_LOCK:
+        return _ACTIVE_MANAGED_LOGS.get(key)
+
+
+@contextmanager
+def managed_daemon_log_context(
+    runtime_dir: Path, *, env: Mapping[str, str] | None = None
+) -> Iterator[ManagedDaemonLogStream | None]:
+    """Attach a lock-protected reopenable ``daemon.log`` stream on Windows background daemons."""
+    src_env = os.environ if env is None else env
+    should_manage = _os_compat.is_windows() and (
+        (src_env.get("AGENT_VOICE_INPUT_MANAGED_DAEMON_LOG") or "").strip() == "1"
+        or sys.stderr is None
+    )
+    if not should_manage:
+        yield None
+        return
+    ensure_secure_dir(runtime_dir)
+    log_path = runtime_dir / DAEMON_LOG_FILENAME
+    stream = ManagedDaemonLogStream(log_path)
+    key = _managed_log_key(log_path)
+    prev_out, prev_err = sys.stdout, sys.stderr
+    with _ACTIVE_MANAGED_LOGS_LOCK:
+        prev_registered = _ACTIVE_MANAGED_LOGS.get(key)
+        _ACTIVE_MANAGED_LOGS[key] = stream
+    sys.stdout = stream  # type: ignore[assignment]
+    sys.stderr = stream  # type: ignore[assignment]
+    try:
+        yield stream
+    finally:
+        sys.stdout = prev_out
+        sys.stderr = prev_err
+        with _ACTIVE_MANAGED_LOGS_LOCK:
+            if _ACTIVE_MANAGED_LOGS.get(key) is stream:
+                if prev_registered is not None:
+                    _ACTIVE_MANAGED_LOGS[key] = prev_registered
+                else:
+                    _ACTIVE_MANAGED_LOGS.pop(key, None)
+        stream.close()
+
+
+def _rotate_daemon_log_windows_standalone(log_path: Path, *, max_bytes: int) -> bool:
+    """Windows rotation when no open ``ManagedDaemonLogStream`` holds ``log_path`` (never calls ``os.dup2``)."""
+    try:
+        st = os.lstat(log_path)
+        if _os_compat.is_reparse_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size < max_bytes:
+            return False
+        backup_path = log_path.with_name(f"{log_path.name}.1")
+        try:
+            bst = os.lstat(backup_path)
+            if _os_compat.is_reparse_link(bst) or not stat.S_ISREG(bst.st_mode):
+                return False
+        except FileNotFoundError:
+            pass
+        os.replace(log_path, backup_path)
+        try:
+            _os_compat.chmod_private(backup_path, 0o600)
+        except OSError:
+            pass
+        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            _os_compat.fchmod_private(fd, 0o600)
+        finally:
+            os.close(fd)
+        try:
+            _os_compat.chmod_private(log_path, 0o600)
+        except OSError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
 def rotate_daemon_log_if_needed(
     log_path: Path,
     *,
     max_bytes: int = DEFAULT_DAEMON_LOG_MAX_BYTES,
     rebind_stdio: bool = True,
+    managed_stream: ManagedDaemonLogStream | None = None,
 ) -> bool:
     """Safely rotate ``daemon.log`` -> ``daemon.log.1`` (0600) once size reaches ``max_bytes``."""
     if max_bytes <= 0:
         return False
+    if managed_stream is not None:
+        return managed_stream.rotate_if_needed(max_bytes=max_bytes)
+    if _os_compat.is_windows():
+        active = get_active_managed_daemon_log(log_path)
+        if active is not None:
+            return active.rotate_if_needed(max_bytes=max_bytes)
+        return _rotate_daemon_log_windows_standalone(log_path, max_bytes=max_bytes)
     try:
         st = os.lstat(log_path)
         if not stat.S_ISREG(st.st_mode):

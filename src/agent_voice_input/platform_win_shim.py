@@ -9,9 +9,12 @@ fallback audio hooks.
 from __future__ import annotations
 
 import base64
+import json
 import os
 from pathlib import Path
 import queue
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -24,6 +27,7 @@ from .app_scope import (
 )
 from .cancel import CancelToken, OperationCancelled, deadline_after, sleep_cooperative, step_timeout
 from .config import Config, ConfigError, redact_secrets, validate_hotkey_for_platform
+from .hud import resolve_ui_language
 from .platform_common import (
     ForegroundWindow,
     JsonlShimMixin,
@@ -41,12 +45,14 @@ from .platform_common import (
     invoke_silence_alert_callback,
     make_once_commit_guard,
     silence_peak_threshold,
+    stream_key_test_proc,
 )
 from .session_model import parse_window_title_hint
 
 SHIM_SCRIPT = Path(__file__).resolve().with_name("win_shim.ps1")
 WIN_SHIM_DIR = Path(__file__).resolve().with_name("win_shim")
 WIN_SHIM_COLD_TIMEOUT_SEC: float = 180.0
+WIN_SLOW_START_NOTICE_SEC: float = 2.0
 WIN_FG_PROBE_BUDGET_SEC: float = 3.0
 WIN_STANDALONE_FG_PROBE_TIMEOUT_SEC: float = 5.0
 WIN_DELIVER_WORK_BUDGET_SEC: float = 8.0
@@ -83,6 +89,235 @@ def read_win_shim_source(
     if not sources:
         raise FileNotFoundError(f"win_shim sources not found at {ps_script}")
     return "\n".join(p.read_text(encoding="utf-8") for p in sources)
+
+
+def build_win_shim_ps_prefix(
+    ps_exe: str,
+    script_host_path: str,
+    *,
+    non_interactive: bool = True,
+) -> list[str]:
+    """Build standard Windows PowerShell 5.1 STA invocation prefix for ``win_shim.ps1``."""
+    cmd = [ps_exe, "-NoProfile"]
+    if non_interactive:
+        cmd.append("-NonInteractive")
+    cmd.extend(["-Sta", "-ExecutionPolicy", "Bypass", "-File", script_host_path])
+    return cmd
+
+
+def _format_win_shim_cache_dir(
+    cache_dir: Path | str,
+    to_host_path: Callable[[str | Path], str],
+) -> str:
+    raw_cache = str(cache_dir).strip()
+    if (len(raw_cache) >= 2 and raw_cache[1] == ":") or raw_cache.startswith("\\\\"):
+        return raw_cache
+    return to_host_path(raw_cache)
+
+
+def run_win_shim_self_check_cmd(
+    mode: str = "self-check",
+    *,
+    resolve_ps_exe: Callable[[Mapping[str, str] | None], str | None],
+    to_host_path: Callable[[str | Path], str],
+    missing_ps_error: str,
+    env: Mapping[str, str] | None = None,
+    cache_dir: Path | str | None = None,
+    timeout: float = 60.0,
+    script_path: Path = SHIM_SCRIPT,
+    subprocess_run: Callable[..., Any] = subprocess.run,
+    extra_run_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any], str]:
+    """Run ``win_shim.ps1 -Mode self-check`` (or ``clip-self-check``) headlessly with closed stdin."""
+    if mode not in ("self-check", "clip-self-check"):
+        raise ValueError(f"unsupported win_shim self-check mode: {mode!r}")
+    ps_exe = resolve_ps_exe(env)
+    if not ps_exe:
+        return False, {}, missing_ps_error
+    try:
+        cmd = [
+            *build_win_shim_ps_prefix(ps_exe, to_host_path(script_path), non_interactive=True),
+            "-Mode",
+            mode,
+        ]
+        if cache_dir is not None and str(cache_dir).strip():
+            cmd.extend(["-CacheDir", _format_win_shim_cache_dir(cache_dir, to_host_path)])
+        run_kw: dict[str, Any] = dict(extra_run_kwargs) if extra_run_kwargs else {}
+        p = subprocess_run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=None if env is None else dict(env),
+            timeout=timeout,
+            check=False,
+            **run_kw,
+        )
+    except Exception as exc:
+        return False, {}, str(exc)
+    if p.returncode != 0 or not p.stdout.strip():
+        err_txt = (p.stderr or p.stdout or f"rc={p.returncode}").strip()
+        return False, {}, err_txt
+    try:
+        parsed = json.loads(p.stdout.strip().splitlines()[-1])
+    except Exception as exc:
+        return False, {}, f"invalid self-check JSON: {exc}"
+    if not isinstance(parsed, dict) or not parsed.get("ok") or parsed.get("mode") != mode:
+        return False, {}, f"unexpected self-check payload: {parsed!r}"
+    return True, parsed, ""
+
+
+def probe_win_shim_host(
+    cfg: Config,
+    *,
+    resolve_ps_exe: Callable[[Mapping[str, str] | None], str | None],
+    to_host_path: Callable[[str | Path], str],
+    env: Mapping[str, str] | None = None,
+    announce_slow: bool = False,
+    slow_notice_sec: float = WIN_SLOW_START_NOTICE_SEC,
+    slow_notice_msg: str = WIN_COLD_START_PROGRESS_MSG,
+    timeout: float = WIN_SHIM_COLD_TIMEOUT_SEC,
+    script_path: Path = SHIM_SCRIPT,
+    subprocess_run: Callable[..., Any] = subprocess.run,
+    extra_run_kwargs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run ``win_shim.ps1 -Mode probe`` and parse PowerShell/WASAPI/foreground metadata."""
+    raw_env = os.environ if env is None else env
+    info: dict[str, Any] = {
+        "powershell_ok": False,
+        "winmm_devs": 0,
+        "fg_process": "",
+        "fg_title": "",
+    }
+    ps_exe = resolve_ps_exe(raw_env)
+    if not ps_exe:
+        return info
+    slow_timer: threading.Timer | None = None
+    if announce_slow:
+        def _emit_slow_notice() -> None:
+            try:
+                print(slow_notice_msg, file=sys.stderr, flush=True)
+            except Exception:
+                pass
+
+        slow_timer = threading.Timer(slow_notice_sec, _emit_slow_notice)
+        slow_timer.daemon = True
+        slow_timer.start()
+    try:
+        cmd = [
+            *build_win_shim_ps_prefix(ps_exe, to_host_path(script_path), non_interactive=True),
+            "-Mode",
+            "probe",
+        ]
+        run_kw: dict[str, Any] = dict(extra_run_kwargs) if extra_run_kwargs else {}
+        p = subprocess_run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=dict(raw_env),
+            timeout=timeout,
+            check=False,
+            **run_kw,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            d = json.loads(p.stdout.strip().splitlines()[-1])
+            ui_cult = str(d.get("ui_culture") or "").strip()
+            info.update(
+                powershell_ok=bool(d.get("ok")),
+                ps_version=str(d.get("ps_version") or ""),
+                winmm_devs=int(d.get("wave_in_devs") or 0),
+                fg_process=str(d.get("process") or ""),
+                fg_title=str(d.get("title") or ""),
+                fg_hwnd=int(d.get("hwnd") or 0),
+                ui_culture=ui_cult,
+                ui_lang=resolve_ui_language(cfg.ui.language, env=raw_env, win_ui_culture=ui_cult),
+            )
+            if "wasapi_ok" in d:
+                info["wasapi_ok"] = bool(d.get("wasapi_ok"))
+            if "wasapi_state" in d:
+                info["wasapi_state"] = str(d.get("wasapi_state") or "")
+            if not d.get("ok") and d.get("error"):
+                info["ps_error"] = redact_secrets(str(d.get("error")), raw_env, cfg=cfg)[:240]
+        else:
+            raw_lines = [ln.strip() for ln in (p.stderr or p.stdout or "").splitlines() if ln.strip()]
+            first_err = raw_lines[0] if raw_lines else f"exit code {p.returncode}"
+            info["ps_error"] = redact_secrets(first_err, raw_env, cfg=cfg)[:240]
+    except Exception as exc:
+        info["ps_error"] = redact_secrets(str(exc), raw_env, cfg=cfg)[:240]
+    finally:
+        if slow_timer is not None:
+            slow_timer.cancel()
+            slow_timer.join(timeout=0.2)
+    return info
+
+
+def build_win_shim_key_test_cmd(
+    cfg: Config,
+    *,
+    hotkey_platform: str,
+    ps_exe: str,
+    script_host_path: str,
+    seconds: int = 10,
+) -> list[str]:
+    """Build ``win_shim.ps1 -Mode key-test`` command line for WSL2 or native Windows."""
+    hk = validate_hotkey_for_platform(cfg.hotkey.key, hotkey_platform)
+    return [
+        *build_win_shim_ps_prefix(ps_exe, script_host_path, non_interactive=False),
+        "-Mode",
+        "key-test",
+        "-Hotkey",
+        hk,
+        "-TriggerMode",
+        cfg.hotkey.trigger_mode,
+        "-TapMaxMs",
+        str(cfg.hotkey.tap_max_ms),
+        "-HoldCancelMs",
+        str(cfg.hotkey.effective_hold_cancel_ms()),
+        "-HoldHintMs",
+        str(cfg.hotkey.effective_hold_hint_ms()),
+        "-DebounceMs",
+        str(cfg.hotkey.debounce_ms),
+        "-Seconds",
+        str(max(1, seconds)),
+    ]
+
+
+def run_win_shim_key_test(
+    cfg: Config,
+    *,
+    hotkey_platform: str,
+    resolve_ps_exe: Callable[[Mapping[str, str] | None], str | None],
+    to_host_path: Callable[[str | Path], str],
+    missing_ps_error: str,
+    seconds: int = 10,
+    env: Mapping[str, str] | None = None,
+    script_path: Path = SHIM_SCRIPT,
+    stream_fn: Callable[..., int] = stream_key_test_proc,
+    extra_popen_kwargs: Mapping[str, Any] | None = None,
+) -> int:
+    """Validate hotkey and stream ``win_shim.ps1 -Mode key-test`` output."""
+    hk = validate_hotkey_for_platform(cfg.hotkey.key, hotkey_platform)
+    del hk
+    ps_exe = resolve_ps_exe(env)
+    if not ps_exe:
+        raise RuntimeError(missing_ps_error)
+    cmd = build_win_shim_key_test_cmd(
+        cfg,
+        hotkey_platform=hotkey_platform,
+        ps_exe=ps_exe,
+        script_host_path=to_host_path(script_path),
+        seconds=seconds,
+    )
+    if extra_popen_kwargs:
+        return stream_fn(cmd, env=env, extra_popen_kwargs=extra_popen_kwargs)
+    if env is not None:
+        return stream_fn(cmd, env=env)
+    return stream_fn(cmd)
 
 
 class WinShimPlatformBase(JsonlShimMixin):
@@ -149,12 +384,80 @@ class WinShimPlatformBase(JsonlShimMixin):
     def _hotkey_platform_name(self) -> str:
         return "windows"
 
+    def _resolve_powershell_exe(self) -> str | None:
+        raise NotImplementedError("subclass must implement _resolve_powershell_exe()")
+
+    def _missing_powershell_error(self) -> str:
+        return "Windows PowerShell 5.1 not found"
+
+    def _to_host_path(self, path: str | Path, *, timeout: float = 5.0) -> str:
+        del timeout
+        return os.fspath(Path(path))
+
+    def _standalone_subprocess_kwargs(self) -> dict[str, Any]:
+        return {}
+
+    def _standalone_subprocess_run(self) -> Callable[..., Any]:
+        return subprocess.run
+
+    def _standalone_clock(self) -> Callable[[], float]:
+        return time.monotonic
+
     def _resolve_shim_launch_prefix(self) -> list[str]:
-        raise NotImplementedError("Subclasses must implement _resolve_shim_launch_prefix()")
+        ps_exe = self._resolve_powershell_exe()
+        if not ps_exe:
+            raise RuntimeError(self._missing_powershell_error())
+        return build_win_shim_ps_prefix(ps_exe, self._to_host_path(SHIM_SCRIPT), non_interactive=True)
 
     def _probe_standalone_without_shim(self, *, probe_deadline: float) -> ForegroundWindow:
-        del probe_deadline
-        return ForegroundWindow(origin_drifted=True)
+        try:
+            ps_exe = self._resolve_powershell_exe()
+        except NotImplementedError:
+            return ForegroundWindow(origin_drifted=True)
+        if not ps_exe:
+            return ForegroundWindow(origin_drifted=True)
+        clock = self._standalone_clock()
+        try:
+            rem_path = probe_deadline - clock()
+            if rem_path <= 0.0:
+                return ForegroundWindow(origin_drifted=True)
+            win_shim_path = self._to_host_path(SHIM_SCRIPT, timeout=rem_path)
+            rem_ps = probe_deadline - clock()
+            if rem_ps <= 0.0:
+                return ForegroundWindow(origin_drifted=True)
+            cmd = [
+                *build_win_shim_ps_prefix(ps_exe, win_shim_path, non_interactive=True),
+                "-Mode",
+                "probe",
+            ]
+            p = self._standalone_subprocess_run()(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=dict(self.env),
+                timeout=rem_ps,
+                check=False,
+                **self._standalone_subprocess_kwargs(),
+            )
+        except Exception:
+            return ForegroundWindow(origin_drifted=True)
+        if p.returncode != 0 or not p.stdout.strip():
+            return ForegroundWindow(origin_drifted=True)
+        try:
+            d = json.loads(p.stdout.strip().splitlines()[-1])
+        except Exception:
+            return ForegroundWindow(origin_drifted=True)
+        if not isinstance(d, dict) or d.get("ok") is False or "error" in d:
+            return ForegroundWindow(origin_drifted=True)
+        hwnd = int(d.get("hwnd") or 0)
+        proc = str(d.get("process") or "")
+        title = str(d.get("title") or "")
+        if hwnd <= 0 and not proc and not title:
+            return ForegroundWindow(origin_drifted=True)
+        return ForegroundWindow(hwnd, proc, title)
 
     def _idle_audio_backend_name(self) -> str:
         return "winmm"

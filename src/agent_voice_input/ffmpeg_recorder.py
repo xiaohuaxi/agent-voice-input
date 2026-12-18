@@ -14,7 +14,12 @@ from typing import Any, Callable, Mapping
 
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .hud import pcm16le_rms_level
-from .platform_common import MicrophoneUnavailableError, NoMicrophoneError, silence_peak_threshold
+from .platform_common import (
+    MicrophoneUnavailableError,
+    NoMicrophoneError,
+    silence_peak_threshold,
+    stream_key_test_proc,
+)
 
 INITIAL_SILENCE_SUBFRAME_MS: int = 10
 INITIAL_SILENCE_IGNORE_SEC: float = 0.25
@@ -952,21 +957,4 @@ class FfmpegWavRecorder:
         if self.last_stderr:
             parts.append("stderr=" + " ".join(self.last_stderr.splitlines())[-240:])
         return f"ffmpeg_empty({', '.join(parts)})" if parts else "ffmpeg_empty"
-
-
-def stream_key_test_proc(cmd: list[str], *, env: Mapping[str, str] | None = None) -> int:
-    proc = subprocess.Popen(
-        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", bufsize=1,
-        env=None if env is None else dict(env),
-    )
-    try:
-        assert proc.stdout is not None
-        for ln in iter(proc.stdout.readline, ""):
-            if ln.strip():
-                print(ln.strip(), flush=True)
-        return proc.wait(timeout=5)
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
 

@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, BinaryIO, Callable, Collection, Iterable, Mapping, Sequence
 
+from . import _os_compat
 from ._remote_probe import (
     COLD_START_PRIOR_MAX_TURNS,
     COLD_START_SWEET_MIN_TURNS,
@@ -653,6 +654,8 @@ class SessionTracker:
                 return self._tmux_probe_fn()
             except Exception:
                 return TmuxServerSnapshot()
+        if _os_compat.current_posix_uid() is None and not self._has_explicit_tmux_override():
+            return TmuxServerSnapshot()
         eff_sock = (explicit_socket or "").strip()
         if eff_sock and _is_live_owned_socket(eff_sock):
             return probe_tmux_snapshot(env=self.env, tmux_socket=eff_sock)
@@ -1440,11 +1443,12 @@ class SessionTracker:
     def _list_darwin_user_ps_rows(
         self, *, timeout_sec: float = 1.5
     ) -> list[tuple[int, int, str, str, list[str]]] | None:
-        if timeout_sec <= 0.0:
+        getuid = getattr(os, "getuid", None)
+        if timeout_sec <= 0.0 or not callable(getuid):
             return None
         try:
             r = subprocess.run(
-                ["ps", "-ww", "-u", str(os.getuid()), "-o", "pid=,ppid=,stat=,tty=,etime=,args="],
+                ["ps", "-ww", "-u", str(getuid()), "-o", "pid=,ppid=,stat=,tty=,etime=,args="],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -2131,10 +2135,7 @@ class SessionTracker:
             bundle_id=bundle_id,
             document=document,
             local_hostnames=self._local_hostnames,
-            is_macos=(
-                sys.platform == "darwin"
-                or (self.proc_root == Path("/proc") and not Path("/proc").is_dir())
-            ),
+            is_macos=(sys.platform == "darwin"),
         )
         if early_remote.is_remote:
             return True, self._return_remote_fg(early_remote)
@@ -2929,6 +2930,13 @@ class SessionTracker:
         with self._lock:
             rctx: _ResolveCtx | None = None
             try:
+                has_proc = self.proc_root is not None and self.proc_root.is_dir()
+                if (
+                    _os_compat.current_posix_uid() is None
+                    and not has_proc
+                    and not self._has_explicit_tmux_override()
+                ):
+                    return None
                 orig_tmux_pane = (tmux_pane or "").strip()
                 orig_tmux_sock = (tmux_socket or "").strip()
                 rt_dirs = self._candidate_runtime_dirs()
@@ -3013,9 +3021,10 @@ class SessionTracker:
                 hint = parse_window_title_hint(window_title)
                 if tmux_snap is None:
                     tmux_snap = self._probe_tmux(rt_dirs=rt_dirs)
-                has_proc = self.proc_root is not None and self.proc_root.is_dir()
                 is_real_proc = has_proc and self.proc_root == Path("/proc")
-                is_real_darwin = not has_proc and self.proc_root == Path("/proc")
+                is_real_darwin = (
+                    sys.platform == "darwin" and not has_proc and self.proc_root == Path("/proc")
+                )
                 claimed_claude = (
                     _collect_live_claimed_claude_sids(rt_dirs, self.proc_root)
                     if self.proc_root is not None

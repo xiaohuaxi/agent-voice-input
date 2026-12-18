@@ -2130,3 +2130,53 @@ def make_once_commit_guard(
         return allowed
 
     return _confirm
+
+
+def stream_key_test_proc(
+    cmd: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_popen_kwargs: Mapping[str, Any] | None = None,
+) -> int:
+    """Spawn a key-test subprocess, stream its stdout lines, and terminate cleanly on exit."""
+    popen_kw: dict[str, Any] = dict(extra_popen_kwargs) if extra_popen_kwargs else {}
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=None if env is None else dict(env),
+        **popen_kw,
+    )
+    try:
+        assert proc.stdout is not None
+        for ln in iter(proc.stdout.readline, ""):
+            if ln.strip():
+                print(ln.strip(), flush=True)
+        return proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass

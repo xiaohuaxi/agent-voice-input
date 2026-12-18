@@ -1,7 +1,7 @@
 """CLI runtime commands (start, stop, once, retry, key-test) and daemon lifecycle helpers."""
 from __future__ import annotations
 
-import argparse, dataclasses, errno, os, shlex, signal, stat, subprocess, sys, time
+import argparse, dataclasses, errno, os, shlex, stat, subprocess, sys, time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -475,10 +475,14 @@ def _trim_log_file_if_needed(
                 if 0 <= nl < len(tail) - 1:
                     tail = tail[nl + 1 :]
         tmp_path = log_path.parent / f".{log_path.name}.trim.{os.getpid()}.{time.monotonic_ns()}.tmp"
-        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(
+            str(tmp_path),
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
         closed_by_file = False
         try:
-            os.fchmod(fd, 0o600)
+            _os_compat.fchmod_private(fd, 0o600)
             fobj = os.fdopen(fd, "wb")
             closed_by_file = True
             with fobj as tf:
@@ -848,18 +852,32 @@ def _cmd_start(
     rt_dir = get_runtime_dir(env, create=True)
     child_env = _build_daemon_child_env(os.environ)
     from .audio_proc import resolve_ffmpeg_bin
+    from .platform_windows import (
+        detect_windows_bridge_hotkey_conflicts,
+        format_bridge_conflict_warning,
+        is_native_windows,
+    )
 
+    is_win_native = is_native_windows()
+    if is_win_native:
+        child_env["AGENT_VOICE_INPUT_RUNTIME_DIR"] = str(rt_dir)
     try:
         ff_found = resolve_ffmpeg_bin(env=env)
     except Exception:
         ff_found = ""
     ff_install = "brew install ffmpeg" if sys.platform == "darwin" else "sudo apt install ffmpeg"
-    if not ff_found:
+    if not ff_found and not is_win_native:
         print(
             f"[agent-voice-input] WARN: ffmpeg not found (required for audio capture/conversion); install via: {ff_install}",
             file=sys.stderr,
             flush=True,
         )
+    win_conflict_warn = ""
+    if is_win_native and cfg is not None:
+        win_conflicts = detect_windows_bridge_hotkey_conflicts(cfg.hotkey.key, env=env)
+        if win_conflicts:
+            win_conflict_warn = format_bridge_conflict_warning(cfg.hotkey.key, win_conflicts)
+            print(f"[agent-voice-input] WARN: {win_conflict_warn}", file=sys.stderr, flush=True)
     warned_shim = False
     macos_mic_warn = ""
     macos_ssh_note = ""
@@ -974,17 +992,12 @@ def _cmd_start(
         start_offset = st_before.st_size if stat.S_ISREG(st_before.st_mode) else 0
     except OSError:
         start_offset = 0
-    fd = os.open(str(log_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as log_f:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=log_f,
-            env=child_env,
-            start_new_session=True,
-        )
+    proc = _os_compat.spawn_detached_daemon(
+        cmd,
+        log_path=log_path,
+        env=child_env,
+        popen_fn=subprocess.Popen,
+    )
     from .platform_wsl import (
         WSL_COLD_START_PROGRESS_MSG,
         WSL_SHIM_COLD_TIMEOUT_SEC,
@@ -992,8 +1005,9 @@ def _cmd_start(
         is_wsl,
     )
 
-    is_wsl_host = sys.platform != "darwin" and is_wsl(env)
-    start_wait_sec = WSL_SHIM_COLD_TIMEOUT_SEC if is_wsl_host else MACOS_START_WAIT_SEC
+    is_wsl_host = sys.platform != "darwin" and not is_win_native and is_wsl(env)
+    is_win_shim_host = is_wsl_host or is_win_native
+    start_wait_sec = WSL_SHIM_COLD_TIMEOUT_SEC if is_win_shim_host else MACOS_START_WAIT_SEC
     start_t0 = time.monotonic()
     deadline = start_t0 + start_wait_sec
     wsl_progress_announced = False
@@ -1004,7 +1018,7 @@ def _cmd_start(
                 print(diag, file=sys.stderr)
             return 1
         if (
-            is_wsl_host
+            is_win_shim_host
             and not wsl_progress_announced
             and (now - start_t0) >= _WSL_SLOW_START_NOTICE_SEC
         ):
@@ -1034,13 +1048,15 @@ def _cmd_start(
                     print(_kv_line("Archive", format_archive_summary(started_arch)))
                 elif cfg is not None:
                     print(_kv_line("Archive", format_archive_summary(cfg.archive)))
-                if not ff_found:
+                if not ff_found and not is_win_native:
                     print(
                         _kv_line(
                             "Warning",
                             f"ffmpeg not found (required for audio capture); install via '{ff_install}' then run 'agent-voice-input restart'",
                         )
                     )
+                if win_conflict_warn:
+                    print(_kv_line("Warning", win_conflict_warn))
                 if macos_mic_warn:
                     print(_kv_line("Warning", macos_mic_warn))
                 elif macos_ssh_note:
@@ -1115,7 +1131,7 @@ def _cmd_start(
                     if (
                         asr_ready
                         and hotkey_ok
-                        and ff_found
+                        and (ff_found or is_win_native)
                         and not macos_mic_warn
                         and not (rt_dir / DIAG_FILENAME).exists()
                         and not (rt_dir / _LEGACY_DIAG_FILENAME).exists()
@@ -1185,13 +1201,15 @@ def _cmd_start(
         print(row)
     if cfg is not None:
         print(_kv_line("Archive", format_archive_summary(cfg.archive)))
-    if not ff_found:
+    if not ff_found and not is_win_native:
         print(
             _kv_line(
                 "Warning",
                 f"ffmpeg not found (required for audio capture); install via '{ff_install}' then run 'agent-voice-input restart'",
             )
         )
+    if win_conflict_warn:
+        print(_kv_line("Warning", win_conflict_warn))
     if macos_mic_warn:
         print(_kv_line("Warning", macos_mic_warn))
     elif macos_ssh_note:
@@ -1304,9 +1322,12 @@ def _probe_pid_liveness(pid: int) -> str:
 
 
 def _read_process_cmdline(pid: int) -> list[str] | None:
-    """Best-effort read of argv tokens for ``pid`` (Linux ``/proc`` or POSIX ``ps``)."""
+    """Best-effort read of argv tokens for ``pid`` (Windows CIM, Linux ``/proc``, or POSIX ``ps``)."""
     if pid <= 0:
         return None
+    handled, native_tokens = _os_compat.try_read_native_process_cmdline(pid)
+    if handled:
+        return native_tokens
     proc_cmdline = Path(f"/proc/{pid}/cmdline")
     try:
         if proc_cmdline.is_file():
@@ -1671,24 +1692,28 @@ def _cmd_stop(
     lfd: _zerokit_file_lock.FileLock | None = None
 
     if rt_dir.is_dir():
-        # Phase 1: wait for graceful shutdown (or probe lock immediately if IPC failed)
-        graceful_dl = time.monotonic() + (max(0.0, float(graceful_timeout_sec)) if shutdown_sent else 0.0)
+        # Phase 1: wait for graceful shutdown. On Windows, Phase 2 is hard TerminateProcess
+        # (no signal handler / finally flush), so even when IPC failed or timed out (e.g.
+        # control.json already removed during in-progress shutdown or duplicate stop/restart),
+        # give the lock holder the graceful timeout window before escalating.
+        if shutdown_sent:
+            phase1_wait_sec = max(0.0, float(graceful_timeout_sec))
+        elif pid > 0:
+            phase1_wait_sec = _os_compat.stop_ipc_failed_grace_wait_sec(graceful_timeout_sec)
+        else:
+            phase1_wait_sec = 0.0
+        graceful_dl = time.monotonic() + phase1_wait_sec
         lfd = _try_claim_daemon_lock(rt_dir, graceful_dl)
         if lfd is not None:
             lock_confirmed_free = True
         else:
-            # Phase 2: escalate to SIGTERM only if initial target pid > 0 was known and
+            # Phase 2: escalate to forced termination only if initial target pid > 0 was known and
             # daemon.lock is still confirmed held by that exact same pid.
             locked_now, holder_pid = _inspect_daemon_lock_holder(rt_dir)
             if pid > 0 and locked_now and holder_pid == pid:
                 if _probe_pid_liveness(pid) == "alive" and _is_avi_daemon_pid(pid) is True:
-                    try:
-                        os.kill(pid, signal.SIGTERM)
+                    if _os_compat.terminate_process(pid, posix_kill=os.kill):
                         sigterm_sent = True
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        pass
                 term_dl = time.monotonic() + max(0.0, float(term_timeout_sec))
                 lfd = _try_claim_daemon_lock(rt_dir, term_dl)
                 if lfd is not None:
@@ -1758,8 +1783,9 @@ def _cmd_stop(
             )
         return 1
     if not quiet:
+        via_label = _os_compat.termination_signal_label()
         if (shutdown_sent or sigterm_sent) and pid > 0:
-            via = ", via SIGTERM" if sigterm_sent else ""
+            via = f", via {via_label}" if sigterm_sent else ""
             print(_kv_line("Daemon", f"stopped (pid={pid}{via})"))
         elif shutdown_sent or sigterm_sent:
             print(_kv_line("Daemon", "stopped"))

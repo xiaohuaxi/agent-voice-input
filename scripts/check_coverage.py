@@ -99,6 +99,7 @@ TIER_3_MODULES: tuple[str, ...] = (
     "ffmpeg_recorder",
     "platform_win_shim",
     "platform_wsl",
+    "platform_windows",
     "platform_macos",
     "platform_linux",
     "linux_hotkeys_common",

@@ -2,13 +2,10 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
-import threading
 import time
 from typing import Any, Callable, Mapping
 
@@ -20,9 +17,8 @@ from .app_scope import (
 )
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .cancel import CancelToken, OperationCancelled
-from .config import Config, redact_secrets, validate_hotkey_for_platform
+from .config import Config
 from .ffmpeg_recorder import FfmpegWavRecorder, stream_key_test_proc
-from .hud import resolve_ui_language
 from .platform_common import (
     ForegroundWindow,
     MicrophoneUnavailableError,
@@ -40,11 +36,15 @@ from .platform_win_shim import (
     WIN_FG_PROBE_BUDGET_SEC,
     WIN_SHIM_COLD_TIMEOUT_SEC,
     WIN_SHIM_DIR,
+    WIN_SLOW_START_NOTICE_SEC,
     WIN_STANDALONE_FG_PROBE_TIMEOUT_SEC,
     WIN_WASAPI_REC_START_TIMEOUT_SEC,
     WinShimPlatformBase,
     list_win_shim_sources,
+    probe_win_shim_host,
     read_win_shim_source,
+    run_win_shim_key_test,
+    run_win_shim_self_check_cmd,
 )
 
 POWERSHELL_EXE = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -58,7 +58,7 @@ WSL_DELIVER_FG_RECHECK_BUDGET_SEC: float = WIN_DELIVER_FG_RECHECK_BUDGET_SEC
 WSL_CLIP_RESTORE_DELAY_SEC: float = WIN_CLIP_RESTORE_DELAY_SEC
 WSL_WASAPI_REC_START_TIMEOUT_SEC: float = WIN_WASAPI_REC_START_TIMEOUT_SEC
 WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
-_WSL_SLOW_START_NOTICE_SEC: float = 2.0
+_WSL_SLOW_START_NOTICE_SEC: float = WIN_SLOW_START_NOTICE_SEC
 WSL_COLD_START_PROGRESS_MSG: str = WIN_COLD_START_PROGRESS_MSG
 
 
@@ -131,55 +131,17 @@ def run_win_shim_self_check(
     timeout: float = 60.0,
 ) -> tuple[bool, dict[str, Any], str]:
     """Run ``win_shim.ps1 -Mode self-check`` (or ``clip-self-check``) headlessly with closed stdin."""
-    if mode not in ("self-check", "clip-self-check"):
-        raise ValueError(f"unsupported win_shim self-check mode: {mode!r}")
-    ps_exe = resolve_powershell_exe(env)
-    if not ps_exe:
-        return False, {}, f"PowerShell not found at {POWERSHELL_EXE}"
-    try:
-        cmd = [
-            ps_exe,
-            "-NoProfile",
-            "-NonInteractive",
-            "-Sta",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            to_windows_path(SHIM_SCRIPT),
-            "-Mode",
-            mode,
-        ]
-        if cache_dir is not None and str(cache_dir).strip():
-            raw_cache = str(cache_dir).strip()
-            win_cache = (
-                raw_cache
-                if ((len(raw_cache) >= 2 and raw_cache[1] == ":") or raw_cache.startswith("\\\\"))
-                else to_windows_path(raw_cache)
-            )
-            cmd.extend(["-CacheDir", win_cache])
-        p = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=None if env is None else dict(env),
-            timeout=timeout,
-            check=False,
-        )
-    except Exception as exc:
-        return False, {}, str(exc)
-    if p.returncode != 0 or not p.stdout.strip():
-        err_txt = (p.stderr or p.stdout or f"rc={p.returncode}").strip()
-        return False, {}, err_txt
-    try:
-        parsed = json.loads(p.stdout.strip().splitlines()[-1])
-    except Exception as exc:
-        return False, {}, f"invalid self-check JSON: {exc}"
-    if not isinstance(parsed, dict) or not parsed.get("ok") or parsed.get("mode") != mode:
-        return False, {}, f"unexpected self-check payload: {parsed!r}"
-    return True, parsed, ""
+    return run_win_shim_self_check_cmd(
+        mode,
+        resolve_ps_exe=resolve_powershell_exe,
+        to_host_path=to_windows_path,
+        missing_ps_error=f"PowerShell not found at {POWERSHELL_EXE}",
+        env=env,
+        cache_dir=cache_dir,
+        timeout=timeout,
+        script_path=SHIM_SCRIPT,
+        subprocess_run=subprocess.run,
+    )
 
 
 def resolve_wsl_effective_audio_source(
@@ -260,105 +222,33 @@ def probe_wsl_host(
             info["pulse_source_ok"] = eff_pulse_src in pulse_names
     except Exception as exc:
         info["pulse_error"] = str(exc)
-    ps_exe = resolve_powershell_exe(raw_env)
-    if ps_exe:
-        slow_timer: threading.Timer | None = None
-        if announce_slow:
-            def _emit_slow_notice() -> None:
-                try:
-                    print(WSL_COLD_START_PROGRESS_MSG, file=sys.stderr, flush=True)
-                except Exception:
-                    pass
-
-            slow_timer = threading.Timer(_WSL_SLOW_START_NOTICE_SEC, _emit_slow_notice)
-            slow_timer.daemon = True
-            slow_timer.start()
-        try:
-            p = subprocess.run(
-                [
-                    ps_exe,
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Sta",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    to_windows_path(SHIM_SCRIPT),
-                    "-Mode",
-                    "probe",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=dict(raw_env),
-                timeout=WSL_SHIM_COLD_TIMEOUT_SEC,
-                check=False,
-            )
-            if p.returncode == 0 and p.stdout.strip():
-                d = json.loads(p.stdout.strip().splitlines()[-1])
-                ui_cult = str(d.get("ui_culture") or "").strip()
-                info.update(
-                    powershell_ok=bool(d.get("ok")),
-                    ps_version=str(d.get("ps_version") or ""),
-                    winmm_devs=int(d.get("wave_in_devs") or 0),
-                    fg_process=str(d.get("process") or ""),
-                    fg_title=str(d.get("title") or ""),
-                    fg_hwnd=int(d.get("hwnd") or 0),
-                    ui_culture=ui_cult,
-                    ui_lang=resolve_ui_language(cfg.ui.language, env=raw_env, win_ui_culture=ui_cult),
-                )
-                if "wasapi_ok" in d:
-                    info["wasapi_ok"] = bool(d.get("wasapi_ok"))
-                if "wasapi_state" in d:
-                    info["wasapi_state"] = str(d.get("wasapi_state") or "")
-                if not d.get("ok") and d.get("error"):
-                    info["ps_error"] = redact_secrets(str(d.get("error")), raw_env, cfg=cfg)[:240]
-            else:
-                raw_lines = [ln.strip() for ln in (p.stderr or p.stdout or "").splitlines() if ln.strip()]
-                first_err = raw_lines[0] if raw_lines else f"exit code {p.returncode}"
-                info["ps_error"] = redact_secrets(first_err, raw_env, cfg=cfg)[:240]
-        except Exception as exc:
-            info["ps_error"] = redact_secrets(str(exc), raw_env, cfg=cfg)[:240]
-        finally:
-            if slow_timer is not None:
-                slow_timer.cancel()
-                slow_timer.join(timeout=0.2)
+    ps_info = probe_win_shim_host(
+        cfg,
+        resolve_ps_exe=resolve_powershell_exe,
+        to_host_path=to_windows_path,
+        env=raw_env,
+        announce_slow=announce_slow,
+        slow_notice_sec=_WSL_SLOW_START_NOTICE_SEC,
+        slow_notice_msg=WSL_COLD_START_PROGRESS_MSG,
+        timeout=WSL_SHIM_COLD_TIMEOUT_SEC,
+        script_path=SHIM_SCRIPT,
+        subprocess_run=subprocess.run,
+    )
+    info.update(ps_info)
     return info
 
 
 def run_key_test(cfg: Config, seconds: int = 10) -> int:
-    hk = validate_hotkey_for_platform(cfg.hotkey.key, "wsl")
-    ps_exe = resolve_powershell_exe()
-    if not ps_exe:
-        raise RuntimeError(f"PowerShell not found at {POWERSHELL_EXE}")
-    cmd = [
-        ps_exe,
-        "-NoProfile",
-        "-Sta",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        to_windows_path(SHIM_SCRIPT),
-        "-Mode",
-        "key-test",
-        "-Hotkey",
-        hk,
-        "-TriggerMode",
-        cfg.hotkey.trigger_mode,
-        "-TapMaxMs",
-        str(cfg.hotkey.tap_max_ms),
-        "-HoldCancelMs",
-        str(cfg.hotkey.effective_hold_cancel_ms()),
-        "-HoldHintMs",
-        str(cfg.hotkey.effective_hold_hint_ms()),
-        "-DebounceMs",
-        str(cfg.hotkey.debounce_ms),
-        "-Seconds",
-        str(max(1, seconds)),
-    ]
-    return stream_key_test_proc(cmd)
+    return run_win_shim_key_test(
+        cfg,
+        hotkey_platform="wsl",
+        resolve_ps_exe=resolve_powershell_exe,
+        to_host_path=to_windows_path,
+        missing_ps_error=f"PowerShell not found at {POWERSHELL_EXE}",
+        seconds=seconds,
+        script_path=SHIM_SCRIPT,
+        stream_fn=stream_key_test_proc,
+    )
 
 
 class WslPlatform(WinShimPlatformBase):
@@ -394,71 +284,20 @@ class WslPlatform(WinShimPlatformBase):
     def _hotkey_platform_name(self) -> str:
         return "wsl"
 
-    def _resolve_shim_launch_prefix(self) -> list[str]:
-        ps_exe = resolve_powershell_exe(self.env)
-        if not ps_exe:
-            raise RuntimeError(f"PowerShell not found at {POWERSHELL_EXE}")
-        return [
-            ps_exe,
-            "-NoProfile",
-            "-NonInteractive",
-            "-Sta",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            to_windows_path(SHIM_SCRIPT),
-        ]
+    def _resolve_powershell_exe(self) -> str | None:
+        return resolve_powershell_exe(self.env)
 
-    def _probe_standalone_without_shim(self, *, probe_deadline: float) -> ForegroundWindow:
-        ps_exe = resolve_powershell_exe(self.env)
-        if not ps_exe:
-            return ForegroundWindow(origin_drifted=True)
-        try:
-            rem_path = probe_deadline - time.monotonic()
-            if rem_path <= 0.0:
-                return ForegroundWindow(origin_drifted=True)
-            win_shim_path = to_windows_path(SHIM_SCRIPT, timeout=rem_path)
-            rem_ps = probe_deadline - time.monotonic()
-            if rem_ps <= 0.0:
-                return ForegroundWindow(origin_drifted=True)
-            p = subprocess.run(
-                [
-                    ps_exe,
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Sta",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    win_shim_path,
-                    "-Mode",
-                    "probe",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=dict(self.env),
-                timeout=rem_ps,
-                check=False,
-            )
-        except Exception:
-            return ForegroundWindow(origin_drifted=True)
-        if p.returncode != 0 or not p.stdout.strip():
-            return ForegroundWindow(origin_drifted=True)
-        try:
-            d = json.loads(p.stdout.strip().splitlines()[-1])
-        except Exception:
-            return ForegroundWindow(origin_drifted=True)
-        if not isinstance(d, dict) or d.get("ok") is False or "error" in d:
-            return ForegroundWindow(origin_drifted=True)
-        hwnd = int(d.get("hwnd") or 0)
-        proc = str(d.get("process") or "")
-        title = str(d.get("title") or "")
-        if hwnd <= 0 and not proc and not title:
-            return ForegroundWindow(origin_drifted=True)
-        return ForegroundWindow(hwnd, proc, title)
+    def _missing_powershell_error(self) -> str:
+        return f"PowerShell not found at {POWERSHELL_EXE}"
+
+    def _to_host_path(self, path: str | Path, *, timeout: float = 5.0) -> str:
+        return to_windows_path(path, timeout=timeout)
+
+    def _standalone_subprocess_run(self) -> Callable[..., Any]:
+        return subprocess.run
+
+    def _standalone_clock(self) -> Callable[[], float]:
+        return time.monotonic
 
     def _idle_audio_backend_name(self) -> str:
         return "winmm" if self._use_winmm else "pulse"

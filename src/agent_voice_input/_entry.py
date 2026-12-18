@@ -30,7 +30,12 @@ def _expand_home_fast(raw_path, env):
 
     s = str(raw_path).strip()
     if s == "~" or s.startswith("~/") or s.startswith("~\\"):
-        home = (env.get("HOME") or "").strip() if env is not None else ""
+        home = ""
+        if env is not None:
+            if os.name == "nt":
+                home = (env.get("USERPROFILE") or env.get("HOME") or "").strip()
+            else:
+                home = (env.get("HOME") or "").strip()
         if home:
             return home if len(s) == 1 else os.path.join(home, s[2:])
     return os.path.expanduser(s)
@@ -83,6 +88,16 @@ def _resolve_fast_runtime_dir(env):
         if not os.path.isabs(rt_dir):
             return None
         return rt_dir
+
+    if os.name == "nt":
+        local_app = (env.get("LOCALAPPDATA") or "").strip()
+        if local_app and os.path.isabs(local_app):
+            app_home = os.path.join(local_app, "agent-voice-input")
+        else:
+            app_home = os.path.join(_expand_home_fast("~", env), ".agent-voice-input")
+        if _env_file_overrides_runtime_dir(os.path.join(app_home, ".env")):
+            return None
+        return os.path.join(app_home, "runtime")
 
     default_env_path = os.path.join(_expand_home_fast("~", env), ".agent-voice-input", ".env")
     if _env_file_overrides_runtime_dir(default_env_path):

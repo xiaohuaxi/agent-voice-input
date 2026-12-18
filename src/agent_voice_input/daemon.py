@@ -171,6 +171,7 @@ from .platform_common import (
 )
 from .platform_linux import LinuxPlatform, validate_linux_desktop_session
 from .platform_macos import MacOSPlatform
+from .platform_windows import WindowsPlatform
 from .platform_wsl import WslPlatform, is_wsl
 from .refiner import PipelineSnapshot, create_refiner, resolve_pipeline_snapshot
 from .refiner_codex_cli import _CODEX_CLI_STATES, CodexRuntimeStatus
@@ -248,16 +249,18 @@ class _UnavailableRefiner(BaseRefiner):
 
 def create_platform(
     cfg: Config, *, env: Mapping[str, str] | None = None
-) -> WslPlatform | MacOSPlatform | LinuxPlatform:
+) -> WslPlatform | WindowsPlatform | MacOSPlatform | LinuxPlatform:
     if sys.platform == "darwin":
         return MacOSPlatform(cfg, env=env)
+    if sys.platform == "win32":
+        return WindowsPlatform(cfg, env=env)
     if sys.platform == "linux":
         if is_wsl(env):
             return WslPlatform(cfg, env=env)
         sess = validate_linux_desktop_session(env)
         return LinuxPlatform(cfg, env=env, session=sess)
     raise RuntimeError(
-        f"Unsupported platform {sys.platform!r} (supported local voice hosts: macOS, Windows+WSL2, native Linux desktop)"
+        f"Unsupported platform {sys.platform!r} (supported local voice hosts: macOS, Windows, Windows+WSL2, native Linux desktop)"
     )
 
 

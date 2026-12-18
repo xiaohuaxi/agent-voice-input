@@ -12,19 +12,31 @@ from dataclasses import dataclass
 import errno
 import os
 from pathlib import Path
+import shlex
+import signal
 import stat
-from typing import Any, Callable, Iterator, Union
+import subprocess
+from typing import Any, Callable, Iterator, Mapping, Union
 
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
 
 PathLike = Union[str, "os.PathLike[str]"]
 
 _SYNCHRONIZE = 0x00100000
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_SET_QUOTA = 0x0100
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
 _ERROR_ACCESS_DENIED = 5
 _WAIT_TIMEOUT = 0x00000102
 _WIN32_MAX_PID = 0xFFFFFFFF
+
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER = 1
@@ -52,6 +64,19 @@ class _Win32ProcessApi:
     set_last_error: Any
     c_uint32: Any
     byref: Any
+    terminate_process: Any = None
+
+
+@dataclass(frozen=True)
+class _Win32JobApi:
+    create_job_object: Any
+    set_information_job_object: Any
+    assign_process_to_job_object: Any
+    open_process: Any
+    close_handle: Any
+    get_last_error: Any
+    set_last_error: Any
+    make_kill_on_close_info: Callable[[], tuple[Any, int]]
 
 
 @dataclass(frozen=True)
@@ -78,6 +103,7 @@ class _Win32SecurityApi:
 
 
 _WIN32_PROCESS_API: _Win32ProcessApi | None = None
+_WIN32_JOB_API: _Win32JobApi | None = None
 _WIN32_SECURITY_API: _Win32SecurityApi | None = None
 
 
@@ -348,9 +374,11 @@ def chmod_private(path: PathLike, mode: int = 0o600, *, is_dir: bool | None = No
     os.chmod(path, mode)
 
 
-def fchmod_private(fd: int, mode: int = 0o600) -> None:
-    """Apply private POSIX permissions to an open descriptor; safe no-op on Windows."""
+def fchmod_private(fd: int, mode: int = 0o600, *, path: PathLike | None = None) -> None:
+    """Apply private permissions to an open file (POSIX ``fchmod``; Windows protected DACL when ``path`` is given)."""
     if is_windows():
+        if path is not None:
+            chmod_private(path, mode, is_dir=False)
         return
     os.fchmod(fd, mode)
 
@@ -395,6 +423,10 @@ def _load_win32_process_api() -> _Win32ProcessApi:  # pragma: no cover - Windows
     close_handle.argtypes = [ctypes.c_void_p]
     close_handle.restype = ctypes.c_int
 
+    terminate_proc = kernel32.TerminateProcess
+    terminate_proc.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    terminate_proc.restype = ctypes.c_int
+
     api = _Win32ProcessApi(
         open_process=open_process,
         get_exit_code_process=get_exit_code,
@@ -404,9 +436,162 @@ def _load_win32_process_api() -> _Win32ProcessApi:  # pragma: no cover - Windows
         set_last_error=ctypes.set_last_error,
         c_uint32=ctypes.c_uint32,
         byref=ctypes.byref,
+        terminate_process=terminate_proc,
     )
     _WIN32_PROCESS_API = api
     return api
+
+
+def _build_job_limit_structs(size_t_type: Any) -> tuple[type[Any], type[Any], type[Any]]:
+    """Build Win32 ``JOBOBJECT_*_LIMIT_INFORMATION`` ``ctypes.Structure`` types for ``size_t_type``."""
+    import ctypes
+
+    c_u32, c_u64, c_i64 = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int64
+
+    class _JobBasicLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", c_i64),
+            ("PerJobUserTimeLimit", c_i64),
+            ("LimitFlags", c_u32),
+            ("MinimumWorkingSetSize", size_t_type),
+            ("MaximumWorkingSetSize", size_t_type),
+            ("ActiveProcessLimit", c_u32),
+            ("Affinity", size_t_type),
+            ("PriorityClass", c_u32),
+            ("SchedulingClass", c_u32),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", c_u64),
+            ("WriteOperationCount", c_u64),
+            ("OtherOperationCount", c_u64),
+            ("ReadTransferCount", c_u64),
+            ("WriteTransferCount", c_u64),
+            ("OtherTransferCount", c_u64),
+        ]
+
+    class _JobExtendedLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JobBasicLimitInfo),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", size_t_type),
+            ("JobMemoryLimit", size_t_type),
+            ("PeakProcessMemoryUsed", size_t_type),
+            ("PeakJobMemoryUsed", size_t_type),
+        ]
+
+    return _JobBasicLimitInfo, _IoCounters, _JobExtendedLimitInfo
+
+
+def _load_win32_job_api() -> _Win32JobApi:  # pragma: no cover - Windows Win32 DLL loader
+    global _WIN32_JOB_API
+    if _WIN32_JOB_API is not None:
+        return _WIN32_JOB_API
+    import ctypes
+
+    c_int, c_u32, c_vp, c_wp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p
+    _, _, _JobExtendedLimitInfo = _build_job_limit_structs(ctypes.c_size_t)
+
+    def _make_kill_on_close_info() -> tuple[Any, int]:
+        info = _JobExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        return ctypes.byref(info), ctypes.sizeof(info)
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def _bind(name: str, argtypes: list[Any], restype: Any) -> Any:
+        fn = getattr(k32, name)
+        fn.argtypes, fn.restype = argtypes, restype
+        return fn
+
+    api = _Win32JobApi(
+        create_job_object=_bind("CreateJobObjectW", [c_vp, c_wp], c_vp),
+        set_information_job_object=_bind("SetInformationJobObject", [c_vp, c_int, c_vp, c_u32], c_int),
+        assign_process_to_job_object=_bind("AssignProcessToJobObject", [c_vp, c_vp], c_int),
+        open_process=_bind("OpenProcess", [c_u32, c_int, c_u32], c_vp),
+        close_handle=_bind("CloseHandle", [c_vp], c_int),
+        get_last_error=ctypes.get_last_error,
+        set_last_error=ctypes.set_last_error,
+        make_kill_on_close_info=_make_kill_on_close_info,
+    )
+    _WIN32_JOB_API = api
+    return api
+
+
+class Win32JobObject:
+    """Thin RAII wrapper around a Win32 Job Object configured with ``KILL_ON_JOB_CLOSE``."""
+
+    def __init__(self, handle: int, api: _Win32JobApi) -> None:
+        self._handle: int | None = int(handle)
+        self._api = api
+
+    @classmethod
+    def create_kill_on_close(cls) -> Win32JobObject | None:
+        """Create a ``KILL_ON_JOB_CLOSE`` Job Object on Windows (returns ``None`` on POSIX)."""
+        if not is_windows():
+            return None
+        api = _load_win32_job_api()
+        api.set_last_error(0)
+        h_job = api.create_job_object(None, None)
+        if not h_job:
+            err = int(api.get_last_error())
+            raise OSError(errno.EPERM, f"CreateJobObjectW failed (winerror={err})")
+        try:
+            info_ref, info_size = api.make_kill_on_close_info()
+            api.set_last_error(0)
+            ok = api.set_information_job_object(
+                h_job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, info_ref, info_size
+            )
+            if not ok:
+                err = int(api.get_last_error())
+                raise OSError(errno.EPERM, f"SetInformationJobObject failed (winerror={err})")
+        except BaseException:
+            api.close_handle(h_job)
+            raise
+        return cls(h_job, api)
+
+    @property
+    def closed(self) -> bool:
+        return self._handle is None
+
+    def assign_process(self, proc_or_pid: Any) -> tuple[bool, str]:
+        """Bind a subprocess (or PID) to this Job Object; returns ``(ok, error_detail)``."""
+        if self._handle is None:
+            return False, "job object is closed"
+        raw_handle = getattr(proc_or_pid, "_handle", None)
+        opened_handle: int | None = None
+        if isinstance(raw_handle, int) and raw_handle > 0:
+            proc_handle = raw_handle
+        else:
+            pid = int(getattr(proc_or_pid, "pid", proc_or_pid) or 0)
+            if pid <= 0 or pid > _WIN32_MAX_PID:
+                return False, f"invalid process pid {pid!r}"
+            self._api.set_last_error(0)
+            opened = self._api.open_process(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, 0, pid)
+            if not opened:
+                err = int(self._api.get_last_error())
+                return False, f"OpenProcess failed (winerror={err})"
+            opened_handle = int(opened)
+            proc_handle = opened_handle
+        try:
+            self._api.set_last_error(0)
+            if not self._api.assign_process_to_job_object(self._handle, proc_handle):
+                err = int(self._api.get_last_error())
+                return False, f"AssignProcessToJobObject failed (winerror={err})"
+            return True, ""
+        finally:
+            if opened_handle is not None:
+                self._api.close_handle(opened_handle)
+
+    def close(self) -> None:
+        """Idempotently close the Job Object handle (terminating all assigned processes)."""
+        h, self._handle = self._handle, None
+        if h is not None:
+            try:
+                self._api.close_handle(h)
+            except Exception:  # pragma: no cover - defensive handle close
+                pass
 
 
 def _probe_pid_liveness_windows(pid: int) -> str:
@@ -463,6 +648,301 @@ def pid_is_alive(pid: int, *, treat_perm_as_alive: bool = True) -> bool:
     """Return True when ``pid`` is alive (optionally treating ``perm`` as alive)."""
     state = probe_pid_liveness(pid)
     return state in ("alive", "perm") if treat_perm_as_alive else state == "alive"
+
+
+def terminate_process(
+    pid: int, *, posix_kill: Callable[[int, int], Any] | None = None
+) -> bool:
+    """Request process termination (POSIX ``SIGTERM``; Windows ``TerminateProcess``)."""
+    if pid <= 0:
+        return False
+    if is_windows():
+        if pid > _WIN32_MAX_PID:
+            return False
+        api = _load_win32_process_api()
+        if api.terminate_process is None:
+            return False
+        api.set_last_error(0)
+        handle = api.open_process(_PROCESS_TERMINATE, 0, int(pid))
+        if not handle:
+            return False
+        try:
+            api.set_last_error(0)
+            return bool(api.terminate_process(handle, 1))
+        finally:
+            api.close_handle(handle)
+    kill_fn = os.kill if posix_kill is None else posix_kill
+    try:
+        kill_fn(pid, signal.SIGTERM)
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+
+
+def termination_signal_label() -> str:
+    """Human-readable label for forced termination mechanism (``SIGTERM`` or ``TerminateProcess``)."""
+    return "TerminateProcess" if is_windows() else "SIGTERM"
+
+
+def hidden_subprocess_kwargs() -> dict[str, Any]:
+    """Return subprocess kwargs that suppress console windows on Windows (empty dict on POSIX)."""
+    if is_windows():
+        return {"creationflags": _CREATE_NO_WINDOW}
+    return {}
+
+
+def resolve_detached_python_executable(exe: str) -> str:
+    """Prefer sibling ``pythonw.exe`` on Windows to avoid console flash; unchanged on POSIX."""
+    if not is_windows() or not exe:
+        return exe
+    p = Path(exe)
+    if p.name.lower() == "python.exe":
+        pythonw = p.with_name("pythonw.exe")
+        if pythonw.is_file():
+            return str(pythonw)
+    return exe
+
+
+def detached_daemon_popen_kwargs() -> dict[str, Any]:
+    """Return background daemon ``Popen`` kwargs (POSIX new session; Windows detached no-window)."""
+    if is_windows():
+        return {
+            "creationflags": _CREATE_NO_WINDOW | _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP
+        }
+    return {"start_new_session": True}
+
+
+def spawn_detached_daemon(
+    cmd: list[str],
+    *,
+    log_path: Path,
+    env: Mapping[str, str],
+    popen_fn: Callable[..., subprocess.Popen[Any]] = subprocess.Popen,
+) -> subprocess.Popen[Any]:
+    """Launch detached daemon process with platform-native stdio/log strategy.
+
+    On POSIX, opens ``log_path`` (0600) and binds ``stdout``/``stderr`` directly so fd 1/2
+    can be atomically rebound on rotation. On Windows, launches ``pythonw.exe`` (if present)
+    with ``DEVNULL`` stdio and ``AGENT_VOICE_INPUT_MANAGED_DAEMON_LOG=1`` so the daemon owns
+    the single lock-protected ``daemon.log`` handle and rotates without sharing violations.
+    """
+    if is_windows():
+        win_cmd = list(cmd)
+        if win_cmd:
+            win_cmd[0] = resolve_detached_python_executable(win_cmd[0])
+        win_env = dict(env)
+        win_env["AGENT_VOICE_INPUT_MANAGED_DAEMON_LOG"] = "1"
+        win_env["AGENT_VOICE_INPUT_RUNTIME_DIR"] = os.fspath(log_path.parent)
+        return popen_fn(
+            win_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=win_env,
+            **detached_daemon_popen_kwargs(),
+        )
+    fd = os.open(str(log_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    fchmod_private(fd, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as log_f:
+        return popen_fn(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            env=dict(env),
+            **detached_daemon_popen_kwargs(),
+        )
+
+
+def _env_get_ci(env: Mapping[str, str], name: str) -> str:
+    direct = env.get(name)
+    if direct is not None:
+        return direct.strip()
+    low = name.lower()
+    for k, v in env.items():
+        if k.lower() == low:
+            return (v or "").strip()
+    return ""
+
+
+def _is_abs_path_str(raw: str) -> bool:
+    if not raw:
+        return False
+    if Path(raw).is_absolute():
+        return True
+    if is_windows():
+        if raw.startswith("\\\\"):
+            return True
+        if len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in ("\\", "/"):
+            return True
+    return False
+
+
+def _is_other_user_tilde_str(raw: str) -> bool:
+    return bool(raw.startswith("~") and raw != "~" and not raw.startswith("~/") and not raw.startswith("~\\"))
+
+
+def resolve_env_home(env: Mapping[str, str] | None) -> str:
+    """Return user home directory string from ``env`` (POSIX ``HOME``; Windows ``USERPROFILE`` -> ``HOME``)."""
+    if env is None:
+        return ""
+    if is_windows():
+        return _env_get_ci(env, "USERPROFILE") or _env_get_ci(env, "HOME")
+    return (env.get("HOME") or "").strip()
+
+
+def default_app_home_dir(env: Mapping[str, str], *, explicit: bool) -> Path | None:
+    """Resolve platform default app-home directory (without ``AGENT_VOICE_INPUT_HOME``).
+
+    - POSIX: ``$HOME/.agent-voice-input`` (or ``None`` for hermetic empty ``env``).
+    - Windows: ``%LOCALAPPDATA%\\agent-voice-input`` (fallback ``%USERPROFILE%\\.agent-voice-input``).
+    """
+    if is_windows():
+        local_app_data = _env_get_ci(env, "LOCALAPPDATA")
+        if local_app_data and _is_abs_path_str(local_app_data):
+            return Path(local_app_data) / "agent-voice-input"
+        user_home = resolve_env_home(env)
+        if user_home:
+            if explicit and _is_other_user_tilde_str(user_home):
+                return None
+            return Path(user_home) / ".agent-voice-input"
+        if explicit:
+            return None
+        return Path.home() / ".agent-voice-input"
+
+    raw_home = (env.get("HOME") or "").strip()
+    if raw_home:
+        if explicit and _is_other_user_tilde_str(raw_home):
+            return None
+        return Path(raw_home) / ".agent-voice-input"
+    if explicit:
+        return None
+    return Path.home() / ".agent-voice-input"
+
+
+def default_runtime_dir(
+    env: Mapping[str, str], *, expand_fn: Callable[[str], Path]
+) -> Path:
+    """Resolve platform default runtime directory (without ``AGENT_VOICE_INPUT_RUNTIME_DIR``)."""
+    if is_windows():
+        local_app_data = _env_get_ci(env, "LOCALAPPDATA")
+        if local_app_data and _is_abs_path_str(local_app_data):
+            return Path(local_app_data) / "agent-voice-input" / "runtime"
+        user_home = resolve_env_home(env)
+        base = Path(user_home) if user_home else expand_fn("~")
+        return base / ".agent-voice-input" / "runtime"
+
+    xdg = (env.get("XDG_RUNTIME_DIR") or "").strip()
+    xdg_path = Path(xdg) if xdg else None
+    if xdg_path is not None and xdg_path.is_absolute():
+        return xdg_path / "agent-voice-input"
+    cache_home = (env.get("XDG_CACHE_HOME") or "").strip()
+    cache_path = expand_fn(cache_home) if cache_home else None
+    if cache_path is not None and cache_path.is_absolute():
+        base_cache = cache_path
+    else:
+        base_cache = expand_fn("~") / ".cache"
+    return base_cache / "agent-voice-input"
+
+
+def default_cache_dir(
+    env: Mapping[str, str], *, expand_fn: Callable[[str], Path]
+) -> Path:
+    """Resolve platform default cache directory."""
+    if is_windows():
+        explicit_home = _env_get_ci(env, "AGENT_VOICE_INPUT_HOME")
+        if explicit_home:
+            home_path = expand_fn(explicit_home)
+            if home_path.is_absolute():
+                return home_path / "cache"
+        local_app_data = _env_get_ci(env, "LOCALAPPDATA")
+        if local_app_data and _is_abs_path_str(local_app_data):
+            return Path(local_app_data) / "agent-voice-input" / "cache"
+        user_home = resolve_env_home(env)
+        base = Path(user_home) if user_home else expand_fn("~")
+        return base / ".agent-voice-input" / "cache"
+
+    cache_home = (env.get("XDG_CACHE_HOME") or "").strip()
+    cache_path = expand_fn(cache_home) if cache_home else None
+    if cache_path is not None and cache_path.is_absolute():
+        base_cache = cache_path
+    else:
+        base_cache = expand_fn("~") / ".cache"
+    return base_cache / "agent-voice-input"
+
+
+def current_posix_uid() -> int | None:
+    """Return ``os.getuid()`` on POSIX or ``None`` on Windows."""
+    if is_windows():
+        return None
+    getuid = getattr(os, "getuid", None)
+    return int(getuid()) if callable(getuid) else None
+
+
+def has_open_posix_mode(st: os.stat_result) -> bool:
+    """Return True iff ``st`` is a regular POSIX file with group/other permission bits set."""
+    if is_windows():
+        return False
+    return stat.S_ISREG(st.st_mode) and (st.st_mode & 0o077) != 0
+
+
+def stop_ipc_failed_grace_wait_sec(graceful_timeout_sec: float) -> float:
+    """Return Phase-1 grace wait after failed stop IPC (0 on POSIX; full graceful timeout on Windows before TerminateProcess)."""
+    if not is_windows():
+        return 0.0
+    return max(0.0, float(graceful_timeout_sec))
+
+
+def try_read_native_process_cmdline(pid: int) -> tuple[bool, list[str] | None]:
+    """Return ``(handled, tokens)``; on Windows CIM is authoritative so callers never fall back to POSIX ``ps``."""
+    if not is_windows():
+        return False, None
+    return True, read_windows_process_cmdline(pid)
+
+
+def read_windows_process_cmdline(
+    pid: int,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_sec: float = 2.0,
+    subprocess_run: Callable[..., Any] = subprocess.run,
+) -> list[str] | None:
+    """Best-effort read of argv tokens for ``pid`` on Windows via pinned PowerShell 5.1 CIM."""
+    if not is_windows() or pid <= 0 or pid > _WIN32_MAX_PID:
+        return None
+    src = os.environ if env is None else env
+    sys_root = _env_get_ci(src, "SystemRoot") or _env_get_ci(src, "WINDIR") or r"C:\Windows"
+    ps_exe = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    if not os.path.isfile(ps_exe):
+        return None
+    ps_cmd = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"
+    )
+    try:
+        proc = subprocess_run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.2, float(timeout_sec)),
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    line = (proc.stdout or "").strip()
+    if not line:
+        return None
+    try:
+        tokens = shlex.split(line, posix=False)
+    except ValueError:
+        tokens = line.split()
+    return [tok[1:-1] if (len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"') else tok for tok in tokens if tok]
 
 
 @contextmanager
@@ -529,15 +1009,31 @@ def acquire_dir_lock(
 
 
 __all__ = [
+    "Win32JobObject",
     "acquire_dir_lock",
     "chmod_private",
+    "current_posix_uid",
+    "default_app_home_dir",
+    "default_cache_dir",
+    "default_runtime_dir",
+    "detached_daemon_popen_kwargs",
     "fchmod_private",
     "harden_private_acl",
+    "has_open_posix_mode",
+    "hidden_subprocess_kwargs",
     "is_owned_by_current_user",
     "is_reparse_link",
     "is_windows",
     "mkdir_private",
     "pid_is_alive",
     "probe_pid_liveness",
+    "read_windows_process_cmdline",
+    "resolve_detached_python_executable",
+    "resolve_env_home",
+    "spawn_detached_daemon",
+    "stop_ipc_failed_grace_wait_sec",
+    "terminate_process",
+    "termination_signal_label",
+    "try_read_native_process_cmdline",
     "verify_private_dir",
 ]

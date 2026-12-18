@@ -6,7 +6,7 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import __version__
+from . import __version__, _os_compat
 from .cli_common import (
     _display_env_file_path,
     _format_agy_opt_in_tip,
@@ -298,6 +298,7 @@ class _DoctorState:
     linux_hotkey_configured: bool = False
     linux_hotkey_binding: str = ""
     linux_host_report: dict[str, Any] = dataclasses.field(default_factory=dict)
+    windows_bridge_conflicts: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     config_arg: str = ""
     failed_sections: set[str] = dataclasses.field(default_factory=set)
     match: Any = None
@@ -346,6 +347,7 @@ class _DoctorState:
 def _doctor_check_env_and_ffmpeg(st: _DoctorState) -> None:
     from .audio_proc import resolve_ffmpeg_bin
     from .config import default_env_file_candidates, detect_legacy_config_migration_hint
+    from .platform_windows import is_native_windows
 
     st.emit(f"[python]    OK ({sys.version.split()[0]}, runtime={st.rt_dir})")
     st.emit(f"[config]    {st.cfg.config_path or 'defaults (no config.toml)'}")
@@ -362,7 +364,7 @@ def _doctor_check_env_and_ffmpeg(st: _DoctorState) -> None:
         if inode_key in seen_env_inodes:
             continue
         seen_env_inodes.add(inode_key)
-        if stat.S_ISREG(st_env.st_mode) and (st_env.st_mode & 0o077) != 0:
+        if _os_compat.has_open_posix_mode(st_env):
             mode_oct = oct(stat.S_IMODE(st_env.st_mode))
             real_target = cand_env.resolve() if cand_env.is_symlink() else cand_env
             st.emit(
@@ -374,9 +376,16 @@ def _doctor_check_env_and_ffmpeg(st: _DoctorState) -> None:
         st.ffmpeg_ok = True
         st.emit(f"[ffmpeg]    OK ({ff_bin})")
     except Exception as exc:
-        st.emit(f"[ffmpeg]    FAIL ({exc})")
-        st.emit_fix("brew install ffmpeg" if sys.platform == "darwin" else "sudo apt install ffmpeg")
-        st.mark_failed("host")
+        if is_native_windows():
+            st.ffmpeg_ok = False
+            st.emit(
+                "[ffmpeg]    INFO not installed (optional on Windows: WASAPI records 16 kHz WAV natively "
+                "and ASR falls back to WAV upload; install via 'winget install Gyan.FFmpeg' for smaller MP3 uploads)"
+            )
+        else:
+            st.emit(f"[ffmpeg]    FAIL ({exc})")
+            st.emit_fix("brew install ffmpeg" if sys.platform == "darwin" else "sudo apt install ffmpeg")
+            st.mark_failed("host")
 
     from .http_transport import inspect_proxy_config_warning
 
@@ -627,6 +636,80 @@ def _doctor_check_wsl_host(st: _DoctorState) -> None:
                     "enable microphone access in Windows Settings -> Privacy & security -> Microphone "
                     f"(or run '{cmd_exe} /c start ms-settings:privacy-microphone')"
                 )
+
+
+def _doctor_check_windows_host(st: _DoctorState) -> None:
+    from .config import ConfigError, validate_hotkey_for_platform
+    from .control_ipc import _inspect_daemon_lock_holder
+    from .platform_windows import format_bridge_conflict_warning, probe_windows_host
+
+    st.platform_kind = "windows"
+    try:
+        validate_hotkey_for_platform(st.cfg.hotkey.key, "windows")
+    except ConfigError as exc:
+        st.mark_failed("host")
+        st.emit(f"[hotkey]    FAIL {exc}")
+    ignore_ppids: list[int] = []
+    if st.rt_dir.is_dir():
+        locked, holder_pid = _inspect_daemon_lock_holder(st.rt_dir)
+        if locked and holder_pid is not None and holder_pid > 0:
+            ignore_ppids.append(holder_pid)
+    w = probe_windows_host(
+        st.cfg, st.env, announce_slow=(not st.as_json), ignore_ppids=ignore_ppids
+    )
+    st.fg_title = str(w.get("fg_title") or "")
+    st.fg_process = str(w.get("fg_process") or "")
+    ps_ok = bool(w.get("powershell_ok"))
+    winmm_n = int(w.get("winmm_devs") or 0)
+    has_wasapi_key = "wasapi_ok" in w
+    wasapi_ok = bool(w.get("wasapi_ok")) if has_wasapi_key else (winmm_n > 0)
+    wasapi_state = str(w.get("wasapi_state") or "").strip()
+    ui_info = f" ui_lang={w.get('ui_lang')}" if w.get("ui_lang") else ""
+    wasapi_lbl = "OK" if wasapi_ok else "FAIL"
+    wasapi_detail = f" ({wasapi_state})" if (not wasapi_ok and wasapi_state) else ""
+    st.emit(f"[win-audio] WASAPI={wasapi_lbl}{wasapi_detail}, winmm waveIn devs={winmm_n}")
+    st.emit(
+        f"[win-shim]  PowerShell 5.1={'OK (' + str(w.get('ps_version')) + ')' if ps_ok else 'FAIL'} "
+        f"fg={w.get('fg_process')!r}{ui_info}"
+    )
+    if not ps_ok:
+        st.mark_failed("host")
+        if ps_err := str(w.get("ps_error") or "").strip()[:180]:
+            st.emit(f"[win-shim]  FAIL error={ps_err}")
+            low_pe = ps_err.lower()
+            if any(
+                tok in low_pe
+                for tok in (
+                    "executionpolicy",
+                    "execution policy",
+                    "constrainedlanguage",
+                    "constrained language",
+                )
+            ):
+                st.emit(
+                    "[win-shim]  HINT Windows PowerShell ExecutionPolicy/ConstrainedLanguage blocked win_shim.ps1; "
+                    "check Windows Group Policy / AppLocker or allow ExecutionPolicy Bypass"
+                )
+        st.emit_fix(
+            r"ensure Windows PowerShell 5.1 (%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe) is available"
+        )
+    elif not wasapi_ok:
+        st.mark_failed("host")
+        low_ws = wasapi_state.lower()
+        if "no_default" in low_ws or "inactive" in low_ws:
+            st.emit_fix(
+                "select a default microphone in Windows Settings -> System -> Sound -> Input (start ms-settings:sound)"
+            )
+        else:
+            st.emit_fix(
+                "enable microphone access in Windows Settings -> Privacy & security -> Microphone "
+                "(start ms-settings:privacy-microphone)"
+            )
+    conflicts = w.get("bridge_conflicts")
+    if isinstance(conflicts, list) and conflicts:
+        st.windows_bridge_conflicts = [dict(c) for c in conflicts if isinstance(c, Mapping)]
+        if warn_txt := format_bridge_conflict_warning(st.cfg.hotkey.key, st.windows_bridge_conflicts):
+            st.emit(f"[hotkey]    WARN {warn_txt}")
 
 
 def _linux_missing_apt_packages(
@@ -931,10 +1014,13 @@ def _doctor_check_linux_host(st: _DoctorState) -> None:
 
 
 def _doctor_check_platform(st: _DoctorState) -> None:
+    from .platform_windows import is_native_windows
     from .platform_wsl import is_wsl
 
     if sys.platform == "darwin":
         _doctor_check_macos_host(st)
+    elif is_native_windows():
+        _doctor_check_windows_host(st)
     elif is_wsl(st.env):
         _doctor_check_wsl_host(st)
     else:
@@ -1945,6 +2031,8 @@ def _doctor_emit_json_report(st: _DoctorState, *, include_ping: bool) -> None:
     }
     if st.platform_kind == "linux" and st.linux_host_report:
         report["linux"] = st.linux_host_report
+    if st.platform_kind == "windows" and st.windows_bridge_conflicts:
+        report["windows"] = {"bridge_conflicts": st.windows_bridge_conflicts}
     if include_ping:
         report["ping"] = st.ping_results
     print(_json_dumps_stdout(_redact_json_obj(report), indent=2))

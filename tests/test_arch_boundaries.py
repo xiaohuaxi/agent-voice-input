@@ -30,6 +30,7 @@ from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock
 from agent_voice_input.config import Config, ConfigError  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow  # noqa: E402
 from agent_voice_input.platform_win_shim import WinShimPlatformBase  # noqa: E402
+from agent_voice_input.platform_windows import WindowsPlatform  # noqa: E402
 from agent_voice_input.platform_wsl import WslPlatform  # noqa: E402
 
 # Layer-1 pure business / deterministic core & pipeline modules (must NEVER contain
@@ -457,6 +458,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
         self.assertEqual(_find_module_imports(win_shim_tree, "agent_voice_input.platform_wsl"), [])
         self.assertEqual(_find_module_imports(win_shim_tree, "agent_voice_input.ffmpeg_recorder"), [])
         self.assertTrue(issubclass(WslPlatform, WinShimPlatformBase))
+        self.assertTrue(issubclass(WindowsPlatform, WinShimPlatformBase))
 
     def test_no_top_level_fcntl_import_in_tests(self) -> None:
         violations: list[str] = []
