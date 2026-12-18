@@ -597,6 +597,131 @@ jobs:
           /usr/bin/python3 --version
           /usr/bin/python3 -W error::ResourceWarning -m unittest discover -s tests/integration_linux -v
 
+  windows-tests:
+    name: Native Windows unit tests, shim self-check & package check (windows-latest, Python 3.12)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run curated offline unit tests on native Windows
+        shell: powershell
+        env:
+          PYTHONPATH: "${{ github.workspace }}\\src"
+        run: |
+          python -W error::ResourceWarning scripts/run_windows_ci_tests.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run win_shim.ps1 self-check
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File src/agent_voice_input/win_shim.ps1 -Mode self-check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify package sync, 7-bit ASCII scripts, and PowerShell installer/uninstaller safety
+        shell: powershell
+        run: |
+          python scripts/check_package.py --skip-dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $instHelp = powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Help -Json | ConvertFrom-Json
+          if (-not $instHelp.ok -or -not $instHelp.help) { throw "install.ps1 -Help -Json failed" }
+          $uninstHelp = powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -Help -Json | ConvertFrom-Json
+          if (-not $uninstHelp.ok -or -not $uninstHelp.help) { throw "uninstall.ps1 -Help -Json failed" }
+          $env:AVI_FROM = "https://ciuser:supersecretpass@example.invalid/agent_voice_input.whl?token=tok123&X-Amz-Signature=amzsig999&X-Goog-Signature=googsig888#fragsecret777"
+          try {
+            $instRaw = powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -DryRun -Json
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 -DryRun -Json failed" }
+            if ($instRaw -match "supersecretpass|tok123|amzsig999|googsig888|fragsecret777") { throw "install.ps1 leaked credentials in -DryRun -Json" }
+            $instJson = $instRaw | ConvertFrom-Json
+            if (-not $instJson.ok -or -not $instJson.dry_run) { throw "install.ps1 -DryRun -Json invalid payload" }
+          } finally {
+            Remove-Item Env:AVI_FROM -ErrorAction SilentlyContinue
+          }
+          $uninstJson = powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -DryRun -Json | ConvertFrom-Json
+          if (-not $uninstJson.ok -or -not $uninstJson.dry_run) { throw "uninstall.ps1 -DryRun -Json failed" }
+          $docsPath = Join-Path $env:USERPROFILE "Documents"
+          $env:AGENT_VOICE_INPUT_HOME = $docsPath
+          try {
+            $badPurgeRaw = powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -DryRun -Purge -Json
+            $badPurgeRc = $LASTEXITCODE
+            if ($badPurgeRc -eq 0) { throw "uninstall.ps1 -DryRun -Purge should refuse Documents" }
+            $badPurgeJson = $badPurgeRaw | ConvertFrom-Json
+            if ($badPurgeJson.ok -ne $false) { throw "uninstall.ps1 -DryRun -Purge returned ok!=false for Documents" }
+            if (-not ($badPurgeJson.refused_purge_paths -contains $docsPath)) { throw "uninstall.ps1 -DryRun -Purge missing Documents in refused_purge_paths" }
+          } finally {
+            Remove-Item Env:AGENT_VOICE_INPUT_HOME -ErrorAction SilentlyContinue
+          }
+          $unrelatedDir = Join-Path $env:RUNNER_TEMP ("avi-unrelated-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $unrelatedDir -Force | Out-Null
+          $keepFile = Join-Path $unrelatedDir "important.txt"
+          $cfgFile = Join-Path $unrelatedDir "config.toml"
+          $lockFile = Join-Path $unrelatedDir "daemon.lock"
+          $ctrlFile = Join-Path $unrelatedDir "control.json"
+          $pidFile = Join-Path $unrelatedDir "daemon.pid"
+          Set-Content -LiteralPath $keepFile -Value "keep" -Encoding ASCII
+          Set-Content -LiteralPath $cfgFile -Value "unrelated = true" -Encoding ASCII
+          Set-Content -LiteralPath $lockFile -Value "" -Encoding ASCII
+          Set-Content -LiteralPath $ctrlFile -Value '{"pid":999999}' -Encoding ASCII
+          Set-Content -LiteralPath $pidFile -Value "999999" -Encoding ASCII
+          $env:AGENT_VOICE_INPUT_HOME = $unrelatedDir
+          $env:AGENT_VOICE_INPUT_RUNTIME_DIR = $unrelatedDir
+          try {
+            $realPurgeRaw = powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -Purge -Json
+            $realPurgeRc = $LASTEXITCODE
+            if ($realPurgeRc -eq 0) { throw "uninstall.ps1 -Purge should refuse custom dir even with control.json/daemon.pid/config.toml/daemon.lock" }
+            foreach ($untouched in @($keepFile, $cfgFile, $lockFile, $ctrlFile, $pidFile)) {
+              if (-not (Test-Path -LiteralPath $untouched)) { throw "uninstall.ps1 -Purge modified or deleted file in refused custom directory: $untouched" }
+            }
+            $realPurgeJson = $realPurgeRaw | ConvertFrom-Json
+            if ($realPurgeJson.ok -ne $false) { throw "uninstall.ps1 -Purge returned ok!=false for custom dir" }
+            if ($realPurgeJson.daemon_stopped -ne $false) { throw "uninstall.ps1 -Purge should abort before stop() when preflight refuses target" }
+            if (-not ($realPurgeJson.refused_purge_paths -contains $unrelatedDir)) { throw "uninstall.ps1 -Purge missing custom dir in refused_purge_paths" }
+          } finally {
+            Remove-Item Env:AGENT_VOICE_INPUT_HOME -ErrorAction SilentlyContinue
+            Remove-Item Env:AGENT_VOICE_INPUT_RUNTIME_DIR -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $unrelatedDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          $isoProfile = Join-Path $env:RUNNER_TEMP ("avi-single-default-profile-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $isoProfile -Force | Out-Null
+          $profileKeepFile = Join-Path $isoProfile "user-file.txt"
+          Set-Content -LiteralPath $profileKeepFile -Value "keep-profile" -Encoding ASCII
+          $prevLocalAppData = $env:LOCALAPPDATA
+          $prevUserProfile = $env:USERPROFILE
+          Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue
+          $env:USERPROFILE = $isoProfile
+          $env:AGENT_VOICE_INPUT_HOME = $isoProfile
+          try {
+            $singleRaw = powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -Purge -Json
+            $singleRc = $LASTEXITCODE
+            if ($singleRc -eq 0) { throw "uninstall.ps1 -Purge should refuse USERPROFILE when LOCALAPPDATA is unset (single-element default set)" }
+            if (-not (Test-Path -LiteralPath $profileKeepFile)) { throw "uninstall.ps1 -Purge modified or deleted file in refused USERPROFILE directory: $profileKeepFile" }
+            $singleJson = $singleRaw | ConvertFrom-Json
+            if ($singleJson.ok -ne $false) { throw "uninstall.ps1 -Purge returned ok!=false for refused USERPROFILE" }
+            if ($singleJson.daemon_stopped -ne $false) { throw "uninstall.ps1 -Purge should abort before stop() when refusing USERPROFILE" }
+            if (-not ($singleJson.refused_purge_paths -contains $isoProfile)) { throw "uninstall.ps1 -Purge missing USERPROFILE in refused_purge_paths" }
+            $isoDefaultUpper = Join-Path $isoProfile ".AGENT-VOICE-INPUT"
+            $env:AGENT_VOICE_INPUT_HOME = $isoDefaultUpper
+            $singleExactRaw = powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -DryRun -Purge -Json
+            $singleExactRc = $LASTEXITCODE
+            if ($singleExactRc -ne 0) { throw "uninstall.ps1 -DryRun -Purge should accept exact case-insensitive default dir when LOCALAPPDATA is unset" }
+            $singleExactJson = $singleExactRaw | ConvertFrom-Json
+            if ($singleExactJson.ok -ne $true) { throw "uninstall.ps1 -DryRun -Purge returned ok!=true for exact default dir" }
+          } finally {
+            if ($null -ne $prevLocalAppData) { $env:LOCALAPPDATA = $prevLocalAppData } else { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue }
+            if ($null -ne $prevUserProfile) { $env:USERPROFILE = $prevUserProfile } else { Remove-Item Env:USERPROFILE -ErrorAction SilentlyContinue }
+            Remove-Item Env:AGENT_VOICE_INPUT_HOME -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $isoProfile -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
+
   win-shim:
     name: Windows shim wheel self-check, Win32ClipStore & large JSONL pipe (windows-latest)
     needs: changes

@@ -306,7 +306,14 @@ def _format_init_unready_refiner_row(
                     f"before running '{login_cmd}', or switch [refiner].provider"
                 )
             elif status_cat == "permissions_error":
-                detail = f"auth permissions too open; fix permissions (chmod 700 / 600) or re-run '{login_cmd}'"
+                from .openai_oauth import open_permissions_fix_hint
+
+                perm_hint = open_permissions_fix_hint()
+                detail = (
+                    f"auth permissions {perm_hint}; or re-run '{login_cmd}'"
+                    if perm_hint.startswith("too open")
+                    else f"auth permissions too open ({perm_hint}); or re-run '{login_cmd}'"
+                )
             elif status_cat == "missing_scope":
                 detail = f"missing direct scope; run '{login_cmd}' or switch [refiner].provider"
             elif status_cat == "reauth_required":

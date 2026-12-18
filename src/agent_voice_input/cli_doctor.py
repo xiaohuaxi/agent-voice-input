@@ -1657,8 +1657,16 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
                 detail = f"auth store error ({storage_err})" if storage_err else "auth store error"
                 fix = f"fix auth store permissions/integrity under {auth_dir_str}, then run '{login_cmd}'{codex_api_hint}"
             elif oauth_cat == "permissions_error":
+                from .openai_oauth import open_permissions_fix_hint
+
                 detail = f"auth permissions too open under {auth_dir_str}"
-                fix = f"chmod 700 {auth_dir_str} && chmod 600 {auth_dir_str}/chatgpt.json (or re-run '{login_cmd}'){codex_api_hint}"
+                if os.name != "posix":
+                    fix = (
+                        f"{open_permissions_fix_hint()} under {auth_dir_str} "
+                        f"(or re-run '{login_cmd}'){codex_api_hint}"
+                    )
+                else:
+                    fix = f"chmod 700 {auth_dir_str} && chmod 600 {auth_dir_str}/chatgpt.json (or re-run '{login_cmd}'){codex_api_hint}"
             elif oauth_cat == "missing_scope":
                 detail = "missing required scope 'chatgpt.tokens.use.direct'"
                 fix = f"run '{login_cmd}' to re-authorize with direct API scope{codex_api_hint}"

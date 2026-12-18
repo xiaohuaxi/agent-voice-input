@@ -1,4 +1,4 @@
-"""CLI entrypoint for agent-voice-input (init, auth, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, hotwords, doctor, diagnose, key-test, session-hook)."""
+"""CLI entrypoint for agent-voice-input (init, auth, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, hotwords, doctor, diagnose, key-test, install-service, uninstall-service, service-status, session-hook)."""
 from __future__ import annotations
 
 import argparse, json, locale, os, shlex, socket, sys
@@ -613,6 +613,46 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="Emit machine-readable JSON output (native Linux)",
     )
+    p_svc_inst = sub.add_parser(
+        "install-service",
+        help="Register zero-UAC Windows login autostart (HKCU\\...\\Run)",
+    )
+    p_svc_inst.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Path to config.toml or config.json to bind into the autostart command",
+    )
+    p_svc_inst.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
+    )
+    p_svc_uninst = sub.add_parser(
+        "uninstall-service",
+        help="Remove zero-UAC Windows login autostart (HKCU\\...\\Run)",
+    )
+    p_svc_uninst.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
+    )
+    p_svc_st = sub.add_parser(
+        "service-status",
+        help="Inspect zero-UAC Windows login autostart registration (HKCU\\...\\Run)",
+    )
+    p_svc_st.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Optional config path to compare against the registered autostart command",
+    )
+    p_svc_st.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
+    )
     p_hook = sub.add_parser("session-hook", help="Update terminal OSC 2 title and session registry from Agent hook stdin")
     p_hook.add_argument("--cli", choices=("auto", "claude", "agy", "gemini"), default="auto", help="Source Agent CLI type")
     p_hook.add_argument("--quiet", action="store_true", help="Suppress JSON '{}' stdout (e.g. when called from statusline)")
@@ -1158,6 +1198,18 @@ def main(argv: list[str] | None = None) -> int:
             as_json=bool(getattr(args, "as_json", False)),
             env=dict(os.environ),
         )
+    if args.subcmd == "install-service":
+        from .cli_service import _cmd_install_service
+
+        return _cmd_install_service(args, env=dict(os.environ))
+    if args.subcmd == "uninstall-service":
+        from .cli_service import _cmd_uninstall_service
+
+        return _cmd_uninstall_service(args, env=dict(os.environ))
+    if args.subcmd == "service-status":
+        from .cli_service import _cmd_service_status
+
+        return _cmd_service_status(args, env=dict(os.environ))
     if args.subcmd == "init":
         from .cli_setup import _cmd_init
 

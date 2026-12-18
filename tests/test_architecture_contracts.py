@@ -520,7 +520,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 edges[mod_name],
                 f"{mod_name}.py must not import platform_macos; use platform_common or _tmux",
             )
-        for forbidden_cli_mod in ("cli_ping", "cli_hotwords", "cli_doctor", "cli_setup", "cli_run", "cli"):
+        for forbidden_cli_mod in ("cli_ping", "cli_hotwords", "cli_doctor", "cli_setup", "cli_service", "cli_run", "cli"):
             self.assertNotIn(
                 forbidden_cli_mod,
                 edges["cli_common"],
@@ -549,6 +549,12 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 forbidden_cli_mod,
                 edges["cli_setup"],
                 f"cli_setup.py must not import {forbidden_cli_mod}",
+            )
+        for forbidden_cli_mod in ("cli_ping", "cli_hotwords", "cli_doctor", "cli_setup", "cli_run", "cli"):
+            self.assertNotIn(
+                forbidden_cli_mod,
+                edges["cli_service"],
+                f"cli_service.py must not import {forbidden_cli_mod}",
             )
         for forbidden_cli_mod in ("cli_hotwords", "cli_doctor", "cli_setup", "cli"):
             self.assertNotIn(

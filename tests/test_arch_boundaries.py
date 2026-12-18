@@ -71,6 +71,7 @@ _WIN_BRANCH_ALLOWLIST: frozenset[str] = frozenset(
 _CTYPES_ALLOWLIST: frozenset[str] = frozenset(
     {
         "_os_compat.py",
+        "openai_oauth.py",  # standalone zero-dep OAuth client: lazy Win32 owner/DACL guard
         "platform_windows.py",
         "platform_macos.py",
         "platform_linux.py",

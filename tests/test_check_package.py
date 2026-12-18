@@ -50,6 +50,8 @@ def _create_minimal_repo(
         "README.zh-CN.md",
         "SECURITY.md",
         "install.sh",
+        "install.ps1",
+        "uninstall.ps1",
         "config.example.toml",
         "config.example.env",
         "bin/agent-voice-input",
@@ -159,6 +161,8 @@ class CheckPackageTests(unittest.TestCase):
             )
         checked = check_package.check_source_win_shim_ascii(_REPO_ROOT)
         self.assertIn("src/agent_voice_input/win_shim.ps1", checked)
+        self.assertIn("install.ps1", checked)
+        self.assertIn("uninstall.ps1", checked)
         self.assertTrue(any(p.endswith(".cs") for p in checked))
 
     def test_release_tag_validation_and_notes_extraction(self) -> None:
@@ -220,6 +224,17 @@ class CheckPackageTests(unittest.TestCase):
         with self.assertRaises(check_package.PackageCheckError):
             check_package.validate_ascii_bytes("中文".encode("utf-8"), "NativeBridge.cs")
         check_package.validate_ascii_bytes(b"pure 7-bit ascii\r\n", "ok.cs")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _create_minimal_repo(repo)
+            (repo / "install.ps1").write_bytes(b"\xef\xbb\xbf# bom\n")
+            with self.assertRaises(check_package.PackageCheckError):
+                check_package.check_source_win_shim_ascii(repo)
+            (repo / "install.ps1").write_bytes(b"# ascii\n")
+            (repo / "uninstall.ps1").write_bytes("# 中文\n".encode("utf-8"))
+            with self.assertRaises(check_package.PackageCheckError):
+                check_package.check_source_win_shim_ascii(repo)
 
     def test_verify_distributions_valid_and_negative_cases(self) -> None:
         with tempfile.TemporaryDirectory() as td:

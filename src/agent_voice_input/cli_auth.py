@@ -25,7 +25,9 @@ from .openai_oauth import (
     OpenAIOAuthError,
     login as oauth_login,
     logout as oauth_logout,
+    open_permissions_fix_hint,
     read_status as oauth_read_status,
+    supports_stdin_callback_paste,
 )
 from .platform_wsl import is_wsl, resolve_powershell_exe
 from .refiner_core import make_oauth_http_request_fn
@@ -242,7 +244,7 @@ def _format_auth_status_human(payload: Mapping[str, Any]) -> list[str]:
     lines.append(
         _kv_line(
             "Perms",
-            "ok" if perms_ok else "WARN (too open; restrict with chmod 700 / chmod 600)",
+            "ok" if perms_ok else f"WARN ({open_permissions_fix_hint()})",
         )
     )
 
@@ -384,7 +386,8 @@ def _cmd_auth_login(
             print(msg, file=sys.stderr, flush=True)
         if not paste_hint_emitted and msg.startswith("Open this URL"):
             paste_hint_emitted = True
-            if (
+            can_paste = supports_stdin_callback_paste()
+            if can_paste and (
                 effective_no_browser
                 or wsl_mode
                 or allow_stdin_paste is True
@@ -393,6 +396,15 @@ def _cmd_auth_login(
                 hint = (
                     "If the browser cannot reach localhost, paste the full callback URL "
                     "here and press Enter."
+                )
+                if notify_fn is not None:
+                    notify_fn(hint)
+                else:
+                    print(hint, file=sys.stderr, flush=True)
+            elif (not can_paste) and (effective_no_browser or allow_stdin_paste is True):
+                hint = (
+                    "Complete sign-in in a browser on this machine that can reach the "
+                    "localhost callback URL above."
                 )
                 if notify_fn is not None:
                     notify_fn(hint)

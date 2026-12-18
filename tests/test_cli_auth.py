@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agent_voice_input import cli, cli_auth
+from agent_voice_input import cli, cli_auth, openai_oauth
 from agent_voice_input.config import ConfigError
 from agent_voice_input.openai_oauth import (
     DEFAULT_PROMPT_MESSAGE,
@@ -29,12 +29,8 @@ from agent_voice_input.openai_oauth import (
 
 
 def _write_private_store(auth_dir: Path, payload: dict) -> Path:
-    auth_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(auth_dir, 0o700)
-    store_path = auth_dir / STORE_FILENAME
-    store_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.chmod(store_path, 0o600)
-    return store_path
+    openai_oauth._write_private_json(auth_dir, STORE_FILENAME, payload)
+    return auth_dir / STORE_FILENAME
 
 
 def _sample_store(
@@ -332,7 +328,11 @@ class TestCliAuthLogin(unittest.TestCase):
 
             self.assertIn(DEFAULT_PROMPT_MESSAGE, err)
             self.assertIn("https://auth.openai.com/authorize?state=abc", err)
-            self.assertIn("paste the full callback URL", err)
+            if cli_auth.supports_stdin_callback_paste():
+                self.assertIn("paste the full callback URL", err)
+            else:
+                self.assertNotIn("paste the full callback URL", err)
+                self.assertIn("browser on this machine", err)
             self.assertIn("signed in (chatgpt, profile=work)", out)
             self.assertIn("a***@example.com", out)
             self.assertIn("oaiapp_1... (registered)", out)
@@ -364,6 +364,7 @@ class TestCliAuthLogin(unittest.TestCase):
             with (
                 mock.patch.object(cli_auth, "oauth_login", side_effect=_fake_login),
                 mock.patch.object(cli_auth, "open_browser_wsl", return_value=True) as wsl_open_mock,
+                mock.patch.object(cli_auth, "supports_stdin_callback_paste", return_value=True),
             ):
                 rc, out, _err = _run_captured(
                     cli_auth._cmd_auth_login,
@@ -542,6 +543,7 @@ class TestCliAuthStatus(unittest.TestCase):
             self.assertIn("chatgpt.tokens.use.direct (missing)", out_t)
             self.assertIn("refresh_token_reused", out_t)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only chmod/S_IMODE permission warning test")
     def test_status_open_permissions_warns_without_modifying_mode(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             app_home = Path(td) / "app"
@@ -565,11 +567,13 @@ class TestCliAuthStatus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app_home = Path(td) / "app"
             auth_dir = app_home / "auth"
-            auth_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(auth_dir, 0o700)
+            openai_oauth._ensure_auth_dir(auth_dir)
             store_path = auth_dir / STORE_FILENAME
             store_path.write_text("{not-json", encoding="utf-8")
-            os.chmod(store_path, 0o600)
+            if os.name == "nt":
+                openai_oauth._win32_harden_private_dacl(store_path, is_dir=False)
+            else:
+                os.chmod(store_path, 0o600)
 
             env = {"AGENT_VOICE_INPUT_HOME": str(app_home)}
             rc, _out, err = _run_captured(cli_auth._cmd_auth_status, env=env)
@@ -715,7 +719,7 @@ class TestCliAuthLogout(unittest.TestCase):
             self.assertIn("already signed out", out_empty)
 
     def test_logout_error_handling_and_unknown_action(self) -> None:
-        env = {"AGENT_VOICE_INPUT_HOME": "/tmp/avi-nonexistent-test-home"}
+        env = {"AGENT_VOICE_INPUT_HOME": str(Path(tempfile.gettempdir()) / "avi-nonexistent-test-home")}
         rc_p, _out_p, err_p = _run_captured(
             cli_auth._cmd_auth_logout, provider="invalid", env=env
         )
@@ -742,6 +746,51 @@ class TestCliAuthLogout(unittest.TestCase):
         rc_u, _out_u, err_u = _run_captured(cli_auth._cmd_auth, ns, env=env)
         self.assertEqual(rc_u, 2)
         self.assertIn("unknown auth action", err_u)
+
+    def test_windows_login_hides_misleading_stdin_paste_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {"AGENT_VOICE_INPUT_HOME": str(Path(td) / "app")}
+            notices: list[str] = []
+
+            def _fake_login(_auth_dir: Path, **kwargs: object) -> LoginResult:
+                notify = kwargs["notify_fn"]
+                assert callable(notify)
+                notify("Open this URL in your browser: https://auth.openai.com/example")
+                return LoginResult(
+                    profile="default",
+                    account_sub="sub_win",
+                    account_email_masked="w***@example.com",
+                    client_id_prefix="oaiapp_w...",
+                    expires_at=2_000_000_000,
+                    scopes=(REQUIRED_SCOPE,),
+                    reused_client=False,
+                )
+
+            with (
+                mock.patch.object(cli_auth, "supports_stdin_callback_paste", return_value=False),
+                mock.patch.object(cli_auth, "oauth_login", side_effect=_fake_login),
+            ):
+                rc, _out, _err = _run_captured(
+                    cli_auth._cmd_auth_login,
+                    env=env,
+                    no_browser=True,
+                    allow_stdin_paste=True,
+                    notify_fn=notices.append,
+                    is_wsl_fn=lambda _e: False,
+                )
+                rc_stderr, _out2, err2 = _run_captured(
+                    cli_auth._cmd_auth_login,
+                    env=env,
+                    no_browser=True,
+                    is_wsl_fn=lambda _e: False,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(rc_stderr, 0)
+            joined = "\n".join(notices)
+            self.assertNotIn("paste the full callback URL", joined)
+            self.assertIn("localhost callback URL", joined)
+            self.assertNotIn("paste the full callback URL", err2)
+            self.assertIn("localhost callback URL", err2)
 
     def test_auth_login_and_logout_load_dotenv_proxy_and_status_stays_offline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -865,6 +914,27 @@ class TestCliAuthLogout(unittest.TestCase):
             self.assertEqual(rc_def, 0)
             self.assertIn("run 'agent-voice-input auth login'", out_def)
             self.assertNotIn("--profile default", out_def)
+
+    def test_status_open_permissions_hint_is_platform_aware(self) -> None:
+        payload = {
+            "provider": "chatgpt",
+            "status": "connected",
+            "connected": True,
+            "exists": True,
+            "profile": "default",
+            "active_profile": "default",
+            "profiles": ["default"],
+            "has_direct_scope": True,
+            "permissions_ok": False,
+        }
+        with mock.patch.object(openai_oauth.os, "name", "nt"):
+            win_text = "\n".join(cli_auth._format_auth_status_human(payload))
+        self.assertIn("NTFS permissions too open", win_text)
+        self.assertNotIn("chmod", win_text)
+
+        with mock.patch.object(openai_oauth.os, "name", "posix"):
+            posix_text = "\n".join(cli_auth._format_auth_status_human(payload))
+        self.assertIn("chmod 700 / chmod 600", posix_text)
 
     def test_leading_dash_profile_login_cmd_parses_through_real_cli(self) -> None:
         import shlex

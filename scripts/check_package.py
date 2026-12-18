@@ -60,6 +60,8 @@ CORE_SDIST_SUFFIXES: tuple[str, ...] = (
     "/README.zh-CN.md",
     "/SECURITY.md",
     "/install.sh",
+    "/install.ps1",
+    "/uninstall.ps1",
     "/config.example.toml",
     "/config.example.env",
     "/bin/agent-voice-input",
@@ -269,7 +271,7 @@ def validate_ascii_bytes(data: bytes, label: str) -> None:
 
 
 def check_source_win_shim_ascii(repo_root: Path) -> list[str]:
-    """Validate ``win_shim.ps1`` and ``win_shim/*.cs`` in the source tree are 7-bit ASCII."""
+    """Validate ``win_shim.ps1``, ``win_shim/*.cs``, and root ``*.ps1`` scripts are 7-bit ASCII."""
     pkg_root = repo_root / "src" / "agent_voice_input"
     shim_ps1 = pkg_root / "win_shim.ps1"
     if not shim_ps1.is_file():
@@ -277,8 +279,14 @@ def check_source_win_shim_ascii(repo_root: Path) -> list[str]:
     cs_files = sorted(p for p in (pkg_root / "win_shim").glob("*.cs") if p.is_file())
     if not cs_files:
         raise PackageCheckError(f"no win_shim/*.cs files found under {pkg_root / 'win_shim'}")
+    root_ps1_files: list[Path] = []
+    for name in ("install.ps1", "uninstall.ps1"):
+        p = repo_root / name
+        if not p.is_file():
+            raise PackageCheckError(f"missing root PowerShell script: {p}")
+        root_ps1_files.append(p)
     checked: list[str] = []
-    for path in (shim_ps1, *cs_files):
+    for path in (shim_ps1, *cs_files, *root_ps1_files):
         rel = path.relative_to(repo_root).as_posix()
         validate_ascii_bytes(path.read_bytes(), rel)
         checked.append(rel)
@@ -504,6 +512,8 @@ def verify_distributions(
                 f"sdist PKG-INFO version {sdist_version!r} != expected {expected_version!r}"
             )
         for rel in (
+            "/install.ps1",
+            "/uninstall.ps1",
             "/src/agent_voice_input/win_shim.ps1",
             *(f"/src/agent_voice_input/{r}" for r in win_shim_files),
         ):

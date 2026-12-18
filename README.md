@@ -5,7 +5,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![Python 3.10+](https://img.shields.io/pypi/pyversions/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![CI](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **Session-aware voice input for coding agents—grounded in your live dialogue, repo, and SSH hosts.**  
-A lightweight local background service (not an IME) for **macOS**, **Windows (WSL 2)**, and **Ubuntu desktop (GNOME & KDE Plasma)**. Built for **Codex**, **Antigravity (`agy`)**, and **Claude Code** (CLI + macOS desktop apps), while working out of the box in IDEs, remote SSH hosts, and everyday apps.
+A lightweight local background service (not an IME) for **macOS**, **Windows (Native 🧪 & WSL 2)**, and **Ubuntu desktop (GNOME & KDE Plasma)**. Built for **Codex**, **Antigravity (`agy`)**, and **Claude Code** (CLI + macOS desktop apps), while working out of the box in IDEs, remote SSH hosts, and everyday apps.
 
 ![agent-voice-input example: turns rambling speech like "In oath pie, change login timeout—wait no, refresh token expiry to 7 days and add unit tests" into a clean prompt referencing auth.py and refresh_token using live repo context, with Stage 2 AI refinement reusing ChatGPT (OpenAI OAuth / codex-cli) or Antigravity (agy) subscriptions at zero extra refiner API cost](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-en.png)
 
@@ -37,10 +37,16 @@ Confirm my Stage 1 ASR provider and Stage 2 refinement quota source separately�
 
 ### Option B: Manual Setup
 
-**1. Install** *(isolates Python `>= 3.10` via `uv`, PEP 668 safe; no `sudo`, no shell rc edits)*:
+**1. Install** *(isolates Python `>= 3.10` via `uv`, PEP 668 safe; no `sudo` / UAC, no shell rc or system PATH edits)*:
 
 ```bash
+# macOS / Linux / WSL 2
 (tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/install.sh -o "$tmp" && sh "$tmp")
+```
+
+```powershell
+# Native Windows (PowerShell 5.1+, zero UAC; M1: general dictation + API/ChatGPT OAuth; supports -Json, -NoService, -SourceDir, -Version)
+& { $ErrorActionPreference='Stop'; $f=Join-Path ([IO.Path]::GetTempPath()) ("avi-install-"+[Guid]::NewGuid().ToString("N")+".ps1"); try { irm https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/install.ps1 -OutFile $f; powershell -NoProfile -ExecutionPolicy Bypass -File $f } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }
 ```
 
 Already have `uv`? Run `uv tool install --python '>=3.10' agent-voice-input`. Missing host tools (`ffmpeg`, etc.) are detected with exact install commands.
@@ -49,6 +55,7 @@ Already have `uv`? Run `uv tool install --python '>=3.10' agent-voice-input`. Mi
 <summary>Host dependencies &amp; source-checkout install (no third-party Python runtime deps)</summary>
 
 - **macOS**: `brew install ffmpeg` and `xcode-select --install`
+- **Windows (Native, no WSL 2 required 🧪)**: built-in Windows PowerShell 5.1 + native WASAPI mic (`ffmpeg` is optional for MP3 compression/archiving; zero-UAC autostart via `agent-voice-input install-service`)
 - **Windows (WSL 2)**: `sudo apt update && sudo apt install -y ffmpeg`
 - **Ubuntu (Wayland)**: `sudo apt install -y ffmpeg pulseaudio-utils wl-clipboard libglib2.0-bin`
 - **Ubuntu (X11)**: `sudo apt install -y ffmpeg pulseaudio-utils x11-utils xclip xdotool libglib2.0-bin`
@@ -59,6 +66,7 @@ Already have `uv`? Run `uv tool install --python '>=3.10' agent-voice-input`. Mi
 **2. Initialize, add 1 ASR key & start** *(remove `#` when editing `.env`)*:
 
 ```bash
+# macOS / Linux / WSL 2
 # 1) Init config (AGY subscribers: pass `--refiner agy`)
 agent-voice-input init                   # or: agent-voice-input init --refiner agy
 # 2) Uncomment 1 Stage 1 ASR key in ~/.agent-voice-input/.env
@@ -69,10 +77,20 @@ agent-voice-input auth login
 agent-voice-input doctor --ping && agent-voice-input start
 ```
 
-> Have a **ChatGPT** or **Antigravity (`agy`)** subscription? Run `agent-voice-input auth login` to sign in with ChatGPT via official OpenAI OAuth (recommended — faster direct `https://api.openai.com/v1/responses`, stored in `0600` `~/.agent-voice-input/auth/chatgpt.json` without reading `~/.codex/auth.json`, auto-selected first under `auto`). Already signed into local **Codex CLI** with ChatGPT? Default `auto` also detects `codex-cli` out of the box via local `codex app-server` with zero extra login (and hot-switches cleanly if you run `auth login` later). For **Antigravity (`agy`)**, run `init --refiner agy` above (or set `[refiner] provider = "agy"` / ask your coding agent to switch it) so you only pay for Stage 1 ASR.
+```powershell
+# Native Windows (PowerShell 5.1+ — run commands on separate lines and check $LASTEXITCODE)
+agent-voice-input init
+# Uncomment 1 Stage 1 ASR key in %LOCALAPPDATA%\agent-voice-input\.env
+# Optional (ChatGPT subscribers): runs local browser loopback login on this machine
+agent-voice-input auth login
+agent-voice-input doctor --ping
+if ($LASTEXITCODE -eq 0) { agent-voice-input start }
+```
+
+> Have a **ChatGPT** or **Antigravity (`agy`)** subscription? Run `agent-voice-input auth login` to sign in with ChatGPT via official OpenAI OAuth (recommended — faster direct `https://api.openai.com/v1/responses`, stored in private `~/.agent-voice-input/auth/chatgpt.json` on macOS/Linux/WSL 2 or `%LOCALAPPDATA%\agent-voice-input\auth\chatgpt.json` on native Windows without reading `~/.codex/auth.json`, auto-selected first under `auto`). On macOS / Linux / WSL 2, default `auto` also detects an existing local **Codex CLI** ChatGPT login via `codex app-server` with zero extra login (hot-switching cleanly if you run `auth login` later), and **Antigravity (`agy`)** subscribers can run `init --refiner agy` (or set `[refiner] provider = "agy"` / ask your coding agent to switch it) so you only pay for Stage 1 ASR. *(On native Windows M1, Stage 2 refinement supports API keys and official ChatGPT OAuth; local `codex-cli` and `agy` refiners are planned for M3.)*
 
 - **macOS**: Run `start` in a **local GUI terminal** (e.g., Ghostty, `Terminal.app` — never SSH or `launchd`) and grant Microphone (+ Automation/Accessibility as prompted). Tap `<= 0.5s` to start/stop; hold `0.8s` to cancel.
-- **Windows (WSL 2)**: Run `start` in a local WSL 2 tab for global **Right Ctrl** across Windows (tap to start/stop; hold `0.8s` to cancel).
+- **Windows (Native 🧪 / WSL 2)**: On native Windows, run `start` (or register zero-UAC login autostart via `install-service`); on WSL 2, run `start` in a local WSL 2 tab. Both provide global **Right Ctrl** across Windows (tap to start/stop; hold `0.8s` to cancel).
 - **Ubuntu (GNOME / KDE Plasma)**: Run `agent-voice-input hotkey setup` (or `init --setup-hotkey`) to register `F9` / `Shift+F9` + optional `tmux` `Alt+V`, and run `start` in a **local desktop terminal**.
 
 ## Refinement Cost & Supported Models
@@ -120,9 +138,10 @@ Full comparison—including local open-source ASR (Whisper / Qwen3-ASR) and comm
 | :--- | :--- | :--- |
 | ✅ **macOS**<br>*(Apple Silicon & Intel)* | **Right Command** (`RCommand`, MacBook) / **Right Ctrl** (`RControl`, desktop) · Retina capsule HUD | Zero-clipboard injection in **Ghostty** & **`tmux`** (plus opt-in `[delivery].deferred_paste_timeout_sec` deferred auto-paste on return), auto-paste with clipboard restore elsewhere; CLI agents (**Claude Code**, **Codex CLI**, **`agy`**) + **macOS desktop read-only session binding** (**Claude Desktop** Code & Cowork, **Antigravity Desktop**, **ChatGPT / Codex Desktop**, **Grok Bot**) |
 | ✅ **Windows**<br>*(WSL 2)* | Global **Right Ctrl** (`RControl`) across Windows · Native HiDPI capsule HUD | Run daemon in WSL 2 to dictate globally into **Windows Terminal** and any Windows GUI app *(native WASAPI mic)*; Windows desktop **Claude / Codex** provide refined paste & window-locked anti-crosstalk *(no local session binding; WSL 2 Antigravity scans WSL paths only, 🧪)* |
+| 🧪 **Windows**<br>*(Native, M1)* | Global **Right Ctrl** (`RControl`) · Native HiDPI capsule HUD · Zero-UAC `HKCU\...\Run` autostart | Runs directly on Windows 10/11 without WSL 2 *(native WASAPI mic, reverse-TCP shim, `%LOCALAPPDATA%\agent-voice-input`)* for global general dictation with API & ChatGPT OAuth refinement *(Windows desktop/terminal session routing and local `codex-cli`/`agy` refiners are planned for M2/M3)* |
 | 🧪 **Ubuntu Desktop**<br>*(22.04 / 24.04 CI; 26.04 forward-compatible)* | **GNOME** & **KDE Plasma 5 / 6** *(Wayland & X11)*: no-root **`F9`** / **`Shift+F9`** + **`🔴`** desktop notifications | Bound **`tmux`** pane (`Alt+V`) gets exact repo context & zero-clipboard direct paste on Wayland & X11; X11 `F9` auto-pastes with clipboard restore; Wayland `F9` copies via `wl-copy` |
 
-> **Boundaries**: **WSL 1** and **standalone Windows without WSL 2** are not supported. Ubuntu `22.04 / 24.04 LTS` is headless CI-verified (`26.04 LTS` forward-compatible, Plasma 6 unit-tested).
+> **Boundaries**: **WSL 1** is not supported. Native Windows (M1) currently covers global dictation with API and official ChatGPT OAuth refinement (native Windows desktop/terminal session routing and local `codex-cli`/`agy` refiners will land in M2/M3). Ubuntu `22.04 / 24.04 LTS` is headless CI-verified (`26.04 LTS` forward-compatible, Plasma 6 unit-tested).
 
 <details>
 <summary>More supported terminals, SSH clients &amp; desktop IDEs (🧪)</summary>
@@ -156,10 +175,11 @@ agent-voice-input retry --list                                       # Stashed c
 agent-voice-input hotwords list|check|add|remove|path                # Manage personal.txt glossary
 agent-voice-input once --duration 4 --dry-run                        # Test pipeline without pasting
 agent-voice-input integrate [--status] [--dry-run] [--json]          # Optional multi-window hooks
+agent-voice-input install-service|uninstall-service|service-status   # Native Windows zero-UAC autostart
 agent-voice-input key-test                                           # Inspect raw key scancodes
 ```
 
-- **Hotwords & upgrade/uninstall**: Edit `~/.agent-voice-input/hotwords/personal.txt` (or `hotwords add Term --pin --alias ...`) for instant hot-reload. Upgrade: `uv tool upgrade agent-voice-input && agent-voice-input restart`. Uninstall *(keeps config & hotwords)*: `agent-voice-input stop && uv tool uninstall agent-voice-input` — full cleanup in the [User Guide](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md#auto-start-upgrade-uninstall--file-locations).
+- **Hotwords & upgrade/uninstall**: Edit `~/.agent-voice-input/hotwords/personal.txt` (`%LOCALAPPDATA%\agent-voice-input\hotwords\personal.txt` on native Windows, or `hotwords add Term --pin --alias ...`) for instant hot-reload. Upgrade: `uv tool upgrade agent-voice-input && agent-voice-input restart` (PowerShell 5.1: run `uv tool upgrade agent-voice-input`, then `if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`). Uninstall *(keeps config & hotwords)*: `agent-voice-input stop && uv tool uninstall agent-voice-input` on macOS/Linux/WSL 2, or run `uninstall.ps1` (stops daemon, removes `HKCU\...\Run` autostart, and uninstalls package; pass `-Purge` to delete default AVI data directories — custom `AGENT_VOICE_INPUT_HOME` paths must be removed manually) on native Windows — full cleanup in the [User Guide](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md#auto-start-upgrade-uninstall--file-locations).
 
 <details>
 <summary>Optional: Terminal auto-start snippet (<code>~/.zshrc</code> or <code>~/.bashrc</code>)</summary>
@@ -176,5 +196,5 @@ fi
 
 - **Guides**: [Why `agent-voice-input`?](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.md) · [AI Agent Setup](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) · [Providers & Models](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.md) · [User Guide & FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md) · [Multi-Window Hooks](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.md) · [Remote SSH](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.md#5-ssh-remote-linux-hosts-zero-install--optional-title-hook)
 - **Architecture**: [Overview](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture.md) · [Daemon & Pipeline](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/daemon-and-pipeline.md) · [Platform Bridges](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/platform-bridges.md) · [Context Routing](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/context-routing.md) · [Refiner & Caching](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/refiner-and-caching.md) · [Hotwords & AI Review](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/hotwords.md)
-- **Templates & Info**: [`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh) · [SECURITY.md](https://github.com/xiaohuaxi/agent-voice-input/blob/main/SECURITY.md) · [Apache-2.0](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE) · Tests: `PYTHONPATH=src python3 -m unittest discover -s tests -v`
+- **Templates & Info**: [`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh) · [`install.ps1`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.ps1) · [`uninstall.ps1`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/uninstall.ps1) · [SECURITY.md](https://github.com/xiaohuaxi/agent-voice-input/blob/main/SECURITY.md) · [Apache-2.0](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE) · Tests: `PYTHONPATH=src python3 -m unittest discover -s tests -v`
 - **Acknowledgments**: Early exploration was inspired by [`Einstellung/voice-asr`](https://github.com/Einstellung/voice-asr) (`Qwen3-ASR` terminology context, silence gating, and loudness normalization).

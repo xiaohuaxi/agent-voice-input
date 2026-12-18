@@ -5,7 +5,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![Python 3.10+](https://img.shields.io/pypi/pyversions/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![CI](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **专为 Coding Agent 打造的会话感知语音输入——听得懂你的仓库、对话与远端 SSH。**  
-轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（WSL 2）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**。深度适配 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI 终端 + macOS 桌面端），同时开箱覆盖桌面 IDE、远端 SSH 与日常应用。
+轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（原生 🧪 与 WSL 2）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**。深度适配 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI 终端 + macOS 桌面端），同时开箱覆盖桌面 IDE、远端 SSH 与日常应用。
 
 ![agent-voice-input 口语精修示例：结合活跃仓库上下文将“把那个奥斯点派里的登录超时……不对，是 refresh token 的过期时间改成七天，顺便补个单测”整理成准确指向 auth.py 与 refresh_token 的书面指令；二阶段精修可复用 ChatGPT（官方 OpenAI OAuth / codex-cli）或 Antigravity (agy) 订阅免额外精修 API 费](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-zh.png)
 
@@ -37,10 +37,16 @@ https://github.com/user-attachments/assets/418410b4-9dca-494e-af5a-5e695e78fe42
 
 ### 方式 B：手动上手
 
-**1. 一键安装** *（经 `uv` 自动隔离安装，兼容 PEP 668；不跑 `sudo`，不改 shell 配置）*：
+**1. 一键安装** *（经 `uv` 自动隔离安装，兼容 PEP 668；不跑 `sudo` / 不触发 UAC，不改 shell 配置或系统 PATH）*：
 
 ```bash
+# macOS / Linux / WSL 2
 (tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/install.sh -o "$tmp" && sh "$tmp")
+```
+
+```powershell
+# 原生 Windows（PowerShell 5.1+，零 UAC；M1 支持通用听写 + API/ChatGPT OAuth；支持 -Json / -NoService / -SourceDir / -Version）
+& { $ErrorActionPreference='Stop'; $f=Join-Path ([IO.Path]::GetTempPath()) ("avi-install-"+[Guid]::NewGuid().ToString("N")+".ps1"); try { irm https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/install.ps1 -OutFile $f; powershell -NoProfile -ExecutionPolicy Bypass -File $f } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }
 ```
 
 已有 `uv` 可直接运行 `uv tool install --python '>=3.10' agent-voice-input`。缺少 `ffmpeg` 等宿主机工具时会自动检测并打印安装命令。
@@ -49,6 +55,7 @@ https://github.com/user-attachments/assets/418410b4-9dca-494e-af5a-5e695e78fe42
 <summary>宿主机依赖命令与源码直跑（无第三方 Python 运行时依赖）</summary>
 
 - **macOS**：`brew install ffmpeg` 与 `xcode-select --install`
+- **原生 Windows（无需 WSL 2 🧪）**：内置 Windows PowerShell 5.1 + 原生 WASAPI 采集（`ffmpeg` 仅用于可选 MP3 预压缩与归档；零 UAC 开机自启可运行 `agent-voice-input install-service`）
 - **Windows（WSL 2）**：`sudo apt update && sudo apt install -y ffmpeg`
 - **Ubuntu（Wayland）**：`sudo apt install -y ffmpeg pulseaudio-utils wl-clipboard libglib2.0-bin`
 - **Ubuntu（X11）**：`sudo apt install -y ffmpeg pulseaudio-utils x11-utils xclip xdotool libglib2.0-bin`
@@ -66,6 +73,7 @@ https://github.com/user-attachments/assets/418410b4-9dca-494e-af5a-5e695e78fe42
 **2. 初始化、填 1 把 ASR Key 并启动** *（编辑 `.env` 时务必去掉行首 `#`）*：
 
 ```bash
+# macOS / Linux / WSL 2
 # 1) 初始化配置（AGY 订阅用户传 `--refiner agy`）
 agent-voice-input init                   # AGY 订阅用户用：agent-voice-input init --refiner agy
 # 2) 在 ~/.agent-voice-input/.env 取消注释并填 1 把一阶段 ASR Key
@@ -76,10 +84,20 @@ agent-voice-input auth login
 agent-voice-input doctor --ping && agent-voice-input start
 ```
 
-> 已有 **ChatGPT** 或 **Antigravity (`agy`)** 订阅？运行 `agent-voice-input auth login` 经官方 OpenAI OAuth 授权登录（推荐：直连 `https://api.openai.com/v1/responses` 更快更干净，独立存于 `0600` `~/.agent-voice-input/auth/chatgpt.json`，绝不读取 `~/.codex/auth.json`，默认 `auto` 首位优先）；若本机 **Codex CLI** 已用 ChatGPT 订阅登录，默认 `auto` 也会免额外登录自动启用 `codex-cli`（经官方 `codex app-server`），随时运行 `auth login` 即可热切至官方直连。**Antigravity (`agy`)** 订阅需运行上方 `init --refiner agy`（或设 `[refiner] provider = "agy"` / 让你的 Coding Agent 帮你切过去），只需负担一阶段 ASR 费用。
+```powershell
+# 原生 Windows（PowerShell 5.1+ 请分行执行并校验 $LASTEXITCODE，勿用无校验的 `;` 或 `&&`）
+agent-voice-input init
+# 在 %LOCALAPPDATA%\agent-voice-input\.env 取消注释并填 1 把一阶段 ASR Key
+# 可选（ChatGPT 订阅用户）：通过本机浏览器回环回调完成官方 OAuth 登录
+agent-voice-input auth login
+agent-voice-input doctor --ping
+if ($LASTEXITCODE -eq 0) { agent-voice-input start }
+```
+
+> 已有 **ChatGPT** 或 **Antigravity (`agy`)** 订阅？运行 `agent-voice-input auth login` 经官方 OpenAI OAuth 授权登录（推荐：直连 `https://api.openai.com/v1/responses` 更快更干净，独立存于私有目录 `~/.agent-voice-input/auth/chatgpt.json` 或原生 Windows 下的 `%LOCALAPPDATA%\agent-voice-input\auth\chatgpt.json`，绝不读取 `~/.codex/auth.json`，默认 `auto` 首位优先）。在 macOS / Linux / WSL 2 上，若本机 **Codex CLI** 已用 ChatGPT 订阅登录，默认 `auto` 也会免额外登录自动启用 `codex-cli`（经官方 `codex app-server`，随时运行 `auth login` 即可热切至官方直连）；**Antigravity (`agy`)** 订阅可运行 `init --refiner agy`（或设 `[refiner] provider = "agy"` / 让你的 Coding Agent 帮你切过去），只需负担一阶段 ASR 费用。*（原生 Windows M1 当前支持 API 与官方 ChatGPT OAuth 精修，本地 `codex-cli` / `agy` 精修将随 M3 落地。）*
 
 - **macOS**：务必在**本机图形终端**（如 Ghostty、`Terminal.app`，切勿经 SSH 或 `launchd`）运行 `start` 并授予麦克风（及按需自动化/辅助功能）权限。短按 `<= 0.5s` 开/停，长按 `0.8s` 取消。
-- **Windows（WSL 2）**：在本地 WSL 2 终端运行 `start`，即可在 Windows 全局短按**右 Ctrl** 开/停、长按 `0.8s` 取消。
+- **Windows（原生 🧪 / WSL 2）**：原生 Windows 直接运行 `start`（或经 `install-service` 注册零 UAC 开机自启）；WSL 2 在本地 WSL 2 终端运行 `start`。均支持 Windows 全局短按**右 Ctrl** 开/停、长按 `0.8s` 取消。
 - **Ubuntu（GNOME / KDE Plasma）**：运行 `agent-voice-input hotkey setup`（或 `init --setup-hotkey`）注册 `F9` / `Shift+F9` 与可选 `tmux` `Alt+V`，并在**本机图形桌面终端**运行 `start`。
 
 ## 精修成本与支持的模型
@@ -127,9 +145,10 @@ agent-voice-input doctor --ping && agent-voice-input start
 | :--- | :--- | :--- |
 | ✅ **macOS**<br>*（Apple Silicon / Intel）* | **右 Command**（`RCommand`，MacBook）/ **右 Ctrl**（`RControl`，台式机）· Retina 胶囊 HUD | **Ghostty** 与 **`tmux`** 零剪贴板直投（支持可选 `[delivery].deferred_paste_timeout_sec` 切回自动续贴），其余窗口自动粘贴并尽力恢复原剪贴板；支持 CLI Agent（**Claude Code**、**Codex CLI**、**`agy`**）与 **macOS 桌面端只读本地会话绑定**（**Claude 桌面版** Code & Cowork、**Antigravity 桌面版**、**ChatGPT / Codex 桌面版**、**Grok Bot**） |
 | ✅ **Windows**<br>*（WSL 2）* | Windows 全局**右 Ctrl**（`RControl`）· 原生 HiDPI 胶囊 HUD | 在 WSL 2 运行守护进程即可在 **Windows Terminal 与任意 Windows GUI 应用**全局口述 *（原生 WASAPI 采集）*；Windows 桌面版 **Claude / Codex** 提供精修落字与锁窗防串台 *（不支持本地会话绑定；WSL 2 下 Antigravity 仅扫 WSL 目录，🧪）* |
+| 🧪 **Windows**<br>*（原生，M1）* | Windows 全局**右 Ctrl**（`RControl`）· 原生 HiDPI 胶囊 HUD · 零 UAC `HKCU\...\Run` 自启 | 无需 WSL 2 直接运行于 Windows 10/11 *（原生 WASAPI 采集、回环反向 TCP 桥接、`%LOCALAPPDATA%\agent-voice-input`）*，覆盖全局通用口述与 API / 官方 ChatGPT OAuth 精修 *（Windows 桌面/终端会话路由与本地 `codex-cli`/`agy` 精修将随 M2/M3 落地）* |
 | 🧪 **Ubuntu 桌面**<br>*（22.04 / 24.04 CI 验证；26.04 前向兼容）* | **GNOME** & **KDE Plasma 5 / 6** *（Wayland & X11）*：零 root **`F9`** / **`Shift+F9`** + **`🔴`** 桌面通知 | 已绑定 **`tmux`** 窗格（`Alt+V`）在 Wayland 与 X11 下享精准上下文与零剪贴板直投；X11 全局 `F9` 同窗自动粘贴并恢复剪贴板；Wayland 全局 `F9` 走 `wl-copy` 复制待贴 |
 
-> **平台边界**：不支持 **WSL 1** 及不装 WSL 2 的纯原生 Windows。Ubuntu `22.04 / 24.04 LTS` 经无头 CI 全链路验证，`26.04 LTS` 前向兼容（Plasma 6 已做离线单测覆盖）。
+> **平台边界**：不支持 **WSL 1**。原生 Windows（M1）当前覆盖全局通用口述与 API / 官方 ChatGPT OAuth 精修，Windows 桌面终端路由与本地 `codex-cli`/`agy` 精修将随 M2/M3 落地。Ubuntu `22.04 / 24.04 LTS` 经无头 CI 全链路验证，`26.04 LTS` 前向兼容（Plasma 6 已做离线单测覆盖）。
 
 <details>
 <summary>更多已适配终端、SSH 客户端与桌面 IDE 清单（🧪）</summary>
@@ -163,10 +182,11 @@ agent-voice-input retry --list                                       # 暂存录
 agent-voice-input hotwords list|check|add|remove|path                # 管理 personal.txt 热词与别名
 agent-voice-input once --duration 4 --dry-run                        # 单次录音测试（不粘贴上屏）
 agent-voice-input integrate [--status] [--dry-run] [--json]          # 按需配置多窗口 CLI 钩子
+agent-voice-input install-service|uninstall-service|service-status   # 原生 Windows 零 UAC 开机自启
 agent-voice-input key-test                                           # 测试按键扫描码与修饰键捕获
 ```
 
-- **热词与升级/卸载**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（或 `hotwords add 词条 --pin --alias ...`）即时热加载。升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`。卸载 *（保留配置与热词）*：`agent-voice-input stop && uv tool uninstall agent-voice-input` —— 彻底清理清单见[使用指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)。
+- **热词与升级/卸载**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（原生 Windows 位于 `%LOCALAPPDATA%\agent-voice-input\hotwords\personal.txt`，或运行 `hotwords add 词条 --pin --alias ...`）即时热加载。升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`（PowerShell 5.1 请先运行 `uv tool upgrade agent-voice-input`，再执行 `if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`）。卸载 *（保留配置与热词）*：macOS/Linux/WSL 2 运行 `agent-voice-input stop && uv tool uninstall agent-voice-input`；原生 Windows 运行 `uninstall.ps1`（依次停服、清理 `HKCU\...\Run` 自启项并卸载包；传 `-Purge` 仅清理默认 AVI 数据目录，自定义 `AGENT_VOICE_INPUT_HOME` 路径需手工删除）—— 彻底清理清单见[使用指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)。
 
 <details>
 <summary>可选：随终端自动启动脚本（<code>~/.zshrc</code> 或 <code>~/.bashrc</code>）</summary>
@@ -183,5 +203,5 @@ fi
 
 - **使用指南**：[为什么需要它](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md) · [AI Agent 安装契约（英文）](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) · [模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md) · [使用指南与 FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md) · [多窗口钩子](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md) · [SSH 远端接入](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md#5-ssh-远端-linux-主机零安装直连--可选单文件标题钩子)
 - **架构文档**：[架构总览](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture.md) · [守护进程与管线](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/daemon-and-pipeline.md) · [平台桥接](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/platform-bridges.md) · [会话路由与防串台](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/context-routing.md) · [精修上下文与前缀缓存](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/refiner-and-caching.md) · [热词与 AI 复盘](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/hotwords.md)
-- **模板与信息**：[`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh) · [SECURITY.md](https://github.com/xiaohuaxi/agent-voice-input/blob/main/SECURITY.md) · [Apache-2.0](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE) · 离线单测：`PYTHONPATH=src python3 -m unittest discover -s tests -v`
+- **模板与信息**：[`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh) · [`install.ps1`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.ps1) · [`uninstall.ps1`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/uninstall.ps1) · [SECURITY.md](https://github.com/xiaohuaxi/agent-voice-input/blob/main/SECURITY.md) · [Apache-2.0](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE) · 离线单测：`PYTHONPATH=src python3 -m unittest discover -s tests -v`
 - **致谢**：早期探索受 [`Einstellung/voice-asr`](https://github.com/Einstellung/voice-asr) 启发（`Qwen3-ASR` 技术术语上下文、静音门控与响度归一化思路）。

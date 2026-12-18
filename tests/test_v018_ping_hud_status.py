@@ -1057,6 +1057,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             self.assertTrue(rep_j["ping"]["refiner"]["verified_inference"])
 
     def test_chatgpt_oauth_doctor_ping_live_ok_invalid_model_400_sse_error_401_refresh_and_no_infer(self) -> None:
+        from agent_voice_input import openai_oauth as _oauth_mod
         from agent_voice_input.openai_oauth import AccessTokenResult, REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
 
         with tempfile.TemporaryDirectory() as td:
@@ -1064,37 +1065,32 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             home = root / "home"
             rt = root / "rt"
             auth_dir = home / ".agent-voice-input" / "auth"
-            auth_dir.mkdir(parents=True, mode=0o700)
-            os.chmod(auth_dir, 0o700)
             tok_init = "oauth-access-token-initial-live-probe"
-            store_path = auth_dir / STORE_FILENAME
-            store_path.write_text(
-                json.dumps(
-                    {
-                        "version": STORE_VERSION,
-                        "active_profile": "default",
-                        "profiles": {
-                            "default": {
-                                "client_id": "oaiapp_live_probe_1234",
-                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
-                                "status": "connected",
-                                "access_token": tok_init,
-                                "refresh_token": "rt-unit-000001",
-                                "token_type": "Bearer",
-                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
-                                "expires_at": int(time.time()) + 3600,
-                                "earliest_refresh_at": int(time.time()) + 1800,
-                                "obtained_at": int(time.time()),
-                                "refreshed_at": int(time.time()),
-                                "account_sub": "sub-live-probe",
-                                "account_email": "alice@example.com",
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
+            _oauth_mod._write_private_json(
+                auth_dir,
+                STORE_FILENAME,
+                {
+                    "version": STORE_VERSION,
+                    "active_profile": "default",
+                    "profiles": {
+                        "default": {
+                            "client_id": "oaiapp_live_probe_1234",
+                            "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                            "status": "connected",
+                            "access_token": tok_init,
+                            "refresh_token": "rt-unit-000001",
+                            "token_type": "Bearer",
+                            "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                            "expires_at": int(time.time()) + 3600,
+                            "earliest_refresh_at": int(time.time()) + 1800,
+                            "obtained_at": int(time.time()),
+                            "refreshed_at": int(time.time()),
+                            "account_sub": "sub-live-probe",
+                            "account_email": "alice@example.com",
+                        }
+                    },
+                },
             )
-            os.chmod(store_path, 0o600)
             env = {
                 "HOME": str(home),
                 "PATH": "",
