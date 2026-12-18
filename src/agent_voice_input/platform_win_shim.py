@@ -47,7 +47,7 @@ from .platform_common import (
     silence_peak_threshold,
     stream_key_test_proc,
 )
-from .session_model import parse_window_title_hint
+from .session_model import normalize_explicit_windows_shell_title, parse_window_title_hint
 
 SHIM_SCRIPT = Path(__file__).resolve().with_name("win_shim.ps1")
 WIN_SHIM_DIR = Path(__file__).resolve().with_name("win_shim")
@@ -1242,12 +1242,13 @@ class WinShimPlatformBase(JsonlShimMixin):
         if origin_window is not None and origin_window.origin_drifted:
             return _fallback_clipboard_via_shim()
         orig_session_tok = ""
-        if (
-            origin_window is not None
-            and is_windows_terminal_process(origin_proc)
-            and (orig_hint := parse_window_title_hint(origin_window.title)) is not None
-        ):
-            orig_session_tok = orig_hint.session_token
+        orig_shell_title = ""
+        if origin_window is not None and is_windows_terminal_process(origin_proc):
+            orig_hint = parse_window_title_hint(origin_window.title)
+            if orig_hint is not None:
+                orig_session_tok = orig_hint.session_token
+            else:
+                orig_shell_title = normalize_explicit_windows_shell_title(origin_window.title)
 
         hold_timeout_sec = self._effective_paste_hold_timeout_sec()
         ptt_dynamic_idle = (
@@ -1385,6 +1386,8 @@ class WinShimPlatformBase(JsonlShimMixin):
         }
         if orig_session_tok:
             req["expect_session_token"] = orig_session_tok
+        elif orig_shell_title:
+            req["expect_shell_title"] = orig_shell_title
         if fallback_clipboard_text is not None and fallback_clipboard_text != text:
             req["fallback_text"] = fallback_clipboard_text
         if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):

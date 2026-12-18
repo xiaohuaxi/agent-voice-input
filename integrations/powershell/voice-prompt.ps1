@@ -54,9 +54,14 @@ if ($null -eq $__aviCurPrompt -or ($__aviCurPrompt.ScriptBlock.ToString() -notma
         } catch {}
     }
     function global:prompt {
+        $__aviPrevOk = $?
+        $__aviExitVar = Get-Variable -Scope Global -Name LASTEXITCODE -ErrorAction SilentlyContinue
+        $__aviPrevExit = if ($null -ne $__aviExitVar) { $__aviExitVar.Value } else { $null }
         __AviWriteOsc2Title
         $origVar = Get-Variable -Scope Global -Name __AviOrigPromptFn -ErrorAction SilentlyContinue
+        if ($null -ne $__aviPrevExit) { $global:LASTEXITCODE = $__aviPrevExit }
         if ($null -ne $origVar -and $null -ne $origVar.Value) {
+            if (-not $__aviPrevOk) { Write-Error '' -ErrorAction Ignore }
             & $origVar.Value
         } else {
             $lvl = 0
@@ -64,6 +69,7 @@ if ($null -eq $__aviCurPrompt -or ($__aviCurPrompt.ScriptBlock.ToString() -notma
             if ($null -ne $lvlVar -and $null -ne $lvlVar.Value) { $lvl = [int]$lvlVar.Value }
             "PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($lvl + 1)) "
         }
+        if ($null -ne $__aviPrevExit) { $global:LASTEXITCODE = $__aviPrevExit }
     }
 }
 # <<< agent-voice-input <<<

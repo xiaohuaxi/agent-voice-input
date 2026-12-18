@@ -7,7 +7,7 @@ exclusive 0700 directories / 0600 files outside the repository and data trees.
 """
 from __future__ import annotations
 
-import argparse, datetime, difflib, fnmatch, hashlib, json, math, os, re, sqlite3, stat, sys, tempfile
+import argparse, contextlib, datetime, difflib, fnmatch, hashlib, json, math, os, re, sqlite3, stat, sys, tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -22,9 +22,12 @@ if not sys.path or sys.path[0] != str(_REPO_SRC):
 from agent_voice_input._remote_probe import (  # noqa: E402
     _clean_agy_record, _clean_claude_record, _extract_codex_item_completed,
     _extract_codex_response_item, _is_claude_sidechain_or_subagent,
+    _is_unc_or_device_path_str, _safe_realpath,
 )
 from agent_voice_input.config import redact_secrets as _repo_redact_secrets, resolve_app_home_dir, resolve_archive_transcripts_dir  # noqa: E402
-from agent_voice_input.workspace_ctx import BUILTIN_AGENT_HOTWORDS  # noqa: E402
+from agent_voice_input.workspace_ctx import (  # noqa: E402
+    BUILTIN_AGENT_HOTWORDS, _effective_is_wsl, is_wsl_slow_mount_path,
+)
 
 SCHEMA_VERSION = 2
 GENERIC_TEMP_DIR_MARKERS = (
@@ -1084,6 +1087,42 @@ def _load_full_step_map(full_path: Path, needed_steps: set[int]) -> dict[int, st
     return out
 
 
+@contextlib.contextmanager
+def _open_agy_readonly_sqlite(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Open local Antigravity SQLite DB strictly read-only (URI mode=ro, query_only, <=0.3s timeout)."""
+    eff_wsl = _effective_is_wsl()
+    db_str = str(db_path)
+    parent_str = str(db_path.parent)
+    if (
+        _is_unc_or_device_path_str(db_str)
+        or _is_unc_or_device_path_str(parent_str)
+        or is_wsl_slow_mount_path(db_str, wsl=eff_wsl)
+        or is_wsl_slow_mount_path(parent_str, wsl=eff_wsl)
+    ):
+        raise OSError("refusing unsafe UNC or WSL slow-mount sqlite path")
+    lst = os.lstat(db_path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OSError("refusing symlink or non-regular sqlite database")
+    for sidecar_suffix in ("-wal", "-shm"):
+        try:
+            sc_lst = os.lstat(f"{db_path}{sidecar_suffix}")
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(sc_lst.st_mode) or not stat.S_ISREG(sc_lst.st_mode):
+            raise OSError("refusing symlink or non-regular sqlite sidecar")
+    safe_db = _safe_realpath(db_str, wsl=eff_wsl)
+    if not safe_db:
+        raise OSError("refusing unsafe sqlite realpath")
+    uri = f"{Path(safe_db).as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=0.3, isolation_level=None)
+    try:
+        with contextlib.closing(conn.execute("PRAGMA query_only = ON")):
+            pass
+        yield conn
+    finally:
+        conn.close()
+
+
 def collect_agy(
     host: str, agy_home: Path, start_ymd: str, end_ymd: str, recent_cutoff: str,
     exclude_patterns: tuple[str, ...], archive_patterns: tuple[str, ...],
@@ -1098,6 +1137,19 @@ def collect_agy(
     review_events: list[dict[str, Any]] = []
     latest_ts_box: list[datetime.datetime | None] = [None]
     db_path, brain_dir = agy_home / "conversation_summaries.db", agy_home / "brain"
+    eff_wsl = _effective_is_wsl()
+    if (
+        _is_unc_or_device_path_str(str(agy_home))
+        or _is_unc_or_device_path_str(str(db_path))
+        or is_wsl_slow_mount_path(str(agy_home), wsl=eff_wsl)
+        or is_wsl_slow_mount_path(str(db_path), wsl=eff_wsl)
+    ):
+        gap = "unsafe UNC or WSL slow-mount path; skipped brain/ scan"
+        stats.update({"db_unavailable_skipped": 1, "coverage_gap": gap})
+        return {
+            "status": "error", "error": gap, "latest_ts": None,
+            "stats": dict(stats), "utterances": [], "echoes": [], "review_events": [],
+        }
     if not brain_dir.exists() and not db_path.exists():
         return {
             "status": "absent", "latest_ts": None,
@@ -1114,14 +1166,14 @@ def collect_agy(
     file_start_ymd = _coarse_file_start_ymd(start_ymd, since_dt)
     candidates: list[tuple[str, str, str, datetime.datetime | None]] = []
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        try:
-            rows = con.execute(
-                "SELECT conversation_id, nesting_depth, parent_conversation_id, "
-                "agent_name, workspace_uris, last_modified_time FROM conversation_summaries"
-            ).fetchall()
-        finally:
-            con.close()
+        with _open_agy_readonly_sqlite(db_path) as con:
+            with contextlib.closing(
+                con.execute(
+                    "SELECT conversation_id, nesting_depth, parent_conversation_id, "
+                    "agent_name, workspace_uris, last_modified_time FROM conversation_summaries"
+                )
+            ) as cur:
+                rows = cur.fetchall()
         for cid, depth, parent_id, agent_name, ws, lmt in rows:
             stats["db_total_rows"] += 1
             lmt_dt, _ = parse_utc_timestamp(lmt)

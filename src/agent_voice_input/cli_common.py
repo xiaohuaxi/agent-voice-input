@@ -490,8 +490,11 @@ def _format_integrate_tip_lines(
     if _is_confirmed_zero_hook_env(env, platform_name=platform_name) or _is_desktop_ide_integrated_terminal(env):
         return []
     from .integrate import _detect_platform, inspect_integrations
+    from .platform_wsl import is_wsl
 
     plat_tag = _detect_platform(platform_name, env)
+    if plat_tag == "linux" and is_wsl(env):
+        plat_tag = "wsl"
     statuses = inspect_integrations(
         home_dir=home_dir,
         env=env,

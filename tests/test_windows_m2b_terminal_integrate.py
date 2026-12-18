@@ -342,7 +342,7 @@ class TestOsCompatWindowsM2BPrimitives(unittest.TestCase):
                         "invalid",
                     )
 
-                # P1-A: Native Win32 _probe_windows_file_lock_held uses sentinel 0x7FFFFFFF (len 1),
+                # P1-A: Native Win32 _probe_windows_file_lock_held probes full 64-bit range [0, 2^64-1],
                 # maps ERROR_LOCK_VIOLATION (33) -> 'held', ERROR_SHARING_VIOLATION (32) -> 'error' (NOT 'held')!
                 class _FakeOv:
                     Offset: int = 0
@@ -389,7 +389,7 @@ class TestOsCompatWindowsM2BPrimitives(unittest.TestCase):
                         return_value=_make_lock_api(create_ret=-1, create_err=32, lock_ret=0, lock_err=0),
                     ):
                         self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_f), "error")
-                    # ERROR_LOCK_VIOLATION (33) on 0x7FFFFFFF (1 byte) -> 'held'
+                    # ERROR_LOCK_VIOLATION (33) on full 64-bit range -> 'held'
                     lock_calls.clear()
                     with mock.patch.object(
                         _os_compat,
@@ -397,8 +397,8 @@ class TestOsCompatWindowsM2BPrimitives(unittest.TestCase):
                         return_value=_make_lock_api(create_ret=88, create_err=0, lock_ret=0, lock_err=33),
                     ):
                         self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_f), "held")
-                    self.assertEqual(lock_calls, [(88, 0x03, 1, 0, 0x7FFFFFFF, 0)])
-                    # LockFileEx succeeds -> unlocks exact sentinel (0x7FFFFFFF, len 1) and returns 'unlocked'
+                    self.assertEqual(lock_calls, [(88, 0x03, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0)])
+                    # LockFileEx succeeds -> unlocks exact full 64-bit range and returns 'unlocked'
                     lock_calls.clear()
                     unlock_calls.clear()
                     with mock.patch.object(
@@ -407,8 +407,8 @@ class TestOsCompatWindowsM2BPrimitives(unittest.TestCase):
                         return_value=_make_lock_api(create_ret=99, create_err=0, lock_ret=1, lock_err=0),
                     ):
                         self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_f), "unlocked")
-                    self.assertEqual(lock_calls, [(99, 0x03, 1, 0, 0x7FFFFFFF, 0)])
-                    self.assertEqual(unlock_calls, [(99, 1, 0, 0x7FFFFFFF, 0)])
+                    self.assertEqual(lock_calls, [(99, 0x03, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0)])
+                    self.assertEqual(unlock_calls, [(99, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0)])
 
     def test_windows_documents_dir_known_folder_onedrive_and_isolation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-m2b-docs-") as td:
@@ -2482,12 +2482,204 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 self.assertIn("absolute path", cl_err[0].detail)
 
         # 3. session-hook.ps1 starts async output reads BEFORE bounded async stdin write under shared budget
+        #    and does NOT mutate shared console [Console]::InputEncoding
         hook_text = (REPO_ROOT / "integrations" / "powershell" / "session-hook.ps1").read_text(encoding="ascii")
         self.assertTrue(hook_text.startswith(integrate_mod.WINDOWS_SESSION_HOOK_MANAGED_HEADER))
         self.assertLess(hook_text.index("ReadToEndAsync()"), hook_text.index("WriteAsync("))
         self.assertIn("Stopwatch", hook_text)
         self.assertIn("$budgetMs = 4000", hook_text)
+        self.assertNotIn("[Console]::InputEncoding", hook_text)
         self.assertEqual(hook_text, integrate_mod.WINDOWS_SESSION_HOOK_SCRIPT)
+
+
+class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
+    """Regression tests for M2 health-audit fixes B5 (expect_shell_title) and B6 (PS hook/prompt/WSL/CIM)."""
+
+    def test_win_shim_deliver_text_passes_expect_shell_title_for_explicit_shell_tabs(self) -> None:
+        from agent_voice_input.config import Config
+        from agent_voice_input.platform_common import ForegroundWindow
+        from agent_voice_input.platform_win_shim import WinShimPlatformBase
+        from agent_voice_input.session_model import normalize_explicit_windows_shell_title
+
+        self.assertEqual(normalize_explicit_windows_shell_title("pwsh | C:/repoA"), "pwsh | c:/repoa")
+        self.assertEqual(normalize_explicit_windows_shell_title(r"[1/2] Administrator: PS C:\repoA"), "ps c:/repoa")
+        self.assertEqual(normalize_explicit_windows_shell_title("claude · ~/repo [#12345678]"), "")
+
+        captured_reqs: list[dict[str, object]] = []
+
+        class _StubShimPlatform(WinShimPlatformBase):
+            def _dispatch_paste_rpc(self, req: dict[str, object], **_kw: object) -> dict[str, object]:
+                captured_reqs.append(dict(req))
+                if req.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                return {"ok": True, "pasted": True, "clipboard": True, "reason": "ok", "fg_process": "WindowsTerminal.exe"}
+
+        plat = _StubShimPlatform(Config())
+        for title in ("pwsh | C:/repoA", "pwsh | C:/repoB", "claude · ~/repo [#12345678]"):
+            win = ForegroundWindow(8, "WindowsTerminal.exe", title)
+            out = plat.deliver_text("hello", seq_id=1, target_hwnd=8, origin_window=win)
+            self.assertTrue(out.pasted)
+
+        paste_reqs = [r for r in captured_reqs if r.get("cmd") == "paste"]
+        self.assertEqual(len(paste_reqs), 3)
+        self.assertEqual(paste_reqs[0].get("expect_shell_title"), "pwsh | c:/repoa")
+        self.assertNotIn("expect_session_token", paste_reqs[0])
+        self.assertEqual(paste_reqs[1].get("expect_shell_title"), "pwsh | c:/repob")
+        self.assertNotEqual(paste_reqs[0], paste_reqs[1])
+        self.assertEqual(paste_reqs[2].get("expect_session_token"), "12345678")
+        self.assertNotIn("expect_shell_title", paste_reqs[2])
+
+        shim_text = (REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1").read_text(encoding="ascii")
+        self.assertIn("Get-NormalizedWindowsShellTitle", shim_text)
+        self.assertIn("expect_shell_title", shim_text)
+
+    def test_powershell_prompt_preserves_status_and_non_windows_rejects_powershell_cli(self) -> None:
+        prompt_text = (REPO_ROOT / "integrations" / "powershell" / "voice-prompt.ps1").read_text(encoding="ascii")
+        self.assertIn("$__aviPrevOk = $?", prompt_text)
+        self.assertIn("LASTEXITCODE", prompt_text)
+        self.assertIn("$__aviPrevExit", prompt_text)
+
+        with tempfile.TemporaryDirectory(prefix="avi-m2-nonwin-ps-") as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            for non_win_plat in ("darwin", "linux", "wsl"):
+                acts = integrate_mod.apply_integrations(
+                    "powershell",
+                    home_dir=home,
+                    cache_dir=Path(td) / "cache",
+                    platform=non_win_plat,
+                    which_fn=lambda _: None,
+                )
+                self.assertEqual(len(acts), 1)
+                self.assertEqual(acts[0].action, "error")
+                self.assertIn("only supported on native Windows", acts[0].detail)
+                statuses = integrate_mod.inspect_integrations(
+                    home_dir=home,
+                    platform=non_win_plat,
+                    targets=("powershell",),
+                    which_fn=lambda _: None,
+                )
+                self.assertEqual(len(statuses), 1)
+                self.assertIn("only supported on native Windows", statuses[0].error)
+            self.assertFalse((home / "Documents").exists())
+
+    def test_effective_is_wsl_false_when_windows_mocked_and_remote_foreground_non_win_host_tag(self) -> None:
+        from agent_voice_input import workspace_ctx
+
+        # Even if host is real WSL2 (_HOST_IS_WSL=True), mocked Windows must return False
+        with (
+            mock.patch.object(workspace_ctx, "_HOST_IS_WSL", True),
+            mock.patch.object(_os_compat, "is_windows", return_value=True),
+        ):
+            self.assertFalse(workspace_ctx._effective_is_wsl())
+            self.assertFalse(session_registry._effective_is_wsl())
+
+        # Non-Windows host must NOT suppress [@build] in `pwsh | ~/project [@build]`
+        rf_mac = remote_foreground.detect_remote_foreground("pwsh | ~/project [@build]", is_macos=True)
+        self.assertTrue(rf_mac.is_remote)
+        self.assertEqual(rf_mac.host_candidate, "build")
+
+        # Standalone trailing [@build] is remote even with WindowsTerminal.exe, while path-embedded [@prodbox] is local
+        rf_trail = remote_foreground.detect_remote_foreground(
+            "pwsh | ~/project [@build]", window_process="WindowsTerminal.exe"
+        )
+        self.assertTrue(rf_trail.is_remote)
+        self.assertEqual(rf_trail.host_candidate, "build")
+        rf_path = remote_foreground.detect_remote_foreground(
+            "pwsh | C:/work/[@prodbox]", window_process="WindowsTerminal.exe"
+        )
+        self.assertFalse(rf_path.is_remote)
+
+        # pane_title_override being a local shell prompt must NOT mask outer window_title [@remote]
+        rf_pane = remote_foreground.detect_remote_foreground(
+            window_title="Terminal [@prodbox]",
+            window_process="WindowsTerminal.exe",
+            pane_title_override="pwsh | C:/work/app",
+        )
+        self.assertTrue(rf_pane.is_remote)
+        self.assertEqual(rf_pane.host_candidate, "prodbox")
+
+    def test_cli_common_integrate_tip_retains_kernel_wsl_fallback_and_batch_cim_fast_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2-cim-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            (home / ".claude").mkdir(parents=True)
+            # 1) cli_common falls back to platform_wsl.is_wsl() when WSL env vars are absent on Linux
+            seen_plats: list[str] = []
+            with (
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch(
+                    "agent_voice_input.integrate.inspect_integrations",
+                    side_effect=lambda **kw: (seen_plats.append(str(kw.get("platform") or "")), [])[1],
+                ),
+            ):
+                cli_common._format_integrate_tip_lines(
+                    {"HOME": str(home), "PATH": ""},
+                    home_dir=home,
+                    platform_name="linux",
+                    which_fn=lambda _: None,
+                )
+            self.assertEqual(seen_plats, ["wsl"])
+
+            # 2) read_windows_process_cmdlines queries multiple PIDs in ONE single CIM call
+            fake_sys = root / "WinSys"
+            ps_exe = fake_sys / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            ps_exe.parent.mkdir(parents=True)
+            ps_exe.write_bytes(b"")
+            run_calls: list[list[str]] = []
+
+            def _fake_subproc(cmd: list[str], **_kw: object) -> SimpleNamespace:
+                run_calls.append(cmd)
+                payload = json.dumps([
+                    {"pid": 101, "cmd": 'node.exe "C:\\tools\\wrapper.js"'},
+                    {"pid": 102, "cmd": 'node.exe "C:\\npm\\claude\\cli.js" --resume'},
+                ])
+                return SimpleNamespace(returncode=0, stdout=payload, stderr="")
+
+            with mock.patch.object(_os_compat, "is_windows", return_value=True):
+                res = _os_compat.read_windows_process_cmdlines(
+                    [101, 102],
+                    env={"SystemRoot": str(fake_sys)},
+                    subprocess_run=_fake_subproc,
+                )
+            self.assertEqual(len(run_calls), 1)
+            self.assertIn("ProcessId=101 OR ProcessId=102", run_calls[0][-1])
+            self.assertEqual(res[102], ["node.exe", r"C:\npm\claude\cli.js", "--resume"])
+
+            # 3) session_title.update_claude_session skips CIM on repeat prompt when live trusted registry matches (pid, pid_created_at)
+            sid = "12345678-1111-2222-3333-444444444444"
+            tp = home / ".claude" / "projects" / "p" / f"{sid}.jsonl"
+            _write_claude_jsonl(tp, sid, str(home / "repo"))
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(_os_compat, "iter_windows_ancestor_chain", return_value=[(200, "pwsh.exe"), (102, "claude.exe")]),
+                mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=987654321),
+                mock.patch.object(_os_compat, "read_windows_process_cmdline", return_value=["claude.exe"]) as mock_cim,
+                mock.patch.object(session_title, "write_osc2"),
+            ):
+                ok1 = session_title.update_claude_session(
+                    {"session_id": sid, "cwd": str(home / "repo"), "transcript_path": str(tp)},
+                    home=home,
+                    runtime_dir=rt,
+                    start_pid=200,
+                    env=_make_win_env(home),
+                )
+                self.assertTrue(ok1)
+                self.assertEqual(mock_cim.call_count, 1)
+
+                # Second prompt from the exact same live ancestor (102, 987654321): ZERO additional CIM calls!
+                ok2 = session_title.update_claude_session(
+                    {"session_id": sid, "cwd": str(home / "repo"), "transcript_path": str(tp)},
+                    home=home,
+                    runtime_dir=rt,
+                    start_pid=200,
+                    env=_make_win_env(home),
+                )
+                self.assertTrue(ok2)
+                self.assertEqual(mock_cim.call_count, 1)
 
 
 if __name__ == "__main__":

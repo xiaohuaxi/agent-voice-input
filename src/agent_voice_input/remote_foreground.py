@@ -7,7 +7,11 @@ import re
 import socket
 from typing import Collection, Iterable, Mapping, Sequence
 
-from .app_scope import is_dedicated_ssh_client_window, is_remote_ide_window
+from .app_scope import (
+    is_dedicated_ssh_client_window,
+    is_remote_ide_window,
+    is_windows_terminal_process,
+)
 
 _SSH_CLIENT_BINS = frozenset({"ssh", "ssh.exe", "autossh", "mosh-client", "slogin", "et"})
 _NON_INTERACTIVE_SSH_CMDS = frozenset(
@@ -514,6 +518,25 @@ def extract_local_prompt_cwd(
     return None
 
 
+_STANDALONE_TRAILING_HOST_TAG_RE = re.compile(r"\s\[@[^\]]+\]\s*$")
+_WIN_DRIVE_IN_TITLE_RE = re.compile(r"[A-Za-z]:[/\\]")
+
+
+def _should_skip_win_shell_host_tag(
+    title: str, *, window_process: str, is_macos: bool | None
+) -> bool:
+    """Skip [@host] parsing only for local Windows shell prompts where [@...] sits inside a path segment."""
+    if not is_explicit_windows_shell_title(title):
+        return False
+    if _STANDALONE_TRAILING_HOST_TAG_RE.search(title):
+        return False
+    proc_low = (window_process or "").strip().lower()
+    is_win_proc = proc_low.endswith(".exe") or (bool(proc_low) and is_windows_terminal_process(proc_low))
+    if is_macos is True and not is_win_proc:
+        return False
+    return is_win_proc or bool(_WIN_DRIVE_IN_TITLE_RE.search(title))
+
+
 def detect_remote_foreground(
     window_title: str = "",
     *,
@@ -541,21 +564,21 @@ def detect_remote_foreground(
 
     eff_title = (pane_title_override or window_title or "").strip()
 
-    # 2. Explicit [@host_tag] in title (or pane_title) — skip for explicit local Windows shell prompt titles
-    #    so directory names like `pwsh | C:/work/[@prodbox]` cannot masquerade as SSH host tags.
-    if is_explicit_windows_shell_title(eff_title):
+    # 2. Explicit [@host_tag] in title (or pane_title) — skip only for local Windows shell prompt paths
+    #    like `pwsh | C:/work/[@prodbox]`, without suppressing non-Windows or standalone trailing [@host].
+    if _should_skip_win_shell_host_tag(eff_title, window_process=window_process, is_macos=is_macos):
         host_tag, tag_ambig, tag_malformed = "", False, False
     else:
         host_tag, tag_ambig, tag_malformed = parse_window_host_tag(eff_title)
-        if (
-            not host_tag
-            and not tag_ambig
-            and not tag_malformed
-            and pane_title_override
-            and window_title
-            and not is_explicit_windows_shell_title(window_title)
-        ):
-            host_tag, tag_ambig, tag_malformed = parse_window_host_tag(window_title)
+    if (
+        not host_tag
+        and not tag_ambig
+        and not tag_malformed
+        and pane_title_override
+        and window_title
+        and not _should_skip_win_shell_host_tag(window_title, window_process=window_process, is_macos=is_macos)
+    ):
+        host_tag, tag_ambig, tag_malformed = parse_window_host_tag(window_title)
 
     if tag_malformed or tag_ambig:
         return RemoteForegroundInfo(

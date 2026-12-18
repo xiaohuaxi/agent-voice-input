@@ -523,7 +523,7 @@ def verify_distributions(
             "/install.ps1",
             "/uninstall.ps1",
             "/integrations/powershell/session-hook.ps1",
-    "/integrations/powershell/voice-prompt.ps1",
+            "/integrations/powershell/voice-prompt.ps1",
             "/src/agent_voice_input/win_shim.ps1",
             *(f"/src/agent_voice_input/{r}" for r in win_shim_files),
         ):

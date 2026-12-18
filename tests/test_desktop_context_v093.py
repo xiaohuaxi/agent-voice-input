@@ -3167,7 +3167,10 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 def close(self) -> None:
                     pass
 
-            with mock.patch("agent_voice_input.workspace_agy._open_agy_ide_db_ro", return_value=_LockedConn()):
+            with mock.patch(
+                "agent_voice_input.workspace_agy.open_readonly_sqlite",
+                side_effect=lambda *_a, **_kw: contextlib.nullcontext(_LockedConn()),
+            ):
                 cands_locked = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=False, env=env)
             self.assertEqual({c["session_id"] for c in cands_locked}, {"cid-other-root"})
 
@@ -3508,7 +3511,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             # Lock timeout on second root DB -> fail closed
             db2_path.unlink()
             _write_db(db2_path, [])
-            orig_open_agy = __import__("agent_voice_input.workspace_agy", fromlist=["_open_agy_ide_db_ro"])._open_agy_ide_db_ro
+            orig_open_ro = __import__("agent_voice_input.workspace_agy", fromlist=["open_readonly_sqlite"]).open_readonly_sqlite
 
             class _LockedAgyConn:
                 def execute(self, *_a: object, **_kw: object):
@@ -3518,8 +3521,12 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                     pass
 
             with mock.patch(
-                "agent_voice_input.workspace_agy._open_agy_ide_db_ro",
-                side_effect=lambda r, *, wsl: _LockedAgyConn() if r.name == "antigravity-ide" else orig_open_agy(r, wsl=wsl),
+                "agent_voice_input.workspace_agy.open_readonly_sqlite",
+                side_effect=lambda p, **kw: (
+                    contextlib.nullcontext(_LockedAgyConn())
+                    if Path(p).parent.name == "antigravity-ide"
+                    else orig_open_ro(p, **kw)
+                ),
             ):
                 self.assertIsNone(resolve_antigravity_ide_session_by_title("New Session Same Repo OK", home=home, wsl=False, env=env_local))
             db2_path.unlink()

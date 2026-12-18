@@ -85,12 +85,15 @@ from agent_voice_input.platform_wsl import is_windows_terminal_process  # noqa: 
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
+from agent_voice_input.cancel import deadline_after  # noqa: E402
 from agent_voice_input.workspace_agy import _iter_agy_ide_roots  # noqa: E402
 from agent_voice_input.workspace_codex import _CODEX_DESKTOP_ORIGINATORS  # noqa: E402
 from agent_voice_input.workspace_ctx import (  # noqa: E402
     _effective_is_wsl,
     _get_sqlite_table_cols,
-    _open_readonly_sqlite,
+    _is_unc_or_device_path_str,
+    is_wsl_slow_mount_path,
+    open_readonly_sqlite,
 )
 
 try:
@@ -2560,10 +2563,14 @@ def run_layer_c_real_clis(raw_env: Mapping[str, str], redact_fn: Callable[[Any],
     )
 
     # 4) Antigravity 2.0 conversation_summaries.db (mode=ro, validate ALL existing roots from _iter_agy_ide_roots)
+    def _is_safe_probe_db_path(p: Path) -> bool:
+        p_str = str(p)
+        return not _is_unc_or_device_path_str(p_str) and not is_wsl_slow_mount_path(p_str, wsl=eff_wsl)
+
     agy_dbs: list[Path] = [
         cand_db
         for root in _iter_agy_ide_roots(home)
-        if os.path.lexists(cand_db := root / "conversation_summaries.db")
+        if _is_safe_probe_db_path(cand_db := root / "conversation_summaries.db") and os.path.lexists(cand_db)
     ]
     if not agy_dbs:
         checks.append(_make_check("C4_real_agy2_db", "C", "SKIP", "conversation_summaries.db not present"))
@@ -2573,14 +2580,13 @@ def run_layer_c_real_clis(raw_env: Mapping[str, str], redact_fn: Callable[[Any],
         for agy_db in agy_dbs:
             root_name = agy_db.parent.name
             t0 = time.monotonic()
-            conn = _open_readonly_sqlite(agy_db, wsl=eff_wsl)
-            if conn is None:
-                failed_roots.append(
-                    {"db_root": root_name, "error": "failed to open conversation_summaries.db in mode=ro"}
-                )
-                continue
             try:
-                with contextlib.closing(conn):
+                with open_readonly_sqlite(agy_db, wsl=eff_wsl, deadline=deadline_after(5.0)) as conn:
+                    if conn is None:
+                        failed_roots.append(
+                            {"db_root": root_name, "error": "failed to open conversation_summaries.db in mode=ro"}
+                        )
+                        continue
                     cols = _get_sqlite_table_cols(conn, "conversation_summaries")
                     required = {"conversation_id", "title"}
                     missing = sorted(required - cols)
@@ -2601,7 +2607,7 @@ def run_layer_c_real_clis(raw_env: Mapping[str, str], redact_fn: Callable[[Any],
                                 "query_ms": q_ms,
                             }
                         )
-            except (sqlite3.Error, OSError) as exc:
+            except (sqlite3.Error, OSError, TimeoutError) as exc:
                 failed_roots.append({"db_root": root_name, "error": redact_fn(exc)})
 
         if failed_roots:
@@ -2669,14 +2675,13 @@ def run_layer_c_real_clis(raw_env: Mapping[str, str], redact_fn: Callable[[Any],
     # 5) ChatGPT / Codex unified desktop codex.db (mode=ro; fallback to state_5.sqlite when codex.db absent)
     codex_db = home / ".codex" / "sqlite" / "codex.db"
     state_db = home / ".codex" / "state_5.sqlite"
-    if os.path.lexists(codex_db):
+    if _is_safe_probe_db_path(codex_db) and os.path.lexists(codex_db):
         t0 = time.monotonic()
-        conn = _open_readonly_sqlite(codex_db, wsl=eff_wsl)
-        if conn is None:
-            checks.append(_make_check("C5_real_codex_desktop_db", "C", "FAIL", "failed to open codex.db in mode=ro"))
-        else:
-            try:
-                with contextlib.closing(conn):
+        try:
+            with open_readonly_sqlite(codex_db, wsl=eff_wsl, deadline=deadline_after(5.0)) as conn:
+                if conn is None:
+                    checks.append(_make_check("C5_real_codex_desktop_db", "C", "FAIL", "failed to open codex.db in mode=ro"))
+                else:
                     cols = _get_sqlite_table_cols(conn, "local_thread_catalog")
                     has_id = "thread_id" in cols or "id" in cols
                     required = {"display_title", "source_kind", "host_id", "cwd"}
@@ -2716,18 +2721,17 @@ def run_layer_c_real_clis(raw_env: Mapping[str, str], redact_fn: Callable[[Any],
                                 },
                             )
                         )
-            except (sqlite3.Error, OSError) as exc:
-                checks.append(_make_check("C5_real_codex_desktop_db", "C", "FAIL", redact_fn(exc)))
-    elif os.path.lexists(state_db):
+        except (sqlite3.Error, OSError, TimeoutError) as exc:
+            checks.append(_make_check("C5_real_codex_desktop_db", "C", "FAIL", redact_fn(exc)))
+    elif _is_safe_probe_db_path(state_db) and os.path.lexists(state_db):
         t0 = time.monotonic()
-        conn = _open_readonly_sqlite(state_db, wsl=eff_wsl)
-        if conn is None:
-            checks.append(
-                _make_check("C5_real_codex_desktop_db", "C", "FAIL", "failed to open state_5.sqlite in mode=ro")
-            )
-        else:
-            try:
-                with contextlib.closing(conn):
+        try:
+            with open_readonly_sqlite(state_db, wsl=eff_wsl, deadline=deadline_after(5.0)) as conn:
+                if conn is None:
+                    checks.append(
+                        _make_check("C5_real_codex_desktop_db", "C", "FAIL", "failed to open state_5.sqlite in mode=ro")
+                    )
+                else:
                     cols = _get_sqlite_table_cols(conn, "threads")
                     has_title = "name" in cols or "title" in cols
                     required = {"id", "cwd", "originator", "archived"}
@@ -2774,8 +2778,8 @@ def run_layer_c_real_clis(raw_env: Mapping[str, str], redact_fn: Callable[[Any],
                                 },
                             )
                         )
-            except (sqlite3.Error, OSError) as exc:
-                checks.append(_make_check("C5_real_codex_desktop_db", "C", "FAIL", redact_fn(exc)))
+        except (sqlite3.Error, OSError, TimeoutError) as exc:
+            checks.append(_make_check("C5_real_codex_desktop_db", "C", "FAIL", redact_fn(exc)))
     else:
         checks.append(_make_check("C5_real_codex_desktop_db", "C", "SKIP", "codex.db and state_5.sqlite not present"))
 

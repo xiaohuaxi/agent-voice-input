@@ -2392,5 +2392,419 @@ class TestWindowsAppScopeClassification(unittest.TestCase):
         )
 
 
+class TestM2HealthAuditSeamFixes(unittest.TestCase):
+    """Regression tests for M2 health-audit fixes B2 (POSIX symlinks), B3 (AGY multi-root), and B4 (Win AGY CLI)."""
+
+    def test_resolve_safe_data_dir_and_sqlite_allow_posix_symlink_dirs_but_reject_windows_reparse(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2-sym-") as td:
+            root = Path(td)
+            home = root / "home"
+            real_codex = root / "external_store" / "codex_data"
+            real_sqlite = real_codex / "sqlite"
+            real_sqlite.mkdir(parents=True)
+            home.mkdir()
+            db_path = real_sqlite / "codex.db"
+            writer = _create_wal_sqlite(
+                db_path,
+                "CREATE TABLE t (k TEXT); INSERT INTO t VALUES ('ok');",
+                "INSERT INTO t VALUES ('wal');",
+            )
+            try:
+                # 1) Windows mode (mock is_windows=True): reparse point dir MUST be rejected
+                fake_dir = home / ".codex"
+                fake_dir.mkdir()
+                real_lstat = os.lstat
+
+                def _win_junction_lstat(p: object) -> object:
+                    if os.fspath(p) == os.fspath(fake_dir):  # type: ignore[arg-type]
+                        return SimpleNamespace(st_mode=(stat.S_IFDIR | 0o755), st_reparse_tag=0xA0000003)
+                    return real_lstat(p)  # type: ignore[arg-type]
+
+                with (
+                    mock.patch.object(_os_compat, "is_windows", return_value=True),
+                    mock.patch.object(workspace_ctx.os, "lstat", side_effect=_win_junction_lstat),
+                ):
+                    st_win: list[str] = []
+                    self.assertEqual(
+                        workspace_ctx._resolve_safe_data_dir(home, ".codex", wsl=False, status_out=st_win),
+                        "",
+                    )
+                    self.assertEqual(st_win, ["rejected"])
+
+                # 2) POSIX mode (mock is_wsl_or_posix_host=True): legitimate symlinked data dir MUST be followed
+                #    via synthetic lstat/stat/realpath (works natively on Windows CI without os.getuid or symlink privileges)
+                sym_codex = home / ".codex_sym"
+                sym_sqlite = sym_codex / "sqlite"
+                sym_db = sym_sqlite / "codex.db"
+                real_stat = os.stat
+                real_safe_realpath = workspace_ctx._safe_realpath
+
+                def _posix_sym_lstat(p: object) -> object:
+                    ps = os.fspath(p)  # type: ignore[arg-type]
+                    if ps == os.fspath(sym_codex):
+                        return SimpleNamespace(st_mode=(stat.S_IFLNK | 0o777))
+                    if ps == os.fspath(sym_sqlite):
+                        return SimpleNamespace(st_mode=(stat.S_IFLNK | 0o777))
+                    if ps == os.fspath(sym_db):
+                        return real_lstat(db_path)
+                    if ps in (f"{sym_db}-wal", f"{sym_db}-shm"):
+                        return real_lstat(f"{db_path}{ps[len(str(sym_db)):]}")
+                    return real_lstat(p)  # type: ignore[arg-type]
+
+                def _posix_sym_stat(p: object) -> object:
+                    ps = os.fspath(p)  # type: ignore[arg-type]
+                    if ps == os.fspath(sym_codex):
+                        return real_lstat(real_codex)
+                    if ps == os.fspath(sym_sqlite):
+                        return real_lstat(real_sqlite)
+                    return real_stat(p)  # type: ignore[arg-type]
+
+                def _posix_sym_realpath(p: str, *, wsl: bool = False) -> str:
+                    if p == os.fspath(sym_codex):
+                        return os.path.realpath(real_codex)
+                    if p == os.fspath(sym_sqlite):
+                        return os.path.realpath(real_sqlite)
+                    if p == os.fspath(sym_db):
+                        return os.path.realpath(db_path)
+                    return real_safe_realpath(p, wsl=wsl)
+
+                with (
+                    _without_os_getuid(),
+                    mock.patch.object(workspace_ctx._os_compat, "is_wsl_or_posix_host", return_value=True),
+                    mock.patch.object(workspace_ctx.os, "lstat", side_effect=_posix_sym_lstat),
+                    mock.patch.object(workspace_ctx.os, "stat", side_effect=_posix_sym_stat),
+                    mock.patch.object(workspace_ctx, "_safe_realpath", side_effect=_posix_sym_realpath),
+                    mock.patch.object(
+                        workspace_ctx,
+                        "_resolve_safe_local_dir",
+                        side_effect=lambda p, *, wsl: os.path.realpath(real_codex) if p == os.fspath(sym_codex) else "",
+                    ),
+                ):
+                    st_pos: list[str] = []
+                    resolved = workspace_ctx._resolve_safe_data_dir(home, ".codex_sym", wsl=False, status_out=st_pos)
+                    self.assertEqual(resolved, os.path.realpath(real_codex))
+                    self.assertEqual(st_pos, ["ok"])
+                    with workspace_ctx.open_readonly_sqlite(sym_db, wsl=False) as conn:
+                        self.assertIsNotNone(conn)
+                        assert conn is not None
+                        with contextlib.closing(conn.execute("SELECT k FROM t ORDER BY k")) as cur:
+                            self.assertEqual([r[0] for r in cur.fetchall()], ["ok", "wal"])
+
+                # 3) Real OS symlink check on POSIX hosts (verifies end-to-end stow-style ~/.codex & ~/.codex/sqlite)
+                if os.name != "nt":
+                    real_sym = home / ".codex_real_sym"
+                    os.symlink(real_codex, real_sym)
+                    self.assertEqual(
+                        workspace_ctx._resolve_safe_data_dir(home, ".codex_real_sym", wsl=False),
+                        os.path.realpath(real_codex),
+                    )
+                    with workspace_ctx.open_readonly_sqlite(real_sym / "sqlite" / "codex.db", wsl=False) as conn:
+                        self.assertIsNotNone(conn)
+                    # WSL slow-mount symlink MUST still be rejected on POSIX
+                    wsl_sym = home / ".codex_mnt"
+                    os.symlink("/mnt/c/Users/dev/.codex", wsl_sym)
+                    st_wsl: list[str] = []
+                    self.assertEqual(
+                        workspace_ctx._resolve_safe_data_dir(home, ".codex_mnt", wsl=True, status_out=st_wsl),
+                        "",
+                    )
+                    self.assertEqual(st_wsl, ["rejected"])
+            finally:
+                writer.close()
+
+    def test_agy_multi_root_io_error_or_rejected_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2-agy-root-") as td:
+            root = Path(td)
+            home = root / "home"
+            repo_a = root / "repo_a"
+            repo_a.mkdir(parents=True)
+            root1 = home / ".gemini" / "antigravity"
+            root2 = home / ".gemini" / "antigravity-ide"
+            root1.mkdir(parents=True)
+            root2.mkdir(parents=True)
+            cid1 = "aaaaaaaa-1111-2222-3333-444444444444"
+            tp1 = root1 / "brain" / cid1 / ".system_generated" / "logs" / "transcript.jsonl"
+            tp1.parent.mkdir(parents=True)
+            tp1.write_text(json.dumps({"role": "user", "content": "hello"}) + "\n", encoding="utf-8")
+
+            db1 = root1 / "conversation_summaries.db"
+            conn1 = sqlite3.connect(str(db1))
+            try:
+                conn1.execute(
+                    "CREATE TABLE conversation_summaries "
+                    "(conversation_id TEXT, title TEXT, workspace_uris TEXT, last_modified_time TEXT, "
+                    "source TEXT, parent_conversation_id TEXT, nesting_depth INT, agent_name TEXT)"
+                )
+                conn1.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        cid1,
+                        "Shared Title",
+                        json.dumps([repo_a.as_uri()]),
+                        "2026-12-18T10:00:00Z",
+                        "CORTEX_TRAJECTORY_SOURCE_CASCADE",
+                        "",
+                        0,
+                        "",
+                    ),
+                )
+                conn1.commit()
+            finally:
+                conn1.close()
+
+            # Baseline: both roots readable -> binds cleanly to cid1
+            veto_ok: list[str] = []
+            m_ok = workspace_agy.resolve_antigravity_ide_session_by_title(
+                "Shared Title", home=home, wsl=False, env={"HOME": str(home)}, veto_out=veto_ok
+            )
+            self.assertIsNotNone(m_ok)
+            assert m_ok is not None
+            self.assertEqual(m_ok.session_id, cid1)
+            self.assertEqual(veto_ok, [])
+
+            # Fault injection: root2 raises PermissionError on lstat -> MUST fail closed (veto db_error, no single-root hijack)
+            real_lstat = os.lstat
+
+            def _perm_err_root2(p: object) -> object:
+                if os.fspath(p) == os.fspath(root2):  # type: ignore[arg-type]
+                    raise PermissionError("access denied")
+                return real_lstat(p)  # type: ignore[arg-type]
+
+            veto_err: list[str] = []
+            with mock.patch.object(workspace_ctx.os, "lstat", side_effect=_perm_err_root2):
+                m_err = workspace_agy.resolve_antigravity_ide_session_by_title(
+                    "Shared Title", home=home, wsl=False, env={"HOME": str(home)}, veto_out=veto_err
+                )
+            self.assertIsNone(m_err)
+            self.assertEqual(veto_err, ["db_error"])
+
+            # Prior discovery also must NOT report "complete" when a sibling root fails with io_error
+            prior_st: list[str] = []
+            with mock.patch.object(workspace_ctx.os, "lstat", side_effect=_perm_err_root2):
+                workspace_agy.discover_antigravity_ide_prior_sessions(
+                    str(repo_a),
+                    home=home,
+                    wsl=False,
+                    env={"HOME": str(home)},
+                    status_out=prior_st,
+                )
+            self.assertEqual(prior_st, ["transient_error"])
+
+            # Fault injection: root2 directory is readable, but root2/conversation_summaries.db raises
+            # PermissionError on lstat -> MUST fail closed (db_error / transient_error) and MUST NOT bind
+            # root1's same-titled session or fall back to root2's legacy brain/ scan.
+            db2 = root2 / "conversation_summaries.db"
+            cid2 = "bbbbbbbb-1111-2222-3333-444444444444"
+            tp2 = root2 / "brain" / cid2 / ".system_generated" / "logs" / "transcript.jsonl"
+            tp2.parent.mkdir(parents=True)
+            tp2.write_text(
+                json.dumps({"role": "user", "content": f"working in {repo_a}"}) + "\n",
+                encoding="utf-8",
+            )
+            db2_real = os.path.realpath(db2)
+
+            def _perm_err_db2(p: object) -> object:
+                ps = os.fspath(p)  # type: ignore[arg-type]
+                if ps in (os.fspath(db2), db2_real):
+                    raise PermissionError("db access denied")
+                return real_lstat(p)  # type: ignore[arg-type]
+
+            veto_db2: list[str] = []
+            with mock.patch.object(workspace_agy.os, "lstat", side_effect=_perm_err_db2):
+                m_db2 = workspace_agy.resolve_antigravity_ide_session_by_title(
+                    "Shared Title", home=home, wsl=False, env={"HOME": str(home)}, veto_out=veto_db2
+                )
+            self.assertIsNone(m_db2)
+            self.assertEqual(veto_db2, ["db_error"])
+
+            prior_db2_st: list[str] = []
+            with mock.patch.object(workspace_agy.os, "lstat", side_effect=_perm_err_db2):
+                prior_db2_res = workspace_agy.discover_antigravity_ide_prior_sessions(
+                    str(repo_a),
+                    home=home,
+                    wsl=False,
+                    env={"HOME": str(home)},
+                    status_out=prior_db2_st,
+                )
+            self.assertEqual(prior_db2_st, ["transient_error"])
+            self.assertNotIn(cid2, {str(item.get("session_id") or "") for item in prior_db2_res})
+
+            # Fault injection: root2/brain raises PermissionError when root2 has no DB -> transient_error
+            brain2 = root2 / "brain"
+            brain2_real = os.path.realpath(brain2)
+
+            def _perm_err_brain2(p: object) -> object:
+                ps = os.fspath(p)  # type: ignore[arg-type]
+                if ps in (os.fspath(brain2), brain2_real):
+                    raise PermissionError("brain access denied")
+                return real_lstat(p)  # type: ignore[arg-type]
+
+            prior_b2_st: list[str] = []
+            with mock.patch.object(workspace_agy.os, "lstat", side_effect=_perm_err_brain2):
+                workspace_agy.discover_antigravity_ide_prior_sessions(
+                    str(repo_a),
+                    home=home,
+                    wsl=False,
+                    env={"HOME": str(home)},
+                    status_out=prior_b2_st,
+                )
+            self.assertEqual(prior_b2_st, ["transient_error"])
+
+    def test_db_probe_lstat_permission_error_fails_closed_for_remote_probe_and_codex(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2-db-perm-") as td:
+            root = Path(td)
+            home = root / "home"
+            repo = root / "repo"
+            repo.mkdir(parents=True)
+            cli_dir = home / ".gemini" / "antigravity-cli"
+            cli_db = cli_dir / "conversation_summaries.db"
+            brain_cid = "cccccccc-1111-2222-3333-444444444444"
+            brain_tp = cli_dir / "brain" / brain_cid / ".system_generated" / "logs" / "transcript.jsonl"
+            brain_tp.parent.mkdir(parents=True)
+            brain_tp.write_text(json.dumps({"role": "user", "content": "hi"}) + "\n", encoding="utf-8")
+
+            codex_dir = home / ".codex"
+            codex_dir.mkdir(parents=True)
+            state_db = codex_dir / "state_5.sqlite"
+            state_db_real = os.path.realpath(state_db)
+            real_lstat = os.lstat
+
+            def _perm_err_cli_db(p: object) -> object:
+                if os.fspath(p) == os.fspath(cli_db):  # type: ignore[arg-type]
+                    raise PermissionError("cli db denied")
+                return real_lstat(p)  # type: ignore[arg-type]
+
+            budget = _remote_probe._PriorScanBudget(max_scan_sec=5.0)
+            with mock.patch.object(_remote_probe.os, "lstat", side_effect=_perm_err_cli_db):
+                cands, vetoes, st = _remote_probe._scan_agy_cli_db_for_prior(
+                    str(repo), home, wsl=False, budget=budget
+                )
+            self.assertEqual((cands, vetoes, st), ([], set(), "transient_error"))
+            self.assertTrue(budget.transient_error)
+
+            budget2 = _remote_probe._PriorScanBudget(max_scan_sec=5.0)
+            with mock.patch.object(_remote_probe.os, "lstat", side_effect=_perm_err_cli_db):
+                disc = _remote_probe._discover_agy_prior_meta(
+                    str(repo), home, wsl=False, goal=3, budget=budget2
+                )
+            self.assertEqual(disc, [])
+            self.assertTrue(budget2.transient_error)
+
+            def _perm_err_state_db(p: object) -> object:
+                ps = os.fspath(p)  # type: ignore[arg-type]
+                if ps in (os.fspath(state_db), state_db_real):
+                    raise PermissionError("codex state db denied")
+                return real_lstat(p)  # type: ignore[arg-type]
+
+            with mock.patch.object(workspace_codex.os, "lstat", side_effect=_perm_err_state_db):
+                status, rp = workspace_codex._lookup_codex_state_rollout(
+                    codex_dir, "dddddddd-1111-2222-3333-444444444444", wsl=False
+                )
+            self.assertEqual((status, rp), ("unverifiable", ""))
+
+    def test_remote_probe_post_close_loops_check_budget_before_first_item(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-m2-probe-budget-") as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            repo = root / "repo"
+            repo.mkdir(parents=True)
+            cli_dir = home / ".gemini" / "antigravity-cli"
+            cli_dir.mkdir(parents=True)
+            cli_db = cli_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(cli_db))
+            try:
+                conn.execute(
+                    "CREATE TABLE conversation_summaries "
+                    "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                    "nesting_depth INT, source TEXT, agent_name TEXT)"
+                )
+                for idx in range(5):
+                    conn.execute(
+                        "INSERT INTO conversation_summaries VALUES (?, ?, '', 0, 'CORTEX_TRAJECTORY_SOURCE_CLI', '')",
+                        (f"eeeeeeee-0000-0000-0000-{idx:012d}", json.dumps([repo.as_uri()])),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            budget = _remote_probe._PriorScanBudget(max_scan_sec=5.0)
+            orig_open = _remote_probe._open_remote_readonly_sqlite
+
+            @contextlib.contextmanager
+            def _expire_on_close(db_path: Path | str, *, wsl: bool, budget: _remote_probe._PriorScanBudget):
+                with orig_open(db_path, wsl=wsl, budget=budget) as c:
+                    yield c
+                # Simulate budget expiring right as SQLite closes
+                budget.deadline = 1e-9
+
+            with (
+                mock.patch.object(_remote_probe, "_open_remote_readonly_sqlite", side_effect=_expire_on_close),
+                mock.patch.object(_remote_probe, "_classify_agy_db_row_veto") as m_classify,
+                mock.patch.object(_remote_probe, "_resolve_agy_prior_transcript") as m_resolve,
+                mock.patch.object(_remote_probe, "_stat_file_fingerprint") as m_stat,
+            ):
+                cands, _vetoes, status = _remote_probe._scan_agy_cli_db_for_prior(
+                    str(repo), home, wsl=False, budget=budget
+                )
+            self.assertEqual(status, "scan_incomplete")
+            self.assertEqual(cands, [])
+            self.assertEqual(m_classify.call_count, 0)
+            self.assertEqual(m_resolve.call_count, 0)
+            self.assertEqual(m_stat.call_count, 0)
+
+            # Subcase 2: budget expires right after transcript resolution -> fingerprint stat loop exits immediately
+            budget2 = _remote_probe._PriorScanBudget(max_scan_sec=5.0)
+            fake_tp = str(cli_dir / "brain" / "eeeeeeee-0000-0000-0000-000000000000" / "t.jsonl")
+
+            def _resolve_then_expire(*_args: object, **_kwargs: object) -> str:
+                budget2.deadline = 1e-9
+                return fake_tp
+
+            with (
+                mock.patch.object(
+                    _remote_probe, "_resolve_agy_prior_transcript", side_effect=_resolve_then_expire
+                ) as m_resolve2,
+                mock.patch.object(_remote_probe, "_stat_file_fingerprint") as m_stat2,
+            ):
+                cands2, _vetoes2, status2 = _remote_probe._scan_agy_cli_db_for_prior(
+                    str(repo), home, wsl=False, budget=budget2
+                )
+            self.assertGreater(m_resolve2.call_count, 0)
+            self.assertEqual(status2, "scan_incomplete")
+            self.assertEqual(cands2, [])
+            self.assertEqual(m_stat2.call_count, 0)
+
+    def test_session_title_get_type_hints_resolves_sequence(self) -> None:
+        import typing
+        from agent_voice_input import session_title
+
+        hints1 = typing.get_type_hints(session_title._match_cached_windows_ancestor)
+        hints2 = typing.get_type_hints(session_title._find_ancestor_cli)
+        self.assertIn("chain", hints1)
+        self.assertIn("win_chain", hints2)
+
+    def test_remote_probe_agy_prior_transcript_accepts_windows_backslash_paths(self) -> None:
+        cid = "bbbbbbbb-1111-2222-3333-444444444444"
+        win_home = Path(r"C:\Users\Alice")
+        exp_real = f"C:/Users/Alice/.gemini/antigravity-cli/brain/{cid}"
+        win_tp_bs = rf"C:\Users\Alice\.gemini\antigravity-cli\brain\{cid}\.system_generated\logs\transcript.jsonl"
+        with (
+            mock.patch.object(_remote_probe, "_resolve_agy_brain_sid_dir", return_value=("exists", exp_real)),
+            mock.patch.object(_remote_probe, "_resolve_agy_transcript_path", return_value=Path(win_tp_bs)),
+            mock.patch.object(_remote_probe, "_resolve_safe_transcript_path", return_value=win_tp_bs),
+        ):
+            resolved = _remote_probe._resolve_agy_prior_transcript(win_home, cid, wsl=False)
+        self.assertEqual(resolved, win_tp_bs)
+
+        # Negative check: transcript under a DIFFERENT conversation dir must still be rejected
+        other_tp_bs = r"C:\Users\Alice\.gemini\antigravity-cli\brain\other-cid\.system_generated\logs\transcript.jsonl"
+        with (
+            mock.patch.object(_remote_probe, "_resolve_agy_brain_sid_dir", return_value=("exists", exp_real)),
+            mock.patch.object(_remote_probe, "_resolve_agy_transcript_path", return_value=Path(other_tp_bs)),
+            mock.patch.object(_remote_probe, "_resolve_safe_transcript_path", return_value=other_tp_bs),
+        ):
+            self.assertEqual(_remote_probe._resolve_agy_prior_transcript(win_home, cid, wsl=False), "")
+
+
 if __name__ == "__main__":
     unittest.main()

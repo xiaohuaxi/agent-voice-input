@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -62,8 +63,8 @@ _ERROR_PATH_NOT_FOUND = 3
 _ERROR_LOCK_VIOLATION = 33
 _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
-_WIN_LOCK_SENTINEL_OFFSET = 0x7FFFFFFF
-_WIN_LOCK_SENTINEL_LENGTH = 1
+_WIN_LOCK_PROBE_FULL_LOW = 0xFFFFFFFF
+_WIN_LOCK_PROBE_FULL_HIGH = 0xFFFFFFFF
 _TH32CS_SNAPPROCESS = 0x00000002
 _MAX_PATH = 260
 _OSC2_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -1427,20 +1428,26 @@ def _probe_windows_file_lock_held(path: PathLike) -> str:
             return "error"
         try:
             ov = api.overlapped_cls()
-            ov.Offset = _WIN_LOCK_SENTINEL_OFFSET
+            ov.Offset = 0
             ov.OffsetHigh = 0
             api.set_last_error(0)
             ok = api.lock_file_ex(
                 handle,
                 _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY,
                 0,
-                _WIN_LOCK_SENTINEL_LENGTH,
-                0,
+                _WIN_LOCK_PROBE_FULL_LOW,
+                _WIN_LOCK_PROBE_FULL_HIGH,
                 api.byref(ov),
             )
             if ok:
                 try:
-                    api.unlock_file_ex(handle, 0, _WIN_LOCK_SENTINEL_LENGTH, 0, api.byref(ov))
+                    api.unlock_file_ex(
+                        handle,
+                        0,
+                        _WIN_LOCK_PROBE_FULL_LOW,
+                        _WIN_LOCK_PROBE_FULL_HIGH,
+                        api.byref(ov),
+                    )
                 except Exception:  # pragma: no cover - defensive unlock
                     pass
                 return "unlocked"
@@ -1692,6 +1699,17 @@ def try_read_native_process_cmdline(pid: int) -> tuple[bool, list[str] | None]:
     return True, read_windows_process_cmdline(pid)
 
 
+def _parse_windows_cmdline_tokens(line: str) -> list[str]:
+    s = (line or "").strip()
+    if not s:
+        return []
+    try:
+        tokens = shlex.split(s, posix=False)
+    except ValueError:
+        tokens = s.split()
+    return [tok[1:-1] if (len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"') else tok for tok in tokens if tok]
+
+
 def read_windows_process_cmdline(
     pid: int,
     *,
@@ -1727,14 +1745,90 @@ def read_windows_process_cmdline(
         return None
     if proc.returncode != 0:
         return None
-    line = (proc.stdout or "").strip()
-    if not line:
-        return None
+    toks = _parse_windows_cmdline_tokens(proc.stdout or "")
+    return toks if toks else None
+
+
+def read_windows_process_cmdlines(
+    pids: Collection[int],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_sec: float = 2.0,
+    subprocess_run: Callable[..., Any] = subprocess.run,
+) -> dict[int, list[str]]:
+    """Batch-read argv tokens for multiple ``pids`` on Windows in a single PowerShell 5.1 CIM query."""
+    if not is_windows():
+        return {}
+    valid: list[int] = []
+    seen: set[int] = set()
+    for raw_pid in pids:
+        try:
+            p = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        if 0 < p <= _WIN32_MAX_PID and p not in seen:
+            seen.add(p)
+            valid.append(p)
+    if not valid:
+        return {}
+    if len(valid) == 1:
+        toks = read_windows_process_cmdline(
+            valid[0], env=env, timeout_sec=timeout_sec, subprocess_run=subprocess_run
+        )
+        return {valid[0]: toks} if toks else {}
+    src = os.environ if env is None else env
+    sys_root = _env_get_ci(src, "SystemRoot") or _env_get_ci(src, "WINDIR") or r"C:\Windows"
+    ps_exe = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    if not os.path.isfile(ps_exe):
+        return {}
+    filt = " OR ".join(f"ProcessId={p}" for p in valid)
+    ps_cmd = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        f"$items = @(Get-CimInstance Win32_Process -Filter '{filt}' | "
+        "ForEach-Object { @{ pid = [int]$_.ProcessId; cmd = [string]$_.CommandLine } }); "
+        "ConvertTo-Json -InputObject $items -Compress"
+    )
     try:
-        tokens = shlex.split(line, posix=False)
+        proc = subprocess_run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.2, float(timeout_sec)),
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    except Exception:
+        return {}
+    if proc.returncode != 0:
+        return {}
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        return {}
+    try:
+        parsed = json.loads(raw_out)
     except ValueError:
-        tokens = line.split()
-    return [tok[1:-1] if (len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"') else tok for tok in tokens if tok]
+        return {}
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    if not isinstance(parsed, list):
+        return {}
+    out: dict[int, list[str]] = {}
+    for row in parsed:
+        if not isinstance(row, dict):
+            continue
+        try:
+            rpid = int(row.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if rpid not in seen:
+            continue
+        toks = _parse_windows_cmdline_tokens(str(row.get("cmd") or ""))
+        if toks:
+            out[rpid] = toks
+    return out
 
 
 @contextmanager
@@ -1825,6 +1919,7 @@ __all__ = [
     "pid_is_alive",
     "probe_pid_liveness",
     "read_windows_process_cmdline",
+    "read_windows_process_cmdlines",
     "resolve_detached_python_executable",
     "resolve_env_home",
     "spawn_detached_daemon",

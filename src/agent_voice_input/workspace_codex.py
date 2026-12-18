@@ -271,20 +271,17 @@ def _lookup_codex_state_rollout(
     """
     if cancel_token is not None and cancel_token.is_cancelled():
         raise OperationCancelled(cancel_token.reason or "cancelled")
-    codex_dir_str = str(codex_dir)
-    if _is_unc_or_device_path_str(codex_dir_str) or is_wsl_slow_mount_path(codex_dir_str, wsl=wsl):
-        return "unverifiable", ""
+    dir_st: list[str] = []
+    safe_codex = _resolve_safe_data_dir(codex_dir, wsl=wsl, check_base=True, status_out=dir_st)
+    if not safe_codex:
+        return ("missing" if (dir_st and dir_st[0] == "missing") else "unverifiable"), ""
+    state_db = Path(safe_codex) / "state_5.sqlite"
     try:
-        dir_lst = os.lstat(codex_dir)
-    except FileNotFoundError:
+        os.lstat(state_db)
+    except (FileNotFoundError, NotADirectoryError):
         return "missing", ""
     except OSError:
         return "unverifiable", ""
-    if _os_compat.is_reparse_link(dir_lst) or not stat.S_ISDIR(dir_lst.st_mode):
-        return "unverifiable", ""
-    state_db = codex_dir / "state_5.sqlite"
-    if not os.path.lexists(state_db):
-        return "missing", ""
     try:
         with open_readonly_sqlite(
             state_db, wsl=wsl, deadline=deadline, cancel_token=cancel_token
@@ -576,16 +573,10 @@ def _query_codex_archived_thread_ids(
     unique_ids = list(dict.fromkeys(tid for tid in thread_ids if tid))
     if not unique_ids:
         return set()
-    codex_dir_str = str(codex_dir)
-    if _is_unc_or_device_path_str(codex_dir_str) or is_wsl_slow_mount_path(codex_dir_str, wsl=wsl):
+    safe_codex = _resolve_safe_data_dir(codex_dir, wsl=wsl, check_base=True)
+    if not safe_codex:
         return None
-    try:
-        dir_lst = os.lstat(codex_dir)
-    except OSError:
-        return None
-    if _os_compat.is_reparse_link(dir_lst) or not stat.S_ISDIR(dir_lst.st_mode):
-        return None
-    state_db = codex_dir / "state_5.sqlite"
+    state_db = Path(safe_codex) / "state_5.sqlite"
     if not os.path.lexists(state_db):
         return None
     archived: set[str] = set()
@@ -648,19 +639,11 @@ def resolve_codex_desktop_session_by_title(
         return None
     codex_dir = Path(safe_codex_dir)
 
-    sqlite_dir = codex_dir / "sqlite"
-    codex_db_path = sqlite_dir / "codex.db"
+    sqlite_st: list[str] = []
+    safe_sqlite_dir = _resolve_safe_data_dir(codex_dir, "sqlite", wsl=eff_wsl, status_out=sqlite_st)
+    codex_db_path = Path(safe_sqlite_dir) / "codex.db" if safe_sqlite_dir else (codex_dir / "sqlite" / "codex.db")
     from_codex_db = False
-    try:
-        sqlite_lst = os.lstat(sqlite_dir)
-    except FileNotFoundError:
-        sqlite_lst = None
-    except OSError:
-        return None
-    if sqlite_lst is not None:
-        # Reject reparse/non-dir sqlite/ before touching codex.db and never bypass to state_5.sqlite.
-        if _os_compat.is_reparse_link(sqlite_lst) or not stat.S_ISDIR(sqlite_lst.st_mode):
-            return None
+    if safe_sqlite_dir:
         try:
             os.lstat(codex_db_path)
             from_codex_db = True
@@ -668,6 +651,9 @@ def resolve_codex_desktop_session_by_title(
             from_codex_db = False
         except OSError:
             return None
+    elif not (sqlite_st and sqlite_st[0] == "missing"):
+        # Reject reparse/non-dir/unreadable sqlite/ before touching codex.db and never bypass to state_5.sqlite.
+        return None
     if from_codex_db:
         # Present codex.db is authoritative: lock/corruption/missing columns must fail closed (never bypass cloud veto).
         rows = _query_codex_catalog_rows(

@@ -298,6 +298,21 @@ function Set-ClipboardTransient([string]$val, [long]$startTick = 0L, [int]$deadl
     }
     return $false
 }
+function Get-NormalizedWindowsShellTitle([string]$title) {
+    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
+    $body = $title.Trim()
+    while ($body.Length -gt 0) {
+        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
+        if ($next -eq $body) { break }
+        $body = $next
+    }
+    if ([string]::IsNullOrWhiteSpace($body)) { return "" }
+    if (-not [regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
+        return ""
+    }
+    return ([regex]::Replace($body, '\s+', ' ').Trim().Replace('\', '/')).ToLowerInvariant()
+}
 function Get-TitleSessionToken([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return "" }
     $body = $title.Trim()
@@ -352,6 +367,11 @@ if ($Mode -eq "self-check") {
         if ((Get-TitleSessionToken "PS C:\work\[#12345678]") -ne "") { throw "Get-TitleSessionToken PS drive veto failed" }
         if ((Get-TitleSessionToken "C:\work\[#12345678]") -ne "") { throw "Get-TitleSessionToken bare drive backslash veto failed" }
         if ((Get-TitleSessionToken "C:/work/[#12345678]") -ne "") { throw "Get-TitleSessionToken bare drive slash veto failed" }
+        if ((Get-NormalizedWindowsShellTitle "pwsh | C:/repoA") -ne "pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle pwsh failed" }
+        if ((Get-NormalizedWindowsShellTitle "[1/2] Administrator: pwsh | C:\repoA") -ne "pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle admin pwsh failed" }
+        if ((Get-NormalizedWindowsShellTitle "PS C:\repoA") -ne "ps c:/repoa") { throw "Get-NormalizedWindowsShellTitle PS drive failed" }
+        if ((Get-NormalizedWindowsShellTitle "pwsh | C:/repoB") -eq (Get-NormalizedWindowsShellTitle "pwsh | C:/repoA")) { throw "Get-NormalizedWindowsShellTitle distinct dirs collided" }
+        if ((Get-NormalizedWindowsShellTitle "claude [claude:#DEADBEEF]") -ne "") { throw "Get-NormalizedWindowsShellTitle cli title false positive" }
         $protoSample = (@{ type = "reply"; reply = "ping"; seq_id = 1; ok = $true } | ConvertTo-Json -Compress) | ConvertFrom-Json
         if ((-not $protoSample.ok) -or ($protoSample.reply -ne "ping") -or ([int]$protoSample.seq_id -ne 1)) {
             throw "JSON roundtrip check failed"
@@ -493,13 +513,16 @@ try {
                         $expectTerm = if ($null -ne $cmdObj.expect_terminal) { [bool]$cmdObj.expect_terminal } else { $true }
                         $expectProc = if ($null -ne $cmdObj.expect_process) { ([string]$cmdObj.expect_process -replace '\.exe$','').Trim().ToLowerInvariant() } else { "" }
                         $expectTok = if ($null -ne $cmdObj.expect_session_token) { ([string]$cmdObj.expect_session_token).Trim().ToLowerInvariant() } else { "" }
+                        $expectShell = if ($null -ne $cmdObj.expect_shell_title) { ([string]$cmdObj.expect_shell_title).Trim().ToLowerInvariant() } else { "" }
                         $pasteChord = if ($null -ne $cmdObj.paste_chord -and ([string]$cmdObj.paste_chord).Length -gt 0) { [string]$cmdObj.paste_chord } else { "ctrl_v" }
                         $thwnd = if ($null -ne $cmdObj.target_hwnd) { [long]$cmdObj.target_hwnd } else { 0L }
                         $h = 0L; $p = ""; $t = ""; [VoiceWinShim]::QueryForeground([ref]$h, [ref]$p, [ref]$t)
                         $pNorm = ($p -replace '\.exe$','').ToLowerInvariant()
                         $curTok = if ($expectTok -ne "") { Get-TitleSessionToken $t } else { "" }
                         $tokConflict = ($expectTok -ne "") -and ($curTok -ne $expectTok)
-                        $winMatch = (($thwnd -le 0) -or ($h -eq $thwnd)) -and (($expectProc -eq "") -or ($pNorm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $pNorm)) -and (-not $tokConflict)
+                        $curShell = if ($expectShell -ne "") { Get-NormalizedWindowsShellTitle $t } else { "" }
+                        $shellConflict = ($expectShell -ne "") -and ($curShell -ne $expectShell)
+                        $winMatch = (($thwnd -le 0) -or ($h -eq $thwnd)) -and (($expectProc -eq "") -or ($pNorm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $pNorm)) -and (-not $tokConflict) -and (-not $shellConflict)
                         if ($winMatch -and (-not $forceClipOnly)) {
                             if ([VoiceWinShim]::IsAnyPasteBlockingKeyDown()) {
                                 $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs
@@ -514,7 +537,9 @@ try {
                                     $p2Norm = ($p2 -replace '\.exe$','').ToLowerInvariant()
                                     $curTok2 = if ($expectTok -ne "") { Get-TitleSessionToken $t2 } else { "" }
                                     $tokConflict2 = ($expectTok -ne "") -and ($curTok2 -ne $expectTok)
-                                    $winMatch2 = (($thwnd -le 0) -or ($h2 -eq $thwnd)) -and (($expectProc -eq "") -or ($p2Norm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $p2Norm)) -and (-not $tokConflict2)
+                                    $curShell2 = if ($expectShell -ne "") { Get-NormalizedWindowsShellTitle $t2 } else { "" }
+                                    $shellConflict2 = ($expectShell -ne "") -and ($curShell2 -ne $expectShell)
+                                    $winMatch2 = (($thwnd -le 0) -or ($h2 -eq $thwnd)) -and (($expectProc -eq "") -or ($p2Norm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $p2Norm)) -and (-not $tokConflict2) -and (-not $shellConflict2)
                                     if (-not $winMatch2) {
                                         $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
                                         $clipOk = [bool]$clipRes.ok

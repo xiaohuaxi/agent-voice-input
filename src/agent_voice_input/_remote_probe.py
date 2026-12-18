@@ -1762,7 +1762,7 @@ def _resolve_agy_brain_sid_dir(
     st_sid = _probe_path_state(cur / sid_seg, want_dir=True, allow_symlink=False)
     if st_sid != "ok":
         return ("missing", exp) if st_sid == "missing" else ("invalid", "")
-    return ("exists", exp) if _safe_realpath(str(cur / sid_seg), wsl=wsl) == exp else ("invalid", "")
+    return ("exists", exp) if _cwd_key(_safe_realpath(str(cur / sid_seg), wsl=wsl)) == _cwd_key(exp) else ("invalid", "")
 
 
 def _resolve_agy_prior_transcript(home: Path, cid: str, *, wsl: bool = False) -> str:
@@ -1772,7 +1772,7 @@ def _resolve_agy_prior_transcript(home: Path, cid: str, *, wsl: bool = False) ->
         return ""
     tp = _resolve_agy_transcript_path(home, cid, wsl=wsl)
     safe_tp = _resolve_safe_transcript_path("agy", tp, home, wsl=wsl) if tp is not None else ""
-    return safe_tp if (safe_tp and safe_tp.startswith(exp_real.rstrip("/") + "/")) else ""
+    return safe_tp if (safe_tp and _is_path_under_dir(safe_tp, Path(exp_real), wsl=wsl)) else ""
 
 
 def _is_missing_path_safely_under(raw_p: str, expected_root_real: str) -> bool:
@@ -1787,7 +1787,11 @@ def _is_missing_path_safely_under(raw_p: str, expected_root_real: str) -> bool:
             return False
         cur = cur.parent
     real_raw = _safe_realpath(raw_p)
-    return bool(real_raw and real_raw.startswith(expected_root_real.rstrip("/") + "/"))
+    if not real_raw:
+        return False
+    k_raw = _cwd_key(real_raw)
+    k_root = _cwd_key(expected_root_real)
+    return bool(k_raw and k_root and k_raw.startswith(k_root.rstrip("/") + "/"))
 
 
 def _validate_remote_agy_transcript(home: Path, sid: str, raw_p: str = "") -> tuple[bool, str]:
@@ -1795,7 +1799,7 @@ def _validate_remote_agy_transcript(home: Path, sid: str, raw_p: str = "") -> tu
     sid_st, exp_real = _resolve_agy_brain_sid_dir(home, sid)
     if sid_st == "invalid" or not exp_real:
         return False, ""
-    sid_pfx = exp_real.rstrip("/") + "/"
+    exp_dir = Path(exp_real)
 
     def _check_file(cand: str | Path) -> tuple[bool, str | None]:
         fst = _probe_path_state(cand)
@@ -1804,7 +1808,7 @@ def _validate_remote_agy_transcript(home: Path, sid: str, raw_p: str = "") -> tu
         if fst != "ok":
             return False, None
         safe_p = _resolve_safe_transcript_path("agy", cand, home)
-        if not safe_p or not safe_p.startswith(sid_pfx):
+        if not safe_p or not _is_path_under_dir(safe_p, exp_dir):
             return False, None
         io_err: list[bool] = []
         return (False, None) if (_is_agy_subagent(safe_p, io_err_out=io_err) or io_err) else (True, safe_p)
@@ -1820,7 +1824,7 @@ def _validate_remote_agy_transcript(home: Path, sid: str, raw_p: str = "") -> tu
                 logs_ok = False
                 break
             real_sub = _safe_realpath(str(cur_dir)) if st == "ok" else ""
-            if not real_sub or not (real_sub == exp_real or real_sub.startswith(sid_pfx)):
+            if not real_sub or not _is_path_under_dir(real_sub, exp_dir):
                 return False, ""
         if logs_ok:
             for fname in ("transcript_full.jsonl", "transcript.jsonl"):
@@ -3143,8 +3147,85 @@ def _classify_agy_db_row_veto(
     return True, False, ""
 
 
+def _is_windows_reparse_stat(st: os.stat_result) -> bool:
+    if int(getattr(st, "st_reparse_tag", 0) or 0) != 0:
+        return True
+    return bool(int(getattr(st, "st_file_attributes", 0) or 0) & 0x0400)
+
+
+def _is_reparse_link_stat(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or _is_windows_reparse_stat(st)
+
+
+@contextlib.contextmanager
+def _open_remote_readonly_sqlite(
+    db_path: Path | str,
+    *,
+    wsl: bool,
+    budget: _PriorScanBudget,
+) -> Any:
+    """Single read-only SQLite factory for ``_remote_probe`` (zero intra-package imports, WAL-safe)."""
+    db_p = Path(db_path)
+    db_str = str(db_p)
+    parent_str = str(db_p.parent)
+    if (
+        _is_unc_or_device_path_str(db_str)
+        or _is_unc_or_device_path_str(parent_str)
+        or (wsl and (_is_wsl_slow_mount_str(db_str) or _is_wsl_slow_mount_str(parent_str)))
+    ):
+        raise OSError("unsafe sqlite path")
+    parent_lst = os.lstat(db_p.parent)
+    if _is_windows_reparse_stat(parent_lst):
+        raise OSError("unsafe sqlite parent reparse directory")
+    if stat.S_ISLNK(parent_lst.st_mode):
+        if not _safe_realpath(parent_str, wsl=wsl):
+            raise OSError("unsafe sqlite parent symlink")
+        if not stat.S_ISDIR(os.stat(db_p.parent).st_mode):
+            raise OSError("sqlite parent is not a directory")
+    elif not stat.S_ISDIR(parent_lst.st_mode):
+        raise OSError("sqlite parent is not a directory")
+    lst = os.lstat(db_p)
+    if _is_reparse_link_stat(lst) or not stat.S_ISREG(lst.st_mode):
+        raise OSError("unsafe sqlite database file")
+    for sidecar_suffix in ("-wal", "-shm"):
+        sidecar_path = f"{db_p}{sidecar_suffix}"
+        try:
+            sc_lst = os.lstat(sidecar_path)
+        except FileNotFoundError:
+            continue
+        if _is_reparse_link_stat(sc_lst) or not stat.S_ISREG(sc_lst.st_mode):
+            raise OSError("unsafe sqlite sidecar file")
+    safe_db = _safe_realpath(db_str, wsl=wsl)
+    if not safe_db:
+        raise OSError("unsafe sqlite realpath")
+    rem_sec = budget.remaining_sec()
+    if rem_sec is not None and rem_sec <= 0.0:
+        raise TimeoutError("remote sqlite budget expired")
+    conn_timeout = (
+        min(READONLY_SQLITE_TIMEOUT_SEC, rem_sec)
+        if rem_sec is not None
+        else READONLY_SQLITE_TIMEOUT_SEC
+    )
+    import sqlite3
+
+    uri = f"{Path(safe_db).as_uri()}?mode=ro"
+    conn: Any = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=conn_timeout, isolation_level=None)
+        with contextlib.closing(conn.execute("PRAGMA query_only = ON")):
+            pass
+        conn.set_progress_handler(lambda: 1 if budget.expired() else 0, _SQLITE_PROGRESS_STEP)
+        yield conn
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.set_progress_handler(None, 0)
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
 def _query_agy_db_vetoed_cids_for_ids(
-    safe_db: str,
+    safe_db: str | Path,
     cids: Sequence[str],
     *,
     target_cwd: str,
@@ -3160,35 +3241,16 @@ def _query_agy_db_vetoed_cids_for_ids(
     except Exception:
         budget.transient_error = True
         return set(), {}, False
-    rem_sec = budget.remaining_sec()
-    if rem_sec is not None and rem_sec <= 0.0:
-        return set(), {}, False
-    conn_timeout = (
-        min(READONLY_SQLITE_TIMEOUT_SEC, rem_sec)
-        if rem_sec is not None
-        else READONLY_SQLITE_TIMEOUT_SEC
-    )
-    uri = f"{Path(safe_db).as_uri()}?mode=ro"
+
+    raw_rows: list[tuple[Any, Any, Any, Any, Any, Any]] = []
+    schema_supported = True
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=conn_timeout)
-    except sqlite3.OperationalError:
-        if budget.expired():
-            return set(), {}, False
-        budget.transient_error = True
-        return set(), {}, False
-    except Exception:
-        budget.transient_error = True
-        return set(), {}, False
-    vetoed: set[str] = set()
-    matched_cwds: dict[str, str] = {}
-    try:
-        with contextlib.closing(conn):
-            conn.set_progress_handler(lambda: 1 if budget.expired() else 0, _SQLITE_PROGRESS_STEP)
-            try:
-                with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
-                    cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
-                if "conversation_id" not in cols or "workspace_uris" not in cols:
-                    return set(), {}, True
+        with _open_remote_readonly_sqlite(safe_db, wsl=wsl, budget=budget) as conn:
+            with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
+                cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
+            if "conversation_id" not in cols or "workspace_uris" not in cols:
+                schema_supported = False
+            else:
                 sel_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
                 sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
                 sel_src = "source" if "source" in cols else "''"
@@ -3196,7 +3258,7 @@ def _query_agy_db_vetoed_cids_for_ids(
                 uniq = list(dict.fromkeys(c.lower() for c in cids if c))
                 for start in range(0, len(uniq), 256):
                     if budget.expired():
-                        return vetoed, matched_cwds, False
+                        return set(), {}, False
                     chunk = uniq[start : start + 256]
                     ph = ",".join("?" for _ in chunk)
                     sql = (
@@ -3204,35 +3266,46 @@ def _query_agy_db_vetoed_cids_for_ids(
                         f"FROM conversation_summaries WHERE LOWER(conversation_id) IN ({ph})"
                     )
                     with contextlib.closing(conn.execute(sql, chunk)) as cur:
-                        for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in cur.fetchall():
-                            cid_low = str(raw_cid or "").strip().lower()
-                            if not cid_low:
-                                continue
-                            is_v, is_m, fcwd = _classify_agy_db_row_veto(
-                                raw_ws,
-                                raw_parent,
-                                raw_depth,
-                                raw_src,
-                                raw_agent,
-                                target_cwd=target_cwd,
-                                home=home,
-                                wsl=wsl,
-                            )
-                            if is_v:
-                                vetoed.add(cid_low)
-                            elif is_m and fcwd:
-                                matched_cwds[cid_low] = fcwd
-            except sqlite3.OperationalError as exc:
-                if budget.expired() or "interrupted" in str(exc).lower():
-                    budget.incomplete = True
-                    return vetoed, matched_cwds, False
-                raise
-            finally:
-                with contextlib.suppress(Exception):
-                    conn.set_progress_handler(None, 0)
+                        raw_rows.extend(cur.fetchall())
+    except TimeoutError:
+        return set(), {}, False
+    except sqlite3.OperationalError as exc:
+        if budget.expired() or "interrupted" in str(exc).lower():
+            budget.incomplete = True
+            return set(), {}, False
+        budget.transient_error = True
+        return set(), {}, False
     except Exception:
         budget.transient_error = True
         return set(), {}, False
+
+    if not schema_supported:
+        return set(), {}, True
+
+    # Classify rows strictly AFTER SQLite connection & cursors are closed so no filesystem I/O
+    # runs while holding an active read transaction.
+    vetoed: set[str] = set()
+    matched_cwds: dict[str, str] = {}
+    for idx, (raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent) in enumerate(raw_rows):
+        if (idx & 63) == 0 and budget.expired():
+            return vetoed, matched_cwds, False
+        cid_low = str(raw_cid or "").strip().lower()
+        if not cid_low:
+            continue
+        is_v, is_m, fcwd = _classify_agy_db_row_veto(
+            raw_ws,
+            raw_parent,
+            raw_depth,
+            raw_src,
+            raw_agent,
+            target_cwd=target_cwd,
+            home=home,
+            wsl=wsl,
+        )
+        if is_v:
+            vetoed.add(cid_low)
+        elif is_m and fcwd:
+            matched_cwds[cid_low] = fcwd
     return vetoed, matched_cwds, True
 
 
@@ -3248,7 +3321,8 @@ def _scan_agy_cli_db_for_prior(
 
     Strictly isolated from IDE DBs; uses lazy ``import sqlite3`` and WAL-safe ``mode=ro`` without
     ``immutable=1``. Uses SQL-level ``LIKE`` filtering on ``workspace_uris`` so multi-thousand-row
-    unrelated indexes finish in milliseconds. Returns ``(matched_cands, vetoed_cids, db_status)``
+    unrelated indexes finish in milliseconds, and closes the SQLite connection before performing
+    any path/transcript filesystem I/O. Returns ``(matched_cands, vetoed_cids, db_status)``
     where ``db_status`` is ``"absent" | "ok" | "unsupported_schema" | "transient_error" | "scan_incomplete"``.
     """
     db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
@@ -3256,18 +3330,11 @@ def _scan_agy_cli_db_for_prior(
     if _is_unc_or_device_path_str(db_str) or (wsl and _is_wsl_slow_mount_str(db_str)):
         budget.transient_error = True
         return [], set(), "transient_error"
-    if not os.path.lexists(db_path):
-        return [], set(), "absent"
     try:
-        lst = os.lstat(db_path)
+        os.lstat(db_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return [], set(), "absent"
     except OSError:
-        budget.transient_error = True
-        return [], set(), "transient_error"
-    if not stat.S_ISREG(lst.st_mode):
-        budget.transient_error = True
-        return [], set(), "transient_error"
-    safe_db = _safe_realpath(str(db_path), wsl=wsl)
-    if not safe_db:
         budget.transient_error = True
         return [], set(), "transient_error"
     try:
@@ -3276,39 +3343,18 @@ def _scan_agy_cli_db_for_prior(
         budget.transient_error = True
         return [], set(), "transient_error"
 
-    rem_sec = budget.remaining_sec()
-    if rem_sec is not None and rem_sec <= 0.0:
-        return [], set(), "scan_incomplete"
-    conn_timeout = (
-        min(READONLY_SQLITE_TIMEOUT_SEC, rem_sec)
-        if rem_sec is not None
-        else READONLY_SQLITE_TIMEOUT_SEC
-    )
-    uri = f"{Path(safe_db).as_uri()}?mode=ro"
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=conn_timeout)
-    except sqlite3.OperationalError:
-        if budget.expired():
-            return [], set(), "scan_incomplete"
-        budget.transient_error = True
-        return [], set(), "transient_error"
-    except Exception:
-        budget.transient_error = True
-        return [], set(), "transient_error"
-
-    vetoed_cids: set[str] = set()
-    raw_matched: list[tuple[float, str, str, str]] = []
-    seen_cids: set[str] = set()
-    db_incomplete = False
     like_pats = _build_agy_workspace_like_patterns(target_cwd, wsl=wsl)
+    fetched_rows: list[tuple[Any, Any, Any, Any, Any, Any]] = []
+    raw_veto_cids: list[str] = []
+    db_incomplete = False
+    schema_supported = True
     try:
-        with contextlib.closing(conn):
-            conn.set_progress_handler(lambda: 1 if budget.expired() else 0, _SQLITE_PROGRESS_STEP)
-            try:
-                with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
-                    cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
-                if "conversation_id" not in cols or "workspace_uris" not in cols:
-                    return [], set(), "unsupported_schema"
+        with _open_remote_readonly_sqlite(db_path, wsl=wsl, budget=budget) as conn:
+            with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
+                cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
+            if "conversation_id" not in cols or "workspace_uris" not in cols:
+                schema_supported = False
+            else:
                 sel_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
                 sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
                 sel_src = "source" if "source" in cols else "''"
@@ -3327,7 +3373,6 @@ def _scan_agy_cli_db_for_prior(
                     )
                     params = ()
                 with contextlib.closing(conn.execute(sql, params)) as cur:
-                    rows_seen = 0
                     while True:
                         if budget.expired():
                             db_incomplete = True
@@ -3335,37 +3380,7 @@ def _scan_agy_cli_db_for_prior(
                         batch = cur.fetchmany(256)
                         if not batch:
                             break
-                        for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in batch:
-                            rows_seen += 1
-                            if (rows_seen & 63) == 0 and budget.expired():
-                                db_incomplete = True
-                                break
-                            cid = str(raw_cid or "").strip()
-                            cid_low = cid.lower()
-                            if not cid_low:
-                                continue
-                            is_v, is_m, first_cwd = _classify_agy_db_row_veto(
-                                raw_ws,
-                                raw_parent,
-                                raw_depth,
-                                raw_src,
-                                raw_agent,
-                                target_cwd=target_cwd,
-                                home=home,
-                                wsl=wsl,
-                            )
-                            if is_v:
-                                vetoed_cids.add(cid_low)
-                                continue
-                            if is_m:
-                                if cid_low in seen_cids:
-                                    continue
-                                seen_cids.add(cid_low)
-                                safe_tp = _resolve_agy_prior_transcript(home, cid, wsl=wsl)
-                                if safe_tp:
-                                    raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
-                        if db_incomplete:
-                            break
+                        fetched_rows.extend(batch)
                 if not db_incomplete and like_pats:
                     veto_conds: list[str] = []
                     if "parent_conversation_id" in cols:
@@ -3380,7 +3395,6 @@ def _scan_agy_cli_db_for_prior(
                             + " OR ".join(veto_conds)
                         )
                         with contextlib.closing(conn.execute(veto_sql)) as vcur:
-                            v_rows = 0
                             while True:
                                 if budget.expired():
                                     db_incomplete = True
@@ -3389,31 +3403,68 @@ def _scan_agy_cli_db_for_prior(
                                 if not vbatch:
                                     break
                                 for (raw_vcid,) in vbatch:
-                                    v_rows += 1
-                                    if (v_rows & 63) == 0 and budget.expired():
-                                        db_incomplete = True
-                                        break
                                     vcid_low = str(raw_vcid or "").strip().lower()
-                                    if vcid_low and vcid_low not in seen_cids:
-                                        vetoed_cids.add(vcid_low)
-                                if db_incomplete:
-                                    break
-            except sqlite3.OperationalError as exc:
-                if budget.expired() or "interrupted" in str(exc).lower():
-                    budget.incomplete = True
-                    db_incomplete = True
-                else:
-                    raise
-            finally:
-                with contextlib.suppress(Exception):
-                    conn.set_progress_handler(None, 0)
+                                    if vcid_low:
+                                        raw_veto_cids.append(vcid_low)
+    except TimeoutError:
+        return [], set(), "scan_incomplete"
+    except sqlite3.OperationalError as exc:
+        if budget.expired() or "interrupted" in str(exc).lower():
+            budget.incomplete = True
+            db_incomplete = True
+        else:
+            budget.transient_error = True
+            return [], set(), "transient_error"
     except Exception:
         budget.transient_error = True
         return [], set(), "transient_error"
 
+    if not schema_supported:
+        return [], set(), "unsupported_schema"
+
+    # Perform all URI/path classification, transcript resolution, and stat I/O strictly AFTER
+    # SQLite cursors and connection have closed.
+    vetoed_cids: set[str] = set()
+    raw_matched: list[tuple[float, str, str, str]] = []
+    seen_cids: set[str] = set()
+    for rows_seen, (raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent) in enumerate(fetched_rows):
+        if (rows_seen & 63) == 0 and budget.expired():
+            db_incomplete = True
+            break
+        cid = str(raw_cid or "").strip()
+        cid_low = cid.lower()
+        if not cid_low:
+            continue
+        is_v, is_m, first_cwd = _classify_agy_db_row_veto(
+            raw_ws,
+            raw_parent,
+            raw_depth,
+            raw_src,
+            raw_agent,
+            target_cwd=target_cwd,
+            home=home,
+            wsl=wsl,
+        )
+        if is_v:
+            vetoed_cids.add(cid_low)
+            continue
+        if is_m:
+            if cid_low in seen_cids:
+                continue
+            seen_cids.add(cid_low)
+            safe_tp = _resolve_agy_prior_transcript(home, cid, wsl=wsl)
+            if safe_tp:
+                raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
+    for vcid_low in raw_veto_cids:
+        if vcid_low not in seen_cids:
+            vetoed_cids.add(vcid_low)
+
     raw_matched.sort(key=lambda x: x[0], reverse=True)
     verified: list[dict[str, Any]] = []
     for jm, cid_low, safe_tp, acwd in raw_matched:
+        if budget.expired():
+            db_incomplete = True
+            break
         fp = _stat_file_fingerprint(safe_tp)
         if fp is None:
             continue
@@ -3557,13 +3608,9 @@ def _discover_agy_prior_meta(
     extra_matched_cwds: dict[str, str] = {}
     if db_status == "ok" and agy_items:
         db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
-        safe_db = _safe_realpath(str(db_path), wsl=wsl)
-        if not safe_db:
-            budget.transient_error = True
-            return cands
         disk_check_cids = [cid_low for _, cid_low, _ in agy_items[: budget.max_entries_per_source]]
         extra_vetoed, extra_matched_cwds, ok_v = _query_agy_db_vetoed_cids_for_ids(
-            safe_db,
+            db_path,
             disk_check_cids,
             target_cwd=target_cwd,
             home=home,
@@ -5726,19 +5773,19 @@ def run_probe(
         if sid_st != "exists" or not exp_sid_real:
             jpath = ""
         else:
-            sid_pfx = exp_sid_real.rstrip("/") + "/"
+            exp_sid_dir = Path(exp_sid_real)
             p_j = Path(jpath)
             if p_j.name == "transcript.jsonl":
                 full_p = p_j.with_name("transcript_full.jsonl")
                 fst = _probe_path_state(full_p)
                 if fst == "ok":
                     safe_full = _resolve_safe_transcript_path("agy", full_p, home)
-                    jpath = safe_full if (safe_full and safe_full.startswith(sid_pfx)) else ""
+                    jpath = safe_full if (safe_full and _is_path_under_dir(safe_full, exp_sid_dir)) else ""
                 elif fst != "missing":
                     jpath = ""
             if jpath:
                 safe_j = _resolve_safe_transcript_path("agy", jpath, home)
-                jpath = safe_j if (safe_j and safe_j.startswith(sid_pfx)) else ""
+                jpath = safe_j if (safe_j and _is_path_under_dir(safe_j, exp_sid_dir)) else ""
     elif jpath and cli in ("codex", "claude"):
         jpath = _resolve_safe_transcript_path(cli, jpath, home)
 

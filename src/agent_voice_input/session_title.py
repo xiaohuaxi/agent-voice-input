@@ -1,6 +1,7 @@
 """Window title (OSC 2) and runtime session registry helper for Claude Code and Antigravity CLI."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -191,22 +192,69 @@ _WIN_DIRECT_CLI_NAMES: dict[str, tuple[str, ...]] = {
 _WIN_RUNTIME_WRAPPERS: frozenset[str] = frozenset({"node", "bun", "deno"})
 
 
-def _find_ancestor_cli(pid0: int, proc_root: Path, target_cli: str) -> tuple[int, list[str]]:
+def _match_cached_windows_ancestor(
+    rt_dir: Path,
+    *,
+    cli: str,
+    sid: str,
+    chain: Sequence[tuple[int, str]],
+) -> tuple[int, int]:
+    """Fast path: reuse verified live ancestor ``(pid, pid_created_at)`` from trusted registry to skip repeat CIM calls."""
+    if not sid or not chain:
+        return 0, 0
+    reg_file = rt_dir / "sessions" / f"{cli}-{sid[:8]}.json"
+    if not reg_file.is_file():
+        return 0, 0
+    rec = _sreg._read_trusted_local_registry_json(reg_file)
+    if not isinstance(rec, dict):
+        return 0, 0
+    if str(rec.get("cli") or "").strip().lower() != cli:
+        return 0, 0
+    if str(rec.get("session_id") or "").strip().lower() != sid:
+        return 0, 0
+    reg_pid = _sreg._extract_record_pid(rec)
+    reg_created = _sreg._clean_pos_int(rec.get("pid_created_at"))
+    if reg_pid <= 0 or reg_created <= 0:
+        return 0, 0
+    if not any(anc_pid == reg_pid for anc_pid, _ in chain):
+        return 0, 0
+    cur_created = _os_compat.get_windows_process_creation_time(reg_pid)
+    if cur_created != reg_created:
+        return 0, 0
+    return reg_pid, reg_created
+
+
+def _find_ancestor_cli(
+    pid0: int,
+    proc_root: Path,
+    target_cli: str,
+    *,
+    win_chain: Sequence[tuple[int, str]] | None = None,
+) -> tuple[int, list[str]]:
     _ensure_session_helpers()
     if not _os_compat.is_wsl_or_posix_host():
-        direct_names = _WIN_DIRECT_CLI_NAMES.get(target_cli, (target_cli,))
-        direct_pid = _os_compat.find_windows_ancestor_cli_pid(direct_names, start_pid=pid0)
+        direct_names = {n.lower() for n in _WIN_DIRECT_CLI_NAMES.get(target_cli, (target_cli,))}
+        chain = list(win_chain) if win_chain is not None else _os_compat.iter_windows_ancestor_chain(start_pid=pid0)
+        direct_pid = 0
+        wrapper_cands: list[tuple[int, str]] = []
+        for anc_pid, exe_name in chain:
+            base = exe_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            stem = base[:-4] if base.endswith(".exe") else base
+            if direct_pid == 0 and (base in direct_names or stem in direct_names):
+                direct_pid = anc_pid
+                break
+            if stem in _WIN_RUNTIME_WRAPPERS:
+                wrapper_cands.append((anc_pid, stem))
         if direct_pid > 0:
             argv = _os_compat.read_windows_process_cmdline(direct_pid)
             if argv:
                 return direct_pid, argv
             return 0, []
-        for anc_pid, exe_name in _os_compat.iter_windows_ancestor_chain(start_pid=pid0):
-            base = exe_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            stem = base[:-4] if base.endswith(".exe") else base
-            if stem not in _WIN_RUNTIME_WRAPPERS:
-                continue
-            argv = _os_compat.read_windows_process_cmdline(anc_pid)
+        if not wrapper_cands:
+            return 0, []
+        cmdlines = _os_compat.read_windows_process_cmdlines([p for p, _ in wrapper_cands])
+        for anc_pid, stem in wrapper_cands:
+            argv = cmdlines.get(anc_pid)
             if not argv:
                 continue
             cli_k, eff = _rprobe._match_cli_process(stem, argv)
@@ -456,13 +504,22 @@ def update_agy_session(
     cwd, pid0 = _payload_cwd(payload), (os.getpid() if start_pid is None else start_pid)
     agent_pid = 0
     pid_created_at = 0
+    rt = runtime_dir if runtime_dir is not None else get_runtime_dir(eff_env, create=False)
     if not _os_compat.is_wsl_or_posix_host():
-        agy_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "agy")
-        if agy_pid <= 0 or _sdisc._is_headless_cli_invocation("agy", eff_args):
-            return False
-        pid_created_at = _os_compat.get_windows_process_creation_time(agy_pid)
-        if pid_created_at <= 0:
-            return False
+        win_chain = _os_compat.iter_windows_ancestor_chain(start_pid=pid0)
+        cached_pid, cached_created = _match_cached_windows_ancestor(
+            rt, cli="agy", sid=cid, chain=win_chain
+        )
+        if cached_pid > 0 and cached_created > 0:
+            agy_pid = cached_pid
+            pid_created_at = cached_created
+        else:
+            agy_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "agy", win_chain=win_chain)
+            if agy_pid <= 0 or _sdisc._is_headless_cli_invocation("agy", eff_args):
+                return False
+            pid_created_at = _os_compat.get_windows_process_creation_time(agy_pid)
+            if pid_created_at <= 0:
+                return False
         if (
             _os_compat.verify_windows_agy_presence_lock(
                 lock_file, owner_pid=agy_pid, owner_created_at=pid_created_at
@@ -531,7 +588,6 @@ def update_agy_session(
         proc_root=proc_root,
         explicit_env=(env is not None),
     )
-    rt = runtime_dir if runtime_dir is not None else get_runtime_dir(eff_env, create=False)
     _sreg.write_session_registry_entry(
         rt,
         cli="agy",
@@ -582,13 +638,22 @@ def update_claude_session(
     pid0 = os.getpid() if start_pid is None else start_pid
     agent_pid = 0
     pid_created_at = 0
+    rt = runtime_dir if runtime_dir is not None else get_runtime_dir(eff_env, create=False)
     if not _os_compat.is_wsl_or_posix_host():
-        cl_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "claude")
-        if cl_pid <= 0 or _sdisc._is_headless_cli_invocation("claude", eff_args):
-            return False
-        pid_created_at = _os_compat.get_windows_process_creation_time(cl_pid)
-        if pid_created_at <= 0:
-            return False
+        win_chain = _os_compat.iter_windows_ancestor_chain(start_pid=pid0)
+        cached_pid, cached_created = _match_cached_windows_ancestor(
+            rt, cli="claude", sid=sid, chain=win_chain
+        )
+        if cached_pid > 0 and cached_created > 0:
+            cl_pid = cached_pid
+            pid_created_at = cached_created
+        else:
+            cl_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "claude", win_chain=win_chain)
+            if cl_pid <= 0 or _sdisc._is_headless_cli_invocation("claude", eff_args):
+                return False
+            pid_created_at = _os_compat.get_windows_process_creation_time(cl_pid)
+            if pid_created_at <= 0:
+                return False
         agent_pid = cl_pid
         tty_path = ""
     else:
@@ -626,7 +691,6 @@ def update_claude_session(
         explicit_env=(env is not None),
     )
     if tp:
-        rt = runtime_dir if runtime_dir is not None else get_runtime_dir(eff_env, create=False)
         _sreg.write_session_registry_entry(
             rt,
             cli="claude",

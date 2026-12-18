@@ -43,7 +43,6 @@ function Resolve-AviExecutable {
 
 try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [Console]::InputEncoding = $utf8NoBom
     $OutputEncoding = $utf8NoBom
 
     $stdinBytes = [byte[]]@()

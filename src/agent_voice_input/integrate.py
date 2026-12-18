@@ -132,7 +132,6 @@ WINDOWS_SESSION_HOOK_SCRIPT = "\n".join(
         "",
         "try {",
         "    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
-        "    [Console]::InputEncoding = $utf8NoBom",
         "    $OutputEncoding = $utf8NoBom",
         "",
         "    $stdinBytes = [byte[]]@()",
@@ -291,9 +290,14 @@ PS_PROFILE_MANAGED_BLOCK = "\n".join(
         "        } catch {}",
         "    }",
         "    function global:prompt {",
+        "        $__aviPrevOk = $?",
+        "        $__aviExitVar = Get-Variable -Scope Global -Name LASTEXITCODE -ErrorAction SilentlyContinue",
+        "        $__aviPrevExit = if ($null -ne $__aviExitVar) { $__aviExitVar.Value } else { $null }",
         "        __AviWriteOsc2Title",
         "        $origVar = Get-Variable -Scope Global -Name __AviOrigPromptFn -ErrorAction SilentlyContinue",
+        "        if ($null -ne $__aviPrevExit) { $global:LASTEXITCODE = $__aviPrevExit }",
         "        if ($null -ne $origVar -and $null -ne $origVar.Value) {",
+        "            if (-not $__aviPrevOk) { Write-Error '' -ErrorAction Ignore }",
         "            & $origVar.Value",
         "        } else {",
         "            $lvl = 0",
@@ -301,6 +305,7 @@ PS_PROFILE_MANAGED_BLOCK = "\n".join(
         "            if ($null -ne $lvlVar -and $null -ne $lvlVar.Value) { $lvl = [int]$lvlVar.Value }",
         "            \"PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($lvl + 1)) \"",
         "        }",
+        "        if ($null -ne $__aviPrevExit) { $global:LASTEXITCODE = $__aviPrevExit }",
         "    }",
         "}",
         PS_PROFILE_END_MARKER,
@@ -1499,6 +1504,20 @@ def _inspect_powershell_status(
 ) -> IntegrationStatus:
     profiles = _powershell_profile_targets(home, env, home_explicit)
     ps5_path, ps7_path = profiles[0][1], profiles[1][1]
+    path_summary = f"{ps5_path}, {ps7_path}"
+    if plat != "windows":
+        return IntegrationStatus(
+            "powershell",
+            False,
+            False,
+            path_summary,
+            path_summary,
+            False,
+            necessity,
+            note,
+            "",
+            "PowerShell $PROFILE integration is only supported on native Windows",
+        )
     installed = bool(
         plat == "windows"
         or which("pwsh")
@@ -1670,6 +1689,16 @@ def _apply_powershell_integration(
 ) -> IntegrationAction:
     profiles = _powershell_profile_targets(home, env, home_explicit)
     path_summary = f"{profiles[0][1]}, {profiles[1][1]}"
+    if plat != "windows":
+        return IntegrationAction(
+            "powershell",
+            "error",
+            path_summary,
+            path_summary,
+            False,
+            "",
+            "PowerShell $PROFILE integration is only supported on native Windows",
+        )
     installed = bool(
         plat == "windows"
         or which("pwsh")

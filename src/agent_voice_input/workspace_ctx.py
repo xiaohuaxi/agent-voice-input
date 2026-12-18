@@ -205,6 +205,8 @@ _HOST_IS_WSL: bool = _detect_host_is_wsl()
 def _effective_is_wsl(wsl: bool | None = None, env: Mapping[str, str] | None = None) -> bool:
     if wsl is not None:
         return bool(wsl)
+    if not _os_compat.is_wsl_or_posix_host():
+        return False
     src = env if env is not None else os.environ
     return _HOST_IS_WSL or bool((src.get("WSL_DISTRO_NAME") or "").strip() or (src.get("WSL_INTEROP") or "").strip())
 
@@ -251,6 +253,8 @@ def _resolve_safe_data_dir(
     ):
         return _fail("rejected")
 
+    is_posix = _os_compat.is_wsl_or_posix_host()
+
     def _check_dir(target: Path) -> str:
         t_str = str(target)
         if _is_unc_or_device_path_str(t_str) or is_wsl_slow_mount_path(t_str, wsl=wsl):
@@ -261,9 +265,25 @@ def _resolve_safe_data_dir(
             return "missing"
         except OSError:
             return "io_error"
-        if _os_compat.is_reparse_link(lst) or not stat.S_ISDIR(lst.st_mode):
-            return "rejected"
-        return "ok"
+        if not is_posix or int(getattr(lst, "st_reparse_tag", 0) or 0) != 0 or (
+            int(getattr(lst, "st_file_attributes", 0) or 0) & 0x0400
+        ):
+            if _os_compat.is_reparse_link(lst) or not stat.S_ISDIR(lst.st_mode) or int(getattr(lst, "st_reparse_tag", 0) or 0) != 0 or (
+                int(getattr(lst, "st_file_attributes", 0) or 0) & 0x0400
+            ):
+                return "rejected"
+            return "ok"
+        if stat.S_ISLNK(lst.st_mode):
+            if not _safe_realpath(t_str, wsl=wsl):
+                return "rejected"
+            try:
+                st = os.stat(target)
+            except (FileNotFoundError, NotADirectoryError):
+                return "rejected"
+            except OSError:
+                return "io_error"
+            return "ok" if stat.S_ISDIR(st.st_mode) else "rejected"
+        return "ok" if stat.S_ISDIR(lst.st_mode) else "rejected"
 
     if check_base or not parts:
         base_st = _check_dir(base)
@@ -634,11 +654,28 @@ def _open_readonly_sqlite(
         or is_wsl_slow_mount_path(parent_str, wsl=wsl)
     ):
         return None
+    is_posix = _os_compat.is_wsl_or_posix_host()
     try:
         parent_lst = os.lstat(db_path.parent)
     except OSError:
         return None
-    if _os_compat.is_reparse_link(parent_lst) or not stat.S_ISDIR(parent_lst.st_mode):
+    if not is_posix or int(getattr(parent_lst, "st_reparse_tag", 0) or 0) != 0 or (
+        int(getattr(parent_lst, "st_file_attributes", 0) or 0) & 0x0400
+    ):
+        if _os_compat.is_reparse_link(parent_lst) or not stat.S_ISDIR(parent_lst.st_mode) or int(getattr(parent_lst, "st_reparse_tag", 0) or 0) != 0 or (
+            int(getattr(parent_lst, "st_file_attributes", 0) or 0) & 0x0400
+        ):
+            return None
+    elif stat.S_ISLNK(parent_lst.st_mode):
+        if not _safe_realpath(parent_str, wsl=wsl):
+            return None
+        try:
+            parent_st = os.stat(db_path.parent)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(parent_st.st_mode):
+            return None
+    elif not stat.S_ISDIR(parent_lst.st_mode):
         return None
     try:
         lst = os.lstat(db_path)
@@ -670,12 +707,24 @@ def _open_readonly_sqlite(
         return None
     lock_timeout = READONLY_SQLITE_TIMEOUT_SEC if rem is None else min(READONLY_SQLITE_TIMEOUT_SEC, rem)
     uri = f"{Path(safe_db).as_uri()}?mode=ro"
+    conn: sqlite3.Connection | None = None
     try:
-        return sqlite3.connect(uri, uri=True, timeout=lock_timeout)
+        conn = sqlite3.connect(uri, uri=True, timeout=lock_timeout, isolation_level=None)
+        with contextlib.closing(conn.execute("PRAGMA query_only = ON")):
+            pass
+        return conn
     except (sqlite3.Error, OSError):
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
         if raise_on_error:
             raise
         return None
+    except BaseException:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        raise
 
 
 @contextlib.contextmanager
@@ -719,11 +768,11 @@ def _guard_readonly_sqlite(
                     pass
 
     hook_id = 0
-    if (deadline is not None or cancel_token is not None) and hasattr(conn, "set_progress_handler"):
-        conn.set_progress_handler(_progress, 1000)
-    if cancel_token is not None:
-        hook_id = cancel_token.register_abort(_interrupt)
     try:
+        if (deadline is not None or cancel_token is not None) and hasattr(conn, "set_progress_handler"):
+            conn.set_progress_handler(_progress, 1000)
+        if cancel_token is not None:
+            hook_id = cancel_token.register_abort(_interrupt)
         if cancel_token is not None and cancel_token.is_cancelled():
             raise OperationCancelled(cancel_token.reason or "cancelled")
         if deadline is not None and time.monotonic() >= deadline:
@@ -743,7 +792,8 @@ def _guard_readonly_sqlite(
         raise
     finally:
         if cancel_token is not None and hook_id:
-            cancel_token.unregister_abort(hook_id)
+            with contextlib.suppress(Exception):
+                cancel_token.unregister_abort(hook_id)
         with state_lock:
             closed = True
             if hasattr(conn, "set_progress_handler"):

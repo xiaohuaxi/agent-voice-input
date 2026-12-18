@@ -2151,38 +2151,265 @@ class TestPhase1BStructuralContracts(unittest.TestCase):
             self.assertEqual(found_methods, hot_methods, f"missing hot methods in {fname}")
 
     def test_sqlite_connect_restricted_to_single_readonly_entrypoint_and_remote_probe(self) -> None:
-        violations: list[str] = []
-        for py_path in sorted(PKG_DIR.rglob("*.py")):
-            if py_path.name == "_remote_probe.py":
-                continue
-            tree = ast.parse(py_path.read_text(encoding="utf-8"), str(py_path))
-            # Track enclosing function for every node
+        readonly_allowlist: set[tuple[str, str]] = {
+            ("src/agent_voice_input/workspace_ctx.py", "_open_readonly_sqlite"),
+            ("src/agent_voice_input/_remote_probe.py", "_open_remote_readonly_sqlite"),
+            (".agents/skills/manage-hotwords/scripts/extract_corpus.py", "_open_agy_readonly_sqlite"),
+        }
+        fixture_allowlist: set[tuple[str, str]] = {
+            (".agents/skills/voice-eval/scripts/regress_matrix.py", "_create_wal_sqlite"),
+        }
+        connect_allowlist = readonly_allowlist | fixture_allowlist
+
+        banned_uri_or_pragma_re = re.compile(
+            r"(?i)(?:immutable\s*=\s*1|nolock\s*=\s*1|mode\s*=\s*rwc?\b"
+            r"|pragma\s+(?:[\w\"'`\[\]]+\s*\.\s*)?"
+            r"(?:wal_checkpoint\b"
+            r"|(?:journal_mode|locking_mode|synchronous|wal_autocheckpoint)\s*(?:=|\()"
+            r"|query_only\s*(?:=\s*|\(\s*)(?:off|0|false|no)\b))"
+        )
+        banned_exec_sql_re = re.compile(
+            r"(?i)\b(?:attach|detach|vacuum|reindex|insert\s+into|update\s+\w+\s+set|delete\s+from|create\s+table|drop\s+table|alter\s+table|replace\s+into)\b"
+        )
+
+        def _extract_static_text(expr: ast.AST) -> str:
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                return expr.value
+            if isinstance(expr, ast.JoinedStr):
+                return "".join(
+                    v.value for v in expr.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                )
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+                return _extract_static_text(expr.left) + _extract_static_text(expr.right)
+            return ""
+
+        def _attr_chain(expr: ast.AST) -> list[str] | None:
+            parts: list[str] = []
+            cur: ast.AST = expr
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if isinstance(cur, ast.Name):
+                parts.append(cur.id)
+                parts.reverse()
+                return parts
+            return None
+
+        def _scan_tree(rel_path: str, tree: ast.AST) -> tuple[list[str], set[tuple[str, str]]]:
+            errs: list[str] = []
+            seen_ro_calls: set[tuple[str, str]] = set()
             parents: dict[int, ast.AST] = {}
             for parent in ast.walk(tree):
                 for child in ast.iter_child_nodes(parent):
                     parents[id(child)] = parent
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                func = node.func
-                is_sqlite_connect = (
-                    isinstance(func, ast.Attribute)
-                    and func.attr == "connect"
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id == "sqlite3"
-                )
-                if not is_sqlite_connect:
-                    continue
-                enclosing = ""
+
+            def _enclosing_fn(node: ast.AST) -> tuple[str, ast.AST | None]:
                 cur: ast.AST | None = node
                 while cur is not None:
                     if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        enclosing = cur.name
-                        break
+                        return cur.name, cur
                     cur = parents.get(id(cur))
-                if not (py_path.name == "workspace_ctx.py" and enclosing == "_open_readonly_sqlite"):
-                    violations.append(f"{py_path.name}:{node.lineno} (in {enclosing or '<module>'})")
-        self.assertEqual(violations, [], f"direct sqlite3.connect() outside allowed entrypoints: {violations}")
+                return "", None
+
+            sqlite_mods: set[str] = set()
+            sqlite_ctors: set[str] = set()
+            uses_sqlite = False
+            ro_factory_names = {
+                "open_readonly_sqlite",
+                "_open_readonly_sqlite",
+                "_open_remote_readonly_sqlite",
+                "_open_agy_readonly_sqlite",
+            }
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "sqlite3":
+                            uses_sqlite = True
+                            sqlite_mods.add(alias.asname or alias.name)
+                        elif alias.name == "sqlite3.dbapi2":
+                            uses_sqlite = True
+                            sqlite_mods.add(alias.asname or "sqlite3")
+                elif isinstance(node, ast.ImportFrom) and node.module in ("sqlite3", "sqlite3.dbapi2"):
+                    uses_sqlite = True
+                    for alias in node.names:
+                        if alias.name in ("connect", "Connection"):
+                            sqlite_ctors.add(alias.asname or alias.name)
+                        elif node.module == "sqlite3" and alias.name == "dbapi2":
+                            sqlite_mods.add(alias.asname or alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name in ro_factory_names:
+                            uses_sqlite = True
+                        if (
+                            rel_path != "src/agent_voice_input/workspace_ctx.py"
+                            and alias.name == "_open_readonly_sqlite"
+                        ):
+                            errs.append(f"{rel_path}:{node.lineno} imports private _open_readonly_sqlite")
+                elif isinstance(node, ast.Call):
+                    cf = node.func
+                    if (isinstance(cf, ast.Name) and cf.id in ro_factory_names) or (
+                        isinstance(cf, ast.Attribute) and cf.attr in ro_factory_names
+                    ):
+                        uses_sqlite = True
+
+            # Collect docstring Constant node ids so comments/docstrings explaining rules do not false-positive.
+            docstring_ids: set[int] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if (
+                        node.body
+                        and isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and isinstance(node.body[0].value.value, str)
+                    ):
+                        docstring_ids.add(id(node.body[0].value))
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    enclosing, fn_node = _enclosing_fn(node)
+                    key = (rel_path, enclosing)
+
+                    # Block bypassing open_readonly_sqlite via private _open_readonly_sqlite outside workspace_ctx.py
+                    if rel_path != "src/agent_voice_input/workspace_ctx.py":
+                        if (isinstance(func, ast.Name) and func.id == "_open_readonly_sqlite") or (
+                            isinstance(func, ast.Attribute) and func.attr == "_open_readonly_sqlite"
+                        ):
+                            errs.append(f"{rel_path}:{node.lineno} direct _open_readonly_sqlite() call in {enclosing or '<module>'}")
+
+                    chain = _attr_chain(func)
+                    is_sqlite_open = (
+                        isinstance(func, ast.Name) and func.id in sqlite_ctors
+                    ) or (
+                        chain is not None
+                        and chain[-1] in ("connect", "Connection")
+                        and (
+                            (len(chain) == 2 and chain[0] in sqlite_mods)
+                            or (len(chain) == 3 and chain[0] in sqlite_mods and chain[1] == "dbapi2")
+                        )
+                    )
+
+                    if is_sqlite_open:
+                        if key not in connect_allowlist:
+                            errs.append(f"{rel_path}:{node.lineno} unauthorized sqlite3 open in {enclosing or '<module>'}")
+                        elif key in readonly_allowlist:
+                            seen_ro_calls.add(key)
+                            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                            uri_kw = kw_map.get("uri")
+                            iso_kw = kw_map.get("isolation_level")
+                            if not (isinstance(uri_kw, ast.Constant) and uri_kw.value is True):
+                                errs.append(f"{rel_path}:{node.lineno} readonly sqlite open missing uri=True")
+                            if not (isinstance(iso_kw, ast.Constant) and iso_kw.value is None):
+                                errs.append(f"{rel_path}:{node.lineno} readonly sqlite open missing isolation_level=None")
+                            if "timeout" not in kw_map:
+                                errs.append(f"{rel_path}:{node.lineno} readonly sqlite open missing explicit timeout=")
+                            fn_texts = [
+                                _extract_static_text(sub)
+                                for sub in ast.walk(fn_node)  # type: ignore[arg-type]
+                                if isinstance(sub, (ast.Constant, ast.JoinedStr))
+                                and id(sub) not in docstring_ids
+                            ]
+                            joined_fn = "\n".join(fn_texts)
+                            if "mode=ro" not in joined_fn:
+                                errs.append(f"{rel_path}:{node.lineno} readonly sqlite factory missing mode=ro")
+                            if not re.search(r"(?i)pragma\s+query_only\s*=\s*on", joined_fn):
+                                errs.append(f"{rel_path}:{node.lineno} readonly sqlite factory missing PRAGMA query_only = ON")
+
+                    # Forbid write/maintenance SQL inside .execute()/.executemany()/.executescript() in sqlite modules/consumers
+                    if (
+                        uses_sqlite
+                        and key not in fixture_allowlist
+                        and isinstance(func, ast.Attribute)
+                        and func.attr in ("execute", "executemany", "executescript")
+                        and node.args
+                    ):
+                        sql_txt = _extract_static_text(node.args[0])
+                        if sql_txt and (banned_uri_or_pragma_re.search(sql_txt) or banned_exec_sql_re.search(sql_txt)):
+                            errs.append(
+                                f"{rel_path}:{node.lineno} forbidden write/maintenance SQL in {enclosing or '<module>'}: {sql_txt[:80]!r}"
+                            )
+
+                if (
+                    uses_sqlite
+                    and isinstance(node, (ast.Constant, ast.JoinedStr))
+                    and id(node) not in docstring_ids
+                ):
+                    enclosing, _ = _enclosing_fn(node)
+                    if (rel_path, enclosing) in fixture_allowlist:
+                        continue
+                    txt = _extract_static_text(node)
+                    if txt and banned_uri_or_pragma_re.search(txt):
+                        errs.append(
+                            f"{rel_path}:{getattr(node, 'lineno', 0)} forbidden sqlite URI/PRAGMA in {enclosing or '<module>'}: {txt[:80]!r}"
+                        )
+
+            return errs, seen_ro_calls
+
+        # Self-check AST detector on synthetic violations so alias/bypass regressions cannot slip past.
+        for bad_src, expected_sub in (
+            ("import sqlite3 as sq\ndef f():\n    return sq.connect('x')\n", "unauthorized sqlite3 open"),
+            ("import sqlite3.dbapi2 as db\ndef f():\n    return db.connect('x')\n", "unauthorized sqlite3 open"),
+            ("import sqlite3.dbapi2\ndef f():\n    return sqlite3.dbapi2.connect('x')\n", "unauthorized sqlite3 open"),
+            ("from sqlite3 import dbapi2 as db\ndef f():\n    return db.Connection('x')\n", "unauthorized sqlite3 open"),
+            ("from sqlite3.dbapi2 import connect as c\ndef f():\n    return c('x')\n", "unauthorized sqlite3 open"),
+            ("from sqlite3 import connect as open_db\ndef f():\n    return open_db('x')\n", "unauthorized sqlite3 open"),
+            ("from sqlite3 import Connection\ndef f():\n    return Connection('x')\n", "unauthorized sqlite3 open"),
+            ("import sqlite3\ndef f(c):\n    c.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n", "forbidden"),
+            (
+                "from agent_voice_input.workspace_ctx import open_readonly_sqlite\n"
+                "def f(p):\n    with open_readonly_sqlite(p) as c:\n        c.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n",
+                "forbidden",
+            ),
+            ("import sqlite3\ndef f(c):\n    c.execute('PRAGMA main.journal_mode = WAL')\n", "forbidden"),
+            ("import sqlite3\ndef f(c):\n    c.execute('PRAGMA main.synchronous(OFF)')\n", "forbidden"),
+            ("import sqlite3\ndef f(c):\n    c.execute('PRAGMA query_only = OFF')\n", "forbidden"),
+            ("import sqlite3\ndef f(c):\n    c.execute('PRAGMA main.query_only(0)')\n", "forbidden"),
+            ("import sqlite3\ndef f():\n    return 'file:a.db?immutable=1'\n", "forbidden sqlite URI/PRAGMA"),
+            ("from agent_voice_input.workspace_ctx import _open_readonly_sqlite\n", "imports private _open_readonly_sqlite"),
+        ):
+            syn_errs, _ = _scan_tree("src/agent_voice_input/synthetic.py", ast.parse(bad_src, "synthetic.py"))
+            self.assertTrue(
+                any(expected_sub in e for e in syn_errs),
+                f"AST self-check failed for {bad_src!r}: got {syn_errs}",
+            )
+        good_src = (
+            "from agent_voice_input.workspace_ctx import open_readonly_sqlite\n"
+            "def f(p):\n"
+            "    with open_readonly_sqlite(p) as c:\n"
+            "        c.execute('PRAGMA table_info(t)')\n"
+            "        c.execute('SELECT 1')\n"
+        )
+        good_errs, _ = _scan_tree("src/agent_voice_input/synthetic_ok.py", ast.parse(good_src, "synthetic_ok.py"))
+        self.assertEqual(good_errs, [], f"AST self-check false-positive on valid consumer: {good_errs}")
+
+        scan_files: list[Path] = []
+        for py_path in sorted(PKG_DIR.rglob("*.py")):
+            if "_vendor" not in py_path.parts:
+                scan_files.append(py_path)
+        for extra_root in (REPO_ROOT / "scripts", REPO_ROOT / "integrations"):
+            if extra_root.is_dir():
+                scan_files.extend(sorted(extra_root.rglob("*.py")))
+        skills_root = REPO_ROOT / ".agents" / "skills"
+        if skills_root.is_dir():
+            for skill_scripts in sorted(skills_root.glob("*/scripts")):
+                if skill_scripts.is_dir():
+                    scan_files.extend(sorted(skill_scripts.rglob("*.py")))
+
+        violations: list[str] = []
+        seen_readonly_factories: set[tuple[str, str]] = set()
+        for py_path in scan_files:
+            rel = py_path.relative_to(REPO_ROOT).as_posix()
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), str(py_path))
+            file_errs, file_ro = _scan_tree(rel, tree)
+            violations.extend(file_errs)
+            seen_readonly_factories.update(file_ro)
+
+        self.assertEqual(violations, [], f"SQLite zero-interference AST gate violations:\n" + "\n".join(violations))
+        self.assertEqual(
+            seen_readonly_factories,
+            readonly_allowlist,
+            f"Expected all whitelisted read-only SQLite factories to be verified: missing={readonly_allowlist - seen_readonly_factories}",
+        )
 
     def test_shim_rpc_default_allow_retry_is_false(self) -> None:
         from agent_voice_input.platform_common import JsonlShimMixin

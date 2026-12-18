@@ -8,6 +8,7 @@ redacted ``daemon.log`` tail, and optional legacy ``codex-home/logs_2.sqlite`` c
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import contextlib
 import hashlib
 import json
 import math
@@ -40,6 +41,9 @@ from .control_ipc import (
 from .session_ctx import SessionTracker
 from .session_model import format_turns_text
 from .workspace_ctx import (
+    _effective_is_wsl,
+    _is_unc_or_device_path_str,
+    is_wsl_slow_mount_path,
     open_readonly_sqlite,
     sanitize_matched_by_value,
 )
@@ -372,47 +376,57 @@ def read_redacted_log_tail(
 def probe_optional_legacy_codex_sqlite(rt_dir: Path) -> dict[str, Any] | None:
     """Optionally inspect legacy ``codex-home/logs_2.sqlite`` read-only if present."""
     db_path = rt_dir / "codex-home" / "logs_2.sqlite"
-    if not db_path.is_file() or db_path.is_symlink():
+    db_str = str(db_path)
+    eff_wsl = _effective_is_wsl()
+    if _is_unc_or_device_path_str(db_str) or is_wsl_slow_mount_path(db_str, wsl=eff_wsl):
+        return None
+    if not os.path.lexists(db_path):
+        return None
+    try:
+        lst = os.lstat(db_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
         return None
     try:
         with open_readonly_sqlite(
-            db_path, wsl=False, deadline=deadline_after(1.0), raise_on_error=True
+            db_path, wsl=eff_wsl, deadline=deadline_after(1.0), raise_on_error=True
         ) as conn:
             if conn is None:
                 return {"present": True, "readable": False}
-            cur = conn.cursor()
-            tables = {
-                str(r[0])
-                for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            if "logs" not in tables:
-                return {"present": True, "readable": True, "has_logs_table": False}
-            cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(logs)").fetchall()}
-            cutoff_ts = int(time.time()) - 3600
-            where_ts = f"WHERE ts >= {cutoff_ts}" if "ts" in cols else ""
-            proc_cnt = 0
-            if "process_uuid" in cols:
-                row = cur.execute(
-                    f"SELECT COUNT(DISTINCT process_uuid) FROM logs {where_ts}"
-                ).fetchone()
-                proc_cnt = int(row[0] or 0) if row else 0
-            warn_cnt = 0
-            err_cnt = 0
-            if "level" in cols:
-                for lvl, cnt in cur.execute(
-                    f"SELECT UPPER(level), COUNT(*) FROM logs {where_ts} GROUP BY UPPER(level)"
-                ).fetchall():
-                    if lvl == "WARN":
-                        warn_cnt = int(cnt or 0)
-                    elif lvl == "ERROR":
-                        err_cnt = int(cnt or 0)
-            return {
-                "present": True,
-                "readable": True,
-                "recent_1h_processes": proc_cnt,
-                "recent_1h_warns": warn_cnt,
-                "recent_1h_errors": err_cnt,
-            }
+            with contextlib.closing(conn.cursor()) as cur:
+                tables = {
+                    str(r[0])
+                    for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "logs" not in tables:
+                    return {"present": True, "readable": True, "has_logs_table": False}
+                cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(logs)").fetchall()}
+                cutoff_ts = int(time.time()) - 3600
+                where_ts = f"WHERE ts >= {cutoff_ts}" if "ts" in cols else ""
+                proc_cnt = 0
+                if "process_uuid" in cols:
+                    row = cur.execute(
+                        f"SELECT COUNT(DISTINCT process_uuid) FROM logs {where_ts}"
+                    ).fetchone()
+                    proc_cnt = int(row[0] or 0) if row else 0
+                warn_cnt = 0
+                err_cnt = 0
+                if "level" in cols:
+                    for lvl, cnt in cur.execute(
+                        f"SELECT UPPER(level), COUNT(*) FROM logs {where_ts} GROUP BY UPPER(level)"
+                    ).fetchall():
+                        if lvl == "WARN":
+                            warn_cnt = int(cnt or 0)
+                        elif lvl == "ERROR":
+                            err_cnt = int(cnt or 0)
+                return {
+                    "present": True,
+                    "readable": True,
+                    "recent_1h_processes": proc_cnt,
+                    "recent_1h_warns": warn_cnt,
+                    "recent_1h_errors": err_cnt,
+                }
     except Exception:
         return {"present": True, "readable": False}
 

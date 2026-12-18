@@ -9828,7 +9828,10 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                     def close(self) -> None:
                         pass
 
-                with patch("agent_voice_input.workspace_agy._open_agy_ide_db_ro", return_value=_LockedConn()):
+                with patch(
+                    "agent_voice_input.workspace_agy.open_readonly_sqlite",
+                    side_effect=lambda *_a, **_kw: contextlib.nullcontext(_LockedConn()),
+                ):
                     snap_locked = tr_lock.sync_session(
                         SessionMatch(cli="claude", session_id="cur-cli-1", jsonl_path=str(cur_cli), cwd=str(repo)),
                         include_git_info=False,

@@ -17,7 +17,6 @@ from typing import Any, BinaryIO, Mapping
 import urllib.parse
 
 from . import _os_compat
-from . import workspace_ctx
 from .cancel import CancelToken, OperationCancelled
 
 from ._remote_probe import (
@@ -49,12 +48,12 @@ from .workspace_ctx import (
     _decode_vscode_remote_wsl_path,
     _effective_is_wsl,
     _get_sqlite_table_cols,
-    _guard_readonly_sqlite,
     _is_safe_agy_cid,
     _parse_iso_timestamp,
     _resolve_safe_data_dir,
     _resolve_safe_local_dir,
     is_wsl_slow_mount_path,
+    open_readonly_sqlite,
 )
 
 
@@ -635,15 +634,29 @@ def _resolve_safe_agy_data_dir(
     )
 
 
-def _iter_safe_agy_ide_roots(home: Path, *, wsl: bool) -> list[Path]:
-    """Resolve desktop Antigravity roots step-by-step from ``home`` through ``.gemini``."""
-    if not _resolve_safe_data_dir(home, ".gemini", wsl=wsl):
+def _iter_safe_agy_ide_roots(
+    home: Path, *, wsl: bool, error_out: list[str] | None = None
+) -> list[Path]:
+    """Resolve desktop Antigravity roots step-by-step from ``home`` through ``.gemini``.
+
+    Records non-``missing`` root check failures (``'rejected'`` / ``'io_error'``) in ``error_out``
+    so multi-root callers fail closed rather than silently skipping an unreadable sibling root.
+    """
+    gem_st: list[str] = []
+    if not _resolve_safe_data_dir(home, ".gemini", wsl=wsl, status_out=gem_st):
+        st_code = gem_st[0] if gem_st else "rejected"
+        if st_code != "missing" and error_out is not None:
+            error_out.append(st_code)
         return []
     out: list[Path] = []
     seen: set[Path] = set()
     for root_name in ("antigravity", "antigravity-ide"):
-        real_root = _resolve_safe_data_dir(home, ".gemini", root_name, wsl=wsl)
+        root_st: list[str] = []
+        real_root = _resolve_safe_data_dir(home, ".gemini", root_name, wsl=wsl, status_out=root_st)
         if not real_root:
+            st_code = root_st[0] if root_st else "rejected"
+            if st_code != "missing" and error_out is not None:
+                error_out.append(st_code)
             continue
         root_path = Path(real_root)
         if root_path not in seen:
@@ -706,24 +719,6 @@ def _stat_agy_annotation_mtime(root: Path, cid: str, *, wsl: bool = False) -> fl
         return 0.0
     return float(lst.st_mtime) if (not _os_compat.is_reparse_link(lst) and stat.S_ISREG(lst.st_mode)) else 0.0
 
-def _open_agy_ide_db_ro(
-    root: Path,
-    *,
-    wsl: bool,
-    deadline: float | None = None,
-    cancel_token: CancelToken | None = None,
-    raise_on_error: bool = False,
-) -> sqlite3.Connection | None:
-    """Open ``<root>/conversation_summaries.db`` read-only without ``immutable=1`` (WAL-safe)."""
-    return workspace_ctx._open_readonly_sqlite(
-        root / "conversation_summaries.db",
-        wsl=wsl,
-        deadline=deadline,
-        cancel_token=cancel_token,
-        raise_on_error=raise_on_error,
-    )
-
-
 def _is_transient_agy_sqlite_error(exc: BaseException) -> bool:
     """Distinguish transient SQLite lock/busy/IO errors from deterministic corruption or schema errors."""
     if isinstance(exc, (OSError, TimeoutError)):
@@ -772,16 +767,18 @@ def _query_agy_ide_db_title_rows(
         return [], bool(root_st and root_st[0] == "missing")
     root_path = Path(safe_root)
     db_path = root_path / "conversation_summaries.db"
-    if not os.path.lexists(db_path):
+    try:
+        os.lstat(db_path)
+    except (FileNotFoundError, NotADirectoryError):
         return [], True
-    if deadline is None and cancel_token is None:
-        conn = _open_agy_ide_db_ro(root_path, wsl=wsl)
-    else:
-        conn = _open_agy_ide_db_ro(root_path, wsl=wsl, deadline=deadline, cancel_token=cancel_token)
-    if conn is None:
+    except OSError:
         return [], False
     try:
-        with _guard_readonly_sqlite(conn, deadline=deadline, cancel_token=cancel_token) as gconn:
+        with open_readonly_sqlite(
+            db_path, wsl=wsl, deadline=deadline, cancel_token=cancel_token
+        ) as gconn:
+            if gconn is None:
+                return [], False
             cols = _get_agy_db_table_cols(gconn)
             if "conversation_id" not in cols or "title" not in cols:
                 return [], False
@@ -979,7 +976,7 @@ def _scan_agy_ide_db_for_prior(
     db_path = root_path / "conversation_summaries.db"
     try:
         db_lst = os.lstat(db_path)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         _set_status("absent")
         return [], set(), True
     except OSError:
@@ -989,39 +986,23 @@ def _scan_agy_ide_db_for_prior(
         _set_status("permanent_error")
         return [], set(), False
 
-    try:
-        if deadline is None and cancel_token is None:
-            conn = _open_agy_ide_db_ro(root_path, wsl=wsl, raise_on_error=True)
-        else:
-            conn = _open_agy_ide_db_ro(
-                root_path, wsl=wsl, deadline=deadline, cancel_token=cancel_token, raise_on_error=True
-            )
-    except OperationCancelled:
-        _set_status("scan_incomplete")
-        raise
-    except TimeoutError:
-        _set_status(
-            "scan_incomplete"
-            if (deadline is not None and time.monotonic() >= deadline)
-            else "transient_error"
-        )
-        return [], set(), False
-    except (sqlite3.Error, OSError) as exc:
-        _set_status("transient_error" if _is_transient_agy_sqlite_error(exc) else "permanent_error")
-        return [], set(), False
-
-    if conn is None:
-        _set_status(
-            "scan_incomplete"
-            if (deadline is not None and time.monotonic() >= deadline)
-            else "permanent_error"
-        )
-        return [], set(), False
-
     matched_rows: list[tuple[float, str, Path]] = []
     vetoed_cids: set[str] = set()
     try:
-        with _guard_readonly_sqlite(conn, deadline=deadline, cancel_token=cancel_token) as gconn:
+        with open_readonly_sqlite(
+            db_path,
+            wsl=wsl,
+            deadline=deadline,
+            cancel_token=cancel_token,
+            raise_on_error=True,
+        ) as gconn:
+            if gconn is None:
+                _set_status(
+                    "scan_incomplete"
+                    if (deadline is not None and time.monotonic() >= deadline)
+                    else "permanent_error"
+                )
+                return [], set(), False
             cols = _get_agy_db_table_cols(gconn)
             if "conversation_id" not in cols:
                 _set_status("permanent_error")
@@ -1138,7 +1119,12 @@ def resolve_antigravity_ide_session_by_title(
     matched_rows: list[tuple[Path, str, str, Any, bool]] = []
     seen_keys: set[tuple[Path, str]] = set()
 
-    for root_path in _iter_safe_agy_ide_roots(eff_home, wsl=eff_wsl):
+    root_errors: list[str] = []
+    safe_roots = _iter_safe_agy_ide_roots(eff_home, wsl=eff_wsl, error_out=root_errors)
+    if root_errors:
+        _veto("db_error")
+        return None
+    for root_path in safe_roots:
         if cancel_token is not None and cancel_token.is_cancelled():
             raise OperationCancelled(cancel_token.reason or "cancelled")
         if deadline is not None and time.monotonic() >= deadline:
@@ -1482,15 +1468,42 @@ def discover_antigravity_ide_prior_sessions(
         return []
 
     # Zero-overhead fast path: skip all SQLite / scandir work when no AGY IDE root holds a DB or brain/.
+    root_errors: list[str] = []
+    safe_roots = _iter_safe_agy_ide_roots(home, wsl=eff_wsl, error_out=root_errors)
+    has_transient_error = any(err == "io_error" for err in root_errors)
+    has_root_rejected = any(err != "io_error" for err in root_errors)
+    failed_db_roots: set[Path] = set()
     active_roots: list[tuple[Path, bool, bool]] = []
-    for root_path in _iter_safe_agy_ide_roots(home, wsl=eff_wsl):
-        has_db = os.path.lexists(root_path / "conversation_summaries.db")
-        has_brain = os.path.lexists(root_path / "brain")
-        if has_db or has_brain:
+    for root_path in safe_roots:
+        db_probe_failed = False
+        try:
+            os.lstat(root_path / "conversation_summaries.db")
+            has_db = True
+        except (FileNotFoundError, NotADirectoryError):
+            has_db = False
+        except OSError:
+            has_db = False
+            db_probe_failed = True
+            has_transient_error = True
+            failed_db_roots.add(root_path)
+        try:
+            os.lstat(root_path / "brain")
+            has_brain = True
+        except (FileNotFoundError, NotADirectoryError):
+            has_brain = False
+        except OSError:
+            has_brain = False
+            has_transient_error = True
+        if has_db or (has_brain and not db_probe_failed):
             active_roots.append((root_path, has_db, has_brain))
     if not active_roots:
         if status_out is not None:
-            status_out.append("complete")
+            if has_transient_error:
+                status_out.append("transient_error")
+            elif has_root_rejected:
+                status_out.append("scan_incomplete")
+            else:
+                status_out.append("complete")
         return []
 
     excl_low = (exclude_session_id or "").strip().lower()
@@ -1498,12 +1511,10 @@ def discover_antigravity_ide_prior_sessions(
     parsed: list[dict[str, Any]] = []
     seen_cids: set[str] = set()
     budget_cut = False
-    has_transient_error = False
 
     # 1. Antigravity 2.0 standalone desktop: exact single-workspace matches & authoritative per-root DB vetoes
     db_cands: list[tuple[float, str, Path]] = []
     per_root_vetoes: dict[Path, set[str]] = {}
-    failed_db_roots: set[Path] = set()
     for root_path, has_db, _has_brain in active_roots:
         if cancel_token is not None and cancel_token.is_cancelled():
             raise OperationCancelled(cancel_token.reason or "cancelled")
@@ -1677,7 +1688,7 @@ def discover_antigravity_ide_prior_sessions(
     if status_out is not None:
         if has_transient_error:
             status_out.append("transient_error")
-        elif budget_cut:
+        elif budget_cut or has_root_rejected:
             status_out.append("scan_incomplete")
         else:
             status_out.append("complete")
