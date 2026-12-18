@@ -69,17 +69,21 @@ from .control_ipc import (
     DIAG_FILENAME,
     DIAG_MAX_BYTES,
     RECENT_RESULTS_MAXLEN,
+    ControlAuthError,
+    ControlServer,
     DaemonAlreadyRunningError,
     _has_window_fields,
     _is_control_peer_disconnected,
     _parse_optional_seq_id,
     _parse_optional_timeout_sec,
     _recv_control_request_line,
+    _validate_unix_socket_path_length,
     _window_from_mapping,
     acquire_daemon_lock,
     append_diag_record,
     build_daemon_status_response,
     compute_package_build_id,
+    control_endpoint_path,
     describe_daemon_drift,
     format_local_iso_ts,
     generate_utterance_id,
@@ -181,8 +185,6 @@ _OAUTH_KEEPALIVE_CHECK_INTERVAL_SEC: float = 6 * 3600.0
 _OAUTH_KEEPALIVE_TIMEOUT_SEC: float = 15.0
 _CLOSE_JOIN_TIMEOUT_SEC: float = 3.0
 _PLATFORM_CLOSE_RESERVE_SEC: float = 2.5
-_UNIX_SOCK_MAX_BYTES_DARWIN: int = 103
-_UNIX_SOCK_MAX_BYTES_LINUX: int = 107
 _OAUTH_SIG_NEEDS_CONVERGE: object = object()
 
 
@@ -241,21 +243,6 @@ class _UnavailableRefiner(BaseRefiner):
             latency_ms=0,
             used_fallback="asr_draft",
             warning=self.reason,
-        )
-
-
-def _validate_unix_socket_path_length(
-    sock_path: Path | str, *, platform: str | None = None
-) -> None:
-    """Validate AF_UNIX ``sun_path`` encoded byte length before spawning native shims."""
-    eff_plat = sys.platform if platform is None else platform
-    max_bytes = _UNIX_SOCK_MAX_BYTES_DARWIN if eff_plat == "darwin" else _UNIX_SOCK_MAX_BYTES_LINUX
-    actual_bytes = len(os.fsencode(sock_path))
-    if actual_bytes > max_bytes:
-        raise OSError(
-            f"Unix control socket path is too long ({actual_bytes} bytes > {max_bytes}-byte limit "
-            f"for {eff_plat}): {sock_path}; set a shorter AGENT_VOICE_INPUT_RUNTIME_DIR "
-            "(for example /tmp/avi-rt)"
         )
 
 
@@ -666,6 +653,7 @@ class VoiceInputDaemon:
         self._last_main_hud: MainHudState = MainHudState()
         self._initial_silence_toast_seq: int | None = None
         self._origin_win, self.last_result, self._srv_sock = ForegroundWindow(), {}, None
+        self._ctrl_server: ControlServer | None = None
         self._last_visible_result_seq: int = 0
         self.recent_results: deque[dict[str, Any]] = deque(maxlen=RECENT_RESULTS_MAXLEN)
         self._cur_no_paste, self._cur_silent_hud, self._cur_loopback = False, False, False
@@ -732,6 +720,8 @@ class VoiceInputDaemon:
     def pid_path(self) -> Path: return self.runtime_dir / "daemon.pid"
     @property
     def sock_path(self) -> Path: return self.runtime_dir / "control.sock"
+    @property
+    def control_endpoint_path(self) -> Path: return control_endpoint_path(self.runtime_dir)
     @property
     def diag_path(self) -> Path: return self.runtime_dir / DIAG_FILENAME
     @property
@@ -5566,14 +5556,20 @@ class VoiceInputDaemon:
 
     def _handle_control_client(self, conn: socket.socket) -> None:
         handed_off = False
+        authenticated = False
+        ctrl = self._ctrl_server
         try:
-            raw = _recv_control_request_line(
-                conn,
-                max_bytes=CONTROL_REQUEST_MAX_BYTES,
-                timeout_sec=CONTROL_REQUEST_READ_TIMEOUT_SEC,
-            )
-            parsed = json.loads(raw) if raw else {}
-            req = parsed if isinstance(parsed, dict) else {}
+            if ctrl is not None:
+                req = ctrl.read_request(conn)
+            else:
+                raw = _recv_control_request_line(
+                    conn,
+                    max_bytes=CONTROL_REQUEST_MAX_BYTES,
+                    timeout_sec=CONTROL_REQUEST_READ_TIMEOUT_SEC,
+                )
+                parsed = json.loads(raw) if raw else {}
+                req = parsed if isinstance(parsed, dict) else {}
+            authenticated = True
             cmd = str(req.get("cmd") or "status")
             if cmd in ("selftest_wav", "probe_route"):
                 handed_off = self._dispatch_control_async(conn, req, cmd=cmd)
@@ -5582,7 +5578,11 @@ class VoiceInputDaemon:
             else:
                 resp = self.handle_control(req)
                 self._send_control_reply(conn, resp)
+        except ControlAuthError:
+            return
         except Exception as exc:
+            if not authenticated and ctrl is not None and ctrl.is_tcp:
+                return
             self._send_control_reply(conn, {"ok": False, "error": self._redact(exc)})
         finally:
             if not handed_off:
@@ -5624,12 +5624,12 @@ class VoiceInputDaemon:
         if is_main and hup_sig is not None and signal.getsignal(hup_sig) != signal.SIG_IGN:
             prev_hup = signal.signal(hup_sig, _on_sigterm)
         try:
-            _validate_unix_socket_path_length(self.sock_path)
+            ctrl = ControlServer(self.runtime_dir, sock_path=self.sock_path)
+            ctrl.validate_endpoint()
             self.acquire_lock()
             self._startup_general_history_after_lock()
-            self.sock_path.unlink(missing_ok=True)
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._srv_sock = srv
+            ctrl.cleanup_stale()
+            self._ctrl_server = ctrl
             write_daemon_pid_file(self.pid_path)
             if self._stop_evt.is_set() or sig_stop.is_set():
                 return
@@ -5638,7 +5638,8 @@ class VoiceInputDaemon:
             )
             if self._stop_evt.is_set() or sig_stop.is_set():
                 return
-            srv.bind(str(self.sock_path)); os.chmod(self.sock_path, 0o600); srv.listen(8); srv.settimeout(0.3)
+            ctrl.start()
+            self._srv_sock = ctrl.socket
             self._log_info(
                 f"daemon ready pid={os.getpid()} version={__version__} build_id={self.build_id}"
             )
@@ -5652,11 +5653,13 @@ class VoiceInputDaemon:
                     "delivering Stage 1 ASR transcripts directly."
                 )
             while not self._stop_evt.is_set() and not sig_stop.is_set():
-                try: conn, _ = srv.accept()
+                try: conn, _ = ctrl.accept()
                 except socket.timeout:
                     self._maybe_rotate_daemon_log()
                     self._maybe_prune_failed_audio()
                     self._maybe_oauth_keepalive()
+                    continue
+                except (ConnectionAbortedError, ConnectionResetError, InterruptedError):
                     continue
                 except OSError: break
                 self._handle_control_client(conn)
@@ -5699,13 +5702,20 @@ class VoiceInputDaemon:
     def close(self) -> None:
         try:
             close_dl = self._lock_close_deadline()
-            if self._srv_sock is not None:
+            ctrl, self._ctrl_server = self._ctrl_server, None
+            if ctrl is not None:
+                ctrl.close(remove_endpoint=self._owns_runtime_files)
+                self._srv_sock = None
+            elif self._srv_sock is not None:
                 try: self._srv_sock.close()
                 except OSError: pass
                 self._srv_sock = None
             if self._owns_runtime_files:
-                self.sock_path.unlink(missing_ok=True)
-                self.pid_path.unlink(missing_ok=True)
+                for rt_file in (self.control_endpoint_path, self.pid_path):
+                    try:
+                        rt_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             bg_threads = self._initiate_shutdown()
             non_platform_dl = max(time.monotonic(), close_dl - _PLATFORM_CLOSE_RESERVE_SEC)
             join_deadline = min(time.monotonic() + _CLOSE_JOIN_TIMEOUT_SEC, non_platform_dl)

@@ -10291,9 +10291,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 finally:
                     rpc_finished.set()
 
-            from agent_voice_input import platform_common as pc_mod
+            from agent_voice_input import _shim_transport as st_mod
 
-            real_select = pc_mod.select.select
+            real_select = st_mod.select.select
 
             def _spy_select(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
                 res = real_select(rlist, wlist, xlist, timeout)
@@ -10301,7 +10301,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     flood_backpressured.set()
                 return res
 
-            with mock.patch.object(pc_mod.select, "select", side_effect=_spy_select):
+            with mock.patch.object(st_mod.select, "select", side_effect=_spy_select):
                 flood_t = threading.Thread(target=_flood_rpc, daemon=True)
                 flood_t.start()
                 self.assertTrue(

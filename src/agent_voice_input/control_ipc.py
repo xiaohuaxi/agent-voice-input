@@ -1,12 +1,14 @@
-"""Local IPC (control.sock), daemon lock/PID management, log rotation, and local diagnostic log I/O."""
+"""Local IPC (POSIX control.sock / Windows loopback TCP control.json), daemon lock/PID, log rotation, and diag I/O."""
 from __future__ import annotations
 
 import errno
 import hashlib
+import hmac
 import json
 import math
 import os
 from pathlib import Path
+import secrets
 import select
 import socket
 import stat
@@ -44,7 +46,12 @@ DEFAULT_DAEMON_LOG_MAX_BYTES: int = 2 * 1024 * 1024
 CONTROL_RESPONSE_MAX_BYTES: int = 1_048_576
 CONTROL_REQUEST_MAX_BYTES: int = 256 * 1024
 CONTROL_REQUEST_READ_TIMEOUT_SEC: float = 2.0
+CONTROL_AUTH_TIMEOUT_SEC: float = 0.3
 CONTROL_MAX_TIMEOUT_SEC: float = 86_400.0
+CONTROL_ENDPOINT_FILENAME: str = "control.json"
+_CONTROL_ENDPOINT_MAX_BYTES: int = 4096
+_UNIX_SOCK_MAX_BYTES_DARWIN: int = 103
+_UNIX_SOCK_MAX_BYTES_LINUX: int = 107
 _BRIDGE_ASSET_NAMES: tuple[str, ...] = ("win_shim.ps1",)
 _BRIDGE_ASSET_GLOBS: tuple[tuple[str, str], ...] = (
     ("mac_shim", "*.swift"),
@@ -78,7 +85,39 @@ class DaemonAlreadyRunningError(RuntimeError):
 
 
 class _MalformedControlResponseError(ValueError):
-    """Raised when control.sock returns EOF, malformed JSON, or an incomplete status payload."""
+    """Raised when control IPC returns EOF, malformed JSON, or an incomplete status payload."""
+
+
+class ControlAuthError(PermissionError):
+    """Raised when a Windows loopback TCP control request fails authentication (never embeds tokens)."""
+
+    def __init__(self) -> None:
+        super().__init__("unauthorized control request")
+
+
+def control_endpoint_path(runtime_dir: Path) -> Path:
+    """Return ``control.json`` on Windows or ``control.sock`` on POSIX."""
+    return runtime_dir / (CONTROL_ENDPOINT_FILENAME if _os_compat.is_windows() else "control.sock")
+
+
+def has_control_endpoint(runtime_dir: Path) -> bool:
+    """Return True when the platform-native daemon control endpoint file exists."""
+    return control_endpoint_path(runtime_dir).exists()
+
+
+def _validate_unix_socket_path_length(
+    sock_path: Path | str, *, platform: str | None = None
+) -> None:
+    """Validate AF_UNIX ``sun_path`` encoded byte length before spawning native shims."""
+    eff_plat = sys.platform if platform is None else platform
+    max_bytes = _UNIX_SOCK_MAX_BYTES_DARWIN if eff_plat == "darwin" else _UNIX_SOCK_MAX_BYTES_LINUX
+    actual_bytes = len(os.fsencode(sock_path))
+    if actual_bytes > max_bytes:
+        raise OSError(
+            f"Unix control socket path is too long ({actual_bytes} bytes > {max_bytes}-byte limit "
+            f"for {eff_plat}): {sock_path}; set a shorter AGENT_VOICE_INPUT_RUNTIME_DIR "
+            "(for example /tmp/avi-rt)"
+        )
 
 
 def rotate_daemon_log_if_needed(
@@ -179,7 +218,7 @@ def rotate_daemon_log_if_needed(
         try:
             new_fd = os.open(str(tmp_path), flags, 0o600)
             tmp_exists = True
-            os.fchmod(new_fd, 0o600)
+            _os_compat.fchmod_private(new_fd, 0o600)
 
             os.replace(log_path, backup_path)
             try:
@@ -247,7 +286,7 @@ def append_diag_record(
                 0o600,
             )
             with os.fdopen(afd, "wb") as af:
-                os.fchmod(af.fileno(), 0o600)
+                _os_compat.fchmod_private(af.fileno(), 0o600)
                 af.write(line_bytes)
                 af.flush()
             st = os.lstat(diag_path)
@@ -448,16 +487,28 @@ def _parse_optional_timeout_sec(raw: Any) -> float | None:
 def _is_control_peer_disconnected(conn: socket.socket | None) -> bool:
     if conn is None:
         return False
-    kqueue_factory = getattr(select, "kqueue", None)
-    kevent_factory = getattr(select, "kevent", None)
-    use_kqueue = callable(kqueue_factory) and callable(kevent_factory)
-    poll_factory = None if use_kqueue else getattr(select, "poll", None)
-    if not use_kqueue and not callable(poll_factory):
-        return False
     try:
         fd = conn.fileno()
         if fd < 0:
             return True
+        unix_family = getattr(socket, "AF_UNIX", -1)
+        if getattr(conn, "family", unix_family) in (socket.AF_INET, socket.AF_INET6):
+            # Private Windows loopback-TCP control contract: only self-controlled local clients
+            # connect here, strictly one request -> one response without calling SHUT_WR before
+            # reading the reply. A readable socket whose MSG_PEEK returns b"" (or raises) means
+            # the peer has disconnected.
+            rlist, _, xlist = select.select([conn], [], [conn], 0.0)
+            if xlist:
+                return True
+            if not rlist:
+                return False
+            return conn.recv(1, socket.MSG_PEEK) == b""
+        kqueue_factory = getattr(select, "kqueue", None)
+        kevent_factory = getattr(select, "kevent", None)
+        use_kqueue = callable(kqueue_factory) and callable(kevent_factory)
+        poll_factory = None if use_kqueue else getattr(select, "poll", None)
+        if not use_kqueue and not callable(poll_factory):
+            return False
         if use_kqueue:
             # BSD/macOS poll() sets POLLHUP on peer SHUT_WR; KQ_FILTER_WRITE
             # only raises KQ_EV_EOF once the peer closes its read side too.
@@ -472,6 +523,7 @@ def _is_control_peer_disconnected(conn: socket.socket | None) -> bool:
                 return any(bool(r.flags & eof_mask) for r in kq.control([ev], 1, 0))
             finally:
                 kq.close()
+        assert callable(poll_factory)
         hangup_mask = (
             getattr(select, "POLLHUP", 0)
             | getattr(select, "POLLERR", 0)
@@ -911,21 +963,234 @@ def _exchange_control_socket(
     return buf
 
 
+class ControlServer:
+    """Local daemon control listener (POSIX ``AF_UNIX`` ``control.sock``; Windows loopback TCP ``control.json``)."""
+
+    def __init__(
+        self,
+        runtime_dir: Path,
+        *,
+        sock_path: Path | None = None,
+        use_tcp: bool | None = None,
+    ) -> None:
+        self.runtime_dir = Path(runtime_dir)
+        self._use_tcp = _os_compat.is_windows() if use_tcp is None else bool(use_tcp)
+        self.sock_path = sock_path if sock_path is not None else (self.runtime_dir / "control.sock")
+        self.endpoint_path = (
+            self.runtime_dir / CONTROL_ENDPOINT_FILENAME if self._use_tcp else self.sock_path
+        )
+        self._sock: socket.socket | None = None
+        self._token: str = ""
+        self.port: int = 0
+
+    @property
+    def is_tcp(self) -> bool:
+        return self._use_tcp
+
+    @property
+    def socket(self) -> socket.socket | None:
+        return self._sock
+
+    def validate_endpoint(self) -> None:
+        if not self._use_tcp:
+            _validate_unix_socket_path_length(self.sock_path)
+
+    def cleanup_stale(self) -> None:
+        try:
+            self.endpoint_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def start(self) -> None:
+        if self._use_tcp:
+            ensure_secure_dir(self.runtime_dir)
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if excl is not None:
+                    srv.setsockopt(socket.SOL_SOCKET, excl, 1)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(8)
+                srv.settimeout(0.3)
+                port = int(srv.getsockname()[1])
+                token = secrets.token_hex(32)
+                ep_payload = json.dumps(
+                    {"port": port, "token": token, "pid": os.getpid()},
+                    separators=(",", ":"),
+                ) + "\n"
+                _zerokit_atomic_io.atomic_write_text(self.endpoint_path, ep_payload, mode=0o600)
+                _os_compat.chmod_private(self.endpoint_path, 0o600)
+            except BaseException:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                self.cleanup_stale()
+                raise
+            self._sock = srv
+            self._token = token
+            self.port = port
+            return
+
+        self.cleanup_stale()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(self.sock_path))
+            os.chmod(self.sock_path, 0o600)
+            srv.listen(8)
+            srv.settimeout(0.3)
+        except BaseException:
+            try:
+                srv.close()
+            except OSError:
+                pass
+            raise
+        self._sock = srv
+
+    def accept(self) -> tuple[socket.socket, Any]:
+        srv = self._sock
+        if srv is None:
+            raise OSError("control server is not started")
+        timeout = srv.gettimeout()
+        deadline = (time.monotonic() + timeout) if (timeout is not None and timeout > 0) else None
+        while True:
+            try:
+                conn, addr = srv.accept()
+                break
+            except (ConnectionAbortedError, ConnectionResetError, InterruptedError):
+                if self._sock is None:
+                    raise OSError("control server closed") from None
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise socket.timeout("timed out after transient accept error") from None
+                continue
+        if self._use_tcp:
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        return conn, addr
+
+    def read_request(self, conn: socket.socket) -> dict[str, Any]:
+        if not self._use_tcp:
+            raw = _recv_control_request_line(
+                conn,
+                max_bytes=CONTROL_REQUEST_MAX_BYTES,
+                timeout_sec=CONTROL_REQUEST_READ_TIMEOUT_SEC,
+            )
+            parsed = json.loads(raw) if raw else {}
+            return parsed if isinstance(parsed, dict) else {}
+
+        raw = _recv_control_request_line(
+            conn,
+            max_bytes=CONTROL_REQUEST_MAX_BYTES,
+            timeout_sec=CONTROL_AUTH_TIMEOUT_SEC,
+        )
+        if not raw:
+            raise ControlAuthError()
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            raise ControlAuthError() from None
+        if not isinstance(parsed, dict):
+            raise ControlAuthError()
+        raw_token = parsed.get("auth_token")
+        if (
+            not isinstance(raw_token, str)
+            or not raw_token.isascii()
+            or not hmac.compare_digest(raw_token, self._token)
+        ):
+            raise ControlAuthError()
+        return {k: v for k, v in parsed.items() if k != "auth_token"}
+
+    def close(self, *, remove_endpoint: bool = True) -> None:
+        srv, self._sock = self._sock, None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        if remove_endpoint:
+            self.cleanup_stale()
+
+
+def _read_control_endpoint(runtime_dir: Path) -> tuple[int, str, int]:
+    """Read and validate Windows ``control.json`` (rejecting links, foreign owners, bad payloads, and dead PIDs)."""
+    ep_path = runtime_dir / CONTROL_ENDPOINT_FILENAME
+    try:
+        _os_compat.verify_private_dir(runtime_dir, tighten=False)
+    except FileNotFoundError:
+        raise RuntimeError(f"daemon control endpoint not found at {ep_path}") from None
+    except OSError as exc:
+        raise RuntimeError(f"unsafe daemon runtime directory {runtime_dir}: {exc}") from None
+    try:
+        st = os.lstat(ep_path)
+    except FileNotFoundError:
+        raise RuntimeError(f"daemon control endpoint not found at {ep_path}") from None
+    except OSError as exc:
+        raise RuntimeError(f"cannot inspect daemon control endpoint {ep_path}: {exc}") from None
+    if _os_compat.is_reparse_link(st) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"unsafe daemon control endpoint at {ep_path}")
+    if not _os_compat.is_owned_by_current_user(st, path=ep_path):
+        raise RuntimeError(f"unsafe daemon control endpoint owner at {ep_path}")
+    if st.st_size <= 0 or st.st_size > _CONTROL_ENDPOINT_MAX_BYTES:
+        raise RuntimeError(f"invalid daemon control endpoint size at {ep_path}")
+    try:
+        data = json.loads(ep_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"malformed daemon control endpoint at {ep_path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"malformed daemon control endpoint at {ep_path}")
+    port = data.get("port")
+    token = data.get("token")
+    pid = data.get("pid")
+    if (
+        isinstance(port, bool)
+        or not isinstance(port, int)
+        or not (1 <= port <= 65535)
+        or not isinstance(token, str)
+        or not token
+        or not token.isascii()
+        or isinstance(pid, bool)
+        or not isinstance(pid, int)
+        or pid <= 0
+    ):
+        raise RuntimeError(f"invalid daemon control endpoint fields at {ep_path}")
+    if not _os_compat.pid_is_alive(pid, treat_perm_as_alive=True):
+        raise ConnectionRefusedError(f"stale daemon control endpoint (pid={pid} is not running)")
+    return port, token, pid
+
+
 def send_control_command(
     runtime_dir: Path, payload: Mapping[str, Any], timeout_sec: float = 8.0
 ) -> dict[str, Any]:
-    sock_path = runtime_dir / "control.sock"
-    if not sock_path.exists():
-        raise RuntimeError(f"daemon socket not found at {sock_path}")
     eff_timeout = max(0.001, float(timeout_sec))
     deadline = deadline_after(eff_timeout)
     req_payload = dict(payload)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    if _os_compat.is_windows():
+        port, token, _pid = _read_control_endpoint(runtime_dir)
+        req_payload["auth_token"] = token
+        sock_ctx = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        target_addr: Any = ("127.0.0.1", port)
+        is_tcp = True
+    else:
+        sock_path = runtime_dir / "control.sock"
+        if not sock_path.exists():
+            raise RuntimeError(f"daemon socket not found at {sock_path}")
+        sock_ctx = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        target_addr = str(sock_path)
+        is_tcp = False
+
+    with sock_ctx as s:
+        if is_tcp:
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         rem_conn = deadline - time.monotonic()
         if rem_conn <= 0.0:
             raise TimeoutError("control IPC deadline exceeded")
         s.settimeout(rem_conn)
-        s.connect(str(sock_path))
+        s.connect(target_addr)
         if (
             str(req_payload.get("cmd") or "") == "selftest_wav"
             and "timeout_sec" not in req_payload
@@ -968,7 +1233,7 @@ def probe_daemon_status(
         )
     except Exception as exc:
         lock_held, holder_pid = _inspect_daemon_lock_holder(runtime_dir)
-        sock_exists = (runtime_dir / "control.sock").exists()
+        sock_exists = has_control_endpoint(runtime_dir)
         is_timeout = isinstance(exc, (TimeoutError, socket.timeout))
         is_backlog_busy = isinstance(exc, OSError) and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
         is_malformed = (

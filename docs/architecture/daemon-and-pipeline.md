@@ -5,9 +5,10 @@ Execution model for `daemon.py`, `daemon_pipeline.py`, `deferred_paste.py`, `aud
 ## 1. Daemon Lifecycle, State Machine & Control IPC
 
 ### Single-Instance Lock & Runtime Files (`control_ipc.py`)
-- `acquire_daemon_lock()` opens `<runtime_dir>/daemon.lock` (`0600`, `O_NOFOLLOW | O_CLOEXEC`), acquires non-blocking `fcntl.flock(LOCK_EX | LOCK_NB)`, and writes PID (`daemon.pid` also written `0600`).
+- `acquire_daemon_lock()` opens `<runtime_dir>/daemon.lock` (`0600`, `O_NOFOLLOW | O_CLOEXEC`), acquires a non-blocking exclusive lock via `_vendor.py_zerokit.file_lock`, and writes PID (`daemon.pid` also written `0600`).
 - `release_daemon_lock()` truncates, unlocks, and closes the fd **without unlinking** `daemon.lock` to prevent inode-replacement races across overlapping restarts.
-- `_validate_unix_socket_path_length()` checks `control.sock` `AF_UNIX` `sun_path` byte length (`103` bytes on macOS, `107` on Linux) before spawning native shims.
+- `ControlServer` binds POSIX `AF_UNIX` `control.sock` (after `_validate_unix_socket_path_length()`: `103` bytes on macOS, `107` on Linux) or Windows loopback TCP `127.0.0.1:0` (`SO_EXCLUSIVEADDRUSE`, never `SO_REUSEADDR`) with a per-launch 64-hex token atomically written to `<runtime_dir>/control.json` (`{"port","token","pid"}`, protected private NTFS DACL). Transient per-connection `accept()` errors (`ConnectionResetError`, `ConnectionAbortedError`, `InterruptedError`) are ignored without terminating the daemon loop.
+- `_read_control_endpoint()` (Windows client read-only path) verifies `runtime_dir` via `verify_private_dir(..., tighten=False)`, checks `control.json` non-reparse/regular-file/owner-SID/size/JSON fields, and probes PID liveness before connecting.
 
 ### State Machine (`VoiceInputDaemon`)
 ```text
@@ -22,19 +23,22 @@ self.state (derived deterministically in _recompute_state_locked):
   idle        otherwise (clears _batch_unpasted_clips when _pipeline_tasks empty)
 ```
 
-### Control IPC (`control.sock`: newline JSON, 256 KB req / 1 MB resp)
+### Control IPC (`control.sock` / Windows `control.json`: newline JSON, 256 KB req / 1 MB resp)
 | Command | Concurrency & Contract |
 | --- | --- |
 | `status` | Lock-snapshot read; optional `history=N` merges `recent_results` (maxlen 20) + `diag.jsonl`. |
-| `toggle` / `rec_start` / `rec_stop` | FIFO on `avi-capture-lane`; `_entry.py` fast path skips heavy imports (`FAST_IPC_TIMEOUTS`: `toggle=20s`). |
+| `toggle` / `rec_start` / `rec_stop` | FIFO on `avi-capture-lane`; `_entry.py` fast path skips heavy imports on POSIX (`FAST_IPC_TIMEOUTS`: `toggle=20s`; Windows falls back to standard CLI). |
 | `cancel` | Optional `seq_id`, `only_inflight`; zero-I/O startup fast-cancel or capture-lane FIFO (`cancel=8s`). |
 | `selftest_wav` | Non-blocking `_selftest_lock` (`selftest_wav busy` on overlap); runs isolated pipeline. |
 | `probe_route` | Bounded by `_probe_sem = BoundedSemaphore(4)` over read-only isolated tracker view. |
 | `shutdown` | Optional `expected_pid` check (`pid_mismatch` guard) -> `_initiate_shutdown()`. |
 
+- **Windows Loopback Auth & Disconnect Detection**:
+  - Every Windows TCP control request carries `auth_token` (ASCII, constant-time `hmac.compare_digest` checked within `CONTROL_AUTH_TIMEOUT_SEC = 0.3s` and stripped before dispatch). Unauthorized, malformed, or slow-drip connections close silently with zero reply and fixed `ControlAuthError` text (never leaking tokens).
+  - Peer disconnect detection for long-running requests (`selftest_wav`) uses `kqueue`/`poll` on POSIX and `select` + `recv(1, MSG_PEEK) == b""` on private Windows loopback TCP (strict one-request/one-response client contract without client `SHUT_WR` before reply).
 - **Liveness vs Hang (`probe_daemon_status`)**:
-  - `stopped`: `daemon.lock` free and `control.sock` absent or connection refused.
-  - `unresponsive`: `daemon.lock` held, socket timeout, backlog `EAGAIN`, or malformed reply while socket exists.
+  - `stopped`: `daemon.lock` free and control endpoint (`control.sock` / `control.json`) absent, stale-PID, or connection refused.
+  - `unresponsive`: `daemon.lock` held, socket timeout, backlog `EAGAIN`, or malformed reply while endpoint exists.
 - **Code & Config Drift**:
   - `compute_package_build_id()` hashes package `*.py`, `win_shim.ps1`, `win_shim/*.cs`, and `mac_shim/*.swift` (12-char SHA-256).
   - `describe_daemon_drift()` compares running `version`/`build_id`/`config_sig`/`config_path` against disk.

@@ -1592,7 +1592,12 @@ def _cmd_stop(
     term_timeout_sec: float = DAEMON_STOP_TERM_TIMEOUT_SEC,
 ) -> int:
     from .config import get_runtime_dir
-    from .control_ipc import _inspect_daemon_lock_holder, send_control_command
+    from .control_ipc import (
+        _inspect_daemon_lock_holder,
+        control_endpoint_path,
+        has_control_endpoint,
+        send_control_command,
+    )
 
     rt_dir = get_runtime_dir(env, create=False)
     pid_file = rt_dir / "daemon.pid"
@@ -1626,7 +1631,7 @@ def _cmd_stop(
             ipc_target_pid = exp_pid
         else:
             pid = 0
-            if (rt_dir / "control.sock").exists():
+            if has_control_endpoint(rt_dir):
                 ipc_target_pid = exp_pid
     else:
         # Resolves unique lock-holder PID from daemon.lock first, falling back to daemon.pid.
@@ -1702,7 +1707,7 @@ def _cmd_stop(
                 cur_liveness = _probe_pid_liveness(cur_pid)
                 init_liveness = _probe_pid_liveness(pid)
                 if init_liveness != "perm" and cur_liveness != "perm":
-                    for stale in (pid_file, rt_dir / "control.sock"):
+                    for stale in (pid_file, control_endpoint_path(rt_dir)):
                         try:
                             stale.unlink(missing_ok=True)
                         except OSError:

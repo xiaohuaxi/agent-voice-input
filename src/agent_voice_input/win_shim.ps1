@@ -4,11 +4,24 @@ param(
     [Alias("AllowedTerminals")][string]$AllowedTerminalsCsv = "",
     [string]$CacheDir = "",
     [int]$HoldCancelMs = 800, [int]$HoldHintMs = 250,
+    [ValidateSet("stdio", "tcp")][string]$Transport = "stdio",
+    [int]$Port = 0,
     [switch]$RealClipboard
 )
 $ErrorActionPreference = "Stop"
 [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-function Write-JsonLine($obj) { try { [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 5)); [Console]::Out.Flush() } catch { } }
+$script:UseTcpTransport = $false
+function Write-JsonLine($obj) {
+    try {
+        $json = ($obj | ConvertTo-Json -Compress -Depth 5)
+        if ($script:UseTcpTransport) {
+            [VoiceWinShim]::WriteTransportLine($json)
+        } else {
+            [Console]::Out.WriteLine($json)
+            [Console]::Out.Flush()
+        }
+    } catch { }
+}
 function Write-InitFailureAndExit($errObj) {
     $msg = if ($null -ne $errObj -and $null -ne $errObj.Exception) { [string]$errObj.Exception.Message } else { [string]$errObj }
     if ($Mode -eq "bridge" -or $Mode -eq "probe" -or $Mode -eq "key-test") {
@@ -17,6 +30,14 @@ function Write-InitFailureAndExit($errObj) {
         [Console]::Error.WriteLine("win_shim init failed: " + $msg)
     }
     exit 1
+}
+if ($Transport -eq "tcp") {
+    if ($Mode -ne "bridge") {
+        Write-InitFailureAndExit ("-Transport tcp requires -Mode bridge (got " + $Mode + ")")
+    }
+    if ($Port -lt 1 -or $Port -gt 65535) {
+        Write-InitFailureAndExit ("-Port must be between 1 and 65535 when -Transport tcp (got " + $Port + ")")
+    }
 }
 try {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -373,8 +394,15 @@ try {
         }
         exit 0
     }
-    [VoiceWinShim]::StartHook($targetVk, $isPtt, $TapMaxMs, $DebounceMs, $false, 0, $HoldCancelMs, $HoldHintMs)
-    [VoiceWinShim]::StartStdinReader()
+    if ($Transport -eq "tcp") {
+        [VoiceWinShim]::ConnectTcpTransport($Port)
+        $script:UseTcpTransport = $true
+        [VoiceWinShim]::StartHook($targetVk, $isPtt, $TapMaxMs, $DebounceMs, $false, 0, $HoldCancelMs, $HoldHintMs)
+        [VoiceWinShim]::StartTcpTransportReaders()
+    } else {
+        [VoiceWinShim]::StartHook($targetVk, $isPtt, $TapMaxMs, $DebounceMs, $false, 0, $HoldCancelMs, $HoldHintMs)
+        [VoiceWinShim]::StartStdinReader()
+    }
     Write-JsonLine @{ event = "ready"; target_vk = ("0x{0:X2}" -f $targetVk); mode = $TriggerMode; wave_in_devs = [VoiceWinShim]::waveInGetNumDevs(); ui_culture = [VoiceWinShim]::GetHostUiCulture() }
     $bridgeReady = $true
     function Complete-PendingRecStart {

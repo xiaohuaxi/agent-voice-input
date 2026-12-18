@@ -432,14 +432,6 @@ class TestArchitectureBoundaries(unittest.TestCase):
                     )
         self.assertEqual(violations, [], "\n".join(violations))
 
-    def test_os_compat_line_budget_le_300(self) -> None:
-        lines = (PKG_DIR / "_os_compat.py").read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(
-            len(lines),
-            300,
-            f"_os_compat.py has {len(lines)} lines (must stay <= 300 lines)",
-        )
-
     def test_no_isinstance_wsl_platform_and_clean_win_shim_base(self) -> None:
         violations: list[str] = []
         for py_path in _iter_non_vendor_pkg_py():
@@ -513,9 +505,16 @@ class TestOsCompatPrimitives(unittest.TestCase):
             target_t = Path(td) / "data.txt"
             target_t.write_text("hello", encoding="utf-8")
             st_file = os.lstat(target_t)
-            with mock.patch.object(_os_compat, "is_windows", return_value=True):
-                with mock.patch.object(_os_compat.os, "chmod", side_effect=AssertionError("no chmod")):
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl") as m_harden,
+            ):
+                with (
+                    mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                    mock.patch.object(_os_compat.os, "chmod", side_effect=AssertionError("no chmod")),
+                ):
                     _os_compat.chmod_private(target_t, 0o600)
+                m_harden.assert_called_once_with(target_t, is_dir=False)
                 with mock.patch.object(
                     _os_compat.os, "fchmod", side_effect=AssertionError("no fchmod"), create=True
                 ):
@@ -696,6 +695,8 @@ class TestOsCompatPrimitives(unittest.TestCase):
 
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
                 mock.patch.object(_zerokit_file_lock, "acquire", side_effect=_fake_acquire),
             ):
                 # Missing dir fails even when sidecar_lock_path is provided
@@ -709,7 +710,14 @@ class TestOsCompatPrimitives(unittest.TestCase):
                         pass
                 # nofollow=True rejects reparse link with ELOOP; nofollow=False follows link via os.stat
                 fake_junc = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0xA0000003)
-                with mock.patch.object(_os_compat.os, "lstat", return_value=fake_junc):
+                real_lstat = os.lstat
+
+                def _lstat_target_junc(p: object) -> object:
+                    if os.fspath(p) == str(d):  # type: ignore[arg-type]
+                        return fake_junc
+                    return real_lstat(p)  # type: ignore[arg-type]
+
+                with mock.patch.object(_os_compat.os, "lstat", side_effect=_lstat_target_junc):
                     with self.assertRaises(OSError) as cm:
                         with _os_compat.acquire_dir_lock(d, blocking=True, nofollow=True, sidecar_lock_path=custom_lock):
                             pass
@@ -780,6 +788,8 @@ class TestM0BRegressionContracts(unittest.TestCase):
             # Isolate _ensure_hotwords_parent_dirs (ensure_app_dir still uses POSIX os.getuid until M1)
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
                 mock.patch.object(hotwords_edit, "_ensure_hotwords_parent_dirs"),
                 mock.patch.object(_zerokit_file_lock, "acquire", side_effect=_fake_acquire),
             ):

@@ -246,6 +246,11 @@ def _exchange_control_socket(sock, wire, deadline, max_bytes=_CONTROL_RESPONSE_M
 
 def _try_fast_control_command(argv, env=None):
     """Attempt direct ``control.sock`` IPC for pure ``toggle``/``cancel``; returns ``None`` to fall back."""
+    import os
+
+    if os.name == "nt":
+        # Windows hotkeys are handled by the resident win_shim process; skip Unix fast path.
+        return None
     args = list(sys.argv[1:] if argv is None else argv)
     parsed = _parse_fast_control_args(args)
     if parsed is None:
@@ -253,7 +258,6 @@ def _try_fast_control_command(argv, env=None):
     cmd, payload = parsed
 
     import json
-    import os
     import socket
     import time
 

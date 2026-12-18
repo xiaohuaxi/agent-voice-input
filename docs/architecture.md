@@ -6,7 +6,7 @@ Read the matching subsystem doc in `docs/architecture/` before modifying code.
 ## End-to-End Pipeline & Dataflow
 
 ```text
-Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
+Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_start | rec_stop | cancel)
        |
        v
 [Capture Lane: single-owner `avi-capture-lane` thread (`daemon.py`)]
@@ -45,7 +45,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `daemon.py` | `VoiceInputDaemon`: capture lane, 2-worker pipeline, commit gate, HUD diff, shutdown. |
 | `daemon_pipeline.py` | `run_pipeline_once`, Stage 1/2 wiring, chunked ASR, `_OriginWindowProbe`, selftest/probe. |
 | `cancel.py` | `CancelToken` (`ACTIVE -> CANCELLED \| COMMITTED`), `OperationCancelled`, deadlines. |
-| `control_ipc.py` | `control.sock` IPC, `daemon.lock`/`daemon.pid`, `build_id`/`config_sig` drift, `diag.jsonl`. |
+| `control_ipc.py` | Local control IPC (POSIX `AF_UNIX` `control.sock`; Windows `127.0.0.1:0` loopback TCP + 64-hex token in `control.json`), `daemon.lock`/`daemon.pid`, `build_id`/`config_sig` drift, `diag.jsonl`. |
 | `audio_proc.py` | 16k WAV decode, silence/noise gates, VAD trim, pause chunking, `failed/`, `[archive]`. |
 | `ffmpeg_recorder.py` | `FfmpegWavRecorder`, stall watchdog, `InitialSilenceMonitor`, startup error taxonomy. |
 | `hud.py` | HUD layers (`control`/`main`/`toast`), bilingual copy, pure `derive_main_hud` diffing. |
@@ -56,7 +56,8 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | Module / Asset | Responsibility |
 | --- | --- |
 | `platform_common.py` | `ForegroundWindow`, `PasteOutcome`, `PasteHoldDeadlineTracker`, `JsonlShimMixin`, `_ShimWriter`, `silence_peak_threshold`. |
-| `_os_compat.py` | Layer-4 narrow cross-platform OS primitives (reparse/symlink checks, private permissions, PID liveness, directory mutex). |
+| `_shim_transport.py` | Unified non-blocking 3-state frame writer (`write_nonblocking_frame`) and single-owner authenticated reverse-TCP shim transport (`ReverseTcpShimTransport`, `spawn_reverse_tcp_shim_transport`). |
+| `_os_compat.py` | Layer-4 narrow cross-platform OS primitives (reparse/symlink checks, POSIX private permissions & Windows NTFS protected SDDL DACL / owner-SID verification, PID liveness, directory mutex). |
 | `platform_macos.py` | macOS adapter: `swiftc` compile/cache, AVFoundation capture, Ghostty/tmux/Cmd+V, TCC. |
 | `mac_shim/*.swift` | Swift helper (`BridgeMain`, `HotkeyEngine`, `WindowProbe`, `ClipboardGuard`, `AudioMonitor`, `HudPanel`, `HudLayout`, `SelfCheck`). |
 | `platform_win_shim.py` | Shared `win_shim` JSONL RPC base (`WinShimPlatformBase`): WASAPI capture generation tracking, HUD/beep dispatch, clipboard protection, `SendInput` paste choreography, anti-cross-talk foreground rechecks. |
@@ -107,7 +108,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `hotwords_budget.py` | Provider Stage 1/2 item/char quota projection and prompt hint formatting. |
 | `hotwords_edit.py` | Directory-locked atomic editor and CAS replacement for hotword/suppress files. |
 | `config.py`, `config_toml.py` | `config.toml` loader (vendored `py_zerokit.toml` / `tomli`), `CREDENTIAL_ENV_ORDER`, `redact_secrets`. |
-| `_entry.py`, `__init__.py` | Pre-import Python 3.10+ guard, fast `control.sock` IPC (`toggle`/`cancel`), timeout constants. |
+| `_entry.py`, `__init__.py` | Pre-import Python 3.10+ guard, POSIX-only fast `control.sock` IPC (`toggle`/`cancel`; Windows falls back to standard CLI), timeout constants. |
 | `cli.py`, `cli_common.py` | Top-level CLI parser/dispatch and shared formatting/path/credential helpers. |
 | `cli_{run,setup,auth,doctor,ping,hotwords}.py` | Subcommands (`start`/`stop`/`restart`/`once`/`retry`, `init`/`integrate`/`hotkey`, `auth login\|status\|logout`, `doctor`, `ping`, `hotwords`). |
 
@@ -134,14 +135,14 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
     - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning; falls back to `.m4a` / `.wav` if `ffmpeg` or MP3 encoding fails).
     - `transcripts/YYYY-MM.jsonl` (strict 16-field transcript schema only; details in `docs/architecture/daemon-and-pipeline.md` §5).
   - Opt-in `[refiner.general_history]` (`enabled=false`, `persist="always" | "on_exit" | "off"`, default `"always"`): `general/history.json` (`0700`/`0600`, Schema v1 JSON, receiver SHA-256 fingerprint & `scope` isolated, `8 MiB` cap, no TTL, whole-entry `redact_secrets` gate across all modes; details in `docs/architecture/daemon-and-pipeline.md` §5 and `docs/architecture/refiner-and-caching.md` §1.1).
-- **Runtime dir** (`get_runtime_dir()` / `AGENT_VOICE_INPUT_RUNTIME_DIR`, `0700`):
-  - `daemon.lock`, `daemon.pid`, `control.sock`, `daemon.log` (+ `.1`), `diag.jsonl` (<=10 MB).
+- **Runtime dir** (`get_runtime_dir()` / `AGENT_VOICE_INPUT_RUNTIME_DIR`, `0700` on POSIX / protected private NTFS DACL on Windows):
+  - `daemon.lock`, `daemon.pid`, `control.sock` (POSIX) or `control.json` (Windows loopback TCP endpoint), `daemon.log` (+ `.1`), `diag.jsonl` (<=10 MB).
   - `failed/*.wav` (`0600`, 24h TTL, max 10) for recoverable post-capture errors and in-pipeline cancels.
 
 ### Concurrency, Config & Hard Redlines
 - **Single-owner concurrency**:
   - `avi-capture-lane` owns capture state transitions.
-  - `_ShimWriter` owns native shim stdin writes and close.
+  - `_ShimWriter` owns native shim writes and close (POSIX stdio pipe or `ReverseTcpShimTransport` loopback TCP + `proc.stdin` parent-death fuse).
   - macOS `PasteboardGuard` writes/restores strictly on `DispatchQueue.main`.
 - **Atomic writes**: Persistent state, configs, hotwords, caches, and `failed/` WAVs write a same-dir `0600` temp file then atomically `os.replace` (or `os.link` + unlink).
 - **Config vs env vars**: Keep user knobs in `config.toml` (and required CLI flags); do not mirror every setting to `AGENT_VOICE_INPUT_*`.

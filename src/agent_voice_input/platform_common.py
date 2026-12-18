@@ -9,7 +9,6 @@ import math
 import os
 import queue
 import re
-import select
 import stat
 import subprocess
 import sys
@@ -17,6 +16,11 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Protocol
 
+from ._shim_transport import (
+    ReverseTcpShimTransport,
+    ShimHandshakeError,
+    write_nonblocking_frame,
+)
 from .cancel import CancelToken, OperationCancelled, deadline_after, step_timeout, wait_event
 from .config import Config, ConfigError, normalize_ui_position, redact_secrets
 from .hud import (
@@ -331,13 +335,22 @@ def _write_line_to_pipe(
     nonblocking_start: bool = False,
     cancel_token: CancelToken | None = None,
 ) -> tuple[str, str]:
-    """Write one JSONL line to a shim stdin stream with abortable poll deadline.
+    """Write one JSONL line to a shim stdin stream or transport with abortable poll deadline.
 
     Returns ``(status, reason)`` where ``status`` is strictly ``"sent"``, ``"not_sent"``,
-    or ``"partial"``. Compatible with both real POSIX pipe fds and in-memory streams.
+    or ``"partial"``. Compatible with ``ReverseTcpShimTransport``, POSIX pipe fds, and in-memory streams.
     """
     if pipe is None or getattr(pipe, "closed", False):
         return "not_sent", "closed"
+    write_line_fn = getattr(pipe, "write_line", None)
+    if callable(write_line_fn):
+        return write_line_fn(
+            line,
+            deadline,
+            abort_evt,
+            nonblocking_start=nonblocking_start,
+            cancel_token=cancel_token,
+        )
     raw = line.encode("utf-8", errors="replace")
     fd = _stream_pipe_fd(pipe)
     if fd is None:
@@ -354,48 +367,18 @@ def _write_line_to_pipe(
             return "not_sent", "broken"
         return "sent", ""
 
-    view = memoryview(raw)
-    written = 0
-    eff_deadline = deadline
     try:
         os.set_blocking(fd, False)
     except OSError:
         return "not_sent", "broken"
-
-    while written < len(view):
-        if abort_evt.is_set():
-            return ("partial", "aborted") if written > 0 else ("not_sent", "closed")
-        if written == 0 and cancel_token is not None and cancel_token.is_cancelled():
-            return "not_sent", "cancelled"
-        if written == 0 and nonblocking_start:
-            wait_s = 0.0
-        else:
-            rem = eff_deadline - time.monotonic()
-            if rem <= 0.0:
-                return ("partial", "timeout") if written > 0 else ("not_sent", "timeout")
-            wait_s = min(rem, 0.02)
-        try:
-            _, ready_w, _ = select.select([], [fd], [], wait_s)
-        except (OSError, ValueError):
-            return ("partial", "broken") if written > 0 else ("not_sent", "broken")
-        if not ready_w:
-            if written == 0 and nonblocking_start:
-                return "not_sent", "busy"
-            continue
-        try:
-            n = os.write(fd, view[written:])
-        except BlockingIOError:
-            if written == 0 and nonblocking_start:
-                return "not_sent", "busy"
-            continue
-        except OSError:
-            return ("partial", "broken") if written > 0 else ("not_sent", "broken")
-        if n <= 0:
-            return ("partial", "broken") if written > 0 else ("not_sent", "broken")
-        if written == 0 and nonblocking_start and n < len(view):
-            eff_deadline = time.monotonic() + 0.005
-        written += n
-    return "sent", ""
+    return write_nonblocking_frame(
+        fd,
+        raw,
+        deadline,
+        abort_evt,
+        nonblocking_start=nonblocking_start,
+        cancel_token=cancel_token,
+    )
 
 
 @dataclass(slots=True)
@@ -431,9 +414,11 @@ class _ShimWriter:
         proc: subprocess.Popen[str],
         *,
         on_poison: Callable[[subprocess.Popen[str], _ShimWriter], None] | None = None,
+        transport: ReverseTcpShimTransport | None = None,
     ) -> None:
         self.proc = proc
-        self._pipe = proc.stdin
+        self._transport = transport
+        self._pipe: Any = transport if transport is not None else proc.stdin
         self._on_poison = on_poison
         self._cond = threading.Condition()
         self._fifo: deque[_WriterItem] = deque()
@@ -465,10 +450,19 @@ class _ShimWriter:
         with self._cond:
             return self._poisoned
 
-    def _close_pipe_once(self) -> None:
+    def _close_pipe_once(self, *, poison: bool = False) -> None:
         if self._pipe_closed:
             return
         self._pipe_closed = True
+        if self._transport is not None:
+            try:
+                if poison:
+                    self._transport.poison()
+                else:
+                    self._transport.close()
+            except Exception:
+                pass
+            return
         if self._pipe is not None:
             try:
                 self._pipe.close()
@@ -638,6 +632,8 @@ class _ShimWriter:
                 with self._cond:
                     self._cond.notify_all()
                 self._thread.join(timeout=0.5)
+        if not send_quit:
+            self._close_pipe_once()
         return self._quit_sent
 
     def _run(self) -> None:
@@ -686,13 +682,18 @@ class _ShimWriter:
                         if item.deadline is not None
                         else (time.monotonic() + self._TERMINAL_HUD_WRITE_TIMEOUT_SEC)
                     )
-                    status, reason = _write_line_to_pipe(
-                        self._pipe,
-                        item.line,
-                        eff_deadline,
-                        self._abort_evt,
-                        cancel_token=item.cancel_token,
-                    )
+                    if item.is_quit and self._transport is not None:
+                        status, reason = self._transport.send_quit_and_half_close(
+                            eff_deadline, self._abort_evt
+                        )
+                    else:
+                        status, reason = _write_line_to_pipe(
+                            self._pipe,
+                            item.line,
+                            eff_deadline,
+                            self._abort_evt,
+                            cancel_token=item.cancel_token,
+                        )
                     if item.is_quit:
                         with self._cond:
                             self._quit_sent = status == "sent"
@@ -702,7 +703,7 @@ class _ShimWriter:
                             self._closed = True
                         break
                     if status == "partial":
-                        self._close_pipe_once()
+                        self._close_pipe_once(poison=True)
                         with self._cond:
                             self._poisoned = True
                             self._closed = True
@@ -733,7 +734,7 @@ class _ShimWriter:
                         nonblocking_start=True,
                     )
                     if status == "partial":
-                        self._close_pipe_once()
+                        self._close_pipe_once(poison=True)
                         with self._cond:
                             self._poisoned = True
                             self._closed = True
@@ -748,7 +749,8 @@ class _ShimWriter:
                             self._drain_pending_locked("closed")
                         break
         finally:
-            self._close_pipe_once()
+            if not (self._quit_sent and self._transport is not None):
+                self._close_pipe_once()
             with self._cond:
                 self._closed = True
                 if active_item is not None and active_item.state != "done":
@@ -813,6 +815,7 @@ class JsonlShimMixin:
         self._shim: subprocess.Popen[str] | None = None
         self._shim_writer: _ShimWriter | None = None
         self._live_writers: dict[int, _ShimWriter] = {}
+        self._graceful_closing_proc: subprocess.Popen[str] | None = None
         self._shim_disabled = False
         self._shim_lock = threading.Lock()
         self._shim_cond = threading.Condition(self._shim_lock)
@@ -922,6 +925,28 @@ class JsonlShimMixin:
         self, *, stop_evt: threading.Event | None = None
     ) -> list[str] | None:
         raise NotImplementedError
+
+    def _spawn_shim_transport(
+        self,
+        cmd: list[str],
+        *,
+        handshake_timeout_sec: float | None = None,
+        stop_evt: threading.Event | None = None,
+    ) -> tuple[subprocess.Popen[str], ReverseTcpShimTransport | None]:
+        """Spawn the shim process (default: stdio pipes; subclasses may return a ``ReverseTcpShimTransport``)."""
+        del handshake_timeout_sec, stop_evt
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=self.env if self._shim_graceful else None,
+        )
+        return proc, None
 
     def _schedule_respawn_if_needed(self) -> None:
         start_bg = False
@@ -1122,19 +1147,55 @@ class JsonlShimMixin:
 
             # Spawn subprocess outside _shim_lock so slow cold Popen() never stalls
             # short-deadline probes or concurrent close().
+            spawn_start = time.monotonic()
+            ready_to = max(0.0, float(self._shim_ready_timeout))
             proc_ready = threading.Event()
+            spawned_transport: ReverseTcpShimTransport | None = None
+            spawn_failure_reason: str | None = None
+            spawn_early_exit = False
+
+            class _StopCheckProxy:
+                @staticmethod
+                def is_set() -> bool:
+                    return _stop_requested()
+
             try:
-                spawned_proc = subprocess.Popen(
-                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    text=True, encoding="utf-8", errors="replace", bufsize=1,
-                    env=self.env if self._shim_graceful else None,
+                spawned_proc, spawned_transport = self._spawn_shim_transport(
+                    cmd,
+                    handshake_timeout_sec=ready_to,
+                    stop_evt=_StopCheckProxy(),  # type: ignore[arg-type]
                 )
+            except (TimeoutError, ShimHandshakeError) as exc:
+                if self._closed or _stop_requested():
+                    return False
+                spawn_failure_reason = str(exc) or f"{self._shim_label} handshake failed"
+                spawn_early_exit = isinstance(exc, ShimHandshakeError)
             except OSError as exc:
                 if self._shim_graceful:
                     with self._shim_lock:
                         self._disable_shim_once(f"failed to spawn {self._shim_label}: {exc}")
                     return False
                 raise
+            if spawn_failure_reason is not None:
+                with self._shim_lock:
+                    self._spawning_shim = False
+                    self._shim_cond.notify_all()
+                    claimed_spawn = False
+                    self._shim_fail_count += 1
+                    backoff = min(
+                        float(self._shim_backoff_cap),
+                        float(self._shim_backoff_base) * (2 ** min(self._shim_fail_count, 4)),
+                    )
+                    self._shim_retry_after = time.monotonic() + backoff
+                    self.last_shim_error = redact_secrets(
+                        spawn_failure_reason, self.env, cfg=self.cfg
+                    )
+                    if self._shim_graceful and not self._shim_ever_ready:
+                        if spawn_early_exit or self._shim_fail_count >= 3:
+                            self._disable_shim_once(self.last_shim_error)
+                if not ignore_cooldown:
+                    self._schedule_respawn_if_needed()
+                return False
 
             reap_unclaimed: subprocess.Popen[str] | None = None
             closed_after_popen = False
@@ -1149,7 +1210,11 @@ class JsonlShimMixin:
                 else:
                     try:
                         proc = spawned_proc
-                        writer = _ShimWriter(proc, on_poison=self._on_writer_poison)
+                        writer = _ShimWriter(
+                            proc,
+                            on_poison=self._on_writer_poison,
+                            transport=spawned_transport,
+                        )
                         self._live_writers[id(proc)] = writer
                         self._spawned_shim = proc
                         self._shim_writer = writer
@@ -1157,7 +1222,9 @@ class JsonlShimMixin:
                         self._shim_instance_id += 1
                         setattr(proc, "_shim_instance_id", self._shim_instance_id)
                         reader_th = threading.Thread(
-                            target=self._shim_reader, args=(proc, proc_ready), daemon=True
+                            target=self._shim_reader,
+                            args=(proc, proc_ready, spawned_transport),
+                            daemon=True,
                         )
                         setattr(proc, "_shim_reader_th", reader_th)
                         reader_th.start()
@@ -1177,6 +1244,8 @@ class JsonlShimMixin:
                         reap_unclaimed = spawned_proc
                         start_exc = exc
             if reap_unclaimed is not None:
+                if spawned_transport is not None and not spawn_started:
+                    spawned_transport.close()
                 self._reap_owned_shim(reap_unclaimed)
                 if start_exc is not None:
                     raise start_exc
@@ -1194,7 +1263,7 @@ class JsonlShimMixin:
             return False
         assert proc is not None and proc_ready is not None
         aborted_by_stop = False
-        ready_end = time.monotonic() + max(0.0, float(self._shim_ready_timeout))
+        ready_end = max(spawn_start + ready_to, time.monotonic() + min(2.0, ready_to))
         while not proc_ready.is_set():
             if self._closed or _stop_requested():
                 aborted_by_stop = True
@@ -1455,8 +1524,13 @@ class JsonlShimMixin:
         self,
         proc: subprocess.Popen[str],
         proc_ready: threading.Event | None = None,
+        transport: ReverseTcpShimTransport | None = None,
     ) -> None:
-        assert proc.stdout is not None
+        if transport is not None:
+            read_fn: Callable[[], str] = transport.readline
+        else:
+            assert proc.stdout is not None
+            read_fn = proc.stdout.readline
         managed_spawn = proc_ready is not None
         got_ready = False
         ptt_active_in_proc = False
@@ -1470,7 +1544,7 @@ class JsonlShimMixin:
                 except Exception:
                     pass
         try:
-            for raw in iter(proc.stdout.readline, ""):
+            for raw in iter(read_fn, ""):
                 if not raw.strip():
                     continue
                 try: msg = json.loads(raw)
@@ -1547,16 +1621,19 @@ class JsonlShimMixin:
         except (OSError, ValueError, RuntimeError):
             pass
         finally:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
+            if transport is None and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
             if proc_ready is not None:
                 proc_ready.set()
             need_respawn = False
+            skip_reap = False
             stale_queues: list[queue.Queue[dict[str, Any]]] = []
             seen_q_ids: set[int] = set()
             with self._shim_lock:
+                skip_reap = self._graceful_closing_proc is proc
                 for k_sid, val in list(self._pending.items()):
                     owner_proc, wait_q = val if isinstance(val, tuple) else (proc, val)
                     if owner_proc is proc:
@@ -1587,7 +1664,8 @@ class JsonlShimMixin:
                     ):
                         self._respawn_scheduled = True
                         need_respawn = True
-            self._reap_owned_shim(proc)
+            if not skip_reap:
+                self._reap_owned_shim(proc)
             for q in stale_queues:
                 try: q.put_nowait({"error": "shim_eof"})
                 except queue.Full: pass
@@ -2002,19 +2080,28 @@ class JsonlShimMixin:
             stragglers = [
                 sw for pid_k, sw in list(self._live_writers.items()) if proc is None or pid_k != id(proc)
             ]
+            will_graceful_quit = proc is not None and proc.poll() is None and writer is not None
+            if will_graceful_quit:
+                self._graceful_closing_proc = proc
             self._spawned_shim = None
             self._spawned_ready = False
             self._shim_caps = frozenset()
             self._shim_cond.notify_all()
-        if proc is not None and proc.poll() is None and writer is not None:
-            quit_to = (step_timeout(0.25, deadline, min_sec=0.02) or 0.02) if deadline is not None else 0.25
-            if writer.close(send_quit=True, timeout_sec=quit_to):
-                wait_to = step_timeout(2.0, deadline, min_sec=0.05) if deadline is not None else 2.0
-                if wait_to is not None:
-                    try:
-                        proc.wait(timeout=wait_to)
-                    except Exception:
-                        pass
+        if will_graceful_quit:
+            assert proc is not None and writer is not None
+            try:
+                quit_to = (step_timeout(0.25, deadline, min_sec=0.02) or 0.02) if deadline is not None else 0.25
+                if writer.close(send_quit=True, timeout_sec=quit_to):
+                    wait_to = step_timeout(2.0, deadline, min_sec=0.05) if deadline is not None else 2.0
+                    if wait_to is not None:
+                        try:
+                            proc.wait(timeout=wait_to)
+                        except Exception:
+                            pass
+            finally:
+                with self._shim_lock:
+                    if self._graceful_closing_proc is proc:
+                        self._graceful_closing_proc = None
         self._reap_owned_shim(proc)
         for sw in stragglers:
             if sw is not writer:

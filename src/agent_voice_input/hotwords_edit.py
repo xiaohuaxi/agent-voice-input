@@ -11,7 +11,7 @@ from typing import Iterator, Mapping, Sequence
 
 from . import _os_compat
 from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io
-from .config import ConfigError, get_runtime_dir, resolve_app_home_dir
+from .config import ConfigError, ensure_secure_dir, get_runtime_dir, resolve_app_home_dir
 from .hotwords import (
     HOTWORDS_MAX_BYTES,
     HOTWORDS_MAX_ENTRIES,
@@ -141,10 +141,16 @@ def hotwords_edit_lock(
     """Serialize read-modify-write edits via cross-platform directory mutex on resolved parent dir."""
     _ensure_hotwords_parent_dirs(target, env=env, create=True)
     real_parent = os.path.realpath(str(target.parent))
+    def _prepare_sidecar() -> Path | None:
+        sidecar = _resolve_hotwords_sidecar_lock_path(real_parent, env=env)
+        if sidecar is not None:
+            ensure_secure_dir(sidecar.parent.parent)
+        return sidecar
+
     with _os_compat.acquire_dir_lock(
         real_parent,
         blocking=True,
-        sidecar_lock_path=lambda: _resolve_hotwords_sidecar_lock_path(real_parent, env=env),
+        sidecar_lock_path=_prepare_sidecar,
         open_error_factory=lambda exc: ConfigError(
             f"cannot open hotwords directory for locking {real_parent}: {exc}"
         ),

@@ -1622,9 +1622,9 @@ class TestConcurrencyRaces(unittest.TestCase):
                         ),
                         daemon=True,
                     )
-                    from agent_voice_input import platform_common as pc_mod
+                    from agent_voice_input import _shim_transport as st_mod
 
-                    real_select_b = pc_mod.select.select
+                    real_select_b = st_mod.select.select
 
                     def _spy_select_b(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
                         res = real_select_b(rlist, wlist, xlist, timeout)
@@ -1633,7 +1633,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                         return res
 
                     try:
-                        with mock.patch.object(pc_mod.select, "select", side_effect=_spy_select_b):
+                        with mock.patch.object(st_mod.select, "select", side_effect=_spy_select_b):
                             write_th.start()
                             self.assertTrue(
                                 write_blocked.wait(timeout=3.0),
@@ -3745,9 +3745,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 bridge._shim_writer = writer
                 bridge._live_writers[id(proc)] = writer
 
-            from agent_voice_input import platform_common as pc_mod
+            from agent_voice_input import _shim_transport as st_mod
 
-            real_select_reap = pc_mod.select.select
+            real_select_reap = st_mod.select.select
 
             def _spy_select_reap(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
                 res = real_select_reap(rlist, wlist, xlist, timeout)
@@ -3756,7 +3756,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 return res
 
             # Keep writer busy polling full pipe when concurrent reaps fire
-            with mock.patch.object(pc_mod.select, "select", side_effect=_spy_select_reap):
+            with mock.patch.object(st_mod.select, "select", side_effect=_spy_select_reap):
                 writer.enqueue_async('{"cmd":"hud","state":"recording"}\n', deadline_sec=2.0, is_hud=True)
                 self.assertTrue(
                     writer_in_pipe.wait(timeout=3.0),
@@ -4201,9 +4201,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     break
             os.set_blocking(pipe_fd, True)
 
-            from agent_voice_input import platform_common as pc_mod
+            from agent_voice_input import _shim_transport as st_mod, platform_common as pc_mod
 
-            real_select = pc_mod.select.select
+            real_select = st_mod.select.select
             real_mono = pc_mod.time.monotonic
             mono_offset = [0.0]
             write_blocked = threading.Event()
@@ -4222,7 +4222,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 return res
 
             with (
-                mock.patch.object(pc_mod.select, "select", side_effect=_spy_select),
+                mock.patch.object(st_mod.select, "select", side_effect=_spy_select),
                 mock.patch.object(pc_mod.time, "monotonic", side_effect=_shifted_mono),
             ):
                 bridge.hud("copied", layer="toast", clear_main=False)

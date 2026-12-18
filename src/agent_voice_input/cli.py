@@ -1387,7 +1387,7 @@ def main(argv: list[str] | None = None) -> int:
             prev_pid: int | None = None
             has_running_sign = False
             if rt_dir_rst.is_dir():
-                from .control_ipc import _inspect_daemon_lock_holder
+                from .control_ipc import _inspect_daemon_lock_holder, has_control_endpoint
 
                 locked, holder_pid = _inspect_daemon_lock_holder(rt_dir_rst)
                 if locked and holder_pid is not None and holder_pid > 0:
@@ -1399,7 +1399,7 @@ def main(argv: list[str] | None = None) -> int:
                 has_running_sign = (
                     prev_pid is not None
                     or locked
-                    or (rt_dir_rst / "control.sock").exists()
+                    or has_control_endpoint(rt_dir_rst)
                 )
             observed_pids: list[int] = []
             if not bool(getattr(args, "force", False)) and has_running_sign:

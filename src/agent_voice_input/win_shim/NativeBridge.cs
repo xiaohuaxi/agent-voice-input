@@ -5,6 +5,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Media;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -80,6 +82,12 @@ public static partial class VoiceWinShim {
     public static readonly ConcurrentQueue<QueuedCmd> CmdQueue = new ConcurrentQueue<QueuedCmd>();
     public static readonly ConcurrentQueue<ShimEvent> EvtQueue = new ConcurrentQueue<ShimEvent>();
     public static volatile bool StdinClosed = false;
+    private static readonly object _tcpSync = new object();
+    private static readonly object _tcpWriteSync = new object();
+    private static TcpClient _tcpClient = null;
+    private static NetworkStream _tcpStream = null;
+    private static StreamReader _tcpReader = null;
+    private static StreamWriter _tcpWriter = null;
     private static IntPtr _hook = IntPtr.Zero;
     private static LowLevelKeyboardProc _procRef;
     private static PowerBroadcastWindow _powerWin = null;
@@ -356,12 +364,161 @@ public static partial class VoiceWinShim {
         if (_hasQuitTimer) SetTimer(IntPtr.Zero, new IntPtr(1), (uint)timerMs, IntPtr.Zero);
     }
 
+    public static bool IsValidBridgeAuthToken(string raw) {
+        if (string.IsNullOrEmpty(raw)) return false;
+        int len = raw.Length;
+        if (len < 32 || len > 256) return false;
+        for (int i = 0; i < len; i++) {
+            char c = raw[i];
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    public static string ReadCompleteLine(TextReader reader) {
+        if (reader == null) return null;
+        StringBuilder sb = new StringBuilder();
+        while (true) {
+            int ch = reader.Read();
+            if (ch < 0) return null;
+            if (ch == '\n') {
+                if (sb.Length > 0 && sb[sb.Length - 1] == '\r') sb.Length--;
+                return sb.ToString();
+            }
+            sb.Append((char)ch);
+        }
+    }
+
+    public static void ConnectTcpTransport(int port, int connectTimeoutMs = 5000) {
+        if (port < 1 || port > 65535) {
+            throw new ArgumentOutOfRangeException("port", "TCP bridge port must be in 1..65535");
+        }
+        string rawToken = ReadCompleteLine(Console.In);
+        string token = (rawToken ?? "").Trim();
+        if (!IsValidBridgeAuthToken(token)) {
+            throw new InvalidOperationException("Missing or invalid bridge auth token on stdin");
+        }
+        int effTimeout = (connectTimeoutMs < 200) ? 200 : connectTimeoutMs;
+        TcpClient cli = new TcpClient(AddressFamily.InterNetwork);
+        try {
+            cli.NoDelay = true;
+            IAsyncResult ar = cli.BeginConnect(IPAddress.Loopback, port, null, null);
+            try {
+                if (!ar.AsyncWaitHandle.WaitOne(effTimeout)) {
+                    throw new TimeoutException("Timed out connecting TCP bridge on 127.0.0.1:" + port);
+                }
+                cli.EndConnect(ar);
+            } finally {
+                try { ar.AsyncWaitHandle.Close(); } catch { }
+            }
+            NetworkStream ns = cli.GetStream();
+            ns.WriteTimeout = 5000;
+            UTF8Encoding utf8NoBom = new UTF8Encoding(false);
+            StreamReader rd = new StreamReader(ns, utf8NoBom, false, 4096, true);
+            StreamWriter wr = new StreamWriter(ns, utf8NoBom, 4096, true);
+            wr.NewLine = "\n";
+            wr.AutoFlush = true;
+            wr.WriteLine("{\"auth\":\"" + token + "\"}");
+            lock (_tcpSync) {
+                _tcpClient = cli;
+                _tcpStream = ns;
+                _tcpReader = rd;
+                _tcpWriter = wr;
+            }
+        } catch {
+            try { cli.Close(); } catch { }
+            throw;
+        }
+    }
+
+    public static void WriteTransportLine(string line) {
+        StreamWriter wr;
+        lock (_tcpSync) {
+            wr = _tcpWriter;
+        }
+        if (wr == null) return;
+        bool failed = false;
+        lock (_tcpWriteSync) {
+            if (StdinClosed) return;
+            try {
+                wr.WriteLine(line ?? "");
+                return;
+            } catch {
+                failed = true;
+            }
+        }
+        if (failed) {
+            StdinClosed = true;
+            CloseTcpTransport();
+            if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
+    public static void CloseTcpTransport() {
+        TcpClient cli;
+        NetworkStream ns;
+        lock (_tcpSync) {
+            _tcpWriter = null;
+            _tcpReader = null;
+            ns = _tcpStream; _tcpStream = null;
+            cli = _tcpClient; _tcpClient = null;
+        }
+        // Shut down and close the underlying socket/stream WITHOUT taking _tcpWriteSync so
+        // the stdin EOF fuse or StopHook can immediately unblock a stalled WriteTransportLine().
+        if (cli != null) {
+            try {
+                if (cli.Client != null) cli.Client.Shutdown(SocketShutdown.Both);
+            } catch { }
+            try { cli.Close(); } catch { }
+        }
+        if (ns != null) { try { ns.Dispose(); } catch { } }
+    }
+
     public static void StartStdinReader() {
         Thread t = new Thread(() => {
-            try { string line; while ((line = Console.In.ReadLine()) != null) { CmdQueue.Enqueue(new QueuedCmd(line, Stopwatch.GetTimestamp())); if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero); } } catch { }
-            StdinClosed = true; if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+            try {
+                string line;
+                while ((line = Console.In.ReadLine()) != null) {
+                    CmdQueue.Enqueue(new QueuedCmd(line, Stopwatch.GetTimestamp()));
+                    if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+                }
+            } catch { }
+            StdinClosed = true;
+            if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
         });
         t.IsBackground = true; t.Start();
+    }
+
+    public static void StartTcpTransportReaders() {
+        StreamReader reader;
+        lock (_tcpSync) { reader = _tcpReader; }
+        if (reader == null) throw new InvalidOperationException("TCP transport is not connected");
+        Thread tcpThread = new Thread(() => {
+            try {
+                string line;
+                while ((line = ReadCompleteLine(reader)) != null) {
+                    CmdQueue.Enqueue(new QueuedCmd(line, Stopwatch.GetTimestamp()));
+                    if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+                }
+            } catch { }
+            StdinClosed = true;
+            if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+        });
+        tcpThread.IsBackground = true;
+        tcpThread.Start();
+
+        // Parent-death EOF fuse: keep stdin open and tear down cleanly if parent dies or closes stdin.
+        Thread stdinWatchdog = new Thread(() => {
+            try {
+                while (Console.In.ReadLine() != null) { }
+            } catch { }
+            StdinClosed = true;
+            CloseTcpTransport();
+            if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+        });
+        stdinWatchdog.IsBackground = true;
+        stdinWatchdog.Start();
     }
 
     private static bool IsQuitTimer(ref MSG m) { return _hasQuitTimer && m.hwnd == IntPtr.Zero && m.message == WM_TIMER; }
@@ -393,6 +550,7 @@ public static partial class VoiceWinShim {
         if (_hook != IntPtr.Zero) { UnhookWindowsHookEx(_hook); _hook = IntPtr.Zero; }
         if (_hud != null) { try { _hud.Dispose(); } catch { } _hud = null; }
         if (_toastHud != null) { try { _toastHud.Dispose(); } catch { } _toastHud = null; }
+        CloseTcpTransport();
     }
 
     public static bool IsAnyPasteBlockingKeyDown() {

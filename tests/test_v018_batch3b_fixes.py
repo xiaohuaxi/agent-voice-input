@@ -453,7 +453,9 @@ class TestBatch3BE3UnixSocketPathLength(unittest.TestCase):
         self.assertEqual(len(cjk_107.encode("utf-8")), 107)
         self.assertEqual(len(cjk_108), 38)
         self.assertEqual(len(cjk_108.encode("utf-8")), 108)
-        with mock.patch.object(daemon_mod.os, "fsencode", side_effect=lambda p: str(p).encode("utf-8")):
+        from agent_voice_input import control_ipc as cipc_mod
+
+        with mock.patch.object(cipc_mod.os, "fsencode", side_effect=lambda p: str(p).encode("utf-8")):
             daemon_mod._validate_unix_socket_path_length(cjk_107, platform="linux")
             with self.assertRaises(OSError) as cm:
                 daemon_mod._validate_unix_socket_path_length(cjk_108, platform="linux")

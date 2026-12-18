@@ -1916,7 +1916,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             ):
                 with self.assertRaises(ConfigError):
                     ensure_app_dir(root / "race_err", create=True)
-            with mock.patch("agent_voice_input.config.os.open", side_effect=OSError("eloop")):
+            with mock.patch("agent_voice_input._os_compat.os.open", side_effect=OSError("eloop")):
                 with self.assertRaises(ConfigError):
                     ensure_app_dir(root / "open_err", create=True)
             with (

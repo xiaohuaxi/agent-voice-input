@@ -1,6 +1,6 @@
 # Platform Bridges & Delivery Architecture
 
-Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard invariants, and packaging sync rules for `platform_common.py`, `_os_compat.py`, `platform_macos.py` + `mac_shim/*.swift`, `platform_win_shim.py` + `platform_wsl.py` + `win_shim.ps1` + `win_shim/*.cs`, `platform_linux.py`, and `linux_hotkeys*.py`.
+Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard invariants, and packaging sync rules for `platform_common.py`, `_shim_transport.py`, `_os_compat.py`, `platform_macos.py` + `mac_shim/*.swift`, `platform_win_shim.py` + `platform_wsl.py` + `win_shim.ps1` + `win_shim/*.cs`, `platform_linux.py`, and `linux_hotkeys*.py`.
 
 ## Platform Capability Matrix
 
@@ -11,26 +11,30 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 | **Linux X11** | GNOME `gsettings` / KDE `kglobalaccel` -> CLI IPC | `ffmpeg` PulseAudio / PipeWire-Pulse | Verified `tmux paste-buffer` | `xclip` backup/restore + `xdotool key` | `gdbus` desktop notifications |
 | **Linux Wayland** | GNOME `gsettings` / KDE `kglobalaccel` -> CLI IPC | `ffmpeg` PulseAudio / PipeWire-Pulse | Verified `tmux paste-buffer` | Fail-closed `wl-copy` (`manual_paste`) | `gdbus` desktop notifications |
 
-## 1. Shared JSONL Bridge Contract (`platform_common.py`)
+## 1. Shared JSONL Bridge Contract (`platform_common.py`, `_shim_transport.py`)
 
-`MacOSPlatform` and `WinShimPlatformBase` (subclassed by `WslPlatform`) inherit `JsonlShimMixin` to supervise a persistent native helper speaking newline-delimited UTF-8 JSON over `stdin`/`stdout` (`stderr=DEVNULL`).
+`MacOSPlatform` and `WinShimPlatformBase` (subclassed by `WslPlatform`) inherit `JsonlShimMixin` to supervise a persistent native helper speaking newline-delimited UTF-8 JSON over `stdin`/`stdout` (`stderr=DEVNULL`) or, when a subclass overrides `_spawn_shim_transport()`, over an authenticated loopback reverse-TCP socket paired with a `proc.stdin` parent-death fuse. (The native Windows platform factory is not wired yet; M1-A provides the transport, ACL, and control-IPC primitives.)
 
-### Single-Owner Stdin Writer (`_ShimWriter`)
-- One dedicated `avi-shim-writer` thread owns **all** writes and the sole `close()` of `proc.stdin`.
+### Single-Owner Writer & Transport (`_ShimWriter`, `_shim_transport.py`)
+- One dedicated `avi-shim-writer` thread owns **all** writes and the sole `close()` of `proc.stdin`; for `ReverseTcpShimTransport`, the final `sock.close()` runs uniquely when `_active_ops` refcounting reaches zero (avoiding concurrent `closesocket()`).
 - Three priority/queue lanes inside `_ShimWriter`:
   1. Ordered `_fifo`: synchronous RPCs (`write_sync`), HUD updates, cleanup frames, and `{"cmd":"quit"}`.
   2. Bounded HUD queue (`_HUD_QUEUE_MAXLEN = 64`): evicts oldest mergeable stage frames (`recording`/`recognizing`/`processing`/`refining`) before terminal toasts or hide frames.
   3. Overwrite-only `_pending_level` slot (`submit_level`): non-blocking `hud_level` frames with zero backlog.
-- `_write_line_to_pipe()` (non-blocking POSIX `select` + `os.write`) returns a strict 3-state receipt:
+- `write_nonblocking_frame()` (`_shim_transport.py`, shared by POSIX pipe fds and non-blocking TCP sockets) returns a strict 3-state receipt:
   - `"sent"`: complete JSONL line written.
-  - `"not_sent"`: zero bytes entered stdin (timeout/cancelled/closed); healthy shim stays alive.
-  - `"partial"`: truncated prefix entered pipe -> closes stdin, marks `_poisoned`, and calls `_on_writer_poison` to kill/reap the shim so framing never desyncs.
+  - `"not_sent"`: zero bytes entered pipe/socket (timeout/cancelled/closed); healthy shim stays alive.
+  - `"partial"`: truncated prefix entered stream -> calls `poison()` (or closes stdin), marks `_poisoned`, and invokes `_on_writer_poison` to kill/reap the shim so framing never desyncs.
+- **Reverse-TCP Transport (`ReverseTcpShimTransport`, `spawn_reverse_tcp_shim_transport`)**:
+  - Listens on `127.0.0.1:0` (`SO_EXCLUSIVEADDRUSE`), passes a one-time 64-hex token over `proc.stdin` (never `argv`/`env`), tolerates transient `accept()` resets, validates `{"auth":"<token>"}` in constant time, closes the listener immediately, and preserves any coalesced bytes for linear `O(n)` `readline()`.
+  - `send_quit_and_half_close()` sends `{"cmd":"quit"}\n` and `SHUT_WR` while keeping `proc.stdin` open for `proc.wait()` so `_shim_reader` EOF during graceful close (`_graceful_closing_proc`) does not prematurely kill the child.
+  - `poison()` / `close()` signal `SHUT_RDWR` and close the `proc.stdin` fuse, deferring `sock.close()` via active-op refcounting until no `select`/`recv`/`send`/`shutdown` is in flight (with `0.2s` reader `select` poll fallback) so Winsock never sees concurrent `closesocket()`.
 
 ### RPC Semantics, Handshake & Respawn (`JsonlShimMixin`)
 - `_shim_rpc()` assigns monotonic `seq_id`, registers `(proc, req_q)` under `_shim_lock`, and supports `CancelToken` checkpoints + instant wakeup via `_RPC_CANCEL_SENTINEL`.
 - **No Post-Write Retry**: A reply timeout (`queue.Empty`) after bytes were written **never** retries (prevents double-paste or duplicate `rec_start`).
   - `raise_not_sent=True` distinguishes confirmed zero-byte `_ShimWriteTimeout(write_status="not_sent")` / `BrokenPipeError` from ambiguous in-flight errors.
-- Subprocess spawn runs outside `_shim_lock` (serialized by `_spawning_shim` + `_shim_build_lock`) so cold compiles never stall probes or `close()`.
+- Subprocess spawn runs outside `_shim_lock` (serialized by `_spawning_shim` + `_shim_build_lock`) so cold compiles never stall probes or `close()`. `_ensure_shim()` forwards `_shim_ready_timeout` and stop checks to `_spawn_shim_transport()`, and routes recoverable handshake `TimeoutError` / `ShimHandshakeError` through the same failure count, exponential backoff, and background respawn schedule.
 - Readiness completes on `{"event":"ready", "caps":[...], "ui_culture":...}`.
 - Startup failures apply exponential backoff (`0.5s` base, `8.0s` cap); post-ready crashes respawn asynchronously via `_shim_respawn_delays = (0.3, 1.0, 2.0, 4.0, 8.0)`.
 - Mid-PTT shim EOF (`ptt_active_in_proc`) emits a synthetic `shim_disconnected` event tagged with `_shim_instance_id` so the daemon cancels stale recording state.
@@ -81,7 +85,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 ### PowerShell Resolution, ASCII & Stdin Rules
 - `resolve_powershell_exe()` checks `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`, then `PATH`, then `/c/...` (handles `appendWindowsPath=false` and custom `automount.root = /`); paths convert via `wslpath -w`.
 - **Strict 7-bit ASCII (No BOM)**: `win_shim.ps1` and all `win_shim/*.cs` MUST contain only 7-bit ASCII bytes (`<= 0x7F`, no UTF-8 BOM) so Windows PowerShell 5.1 parses them cleanly regardless of system ANSI code page. Enforced by `scripts/check_package.py`.
-- **Closed Stdin for One-Shot Commands**: `probe`, `self-check`, and `clip-self-check` MUST pass `stdin=subprocess.DEVNULL` to avoid PowerShell stdin hangs; only the persistent bridge keeps stdin open.
+- **Closed Stdin for One-Shot Commands & Dual Transport**: `probe`, `self-check`, and `clip-self-check` MUST pass `stdin=subprocess.DEVNULL` to avoid PowerShell stdin hangs; only the persistent bridge keeps stdin open. `win_shim.ps1` supports `-Transport stdio|tcp -Port <port>` (default `stdio` for WSL2; `tcp` mode connects `NativeBridge.cs` to `127.0.0.1:<port>`, authenticates with the one-time token read from stdin line 1, and monitors stdin EOF as a parent-death fuse).
 
 ### Cached C# DLL, WASAPI Capture & Win32 Components
 - **DLL Cache**: `win_shim.ps1` hashes PS/CLR version + pointer width + sorted `win_shim/*.cs` into `%LOCALAPPDATA%\agent-voice-input\cache\VoiceWinShim_<16hex>.dll`, falling back to merged in-memory `Add-Type` on `CS0016`/`CS1567`. Cold readiness timeout is `WIN_SHIM_COLD_TIMEOUT_SEC = 180.0s` (aliased as `WSL_SHIM_COLD_TIMEOUT_SEC` in `platform_wsl.py`).
@@ -136,9 +140,9 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 - **Coverage Tiers (`scripts/check_coverage.py`)**:
   - Tier 1 (`>=95%` stmt / `>=90%` branch): `app_scope`, `linux_env`.
   - Tier 2 (`>=85%` / `>=74%`): `_tmux`.
-  - Tier 3: `_os_compat`, `platform_common`, `platform_macos`, `platform_win_shim`, `platform_wsl`, `platform_linux`, `ffmpeg_recorder`, `linux_hotkeys*`.
+  - Tier 3: `_os_compat`, `_shim_transport`, `platform_common`, `platform_macos`, `platform_win_shim`, `platform_wsl`, `platform_linux`, `ffmpeg_recorder`, `linux_hotkeys*`.
 - **Verification Entrypoints**:
-  - Bridge & delivery: `tests/test_bridge_rpc_and_delivery.py`, `tests/test_app_scope_and_global_delivery.py`, `tests/test_tmux.py`.
+  - Bridge & delivery: `tests/test_bridge_rpc_and_delivery.py`, `tests/test_app_scope_and_global_delivery.py`, `tests/test_tmux.py`, `tests/test_windows_m1a_ipc_and_transport.py`.
   - Platform suites: `tests/test_macos_platform.py`, `tests/test_linux_platform.py`, `tests/test_linux_env.py`.
   - Contracts & packaging: `tests/test_architecture_contracts.py`, `tests/test_arch_boundaries.py`, `tests/test_check_package.py`, `python3 scripts/check_package.py`.
   - Native headless checks: `mac_shim --self-check` (`run_mac_shim_self_check`), `win_shim.ps1 -Mode self-check` / `clip-self-check` (`run_win_shim_self_check`).

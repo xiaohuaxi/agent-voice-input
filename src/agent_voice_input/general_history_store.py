@@ -369,7 +369,8 @@ class GeneralHistoryPersistence:
         max_bytes: int = HISTORY_MAX_BYTES,
     ) -> None:
         self._env = env
-        self._uid = os.getuid() if uid is None else int(uid)
+        getuid = getattr(os, "getuid", None)
+        self._uid = (getuid() if callable(getuid) else None) if uid is None else int(uid)
         self._log_fn = log_fn
         self._max_bytes = max(1, int(max_bytes))
         self._io_lock = threading.Lock()

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -1337,6 +1338,23 @@ public static partial class VoiceWinShim {
             throw new InvalidOperationException("silence check 5e: expected all_zero after odd silentFlag, got " + (ev5 ?? "null"));
     }
 
+    public static void RunTransportFramingSelfCheck() {
+        using (StringReader sr = new StringReader("{\"cmd\":\"ping\"}\n{\"cmd\":\"hud\"}\r\n\n{\"cmd\":\"truncated")) {
+            if (ReadCompleteLine(sr) != "{\"cmd\":\"ping\"}")
+                throw new InvalidOperationException("ReadCompleteLine LF mismatch");
+            if (ReadCompleteLine(sr) != "{\"cmd\":\"hud\"}")
+                throw new InvalidOperationException("ReadCompleteLine CRLF mismatch");
+            if (ReadCompleteLine(sr) != "")
+                throw new InvalidOperationException("ReadCompleteLine empty line mismatch");
+            if (ReadCompleteLine(sr) != null)
+                throw new InvalidOperationException("ReadCompleteLine must discard truncated EOF fragment");
+        }
+        if (!IsValidBridgeAuthToken("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+            throw new InvalidOperationException("IsValidBridgeAuthToken rejected valid 64-hex token");
+        if (IsValidBridgeAuthToken("") || IsValidBridgeAuthToken("short") || IsValidBridgeAuthToken("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+            throw new InvalidOperationException("IsValidBridgeAuthToken accepted invalid token");
+    }
+
     public static int RunHeadlessSelfCheck(out int hotkeyFsmChecks) {
         if (ResolveKeyName("RControl") != 0xA3u) throw new InvalidOperationException("ResolveKeyName RControl failed");
         if (ResolveKeyName("RAlt") != 0xA5u) throw new InvalidOperationException("ResolveKeyName RAlt failed");
@@ -1389,6 +1407,7 @@ public static partial class VoiceWinShim {
         RunInitialSilenceTrackerSelfCheck();
         RunToastSingleSlotSelfCheck();
         RunPowerResumeSelfCheck();
+        RunTransportFramingSelfCheck();
         hotkeyFsmChecks = RunHotkeyFsmSelfCheck();
         return RunHudLayoutSelfCheck();
     }

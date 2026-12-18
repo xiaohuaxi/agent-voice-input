@@ -22,6 +22,7 @@ import sys
 from typing import Any, Callable, Iterable, Mapping, Sequence
 import urllib.parse
 
+from . import _os_compat
 from .config_toml import TomlParseError, _INT_RE, loads as _loads_toml
 
 
@@ -941,10 +942,8 @@ def expand_user_path(
 
 
 def ensure_secure_dir(path: str | Path, *, expected_uid: int | None = None) -> Path:
-    """Create ``path`` with ``0700`` mode and verify it is a non-symlink directory owned by ``expected_uid``."""
+    """Create ``path`` with private permissions and verify it is a non-link directory owned by the current user."""
     target = Path(path)
-    owner_uid = os.getuid() if expected_uid is None else expected_uid
-
     try:
         pre_st = os.lstat(target)
     except FileNotFoundError:
@@ -952,7 +951,7 @@ def ensure_secure_dir(path: str | Path, *, expected_uid: int | None = None) -> P
     except OSError as exc:
         raise ConfigError(f"cannot inspect runtime directory {target}: {exc}") from None
 
-    if pre_st is not None and (stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISDIR(pre_st.st_mode)):
+    if pre_st is not None and (_os_compat.is_reparse_link(pre_st) or not stat.S_ISDIR(pre_st.st_mode)):
         raise ConfigError(f"unsafe runtime directory (not a real directory): {target}")
 
     try:
@@ -960,28 +959,22 @@ def ensure_secure_dir(path: str | Path, *, expected_uid: int | None = None) -> P
     except OSError as exc:
         raise ConfigError(f"cannot create runtime directory {target}: {exc}") from None
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
     try:
-        fd = os.open(str(target), open_flags)
+        return _os_compat.verify_private_dir(
+            target, mode=0o700, expected_uid=expected_uid, tighten=True
+        )
+    except PermissionError as exc:
+        raise ConfigError(f"unsafe runtime directory owner ({exc}): {target}") from None
     except OSError as exc:
-        raise ConfigError(f"unsafe runtime directory (symlink or non-directory): {target}: {exc}") from None
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise ConfigError(f"unsafe runtime directory (not a directory): {target}")
-        if st.st_uid != owner_uid:
-            raise ConfigError(
-                f"unsafe runtime directory owner uid={st.st_uid} (expected {owner_uid}): {target}"
-            )
-        os.fchmod(fd, 0o700)
-    finally:
-        os.close(fd)
-    return target
+        raise ConfigError(
+            f"unsafe runtime directory (symlink or non-directory): {target}: {exc}"
+        ) from None
 
 
-def _verify_existing_app_dir(target: Path, pre_st: os.stat_result, owner_uid: int) -> Path:
-    if stat.S_ISLNK(pre_st.st_mode):
+def _verify_existing_app_dir(
+    target: Path, pre_st: os.stat_result, expected_uid: int | None
+) -> Path:
+    if _os_compat.is_reparse_link(pre_st):
         try:
             st = os.stat(target)
         except OSError as exc:
@@ -992,21 +985,17 @@ def _verify_existing_app_dir(target: Path, pre_st: os.stat_result, owner_uid: in
             raise ConfigError(
                 f"unsafe application directory (symlink target is not a directory): {target}"
             )
-        if st.st_uid != owner_uid:
-            raise ConfigError(
-                f"unsafe application directory owner uid={st.st_uid} (expected {owner_uid}): {target}"
-            )
+        if not _os_compat.is_owned_by_current_user(st, expected_uid=expected_uid, path=target):
+            raise ConfigError(f"unsafe application directory owner: {target}")
         return target
     if not stat.S_ISDIR(pre_st.st_mode):
         raise ConfigError(f"unsafe application directory (not a directory): {target}")
-    if pre_st.st_uid != owner_uid:
-        raise ConfigError(
-            f"unsafe application directory owner uid={pre_st.st_uid} (expected {owner_uid}): {target}"
-        )
+    if not _os_compat.is_owned_by_current_user(pre_st, expected_uid=expected_uid, path=target):
+        raise ConfigError(f"unsafe application directory owner: {target}")
     return target
 
 
-def _mkdir_app_dir_0700(target: Path, owner_uid: int) -> Path:
+def _mkdir_app_dir_0700(target: Path, expected_uid: int | None) -> Path:
     try:
         os.mkdir(target, 0o700)
     except FileExistsError:
@@ -1014,32 +1003,23 @@ def _mkdir_app_dir_0700(target: Path, owner_uid: int) -> Path:
             pre_st = os.lstat(target)
         except OSError as exc:
             raise ConfigError(f"cannot inspect application directory {target}: {exc}") from None
-        return _verify_existing_app_dir(target, pre_st, owner_uid)
+        return _verify_existing_app_dir(target, pre_st, expected_uid)
     except OSError as exc:
         raise ConfigError(f"cannot create application directory {target}: {exc}") from None
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
     try:
-        fd = os.open(str(target), open_flags)
+        return _os_compat.verify_private_dir(
+            target, mode=0o700, expected_uid=expected_uid, tighten=True
+        )
+    except PermissionError as exc:
+        raise ConfigError(f"unsafe application directory owner ({exc}): {target}") from None
     except OSError as exc:
         raise ConfigError(
             f"unsafe application directory (symlink or non-directory): {target}: {exc}"
         ) from None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):  # pragma: no cover - O_DIRECTORY guarantees directory on POSIX
-            raise ConfigError(f"unsafe application directory (not a directory): {target}")
-        if st.st_uid != owner_uid:
-            raise ConfigError(
-                f"unsafe application directory owner uid={st.st_uid} (expected {owner_uid}): {target}"
-            )
-        os.fchmod(fd, 0o700)
-    finally:
-        os.close(fd)
-    return target
 
 
-def _ensure_app_parent_dirs(parent: Path, owner_uid: int) -> None:
+def _ensure_app_parent_dirs(parent: Path, expected_uid: int | None) -> None:
     if parent == parent.parent:
         return
     try:
@@ -1055,8 +1035,8 @@ def _ensure_app_parent_dirs(parent: Path, owner_uid: int) -> None:
             ) from None
         else:
             raise ConfigError(f"unsafe application directory parent (broken symlink): {parent}")
-        _ensure_app_parent_dirs(parent.parent, owner_uid)
-        _mkdir_app_dir_0700(parent, owner_uid)
+        _ensure_app_parent_dirs(parent.parent, expected_uid)
+        _mkdir_app_dir_0700(parent, expected_uid)
         return
     except OSError as exc:
         raise ConfigError(f"cannot inspect application directory parent {parent}: {exc}") from None
@@ -1070,19 +1050,18 @@ def ensure_app_dir(
     expected_uid: int | None = None,
     create: bool = True,
 ) -> Path:
-    """Ensure ``path`` is a safe application directory; allow same-UID directory symlinks without chmodding targets."""
+    """Ensure ``path`` is a safe application directory; allow same-owner directory links without altering targets."""
     target = Path(path)
-    owner_uid = os.getuid() if expected_uid is None else expected_uid
     try:
         pre_st = os.lstat(target)
     except FileNotFoundError:
         if not create:
             return target
-        _ensure_app_parent_dirs(target.parent, owner_uid)
-        return _mkdir_app_dir_0700(target, owner_uid)
+        _ensure_app_parent_dirs(target.parent, expected_uid)
+        return _mkdir_app_dir_0700(target, expected_uid)
     except OSError as exc:
         raise ConfigError(f"cannot inspect application directory {target}: {exc}") from None
-    return _verify_existing_app_dir(target, pre_st, owner_uid)
+    return _verify_existing_app_dir(target, pre_st, expected_uid)
 
 
 def resolve_app_home_dir(
