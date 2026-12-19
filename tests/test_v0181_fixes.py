@@ -1405,6 +1405,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             self.assertEqual(rc_rem, 0, buf_rem.getvalue())
             self.assertIn("[macos-tcc] NOTE remote/SSH shell detected", buf_rem.getvalue())
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WSL2 host probe and doctor checks")
     def test_wsl_doctor_no_bare_cmd_exe_wasapi_categories_and_interop_hint_and_probe_env(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import tempfile
@@ -324,6 +325,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 allow_return.set()
                 d.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: MacOSPlatform, LinuxPlatform, and WslPlatform disconnect callbacks")
     def test_recorder_lost_callback_nonblocking_and_no_legacy_forwarder_threads(self) -> None:
         """Device disconnect callback is non-blocking onto capture_lane with zero deadlock and no legacy forwarder threads."""
         with tempfile.TemporaryDirectory(prefix="avi-b1-disc-") as td:
@@ -1728,6 +1730,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 stop_release.set()
                 d.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform windowless IPC probe")
     def test_p2_2_windowless_ipc_lightweight_probe_arms_startup_hud_and_honors_cancel_token(self) -> None:
         """P2-2: startup HUD timer arms before windowless lightweight probe, and cancel_token aborts slow WSL probe immediately."""
         with tempfile.TemporaryDirectory(prefix="avi-b1-p22-hud-") as td:

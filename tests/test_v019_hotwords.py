@@ -904,6 +904,20 @@ class TestHotwordsAuditFixesV019(unittest.TestCase):
             self.assertTrue(chk_dir.has_read_error)
             self.assertTrue(any("not a regular file" in w for w in chk_dir.parser_warnings))
 
+            # Simulate Windows CRT os.open(dir) -> PermissionError: parity with POSIX for hotwords & suppress
+            from agent_voice_input.hotwords import load_suppress_table
+
+            with mock.patch(
+                "agent_voice_input.hotwords.os.open",
+                side_effect=PermissionError(13, "Permission denied"),
+            ):
+                tbl_win_dir = load_hotwords_table(hw_path, env=env, use_cache=False)
+                self.assertFalse(tbl_win_dir.exists)
+                self.assertEqual(tbl_win_dir.file_warnings, ())
+                sup_win_dir = load_suppress_table(hw_path, env=env)
+                self.assertFalse(sup_win_dir.exists)
+                self.assertTrue(any("not a regular file" in w for w in sup_win_dir.file_warnings))
+
             rc_dir, _out_d, _err_d = _run_cli(["hotwords", "check", "--config", str(cfg_path)], env)
             self.assertEqual(rc_dir, 1)
 

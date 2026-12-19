@@ -587,6 +587,7 @@ for raw in sys.stdin:
 
 
 class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform shim RPC serialization")
     def test_a2_slow_serial_rec_stop_single_wait_does_not_block_next_rec_start_and_releases_on_timeout(self) -> None:
         sample_wav = _voiced_wav(0.5)
         sample_b64 = base64.b64encode(sample_wav).decode("ascii")
@@ -777,6 +778,7 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 finally:
                     plat_cmp.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform shim RPC reply timeout")
     def test_a2_reply_timeout_never_resends_even_when_allow_retry_true(self) -> None:
         # Even with explicit allow_retry=True, a reply timeout (queue.Empty) MUST NEVER resend
         # a second RPC over the pipe or extend the single rpc_deadline.

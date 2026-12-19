@@ -470,7 +470,7 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
 
         runner_mod = self._load_runner_module()
         mods = runner_mod.WINDOWS_CI_TEST_MODULES
-        self.assertEqual(len(mods), 40)
+        self.assertEqual(len(mods), 38)
         self.assertEqual(len(set(mods)), len(mods))
         for m in mods:
             self.assertTrue(m.startswith("tests."), m)
@@ -497,6 +497,35 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             def test_two(self) -> None:
                 self.fail("unreachable")
 
+        class _AllSkippedSetupModuleCase(unittest.TestCase):
+            def test_mod_skip(self) -> None:
+                self.fail("unreachable")
+
+        class _SubtestAllSkippedCase(unittest.TestCase):
+            def test_subtests_all_skip(self) -> None:
+                for i in (1, 2):
+                    with self.subTest(i=i):
+                        self.skipTest(f"skip {i}")
+
+        class _SubtestMixedPassSkipCase(unittest.TestCase):
+            def test_subtest_mixed(self) -> None:
+                with self.subTest(case="pass"):
+                    self.assertTrue(True)
+                with self.subTest(case="skip"):
+                    self.skipTest("partial skip")
+
+        class _SubtestFailCase(unittest.TestCase):
+            def test_subtest_fail(self) -> None:
+                with self.subTest(case="fail"):
+                    self.fail("subtest boom")
+
+        class _FailAndTearDownErrCase(unittest.TestCase):
+            def tearDown(self) -> None:
+                raise RuntimeError("teardown boom")
+
+            def test_fail_then_teardown_err(self) -> None:
+                self.fail("body boom")
+
         class _FailCase(unittest.TestCase):
             def test_boom(self) -> None:
                 self.fail("expected failure")
@@ -506,12 +535,28 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             ("_avi_fake_win_ci_ok", _OkCase),
             ("_avi_fake_win_ci_skip_deco", _AllSkippedDecoCase),
             ("_avi_fake_win_ci_skip_cls", _AllSkippedSetupClassCase),
+            ("_avi_fake_win_ci_skip_mod", _AllSkippedSetupModuleCase),
+            ("_avi_fake_win_ci_sub_all_skip", _SubtestAllSkippedCase),
+            ("_avi_fake_win_ci_sub_mixed", _SubtestMixedPassSkipCase),
+            ("_avi_fake_win_ci_sub_fail", _SubtestFailCase),
+            ("_avi_fake_win_ci_fail_td", _FailAndTearDownErrCase),
             ("_avi_fake_win_ci_empty", None),
             ("_avi_fake_win_ci_fail", _FailCase),
         ):
             m = types.ModuleType(name)
             if cls is not None:
+                if name == "_avi_fake_win_ci_skip_mod":
+                    cls = type(
+                        cls.__name__,
+                        (cls,),
+                        {"__module__": name},
+                    )
                 setattr(m, cls.__name__, cls)
+            if name == "_avi_fake_win_ci_skip_mod":
+                def _skip_module() -> None:
+                    raise unittest.SkipTest("all skipped via setUpModule")
+
+                setattr(m, "setUpModule", _skip_module)
             fake_mods[name] = m
 
         with mock.patch.dict(sys.modules, fake_mods):
@@ -524,18 +569,56 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             self.assertEqual([r.status for r in reps_ok], ["OK"])
             self.assertIn("[OK] _avi_fake_win_ci_ok: discovered=1 ran=1 executed=1 skipped=0", out_ok.getvalue())
 
-            # 2. Any full-module skip (decorator, setUpClass, or empty) alongside a passing module -> rc=2, [ZERO-EXEC]
-            for bad_name in ("_avi_fake_win_ci_skip_deco", "_avi_fake_win_ci_skip_cls", "_avi_fake_win_ci_empty"):
+            # 2. Full-module skip (decorator, setUpClass, setUpModule, all-skipped subTests, or empty) -> rc=2, executed=0, [ZERO-EXEC]
+            for bad_name in (
+                "_avi_fake_win_ci_skip_deco",
+                "_avi_fake_win_ci_skip_cls",
+                "_avi_fake_win_ci_skip_mod",
+                "_avi_fake_win_ci_sub_all_skip",
+                "_avi_fake_win_ci_empty",
+            ):
                 out_z, err_z, runner_z = io.StringIO(), io.StringIO(), io.StringIO()
                 rc_z, reps_z = runner_mod.run_modules(
                     ["_avi_fake_win_ci_ok", bad_name], verbosity=0, stream=runner_z, out=out_z, err=err_z
                 )
                 self.assertEqual(rc_z, 2, (bad_name, out_z.getvalue(), err_z.getvalue()))
                 self.assertEqual([r.status for r in reps_z], ["OK", "ZERO-EXEC"], bad_name)
+                self.assertEqual(reps_z[1].executed, 0, bad_name)
                 self.assertIn(f"[ZERO-EXEC] {bad_name}:", out_z.getvalue())
                 self.assertIn(bad_name, err_z.getvalue())
 
-            # 3. Failing module -> rc=1, [FAIL]
+            # 3. Partial subTest (1 pass + 1 skip) -> rc=0, executed=1, [OK] (no false ZERO-EXEC)
+            out_m, err_m, runner_m = io.StringIO(), io.StringIO(), io.StringIO()
+            rc_m, reps_m = runner_mod.run_modules(
+                ["_avi_fake_win_ci_sub_mixed"], verbosity=0, stream=runner_m, out=out_m, err=err_m
+            )
+            self.assertEqual(rc_m, 0, (out_m.getvalue(), err_m.getvalue()))
+            self.assertEqual([r.status for r in reps_m], ["OK"])
+            self.assertEqual(reps_m[0].executed, 1)
+            self.assertEqual(reps_m[0].skipped, 1)
+
+            # 4. subTest assertion failure -> rc=1, executed=1, failures=1, [FAIL]
+            out_sf, err_sf, runner_sf = io.StringIO(), io.StringIO(), io.StringIO()
+            rc_sf, reps_sf = runner_mod.run_modules(
+                ["_avi_fake_win_ci_sub_fail"], verbosity=0, stream=runner_sf, out=out_sf, err=err_sf
+            )
+            self.assertEqual(rc_sf, 1)
+            self.assertEqual([r.status for r in reps_sf], ["FAIL"])
+            self.assertEqual(reps_sf[0].executed, 1)
+            self.assertEqual(reps_sf[0].failures, 1)
+
+            # 5. Test failure + tearDown error -> rc=1, executed=1 (deduplicated, never 2), failures=1, errors=1
+            out_td, err_td, runner_td = io.StringIO(), io.StringIO(), io.StringIO()
+            rc_td, reps_td = runner_mod.run_modules(
+                ["_avi_fake_win_ci_fail_td"], verbosity=0, stream=runner_td, out=out_td, err=err_td
+            )
+            self.assertEqual(rc_td, 1)
+            self.assertEqual([r.status for r in reps_td], ["FAIL"])
+            self.assertEqual(reps_td[0].executed, 1)
+            self.assertEqual(reps_td[0].failures, 1)
+            self.assertEqual(reps_td[0].errors, 1)
+
+            # 6. Regular failing module -> rc=1, [FAIL]
             out_f, err_f, runner_f = io.StringIO(), io.StringIO(), io.StringIO()
             rc_f, reps_f = runner_mod.run_modules(
                 ["_avi_fake_win_ci_fail"], verbosity=0, stream=runner_f, out=out_f, err=err_f

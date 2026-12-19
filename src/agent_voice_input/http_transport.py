@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import _os_compat
 from .cancel import CancelToken
 from .config import (
     default_env_file_candidates as _default_env_file_candidates,
@@ -591,6 +592,9 @@ def _create_connection_with_deadline(
     raise last_err
 
 
+_USE_SELECT_ABORT_POLL: bool = _os_compat.needs_socket_read_abort_poll()
+
+
 class _DeadlineSocketIO(socket.SocketIO):
     """SocketIO tightening per-recv socket timeout and releasing abort ownership before fd close."""
 
@@ -600,12 +604,38 @@ class _DeadlineSocketIO(socket.SocketIO):
         mode: str,
         deadline_getter: Callable[[], float | None],
         on_close: Callable[[socket.socket], None] | None = None,
+        is_aborted: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(sock, mode)  # type: ignore[arg-type]
         self._deadline_getter = deadline_getter
         self._on_close = on_close
+        self._is_aborted = is_aborted
 
     def readinto(self, b: Any) -> int | None:
+        if _USE_SELECT_ABORT_POLL and self._is_aborted is not None:
+            # On Windows (WinSock2), shutdown(SD_BOTH) from another thread does not wake
+            # a blocking recv_into() until the peer responds or SO_RCVTIMEO expires.
+            # Wait in short select() slices so cancellation wakes promptly.
+            if self._is_aborted():
+                raise OSError(_ABORT_ERRNO, "HTTP socket read aborted")
+            if not (isinstance(self._sock, ssl.SSLSocket) and self._sock.pending() > 0):
+                while True:
+                    dl_poll = self._deadline_getter()
+                    if dl_poll is not None:
+                        rem_poll = dl_poll - time.monotonic()
+                        if rem_poll <= 0:
+                            self._timeout_occurred = True  # type: ignore[attr-defined]
+                            raise TimeoutError("HTTP socket read exceeded deadline")
+                        wait_s = min(0.05, rem_poll)
+                    else:
+                        wait_s = 0.05
+                    ready, _, err_ready = select.select(
+                        [self._sock], [], [self._sock], max(0.001, wait_s)
+                    )
+                    if self._is_aborted():
+                        raise OSError(_ABORT_ERRNO, "HTTP socket read aborted")
+                    if ready or err_ready:
+                        break
         dl = self._deadline_getter()
         if dl is not None:
             rem = dl - time.monotonic()
@@ -627,6 +657,7 @@ class _DeadlineSocketIO(socket.SocketIO):
 def _make_deadline_response_class(
     deadline_getter: Callable[[], float | None],
     on_fp_closing: Callable[[Any], None] | None = None,
+    is_aborted: Callable[[], bool] | None = None,
 ) -> type[http.client.HTTPResponse]:
     class _BoundDeadlineHTTPResponse(http.client.HTTPResponse):
         def __init__(
@@ -643,7 +674,13 @@ def _make_deadline_response_class(
                 sock._io_refs += 1  # type: ignore[attr-defined]
                 try:
                     self.fp = io.BufferedReader(
-                        _DeadlineSocketIO(sock, "r", deadline_getter, on_close=on_fp_closing)
+                        _DeadlineSocketIO(
+                            sock,
+                            "r",
+                            deadline_getter,
+                            on_close=on_fp_closing,
+                            is_aborted=is_aborted,
+                        )
                     )
                 except BaseException:
                     sock._io_refs -= 1  # type: ignore[attr-defined]
@@ -850,7 +887,9 @@ class _SplitTimeoutConnMixin:
             else 0
         )
         self.response_class = _make_deadline_response_class(  # type: ignore[misc]
-            self._current_read_deadline, self._on_response_fp_closing
+            self._current_read_deadline,
+            self._on_response_fp_closing,
+            is_aborted=lambda: self._aborted,
         )
 
     def make_abort_fn(self) -> Callable[[], None]:

@@ -1,6 +1,7 @@
 """Unit and integration tests for initial recording silence alerts across platforms."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import struct
 import sys
@@ -345,6 +346,7 @@ class TestInitialSilenceMonitor(unittest.TestCase):
 
 
 class TestFfmpegRecorderSilenceCallback(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: FfmpegWavRecorder subprocess pipeline")
     def test_ffmpeg_recorder_fires_all_zero_then_active_and_isolates_callback_error(self) -> None:
         script = (
             "import sys, struct, time\n"
@@ -396,6 +398,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
         invoke_silence_alert_callback(_boom, 7, "low_level")
         self.assertEqual(called, [(7, "low_level")])
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: MacOSPlatform and FfmpegWavRecorder routing")
     def test_macos_initial_start_attaches_silence_and_respawn_does_not(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
@@ -522,6 +525,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
             finally:
                 plat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: LinuxPlatform and FfmpegWavRecorder routing")
     def test_linux_start_recording_attaches_silence_and_blocks_stale_gen(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
@@ -564,6 +568,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
             finally:
                 plat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform and FfmpegWavRecorder routing")
     def test_wsl_wasapi_events_rec_gen_gating_unlocked_callback_and_pulse_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
@@ -650,6 +655,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
             finally:
                 plat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform startup handshake")
     def test_wsl_buffers_early_silence_during_startup_handshake(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
@@ -696,6 +702,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
             finally:
                 plat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform, LinuxPlatform, and FfmpegWavRecorder routing")
     def test_explicit_monitor_source_bypasses_silence_detection_on_wsl_and_linux(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"

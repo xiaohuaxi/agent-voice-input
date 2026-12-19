@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -358,6 +359,7 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             self.assertNotIn("startup_deadzone_ms", lines[2])
             self.assertIs(lines[2]["startup_nonzero_timeout"], True)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: LinuxPlatform and FfmpegWavRecorder PulseAudio path")
     def test_linux_pulse_passive_deadzone_propagates_to_diag_without_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"

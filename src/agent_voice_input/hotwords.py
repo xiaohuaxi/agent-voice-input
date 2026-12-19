@@ -886,18 +886,21 @@ def _load_hotwords_core(
         _evict_cache_key(cache_key, use_cache=use_cache)
         return HotwordsTable(path=target, exists=False), None
     except OSError as exc:
-        is_symlink = False
+        st_err: os.stat_result | None = None
         try:
-            is_symlink = stat.S_ISLNK(os.lstat(target).st_mode)
+            st_err = os.lstat(target)
         except OSError:
             pass
         _evict_cache_key(cache_key, use_cache=use_cache)
-        if is_symlink:
-            warn = (
-                f"refusing to read hotwords through symlink {target}; "
-                "symlink the hotwords/ directory instead"
-            )
-            return HotwordsTable(path=target, exists=False, file_warnings=(warn,)), None
+        if st_err is not None:
+            if stat.S_ISLNK(st_err.st_mode):
+                warn = (
+                    f"refusing to read hotwords through symlink {target}; "
+                    "symlink the hotwords/ directory instead"
+                )
+                return HotwordsTable(path=target, exists=False, file_warnings=(warn,)), None
+            if not stat.S_ISREG(st_err.st_mode):
+                return HotwordsTable(path=target, exists=False), None
         return (
             HotwordsTable(
                 path=target,
@@ -1181,17 +1184,24 @@ def load_suppress_table(
     except FileNotFoundError:
         return SuppressTable(path=target, exists=False)
     except OSError as exc:
-        is_symlink = False
+        st_err_sup: os.stat_result | None = None
         try:
-            is_symlink = stat.S_ISLNK(os.lstat(target).st_mode)
+            st_err_sup = os.lstat(target)
         except OSError:
             pass
-        if is_symlink:
-            warn = (
-                f"refusing to read suppress file through symlink {target}; "
-                "symlink the hotwords/ directory instead"
-            )
-            return SuppressTable(path=target, exists=False, file_warnings=(warn,))
+        if st_err_sup is not None:
+            if stat.S_ISLNK(st_err_sup.st_mode):
+                warn = (
+                    f"refusing to read suppress file through symlink {target}; "
+                    "symlink the hotwords/ directory instead"
+                )
+                return SuppressTable(path=target, exists=False, file_warnings=(warn,))
+            if not stat.S_ISREG(st_err_sup.st_mode):
+                return SuppressTable(
+                    path=target,
+                    exists=False,
+                    file_warnings=(f"unsafe suppress target (not a regular file): {target}",),
+                )
         return SuppressTable(
             path=target,
             exists=False,

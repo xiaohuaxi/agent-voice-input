@@ -281,7 +281,9 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
             ),
         ):
             # Ensure a host-provided lowercase no_proxy cannot shadow the uppercase NO_PROXY under test.
-            os.environ.pop("no_proxy", None)
+            # On Windows os.environ is case-insensitive so popping "no_proxy" would also remove "NO_PROXY".
+            if os.name != "nt":
+                os.environ.pop("no_proxy", None)
             self.assertEqual(_resolve_system_proxy_key("https", "127.0.0.1", 443), "")
             self.assertEqual(_resolve_system_proxy_key("https", "api.internal.corp", 443), "")
             self.assertEqual(_resolve_system_proxy_key("https", "dashscope.aliyuncs.com", 443), "")
@@ -1455,6 +1457,45 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 self.assertEqual(cm_can.exception.retry_kind, "never")
                 self.assertIn("cancelled", str(cm_can.exception).lower())
                 self.assertEqual(evict_all_keepalive_connections(), 0)
+
+                # Simulate Windows WinSock2 select()-poll abort & deadline path even on POSIX hosts
+                with mock.patch("agent_voice_input.http_transport._USE_SELECT_ABORT_POLL", True):
+                    tok_win = CancelToken()
+                    timer_win = threading.Timer(0.05, tok_win.cancel, args=("user_cancelled",))
+                    timer_win.start()
+                    t_win = time.monotonic()
+                    try:
+                        with self.assertRaises(HttpTransportError) as cm_win:
+                            urllib_http_transport(
+                                HttpRequest(
+                                    "https://api.example.invalid/v1/test",
+                                    "POST",
+                                    {},
+                                    b"{}",
+                                    timeout_sec=4.0,
+                                    connect_timeout_sec=3.0,
+                                    cancel_token=tok_win,
+                                )
+                            )
+                    finally:
+                        timer_win.cancel()
+                    self.assertLess(time.monotonic() - t_win, 0.6)
+                    self.assertEqual(cm_win.exception.retry_kind, "never")
+
+                    t_win_to = time.monotonic()
+                    with self.assertRaises(HttpTransportError) as cm_win_to:
+                        urllib_http_transport(
+                            HttpRequest(
+                                "https://api.example.invalid/v1/test",
+                                "POST",
+                                {},
+                                b"{}",
+                                timeout_sec=4.0,
+                                connect_timeout_sec=0.12,
+                            )
+                        )
+                    self.assertLess(time.monotonic() - t_win_to, 0.7)
+                    self.assertEqual(cm_win_to.exception.retry_kind, "transient")
         finally:
             proxy_hang.stop()
 

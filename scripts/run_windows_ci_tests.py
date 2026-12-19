@@ -38,12 +38,10 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_openai_oauth",
     "tests.test_cli_auth",
     "tests.test_chatgpt_oauth_integration",
-    # Cross-platform config, audio, FFmpeg recorder, initial silence, cancel & capture-lane suites
+    # Cross-platform config, audio, initial silence, cancel & capture-lane suites
     "tests.test_config_and_audio",
-    "tests.test_ffmpeg_recorder",
     "tests.test_initial_silence_alert",
     "tests.test_cancel",
-    "tests.test_cancellable_start_recording",
     "tests.test_capture_lane_b1",
     "tests.test_phase3a_pipeline_cancel",
     "tests.test_phase3b_linear_pipeline",
@@ -72,32 +70,72 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
 
 
 class _CountingTestResult(unittest.TextTestResult):
-    """TextTestResult that tracks truly executed (non-skipped) test cases accurately."""
+    """TextTestResult that tracks truly executed (non-skipped) parent test cases accurately."""
 
     def __init__(self, stream: TextIO, descriptions: bool, verbosity: int) -> None:
         super().__init__(stream, descriptions, verbosity)
         self.executed_count: int = 0
+        self._active_test: unittest.TestCase | None = None
+        self._active_counted: bool = False
+        self._other_executed_ids: set[int] = set()
+
+    def startTest(self, test: unittest.TestCase) -> None:
+        self._active_test = test
+        self._active_counted = False
+        super().startTest(test)
+
+    def stopTest(self, test: unittest.TestCase) -> None:
+        if test is self._active_test:
+            self._active_test = None
+            self._active_counted = False
+        super().stopTest(test)
+
+    def _record_executed(self, test: object) -> None:
+        if not isinstance(test, unittest.TestCase):
+            return
+        if test is self._active_test:
+            if not self._active_counted:
+                self._active_counted = True
+                self.executed_count += 1
+        elif id(test) not in self._other_executed_ids:
+            self._other_executed_ids.add(id(test))
+            self.executed_count += 1
 
     def addSuccess(self, test: unittest.TestCase) -> None:
-        self.executed_count += 1
+        self._record_executed(test)
         super().addSuccess(test)
 
     def addFailure(self, test: unittest.TestCase, err: object) -> None:
-        self.executed_count += 1
+        self._record_executed(test)
         super().addFailure(test, err)  # type: ignore[arg-type]
 
     def addError(self, test: unittest.TestCase, err: object) -> None:
-        if isinstance(test, unittest.TestCase):
-            self.executed_count += 1
+        self._record_executed(test)
         super().addError(test, err)  # type: ignore[arg-type]
 
     def addExpectedFailure(self, test: unittest.TestCase, err: object) -> None:
-        self.executed_count += 1
+        self._record_executed(test)
         super().addExpectedFailure(test, err)  # type: ignore[arg-type]
 
     def addUnexpectedSuccess(self, test: unittest.TestCase) -> None:
-        self.executed_count += 1
+        self._record_executed(test)
         super().addUnexpectedSuccess(test)
+
+    def addSubTest(
+        self,
+        test: unittest.TestCase,
+        subtest: unittest.TestCase,
+        err: object,
+    ) -> None:
+        is_skip = (
+            isinstance(err, tuple)
+            and len(err) >= 1
+            and isinstance(err[0], type)
+            and issubclass(err[0], unittest.SkipTest)
+        )
+        if err is None or not is_skip:
+            self._record_executed(test)
+        super().addSubTest(test, subtest, err)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)

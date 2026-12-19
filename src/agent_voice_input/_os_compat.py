@@ -836,6 +836,11 @@ def process_tree_eof_grace_sec() -> float:
     return 0.5 if is_windows() else 0.3
 
 
+def needs_socket_read_abort_poll() -> bool:
+    """Return True on platforms where ``socket.shutdown(SHUT_RDWR)`` does not wake a blocking recv()."""
+    return is_windows()
+
+
 class ChildProcessTree:
     """Cross-platform managed subprocess tree (POSIX process group; Windows Job Object)."""
 
@@ -3752,6 +3757,7 @@ __all__ = [
     "iter_windows_ancestor_chain",
     "local_cli_fallback_candidates",
     "mkdir_private",
+    "needs_socket_read_abort_poll",
     "pid_is_alive",
     "posix_process_group_alive",
     "probe_pid_liveness",

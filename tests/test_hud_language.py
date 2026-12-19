@@ -279,6 +279,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(default_hud_duration_ms("error"), 2600)
         self.assertEqual(default_hud_duration_ms("asr_timeout"), 2600)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform HUD RPC")
     def test_wsl_platform_hud_production_rpc_and_probe_never_launch_real_powershell(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -450,6 +451,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(info["ui_culture"], "zh-CN")
         self.assertEqual(info["ui_lang"], "zh")
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: MacOSPlatform HUD RPC")
     def test_macos_platform_hud_bilingual_rpc_and_posix_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -748,6 +750,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             self.assertEqual(format_hud_text(state, "zh"), zh_txt)
             self.assertEqual(format_hud_text(state, "en"), en_txt)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform and MacOSPlatform HUD layer routing")
     def test_hud_layer_routing_and_dual_capsule_rpc_contract(self) -> None:
         for ctrl_st in ("", "   ", "idle", "hide", "hide_toast", "hide_all", " HIDE_TOAST ", " HIDE_ALL "):
             self.assertEqual(hud_layer_for_state(ctrl_st), "control", msg=ctrl_st)
@@ -1198,6 +1201,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             self.assertEqual(sc_js_err, {})
             self.assertIn("wslpath unavailable", sc_msg_err)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform HUD countdown RPC")
     def test_countdown_warn_threshold_hint_copy_and_hud_rpc_fields(self) -> None:
         from agent_voice_input.config import AudioConfig
 
@@ -1322,6 +1326,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom):
                     self.assertNotEqual(node.module, "audioop", msg=str(py_file))
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: FfmpegWavRecorder, WslPlatform, and MacOSPlatform live level")
     def test_ffmpeg_recorder_live_level_and_one_way_hud_level_rpc_safety(self) -> None:
         import struct
         import threading

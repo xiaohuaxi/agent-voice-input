@@ -573,6 +573,7 @@ class TestReceiverFingerprintAndPersistenceStore(unittest.TestCase):
             )
             self.assertFalse(hist_path.exists())
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: fcntl.flock ENOLCK fallback semantics")
     def test_directory_lock_contention_and_unsupported_flock_fallback(self) -> None:
         fp = compute_receiver_fingerprint(provider="deepseek")
         cfg = GeneralHistoryConfig(enabled=True, scope="global")

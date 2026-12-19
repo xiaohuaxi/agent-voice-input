@@ -2828,6 +2828,7 @@ class TestGeneralHistoryRealWorldE2EScenarios(unittest.TestCase):
 class TestGrokBotAndGeneralHistorySeam(unittest.TestCase):
     """Cross-feature integration seams between macOS Grok Bot sessions and GeneralHistoryStore."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS Grok Bot deep container paths exceed Windows MAX_PATH")
     def test_seam_active_grokbot_agent_mode_neither_reads_nor_writes_general_history(self) -> None:
         """(a) Active Grok Bot conversation promotes to agent mode and neither reads nor writes GeneralHistoryStore."""
         wav_bytes = _make_test_wav(duration_sec=0.5)
@@ -2906,6 +2907,7 @@ class TestGrokBotAndGeneralHistorySeam(unittest.TestCase):
             finally:
                 daemon.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS Grok Bot deep container paths exceed Windows MAX_PATH")
     def test_seam_empty_grokbot_degraded_general_switch_bot_drift_isolates_general_history(self) -> None:
         """(b) Empty-conversation Grok Bot degrades to general with same_window_verifier; switching bots
         either pre-Stage1 (origin_drifted) or pre-delivery (verifier rejects -> clipboard) preserves

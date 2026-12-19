@@ -148,6 +148,22 @@ def _collect_compiled_runtime_loads(
     return names, dotted
 
 
+_POSIX_ONLY_OS_ATTRS: frozenset[str] = frozenset(
+    {"getuid", "geteuid", "fchmod", "killpg"}
+)
+
+
+def _minimal_python_subprocess_env(**extra: str) -> dict[str, str]:
+    env: dict[str, str] = {"PYTHONPATH": str(SRC_DIR)}
+    if os.name == "nt":
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+    env.update(extra)
+    return env
+
+
 def _verify_module_patch_chain(
     *,
     mod_obj: types.ModuleType | None,
@@ -162,6 +178,8 @@ def _verify_module_patch_chain(
     if mod_obj is not None:
         cur: object = mod_obj
         for seg in attr_parts:
+            if os.name == "nt" and cur is os and seg in _POSIX_ONLY_OS_ATTRS:
+                break
             if not hasattr(cur, seg):
                 return f"attribute segment {seg!r} does not exist at runtime"
             cur = getattr(cur, seg)
@@ -886,7 +904,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
         )
         p = subprocess.run(
             [sys.executable, "-c", code],
-            env={"PYTHONPATH": str(SRC_DIR)},
+            env=_minimal_python_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=10,
@@ -915,7 +933,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
         )
         p_patch = subprocess.run(
             [sys.executable, "-c", patch_code],
-            env={"PYTHONPATH": str(SRC_DIR)},
+            env=_minimal_python_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=10,
@@ -985,13 +1003,14 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 ") if f'agent_voice_input.{m}' in sys.modules]; "
                 "assert not heavy, f'valid session-hook payload loaded heavy modules: {heavy}'"
             )
-            sub_env = {
-                "PYTHONPATH": str(SRC_DIR),
-                "HOME": str(iso_home),
-                "AGENT_VOICE_INPUT_HOME": str(iso_avi_home),
-                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(iso_rt),
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            }
+            sub_env = _minimal_python_subprocess_env(
+                HOME=str(iso_home),
+                USERPROFILE=str(iso_home),
+                LOCALAPPDATA=str(iso_home / "AppData" / "Local"),
+                AGENT_VOICE_INPUT_HOME=str(iso_avi_home),
+                AGENT_VOICE_INPUT_RUNTIME_DIR=str(iso_rt),
+                PATH=os.environ.get("PATH", "/usr/bin:/bin"),
+            )
             popen_kw: dict[str, object] = {"start_new_session": True} if os.name == "posix" else {}
             p = subprocess.run(
                 [sys.executable, "-c", code],

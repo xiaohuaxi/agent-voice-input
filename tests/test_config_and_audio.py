@@ -443,6 +443,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
                     cli_overrides={"hotkey.hold_cancel_ms": 800.5},
                 )
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform and MacOSPlatform shim command builders")
     def test_hotkey_hold_cancel_defaults_legacy_alignment_and_validation(self) -> None:
         from agent_voice_input.config import HotkeyConfig, _validate_hotkey_config
 
@@ -2276,6 +2277,7 @@ class AudioProcTests(unittest.TestCase):
         mplat.cancel_recording()
         self.assertEqual(seen_drains, [0.65, 0.0, 0.20, 0.0])
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: FfmpegWavRecorder subprocess and PulseAudio env")
     def test_ffmpeg_recorder_stderr_observability_and_pulse_env_fallback(self) -> None:
         from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_wsl import _pulse_env
