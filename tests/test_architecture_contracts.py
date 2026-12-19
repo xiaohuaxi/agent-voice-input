@@ -3263,9 +3263,19 @@ class TestDocsContractDriftGuards(unittest.TestCase):
 
         mismatches: list[str] = []
         for rel_path, want_hex in sorted(expected.items()):
-            got_hex = hashlib.sha256((vendor_dir / rel_path).read_bytes()).hexdigest()
+            raw_bytes = (vendor_dir / rel_path).read_bytes()
+            got_hex = hashlib.sha256(raw_bytes).hexdigest()
             if got_hex != want_hex:
-                mismatches.append(f"{rel_path}: expected {want_hex}, got {got_hex}")
+                crlf_hint = ""
+                if (
+                    b"\r\n" in raw_bytes
+                    and hashlib.sha256(raw_bytes.replace(b"\r\n", b"\n")).hexdigest() == want_hex
+                ):
+                    crlf_hint = (
+                        " (pure CRLF line-ending mismatch; preserve any local edits first, "
+                        "then re-checkout LF per .gitattributes)"
+                    )
+                mismatches.append(f"{rel_path}: expected {want_hex}, got {got_hex}{crlf_hint}")
         self.assertEqual(mismatches, [], f"Vendored file SHA-256 mismatch: {mismatches}")
 
 

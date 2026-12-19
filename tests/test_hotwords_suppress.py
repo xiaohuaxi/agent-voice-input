@@ -25,6 +25,7 @@ from agent_voice_input.hotwords import (
     SuppressConflict,
     _HOTWORDS_CACHE,
     _HOTWORDS_CACHE_LOCK,
+    _hotwords_cache_key,
     check_hotwords_file,
     clear_hotwords_cache,
     find_suppress_conflicts,
@@ -450,7 +451,7 @@ class TestAtomicReplaceIfUnchanged(unittest.TestCase):
 
             # Prime cache, then fail dir fsync with EIO -> cache must already be invalidated after os.replace
             load_hotwords_table(p_path, env=env, use_cache=True)
-            cache_key = os.path.realpath(str(p_path))
+            cache_key = _hotwords_cache_key(p_path)
             with _HOTWORDS_CACHE_LOCK:
                 self.assertIn(cache_key, _HOTWORDS_CACHE)
             fsync_calls[0] = 0

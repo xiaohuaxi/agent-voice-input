@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import os
 from pathlib import Path
@@ -1565,6 +1566,14 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
                 self.assertEqual(s_miss.file_warnings, ())
 
                 real_lstat = os.lstat
+                real_readlink = os.readlink
+                real_realpath = os.path.realpath
+                leaf_targets = {
+                    str(personal),
+                    str(suppress),
+                    os.path.normcase(os.path.abspath(str(personal))),
+                    os.path.normcase(os.path.abspath(str(suppress))),
+                }
 
                 def _lstat_for_targets(fake_st: object):
                     targets = {str(personal), str(suppress)}
@@ -1576,16 +1585,39 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
 
                     return _wrapped
 
-                # 2. Pre-open lstat symlink (stat.S_ISLNK) refused before os.open
+                def _forbid_leaf_realpath(p: object, *a: object, **kw: object):
+                    ps = os.fspath(p)  # type: ignore[arg-type]
+                    if str(ps) in leaf_targets or os.path.normcase(os.path.abspath(str(ps))) in leaf_targets:
+                        raise AssertionError(f"must not call os.path.realpath on leaf target: {ps!r}")
+                    return real_realpath(ps, *a, **kw)
+
+                def _forbid_leaf_readlink(p: object, *a: object, **kw: object):
+                    ps = os.fspath(p)  # type: ignore[arg-type]
+                    if str(ps) in leaf_targets or os.path.normcase(os.path.abspath(str(ps))) in leaf_targets:
+                        raise AssertionError(f"must not call os.readlink on leaf target: {ps!r}")
+                    return real_readlink(ps, *a, **kw)
+
+                # 2. Pre-open lstat symlink (stat.S_ISLNK) refused before os.open and without realpath/readlink on leaf;
+                #    also verify previously cached regular-file entry is evicted using the slot cache key.
+                t_cached = load_hotwords_table(personal, env=env, use_cache=True)
+                self.assertTrue(t_cached.exists)
+                cache_key = hw_mod._hotwords_cache_key(personal)
+                with hw_mod._HOTWORDS_CACHE_LOCK:
+                    self.assertIn(cache_key, hw_mod._HOTWORDS_CACHE)
+
                 fake_lnk = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
                 with (
                     mock.patch.object(hw_mod.os, "lstat", side_effect=_lstat_for_targets(fake_lnk)),
+                    mock.patch.object(hw_mod.os.path, "realpath", side_effect=_forbid_leaf_realpath),
+                    mock.patch.object(os, "readlink", side_effect=_forbid_leaf_readlink),
                     mock.patch.object(hw_mod.os, "open", side_effect=AssertionError("must not open symlink")),
                 ):
-                    t_lnk = load_hotwords_table(personal, env=env, use_cache=False)
+                    t_lnk = load_hotwords_table(personal, env=env, use_cache=True)
                     self.assertFalse(t_lnk.exists)
                     self.assertEqual(len(t_lnk.file_warnings), 1)
                     self.assertIn("symlink the hotwords/ directory instead", t_lnk.file_warnings[0])
+                    with hw_mod._HOTWORDS_CACHE_LOCK:
+                        self.assertNotIn(cache_key, hw_mod._HOTWORDS_CACHE)
 
                     s_lnk = load_suppress_table(suppress, env=env)
                     self.assertFalse(s_lnk.exists)
@@ -1596,6 +1628,8 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
                 fake_reg_reparse = SimpleNamespace(st_mode=stat.S_IFREG | 0o666)
                 with (
                     mock.patch.object(hw_mod.os, "lstat", side_effect=_lstat_for_targets(fake_reg_reparse)),
+                    mock.patch.object(hw_mod.os.path, "realpath", side_effect=_forbid_leaf_realpath),
+                    mock.patch.object(os, "readlink", side_effect=_forbid_leaf_readlink),
                     mock.patch.object(hw_mod._os_compat, "is_reparse_link", return_value=True),
                     mock.patch.object(hw_mod.os, "open", side_effect=AssertionError("must not open reparse link")),
                 ):
@@ -1608,6 +1642,60 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
                     self.assertFalse(s_rp.exists)
                     self.assertEqual(len(s_rp.file_warnings), 1)
                     self.assertIn("symlink the hotwords/ directory instead", s_rp.file_warnings[0])
+
+            # 4. _hotwords_cache_key handles root/dotdot paths, normcase, realpath OSError fallback,
+            #    and POSIX parent-symlink + '..' without premature lexical abspath folding.
+            root_path = Path(os.path.abspath(os.sep))
+            self.assertEqual(
+                hw_mod._hotwords_cache_key(root_path),
+                os.path.normcase(os.path.realpath(str(root_path))),
+            )
+            self.assertEqual(
+                hw_mod._hotwords_cache_key(hw_dir / ".."),
+                os.path.normcase(os.path.realpath(str(hw_dir / ".."))),
+            )
+            with mock.patch.object(hw_mod.os.path, "realpath", side_effect=OSError(errno.EINVAL, "bad reparse")):
+                self.assertEqual(
+                    hw_mod._hotwords_cache_key(personal),
+                    os.path.normcase(os.path.abspath(str(personal))),
+                )
+            with mock.patch.object(hw_mod.os.path, "normcase", side_effect=lambda s: s.lower()):
+                self.assertEqual(
+                    hw_mod._hotwords_cache_key(hw_dir / "Personal.TXT"),
+                    hw_mod._hotwords_cache_key(hw_dir / "personal.txt"),
+                )
+
+            if os.name != "nt":
+                from agent_voice_input.hotwords_edit import replace_hotwords_file_if_unchanged
+
+                real_root = tmp / "real_root"
+                real_sub = real_root / "sub"
+                real_sub.mkdir(parents=True)
+                real_personal = real_root / "personal.txt"
+                real_personal.write_text("Alpha\n", encoding="utf-8")
+                link_sub = tmp / "link_sub"
+                os.symlink(real_sub, link_sub)
+                via_dotdot = link_sub / ".." / "personal.txt"
+
+                expected_key = hw_mod._hotwords_cache_key(real_personal)
+                self.assertEqual(hw_mod._hotwords_cache_key(via_dotdot), expected_key)
+                self.assertNotEqual(expected_key, hw_mod._hotwords_cache_key(tmp / "personal.txt"))
+
+                t_sym = load_hotwords_table(via_dotdot, env=env, use_cache=True)
+                self.assertTrue(t_sym.exists)
+                self.assertEqual(t_sym.terms, ("Alpha",))
+                with hw_mod._HOTWORDS_CACHE_LOCK:
+                    self.assertIn(expected_key, hw_mod._HOTWORDS_CACHE)
+
+                self.assertTrue(
+                    replace_hotwords_file_if_unchanged(
+                        real_personal, b"Alpha\n", "Beta\n", env=env
+                    )
+                )
+                with hw_mod._HOTWORDS_CACHE_LOCK:
+                    self.assertNotIn(expected_key, hw_mod._HOTWORDS_CACHE)
+                t_sym_after = load_hotwords_table(via_dotdot, env=env, use_cache=True)
+                self.assertEqual(t_sym_after.terms, ("Beta",))
 
 
 if __name__ == "__main__":

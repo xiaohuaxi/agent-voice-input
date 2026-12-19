@@ -27,6 +27,7 @@ from .hotwords import (
     _decode_hotwords_bytes,
     _ensure_hotwords_parent_dirs,
     _has_forbidden_line_chars,
+    _hotwords_cache_key,
     _invalidate_hotwords_cache_entry,
     _parse_entry_cleaned_line,
     _parse_hotwords_core,
@@ -233,7 +234,7 @@ def _atomic_write_bytes_0600(
     _inspect_writable_target(target)
     _ensure_hotwords_parent_dirs(target, env=env, create=True)
 
-    cache_key = os.path.realpath(str(target))
+    cache_key = _hotwords_cache_key(target)
     try:
         _zerokit_atomic_io.atomic_write_bytes(target, payload, mode=0o600)
     except _zerokit_atomic_io.DirectorySyncError:

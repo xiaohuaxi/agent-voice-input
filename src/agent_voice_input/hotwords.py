@@ -853,6 +853,27 @@ def _store_cache_entry(cache_key: str, sig: tuple[int, int, int, int, int], tabl
         _HOTWORDS_CACHE[cache_key] = (sig, table)
 
 
+def _realpath_or_abspath(path_spec: str) -> str:
+    try:
+        return os.path.realpath(path_spec)
+    except OSError:
+        return os.path.abspath(path_spec)
+
+
+def _hotwords_cache_key(target: Path) -> str:
+    """Resolve canonical parent directory without dereferencing a leaf symlink/reparse target."""
+    raw = str(target)
+    drive, tail = os.path.splitdrive(raw)
+    stripped_tail = tail.rstrip(os.sep + (os.altsep or ""))
+    if stripped_tail:
+        raw = drive + stripped_tail
+    raw_parent, leaf = os.path.split(raw)
+    if leaf and leaf not in (".", ".."):
+        real_parent = _realpath_or_abspath(raw_parent or ".")
+        return os.path.normcase(os.path.join(real_parent, leaf))
+    return os.path.normcase(_realpath_or_abspath(raw))
+
+
 def _is_leaf_link_without_nofollow(target: Path) -> bool:
     """Best-effort pre-open symlink/reparse check on platforms lacking ``os.O_NOFOLLOW``."""
     try:
@@ -881,7 +902,7 @@ def _load_hotwords_core(
     if target is None:
         return HotwordsTable(path=None, exists=False), None
 
-    cache_key = os.path.realpath(str(target))
+    cache_key = _hotwords_cache_key(target)
     try:
         _ensure_hotwords_parent_dirs(target, env=env, create=False)
     except ConfigError as exc:

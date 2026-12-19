@@ -203,9 +203,9 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32000, "message": "backend boot failed"}}}})
                 continue
             if scenario == "slow_prewarm":
-                gate_path = os.environ.get("FAKE_AGY_GATE", "")
+                gate_path = os.environ.get("AGY_TEST_GATE", "")
                 if gate_path:
-                    dl_g = time.monotonic() + 5.0
+                    dl_g = time.monotonic() + 10.0
                     while time.monotonic() < dl_g and not os.path.exists(gate_path):
                         time.sleep(0.005)
             elif scenario == "hang_prewarm":
@@ -1954,7 +1954,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 # Concurrent / repeated calls are strictly idempotent (single worker spawn, single session/list)
                 for _ in range(5):
                     ref.prepare_session("sess-warm")
-                dl = time.monotonic() + 3.0
+                dl = time.monotonic() + 5.0
                 while time.monotonic() < dl and (ref._worker is None or ref._prewarm_active > 0):
                     time.sleep(0.01)
                 self.assertIsNotNone(ref._worker)
@@ -2002,7 +2002,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rt_dir, log_file, env = self._setup_fake_env(td, scenario="slow_prewarm")
             prewarm_gate = Path(td) / "prewarm.gate"
-            env = dict(env, FAKE_AGY_GATE=str(prewarm_gate))
+            env = dict(env, AGY_TEST_GATE=str(prewarm_gate))
             ref = AgyRefiner(
                 Config(refiner=RefinerConfig(provider="agy")),
                 env=env,
@@ -2034,11 +2034,23 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             ref._worker_lock = _OverlapGateLock()  # type: ignore[assignment]
             try:
                 ref.prepare_session("sess-overlap")
-                # Wait until prewarm thread has spawned worker & entered session/list
-                dl = time.monotonic() + 3.0
-                while time.monotonic() < dl and not ref._worker_is_prewarm:
+                # Wait until prewarm thread has spawned worker & actually entered session/list (blocked on AGY_TEST_GATE)
+                dl = time.monotonic() + 5.0
+                entered_list = False
+                while time.monotonic() < dl:
+                    if ref._worker_is_prewarm and any(
+                        e.get("event") == "rpc" and e.get("method") == "session/list"
+                        for e in _read_jsonl(log_file)
+                    ):
+                        entered_list = True
+                        break
                     time.sleep(0.005)
-                self.assertTrue(ref._worker_is_prewarm, "prewarm thread did not enter session/list")
+                self.assertTrue(
+                    entered_list and ref._worker_is_prewarm,
+                    f"prewarm thread did not enter session/list "
+                    f"(worker_is_prewarm={ref._worker_is_prewarm}, prewarm_active={ref._prewarm_active}, "
+                    f"events={_read_jsonl(log_file)})",
+                )
                 r1 = ref.refine("并发重叠到达", session_key="sess-overlap")
                 self.assertTrue(prewarm_gate.exists(), "refine() did not overlap with in-flight prewarm")
                 self.assertEqual(r1.used_fallback, "")
@@ -2057,7 +2069,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
         # 3. close() and evict_connections() cleanly abort an in-flight hang_prewarm with zero leaked procs/threads
         for action in ("close", "evict"):
             with tempfile.TemporaryDirectory() as td:
-                rt_dir, _, env = self._setup_fake_env(td, scenario="hang_prewarm")
+                rt_dir, log_file, env = self._setup_fake_env(td, scenario="hang_prewarm")
                 ref = AgyRefiner(
                     Config(refiner=RefinerConfig(provider="agy")),
                     env=env,
@@ -2066,17 +2078,28 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 )
                 try:
                     ref.prepare_session("sess-abort")
-                    dl = time.monotonic() + 2.0
-                    while time.monotonic() < dl and ref._worker is None:
+                    dl = time.monotonic() + 5.0
+                    entered_hang = False
+                    while time.monotonic() < dl:
+                        if ref._worker is not None and any(
+                            e.get("event") == "rpc" and e.get("method") == "session/list"
+                            for e in _read_jsonl(log_file)
+                        ):
+                            entered_hang = True
+                            break
                         time.sleep(0.01)
-                    self.assertIsNotNone(ref._worker)
+                    self.assertTrue(
+                        entered_hang and ref._worker is not None,
+                        f"hang_prewarm did not enter session/list "
+                        f"(worker={ref._worker}, events={_read_jsonl(log_file)})",
+                    )
                     pid = ref._worker.proc.pid  # type: ignore[union-attr]
                     t0 = time.monotonic()
                     if action == "close":
                         ref.close()
                     else:
                         self.assertEqual(ref.evict_connections(), 1)
-                        dl2 = time.monotonic() + 2.0
+                        dl2 = time.monotonic() + 5.0
                         while time.monotonic() < dl2 and ref._prewarm_active > 0:
                             time.sleep(0.01)
                     self.assertLess(time.monotonic() - t0, 2.5)
@@ -2119,7 +2142,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             )
             try:
                 ref_u.prepare_session("sess-unsup")
-                dl = time.monotonic() + 2.0
+                dl = time.monotonic() + 5.0
                 while time.monotonic() < dl and (ref_u._worker is None or ref_u._prewarm_active > 0):
                     time.sleep(0.01)
                 self.assertIsNotNone(ref_u._worker)
@@ -2140,7 +2163,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             )
             try:
                 ref_e.prepare_session("sess-lerr")
-                dl = time.monotonic() + 2.0
+                dl = time.monotonic() + 5.0
                 while time.monotonic() < dl and ref_e._prewarm_active > 0:
                     time.sleep(0.01)
                 # Failed prewarm must cleanly discard worker instead of leaving a broken process

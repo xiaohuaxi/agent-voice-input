@@ -1,0 +1,4 @@
+# Preserve exact LF bytes for vendored py-zerokit files so SHA-256 verification
+# (`py-zerokit-vendor check` and unit tests) matches vendor.txt on Windows
+# checkouts even when Git core.autocrlf=true.
+src/agent_voice_input/_vendor/** text=auto eol=lf
