@@ -141,12 +141,16 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
         sys.stderr.flush()
         sys.exit(1)
 
-    model_options = [
-        {{"value": "gemini-helium", "name": "Gemini Helium"}},
-        {{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}},
-        {{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}},
-        {{"value": "gpt-oss-120b-medium", "name": "Fixed Medium"}},
-    ]
+    _env_models = os.environ.get("AGY_TEST_MODELS", "").strip()
+    if _env_models:
+        model_options = [{{"value": m, "name": m}} for m in json.loads(_env_models)]
+    else:
+        model_options = [
+            {{"value": "gemini-helium", "name": "Gemini Helium"}},
+            {{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}},
+            {{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}},
+            {{"value": "gpt-oss-120b-medium", "name": "Fixed Medium"}},
+        ]
     tl_options = [
         {{"value": "low", "name": "Low"}},
         {{"value": "medium", "name": "Medium"}},
@@ -4072,6 +4076,270 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertIn("</personal_dictation_log>", p_txt)
                 self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
                 self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
+
+    def test_agy_default_model_lightweight_fallback_selection_and_fail_closed(self) -> None:
+        # Step 0: exact match on default path returns requested model unchanged (even if boron/lithium exist)
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-boron", "gemini-lithium", "Gemini-Helium", "gemini-4-hydrogen"],
+                model_explicit=False,
+            ),
+            ("Gemini-Helium", None),
+        )
+
+        # Step 1: full priority chain boron > beryllium > lithium > helium > flash-lite > hydrogen > flash
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                [
+                    "gemini-5-flash",
+                    "gemini-4-hydrogen",
+                    "gemini-4-flash-lite",
+                    "gemini-5-helium",
+                    "gemini-lithium",
+                    "gemini-beryllium",
+                    "gemini-boron",
+                ],
+                model_explicit=False,
+            ),
+            ("gemini-boron", None),
+        )
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-4-flash", "gemini-4-hydrogen", "gemini-5-helium", "gemini-lithium"],
+                model_explicit=False,
+            ),
+            ("gemini-lithium", None),
+        )
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-4-flash", "gemini-4-hydrogen", "gemini-5-helium"],
+                model_explicit=False,
+            ),
+            ("gemini-5-helium", None),
+        )
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-4-flash", "gemini-4-hydrogen", "gemini-4-flash-lite"],
+                model_explicit=False,
+            ),
+            ("gemini-4-flash-lite", None),
+        )
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-5-flash", "gemini-4-hydrogen"],
+                model_explicit=False,
+            ),
+            ("gemini-4-hydrogen", None),
+        )
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-4-neon", "gemini-4-flash", "gemini-5-flash", "gemini-4.5-flash"],
+                model_explicit=False,
+            ),
+            ("gemini-5-flash", None),
+        )
+        # Same tier: major/minor version descending, then available_models original order
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-4-flash", "gemini-4.5-flash", "gemini-4.2-flash"],
+                model_explicit=False,
+            ),
+            ("gemini-4.5-flash", None),
+        )
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-helium-alpha", "gemini-helium-beta"],
+                model_explicit=False,
+            ),
+            ("gemini-helium-alpha", None),
+        )
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-helium-2", "gemini-helium-3"],
+                model_explicit=False,
+            ),
+            ("gemini-helium-3", None),
+        )
+
+        # Step 2: fail-closed when only expensive / non-lightweight models remain
+        expensive_only = [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5",
+            "claude-sonnet-4",
+            "gemini-3-pro",
+            "gemini-4-ultra-flash",
+            "gemini-4-pro-helium",
+            "gpt-oss-120b-medium",
+        ]
+        with self.assertRaises(_AgyRpcError) as cm_fc:
+            _agy_match_model("gemini-helium", expensive_only, model_explicit=False)
+        self.assertEqual(cm_fc.exception.source, "config")
+        for m in ("gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"):
+            self.assertIn(m, str(cm_fc.exception))
+
+        # Explicit model=True NEVER falls back even when lightweight candidates exist
+        with self.assertRaises(_AgyRpcError) as cm_exp:
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-lithium", "gemini-4-hydrogen", "gemini-4-flash"],
+                model_explicit=True,
+            )
+        self.assertEqual(cm_exp.exception.source, "config")
+        self.assertIn("gemini-helium", str(cm_exp.exception))
+
+    def test_agy_default_fallback_end_to_end_hot_session_and_cli_ping(self) -> None:
+        # 1. Default refiner.model falls back to gemini-lithium, logs concisely, keeps thought_level (minimal->low),
+        #    propagates resolved_model to RefinerResult.model and loaded_sessions on warm turn 2.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            env["AGY_TEST_MODELS"] = json.dumps(
+                ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-lithium", "gemini-4-flash"]
+            )
+            cfg_default = Config(
+                refiner=RefinerConfig(
+                    provider="agy",
+                    effort="minimal",
+                    include_git_status=False,
+                )
+            )
+            self.assertFalse(cfg_default.refiner.has_explicit_model("agy"))
+            ref = AgyRefiner(cfg_default, env=env, runtime_dir=rt_dir)
+            try:
+                with self.assertLogs("agent_voice_input.refiner_agy", level="INFO") as log_cm:
+                    r1 = ref.refine("第一句测试", session_key="sess-fb-1")
+                self.assertEqual(r1.used_fallback, "")
+                self.assertEqual(r1.model, "gemini-lithium")
+                self.assertTrue(
+                    any("gemini-helium" in msg and "gemini-lithium" in msg for msg in log_cm.output),
+                    log_cm.output,
+                )
+
+                # Warm turn 2 hits loaded_sessions hot path and keeps resolved_model == gemini-lithium
+                r2 = ref.refine("第二句测试", session_key="sess-fb-1")
+                self.assertEqual(r2.used_fallback, "")
+                self.assertEqual(r2.model, "gemini-lithium")
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            set_opts = [e["params"] for e in rpcs if e["method"] == "session/set_config_option"]
+            self.assertEqual(
+                [(p["configId"], p["value"]) for p in set_opts],
+                [("model", "gemini-lithium"), ("thought_level", "low")],
+            )
+
+        # 2. Default path fail-closed when only expensive models exist
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_MODELS"] = json.dumps(
+                ["gemini-4-neon", "gemini-4-carbon", "gemini-pro-orchestrator-neon", "claude-opus-5-5"]
+            )
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                res = ref.refine("高配兜底拒升级")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("no lightweight Gemini fallback", res.warning)
+            finally:
+                ref.close()
+
+        # 3. Explicit refiner.model = "gemini-helium" strictly fails closed without falling back
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_MODELS"] = json.dumps(["gemini-4-hydrogen", "gemini-lithium"])
+            cfg_explicit = Config(
+                refiner=RefinerConfig(
+                    provider="agy",
+                    model="gemini-helium",
+                    include_git_status=False,
+                )
+            )
+            self.assertTrue(cfg_explicit.refiner.has_explicit_model("agy"))
+            ref = AgyRefiner(cfg_explicit, env=env, runtime_dir=rt_dir)
+            try:
+                res = ref.refine("显式模型拒绝回退")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("unknown agy model 'gemini-helium'", res.warning)
+            finally:
+                ref.close()
+
+        # 4. cli_ping._probe_stage_ping preserves model_explicit=False for default agy and True for explicit agy
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_MODELS"] = json.dumps(["gemini-4-carbon", "gemini-4-hydrogen", "gemini-lithium"])
+            env["AGENT_VOICE_INPUT_RUNTIME_DIR"] = str(rt_dir)
+            creds = resolve_credentials(Config(), env)
+
+            cfg_def = Config(refiner=RefinerConfig(provider="agy", include_git_status=False))
+            st_def, _, msg_def = cli_ping._probe_stage_ping(
+                stage="refiner",
+                provider="agy",
+                cfg=cfg_def,
+                creds=creds,
+                env=env,
+                base_url="",
+                transport=None,
+                cache={},
+                target_model="gemini-helium",
+                timeout_sec=10.0,
+                allow_inference=True,
+            )
+            self.assertEqual(st_def, "OK", msg_def)
+            self.assertIn("model=gemini-lithium", msg_def)
+
+            st_def_empty, _, msg_def_empty = cli_ping._probe_stage_ping(
+                stage="refiner",
+                provider="agy",
+                cfg=cfg_def,
+                creds=creds,
+                env=env,
+                base_url="",
+                transport=None,
+                cache={},
+                target_model="",
+                timeout_sec=10.0,
+                allow_inference=True,
+            )
+            self.assertEqual(st_def_empty, "OK", msg_def_empty)
+            self.assertIn("model=gemini-lithium", msg_def_empty)
+
+            cfg_exp = Config(
+                refiner=RefinerConfig(
+                    provider="agy",
+                    model="gemini-helium",
+                    include_git_status=False,
+                )
+            )
+            st_exp, _, msg_exp = cli_ping._probe_stage_ping(
+                stage="refiner",
+                provider="agy",
+                cfg=cfg_exp,
+                creds=creds,
+                env=env,
+                base_url="",
+                transport=None,
+                cache={},
+                target_model="gemini-helium",
+                timeout_sec=10.0,
+                allow_inference=True,
+            )
+            self.assertEqual(st_exp, "FAIL", msg_exp)
+            self.assertIn("unknown agy model 'gemini-helium'", msg_exp)
 
 
 if __name__ == "__main__":

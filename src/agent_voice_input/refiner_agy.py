@@ -482,7 +482,71 @@ def _agy_canonical_effort_token(raw: str) -> str:
     return low
 
 
-def _agy_match_model(requested_model: str, available_models: Sequence[str]) -> tuple[str | None, str | None]:
+_AGY_FALLBACK_EXCLUDED_TOKENS: frozenset[str] = frozenset(
+    {"orchestrator", "neon", "carbon", "pro", "claude", "opus", "sonnet", "ultra"}
+)
+_AGY_FALLBACK_TIER_PRIORITY: tuple[str, ...] = (
+    "boron",
+    "beryllium",
+    "lithium",
+    "helium",
+    "flash-lite",
+    "hydrogen",
+    "flash",
+)
+_AGY_TOKEN_RE = re.compile(r"[a-z]+|[0-9]+")
+_AGY_LEADING_VER_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?=-|$)")
+_AGY_FALLBACK_VER_RE = re.compile(r"(?<=-)(\d{1,2})(?:\.(\d{1,2}))?(?=-|$)")
+
+
+def _agy_extract_model_version(model_low: str) -> tuple[int, int]:
+    m = _AGY_LEADING_VER_RE.match(model_low) or _AGY_FALLBACK_VER_RE.search(model_low)
+    if not m:
+        return (0, 0)
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
+def _agy_lightweight_tier(tokens: Sequence[str]) -> int | None:
+    token_set = set(tokens)
+    if token_set & _AGY_FALLBACK_EXCLUDED_TOKENS:
+        return None
+    has_flash_lite = "flashlite" in token_set or any(
+        tokens[i] == "flash" and tokens[i + 1] == "lite" for i in range(len(tokens) - 1)
+    )
+    for rank, tier in enumerate(_AGY_FALLBACK_TIER_PRIORITY):
+        if tier == "flash-lite":
+            if has_flash_lite:
+                return rank
+        elif tier in token_set:
+            return rank
+    return None
+
+
+def _agy_select_lightweight_fallback(available_models: Sequence[str]) -> str | None:
+    best_key: tuple[int, int, int, int] | None = None
+    best_model: str | None = None
+    for idx, raw in enumerate(available_models):
+        low = raw.strip().lower()
+        if not low.startswith("gemini-"):
+            continue
+        tokens = _AGY_TOKEN_RE.findall(low)
+        tier = _agy_lightweight_tier(tokens)
+        if tier is None:
+            continue
+        major, minor = _agy_extract_model_version(low)
+        key = (tier, -major, -minor, idx)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_model = raw
+    return best_model
+
+
+def _agy_match_model(
+    requested_model: str,
+    available_models: Sequence[str],
+    *,
+    model_explicit: bool = True,
+) -> tuple[str | None, str | None]:
     if not requested_model.strip():
         return None, None
     req = requested_model.strip().lower()
@@ -496,6 +560,15 @@ def _agy_match_model(requested_model: str, available_models: Sequence[str]) -> t
         exact_base = [m for m in available_models if m.lower() == base]
         if len(exact_base) == 1:
             return exact_base[0], suffix
+    if not model_explicit:
+        fallback = _agy_select_lightweight_fallback(available_models)
+        if fallback is not None:
+            return fallback, None
+        raise _AgyRpcError(
+            f"unknown agy default model {requested_model!r} and no lightweight Gemini fallback found "
+            f"(available: {', '.join(available_models)})",
+            source="config",
+        )
     raise _AgyRpcError(
         f"unknown agy model {requested_model!r} (available: {', '.join(available_models)})",
         source="config",
@@ -999,6 +1072,7 @@ class AgyRefiner(BaseRefiner):
         deadline: float | None = None,
         prompt_text: str | None = None,
         requested_model: str = "",
+        model_explicit: bool = True,
         requested_effort: str = "",
         effort_explicit: bool = False,
         conversation_id: str = "",
@@ -1363,12 +1437,13 @@ class AgyRefiner(BaseRefiner):
                     source="conversation",
                 )
 
+            model_key = f"{requested_model}:{'1' if model_explicit else '0'}"
             effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
             loaded_entry = worker.loaded_sessions.get(conversation_id) if conversation_id else None
             if (
                 conversation_id
                 and loaded_entry is not None
-                and loaded_entry[0] == requested_model
+                and loaded_entry[0] == model_key
                 and loaded_entry[1] == effort_key
             ):
                 # Hot path: live worker already holds this session with configured model & effort.
@@ -1429,10 +1504,26 @@ class AgyRefiner(BaseRefiner):
                 current_model = str(model_entry.get("currentValue") or "") if isinstance(model_entry, Mapping) else ""
 
                 target_model, implied_effort = (
-                    _agy_match_model(requested_model, available_models)
+                    _agy_match_model(
+                        requested_model,
+                        available_models,
+                        model_explicit=model_explicit,
+                    )
                     if requested_model.strip()
                     else (current_model or None, None)
                 )
+                if (
+                    not model_explicit
+                    and target_model
+                    and implied_effort is None
+                    and requested_model.strip()
+                    and target_model.lower() != requested_model.strip().lower()
+                ):
+                    logger.info(
+                        "agy default model %r unavailable; falling back to lightweight candidate %r",
+                        requested_model.strip(),
+                        target_model,
+                    )
                 if target_model and target_model != current_model:
                     cfg_res = _unwrap_rpc(
                         _rpc_call(
@@ -1468,7 +1559,7 @@ class AgyRefiner(BaseRefiner):
                             "session/set_config_option",
                         )
                 if track_loaded_session and use_reusable:
-                    worker.record_loaded_session(sid, requested_model, effort_key, resolved_model)
+                    worker.record_loaded_session(sid, model_key, effort_key, resolved_model)
 
             active_prompt_sid = sid
             try:
@@ -1641,6 +1732,7 @@ class AgyRefiner(BaseRefiner):
                     f"OK ({ms}ms, ACP initialize handshake; model access not verified — omit --no-infer to run live inference check)",
                 )
             validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
+            model_explicit = self.cfg.refiner.has_explicit_model("agy")
             requested_effort = self.cfg.refiner.effective_effort("agy")
             effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
             _, _, resolved_model, _, _ = self._run_acp_session(
@@ -1649,6 +1741,7 @@ class AgyRefiner(BaseRefiner):
                 timeout_sec=timeout_sec,
                 prompt_text=f"{_AGY_PROMPT_PREFIX}Reply OK",
                 requested_model=requested_model,
+                model_explicit=model_explicit,
                 requested_effort=requested_effort,
                 effort_explicit=effort_explicit,
                 reuse_worker=False,
@@ -1780,6 +1873,7 @@ class AgyRefiner(BaseRefiner):
         )
         want_fidelity_reminder = _agy_should_use_fidelity_reminder(eff_mode, clean_draft, ctx_chars)
         prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
+        model_explicit = self.cfg.refiner.has_explicit_model("agy")
         effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
         effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
         norm_session_key = session_key.strip()
@@ -1999,6 +2093,7 @@ class AgyRefiner(BaseRefiner):
                         deadline=wall_attempt_dl,
                         prompt_text=full_prompt,
                         requested_model=requested_model,
+                        model_explicit=model_explicit,
                         requested_effort=requested_effort,
                         effort_explicit=effort_explicit,
                         conversation_id="",
@@ -2086,6 +2181,7 @@ class AgyRefiner(BaseRefiner):
                                     deadline=wall_attempt_dl,
                                     prompt_text=resume_prompt,
                                     requested_model=requested_model,
+                                    model_explicit=model_explicit,
                                     requested_effort=requested_effort,
                                     effort_explicit=effort_explicit,
                                     conversation_id=resume_cid,

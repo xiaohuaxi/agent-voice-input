@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Lightweight `availableModels` fallback on the default `agy` refiner path**: Propagated `model_explicit = cfg.refiner.has_explicit_model("agy")` through `AgyRefiner.refine()`, `AgyRefiner.probe_ping()`, and `cli_ping._probe_stage_ping()` (fixing `cli_ping.py` so implicit default `agy` configs no longer flip `_model_explicit` to `True`). Explicit `refiner.model` configs remain strictly exact-matched and fail closed (`source="config"`), while the implicit default path tries exact case-insensitive `gemini-helium` first and, if retired from `agy acp`'s advertised model options, selects the highest-priority lightweight `gemini-*` candidate (`boron > beryllium > lithium > helium > flash-lite > hydrogen > flash`, then version descending and original order, strictly excluding `orchestrator`/`neon`/`carbon`/`pro`/`claude`/`opus`/`sonnet`/`ultra`)—failing closed if no lightweight Gemini candidate exists so it never silently upgrades to expensive models.
+
 ## [0.27.1] - 2026-12-19
 
 ### Changed

@@ -596,11 +596,25 @@ def _probe_stage_ping(
         from .refiner_agy import AgyRefiner
 
         agy_budget = max(0.05, float(timeout_sec))
+        raw_target = (target_model or "").strip()
+        model_for_ping = (
+            eff_model
+            if (
+                cfg.refiner.has_explicit_model("agy")
+                or (raw_target and raw_target != cfg.refiner.effective_model("agy"))
+            )
+            else ""
+        )
+        effort_for_ping = (
+            cfg.refiner.effort if cfg.refiner.has_explicit_effort("agy") else ""
+        )
         ping_cfg = dataclasses.replace(
             cfg,
             refiner=dataclasses.replace(
                 cfg.refiner,
-                model=eff_model,
+                provider="agy",
+                model=model_for_ping,
+                effort=effort_for_ping,
                 timeout_sec=min(float(cfg.refiner.timeout_sec), agy_budget),
             ),
         )
