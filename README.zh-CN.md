@@ -5,7 +5,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![Python 3.10+](https://img.shields.io/pypi/pyversions/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![CI](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **专为 Coding Agent 打造的会话感知语音输入——听得懂你的仓库、对话与远端 SSH。**  
-轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（原生 🧪 与 WSL 2）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**。深度适配 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI 终端 + macOS 桌面端），同时开箱覆盖桌面 IDE、远端 SSH 与日常应用。
+轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（原生 🧪 与 WSL 2）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**。深度适配 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI 终端 + macOS / 原生 Windows 🧪 桌面端），同时开箱覆盖桌面 IDE、远端 SSH 与日常应用。
 
 ![agent-voice-input 口语精修示例：结合活跃仓库上下文将“把那个奥斯点派里的登录超时……不对，是 refresh token 的过期时间改成七天，顺便补个单测”整理成准确指向 auth.py 与 refresh_token 的书面指令；二阶段精修可复用 ChatGPT（官方 OpenAI OAuth / codex-cli）或 Antigravity (agy) 订阅免额外精修 API 费](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-zh.png)
 
@@ -13,7 +13,7 @@
 - **识别与精修分离，复用 ChatGPT / AGY 订阅**：一阶段仅需低成本 ASR Key（OpenRouter、百炼、DeepSeek），二阶段复用 **ChatGPT**（官方 OAuth）或 **Antigravity (`agy`)** 订阅免额外精修 API 费，也可单 Key 通跑两阶段。
 - **口误改口直出清晰指令，永不自动回车**：支持停顿、中途改口与中英混排，精修后填回输入框由你人工核对再发送。
 - **边想边说，内置 VAD 裁静音**：纯标准库 VAD 预裁空白与长停顿，默认最长 10 分钟不断流（可调或不限），兼降延迟与计费时长。
-- **项目与个人热词库（支持语音管理与 Agent 维护）**：在 `personal.txt` 中维护专词与误听别名贯通两阶段，二阶段精修期可直接语音增删词条与误听别名（如“把 KestrelDB 加进热词库”或“顺便把卡夫卡识别成 Kafka 记进词库”，默认开启 `[hotwords] inline_commands = true`，纯指令零误贴并弹 toast 提示），也可由 Coding Agent 定期复盘迭代。
+- **项目与个人热词库（支持语音管理与 Agent 维护）**：在 `personal.txt` 中维护专词与误听别名贯通两阶段，或直接通过语音增删词条与误听别名——支持纯指令、正文中顺带夹杂指令以及跨轮指代纠错（如“把 KestrelDB 加进热词库”“顺便把卡夫卡识别成 Kafka 记进词库”或“刚才那个不是 X，是 Y”）。默认开启（`[hotwords] inline_commands = true`），纯指令零误贴并弹 toast 提示（仅二阶段文本精修生效，单跳多模态或 `refiner = "off"` 不触发），也可由 Coding Agent 定期复盘迭代。
 - **纯本地、零遥测、零三方依赖**：录音、裁静音与上下文路由均在本机直连所选渠道，无作者服务器、免 SSH 麦克风转发，纯 Python 标准库运行。
 
 ## 演示
@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/418410b4-9dca-494e-af5a-5e695e78fe42
 
 ## 快速上手
 
-> **同时开着 Claude Desktop `Quick Write`？** Quick Write 默认快捷键为 macOS **右 Command** / Windows **右 Ctrl**，与本工具 MacBook（`RCommand`）和 WSL 2（`RControl`）默认键一致。改掉任意一方快捷键，或在 `~/.agent-voice-input/config.toml` 的 `[hotkey]` 下设置 `scope = "coding"`（仅在终端和代码编辑器 / IDE 生效），即可并行分工、零冲突。
+> **同时开着 Claude Desktop `Quick Write`？** Quick Write 默认快捷键为 macOS **右 Command** / Windows **右 Ctrl**，与本工具 MacBook（`RCommand`）及原生 Windows / WSL 2（`RControl`）默认键一致。改掉任意一方快捷键，或在 `~/.agent-voice-input/config.toml`（原生 Windows 配置根目录为 `%LOCALAPPDATA%\agent-voice-input\`）的 `[hotkey]` 下设置 `scope = "coding"`（仅在终端和代码编辑器 / IDE 生效），即可并行分工、零冲突。
 
 ### 方式 A：让 Coding Agent 帮你装好配好（推荐）
 
@@ -132,7 +132,7 @@ if ($LASTEXITCODE -eq 0) { agent-voice-input start }
 
 **免费语音输入法 + Agent Skill / Hook** 会遇到三道结构限制：
 - **提交前原地改好再审阅，且跨应用统一**：`agent-voice-input` 把精修文本填回输入框、**永不自动回车**，统一覆盖终端、IDE、浏览器与 SSH。提交 Hook 只能在各自 Agent *回车之后*介入（Claude Code 与 Codex 不能原地替换已提交消息，Antigravity 无 `UserPromptSubmit` Hook）。
-- **仓库术语贯通两阶段**：通用输入法不读取活跃仓库符号，也无法跨 Agent 共用误听别名。支持热词的 ASR 在一阶段直接注入项目词（如百炼支持 150 词），DeepSeek 等纯音频 ASR 则在二阶段利用词表与别名纠偏。
+- **仓库术语贯通两阶段**：通用输入法不读取活跃仓库符号，也无法跨 Agent 共用误听别名。支持热词的 ASR 在一阶段直接注入项目词（如当前默认 OpenRouter `MAI-Transcribe-2.5` 支持高达 1,000 条 `keyterms`，百炼支持 150 词），DeepSeek 等纯音频 ASR 则在二阶段利用词表与别名纠偏。
 - **边际成本极低**：二阶段复用 ChatGPT（官方 OpenAI OAuth）或 Antigravity (`agy`) 订阅，一阶段经本地 VAD 裁掉长停顿后再计费（如 OpenRouter `mai-transcribe-2.5` 送识别音频约 `$0.10/小时`）。
 
 完整对比（含 Whisper / Qwen3-ASR 等本地开源 ASR 与 Typeless / Wispr Flow / Superwhisper 等商业听写软件）：[为什么需要 `agent-voice-input`？](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md)。
@@ -186,7 +186,7 @@ agent-voice-input install-service|uninstall-service|service-status   # 原生 Wi
 agent-voice-input key-test                                           # 测试按键扫描码与修饰键捕获
 ```
 
-- **热词与升级/卸载**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（原生 Windows 位于 `%LOCALAPPDATA%\agent-voice-input\hotwords\personal.txt`，或运行 `hotwords add 词条 --pin --alias ...`，也可在二阶段精修开启 `[hotwords] inline_commands = true` 时直接语音增删，置顶 `!` 与 `# keep` 词条受保护防整词误删（仍可单删误听别名）、`suppress.txt` 拦截已拒收词条）即时热加载。升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`（PowerShell 5.1 请先运行 `uv tool upgrade agent-voice-input`，再执行 `if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`）。卸载 *（保留配置与热词）*：macOS/Linux/WSL 2 运行 `agent-voice-input stop && uv tool uninstall agent-voice-input`；原生 Windows 运行 `uninstall.ps1`（依次停服、清理 `HKCU\...\Run` 自启项并卸载包；传 `-Purge` 仅清理默认 AVI 数据目录，自定义 `AGENT_VOICE_INPUT_HOME` 路径需手工删除）—— 彻底清理清单见[使用指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)。
+- **热词与升级/卸载**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（原生 Windows 位于 `%LOCALAPPDATA%\agent-voice-input\hotwords\personal.txt`，或运行 `hotwords add 词条 --pin --alias ...`，也可在开启 `[hotwords] inline_commands = true` 时直接语音增删词条与误听别名——仅二阶段文本精修生效，单跳多模态或 `refiner = "off"` 不触发；置顶 `!` 与 `# keep` 词条受保护防整词误删（仍可单删误听别名）、`suppress.txt` 拦截已拒收词条）即时热加载。升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`（PowerShell 5.1 请先运行 `uv tool upgrade agent-voice-input`，再执行 `if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`）。卸载 *（保留配置与热词）*：macOS/Linux/WSL 2 运行 `agent-voice-input stop && uv tool uninstall agent-voice-input`；原生 Windows 运行 `uninstall.ps1`（依次停服、清理 `HKCU\...\Run` 自启项并卸载包；传 `-Purge` 仅清理默认 AVI 数据目录，自定义 `AGENT_VOICE_INPUT_HOME` 路径需手工删除）—— 彻底清理清单见[使用指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)。
 
 <details>
 <summary>可选：随终端自动启动脚本（<code>~/.zshrc</code> 或 <code>~/.bashrc</code>）</summary>
