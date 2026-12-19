@@ -496,14 +496,44 @@ _AGY_FALLBACK_TIER_PRIORITY: tuple[str, ...] = (
 )
 _AGY_TOKEN_RE = re.compile(r"[a-z]+|[0-9]+")
 _AGY_LEADING_VER_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?=-|$)")
-_AGY_FALLBACK_VER_RE = re.compile(r"(?<=-)(\d{1,2})(?:\.(\d{1,2}))?(?=-|$)")
+_AGY_DATE_SEGMENT_RE = re.compile(
+    r"(?<=-)(?:\d{4}-\d{2}(?:-\d{2})?|\d{2}-\d{4}|\d{2}-\d{2})(?=-|$)"
+)
+_AGY_FALLBACK_VER_RE = re.compile(
+    r"(?<=-)(?:(0)\.(\d{1,2})|([1-9]\d?)(?:\.(\d{1,2}))?)(?=-|$)"
+)
+_AGY_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def _agy_safe_model_label(
+    model: str,
+    env: Mapping[str, str] | None = None,
+    cfg: Config | None = None,
+    *,
+    max_len: int = 128,
+) -> str:
+    txt = str(model or "")
+    if not txt:
+        return ""
+    safe = redact_secrets(txt, env, cfg=cfg)
+    safe = _AGY_CONTROL_CHARS_RE.sub(" ", safe)
+    safe = " ".join(safe.split())
+    if len(safe) > max_len:
+        return safe[: max_len - 3].rstrip() + "..."
+    return safe
 
 
 def _agy_extract_model_version(model_low: str) -> tuple[int, int]:
-    m = _AGY_LEADING_VER_RE.match(model_low) or _AGY_FALLBACK_VER_RE.search(model_low)
+    m = _AGY_LEADING_VER_RE.match(model_low)
+    if m:
+        return (int(m.group(1)), int(m.group(2) or 0))
+    stripped = _AGY_DATE_SEGMENT_RE.sub("", model_low)
+    m = _AGY_FALLBACK_VER_RE.search(stripped)
     if not m:
         return (0, 0)
-    return (int(m.group(1)), int(m.group(2) or 0))
+    major = m.group(1) if m.group(1) is not None else m.group(3)
+    minor = m.group(2) if m.group(1) is not None else m.group(4)
+    return (int(major), int(minor or 0))
 
 
 def _agy_lightweight_tier(tokens: Sequence[str]) -> int | None:
@@ -1087,6 +1117,7 @@ class AgyRefiner(BaseRefiner):
         cold_task_reminder: str = "",
         sys_prompt_appended_out: list[bool] | None = None,
         expected_sys_prompt_appended: bool | None = None,
+        resolved_model_out: list[str] | None = None,
     ) -> tuple[str, str, str, _TokenUsageTuple, int]:
         """Run one ACP turn (reusing the warm ``agy acp`` worker when ``reuse_worker=True``)."""
         t_start = time.monotonic()
@@ -1521,10 +1552,10 @@ class AgyRefiner(BaseRefiner):
                 ):
                     logger.info(
                         "agy default model %r unavailable; falling back to lightweight candidate %r",
-                        requested_model.strip(),
-                        target_model,
+                        _agy_safe_model_label(requested_model.strip(), self.env, self.cfg),
+                        _agy_safe_model_label(target_model, self.env, self.cfg),
                     )
-                if target_model and target_model != current_model:
+                if target_model and target_model.lower() != current_model.lower():
                     cfg_res = _unwrap_rpc(
                         _rpc_call(
                             "session/set_config_option",
@@ -1534,10 +1565,23 @@ class AgyRefiner(BaseRefiner):
                     )
                     if isinstance(cfg_res.get("configOptions"), list):
                         config_options = list(cfg_res["configOptions"])
-                    model_entry = _agy_config_entry(config_options, "model")
-                    current_model = (
-                        str(model_entry.get("currentValue") or "") if isinstance(model_entry, Mapping) else ""
-                    ) or target_model
+                        model_entry = _agy_config_entry(config_options, "model")
+                        reported_model = (
+                            str(model_entry.get("currentValue") or "").strip()
+                            if isinstance(model_entry, Mapping)
+                            else ""
+                        )
+                        if reported_model and reported_model.lower() != target_model.lower():
+                            safe_target = _agy_safe_model_label(target_model, self.env, self.cfg)
+                            safe_reported = _agy_safe_model_label(reported_model, self.env, self.cfg)
+                            raise _AgyRpcError(
+                                f"agy ACP model switch to {safe_target!r} did not take effect "
+                                f"(currentValue={safe_reported!r})",
+                                source="config",
+                            )
+                        current_model = reported_model or target_model
+                    else:
+                        current_model = target_model
 
                 resolved_model = target_model or current_model or requested_model
                 eff_tl = _agy_match_effort(
@@ -1549,18 +1593,39 @@ class AgyRefiner(BaseRefiner):
                 )
                 if eff_tl is not None:
                     tl_entry = _agy_config_entry(config_options, "thought_level")
-                    current_tl = str(tl_entry.get("currentValue") or "") if isinstance(tl_entry, Mapping) else ""
-                    if eff_tl != current_tl:
-                        _unwrap_rpc(
+                    current_tl = (
+                        str(tl_entry.get("currentValue") or "").strip()
+                        if isinstance(tl_entry, Mapping)
+                        else ""
+                    )
+                    if eff_tl.lower() != current_tl.lower():
+                        tl_res = _unwrap_rpc(
                             _rpc_call(
                                 "session/set_config_option",
                                 {"sessionId": sid, "configId": "thought_level", "value": eff_tl},
                             ),
                             "session/set_config_option",
                         )
+                        if isinstance(tl_res.get("configOptions"), list):
+                            config_options = list(tl_res["configOptions"])
+                            tl_entry = _agy_config_entry(config_options, "thought_level")
+                            reported_tl = (
+                                str(tl_entry.get("currentValue") or "").strip()
+                                if isinstance(tl_entry, Mapping)
+                                else ""
+                            )
+                            if reported_tl and reported_tl.lower() != eff_tl.lower():
+                                safe_tl = _agy_safe_model_label(reported_tl, self.env, self.cfg)
+                                raise _AgyRpcError(
+                                    f"agy ACP thought_level switch to {eff_tl!r} did not take effect "
+                                    f"(currentValue={safe_tl!r})",
+                                    source="config",
+                                )
                 if track_loaded_session and use_reusable:
                     worker.record_loaded_session(sid, model_key, effort_key, resolved_model)
 
+            if resolved_model and resolved_model_out is not None:
+                resolved_model_out[0] = resolved_model
             active_prompt_sid = sid
             try:
                 prompt_res = _unwrap_rpc(
@@ -1749,7 +1814,9 @@ class AgyRefiner(BaseRefiner):
                 cancel_token=cancel_token,
             )
             ms = _ms(t0, self.clock_fn)
-            shown_model = resolved_model or requested_model
+            shown_model = _agy_safe_model_label(
+                resolved_model or requested_model, self.env, self.cfg
+            )
             return "OK", ms, f"OK ({ms}ms, live inference verified: model={shown_model})"
         except _AgyRpcError as exc:
             ms = _ms(t0, self.clock_fn)
@@ -2107,6 +2174,7 @@ class AgyRefiner(BaseRefiner):
                             AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER if want_fidelity_reminder else ""
                         ),
                         sys_prompt_appended_out=sys_appended_box,
+                        resolved_model_out=resolved_model_box,
                     )
                     _clear_thread_state()
                     return (
@@ -2191,6 +2259,7 @@ class AgyRefiner(BaseRefiner):
                                     thought_stats_out=thought_stats_box,
                                     on_prompt_dispatch=_clear_thread_state,
                                     expected_sys_prompt_appended=prev_sys_prompt_appended,
+                                    resolved_model_out=resolved_model_box,
                                 )
                                 _clear_thread_state()
                                 resumed = True

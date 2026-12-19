@@ -1457,7 +1457,16 @@ def _build_transcript_archive_record(
         draft = asr_draft
     else:
         refiner_provider = ref_res.provider.strip() or None
-        refiner_model = (ref_res.model or "").strip() or None
+        refiner_model = (
+            sanitize_model_display(
+                ref_res.model,
+                redact_fn=lambda s: redact_secrets(
+                    s, env, cfg=cfg, extra_secrets=extra_secrets
+                ),
+                max_len=128,
+            )
+            or None
+        )
         fb_val = (ref_res.used_fallback or "").strip()
         refiner_fallback = bool(fb_val and fb_val != "single_hop_passthrough")
         draft = asr_draft

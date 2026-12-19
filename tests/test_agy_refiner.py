@@ -56,12 +56,14 @@ from agent_voice_input.refiner_agy import (  # noqa: E402
     _AgyRpcError,
     _agy_child_env,
     _agy_convert_usage,
+    _agy_extract_model_version,
     _agy_final_block_candidates,
     _agy_fit_full_prompt,
     _agy_head_cut_reference_block,
     _agy_match_effort,
     _agy_match_model,
     _agy_replace_task_reminder,
+    _agy_safe_model_label,
     _agy_select_reject_option_id,
     _agy_should_use_fidelity_reminder,
     _agy_supports_system_prompt_append,
@@ -243,10 +245,20 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
             cid = params.get("configId")
             val = params.get("value")
             cur_model, cur_tl = sessions_cfg.get(sid, ("gemini-4-carbon", "high"))
+            if scenario == "set_config_no_options":
+                if cid == "model":
+                    cur_model = val
+                elif cid == "thought_level":
+                    cur_tl = val
+                sessions_cfg[sid] = (cur_model, cur_tl)
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+                continue
             if cid == "model":
-                cur_model = val
+                if scenario != "ignore_model_switch":
+                    cur_model = val
             elif cid == "thought_level":
-                cur_tl = val
+                if scenario != "ignore_tl_switch":
+                    cur_tl = val
             sessions_cfg[sid] = (cur_model, cur_tl)
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": _cfg_opts(sid)}}}})
         elif method == "session/prompt":
@@ -389,6 +401,9 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "blocked: 机密口述草稿内容789", "response": "partial"}}}})
                 continue
             if scenario == "empty_once" and call_idx == 1:
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+                continue
+            if scenario == "empty_always" or (scenario == "empty_on_prompt2" and prompt_idx == 2):
                 _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
                 continue
 
@@ -4170,6 +4185,31 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             ),
             ("gemini-helium-3", None),
         )
+        # Date suffixes (-09-2025, -05-20, -2025-09, -2025-09-20) must NOT be misparsed as model versions
+        self.assertEqual(_agy_extract_model_version("gemini-flash-preview-09-2025"), (0, 0))
+        self.assertEqual(_agy_extract_model_version("gemini-flash-preview-05-20"), (0, 0))
+        self.assertEqual(_agy_extract_model_version("gemini-flash-2025-09"), (0, 0))
+        self.assertEqual(_agy_extract_model_version("gemini-flash-2025-09-20"), (0, 0))
+        self.assertEqual(_agy_extract_model_version("gemini-flash-09"), (0, 0))
+        self.assertEqual(_agy_extract_model_version("gemini-flash-0.5"), (0, 5))
+        self.assertEqual(_agy_extract_model_version("gemini-flash-3.5-preview-09-2025"), (3, 5))
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-flash-preview-09-2025", "gemini-flash-3.5"],
+                model_explicit=False,
+            ),
+            ("gemini-flash-3.5", None),
+        )
+        self.assertEqual(
+            _agy_match_model(
+                "gemini-helium",
+                ["gemini-flash-preview-05-20", "gemini-flash-2"],
+                model_explicit=False,
+            ),
+            ("gemini-flash-2", None),
+        )
+        self.assertEqual(_agy_safe_model_label(""), "")
 
         # Step 2: fail-closed when only expensive / non-lightweight models remain
         expensive_only = [
@@ -4340,6 +4380,178 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             )
             self.assertEqual(st_exp, "FAIL", msg_exp)
             self.assertIn("unknown agy model 'gemini-helium'", msg_exp)
+
+    def test_agy_config_switch_verification_attempted_model_tracking_and_log_redaction(self) -> None:
+        # 1. Explicit model switch mismatch fails closed: never sends session/prompt or writes loaded_sessions
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="ignore_model_switch")
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", model="gemini-helium", max_retries=2, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                res = ref.refine("显式切模冲突", session_key="sess-mm-exp")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertEqual(res.retries, 0)
+                self.assertIn("did not take effect", res.warning)
+                self.assertIn("gemini-4-carbon", res.warning)
+                self.assertIsNone(ref._worker)
+            finally:
+                ref.close()
+            methods = [e["method"] for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            self.assertNotIn("session/prompt", methods)
+
+        # 2. Default fallback model switch mismatch fails closed: never sends session/prompt or writes loaded_sessions
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="ignore_model_switch")
+            env["AGY_TEST_MODELS"] = json.dumps(["gemini-4-carbon", "gemini-lithium"])
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                res = ref.refine("默认回退切模冲突", session_key="sess-mm-def")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertEqual(res.retries, 0)
+                self.assertIn("gemini-lithium", res.warning)
+                self.assertIn("gemini-4-carbon", res.warning)
+                self.assertIsNone(ref._worker)
+            finally:
+                ref.close()
+            methods = [e["method"] for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            self.assertNotIn("session/prompt", methods)
+
+        # 3. thought_level switch mismatch fails closed: never sends session/prompt or writes loaded_sessions
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="ignore_tl_switch")
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", effort="low", max_retries=2, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                res = ref.refine("思考档切模冲突", session_key="sess-tl-mm")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertEqual(res.retries, 0)
+                self.assertIn("thought_level switch", res.warning)
+                self.assertIn("high", res.warning)
+                self.assertIsNone(ref._worker)
+            finally:
+                ref.close()
+            methods = [e["method"] for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            self.assertNotIn("session/prompt", methods)
+
+        # 4. doctor --ping (allow_inference=True) also fails closed on model / thought_level mismatch
+        for scen, expected_msg in (
+            ("ignore_model_switch", "model switch"),
+            ("ignore_tl_switch", "thought_level switch"),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                rt_dir, log_file, env = self._setup_fake_env(td, scenario=scen)
+                env["AGY_TEST_MODELS"] = json.dumps(["gemini-4-carbon", "gemini-lithium"])
+                env["AGENT_VOICE_INPUT_RUNTIME_DIR"] = str(rt_dir)
+                creds = resolve_credentials(Config(), env)
+                st, _, msg = cli_ping._probe_stage_ping(
+                    stage="refiner",
+                    provider="agy",
+                    cfg=Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                    creds=creds,
+                    env=env,
+                    base_url="",
+                    transport=None,
+                    cache={},
+                    target_model="gemini-helium",
+                    timeout_sec=10.0,
+                    allow_inference=True,
+                )
+                self.assertEqual(st, "FAIL", msg)
+                self.assertIn(expected_msg, msg)
+                methods = [e["method"] for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                self.assertNotIn("session/prompt", methods)
+
+        # 5. set_config_option returning {} without configOptions still succeeds cleanly
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td, scenario="set_config_no_options")
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                res = ref.refine("无回包配置选项")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.model, "gemini-helium")
+            finally:
+                ref.close()
+
+        # 6. Cold turn inference failure records actual attempted fallback model (gemini-lithium, not gemini-helium)
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td, scenario="empty_always")
+            env["AGY_TEST_MODELS"] = json.dumps(["gemini-4-carbon", "gemini-lithium"])
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                res = ref.refine("冷轮空回答归因", session_key="sess-fail-cold")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertEqual(res.model, "gemini-lithium")
+            finally:
+                ref.close()
+
+        # 7. Hot turn (loaded_sessions hit) inference failure records actual fallback model
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="empty_on_prompt2")
+            env["AGY_TEST_MODELS"] = json.dumps(["gemini-4-carbon", "gemini-lithium"])
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("热轮首轮", session_key="sess-fail-hot")
+                self.assertEqual(r1.used_fallback, "")
+                self.assertEqual(r1.model, "gemini-lithium")
+                r2 = ref.refine("热轮次轮空回答", session_key="sess-fail-hot")
+                self.assertEqual(r2.used_fallback, "asr_draft")
+                self.assertEqual(r2.model, "gemini-lithium")
+            finally:
+                ref.close()
+            rpcs = [e["method"] for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            self.assertEqual(rpcs.count("session/prompt"), 2)
+            self.assertEqual(rpcs.count("session/new"), 1)
+
+        # 8. Fallback log and probe_ping redact secret-like tokens and cap length (<= 128 chars)
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            fake_secret = "sk-proj-" + ("z" * 28)
+            dirty_model = f"gemini-lithium-{fake_secret} " + ("x" * 160)
+            env["AGY_TEST_MODELS"] = json.dumps(["gemini-4-carbon", dirty_model])
+            env["AGENT_VOICE_INPUT_RUNTIME_DIR"] = str(rt_dir)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                with self.assertLogs("agent_voice_input.refiner_agy", level="INFO") as log_cm:
+                    res = ref.refine("脱敏日志验证")
+                self.assertEqual(res.used_fallback, "")
+                joined_logs = "\n".join(log_cm.output)
+                self.assertIn("[REDACTED]", joined_logs)
+                self.assertNotIn(fake_secret, joined_logs)
+                self.assertIn("...", joined_logs)
+
+                st_p, _, msg_p = ref.probe_ping(timeout_sec=10.0, allow_inference=True)
+                self.assertEqual(st_p, "OK", msg_p)
+                self.assertIn("[REDACTED]", msg_p)
+                self.assertNotIn(fake_secret, msg_p)
+                self.assertIn("...", msg_p)
+            finally:
+                ref.close()
 
 
 if __name__ == "__main__":
