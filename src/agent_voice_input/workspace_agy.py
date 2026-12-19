@@ -1577,8 +1577,9 @@ def discover_antigravity_ide_prior_sessions(
                 break
 
     # 2. Legacy VS Code Fork desktop brain/<cid> scan (deduplicated & never resurrecting DB-vetoed CIDs)
+    skip_legacy_scan = len(parsed) >= max_keep and all(has_db for _, has_db, _ in active_roots)
     raw_cands: list[tuple[float, str, Path, Path, os.stat_result, Path]] = []
-    for root_path, _has_db, has_brain in active_roots:
+    for root_path, _has_db, has_brain in ([] if skip_legacy_scan else active_roots):
         if budget_cut or (deadline is not None and time.monotonic() >= deadline):
             budget_cut = True
             break

@@ -83,6 +83,8 @@ class SessionState:
     cold_start_prior_retired: bool = False
     cold_start_prior_needs_retry: bool = False
     cold_start_prior_retry_after: float = 0.0
+    cold_start_prior_retry_count: int = 0
+    cold_start_prior_retry_cwd: str = ""
 
 
 @dataclass(frozen=True)

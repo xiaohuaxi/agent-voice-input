@@ -353,10 +353,10 @@ def _combine_prior_discovery_status(first: str, second: str) -> str:
 
 
 class _PriorFileFingerprintCache:
-    """Bounded (<=64 entries) thread-safe LRU cache keyed by ``(cli, path)`` with ``(size, mtime_ns)`` guard.
+    """Bounded thread-safe LRU cache keyed by ``(cli, path)`` with ``(size, mtime_ns)`` guard.
 
     Separates deep-parsed ``slim`` entries from lightweight ``meta``/``reject`` entries so a flood of
-    >64 subagent/non-CLI files cannot thrash and evict expensive parsed historical session entries.
+    subagent/non-CLI files cannot thrash and evict expensive parsed historical session entries.
     """
 
     def __init__(self, *, max_entries: int = 64, slim_reserve: int = 16) -> None:
@@ -574,7 +574,9 @@ class SessionTracker:
         self._skill_cache: OrderedDict[str, tuple[float, list[str]]] = OrderedDict()
         self._prior_cache: OrderedDict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._prior_cache_max_entries: int = 16
-        self._prior_file_cache: _PriorFileFingerprintCache = _PriorFileFingerprintCache(max_entries=64)
+        self._prior_file_cache: _PriorFileFingerprintCache = _PriorFileFingerprintCache(
+            max_entries=2048, slim_reserve=32
+        )
         self._pending_priors: OrderedDict[tuple[str, int, str], _PendingPriorEntry] = OrderedDict()
         self._pending_prior_ttl_sec: float = DEFAULT_PENDING_PRIOR_TTL_SEC
         self._pending_prior_max_entries: int = DEFAULT_PENDING_PRIOR_MAX_ENTRIES
@@ -4077,6 +4079,22 @@ class SessionTracker:
     def _retire_prior_on_cwd_change_locked(
         state: SessionState, canon_cwd: str, *, clear_on_empty: bool = False
     ) -> None:
+        should_clear_retry = bool(
+            (state.cold_start_prior_needs_retry or state.cold_start_prior_retry_count > 0)
+            and (
+                (
+                    state.cold_start_prior_retry_cwd
+                    and canon_cwd
+                    and state.cold_start_prior_retry_cwd != canon_cwd
+                )
+                or (clear_on_empty and not canon_cwd)
+            )
+        )
+        if should_clear_retry:
+            state.cold_start_prior_needs_retry = False
+            state.cold_start_prior_retry_after = 0.0
+            state.cold_start_prior_retry_count = 0
+            state.cold_start_prior_retry_cwd = ""
         should_clear = bool(
             (state.cold_start_prior_cwd and canon_cwd and state.cold_start_prior_cwd != canon_cwd)
             or (
@@ -4096,6 +4114,19 @@ class SessionTracker:
             state.cold_start_prior_retired = True
             state.cold_start_prior_checked = True
             state.cold_start_prior_hotwords_checked = True
+            state.cold_start_prior_needs_retry = False
+            state.cold_start_prior_retry_after = 0.0
+            state.cold_start_prior_retry_count = 0
+            state.cold_start_prior_retry_cwd = ""
+
+    def _next_prior_retry_after(self, retry_count: int, *, fixed: bool = False) -> float:
+        base = max(0.0, float(self.prior_retry_cooldown_sec))
+        if base <= 0.0:
+            return time.monotonic()
+        if fixed:
+            return time.monotonic() + base
+        delay = min(300.0, base * (4 ** min(max(0, int(retry_count)), 3)))
+        return time.monotonic() + delay
 
     def _get_prior_candidates_cached(
         self,
@@ -4462,11 +4493,24 @@ class SessionTracker:
                 ambiguous_out=short_tok_ambiguous,
             )
             now_mono = time.monotonic()
+            hint_canon_cwd = self._canonical_prior_cwd(cwd_hint, is_remote=True) if cwd_hint else ""
+            cwd_changed_hint = bool(
+                cached_st is not None
+                and cached_st.cold_start_prior_retry_cwd
+                and hint_canon_cwd.startswith("/")
+                and hint_canon_cwd != cached_st.cold_start_prior_retry_cwd
+            )
             retry_prior_due = bool(
                 cached_st is not None
                 and eff_fb != "off"
                 and cached_st.cold_start_prior_needs_retry
-                and now_mono >= cached_st.cold_start_prior_retry_after
+                and (now_mono >= cached_st.cold_start_prior_retry_after or cwd_changed_hint)
+            )
+            prior_retry_cooling = bool(
+                cached_st is not None
+                and eff_fb != "off"
+                and cached_st.cold_start_prior_needs_retry
+                and not retry_prior_due
             )
             etag = (
                 cached_st.remote_etag
@@ -4503,6 +4547,15 @@ class SessionTracker:
                 )
                 if already_checked:
                     prior_checked_sid = cached_st.session_id
+            prior_skip_sid = cached_st.session_id if prior_retry_cooling else ""
+            prior_skip_cwd = (
+                (
+                    cached_st.cold_start_prior_retry_cwd
+                    or self._canonical_prior_cwd(cached_st.cwd, is_remote=True)
+                )
+                if prior_retry_cooling and cached_st is not None
+                else ""
+            )
 
         retry_tag = "retry" if retry_prior_due else ""
         if token:
@@ -4559,6 +4612,8 @@ class SessionTracker:
             "include_repo_files": include_repo_files,
             "cold_start_fallback": eff_fb,
             "prior_checked_session_id": prior_checked_sid,
+            "prior_skip_session_id": prior_skip_sid,
+            "prior_skip_cwd": prior_skip_cwd,
         }
         return req_dict, cache_key
 
@@ -4673,6 +4728,7 @@ class SessionTracker:
         prior_scan_status = str(resp.get("prior_scan_status") or "not_requested").strip().lower()
         is_transient_err = prior_scan_status == "transient_error"
         is_scan_incomplete = prior_scan_status == "scan_incomplete"
+        is_prior_skipped = prior_scan_status == "skipped"
         scan_incomplete_or_err = is_transient_err or is_scan_incomplete
 
         with self._lock:
@@ -4692,10 +4748,12 @@ class SessionTracker:
                 if eff_gen > state.remote_applied_gen:
                     state.remote_applied_gen = eff_gen
                 if rem_cwd:
+                    prev_retry_cwd = state.cold_start_prior_retry_cwd
+                    rem_canon_nm = self._canonical_prior_cwd(rem_cwd, is_remote=True)
                     state.cwd = rem_cwd
-                    self._retire_prior_on_cwd_change_locked(
-                        state, self._canonical_prior_cwd(rem_cwd, is_remote=True)
-                    )
+                    self._retire_prior_on_cwd_change_locked(state, rem_canon_nm)
+                    if prev_retry_cwd and rem_canon_nm and prev_retry_cwd != rem_canon_nm:
+                        state.remote_etag = ""
                 state.remote_git_status = git_status
                 state.remote_git_hotwords = git_hw
                 self._update_remote_files_state_locked(
@@ -4714,10 +4772,12 @@ class SessionTracker:
                 if eff_gen > state.remote_applied_gen:
                     state.remote_applied_gen = eff_gen
                 if rem_cwd:
+                    prev_retry_cwd = state.cold_start_prior_retry_cwd
+                    rem_canon_nm = self._canonical_prior_cwd(rem_cwd, is_remote=True)
                     state.cwd = rem_cwd
-                    self._retire_prior_on_cwd_change_locked(
-                        state, self._canonical_prior_cwd(rem_cwd, is_remote=True)
-                    )
+                    self._retire_prior_on_cwd_change_locked(state, rem_canon_nm)
+                    if prev_retry_cwd and rem_canon_nm and prev_retry_cwd != rem_canon_nm:
+                        state.remote_etag = ""
                 if git_status or git_hw:
                     state.remote_git_status = git_status
                     state.remote_git_hotwords = git_hw
@@ -4811,7 +4871,7 @@ class SessionTracker:
                 if not state.cold_start_prior_checked and not state.cold_start_prior_chunk:
                     state.cold_start_prior_checked = True
                     state.cold_start_prior_retired = True
-            if eff_fb != "off" and not state.cold_start_prior_hotwords_checked:
+            if eff_fb != "off" and not state.cold_start_prior_hotwords_checked and not is_prior_skipped:
                 if raw_prior_hw:
                     state.cold_start_prior_hotwords = tuple(_dedupe_hotwords_ci(raw_prior_hw))
                     if rem_canon_cwd:
@@ -4836,6 +4896,7 @@ class SessionTracker:
                 and not state.cold_start_prior_checked
                 and not state.cold_start_prior_retired
                 and not is_transient_err
+                and not is_prior_skipped
             ):
                 if cli != "workspace" and raw_prior_turns:
                     cand_chunk = format_prior_turns_body(
@@ -4868,12 +4929,23 @@ class SessionTracker:
                 and not state.cold_start_prior_checked
             )
             need_hw_still = eff_fb != "off" and not state.cold_start_prior_hotwords_checked
-            if scan_incomplete_or_err and (need_chunk_still or need_hw_still):
+            if is_prior_skipped and (need_chunk_still or need_hw_still):
+                pass
+            elif scan_incomplete_or_err and (need_chunk_still or need_hw_still):
                 state.cold_start_prior_needs_retry = True
-                state.cold_start_prior_retry_after = time.monotonic() + self.prior_retry_cooldown_sec
+                if is_transient_err:
+                    state.cold_start_prior_retry_after = self._next_prior_retry_after(0, fixed=True)
+                else:
+                    state.cold_start_prior_retry_after = self._next_prior_retry_after(
+                        state.cold_start_prior_retry_count
+                    )
+                    state.cold_start_prior_retry_count += 1
+                state.cold_start_prior_retry_cwd = rem_canon_cwd
             else:
                 state.cold_start_prior_needs_retry = False
                 state.cold_start_prior_retry_after = 0.0
+                state.cold_start_prior_retry_count = 0
+                state.cold_start_prior_retry_cwd = ""
 
             self._update_remote_files_state_locked(
                 host_cfg.name,
@@ -5436,12 +5508,21 @@ class SessionTracker:
                             )
                             if scan_incomplete_or_err and not soft_cap_cut and (need_chunk_still or need_hw_still):
                                 cur_st.cold_start_prior_needs_retry = True
-                                cur_st.cold_start_prior_retry_after = (
-                                    time.monotonic() + self.prior_retry_cooldown_sec
-                                )
+                                if is_transient_err:
+                                    cur_st.cold_start_prior_retry_after = self._next_prior_retry_after(
+                                        0, fixed=True
+                                    )
+                                else:
+                                    cur_st.cold_start_prior_retry_after = self._next_prior_retry_after(
+                                        cur_st.cold_start_prior_retry_count
+                                    )
+                                    cur_st.cold_start_prior_retry_count += 1
+                                cur_st.cold_start_prior_retry_cwd = target_canon_cwd
                             elif not soft_cap_cut:
                                 cur_st.cold_start_prior_needs_retry = False
                                 cur_st.cold_start_prior_retry_after = 0.0
+                                cur_st.cold_start_prior_retry_count = 0
+                                cur_st.cold_start_prior_retry_cwd = ""
 
             with self._lock:
                 cur_st = self._states.get(state_key)

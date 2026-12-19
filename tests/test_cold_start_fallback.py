@@ -7837,29 +7837,33 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             self.assertTrue(resp.get("ok"))
             self.assertEqual(seen_scan_secs, [rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC])
 
-    def test_agy_db_full_still_supplements_newer_unindexed_disk_session(self) -> None:
+    def test_agy_db_goal_early_exit_skips_brain_scandir(self) -> None:
+        self.assertEqual(rp_mod.COLD_START_MAX_META_BYTES, 32 * 1024 * 1024)
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
-            repo = Path(td) / "work" / "agy-newer-disk"
+            repo = Path(td) / "work" / "agy-db-early-exit"
             repo.mkdir(parents=True)
             now = time.time()
 
-            cid1 = "aaaaaaaa-1111-4111-8111-111111111111"
-            cid2 = "bbbbbbbb-2222-4222-8222-222222222222"
-            cid_newest_disk = "cccccccc-3333-4333-8333-333333333333"
-            _write_agy_jsonl(
-                home, str(repo), cid1, _make_rich_turns("AgyDbOlder1", pairs=2, pad_chars=500), mtime=now - 30
-            )
-            _write_agy_jsonl(
-                home, str(repo), cid2, _make_rich_turns("AgyDbOlder2", pairs=2, pad_chars=500), mtime=now - 20
-            )
-            _write_agy_jsonl(
-                home,
-                str(repo),
-                cid_newest_disk,
-                _make_rich_turns("AgyDiskNewest", pairs=2, pad_chars=500),
-                mtime=now - 2,
-            )
+            goal = 4
+            db_cids = [f"{i:08x}-1111-4111-8111-111111111111" for i in range(1, goal + 5)]
+            for idx, cid in enumerate(db_cids):
+                _write_agy_jsonl(
+                    home,
+                    str(repo),
+                    cid,
+                    _make_rich_turns(f"AgyDbFast{idx}", pairs=2, pad_chars=500),
+                    mtime=now - 10 - idx,
+                )
+            # Extra unindexed disk sessions under brain/ that must NOT be scanned once DB meets goal
+            for idx in range(3):
+                _write_agy_jsonl(
+                    home,
+                    str(repo),
+                    f"dead{idx:04x}-9999-4999-8999-999999999999",
+                    _make_rich_turns(f"AgyUnindexed{idx}", pairs=2, pad_chars=500),
+                    mtime=now - 1 - idx,
+                )
 
             agy_dir = home / ".gemini" / "antigravity-cli"
             db_path = agy_dir / "conversation_summaries.db"
@@ -7872,44 +7876,77 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             conn.executemany(
                 "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
                 [
-                    (cid1, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
-                    (cid2, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                    (cid, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                    for cid in db_cids
                 ],
             )
             conn.commit()
             conn.close()
 
+            broot = agy_dir / "brain"
+            orig_scandir = rp_mod.os.scandir
+
+            def _forbid_brain_scandir(path: Any):
+                if os.path.realpath(str(path)) == os.path.realpath(str(broot)):
+                    raise AssertionError("must not scandir brain/ when DB already meets goal")
+                return orig_scandir(path)
+
             budget = rp_mod._PriorScanBudget(max_scan_sec=3.0)
-            cands = rp_mod._discover_agy_prior_meta(
-                str(repo), home, wsl=False, goal=2, budget=budget, file_cache=None
-            )
+            with (
+                patch.object(rp_mod.os, "scandir", side_effect=_forbid_brain_scandir),
+                patch.object(rp_mod, "_is_agy_subagent", wraps=rp_mod._is_agy_subagent) as spy_sub,
+            ):
+                cands = rp_mod._discover_agy_prior_meta(
+                    str(repo), home, wsl=False, goal=goal, budget=budget, file_cache=None
+                )
             self.assertFalse(budget.incomplete)
-            self.assertEqual({c["session_id"] for c in cands}, {cid1, cid2, cid_newest_disk})
-            self.assertEqual(cands[0]["session_id"], cid_newest_disk)
+            self.assertEqual(len(cands), goal)
+            self.assertEqual([c["session_id"] for c in cands], db_cids[:goal])
+            self.assertEqual(spy_sub.call_count, goal)
 
-            disc = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home, max_keep=1)
+            # End-to-end discovery with max_keep=2 (goal=12 -> still < 8? use 14 DB rows? here test goal=2 via max_keep)
+            # Verify discover_cli_prior_sessions_with_status also returns complete cleanly with >= per_source_goal DB rows
+            for extra in range(goal + 5, 16):
+                cid = f"{extra:08x}-1111-4111-8111-111111111111"
+                _write_agy_jsonl(
+                    home,
+                    str(repo),
+                    cid,
+                    _make_rich_turns(f"AgyDbFast{extra}", pairs=2, pad_chars=500),
+                    mtime=now - 10 - extra,
+                )
+                conn = sqlite3.connect(str(db_path))
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                    (cid, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                )
+                conn.commit()
+                conn.close()
+
+            with patch.object(rp_mod.os, "scandir", side_effect=_forbid_brain_scandir):
+                disc = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home, max_keep=2)
             self.assertEqual(disc.status, "complete")
-            self.assertEqual([c["session_id"] for c in disc.candidates], [cid_newest_disk])
+            self.assertEqual(len(disc.candidates), 2)
 
-    def test_agy_db_full_of_short_sessions_falls_through_to_substantial_disk_session(self) -> None:
+    def test_agy_db_full_of_short_sessions_falls_through_to_later_db_and_disk_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             repo = Path(td) / "work" / "agy-short-db"
             repo.mkdir(parents=True)
             now = time.time()
 
+            # 1) DB top 14 rows are short (<1000 chars), 15th DB row is substantial, NO unindexed disk session
             db_cids = [f"{i:08x}-1111-4111-8111-111111111111" for i in range(1, 16)]
             short_turns = [("user", "hi"), ("assistant", "ok")]
-            for idx, cid in enumerate(db_cids):
+            for idx, cid in enumerate(db_cids[:14]):
                 _write_agy_jsonl(home, str(repo), cid, short_turns, mtime=now - 10 - idx)
-
-            cid_rich_disk = "ffffffff-9999-4999-8999-999999999999"
+            cid_db_15th = db_cids[14]
             _write_agy_jsonl(
                 home,
                 str(repo),
-                cid_rich_disk,
-                _make_rich_turns("AgyDiskSubstantial", pairs=3, pad_chars=500),
-                mtime=now - 5,
+                cid_db_15th,
+                _make_rich_turns("AgyDbFifteenthSubstantial", pairs=3, pad_chars=500),
+                mtime=now - 30,
             )
 
             agy_dir = home / ".gemini" / "antigravity-cli"
@@ -7930,6 +7967,21 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             conn.commit()
             conn.close()
 
+            disc_db = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home)
+            self.assertEqual(disc_db.status, "complete")
+            self.assertEqual([c["session_id"] for c in disc_db.candidates], [cid_db_15th])
+
+            # 2) All 15 DB rows are short, disk has 1 unindexed substantial session -> falls through to disk!
+            _write_agy_jsonl(home, str(repo), cid_db_15th, short_turns, mtime=now - 30)
+            cid_rich_disk = "ffffffff-9999-4999-8999-999999999999"
+            _write_agy_jsonl(
+                home,
+                str(repo),
+                cid_rich_disk,
+                _make_rich_turns("AgyDiskSubstantial", pairs=3, pad_chars=500),
+                mtime=now - 5,
+            )
+
             disc = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home)
             self.assertEqual(disc.status, "complete")
             self.assertEqual([c["session_id"] for c in disc.candidates], [cid_rich_disk])
@@ -7938,6 +7990,101 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             assert picked is not None
             self.assertEqual(picked["session_id"], cid_rich_disk)
             self.assertEqual(len(pool), 1)
+
+            # 3) M1-R1: DB has goal-1 (13) short rows + 2 unindexed disk sessions (newest short, 2nd rich)
+            # -> disk fallback uses independent quota and MUST NOT truncate after 1 short disk session!
+            repo_m1 = Path(td) / "work" / "agy-goal-minus-1"
+            repo_m1.mkdir(parents=True)
+            db13_cids = [f"{0x20 + i:08x}-1111-4111-8111-111111111111" for i in range(13)]
+            for idx, cid in enumerate(db13_cids):
+                _write_agy_jsonl(home, str(repo_m1), cid, short_turns, mtime=now - 20 - idx)
+            cid_disk_short = "eeeeeeee-1111-4111-8111-000000000001"
+            cid_disk_rich2 = "eeeeeeee-1111-4111-8111-000000000002"
+            _write_agy_jsonl(home, str(repo_m1), cid_disk_short, short_turns, mtime=now - 2)
+            _write_agy_jsonl(
+                home,
+                str(repo_m1),
+                cid_disk_rich2,
+                _make_rich_turns("AgyDiskSecondSubstantial", pairs=3, pad_chars=500),
+                mtime=now - 3,
+            )
+            conn = sqlite3.connect(str(db_path))
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (cid, json.dumps([repo_m1.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                    for cid in db13_cids
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            disc_m1 = rp_mod.discover_cli_prior_sessions_with_status(str(repo_m1), home=home)
+            self.assertEqual(disc_m1.status, "complete")
+            self.assertEqual([c["session_id"] for c in disc_m1.candidates], [cid_disk_rich2])
+
+            # 4) M1-R2: Global deep-read cap (max_deep_reads=21) is strictly enforced across all stages
+            repo_cap = Path(td) / "work" / "agy-deep-cap"
+            repo_cap.mkdir(parents=True)
+            for i in range(7):
+                _write_claude_jsonl(
+                    home, str(repo_cap), f"77770000-0000-4000-8000-{i:012d}", short_turns, mtime=now - 1 - i
+                )
+            cap_db_cids = [f"{0x50 + i:08x}-1111-4111-8111-111111111111" for i in range(21)]
+            for idx, cid in enumerate(cap_db_cids):
+                _write_agy_jsonl(home, str(repo_cap), cid, short_turns, mtime=now - 20 - idx)
+            for idx in range(14):
+                _write_agy_jsonl(
+                    home, str(repo_cap), f"99990000-0000-4000-8000-{idx:012d}", short_turns, mtime=now - 60 - idx
+                )
+            conn = sqlite3.connect(str(db_path))
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (cid, json.dumps([repo_cap.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                    for cid in cap_db_cids
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(rp_mod, "_clean_jsonl_file", wraps=rp_mod._clean_jsonl_file) as spy_clean:
+                disc_cap = rp_mod.discover_cli_prior_sessions_with_status(str(repo_cap), home=home)
+            self.assertEqual(disc_cap.status, "complete")
+            self.assertLessEqual(spy_clean.call_count, 21)
+
+            # 5) M1-R3: >= 33 short DB rows + 1 newer unindexed substantial disk session ->
+            # remaining DB rows are excluded from brain/ re-discovery and merged by mtime desc
+            # so the newer disk session wins cleanly within the global 21-read cap!
+            repo_m1r3 = Path(td) / "work" / "agy-35-short-db"
+            repo_m1r3.mkdir(parents=True)
+            db35_cids = [f"{0x90 + i:08x}-1111-4111-8111-111111111111" for i in range(35)]
+            for idx, cid in enumerate(db35_cids):
+                _write_agy_jsonl(home, str(repo_m1r3), cid, short_turns, mtime=now - 10 - idx)
+            cid_newest_unindexed = "ffffffff-3333-4333-8333-000000000035"
+            _write_agy_jsonl(
+                home,
+                str(repo_m1r3),
+                cid_newest_unindexed,
+                _make_rich_turns("AgyNewestUnindexedOver35Db", pairs=3, pad_chars=500),
+                mtime=now - 1,
+            )
+            conn = sqlite3.connect(str(db_path))
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (cid, json.dumps([repo_m1r3.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                    for cid in db35_cids
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(rp_mod, "_clean_jsonl_file", wraps=rp_mod._clean_jsonl_file) as spy_m1r3:
+                disc_m1r3 = rp_mod.discover_cli_prior_sessions_with_status(str(repo_m1r3), home=home)
+            self.assertEqual(disc_m1r3.status, "complete")
+            self.assertEqual([c["session_id"] for c in disc_m1r3.candidates], [cid_newest_unindexed])
+            self.assertLessEqual(spy_m1r3.call_count, 21)
 
     def test_agy_db_partial_under_goal_supplements_from_disk_and_preserves_db_on_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -12139,6 +12286,936 @@ class TestCoworkColdStartPrior(unittest.TestCase):
                 self.assertFalse(
                     any(b.startswith("<prior_session_reference") for b in blocks2_after)
                 )
+            finally:
+                tracker.close()
+
+
+class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
+    def test_agy_cold_repo_batch_veto_before_transcript_resolve_and_single_open_head(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            real_repo = Path(td) / "work" / "cold-target-repo"
+            other_repo = Path(td) / "work" / "other-unrelated-repo"
+            real_repo.mkdir(parents=True)
+            other_repo.mkdir(parents=True)
+            alias_link = Path(td) / "work" / "alias-cold-link"
+            alias_link.symlink_to(real_repo)
+            now = time.time()
+
+            broot = home / ".gemini" / "antigravity-cli" / "brain"
+            broot.mkdir(parents=True)
+
+            # 20 other-repo dirs recorded in DB (must be vetoed BEFORE _resolve_agy_prior_transcript!)
+            other_cids = [f"11000000-0000-4000-8000-{i:012d}" for i in range(20)]
+            other_uri = json.dumps([other_repo.resolve().as_uri()])
+            db_rows: list[tuple[str, str, str, int, str, str]] = []
+            for cid in other_cids:
+                _write_agy_jsonl(
+                    home, str(other_repo), cid, _make_rich_turns("OtherRepo", pairs=2, pad_chars=300), mtime=now - 50
+                )
+                db_rows.append((cid, other_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
+
+            # 1 reverse-symlink DB-matched dir (DB stores symlink URI, queried via real_repo; transcript has NO cwd)
+            cid_rev = "22000000-0000-4000-8000-000000000001"
+            rev_logs = broot / cid_rev / ".system_generated" / "logs"
+            rev_logs.mkdir(parents=True)
+            rev_tp = rev_logs / "transcript_full.jsonl"
+            rev_lines = [
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "RevSymlinkPrompt " + "a" * 600}),
+                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "RevSymlinkReply " + "b" * 600}),
+            ]
+            rev_tp.write_text("\n".join(rev_lines) + "\n", encoding="utf-8")
+            os.utime(rev_tp, (now - 10, now - 10))
+            db_rows.append((cid_rev, json.dumps([f"file://{alias_link}"]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
+
+            # 10 unindexed no_cwd dirs with USER_EXPLICIT + MODEL + giant lines 3..8 (must stop at MODEL!)
+            no_cwd_cids = [f"33000000-0000-4000-8000-{i:012d}" for i in range(10)]
+            giant_payload = "X" * 32768
+            for idx, cid in enumerate(no_cwd_cids):
+                logs = broot / cid / ".system_generated" / "logs"
+                logs.mkdir(parents=True)
+                tp = logs / "transcript.jsonl"
+                lines = [
+                    json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Hello without cwd"}),
+                    json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Short reply"}),
+                    json.dumps({"source": "MODEL", "type": "GENERIC", "content": giant_payload}),
+                    json.dumps({"source": "MODEL", "type": "GENERIC", "content": giant_payload}),
+                ]
+                tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                os.utime(tp, (now - 30 - idx, now - 30 - idx))
+
+            # 1 unindexed subagent dir
+            cid_sub = "44000000-0000-4000-8000-000000000001"
+            _write_agy_jsonl(home, str(real_repo), cid_sub, [("user", "sub")], mtime=now - 5, subagent=True)
+
+            # 1 unindexed valid root where USER_EXPLICIT comes FIRST, SYSTEM Working Directory SECOND, MODEL THIRD
+            cid_sys_after_user = "55000000-0000-4000-8000-000000000001"
+            sys_logs = broot / cid_sys_after_user / ".system_generated" / "logs"
+            sys_logs.mkdir(parents=True)
+            sys_tp = sys_logs / "transcript_full.jsonl"
+            sys_lines = [
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "UserFirstTurn " + "u" * 600}),
+                json.dumps(
+                    {
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": f"Command Working Directory: {real_repo.resolve()}",
+                    }
+                ),
+                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "ModelAfterSys " + "m" * 600}),
+                json.dumps({"source": "MODEL", "type": "GENERIC", "content": giant_payload}),
+            ]
+            sys_tp.write_text("\n".join(sys_lines) + "\n", encoding="utf-8")
+            os.utime(sys_tp, (now - 4, now - 4))
+
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", db_rows)
+            conn.commit()
+            conn.close()
+
+            resolved_cids: list[str] = []
+            orig_resolve = rp_mod._resolve_agy_prior_transcript
+
+            def _spy_resolve(h: Path, cid: str, *, wsl: bool = False) -> str:
+                resolved_cids.append(cid.lower())
+                return orig_resolve(h, cid, wsl=wsl)
+
+            budget = rp_mod._PriorScanBudget(max_scan_sec=3.0)
+            with patch.object(rp_mod, "_resolve_agy_prior_transcript", side_effect=_spy_resolve):
+                cands = rp_mod._discover_agy_prior_meta(
+                    str(real_repo), home, wsl=False, goal=5, budget=budget, file_cache=None
+                )
+            self.assertFalse(budget.incomplete)
+            self.assertEqual({c["session_id"] for c in cands}, {cid_rev, cid_sys_after_user})
+            # None of the 20 DB-vetoed other-repo directories were resolved on disk
+            self.assertTrue(set(other_cids).isdisjoint(set(resolved_cids)))
+            # Giant lines 3..4 (64 KiB * 10 = 640 KiB) were NOT read because head check stopped at MODEL
+            self.assertLess(budget.meta_bytes, 32768)
+
+            # When extra_matched_cwds alone satisfies goal (goal=1), unindexed dirs are skipped completely!
+            resolved_cids.clear()
+            budget_p1 = rp_mod._PriorScanBudget(max_scan_sec=3.0)
+            with patch.object(rp_mod, "_resolve_agy_prior_transcript", side_effect=_spy_resolve):
+                cands_p1 = rp_mod._discover_agy_prior_meta(
+                    str(real_repo), home, wsl=False, goal=1, budget=budget_p1, file_cache=None
+                )
+            self.assertFalse(budget_p1.incomplete)
+            self.assertEqual([c["session_id"] for c in cands_p1], [cid_rev])
+            self.assertEqual(resolved_cids, [cid_rev])
+
+            # Direct unit check of _read_agy_prior_head_meta edge branches:
+            # blank/invalid JSON, direct cwd field, oversized line head check, OSError
+            edge_tp = Path(td) / "edge.jsonl"
+            edge_tp.write_text(
+                "\nnot-json\n[1,2,3]\n"
+                + json.dumps({"source": "USER_EXPLICIT", "content": "hi", "cwd": str(real_repo)})
+                + "\n"
+                + json.dumps({"source": "MODEL", "content": giant_payload})
+                + "\n",
+                encoding="utf-8",
+            )
+            b_edge = [0]
+            is_sub_e, cwd_e = rp_mod._read_agy_prior_head_meta(edge_tp, bytes_out=b_edge)
+            self.assertFalse(is_sub_e)
+            self.assertEqual(cwd_e, rp_mod._normalize_cwd(str(real_repo)))
+            self.assertLess(b_edge[0], 1024)
+
+            orig_rbl = rp_mod._read_bounded_line
+            exceeded_seen: list[bool] = []
+
+            def _small_rbl(f: Any, max_bytes: int = 128, **kw: Any) -> tuple[bytes, bool]:
+                line, exc = orig_rbl(f, 128, **kw)
+                if line or exc:
+                    exceeded_seen.append(exc)
+                return line, exc
+
+            over_tp = Path(td) / "oversized_sub.jsonl"
+            over_line = json.dumps({"source": "USER_EXPLICIT", "content": "[agy-run] " + "z" * 400}) + "\n"
+            over_tp.write_text(over_line, encoding="utf-8")
+            over_bytes = [0]
+            with patch.object(rp_mod, "_read_bounded_line", side_effect=_small_rbl):
+                is_sub_o, _ = rp_mod._read_agy_prior_head_meta(over_tp, bytes_out=over_bytes)
+            self.assertTrue(is_sub_o)
+            self.assertIn(True, exceeded_seen)
+            self.assertGreaterEqual(over_bytes[0], len(over_line.encode("utf-8")))
+
+            exceeded_seen.clear()
+            over_sys_tp = Path(td) / "oversized_sys.jsonl"
+            over_sys_tp.write_text(
+                json.dumps(
+                    {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "<subagent_reminder> " + "z" * 400}
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.object(rp_mod, "_read_bounded_line", side_effect=_small_rbl):
+                is_sub_os, _ = rp_mod._read_agy_prior_head_meta(over_sys_tp)
+            self.assertTrue(is_sub_os)
+            self.assertIn(True, exceeded_seen)
+
+            # Oversized MODEL line after USER_EXPLICIT stops reading before a later SYSTEM cwd line
+            exceeded_seen.clear()
+            over_model_tp = Path(td) / "oversized_model.jsonl"
+            over_model_tp.write_text(
+                json.dumps({"source": "USER_EXPLICIT", "content": "regular user turn"})
+                + "\n"
+                + json.dumps({"source": "MODEL", "content": "M" * 400})
+                + "\n"
+                + json.dumps(
+                    {
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": f"Command Working Directory: {real_repo.resolve()}",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.object(rp_mod, "_read_bounded_line", side_effect=_small_rbl):
+                is_sub_om, cwd_om = rp_mod._read_agy_prior_head_meta(over_model_tp)
+            self.assertFalse(is_sub_om)
+            self.assertEqual(cwd_om, "")
+            self.assertIn(True, exceeded_seen)
+
+            # Deadline cut during head check marks incomplete and MUST NOT cache deterministic no_cwd
+            from agent_voice_input.session_ctx import _PriorFileFingerprintCache
+
+            cut_cache = _PriorFileFingerprintCache(max_entries=64)
+            cut_cid = "66000000-0000-4000-8000-000000000001"
+            cut_logs = broot / cut_cid / ".system_generated" / "logs"
+            cut_logs.mkdir(parents=True)
+            cut_tp = cut_logs / "transcript.jsonl"
+            cut_tp.write_text(
+                json.dumps({"source": "USER_EXPLICIT", "content": "cut mid-head"}) + "\n",
+                encoding="utf-8",
+            )
+            cut_clock = {"t": 0.0}
+            orig_head = rp_mod._read_agy_prior_head_meta
+
+            def _expire_in_head(p: Any, *a: Any, **kw: Any) -> tuple[bool, str]:
+                cut_clock["t"] = 10.0
+                return orig_head(p, *a, **kw)
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: cut_clock["t"]),
+                patch.object(rp_mod, "_read_agy_prior_head_meta", side_effect=_expire_in_head),
+            ):
+                b_cut = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                _ = rp_mod._scan_agy_brain_disk_for_prior(
+                    str(real_repo),
+                    home,
+                    wsl=False,
+                    goal=2,
+                    budget=b_cut,
+                    file_cache=cut_cache,
+                    db_status="absent",
+                    seen_cids=set(),
+                )
+            self.assertTrue(b_cut.incomplete)
+            self.assertEqual(len(cut_cache), 0)
+
+            io_errs: list[bool] = []
+            is_sub_m, cwd_m = rp_mod._read_agy_prior_head_meta(Path(td) / "missing.jsonl", io_err_out=io_errs)
+            self.assertEqual((is_sub_m, cwd_m, io_errs), (False, "", [True]))
+
+    def test_prior_retry_exponential_backoff_local_and_remote_and_reset(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            cur_sid = "66666666-1111-4111-8111-111111111111"
+            cur_path = _write_claude_jsonl(home, str(repo), cur_sid, [("user", "turn 1")], mtime=now - 2)
+            match = SessionMatch(
+                cli="claude",
+                session_id=cur_sid,
+                jsonl_path=str(cur_path),
+                cwd=str(repo),
+                matched_by="title_tag",
+            )
+
+            clock = {"t": 1000.0}
+            tracker = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            try:
+                self.assertEqual(tracker.prior_retry_cooldown_sec, 5.0)
+                expected_delays = [5.0, 20.0, 80.0, 300.0, 300.0]
+
+                # 1) Local path exponential backoff: 5s -> 20s -> 80s -> 300s (capped)
+                def _inc_disc(*_a: Any, status_out: list[str] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+                    if status_out is not None:
+                        status_out.append("scan_incomplete")
+                    return []
+
+                with (
+                    patch.object(sc.time, "monotonic", side_effect=lambda: clock["t"]),
+                    patch.object(sc, "discover_cli_prior_sessions", side_effect=_inc_disc) as spy_disc,
+                    patch.object(sc, "discover_antigravity_ide_prior_sessions", return_value=[]),
+                ):
+                    for idx, exp_delay in enumerate(expected_delays, start=1):
+                        tracker.sync_session(match, include_git_info=False)
+                        st = tracker._states[match.state_key]
+                        self.assertTrue(st.cold_start_prior_needs_retry)
+                        self.assertEqual(st.cold_start_prior_retry_count, idx)
+                        self.assertAlmostEqual(st.cold_start_prior_retry_after - clock["t"], exp_delay, places=3)
+                        self.assertEqual(spy_disc.call_count, idx)
+
+                        # Mid-cooldown call MUST NOT trigger re-discovery
+                        clock["t"] += exp_delay - 1.0
+                        tracker.sync_session(match, include_git_info=False)
+                        self.assertEqual(spy_disc.call_count, idx)
+
+                        # Advance past retry_after for next retry
+                        clock["t"] += 2.0
+
+                # Recovery to complete resets retry_count and needs_retry
+                def _ok_disc(*_a: Any, status_out: list[str] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+                    if status_out is not None:
+                        status_out.append("complete")
+                    return []
+
+                with (
+                    patch.object(sc.time, "monotonic", side_effect=lambda: clock["t"]),
+                    patch.object(sc, "discover_cli_prior_sessions", side_effect=_ok_disc),
+                    patch.object(sc, "discover_antigravity_ide_prior_sessions", return_value=[]),
+                ):
+                    tracker.sync_session(match, include_git_info=False)
+                    st = tracker._states[match.state_key]
+                    self.assertFalse(st.cold_start_prior_needs_retry)
+                    self.assertEqual(st.cold_start_prior_retry_count, 0)
+                    self.assertEqual(st.cold_start_prior_retry_after, 0.0)
+
+                # 2) Remote path exponential backoff + ETag preserved while cooling + reset on complete
+                hcfg = sc.RemoteHostConfig(name="devbox", ssh_target="devbox")
+                rem_sid = "77777777-2222-4222-8222-222222222222"
+                base_resp = {
+                    "ok": True,
+                    "v": 2,
+                    "cli": "claude",
+                    "session_id": rem_sid,
+                    "cwd": "/srv/proj",
+                    "etag": "etag-keep-me",
+                    "turns": [("user", "t1")],
+                    "prior_turns": [],
+                    "prior_hotwords": [],
+                    "prior_scan_status": "scan_incomplete",
+                }
+                with patch.object(sc.time, "monotonic", side_effect=lambda: clock["t"]):
+                    for idx, exp_delay in enumerate(expected_delays, start=1):
+                        rem_st = tracker._apply_remote_probe_response(
+                            hcfg, dict(base_resp), req_max_chars=200_000, cold_start_fallback="auto"
+                        )
+                        self.assertIsNotNone(rem_st)
+                        assert rem_st is not None
+                        self.assertTrue(rem_st.cold_start_prior_needs_retry)
+                        self.assertEqual(rem_st.cold_start_prior_retry_count, idx)
+                        self.assertAlmostEqual(rem_st.cold_start_prior_retry_after - clock["t"], exp_delay, places=3)
+
+                        # While cooling, _build_remote_req_and_key MUST preserve etag (no 5s ETag thrash!)
+                        clock["t"] += exp_delay - 1.0
+                        req_cool, _ = tracker._build_remote_req_and_key(
+                            hcfg,
+                            effective_title=f"claude [#{rem_sid[:8]}] [@devbox]",
+                            cwd_hint="/srv/proj",
+                            include_git_info=False,
+                            max_chars=200_000,
+                            cold_start_fallback="auto",
+                        )
+                        self.assertEqual(req_cool.get("etag"), "etag-keep-me")
+
+                        # Once cooldown elapses, etag is cleared to allow bounded retry
+                        clock["t"] += 2.0
+                        req_due, _ = tracker._build_remote_req_and_key(
+                            hcfg,
+                            effective_title=f"claude [#{rem_sid[:8]}] [@devbox]",
+                            cwd_hint="/srv/proj",
+                            include_git_info=False,
+                            max_chars=200_000,
+                            cold_start_fallback="auto",
+                        )
+                        self.assertEqual(req_due.get("etag"), "")
+
+                    ok_resp = dict(base_resp, prior_scan_status="complete")
+                    rem_ok = tracker._apply_remote_probe_response(
+                        hcfg, ok_resp, req_max_chars=200_000, cold_start_fallback="auto"
+                    )
+                    assert rem_ok is not None
+                    self.assertFalse(rem_ok.cold_start_prior_needs_retry)
+                    self.assertEqual(rem_ok.cold_start_prior_retry_count, 0)
+                    self.assertEqual(rem_ok.cold_start_prior_retry_after, 0.0)
+
+                    # 3) cooldown == 0.0 keeps immediate retry semantics
+                    tracker.prior_retry_cooldown_sec = 0.0
+                    self.assertEqual(tracker._next_prior_retry_after(3), clock["t"])
+
+                    # 4) transient_error keeps fixed short cooldown (does not exponentially escalate)
+                    tracker.prior_retry_cooldown_sec = 5.0
+                    tr_resp = dict(base_resp, session_id="88888888-2222-4222-8222-222222222222", prior_scan_status="transient_error")
+                    for _ in range(3):
+                        st_tr = tracker._apply_remote_probe_response(
+                            hcfg, dict(tr_resp), req_max_chars=200_000, cold_start_fallback="auto"
+                        )
+                        assert st_tr is not None
+                        self.assertTrue(st_tr.cold_start_prior_needs_retry)
+                        self.assertEqual(st_tr.cold_start_prior_retry_count, 0)
+                        self.assertAlmostEqual(st_tr.cold_start_prior_retry_after - clock["t"], 5.0, places=3)
+                        clock["t"] += 6.0
+            finally:
+                tracker.close()
+
+    def test_remote_cooldown_suppresses_prior_rescan_on_active_etag_changes(self) -> None:
+        from agent_voice_input import remote_ssh as rssh
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "active-proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            sid = "99991111-2222-4333-8444-555555555555"
+            jpath = _write_claude_jsonl(home, str(repo), sid, [("user", "turn 1")], mtime=now - 5)
+
+            clock = {"t": 2000.0}
+            tracker = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            hcfg = sc.RemoteHostConfig(name="devbox", ssh_target="devbox")
+            scan_calls = {"n": 0}
+
+            def _incomplete_prior(*_a: Any, status_out: list[str] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+                scan_calls["n"] += 1
+                if status_out is not None:
+                    status_out.append("scan_incomplete")
+                return []
+
+            def _fake_resolve(*_a: Any, **_kw: Any) -> tuple[dict[str, Any], str]:
+                return (
+                    {
+                        "cli": "claude",
+                        "session_id": sid,
+                        "jsonl_path": str(jpath),
+                        "cwd": str(repo),
+                        "matched_by": "title_tag",
+                    },
+                    "",
+                )
+
+            def _wire_probe(req: dict[str, Any]) -> dict[str, Any]:
+                # Run through real gzip packing + remote_ssh.decode_probe_stdout schema validation!
+                raw = rp_mod.run_probe(req, home_dir=home)
+                decoded = rssh.decode_probe_stdout(rp_mod.pack_probe_stdout(raw))
+                self.assertIsNotNone(decoded)
+                assert decoded is not None
+                return decoded
+
+            try:
+                with (
+                    patch.object(sc.time, "monotonic", side_effect=lambda: clock["t"]),
+                    patch.object(rp_mod, "_resolve_remote_session", side_effect=_fake_resolve),
+                    patch.object(rp_mod, "discover_cli_prior_sessions", side_effect=_incomplete_prior),
+                ):
+                    # t=0s: initial probe scans prior -> scan_incomplete, backoff=5s (retry_count=1)
+                    req0, _ = tracker._build_remote_req_and_key(
+                        hcfg,
+                        effective_title=f"claude [#{sid[:8]}] [@devbox]",
+                        cwd_hint=str(repo),
+                        include_git_info=False,
+                        max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    resp0 = _wire_probe(req0)
+                    self.assertEqual(resp0.get("prior_scan_status"), "scan_incomplete")
+                    st0 = tracker._apply_remote_probe_response(
+                        hcfg, resp0, req_max_chars=200_000, cold_start_fallback="auto"
+                    )
+                    assert st0 is not None
+                    self.assertEqual(scan_calls["n"], 1)
+                    self.assertEqual(st0.cold_start_prior_retry_count, 1)
+                    first_retry_after = st0.cold_start_prior_retry_after
+                    self.assertAlmostEqual(first_retry_after - clock["t"], 5.0, places=3)
+
+                    # t=1s: tilde title hint `~/active-proj` MUST NOT break client cooldown (M2-R2)
+                    clock["t"] += 1.0
+                    req1, _ = tracker._build_remote_req_and_key(
+                        hcfg,
+                        effective_title=f"claude [#{sid[:8]}] [@devbox]",
+                        cwd_hint="~/active-proj",
+                        include_git_info=False,
+                        max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    self.assertEqual(req1.get("prior_skip_session_id"), sid)
+                    self.assertTrue(bool(req1.get("etag")))
+                    resp1 = _wire_probe(req1)
+                    self.assertTrue(resp1.get("not_modified"))
+                    tracker._apply_remote_probe_response(
+                        hcfg, resp1, req_max_chars=200_000, cold_start_fallback="auto"
+                    )
+                    self.assertEqual(scan_calls["n"], 1)
+
+                    # t=2s & t=3s: active session appends new turns (ETag changes twice while cooling!)
+                    # Full wire decode MUST preserve prior_scan_status=="skipped", sync turns,
+                    # skip prior scan, and keep retry_count/retry_after intact (M2-R1).
+                    for step, msg in ((2, "turn 2 active"), (3, "turn 3 active")):
+                        clock["t"] += 1.0
+                        with open(jpath, "a", encoding="utf-8") as fh:
+                            fh.write(
+                                json.dumps(
+                                    {
+                                        "type": "user",
+                                        "sessionId": sid,
+                                        "cwd": str(repo),
+                                        "isSidechain": False,
+                                        "message": {"role": "user", "content": msg},
+                                    }
+                                )
+                                + "\n"
+                            )
+                        req_act, _ = tracker._build_remote_req_and_key(
+                            hcfg,
+                            effective_title=f"claude [#{sid[:8]}] [@devbox]",
+                            cwd_hint="~/active-proj",
+                            include_git_info=False,
+                            max_chars=200_000,
+                            cold_start_fallback="auto",
+                        )
+                        self.assertEqual(req_act.get("prior_skip_session_id"), sid)
+                        resp_act = _wire_probe(req_act)
+                        self.assertFalse(resp_act.get("not_modified"))
+                        self.assertEqual(resp_act.get("prior_scan_status"), "skipped")
+                        st_act = tracker._apply_remote_probe_response(
+                            hcfg, resp_act, req_max_chars=200_000, cold_start_fallback="auto"
+                        )
+                        assert st_act is not None
+                        self.assertEqual(len(st_act.clean_turns), step)
+                        self.assertEqual(scan_calls["n"], 1)
+                        self.assertTrue(st_act.cold_start_prior_needs_retry)
+                        self.assertFalse(st_act.cold_start_prior_hotwords_checked)
+                        self.assertEqual(st_act.cold_start_prior_retry_count, 1)
+                        self.assertEqual(st_act.cold_start_prior_retry_after, first_retry_after)
+
+                    # Also verify no-ETag probe while cooling still suppresses remote prior scan
+                    req_no_etag = dict(req_act, etag="")
+                    resp_ne = _wire_probe(req_no_etag)
+                    self.assertEqual(resp_ne.get("prior_scan_status"), "skipped")
+                    self.assertEqual(scan_calls["n"], 1)
+
+                    # t=5.5s: cooldown elapsed -> clears etag & prior_skip_session_id, retries once & backs off to 20s
+                    clock["t"] = first_retry_after + 0.5
+                    req_due, _ = tracker._build_remote_req_and_key(
+                        hcfg,
+                        effective_title=f"claude [#{sid[:8]}] [@devbox]",
+                        cwd_hint="~/active-proj",
+                        include_git_info=False,
+                        max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    self.assertEqual(req_due.get("etag"), "")
+                    self.assertEqual(req_due.get("prior_skip_session_id"), "")
+                    resp_due = _wire_probe(req_due)
+                    self.assertEqual(resp_due.get("prior_scan_status"), "scan_incomplete")
+                    st_due = tracker._apply_remote_probe_response(
+                        hcfg, resp_due, req_max_chars=200_000, cold_start_fallback="auto"
+                    )
+                    assert st_due is not None
+                    self.assertEqual(scan_calls["n"], 2)
+                    self.assertEqual(st_due.cold_start_prior_retry_count, 2)
+                    self.assertAlmostEqual(st_due.cold_start_prior_retry_after - clock["t"], 20.0, places=3)
+
+                    # S4: same-turn prefetch returning scan_incomplete keeps identical cache_key so
+                    # immediate sync reuses the prefetched result without launching a second SSH!
+                    sid_s4 = "99992222-2222-4333-8444-555555555555"
+                    _, key_before = tracker._build_remote_req_and_key(
+                        hcfg,
+                        effective_title=f"claude [#{sid_s4[:8]}] [@devbox]",
+                        cwd_hint="~/active-proj",
+                        include_git_info=False,
+                        max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    tracker._apply_remote_probe_response(
+                        hcfg,
+                        {
+                            "ok": True,
+                            "v": 2,
+                            "cli": "claude",
+                            "session_id": sid_s4,
+                            "cwd": str(repo),
+                            "etag": "e-s4",
+                            "turns": [("user", "t1")],
+                            "prior_turns": [],
+                            "prior_hotwords": [],
+                            "prior_scan_status": "scan_incomplete",
+                        },
+                        req_max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    _, key_cooling = tracker._build_remote_req_and_key(
+                        hcfg,
+                        effective_title=f"claude [#{sid_s4[:8]}] [@devbox]",
+                        cwd_hint="~/active-proj",
+                        include_git_info=False,
+                        max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    self.assertEqual(key_before, key_cooling)
+                    clock["t"] += 6.0
+                    _, key_due = tracker._build_remote_req_and_key(
+                        hcfg,
+                        effective_title=f"claude [#{sid_s4[:8]}] [@devbox]",
+                        cwd_hint="~/active-proj",
+                        include_git_info=False,
+                        max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    self.assertNotEqual(key_before, key_due)
+            finally:
+                tracker.close()
+
+    def test_empty_prior_retry_backoff_clears_on_repo_switch_local_and_remote(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = Path(td) / "work" / "repo-a"
+            repo_b = Path(td) / "work" / "repo-b"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            now = time.time()
+
+            cur_sid = "aa112233-1111-4111-8111-111111111111"
+            cur_path = _write_claude_jsonl(home, str(repo_a), cur_sid, [("user", "turn 1")], mtime=now - 5)
+            match_a = SessionMatch(
+                cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo_a), matched_by="title_tag"
+            )
+            match_b = SessionMatch(
+                cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo_b), matched_by="title_tag"
+            )
+
+            clock = {"t": 3000.0}
+            tracker = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            try:
+                # 1) Local: 4 empty scan_incomplete failures on repo_a reach 300s backoff (cold_start_prior_cwd is "")
+                def _inc_disc(*_a: Any, status_out: list[str] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+                    if status_out is not None:
+                        status_out.append("scan_incomplete")
+                    return []
+
+                with (
+                    patch.object(sc.time, "monotonic", side_effect=lambda: clock["t"]),
+                    patch.object(sc, "discover_cli_prior_sessions", side_effect=_inc_disc) as spy_disc,
+                    patch.object(sc, "discover_antigravity_ide_prior_sessions", return_value=[]),
+                ):
+                    for exp_delay in (5.0, 20.0, 80.0, 300.0):
+                        tracker.sync_session(match_a, include_git_info=False)
+                        clock["t"] += exp_delay + 1.0
+                    st_a = tracker._states[match_a.state_key]
+                    self.assertEqual(st_a.cold_start_prior_cwd, "")
+                    self.assertEqual(st_a.cold_start_prior_retry_count, 4)
+                    # Backtrack clock to 1s after the 4th failure so repo_a is deep in 300s cooldown
+                    clock["t"] -= 300.0
+                    self.assertGreater(st_a.cold_start_prior_retry_after, clock["t"] + 200.0)
+                    self.assertEqual(spy_disc.call_count, 4)
+
+                # Switch same session to repo_b 1s later (e.g. IDE/desktop cwd update) -> MUST clear repo_a's 300s backoff and scan repo_b immediately!
+                def _ok_b(*_a: Any, status_out: list[str] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+                    if status_out is not None:
+                        status_out.append("complete")
+                    return []
+
+                with (
+                    patch.object(sc.time, "monotonic", side_effect=lambda: clock["t"]),
+                    patch.object(sc, "discover_cli_prior_sessions", side_effect=_ok_b) as spy_b,
+                    patch.object(sc, "discover_antigravity_ide_prior_sessions", return_value=[]),
+                ):
+                    tracker.sync_ide_session(match_b, include_git_info=False)
+                    self.assertEqual(spy_b.call_count, 1)
+                    st_b = tracker._states[match_b.state_key]
+                    self.assertFalse(st_b.cold_start_prior_needs_retry)
+                    self.assertEqual(st_b.cold_start_prior_retry_count, 0)
+                    self.assertEqual(st_b.cold_start_prior_retry_cwd, "")
+
+                # 2) Remote: 4 empty scan_incomplete on /srv/a, then not_modified updates cwd to /srv/b -> clears backoff
+                hcfg = sc.RemoteHostConfig(name="devbox", ssh_target="devbox")
+                rem_sid = "bb112233-2222-4222-8222-222222222222"
+                resp_a = {
+                    "ok": True,
+                    "v": 2,
+                    "cli": "claude",
+                    "session_id": rem_sid,
+                    "cwd": "/srv/a",
+                    "etag": "e-a",
+                    "turns": [("user", "t1")],
+                    "prior_turns": [],
+                    "prior_hotwords": [],
+                    "prior_scan_status": "scan_incomplete",
+                }
+                with patch.object(sc.time, "monotonic", side_effect=lambda: clock["t"]):
+                    for _ in range(4):
+                        st_ra = tracker._apply_remote_probe_response(
+                            hcfg, dict(resp_a), req_max_chars=200_000, cold_start_fallback="auto"
+                        )
+                    assert st_ra is not None
+                    self.assertEqual(st_ra.cold_start_prior_retry_count, 4)
+                    self.assertEqual(st_ra.cold_start_prior_retry_cwd, "/srv/a")
+
+                    # cwd_hint for /srv/b immediately breaks cooldown in _build_remote_req_and_key
+                    req_b, _ = tracker._build_remote_req_and_key(
+                        hcfg,
+                        effective_title=f"claude [#{rem_sid[:8]}] [@devbox]",
+                        cwd_hint="/srv/b",
+                        include_git_info=False,
+                        max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    self.assertEqual(req_b.get("etag"), "")
+                    self.assertEqual(req_b.get("prior_skip_session_id"), "")
+
+                    # not_modified reporting new cwd /srv/b immediately clears old /srv/a backoff AND stale ETag (M3-R1)
+                    nm_b = {
+                        "ok": True,
+                        "v": 2,
+                        "not_modified": True,
+                        "cli": "claude",
+                        "session_id": rem_sid,
+                        "cwd": "/srv/b",
+                        "etag": "e-a",
+                    }
+                    st_rb = tracker._apply_remote_probe_response(
+                        hcfg, nm_b, req_max_chars=200_000, cold_start_fallback="auto"
+                    )
+                    assert st_rb is not None
+                    self.assertFalse(st_rb.cold_start_prior_needs_retry)
+                    self.assertEqual(st_rb.cold_start_prior_retry_count, 0)
+                    self.assertEqual(st_rb.cold_start_prior_retry_after, 0.0)
+                    self.assertEqual(st_rb.cold_start_prior_retry_cwd, "")
+                    self.assertEqual(st_rb.remote_etag, "")
+                    # Next request without cwd_hint sends empty etag so /srv/b priors are scanned!
+                    req_after_nm, _ = tracker._build_remote_req_and_key(
+                        hcfg,
+                        effective_title=f"claude [#{rem_sid[:8]}] [@devbox]",
+                        cwd_hint="",
+                        include_git_info=False,
+                        max_chars=200_000,
+                        cold_start_fallback="auto",
+                    )
+                    self.assertEqual(req_after_nm.get("etag"), "")
+
+                    # Live run_probe: unchanged ETag with no cwd_hint while cooling on repo_a,
+                    # when remote hit cwd switches to repo_b -> bypasses not_modified & scans repo_b priors!
+                    sid_sw = "bb112233-3333-4333-8333-333333333333"
+                    sw_jpath = _write_claude_jsonl(home, str(repo_a), sid_sw, [("user", "turn 1")], mtime=now - 5)
+                    sw_etag = rp_mod._file_etag(str(sw_jpath))
+                    sw_scans: list[str] = []
+
+                    def _sw_prior(cwd_arg: str, *_a: Any, status_out: list[str] | None = None, **_kw: Any):
+                        sw_scans.append(cwd_arg)
+                        if status_out is not None:
+                            status_out.append("complete")
+                        return []
+
+                    with (
+                        patch.object(
+                            rp_mod,
+                            "_resolve_remote_session",
+                            return_value=(
+                                {
+                                    "cli": "claude",
+                                    "session_id": sid_sw,
+                                    "jsonl_path": str(sw_jpath),
+                                    "cwd": str(repo_b),
+                                    "matched_by": "title_tag",
+                                },
+                                "",
+                            ),
+                        ),
+                        patch.object(rp_mod, "discover_cli_prior_sessions", side_effect=_sw_prior),
+                    ):
+                        resp_sw = rp_mod.run_probe(
+                            {
+                                "v": 2,
+                                "token": sid_sw[:8],
+                                "etag": sw_etag,
+                                "session_key_hint": f"claude:{sid_sw}",
+                                "include_git": False,
+                                "cold_start_fallback": "auto",
+                                "prior_skip_session_id": sid_sw,
+                                "prior_skip_cwd": str(repo_a),
+                            },
+                            home_dir=home,
+                        )
+                    self.assertFalse(resp_sw.get("not_modified"))
+                    self.assertEqual(resp_sw.get("prior_scan_status"), "complete")
+                    self.assertEqual(sw_scans, [rp_mod._normalize_cwd(str(repo_b))])
+            finally:
+                tracker.close()
+
+    def test_agy_stale_slim_cache_never_bypasses_target_cwd_check(self) -> None:
+        from agent_voice_input.session_ctx import _PriorFileFingerprintCache
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = Path(td) / "work" / "repo-alpha"
+            repo_b = Path(td) / "work" / "repo-beta"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            now = time.time()
+
+            # Unindexed AGY transcript explicitly belonging to repo_a
+            cid = "cc112233-3333-4333-8333-333333333333"
+            _write_agy_jsonl(
+                home,
+                str(repo_a),
+                cid,
+                _make_rich_turns("AlphaOnlySecretToken", pairs=2, pad_chars=600),
+                mtime=now - 10,
+            )
+
+            fcache = _PriorFileFingerprintCache(max_entries=256, slim_reserve=32)
+            # 1) Populate slim cache under repo_a (file fingerprint unchanged afterwards)
+            res_a = rp_mod.discover_cli_prior_sessions_with_status(str(repo_a), home=home, file_cache=fcache)
+            self.assertEqual(res_a.status, "complete")
+            self.assertEqual([c["session_id"] for c in res_a.candidates], [cid])
+
+            # 2) DB later maps that exact unchanged transcript to repo_b
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                (cid, json.dumps([repo_b.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+            )
+            conn.commit()
+            conn.close()
+
+            # 3) Warm-cache query for repo_b MUST match cold-cache result: reject cross-repo leakage!
+            res_b_warm = rp_mod.discover_cli_prior_sessions_with_status(str(repo_b), home=home, file_cache=fcache)
+            res_b_cold = rp_mod.discover_cli_prior_sessions_with_status(str(repo_b), home=home, file_cache=None)
+            self.assertEqual(res_b_warm.status, "complete")
+            self.assertEqual(res_b_warm.candidates, [])
+            self.assertEqual(res_b_cold.candidates, [])
+
+    def test_agy_ide_db_full_skips_legacy_brain_scan_when_all_roots_have_db(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "work" / "ide-fast-repo"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            ide_root = home / ".gemini" / "antigravity"
+            broot = ide_root / "brain"
+            broot.mkdir(parents=True)
+
+            db_cids = [f"aa000000-0000-4000-8000-{i:012d}" for i in range(3)]
+            for idx, cid in enumerate(db_cids):
+                logs = broot / cid / ".system_generated" / "logs"
+                logs.mkdir(parents=True)
+                tp = logs / "transcript_full.jsonl"
+                lines = []
+                for role, text in _make_rich_turns(f"IdeDbFast{idx}", pairs=2, pad_chars=500):
+                    src = "USER_EXPLICIT" if role == "user" else "MODEL"
+                    typ = "USER_INPUT" if role == "user" else "PLANNER_RESPONSE"
+                    lines.append(json.dumps({"source": src, "type": typ, "content": text}))
+                tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                os.utime(tp, (now - 10 - idx, now - 10 - idx))
+
+            db_path = ide_root / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT, last_modified_time INTEGER)"
+            )
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (cid, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_IDE", "", int(now - 10 - i))
+                    for i, cid in enumerate(db_cids)
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            orig_scandir = os.scandir
+            scanned_roots: list[str] = []
+
+            def _spy_scandir(path: Any):
+                scanned_roots.append(os.path.realpath(str(path)))
+                return orig_scandir(path)
+
+            # All active roots have DB and DB fills max_keep=2 -> legacy brain/ scandir MUST be skipped
+            st1: list[str] = []
+            with patch("agent_voice_input.workspace_agy.os.scandir", side_effect=_spy_scandir):
+                res1 = discover_antigravity_ide_prior_sessions(
+                    str(repo), home=home, wsl=False, max_keep=2, status_out=st1, env={}
+                )
+            self.assertEqual(st1, ["complete"])
+            self.assertEqual(len(res1), 2)
+            self.assertNotIn(os.path.realpath(str(broot)), scanned_roots)
+
+            # Add a second root without a DB (legacy antigravity-ide/brain/) -> Step 2 MUST still scan it
+            legacy_broot = home / ".gemini" / "antigravity-ide" / "brain"
+            legacy_broot.mkdir(parents=True)
+            scanned_roots.clear()
+            st2: list[str] = []
+            with patch("agent_voice_input.workspace_agy.os.scandir", side_effect=_spy_scandir):
+                res2 = discover_antigravity_ide_prior_sessions(
+                    str(repo), home=home, wsl=False, max_keep=2, status_out=st2, env={}
+                )
+            self.assertEqual(st2, ["complete"])
+            self.assertEqual(len(res2), 2)
+            self.assertIn(os.path.realpath(str(legacy_broot)), scanned_roots)
+
+    def test_session_tracker_fingerprint_cache_avoids_codex_thrashing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            target_repo = Path(td) / "work" / "target-codex"
+            other_repo = Path(td) / "work" / "other-codex"
+            target_repo.mkdir(parents=True)
+            other_repo.mkdir(parents=True)
+            now = time.time()
+
+            # 80 non-matching Codex rollouts (> legacy 48-slot meta cap, well within new 2048-slot cap)
+            for i in range(80):
+                _write_codex_jsonl(
+                    home,
+                    str(other_repo),
+                    f"codex-other-{i:03d}",
+                    [("user", "other repo turn")],
+                    date_path="2026/12/01",
+                    mtime=now - 10 - i,
+                    source="cli",
+                )
+
+            tracker = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            try:
+                with patch.object(
+                    rp_mod, "_read_codex_root_meta", wraps=rp_mod._read_codex_root_meta
+                ) as spy_codex:
+                    st1: list[str] = []
+                    _ = tracker._get_prior_candidates_cached(str(target_repo), status_out=st1)
+                    self.assertEqual(st1, ["complete"])
+                    self.assertEqual(spy_codex.call_count, 80)
+
+                    # Evict 60s _prior_cache while keeping SessionTracker._prior_file_cache intact
+                    tracker._prior_cache.clear()
+                    spy_codex.reset_mock()
+
+                    st2: list[str] = []
+                    _ = tracker._get_prior_candidates_cached(str(target_repo), status_out=st2)
+                    self.assertEqual(st2, ["complete"])
+                    self.assertEqual(spy_codex.call_count, 0)
             finally:
                 tracker.close()
 
