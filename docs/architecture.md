@@ -24,7 +24,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
        -> RMS normalize (-20 dBFS, <=40 dB gain, 0.99 peak limit)
   2. Stage 1 (`daemon_pipeline.py`, serialized by `_stage1_lock`):
        origin probe -> `SessionTracker` context + hotwords
-       -> split >180s (or >610s single-hop) WAV -> parallel ASR (<=5 chunks)
+       -> split >180s (300s OpenRouter / 115s DeepSeek / 610s single-hop) WAV -> parallel ASR (<=2 chunks)
   3. Stage 2 (`refiner*.py`, concurrent outside `_stage1_lock`):
        skip if `refiner.provider=off` or single-hop (unless `force_on_single_hop`)
        -> prefix-cached LLM refinement (raw Stage 1 fallback on error)

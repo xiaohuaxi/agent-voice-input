@@ -108,7 +108,7 @@ if ($LASTEXITCODE -eq 0) { agent-voice-input start }
 
 | 阶段 | 内置渠道、默认模型与计费 / 凭据 |
 | :--- | :--- |
-| **一阶段 · 语音识别**<br>*主流推荐* | **`openrouter`**（`microsoft/mai-transcribe-2.5`，支持 1,000 条 `keyterms` 与 64 kbps MP3 预压缩，送识别音频约 `$0.10/小时` · [Keys](https://openrouter.ai/keys)）、**`dashscope`**（`qwen3-asr-flash`，150 热词，国内低延迟中文/中英混排备选 · [百炼控制台](https://bailian.console.aliyun.com/)）、**`doubao`**（`bigmodel`）、**`openai`**（`gpt-transcribe`）、**`deepseek`**（`deepseek-asr`）—— *任意 1 把 ASR Key（`auto` 自动发现）* |
+| **一阶段 · 语音识别**<br>*主流推荐* | **`openrouter`**（`microsoft/mai-transcribe-2.5`，支持 1,000 条 `keyterms`、64 kbps MP3 预压缩与 300s 切分，送识别音频约 `$0.10/小时` · [Keys](https://openrouter.ai/keys)）、**`dashscope`**（`qwen3-asr-flash`，150 热词，国内低延迟中文/中英混排备选 · [百炼控制台](https://bailian.console.aliyun.com/)）、**`doubao`**（`bigmodel`）、**`openai`**（`gpt-transcribe`）、**`deepseek`**（`deepseek-asr`）—— *任意 1 把 ASR Key（`auto` 自动发现）* |
 | **一阶段 · 语音识别**<br>*单跳 / 更多* | **`gemini`**（`gemini-3.7-flash`，原生单跳；另支持百炼 `qwen3.8-omni-flash`、OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）、**`groq`**（`whisper-large-v3-turbo` 🧪）、**`siliconflow`**（`FunAudioLLM/SenseVoiceSmall` 🧪）、**`openai-compatible`**（`gpt-4o-mini-transcribe` + `base_url` 🧪）—— *对应 Key（本机回环免 Key）* |
 | **二阶段 · AI 精修**<br>*ChatGPT 订阅* | **`chatgpt`** *（别名 `codex`）*（`gpt-6.1-terra`，默认 `effort = "low"`）—— *推荐：官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`）直连 `https://api.openai.com/v1/responses`，`auto` **首位优先***；或 **`codex-cli`**（`gpt-6.1-terra`，默认 `effort = "low"`）—— *免额外登录，经本机官方 `codex app-server` 复用 ChatGPT 订阅，`auto` 次位自动识别；均免额外精修 API 费* |
 | **二阶段 · AI 精修**<br>*AGY 订阅* | **`agy`**（`gemini-helium`）—— ***需显式启用**（`init --refiner agy` 或 `[refiner] provider = "agy"`），复用本机 Antigravity 订阅，免额外精修 API 费* |
@@ -178,7 +178,7 @@ agent-voice-input start | restart [--force] | stop                   # 启停或
 agent-voice-input status [--history N] [--json]                      # 查看状态、管线与热词摘要
 agent-voice-input doctor [--ping [--no-infer]] [--remote] [--json]   # 检查音频、桥接、凭据与探活
 agent-voice-input diagnose [--last N] [--json]                       # 延迟 p50、缓存命中与脱敏日志
-agent-voice-input retry --list                                       # 暂存录音（retry 1 --dry-run）
+agent-voice-input retry --list                                       # 暂存录音（默认写剪贴板；--paste / retry 1 --dry-run）
 agent-voice-input hotwords list|check|add|remove|path                # 管理 personal.txt 热词与别名
 agent-voice-input once --duration 4 --dry-run                        # 单次录音测试（不粘贴上屏）
 agent-voice-input integrate [--status] [--dry-run] [--json]          # 按需配置多窗口 CLI 钩子

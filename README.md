@@ -101,7 +101,7 @@ if ($LASTEXITCODE -eq 0) { agent-voice-input start }
 
 | Stage | Built-in Providers, Default Models & Billing / Auth |
 | :--- | :--- |
-| **Stage 1 · ASR**<br>*Recommended* | **`openrouter`** (`microsoft/mai-transcribe-2.5`, up to 1,000 `keyterms`, 64 kbps MP3 upload, ~$0.10/hr submitted audio · [Keys](https://openrouter.ai/keys)), **`dashscope`** (`qwen3-asr-flash`, 150 hotwords, fast CN / mixed CN–EN fallback · [Alibaba DashScope / Bailian](https://bailian.console.aliyun.com/)), **`doubao`** (`bigmodel`), **`openai`** (`gpt-transcribe`), **`deepseek`** (`deepseek-asr`) — *1 ASR API key (`auto`-detected)* |
+| **Stage 1 · ASR**<br>*Recommended* | **`openrouter`** (`microsoft/mai-transcribe-2.5`, up to 1,000 `keyterms`, 64 kbps MP3 upload, 300s chunking, ~$0.10/hr submitted audio · [Keys](https://openrouter.ai/keys)), **`dashscope`** (`qwen3-asr-flash`, 150 hotwords, fast CN / mixed CN–EN fallback · [Alibaba DashScope / Bailian](https://bailian.console.aliyun.com/)), **`doubao`** (`bigmodel`), **`openai`** (`gpt-transcribe`), **`deepseek`** (`deepseek-asr`) — *1 ASR API key (`auto`-detected)* |
 | **Stage 1 · ASR**<br>*Single-Hop & More* | **`gemini`** (`gemini-3.7-flash`, native single-hop; also DashScope `qwen3.8-omni-flash`, OpenAI `gpt-audio-1.5` / `gpt-audio-mini`), **`groq`** (`whisper-large-v3-turbo` 🧪), **`siliconflow`** (`FunAudioLLM/SenseVoiceSmall` 🧪), **`openai-compatible`** (`gpt-4o-mini-transcribe` + `base_url` 🧪) — *vendor key (none for loopback)* |
 | **Stage 2 · Refiner**<br>*ChatGPT Subscription* | **`chatgpt`** *(alias `codex`)* (`gpt-6.1-terra`, default `effort = "low"`) — *recommended official Sign in with ChatGPT OAuth (`agent-voice-input auth login`) over `https://api.openai.com/v1/responses`, auto-selected **first** under `auto`*; or **`codex-cli`** (`gpt-6.1-terra`, default `effort = "low"`) — *zero-extra-login local `codex app-server` (ChatGPT subscription only), auto-detected second under `auto`; zero extra refiner API cost* |
 | **Stage 2 · Refiner**<br>*AGY Subscription* | **`agy`** (`gemini-helium`) — ***explicit opt-in** via `init --refiner agy` or `[refiner] provider = "agy"`; reuses local Antigravity subscription at zero extra refiner API cost* |
@@ -171,7 +171,7 @@ agent-voice-input start | restart [--force] | stop                   # Manage ba
 agent-voice-input status [--history N] [--json]                      # Health, pipeline & hotwords
 agent-voice-input doctor [--ping [--no-infer]] [--remote] [--json]   # Check audio, shim, keys & probe
 agent-voice-input diagnose [--last N] [--json]                       # Latency p50, cache & log tail
-agent-voice-input retry --list                                       # Stashed clips (retry 1 --dry-run)
+agent-voice-input retry --list                                       # Stashed clips (default copies to clipboard; --paste / retry 1 --dry-run)
 agent-voice-input hotwords list|check|add|remove|path                # Manage personal.txt glossary
 agent-voice-input once --duration 4 --dry-run                        # Test pipeline without pasting
 agent-voice-input integrate [--status] [--dry-run] [--json]          # Optional multi-window hooks
