@@ -1336,9 +1336,12 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         # 1. FfmpegWavRecorder updates current_level in real time, expires stale chunks (>0.25s), and resets on stop()
         speech_chunk = struct.pack("<" + "h" * 1024, *([2800, -2800] * 512))  # 2048 bytes (~ -21.4 dBFS -> ~0.78)
         stream_src = (
-            "import os, struct, time\n"
-            f"os.write(1, {speech_chunk!r})\n"
-            "time.sleep(0.45)\n"
+            "import os, time\n"
+            f"chunk = {speech_chunk!r}\n"
+            "dl = time.monotonic() + 5.0\n"
+            "while time.monotonic() < dl:\n"
+            "    os.write(1, chunk)\n"
+            "    time.sleep(0.03)\n"
         )
         rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", stream_src])
         self.assertEqual(rec.current_level, 0.0)

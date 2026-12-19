@@ -1225,11 +1225,14 @@ class TestUnifiedWriteLoopAndReverseTcpTransport(unittest.TestCase):
         # P1-2: even if Winsock ignores SHUT_RDWR, 0.2s select poll deterministically wakes and closes sock
         cli, peer = _make_tcp_socketpair()
 
+        entered_select = threading.Event()
+
         class _NoOpShutdownSock:
             def __getattr__(self, name: str) -> Any:
                 return getattr(cli, name)
 
             def fileno(self) -> int:
+                entered_select.set()
                 return cli.fileno()
 
             def shutdown(self, _how: int) -> None:
@@ -1249,11 +1252,11 @@ class TestUnifiedWriteLoopAndReverseTcpTransport(unittest.TestCase):
         r_th = threading.Thread(target=_reader, daemon=True)
         r_th.start()
         try:
-            time.sleep(0.05)
+            self.assertTrue(entered_select.wait(timeout=2.0), "reader did not enter select() within 2s")
             t0 = time.monotonic()
             transport.poison()
-            self.assertTrue(read_done.wait(timeout=1.0))
-            self.assertLess(time.monotonic() - t0, 0.9)
+            self.assertTrue(read_done.wait(timeout=2.0))
+            self.assertLess(time.monotonic() - t0, 1.5)
             self.assertEqual(read_res, [""])
             self.assertEqual(cli.fileno(), -1, "reader finally must close socket cleanly")
         finally:

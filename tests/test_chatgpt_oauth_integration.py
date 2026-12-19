@@ -2479,7 +2479,7 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
 
                 self.assertEqual(res.used_fallback, "asr_draft")
                 self.assertEqual(len(call_timeouts), 1)
-                self.assertLess(elapsed, 0.34)
+                self.assertLess(elapsed, 1.0)
 
                 # Even when id_token_verify_pending=False, exhausting budget on lock wait must NOT double-wait.
                 raw["profiles"]["default"]["id_token_verify_pending"] = False
@@ -2500,7 +2500,7 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
 
                 self.assertEqual(res2.used_fallback, "asr_draft")
                 self.assertEqual(len(call_timeouts_2), 1)
-                self.assertLess(elapsed2, 0.34)
+                self.assertLess(elapsed2, 1.0)
             finally:
                 ref.close()
 

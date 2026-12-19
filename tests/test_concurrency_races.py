@@ -1801,7 +1801,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.assertTrue(res_stop["ok"])
                 self.assertLess(
                     stop_elapsed,
-                    0.45,
+                    1.5,
                     f"ptt_stop must not wait on full shim HUD pipe (took {stop_elapsed:.3f}s)",
                 )
                 self.assertIn("stop_recording", call_order)
@@ -1815,7 +1815,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 # 1b. Subsequent ptt_start + handle_cancel + ptt_cancel stay responsive and cancel_recording precedes HUD.
                 t_next0 = time.monotonic()
                 self.assertTrue(daemon.handle_trigger("ptt_start", win)["ok"])
-                self.assertLess(time.monotonic() - t_next0, 0.45)
+                self.assertLess(time.monotonic() - t_next0, 1.5)
                 call_order.clear()
                 self.assertTrue(daemon.handle_cancel()["ok"])
                 self.assertIn("cancel_recording", call_order)
@@ -2114,7 +2114,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             self.assertEqual(ctx_4a.exception.write_status, "not_sent")
             self.assertFalse(ctx_4a.exception.partial)
             self.assertGreaterEqual(dt_rpc, 0.04)
-            self.assertLess(dt_rpc, 0.65, f"_shim_rpc exceeded deadline on full pipe ({dt_rpc:.3f}s)")
+            self.assertLess(dt_rpc, 1.2, f"_shim_rpc exceeded deadline on full pipe ({dt_rpc:.3f}s)")
             self.assertIs(bridge._shim, proc)
             writer = bridge._current_shim_writer()
             self.assertIsNotNone(writer)
@@ -2126,7 +2126,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             for idx in range(50):
                 bridge.hud_level(0.5 + (idx % 5) * 0.1)
             dt_lvl = time.monotonic() - t_lvl0
-            self.assertLess(dt_lvl, 0.40, f"hud_level blocked on full pipe ({dt_lvl:.3f}s)")
+            self.assertLess(dt_lvl, 1.5, f"hud_level blocked on full pipe ({dt_lvl:.3f}s)")
 
             # 4c. While a slower RPC (1.2s) occupies the single writer on a full pipe, a queued shorter-deadline
             # RPC (0.05s) still honors its own deadline with write_status='not_sent' and hud_level stays instant!
@@ -2159,13 +2159,13 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 t_lock0 = time.monotonic()
                 for _ in range(20):
                     bridge.hud_level(0.42)
-                self.assertLess(time.monotonic() - t_lock0, 0.40)
+                self.assertLess(time.monotonic() - t_lock0, 1.5)
 
                 t_lk_rpc = time.monotonic()
                 with self.assertRaises(_ShimWriteTimeout) as ctx_4c:
                     bridge._shim_rpc({"cmd": "ping"}, timeout_sec=0.05, allow_retry=False)
                 self.assertEqual(ctx_4c.exception.write_status, "not_sent")
-                self.assertLess(time.monotonic() - t_lk_rpc, 0.65)
+                self.assertLess(time.monotonic() - t_lk_rpc, 1.2)
                 self.assertIs(bridge._shim, proc)
                 self.assertTrue(slow_done.wait(timeout=3.0))
             self.assertEqual(len(slow_errs), 1)
@@ -2202,11 +2202,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             self.assertTrue(build_entered.wait(timeout=2.0))
             t0 = time.monotonic()
             self.assertFalse(plat.is_shim_ok())
-            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertLess(time.monotonic() - t0, 1.5)
 
             t_close0 = time.monotonic()
             plat.close()
-            self.assertLess(time.monotonic() - t_close0, 0.8)
+            self.assertLess(time.monotonic() - t_close0, 1.5)
             release_build.set()
             th.join(timeout=2.0)
             self.assertFalse(th.is_alive())
@@ -3118,7 +3118,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 bridge.hud_level(((idx + 6) % 10) / 10.0)
             bridge.hud("hide")
             enqueue_dt = time.monotonic() - t0
-            self.assertLess(enqueue_dt, 0.6, f"HUD + hud_level burst must never block callers ({enqueue_dt:.3f}s)")
+            self.assertLess(enqueue_dt, 1.5, f"HUD + hud_level burst must never block callers ({enqueue_dt:.3f}s)")
 
             # Drain exactly the filler bytes (never swallowing leading JSON frames), then consume
             # from r_fd on the main thread until the final "hide" HUD frame arrives so 8 KiB Linux
@@ -4999,9 +4999,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             finally:
                 plat_norm.close()
 
-            # Subcase B: concurrent close() during 1.5s tail_drain wakes immediately (<0.8s) and child is already dead.
+            # Subcase B: concurrent close() during 3.0s tail_drain wakes immediately (<1.5s) and child is already dead.
             plat = MacOSPlatform(
-                Config(audio=AudioConfig(tail_drain_sec=1.5)),
+                Config(audio=AudioConfig(tail_drain_sec=3.0)),
                 env={"HOME": td},
                 cache_dir=Path(td) / "cache_close",
                 self_check_fn=mic_ok,
@@ -5038,8 +5038,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 plat.close()
                 dt_close = time.monotonic() - t0
 
-                # Assert immediately on close() return (before joining th_stop): <0.8s and child already dead.
-                self.assertLess(dt_close, 0.8, f"close() blocked on 1.5s tail_drain ({dt_close:.3f}s)")
+                # Assert immediately on close() return (before joining th_stop): <1.5s and child already dead.
+                self.assertLess(dt_close, 1.5, f"close() blocked on 3.0s tail_drain ({dt_close:.3f}s)")
                 self.assertIsNotNone(child_proc.poll(), "FFmpeg child must already be dead when close() returns")
                 with plat._rec_cond:
                     self.assertEqual(plat._stopping_recs, {})

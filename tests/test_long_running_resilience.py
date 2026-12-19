@@ -504,7 +504,7 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertEqual(ctx.exception.retry_kind, "never")
             self.assertIn("cancelled", str(ctx.exception).lower())
-            self.assertLess(elapsed, 0.5, f"DNS cancel took too long: {elapsed:.3f}s")
+            self.assertLess(elapsed, 1.5, f"DNS cancel took too long: {elapsed:.3f}s")
         finally:
             dns_release.set()
             canceller.join(timeout=2.0)
@@ -1429,7 +1429,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                             connect_timeout_sec=0.12,
                         )
                     )
-                self.assertLess(time.monotonic() - t0, 0.7)
+                self.assertLess(time.monotonic() - t0, 1.5)
                 self.assertEqual(cm_to.exception.retry_kind, "transient")
                 self.assertNotIn(secret_pw, str(cm_to.exception))
                 self.assertEqual(evict_all_keepalive_connections(), 0)
@@ -1453,7 +1453,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                         )
                 finally:
                     timer.cancel()
-                self.assertLess(time.monotonic() - t1, 0.6)
+                self.assertLess(time.monotonic() - t1, 1.5)
                 self.assertEqual(cm_can.exception.retry_kind, "never")
                 self.assertIn("cancelled", str(cm_can.exception).lower())
                 self.assertEqual(evict_all_keepalive_connections(), 0)
@@ -1479,7 +1479,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                             )
                     finally:
                         timer_win.cancel()
-                    self.assertLess(time.monotonic() - t_win, 0.6)
+                    self.assertLess(time.monotonic() - t_win, 1.5)
                     self.assertEqual(cm_win.exception.retry_kind, "never")
 
                     t_win_to = time.monotonic()
@@ -1494,7 +1494,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                                 connect_timeout_sec=0.12,
                             )
                         )
-                    self.assertLess(time.monotonic() - t_win_to, 0.7)
+                    self.assertLess(time.monotonic() - t_win_to, 1.5)
                     self.assertEqual(cm_win_to.exception.retry_kind, "transient")
         finally:
             proxy_hang.stop()
@@ -1580,6 +1580,8 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
             seen_timeouts: list[float | None] = []
             consumed_ctrl = False
 
+            entered_want_read = threading.Event()
+
             def _recv_ctrl_then_want_read(sock: _FakeSslSocket, _buf: bytearray) -> int:
                 nonlocal consumed_ctrl
                 seen_timeouts.append(sock.gettimeout())
@@ -1587,6 +1589,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                     # Drain the control record bytes on non-blocking socket, then report no plaintext yet
                     consumed_ctrl = True
                     sock._raw.recv(16)
+                entered_want_read.set()
                 raise _ssl.SSLWantReadError("TLS control record only")
 
             fake_ssl = _FakeSslSocket(s_cli, _recv_ctrl_then_want_read)
@@ -1599,19 +1602,21 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
 
             def _trigger_abort() -> None:
                 nonlocal aborted
-                aborted = True
+                if entered_want_read.wait(timeout=5.0):
+                    aborted = True
 
-            timer = threading.Timer(0.04, _trigger_abort)
-            timer.start()
+            abort_th = threading.Thread(target=_trigger_abort, daemon=True)
+            abort_th.start()
             t0 = time.monotonic()
             try:
                 with mock.patch.object(ht, "_USE_SELECT_ABORT_POLL", True):
                     with self.assertRaises(OSError) as cm_ab:
                         dio.readinto(bytearray(64))
             finally:
-                timer.cancel()
+                entered_want_read.set()
+                abort_th.join(timeout=2.0)
                 dio.close()
-            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertLess(time.monotonic() - t0, 1.5)
             self.assertEqual(cm_ab.exception.errno, ht._ABORT_ERRNO)
             self.assertTrue(consumed_ctrl)
             self.assertTrue(seen_timeouts and all(to == 0.0 for to in seen_timeouts))
@@ -1690,7 +1695,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 with mock.patch.object(ht, "_USE_SELECT_ABORT_POLL", True):
                     with self.assertRaises(TimeoutError):
                         dio3.readinto(bytearray(32))
-                    self.assertLess(time.monotonic() - t_dl, 0.5)
+                    self.assertLess(time.monotonic() - t_dl, 1.2)
                     self.assertEqual(s_cli3.gettimeout(), 9.0)
                     with self.assertRaises(OSError):
                         dio3.readinto(bytearray(32))

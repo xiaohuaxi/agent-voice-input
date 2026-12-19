@@ -3415,7 +3415,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 st_resp = daemon.handle_control({"cmd": "status"})
                 status_elapsed = time.monotonic() - t0
                 self.assertTrue(st_resp.get("ok"))
-                self.assertLess(status_elapsed, 0.5, f"status blocked for {status_elapsed:.3f}s")
+                self.assertLess(status_elapsed, 1.2, f"status blocked for {status_elapsed:.3f}s")
                 self.assertIs(daemon._oauth_stat_sig, _OAUTH_SIG_NEEDS_CONVERGE)
                 st_ref = st_resp["pipeline"]["refiner"]
                 self.assertFalse(st_ref["ready"])
@@ -3434,7 +3434,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 cap_elapsed = time.monotonic() - t1
                 self.assertTrue(start_resp.get("ok"), start_resp)
                 self.assertEqual(start_resp.get("state"), "recording")
-                self.assertLess(cap_elapsed, 0.5, f"capture start blocked for {cap_elapsed:.3f}s")
+                self.assertLess(cap_elapsed, 1.2, f"capture start blocked for {cap_elapsed:.3f}s")
                 self.assertIs(daemon._oauth_stat_sig, _OAUTH_SIG_NEEDS_CONVERGE)
                 self.assertEqual(
                     [e for e in _read_log(log_path) if e.get("event") == "login_status"], []

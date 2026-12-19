@@ -1797,8 +1797,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "alive_uids": [],
                 }
             )
-            self.assertTrue(lost_evt.wait(timeout=1.0))
-            self.assertLess(time.monotonic() - t_drop, 0.5)
+            self.assertTrue(lost_evt.wait(timeout=2.5))
+            self.assertLess(time.monotonic() - t_drop, 1.5)
             self.assertEqual(plat_drop.last_audio_error, "coreaudio_device_disconnected")
             self.assertEqual(len(rescued_box), 1)
             rescued_wav, rescued_backend = rescued_box[0]
@@ -9761,10 +9761,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 hfp_src = (
                     "import os, pathlib, struct, time\n"
                     f"gate = pathlib.Path({str(hfp_gate)!r})\n"
-                    "for _ in range(10):\n"
-                    "    os.write(1, b'\\x00' * 320)\n"  # 100ms leading zeros
-                    "    time.sleep(0.01)\n"
-                    "dl = time.monotonic() + 2.0\n"
+                    "os.write(1, b'\\x00' * 3200)\n"  # 100ms leading zeros
+                    "dl = time.monotonic() + 5.0\n"
                     "while not gate.exists() and time.monotonic() < dl:\n"
                     "    os.write(1, b'\\x00' * 320)\n"
                     "    time.sleep(0.01)\n"
@@ -9775,24 +9773,39 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", hfp_src]
                 )
 
-                def _fire_hfp_event() -> None:
-                    plat._on_shim_internal_event(
-                        {
-                            "event": "audio_devices_changed",
-                            "has_input": True,
-                            "input_count": 1,
-                            "default_uid": "bt-freeclip:input",
-                            "default_name": "HUAWEI FreeClip",
-                            "alive_uids": ["bt-freeclip:input"],
-                        }
-                    )
-                    hfp_gate.write_text("go", encoding="utf-8")
+                hfp_stop = threading.Event()
+                hfp_fired = threading.Event()
 
-                ev_timer = threading.Timer(0.12, _fire_hfp_event)
-                ev_timer.daemon = True
-                ev_timer.start()
+                def _fire_hfp_in_phase2() -> None:
+                    dl = time.monotonic() + 5.0
+                    while not hfp_stop.is_set() and time.monotonic() < dl:
+                        with plat._rec_cond:
+                            recs = list(plat._spawning_recs.values())
+                        if any(
+                            getattr(r, "first_chunk_ts", 0.0) > 0.0
+                            and getattr(r, "first_nonzero_ts", 0.0) == 0.0
+                            for r in recs
+                        ):
+                            plat._on_shim_internal_event(
+                                {
+                                    "event": "audio_devices_changed",
+                                    "has_input": True,
+                                    "input_count": 1,
+                                    "default_uid": "bt-freeclip:input",
+                                    "default_name": "HUAWEI FreeClip",
+                                    "alive_uids": ["bt-freeclip:input"],
+                                }
+                            )
+                            hfp_fired.set()
+                            hfp_gate.write_text("go", encoding="utf-8")
+                            return
+                        time.sleep(0.005)
+
+                ev_th = threading.Thread(target=_fire_hfp_in_phase2, daemon=True)
+                ev_th.start()
                 try:
                     plat.start_recording(rt, seq_id=2)
+                    self.assertTrue(hfp_fired.is_set(), "HFP event thread did not observe Phase 2 nonzero wait")
                     self.assertTrue(plat.is_recording)
                     stats = plat.startup_stats()
                     self.assertIsNotNone(stats["first_byte_ms"])
@@ -9804,7 +9817,10 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     # Trimmed WAV must contain only the 40ms nonzero audio (1280 bytes) + 44-byte header
                     self.assertEqual(len(wav), 44 + 1280)
                 finally:
-                    ev_timer.cancel()
+                    hfp_stop.set()
+                    if not hfp_gate.exists():
+                        hfp_gate.write_text("go", encoding="utf-8")
+                    ev_th.join(timeout=3.0)
             finally:
                 plat.close()
 

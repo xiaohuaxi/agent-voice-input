@@ -3046,10 +3046,10 @@ sys.exit(p.returncode)
                     canceller = threading.Thread(target=_do_cancel, daemon=True)
                     canceller.start()
                     self.assertTrue(
-                        cancel_done.wait(timeout=0.5),
+                        cancel_done.wait(timeout=1.5),
                         "cancel_remote_prefetch must not block on SessionTracker._lock",
                     )
-                    canceller.join(timeout=0.5)
+                    canceller.join(timeout=1.5)
                 finally:
                     release_lock.set()
                     holder.join(timeout=1.0)

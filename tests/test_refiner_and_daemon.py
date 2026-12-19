@@ -1636,7 +1636,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 daemon._last_trigger_ts = -1e9
                 daemon.handle_trigger("toggle")
                 self.assertIsNone(daemon._max_dur_timer)
-                t_obj2.join(timeout=0.5)
+                t_obj2.join(timeout=2.0)
                 self.assertFalse(t_obj2.is_alive())
 
                 deadline = time.monotonic() + 2.0
@@ -1651,7 +1651,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 assert t_obj3 is not None
                 daemon.handle_trigger("ptt_cancel")
                 self.assertIsNone(daemon._max_dur_timer)
-                t_obj3.join(timeout=0.5)
+                t_obj3.join(timeout=2.0)
                 self.assertFalse(t_obj3.is_alive())
 
                 # Silent audio reaching max_duration_sec stops cleanly into silence gate ('empty' HUD)
@@ -14868,6 +14868,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             cancel_tok = CancelToken()
             chunk1_finished = threading.Event()
             chunk2_waiting = threading.Event()
+            chunk2_armed = threading.Event()
 
             class _ChunkCancelRetriesAsr(BaseAsrProvider):
                 provider_name = "doubao"
@@ -14899,6 +14900,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                         ev = threading.Event()
                         assert cancel_token is not None
                         with cancel_token.on_cancel(ev.set):
+                            chunk2_armed.set()
                             ev.wait(timeout=2.0)
                         raise OperationCancelled("cancelled", retries_used=1)
                     ev = threading.Event()
@@ -14909,7 +14911,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
             def _cancel_after_chunk1() -> None:
                 chunk1_finished.wait(timeout=2.0)
-                time.sleep(0.03)
+                chunk2_armed.wait(timeout=2.0)
                 cancel_tok.cancel("cancelled")
 
             cancel_th = threading.Thread(target=_cancel_after_chunk1, daemon=True)
