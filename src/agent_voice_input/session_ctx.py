@@ -4075,9 +4075,32 @@ class SessionTracker:
         eff_wsl = _effective_is_wsl(env=self.env)
         return _safe_realpath(raw_cwd, wsl=eff_wsl) or _normalize_cwd(raw_cwd, wsl=eff_wsl)
 
-    @staticmethod
+    def _update_prior_retry_locked(
+        self,
+        state: SessionState,
+        *,
+        should_retry: bool = False,
+        is_transient_err: bool = False,
+        canon_cwd: str = "",
+    ) -> None:
+        if not should_retry:
+            state.cold_start_prior_needs_retry = False
+            state.cold_start_prior_retry_after = 0.0
+            state.cold_start_prior_retry_count = 0
+            state.cold_start_prior_retry_cwd = ""
+            return
+        state.cold_start_prior_needs_retry = True
+        if is_transient_err:
+            state.cold_start_prior_retry_after = self._next_prior_retry_after(0, fixed=True)
+        else:
+            state.cold_start_prior_retry_after = self._next_prior_retry_after(
+                state.cold_start_prior_retry_count
+            )
+            state.cold_start_prior_retry_count += 1
+        state.cold_start_prior_retry_cwd = canon_cwd
+
     def _retire_prior_on_cwd_change_locked(
-        state: SessionState, canon_cwd: str, *, clear_on_empty: bool = False
+        self, state: SessionState, canon_cwd: str, *, clear_on_empty: bool = False
     ) -> None:
         should_clear_retry = bool(
             (state.cold_start_prior_needs_retry or state.cold_start_prior_retry_count > 0)
@@ -4091,10 +4114,7 @@ class SessionTracker:
             )
         )
         if should_clear_retry:
-            state.cold_start_prior_needs_retry = False
-            state.cold_start_prior_retry_after = 0.0
-            state.cold_start_prior_retry_count = 0
-            state.cold_start_prior_retry_cwd = ""
+            self._update_prior_retry_locked(state, should_retry=False)
         should_clear = bool(
             (state.cold_start_prior_cwd and canon_cwd and state.cold_start_prior_cwd != canon_cwd)
             or (
@@ -4114,10 +4134,17 @@ class SessionTracker:
             state.cold_start_prior_retired = True
             state.cold_start_prior_checked = True
             state.cold_start_prior_hotwords_checked = True
-            state.cold_start_prior_needs_retry = False
-            state.cold_start_prior_retry_after = 0.0
-            state.cold_start_prior_retry_count = 0
-            state.cold_start_prior_retry_cwd = ""
+            self._update_prior_retry_locked(state, should_retry=False)
+
+    def _apply_remote_cwd_update_locked(self, state: SessionState, rem_cwd: str) -> None:
+        if not rem_cwd:
+            return
+        prev_retry_cwd = state.cold_start_prior_retry_cwd
+        rem_canon_nm = self._canonical_prior_cwd(rem_cwd, is_remote=True)
+        state.cwd = rem_cwd
+        self._retire_prior_on_cwd_change_locked(state, rem_canon_nm)
+        if prev_retry_cwd and rem_canon_nm and prev_retry_cwd != rem_canon_nm:
+            state.remote_etag = ""
 
     def _next_prior_retry_after(self, retry_count: int, *, fixed: bool = False) -> float:
         base = max(0.0, float(self.prior_retry_cooldown_sec))
@@ -4747,13 +4774,7 @@ class SessionTracker:
                 self._touch_state_locked(skey)
                 if eff_gen > state.remote_applied_gen:
                     state.remote_applied_gen = eff_gen
-                if rem_cwd:
-                    prev_retry_cwd = state.cold_start_prior_retry_cwd
-                    rem_canon_nm = self._canonical_prior_cwd(rem_cwd, is_remote=True)
-                    state.cwd = rem_cwd
-                    self._retire_prior_on_cwd_change_locked(state, rem_canon_nm)
-                    if prev_retry_cwd and rem_canon_nm and prev_retry_cwd != rem_canon_nm:
-                        state.remote_etag = ""
+                self._apply_remote_cwd_update_locked(state, rem_cwd)
                 state.remote_git_status = git_status
                 state.remote_git_hotwords = git_hw
                 self._update_remote_files_state_locked(
@@ -4771,13 +4792,7 @@ class SessionTracker:
                 self._touch_state_locked(skey)
                 if eff_gen > state.remote_applied_gen:
                     state.remote_applied_gen = eff_gen
-                if rem_cwd:
-                    prev_retry_cwd = state.cold_start_prior_retry_cwd
-                    rem_canon_nm = self._canonical_prior_cwd(rem_cwd, is_remote=True)
-                    state.cwd = rem_cwd
-                    self._retire_prior_on_cwd_change_locked(state, rem_canon_nm)
-                    if prev_retry_cwd and rem_canon_nm and prev_retry_cwd != rem_canon_nm:
-                        state.remote_etag = ""
+                self._apply_remote_cwd_update_locked(state, rem_cwd)
                 if git_status or git_hw:
                     state.remote_git_status = git_status
                     state.remote_git_hotwords = git_hw
@@ -4929,23 +4944,13 @@ class SessionTracker:
                 and not state.cold_start_prior_checked
             )
             need_hw_still = eff_fb != "off" and not state.cold_start_prior_hotwords_checked
-            if is_prior_skipped and (need_chunk_still or need_hw_still):
-                pass
-            elif scan_incomplete_or_err and (need_chunk_still or need_hw_still):
-                state.cold_start_prior_needs_retry = True
-                if is_transient_err:
-                    state.cold_start_prior_retry_after = self._next_prior_retry_after(0, fixed=True)
-                else:
-                    state.cold_start_prior_retry_after = self._next_prior_retry_after(
-                        state.cold_start_prior_retry_count
-                    )
-                    state.cold_start_prior_retry_count += 1
-                state.cold_start_prior_retry_cwd = rem_canon_cwd
-            else:
-                state.cold_start_prior_needs_retry = False
-                state.cold_start_prior_retry_after = 0.0
-                state.cold_start_prior_retry_count = 0
-                state.cold_start_prior_retry_cwd = ""
+            if not (is_prior_skipped and (need_chunk_still or need_hw_still)):
+                self._update_prior_retry_locked(
+                    state,
+                    should_retry=bool(scan_incomplete_or_err and (need_chunk_still or need_hw_still)),
+                    is_transient_err=is_transient_err,
+                    canon_cwd=rem_canon_cwd,
+                )
 
             self._update_remote_files_state_locked(
                 host_cfg.name,
@@ -5506,23 +5511,15 @@ class SessionTracker:
                                 want_prior_hotwords
                                 and not cur_st.cold_start_prior_hotwords_checked
                             )
-                            if scan_incomplete_or_err and not soft_cap_cut and (need_chunk_still or need_hw_still):
-                                cur_st.cold_start_prior_needs_retry = True
-                                if is_transient_err:
-                                    cur_st.cold_start_prior_retry_after = self._next_prior_retry_after(
-                                        0, fixed=True
-                                    )
-                                else:
-                                    cur_st.cold_start_prior_retry_after = self._next_prior_retry_after(
-                                        cur_st.cold_start_prior_retry_count
-                                    )
-                                    cur_st.cold_start_prior_retry_count += 1
-                                cur_st.cold_start_prior_retry_cwd = target_canon_cwd
-                            elif not soft_cap_cut:
-                                cur_st.cold_start_prior_needs_retry = False
-                                cur_st.cold_start_prior_retry_after = 0.0
-                                cur_st.cold_start_prior_retry_count = 0
-                                cur_st.cold_start_prior_retry_cwd = ""
+                            if not soft_cap_cut:
+                                self._update_prior_retry_locked(
+                                    cur_st,
+                                    should_retry=bool(
+                                        scan_incomplete_or_err and (need_chunk_still or need_hw_still)
+                                    ),
+                                    is_transient_err=is_transient_err,
+                                    canon_cwd=target_canon_cwd,
+                                )
 
             with self._lock:
                 cur_st = self._states.get(state_key)

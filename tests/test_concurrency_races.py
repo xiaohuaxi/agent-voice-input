@@ -2126,7 +2126,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             for idx in range(50):
                 bridge.hud_level(0.5 + (idx % 5) * 0.1)
             dt_lvl = time.monotonic() - t_lvl0
-            self.assertLess(dt_lvl, 1.5, f"hud_level blocked on full pipe ({dt_lvl:.3f}s)")
+            self.assertLess(dt_lvl, 0.5, f"hud_level blocked on full pipe ({dt_lvl:.3f}s)")
 
             # 4c. While a slower RPC (1.2s) occupies the single writer on a full pipe, a queued shorter-deadline
             # RPC (0.05s) still honors its own deadline with write_status='not_sent' and hud_level stays instant!
@@ -2138,7 +2138,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             orig_write_line = _pc_mod._write_line_to_pipe
 
             def _signaling_write_line(*args: Any, **kwargs: Any) -> Any:
-                slow_writing.set()
+                if not kwargs.get("nonblocking_start", False):
+                    slow_writing.set()
                 return orig_write_line(*args, **kwargs)
 
             def _slow_rpc() -> None:
@@ -2159,13 +2160,21 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 t_lock0 = time.monotonic()
                 for _ in range(20):
                     bridge.hud_level(0.42)
-                self.assertLess(time.monotonic() - t_lock0, 1.5)
+                self.assertFalse(
+                    slow_done.is_set(),
+                    "hud_level must finish while the 1.2s slow RPC is still blocked on the full pipe",
+                )
+                self.assertLess(time.monotonic() - t_lock0, 0.8)
 
                 t_lk_rpc = time.monotonic()
                 with self.assertRaises(_ShimWriteTimeout) as ctx_4c:
                     bridge._shim_rpc({"cmd": "ping"}, timeout_sec=0.05, allow_retry=False)
                 self.assertEqual(ctx_4c.exception.write_status, "not_sent")
-                self.assertLess(time.monotonic() - t_lk_rpc, 1.2)
+                self.assertFalse(
+                    slow_done.is_set(),
+                    "0.05s short-deadline RPC must time out before the 1.2s slow RPC finishes",
+                )
+                self.assertLess(time.monotonic() - t_lk_rpc, 0.8)
                 self.assertIs(bridge._shim, proc)
                 self.assertTrue(slow_done.wait(timeout=3.0))
             self.assertEqual(len(slow_errs), 1)

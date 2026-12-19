@@ -119,9 +119,6 @@ _AGY_ENV_PREFIXES: tuple[str, ...] = (
     "XDG_",
     "LC_",
 )
-# Verified 2026-12-19 on agy 1.6.1 (Antigravity ACP Server, avi-refiner tools: []):
-# zero tool_call/tool_call_update events emitted across agent/general/inline-hotword/legacy/multi-model turns.
-_AGY_INTERNAL_TOOLS: frozenset[str] = frozenset()
 _AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "extra", "max")
 _AGY_FILTER_NOTICE = "This request was blocked by Gemini's filters"
 _AGY_REFUSAL_STOPS: frozenset[str] = frozenset({"refusal", "safety", "content_filter"})
@@ -1259,6 +1256,8 @@ class AgyRefiner(BaseRefiner):
                     elif isinstance(content, str):
                         thought_chars += len(content)
                 elif st in ("tool_call", "tool_call_update"):
+                    # Verified 2026-12-19 on agy 1.6.1 (avi-refiner tools: []): zero tool events
+                    # emitted in normal refining; fail closed unconditionally on any tool event.
                     emergency_kill = True
                     _check_tools_and_denial()
                     raise _AgyRpcError(

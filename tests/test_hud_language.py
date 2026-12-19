@@ -1335,18 +1335,34 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
 
         # 1. FfmpegWavRecorder updates current_level in real time, expires stale chunks (>0.25s), and resets on stop()
         speech_chunk = struct.pack("<" + "h" * 1024, *([2800, -2800] * 512))  # 2048 bytes (~ -21.4 dBFS -> ~0.78)
-        stream_src = (
-            "import os, time\n"
-            f"chunk = {speech_chunk!r}\n"
-            "dl = time.monotonic() + 5.0\n"
-            "while time.monotonic() < dl:\n"
-            "    os.write(1, chunk)\n"
-            "    time.sleep(0.03)\n"
-        )
-        rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", stream_src])
-        self.assertEqual(rec.current_level, 0.0)
         with tempfile.TemporaryDirectory() as td:
-            rec.start("pulse", "RDPSource", Path(td), {})
+            pause_gate = Path(td) / "pause.gate"
+            paused_ack = Path(td) / "paused.ack"
+            stream_src = (
+                "import os, pathlib, time\n"
+                f"chunk = {speech_chunk!r}\n"
+                f"gate = pathlib.Path({str(pause_gate)!r})\n"
+                f"ack = pathlib.Path({str(paused_ack)!r})\n"
+                "dl = time.monotonic() + 10.0\n"
+                "sent = 0\n"
+                "while time.monotonic() < dl and not gate.exists():\n"
+                "    os.write(1, chunk)\n"
+                "    sent += len(chunk)\n"
+                "    time.sleep(0.03)\n"
+                "tmp = ack.with_suffix('.tmp')\n"
+                "tmp.write_text(str(sent), encoding='utf-8')\n"
+                "tmp.replace(ack)\n"
+                "while time.monotonic() < dl:\n"
+                "    time.sleep(0.05)\n"
+            )
+            rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", stream_src])
+            self.assertEqual(rec.current_level, 0.0)
+            drained_bytes = [0]
+
+            def _on_level(_lvl: float) -> None:
+                drained_bytes[0] = len(rec._buf)
+
+            rec.start("pulse", "RDPSource", Path(td), {}, on_level=_on_level)
             deadline = time.monotonic() + 3.0
             live = 0.0
             while time.monotonic() < deadline:
@@ -1356,6 +1372,19 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertGreater(live, 0.65)
             self.assertLessEqual(live, 1.0)
+
+            # Gate the child writer off and wait until every emitted byte has been processed by the
+            # reader thread (updating _live_level_ts) before advancing monotonic clock for expiry.
+            pause_gate.write_text("1", encoding="utf-8")
+            ack_dl = time.monotonic() + 3.0
+            while time.monotonic() < ack_dl and not paused_ack.exists():
+                time.sleep(0.01)
+            self.assertTrue(paused_ack.exists(), "stream child did not acknowledge pause gate")
+            expected_bytes = int(paused_ack.read_text(encoding="utf-8").strip())
+            drain_dl = time.monotonic() + 3.0
+            while time.monotonic() < drain_dl and drained_bytes[0] < expected_bytes:
+                time.sleep(0.01)
+            self.assertGreaterEqual(drained_bytes[0], expected_bytes)
 
             # Advance monotonic clock >0.25s with no new audio chunks -> current_level automatically decays to 0.0
             real_mono = time.monotonic

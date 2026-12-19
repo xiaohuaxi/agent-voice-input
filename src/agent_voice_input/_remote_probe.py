@@ -177,7 +177,7 @@ _CLAUDE_SUBAGENT_HEAD_RE = re.compile(
     rb'"(?:agentId|agent_id)"\s*:\s*"[^"]+"|"entrypoint"\s*:\s*"sdk-cli"'
 )
 _AGY_WS_CWD_RE = re.compile(
-    r"(?:Command Working Directory:\s*|Active Workspaces:\s*\r?\n-\s*)(/[^\r\n<]+)"
+    r"(?:Command Working Directory:\s*|Active Workspaces:\s*\r?\n-\s*)((?:/|[A-Za-z]:[/\\])[^\r\n<]+)"
 )
 _AGY_TRAILING_META_RE = re.compile(
     r"\n<(?:ADDITIONAL_METADATA|SKILL|USER_SETTINGS_CHANGE)\b.*", re.DOTALL
@@ -1557,59 +1557,36 @@ def _is_agy_sys_subagent(content: str) -> bool:
     )
 
 
+def _extract_agy_cwd_from_obj(
+    obj: Mapping[str, Any],
+    *,
+    wsl: bool = False,
+    strict_system_only: bool = False,
+) -> str:
+    if isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+        return _normalize_cwd(obj["cwd"], wsl=wsl)
+    if strict_system_only and obj.get("source") != "SYSTEM":
+        return ""
+    c = obj.get("content")
+    if isinstance(c, str) and ("Working Directory:" in c or "Active Workspaces:" in c):
+        m = _AGY_WS_CWD_RE.search(c)
+        if m:
+            return _normalize_cwd(m.group(1), wsl=wsl)
+    return ""
+
+
 def _is_agy_subagent(
     jsonl_path: str | Path,
     *,
     bytes_out: list[int] | None = None,
     io_err_out: list[bool] | None = None,
 ) -> bool:
-    try:
-        with open(jsonl_path, "rb") as f:
-            seen_non_empty = 0
-            while seen_non_empty < 20:
-                line, exceeded = _read_bounded_line(f)
-                if not line:
-                    return False
-                if bytes_out is not None:
-                    bytes_out[0] += len(line)
-                if not line.strip():
-                    continue
-                seen_non_empty += 1
-                if not exceeded:
-                    try:
-                        obj = json.loads(line.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    src, typ = obj.get("source"), obj.get("type")
-                    if src == "USER_EXPLICIT":
-                        return _is_agy_user_prefix_subagent(str(obj.get("content") or ""))
-                    if src == "SYSTEM" and typ in ("SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE"):
-                        if _is_agy_sys_subagent(str(obj.get("content") or "")):
-                            return True
-                    continue
-
-                # Truncated oversized line (> MAX_LINE_BYTES): inspect bounded head.
-                head = line[:8192].decode("utf-8", errors="replace")
-                if _AGY_HEAD_USER_RE.search(head):
-                    m = _AGY_HEAD_CONTENT_RE.search(head)
-                    if not m:
-                        return False
-                    frag = m.group(1)
-                    try:
-                        decoded = json.loads(f'"{frag}"')
-                    except ValueError:
-                        decoded = frag.replace("\\n", "\n").replace('\\"', '"')
-                    return _is_agy_user_prefix_subagent(str(decoded))
-                if _AGY_HEAD_SYS_RE.search(head) and _AGY_HEAD_SYS_TYPE_RE.search(head):
-                    if _is_agy_sys_subagent(head):
-                        return True
-    except OSError:
-        if io_err_out is not None:
-            io_err_out.append(True)
-        return False
-    return False
+    return _read_agy_prior_head_meta(
+        jsonl_path,
+        need_cwd=False,
+        bytes_out=bytes_out,
+        io_err_out=io_err_out,
+    )[0]
 
 
 def _extract_agy_cwd(
@@ -1623,11 +1600,9 @@ def _extract_agy_cwd(
     try:
         with open(jsonl_path, "rb") as f:
             for _ in range(8):
-                raw, exceeded = _read_bounded_line(f)
+                raw, exceeded = _read_bounded_line(f, drained_bytes_out=bytes_out)
                 if not raw:
                     break
-                if bytes_out is not None:
-                    bytes_out[0] += len(raw)
                 if exceeded or not raw.strip():
                     continue
                 try:
@@ -1636,17 +1611,11 @@ def _extract_agy_cwd(
                     continue
                 if not isinstance(obj, dict):
                     continue
-                if isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
-                    return _normalize_cwd(obj["cwd"], wsl=wsl)
-                if strict_system_only and obj.get("source") != "SYSTEM":
-                    continue
-                c = obj.get("content")
-                if isinstance(c, str) and (
-                    "Working Directory:" in c or "Active Workspaces:" in c
-                ):
-                    m = _AGY_WS_CWD_RE.search(c)
-                    if m:
-                        return _normalize_cwd(m.group(1), wsl=wsl)
+                found = _extract_agy_cwd_from_obj(
+                    obj, wsl=wsl, strict_system_only=strict_system_only
+                )
+                if found:
+                    return found
     except OSError:
         if io_err_out is not None:
             io_err_out.append(True)
@@ -1723,18 +1692,12 @@ def _read_agy_prior_head_meta(
                             if _is_agy_sys_subagent(str(obj.get("content") or "")):
                                 return True, ""
                     if not cwd_done and raw_lines <= 8:
-                        if isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
-                            found_cwd = _normalize_cwd(obj["cwd"], wsl=wsl)
+                        obj_cwd = _extract_agy_cwd_from_obj(
+                            obj, wsl=wsl, strict_system_only=True
+                        )
+                        if obj_cwd:
+                            found_cwd = obj_cwd
                             cwd_done = True
-                        elif src == "SYSTEM":
-                            c = obj.get("content")
-                            if isinstance(c, str) and (
-                                "Working Directory:" in c or "Active Workspaces:" in c
-                            ):
-                                m = _AGY_WS_CWD_RE.search(c)
-                                if m:
-                                    found_cwd = _normalize_cwd(m.group(1), wsl=wsl)
-                                    cwd_done = True
                         elif src == "MODEL" and subagent_decided:
                             cwd_done = True
                     if raw_lines >= 8:
@@ -3451,6 +3414,7 @@ def _verify_agy_db_rows(
     verified: list[dict[str, Any]] = []
     remaining: list[tuple[float, str, str, str]] = []
     db_incomplete = False
+    head_deadline = budget.deadline if budget.deadline > 0.0 else None
     for idx, (_jm, cid_low, safe_tp, acwd) in enumerate(raw_matched):
         if goal > 0 and len(verified) >= goal:
             remaining = list(raw_matched[idx:])
@@ -3501,8 +3465,21 @@ def _verify_agy_db_rows(
 
         b_cnt = [0]
         io_err: list[bool] = []
-        is_sub = _is_agy_subagent(safe_tp, bytes_out=b_cnt, io_err_out=io_err)
+        head_inc: list[bool] = []
+        is_sub, _ = _read_agy_prior_head_meta(
+            safe_tp,
+            wsl=wsl,
+            need_cwd=False,
+            bytes_out=b_cnt,
+            io_err_out=io_err,
+            deadline=head_deadline,
+            incomplete_out=head_inc,
+        )
         budget.meta_bytes += b_cnt[0]
+        if head_inc:
+            budget.incomplete = True
+            db_incomplete = True
+            break
         if io_err:
             continue
         if is_sub:
@@ -3776,136 +3753,127 @@ def _scan_agy_brain_disk_for_prior(
         if extra_vetoed:
             disk_dirs = [pair for pair in disk_dirs if pair[1] not in extra_vetoed]
 
-    if extra_matched_cwds and len(extra_matched_cwds) >= goal:
-        dir_phases = [
-            [pair for pair in disk_dirs if pair[1] in extra_matched_cwds],
-            [pair for pair in disk_dirs if pair[1] not in extra_matched_cwds],
-        ]
-    else:
-        dir_phases = [disk_dirs]
-
     head_deadline = budget.deadline if budget.deadline > 0.0 else None
+    if budget.meta_exhausted():
+        return disk_cands
+    agy_items: list[tuple[float, str, str]] = []
+    resolve_timed_out = False
+    for idx, (name, cid_low) in enumerate(disk_dirs):
+        if (idx & 63) == 0 and budget.expired():
+            resolve_timed_out = True
+            break
+        safe_tp = _resolve_agy_prior_transcript(home, name, wsl=wsl)
+        if safe_tp:
+            agy_items.append((_safe_mtime(safe_tp), cid_low, safe_tp))
+    if resolve_timed_out:
+        return disk_cands
+    agy_items.sort(key=lambda x: x[0], reverse=True)
     inspected = 0
-    for phase_dirs in dir_phases:
-        if len(disk_cands) >= goal or budget.meta_exhausted():
+    for _jm, cid_low, safe_tp in agy_items:
+        if len(disk_cands) >= goal:
             break
-        agy_items: list[tuple[float, str, str]] = []
-        resolve_timed_out = False
-        for idx, (name, cid_low) in enumerate(phase_dirs):
-            if (idx & 63) == 0 and budget.expired():
-                resolve_timed_out = True
-                break
-            safe_tp = _resolve_agy_prior_transcript(home, name, wsl=wsl)
-            if safe_tp:
-                agy_items.append((_safe_mtime(safe_tp), cid_low, safe_tp))
-        if resolve_timed_out:
+        if inspected >= budget.max_entries_per_source:
+            budget.incomplete = True
             break
-        agy_items.sort(key=lambda x: x[0], reverse=True)
-        for _jm, cid_low, safe_tp in agy_items:
-            if len(disk_cands) >= goal:
-                break
-            if inspected >= budget.max_entries_per_source:
-                budget.incomplete = True
-                break
-            if budget.meta_exhausted():
-                break
-            inspected += 1
-            fp = _stat_file_fingerprint(safe_tp)
-            if fp is None:
+        if budget.meta_exhausted():
+            break
+        inspected += 1
+        fp = _stat_file_fingerprint(safe_tp)
+        if fp is None:
+            continue
+        f_size, f_mtime_ns, f_mtime = fp
+        db_cwd = extra_matched_cwds.get(cid_low, "")
+        cached = (
+            file_cache.get("agy", safe_tp, f_size, f_mtime_ns)
+            if file_cache is not None
+            else None
+        )
+        if cached is not None:
+            kind = cached.get("kind")
+            if kind == "reject":
                 continue
-            f_size, f_mtime_ns, f_mtime = fp
-            db_cwd = extra_matched_cwds.get(cid_low, "")
-            cached = (
-                file_cache.get("agy", safe_tp, f_size, f_mtime_ns)
-                if file_cache is not None
-                else None
-            )
-            if cached is not None:
-                kind = cached.get("kind")
-                if kind == "reject":
+            if kind == "no_cwd":
+                if not db_cwd:
                     continue
-                if kind == "no_cwd":
-                    if not db_cwd:
-                        continue
-                    if file_cache is not None:
-                        file_cache.put(
-                            "agy",
-                            safe_tp,
-                            f_size,
-                            f_mtime_ns,
-                            {"kind": "meta", "session_id": cid_low, "cwd": db_cwd},
-                        )
-                    disk_cands.append(
-                        {
-                            "cli": "agy",
-                            "session_id": cid_low,
-                            "jsonl_path": safe_tp,
-                            "cwd": db_cwd,
-                            "jsonl_mtime": f_mtime,
-                        }
+                if file_cache is not None:
+                    file_cache.put(
+                        "agy",
+                        safe_tp,
+                        f_size,
+                        f_mtime_ns,
+                        {"kind": "meta", "session_id": cid_low, "cwd": db_cwd},
                     )
-                    continue
-                ccwd = db_cwd or str(cached.get("cwd") or "")
-                if ccwd and _cwd_match_rank(target_cwd, ccwd, home, wsl=wsl) == 2:
-                    cand_entry: dict[str, Any] = {
-                        "cli": "agy",
-                        "session_id": cid_low,
-                        "jsonl_path": safe_tp,
-                        "cwd": ccwd,
-                        "jsonl_mtime": f_mtime,
-                    }
-                    if kind == "slim" and cached.get("slim") is not None:
-                        slim_cwd = str(cached["slim"].get("cwd") or cached.get("cwd") or "")
-                        if slim_cwd and _cwd_match_rank(target_cwd, slim_cwd, home, wsl=wsl) == 2:
-                            cand_entry["_cached_slim"] = cached["slim"]
-                    disk_cands.append(cand_entry)
-                continue
-
-            b_cnt = [0]
-            io_err: list[bool] = []
-            head_inc: list[bool] = []
-            is_sub, head_cwd = _read_agy_prior_head_meta(
-                safe_tp,
-                wsl=wsl,
-                need_cwd=not bool(db_cwd),
-                bytes_out=b_cnt,
-                io_err_out=io_err,
-                deadline=head_deadline,
-                incomplete_out=head_inc,
-            )
-            budget.meta_bytes += b_cnt[0]
-            if head_inc:
-                budget.incomplete = True
-                break
-            if io_err:
-                continue
-            if is_sub:
-                if file_cache is not None:
-                    file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "reject"})
-                continue
-            acwd = db_cwd or head_cwd
-            if not acwd:
-                if file_cache is not None:
-                    file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "no_cwd"})
-                continue
-            if file_cache is not None:
-                file_cache.put(
-                    "agy",
-                    safe_tp,
-                    f_size,
-                    f_mtime_ns,
-                    {"kind": "meta", "session_id": cid_low, "cwd": acwd},
-                )
-            if _cwd_match_rank(target_cwd, acwd, home, wsl=wsl) == 2:
                 disk_cands.append(
                     {
                         "cli": "agy",
                         "session_id": cid_low,
                         "jsonl_path": safe_tp,
-                        "cwd": acwd,
+                        "cwd": db_cwd,
                         "jsonl_mtime": f_mtime,
                     }
                 )
+                continue
+            ccwd = db_cwd or str(cached.get("cwd") or "")
+            if ccwd and _cwd_match_rank(target_cwd, ccwd, home, wsl=wsl) == 2:
+                cand_entry: dict[str, Any] = {
+                    "cli": "agy",
+                    "session_id": cid_low,
+                    "jsonl_path": safe_tp,
+                    "cwd": ccwd,
+                    "jsonl_mtime": f_mtime,
+                }
+                if kind == "slim" and cached.get("slim") is not None:
+                    slim_cwd = str(cached["slim"].get("cwd") or cached.get("cwd") or "")
+                    if slim_cwd and _cwd_match_rank(target_cwd, slim_cwd, home, wsl=wsl) == 2:
+                        cand_entry["_cached_slim"] = cached["slim"]
+                disk_cands.append(cand_entry)
+            continue
+
+        b_cnt = [0]
+        io_err: list[bool] = []
+        head_inc: list[bool] = []
+        is_sub, head_cwd = _read_agy_prior_head_meta(
+            safe_tp,
+            wsl=wsl,
+            need_cwd=not bool(db_cwd),
+            bytes_out=b_cnt,
+            io_err_out=io_err,
+            deadline=head_deadline,
+            incomplete_out=head_inc,
+        )
+        budget.meta_bytes += b_cnt[0]
+        if head_inc:
+            budget.incomplete = True
+            break
+        if io_err:
+            continue
+        if is_sub:
+            if file_cache is not None:
+                file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "reject"})
+            continue
+        acwd = db_cwd or head_cwd
+        if not acwd:
+            if file_cache is not None:
+                file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "no_cwd"})
+            continue
+        if file_cache is not None:
+            file_cache.put(
+                "agy",
+                safe_tp,
+                f_size,
+                f_mtime_ns,
+                {"kind": "meta", "session_id": cid_low, "cwd": acwd},
+            )
+        if _cwd_match_rank(target_cwd, acwd, home, wsl=wsl) == 2:
+            disk_cands.append(
+                {
+                    "cli": "agy",
+                    "session_id": cid_low,
+                    "jsonl_path": safe_tp,
+                    "cwd": acwd,
+                    "jsonl_mtime": f_mtime,
+                }
+            )
     return disk_cands
 
 
@@ -3939,7 +3907,6 @@ def _discover_agy_prior_meta(
             deferred_out["raw_remaining"] = raw_remaining
             deferred_out["vetoed_cids"] = vetoed_cids
             deferred_out["seen_cids"] = seen_cids
-            deferred_out["db_status"] = db_status
         cands.sort(key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
         return cands
     if budget.meta_exhausted():
@@ -4655,7 +4622,7 @@ def discover_cli_prior_sessions_with_status(
                 goal=per_source_goal,
                 budget=agy_budget,
                 file_cache=file_cache,
-                db_status=str(deferred_agy.get("db_status") or "ok"),
+                db_status="ok",
                 seen_cids=seen_cids,
             )
 
@@ -5541,8 +5508,14 @@ def _clean_jsonl_file(
                 if not isinstance(obj, dict):
                     continue
 
-                if not discovered_cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
-                    discovered_cwd = _normalize_cwd(obj["cwd"])
+                if not discovered_cwd:
+                    if isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                        raw_cwd = obj["cwd"].strip()
+                        discovered_cwd = _normalize_cwd(raw_cwd, wsl=False) or raw_cwd
+                    elif cli == "agy" and line_no <= 8:
+                        discovered_cwd = _extract_agy_cwd_from_obj(
+                            obj, wsl=False, strict_system_only=True
+                        )
 
                 if cli == "agy":
                     cp_txt = _extract_agy_compaction_summary(obj)

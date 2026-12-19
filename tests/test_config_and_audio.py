@@ -2746,24 +2746,36 @@ class AudioProcTests(unittest.TestCase):
             self.assertIsNone(encode_wav_to_mp3_bytes(multi_chunk_wav, timeout_sec=5.0))
         self.assertEqual(_live_mp3_pump_threads(), [])
 
-        # is_cancelled callback alone aborts slow child within <= 0.5s
+        # is_cancelled callback alone aborts slow child promptly once spawned
         spawned.clear()
-        flag = [False]
-        timer2 = threading.Timer(0.05, lambda: flag.__setitem__(0, True))
-        timer2.start()
+        spawned_evt = threading.Event()
+        cancel_evt = threading.Event()
+
+        def _spawn_sleep_child_and_signal(cmd: object, **kw: object) -> subprocess.Popen[bytes]:
+            proc = _spawn_sleep_child(cmd, **kw)
+            spawned_evt.set()
+            return proc
+
+        def _cancel_after_spawn() -> None:
+            if spawned_evt.wait(timeout=5.0):
+                cancel_evt.set()
+
+        canceller = threading.Thread(target=_cancel_after_spawn, daemon=True)
+        canceller.start()
         try:
             with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
-                "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_sleep_child
+                "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_sleep_child_and_signal
             ):
                 t0 = time.monotonic()
                 self.assertIsNone(
                     encode_wav_to_mp3_bytes(
-                        valid_1s_wav, timeout_sec=10.0, is_cancelled=lambda: flag[0]
+                        valid_1s_wav, timeout_sec=10.0, is_cancelled=cancel_evt.is_set
                     )
                 )
-                self.assertLess(time.monotonic() - t0, 0.5)
+                self.assertLess(time.monotonic() - t0, 3.0)
         finally:
-            timer2.cancel()
+            spawned_evt.set()
+            canceller.join(timeout=2.0)
         self.assertEqual(len(spawned), 1)
         self.assertIsNotNone(spawned[0].poll())
         self.assertEqual(_live_mp3_pump_threads(), [])

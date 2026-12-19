@@ -7894,7 +7894,9 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             budget = rp_mod._PriorScanBudget(max_scan_sec=3.0)
             with (
                 patch.object(rp_mod.os, "scandir", side_effect=_forbid_brain_scandir),
-                patch.object(rp_mod, "_is_agy_subagent", wraps=rp_mod._is_agy_subagent) as spy_sub,
+                patch.object(
+                    rp_mod, "_read_agy_prior_head_meta", wraps=rp_mod._read_agy_prior_head_meta
+                ) as spy_sub,
             ):
                 cands = rp_mod._discover_agy_prior_meta(
                     str(repo), home, wsl=False, goal=goal, budget=budget, file_cache=None
@@ -12398,7 +12400,9 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             # Giant lines 3..4 (64 KiB * 10 = 640 KiB) were NOT read because head check stopped at MODEL
             self.assertLess(budget.meta_bytes, 32768)
 
-            # When extra_matched_cwds alone satisfies goal (goal=1), unindexed dirs are skipped completely!
+            # With unified mtime-desc ordering after batch DB veto, goal=1 selects the newest valid
+            # candidate (cid_sys_after_user, mtime now-4) over older alias row (cid_rev, now-10)
+            # while still never resolving DB-vetoed other-repo directories.
             resolved_cids.clear()
             budget_p1 = rp_mod._PriorScanBudget(max_scan_sec=3.0)
             with patch.object(rp_mod, "_resolve_agy_prior_transcript", side_effect=_spy_resolve):
@@ -12406,8 +12410,8 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                     str(real_repo), home, wsl=False, goal=1, budget=budget_p1, file_cache=None
                 )
             self.assertFalse(budget_p1.incomplete)
-            self.assertEqual([c["session_id"] for c in cands_p1], [cid_rev])
-            self.assertEqual(resolved_cids, [cid_rev])
+            self.assertEqual([c["session_id"] for c in cands_p1], [cid_sys_after_user])
+            self.assertTrue(set(other_cids).isdisjoint(set(resolved_cids)))
 
             # Direct unit check of _read_agy_prior_head_meta edge branches:
             # blank/invalid JSON, direct cwd field, oversized line head check, OSError
@@ -13105,6 +13109,415 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             self.assertEqual(res_b_warm.status, "complete")
             self.assertEqual(res_b_warm.candidates, [])
             self.assertEqual(res_b_cold.candidates, [])
+
+    def test_agy_system_only_cwd_rejects_cross_repo_db_remap_cold_and_warm(self) -> None:
+        from agent_voice_input.session_ctx import _PriorFileFingerprintCache
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = Path(td) / "work" / "repo-alpha-sys"
+            repo_b = Path(td) / "work" / "repo-beta-sys"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            broot = home / ".gemini" / "antigravity-cli" / "brain"
+            now = time.time()
+
+            # 1) SYSTEM-only cwd transcript (NO top-level JSON "cwd" field) belonging to repo_a
+            cid_sys = "dd112233-3333-4333-8333-333333333331"
+            sys_logs = broot / cid_sys / ".system_generated" / "logs"
+            sys_logs.mkdir(parents=True)
+            sys_tp = sys_logs / "transcript_full.jsonl"
+            sys_tp.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "source": "SYSTEM",
+                                "type": "SYSTEM_MESSAGE",
+                                "content": f"Command Working Directory: {repo_a.resolve()}",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "source": "USER_EXPLICIT",
+                                "type": "USER_INPUT",
+                                "content": "AlphaSystemOnlySecret " + "a" * 650,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "source": "MODEL",
+                                "type": "PLANNER_RESPONSE",
+                                "content": "AlphaSystemReply " + "b" * 650,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(sys_tp, (now - 10, now - 10))
+
+            fcache = _PriorFileFingerprintCache(max_entries=256, slim_reserve=32)
+            # Populate warm cache under repo_a first
+            res_a = rp_mod.discover_cli_prior_sessions_with_status(
+                str(repo_a), home=home, file_cache=fcache
+            )
+            self.assertEqual(res_a.status, "complete")
+            self.assertEqual([c["session_id"] for c in res_a.candidates], [cid_sys])
+            self.assertIn("AlphaSystemOnlySecret", str(res_a.candidates[0]))
+
+            # 2) DB later maps that unchanged SYSTEM-only transcript to repo_b, plus:
+            #    - cid_no_cwd: zero in-transcript cwd evidence -> DB fallback MUST still accept it for repo_b
+            #    - cid_user_quote: USER_EXPLICIT quotes repo_a Command Working Directory -> untrusted, DB wins
+            cid_no_cwd = "dd112233-3333-4333-8333-333333333332"
+            nc_logs = broot / cid_no_cwd / ".system_generated" / "logs"
+            nc_logs.mkdir(parents=True)
+            nc_tp = nc_logs / "transcript_full.jsonl"
+            nc_tp.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "source": "USER_EXPLICIT",
+                                "type": "USER_INPUT",
+                                "content": "BetaNoCwdPrompt " + "c" * 650,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "source": "MODEL",
+                                "type": "PLANNER_RESPONSE",
+                                "content": "BetaNoCwdReply " + "d" * 650,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(nc_tp, (now - 20, now - 20))
+
+            cid_user_quote = "dd112233-3333-4333-8333-333333333333"
+            uq_logs = broot / cid_user_quote / ".system_generated" / "logs"
+            uq_logs.mkdir(parents=True)
+            uq_tp = uq_logs / "transcript_full.jsonl"
+            uq_tp.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "source": "USER_EXPLICIT",
+                                "type": "USER_INPUT",
+                                "content": f"Command Working Directory: {repo_a.resolve()}\nBetaQuotedPrompt " + "e" * 650,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "source": "MODEL",
+                                "type": "PLANNER_RESPONSE",
+                                "content": "BetaQuotedReply " + "f" * 650,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(uq_tp, (now - 30, now - 30))
+
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            repo_b_uri = json.dumps([repo_b.resolve().as_uri()])
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (cid_sys, repo_b_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                    (cid_no_cwd, repo_b_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                    (cid_user_quote, repo_b_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            # Both warm-cache and cold-cache queries for repo_b MUST reject cid_sys while accepting
+            # cid_no_cwd and cid_user_quote (DB fallback when file has no trusted cwd evidence).
+            res_b_warm = rp_mod.discover_cli_prior_sessions_with_status(
+                str(repo_b), home=home, file_cache=fcache
+            )
+            res_b_cold = rp_mod.discover_cli_prior_sessions_with_status(
+                str(repo_b), home=home, file_cache=None
+            )
+            self.assertEqual(res_b_warm.status, "complete")
+            self.assertEqual(res_b_cold.status, "complete")
+            self.assertEqual([c["session_id"] for c in res_b_warm.candidates], [cid_no_cwd, cid_user_quote])
+            self.assertEqual([c["session_id"] for c in res_b_cold.candidates], [cid_no_cwd, cid_user_quote])
+            self.assertNotIn("AlphaSystemOnlySecret", str(res_b_warm.candidates))
+            self.assertNotIn("AlphaSystemOnlySecret", str(res_b_cold.candidates))
+
+    def test_agy_reverse_symlink_short_aliases_do_not_starve_newer_valid_disk_prior(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            real_repo = Path(td) / "work" / "real-target-repo"
+            real_repo.mkdir(parents=True)
+            alias_link = Path(td) / "work" / "alias-target-link"
+            alias_link.symlink_to(real_repo)
+            broot = home / ".gemini" / "antigravity-cli" / "brain"
+            broot.mkdir(parents=True)
+            now = time.time()
+
+            # 14 short (<1000-char) sessions stored in DB under symlink URI (missed by SQL LIKE,
+            # recovered by batch CID lookup into extra_matched_cwds)
+            db_rows: list[tuple[str, str, str, int, str, str]] = []
+            alias_uri = json.dumps([f"file://{alias_link}"])
+            for idx in range(14):
+                cid = f"ee000000-0000-4000-8000-{idx:012d}"
+                logs = broot / cid / ".system_generated" / "logs"
+                logs.mkdir(parents=True)
+                tp = logs / "transcript_full.jsonl"
+                tp.write_text(
+                    "\n".join(
+                        [
+                            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"short {idx}"}),
+                            json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "ok"}),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(tp, (now - 100 - idx, now - 100 - idx))
+                db_rows.append((cid, alias_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
+
+            # 1 newer unindexed valid (>=1000-char) disk session for real_repo
+            cid_valid = "ff000000-0000-4000-8000-000000000001"
+            _write_agy_jsonl(
+                home,
+                str(real_repo),
+                cid_valid,
+                _make_rich_turns("NewerValidDiskPrior", pairs=2, pad_chars=650),
+                mtime=now - 5,
+            )
+
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", db_rows)
+            conn.commit()
+            conn.close()
+
+            res = rp_mod.discover_cli_prior_sessions_with_status(
+                str(real_repo), home=home, file_cache=None
+            )
+            self.assertEqual(res.status, "complete")
+            self.assertEqual([c["session_id"] for c in res.candidates], [cid_valid])
+            self.assertIn("NewerValidDiskPrior", str(res.candidates[0]))
+
+    def test_agy_wsl_slow_mount_cwd_rejects_db_remap_without_slow_mount_io(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_b = Path(td) / "work" / "repo-beta-wsl"
+            repo_b.mkdir(parents=True)
+            broot = home / ".gemini" / "antigravity-cli" / "brain"
+            now = time.time()
+
+            # Both independent "cwd" and SYSTEM-only "/mnt/d/..." transcripts mapped by DB to repo_b
+            cid_field = "aa110000-0000-4000-8000-000000000001"
+            cid_sys = "aa110000-0000-4000-8000-000000000002"
+            for cid, head_rec in (
+                (cid_field, {"source": "USER_EXPLICIT", "type": "USER_INPUT", "cwd": "/mnt/d/repo-alpha", "content": "WslFieldSecret " + "a" * 650}),
+                (cid_sys, {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: /mnt/d/repo-alpha"}),
+            ):
+                logs = broot / cid / ".system_generated" / "logs"
+                logs.mkdir(parents=True)
+                tp = logs / "transcript_full.jsonl"
+                lines = [json.dumps(head_rec)]
+                if cid == cid_sys:
+                    lines.append(json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "WslSysSecret " + "b" * 650}))
+                lines.append(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "WslReply " + "c" * 650}))
+                tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                os.utime(tp, (now - 10, now - 10))
+
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            repo_b_uri = json.dumps([repo_b.resolve().as_uri()])
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (cid_field, repo_b_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                    (cid_sys, repo_b_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            orig_realpath = rp_mod.os.path.realpath
+
+            def _forbid_mnt_realpath(p: Any) -> str:
+                if str(p).startswith("/mnt/"):
+                    raise AssertionError(f"must not call realpath on WSL slow mount: {p}")
+                return orig_realpath(p)
+
+            with patch.object(rp_mod.os.path, "realpath", side_effect=_forbid_mnt_realpath):
+                res = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo_b), home=home, wsl=True, file_cache=None
+                )
+            self.assertEqual(res.status, "complete")
+            self.assertEqual(res.candidates, [])
+
+    def test_agy_windows_drive_system_cwd_rejects_cross_repo_db_remap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            broot = home / ".gemini" / "antigravity-cli" / "brain"
+            now = time.time()
+
+            cid_conflict = "bb110000-0000-4000-8000-000000000001"
+            cid_match = "bb110000-0000-4000-8000-000000000002"
+            for cid, win_dir, token in (
+                (cid_conflict, r"D:\work\repo-alpha", "WinAlphaSecret"),
+                (cid_match, r"D:\work\repo-beta", "WinBetaValid"),
+            ):
+                logs = broot / cid / ".system_generated" / "logs"
+                logs.mkdir(parents=True)
+                tp = logs / "transcript_full.jsonl"
+                tp.write_text(
+                    "\n".join(
+                        [
+                            json.dumps(
+                                {
+                                    "source": "SYSTEM",
+                                    "type": "SYSTEM_MESSAGE",
+                                    "content": f"Command Working Directory: {win_dir}",
+                                }
+                            ),
+                            json.dumps(
+                                {
+                                    "source": "USER_EXPLICIT",
+                                    "type": "USER_INPUT",
+                                    "content": f"{token} " + "a" * 650,
+                                }
+                            ),
+                            json.dumps(
+                                {
+                                    "source": "MODEL",
+                                    "type": "PLANNER_RESPONSE",
+                                    "content": "WinReply " + "b" * 650,
+                                }
+                            ),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(tp, (now - 10, now - 10))
+
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            beta_uri = json.dumps(["file:///D:/work/repo-beta"])
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (cid_conflict, beta_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                    (cid_match, beta_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            res = rp_mod.discover_cli_prior_sessions_with_status(
+                r"D:\work\repo-beta", home=home, wsl=False, file_cache=None
+            )
+            self.assertEqual(res.status, "complete")
+            self.assertEqual([c["session_id"] for c in res.candidates], [cid_match])
+            self.assertNotIn("WinAlphaSecret", str(res.candidates))
+
+    def test_agy_db_head_check_timeout_marks_scan_incomplete_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt = Path(td) / "rt"
+            repo = Path(td) / "work" / "repo-head-timeout"
+            repo.mkdir(parents=True)
+            rt.mkdir(parents=True)
+            now = time.time()
+
+            cids = [
+                "cc110000-0000-4000-8000-000000000001",
+                "cc110000-0000-4000-8000-000000000002",
+            ]
+            for idx, cid in enumerate(cids):
+                _write_agy_jsonl(
+                    home,
+                    str(repo),
+                    cid,
+                    _make_rich_turns(f"HeadTimeoutValid{idx}", pairs=2, pad_chars=650),
+                    mtime=now - 10 - idx,
+                )
+
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            repo_uri = json.dumps([repo.resolve().as_uri()])
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [(cid, repo_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "") for cid in cids],
+            )
+            conn.commit()
+            conn.close()
+
+            orig_head = rp_mod._read_agy_prior_head_meta
+            timed_out_once = [False]
+
+            def _timeout_first_head(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+                if not timed_out_once[0]:
+                    timed_out_once[0] = True
+                    inc = kwargs.get("incomplete_out")
+                    if inc is not None:
+                        inc.append(True)
+                    return False, ""
+                return orig_head(*args, **kwargs)
+
+            tracker = SessionTracker(home_dir=home, runtime_dir=rt, env={"HOME": str(home)}, proc_root=None)
+            try:
+                st1: list[str] = []
+                with patch.object(rp_mod, "_read_agy_prior_head_meta", side_effect=_timeout_first_head):
+                    found1 = tracker._get_prior_candidates_cached(
+                        str(repo), status_out=st1, deadline=time.monotonic() + 5.0
+                    )
+                self.assertEqual(st1, ["scan_incomplete"])
+                self.assertEqual(found1, [])
+                self.assertEqual(len(tracker._prior_cache), 0)
+
+                # Recovery query must NOT serve a poisoned empty cache entry and must find both rows
+                st2: list[str] = []
+                found2 = tracker._get_prior_candidates_cached(
+                    str(repo), status_out=st2, deadline=time.monotonic() + 5.0
+                )
+                self.assertEqual(st2, ["complete"])
+                self.assertEqual({c["session_id"] for c in found2}, set(cids))
+            finally:
+                tracker.close()
 
     def test_agy_ide_db_full_skips_legacy_brain_scan_when_all_roots_have_db(self) -> None:
         with tempfile.TemporaryDirectory() as td:
