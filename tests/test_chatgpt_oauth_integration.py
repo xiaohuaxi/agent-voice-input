@@ -103,6 +103,11 @@ def _write_oauth_store(
     )
     os.chmod(store_file, file_mode)
     os.chmod(auth_dir, dir_mode)
+    if os.name == "nt" and file_mode == 0o600 and dir_mode == 0o700:
+        from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+        _win32_harden_private_dacl(auth_dir, is_dir=True)
+        _win32_harden_private_dacl(store_file, is_dir=False)
     return store_file
 
 
@@ -162,6 +167,7 @@ class _StubPlatform:
 class ChatGptOAuthAutoRoutingTests(unittest.TestCase):
     """Safe auto-routing matrix: never silently fall back to paid API keys when OAuth exists."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: chmod 0644/0755 OAuth permission rejection assertions")
     def test_auto_routing_safety_matrix(self) -> None:
         paid_keys = {
             "OPENAI_API_KEY": "sk-paid-openai-1234567890",
@@ -953,6 +959,7 @@ class ChatGptOAuthDoctorPingAndSetupTests(unittest.TestCase):
             self.assertIn("agent-voice-input auth login", out2)
             self.assertNotIn('refiner.provider = "openai"', out2)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: chmod 0644 OAuth doctor permission assertions")
     def test_doctor_covers_all_oauth_error_states_and_setup_init_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -1154,6 +1161,11 @@ class ChatGptOAuthR1HardeningTests(unittest.TestCase):
             for payload in malformed_payloads:
                 store.write_text(json.dumps(payload), encoding="utf-8")
                 os.chmod(store, 0o600)
+                if os.name == "nt":
+                    from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+                    _win32_harden_private_dacl(auth_dir, is_dir=True)
+                    _win32_harden_private_dacl(store, is_dir=False)
                 st = inspect_chatgpt_oauth_status(env)
                 self.assertEqual(st["status"], "corrupted")
                 self.assertTrue(st["corrupted"])
@@ -1220,6 +1232,7 @@ class ChatGptOAuthR1HardeningTests(unittest.TestCase):
             finally:
                 daemon.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: chmod 0644->0600 OAuth hot-reload detection")
     def test_r1_10_daemon_hot_reload_detects_chmod_permission_change(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -2216,6 +2229,11 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
             }
             store.write_text(json.dumps(missing_active), encoding="utf-8")
             os.chmod(store, 0o600)
+            if os.name == "nt":
+                from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+                _win32_harden_private_dacl(auth_dir, is_dir=True)
+                _win32_harden_private_dacl(store, is_dir=False)
             self.assertEqual(select_refiner_provider(cfg, creds, env), "chatgpt")
             pipe_missing = explain_pipeline_selection(cfg, creds, env)
             self.assertEqual(pipe_missing["refiner"]["provider"], "chatgpt")
@@ -2240,6 +2258,10 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
                 }
                 store.write_text(json.dumps(contradictory), encoding="utf-8")
                 os.chmod(store, 0o600)
+                if os.name == "nt":
+                    from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+                    _win32_harden_private_dacl(store, is_dir=False)
                 self.assertEqual(select_refiner_provider(cfg, creds, env), "chatgpt", field_name)
                 pipe_contra = explain_pipeline_selection(cfg, creds, env)
                 self.assertEqual(pipe_contra["refiner"]["provider"], "chatgpt", field_name)
@@ -2640,6 +2662,7 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
             self.assertEqual(len(calls_models), 1)
             self.assertIn("auth login", msg_m.lower())
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: chmod 0644 OAuth status permission classification")
     def test_p2_3_human_readable_status_distinguishes_conflict_corrupted_perms_reauth_not_logged_in(self) -> None:
         from agent_voice_input.cli import _format_status_human
 
@@ -2929,6 +2952,7 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
             self.assertEqual(models_calls, 2)
             self.assertTrue(any(u.endswith("/oauth/token") for u in seen_urls), seen_urls)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: chmod 0644/0755 OAuth error HUD classification")
     def test_hud_classify_upstream_error_chatgpt_oauth_keywords(self) -> None:
         from agent_voice_input import openai_oauth as oauth_mod
         from agent_voice_input.hud import _classify_upstream_error, format_refiner_fallback_hud_text
@@ -3101,6 +3125,7 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
             self.assertIn("integrity", low)
             self.assertIn("agent-voice-input auth login", row)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: chmod 0644 OAuth profile recovery hint test")
     def test_non_default_profile_recovery_hints_in_doctor_and_ping(self) -> None:
         from agent_voice_input.cli_common import _format_auth_login_cmd
 

@@ -2117,6 +2117,7 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
             wake_block.index("engine.resetForPowerResume()"),
         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: 0600 log mode assertions and symlink backup test")
     def test_daemon_log_rotation_threshold_permissions_diagnose_and_error_resilience(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt_dir = Path(td)

@@ -516,6 +516,7 @@ class TestM3MacOsSilentAllZeroDetection(unittest.TestCase):
 
 
 class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: XDG_RUNTIME_DIR and XDG_CACHE_HOME runtime dir resolution")
     def test_get_runtime_dir_rejects_relative_override_and_ignores_relative_xdg(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -574,6 +575,7 @@ class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):
                 self.assertEqual(rc_restart, 2)
                 self.assertIn("config error", buf_err.getvalue())
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: SIGTERM escalation via os.kill")
     def test_cmd_stop_sigterm_escalation_pid_guard_and_nonzero_on_lock_held(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td)
@@ -756,6 +758,11 @@ class TestB2SanitizationDeadCodeAndCaptureStatus(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(store_path, 0o600)
+            if os.name == "nt":
+                from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+                _win32_harden_private_dacl(auth_dir, is_dir=True)
+                _win32_harden_private_dacl(store_path, is_dir=False)
             cfg_cx = Config(refiner=RefinerConfig(provider="chatgpt", model="", timeout_sec=3.0))
             seen_models: list[str] = []
 

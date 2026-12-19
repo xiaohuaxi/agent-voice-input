@@ -443,5 +443,107 @@ class CheckPackageTests(unittest.TestCase):
                     check_package.run_twine_check(dist)
 
 
+class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
+    @staticmethod
+    def _load_runner_module():
+        import sys
+
+        script = _REPO_ROOT / "scripts" / "run_windows_ci_tests.py"
+        mod_name = "run_windows_ci_tests_under_test"
+        spec = importlib.util.spec_from_file_location(mod_name, script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        prev = sys.modules.get(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
+        return mod
+
+    def test_per_module_zero_exec_and_failure_gates(self) -> None:
+        import sys
+        import types
+
+        runner_mod = self._load_runner_module()
+        mods = runner_mod.WINDOWS_CI_TEST_MODULES
+        self.assertEqual(len(mods), 40)
+        self.assertEqual(len(set(mods)), len(mods))
+        for m in mods:
+            self.assertTrue(m.startswith("tests."), m)
+            mod_file = _REPO_ROOT / "tests" / f"{m.split('.', 1)[1]}.py"
+            self.assertTrue(mod_file.is_file(), f"missing Windows CI test module file: {mod_file}")
+
+        class _OkCase(unittest.TestCase):
+            def test_pass(self) -> None:
+                self.assertTrue(True)
+
+        class _AllSkippedDecoCase(unittest.TestCase):
+            @unittest.skip("all skipped via decorator")
+            def test_skipped(self) -> None:
+                self.fail("unreachable")
+
+        class _AllSkippedSetupClassCase(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls) -> None:
+                raise unittest.SkipTest("all skipped via setUpClass")
+
+            def test_one(self) -> None:
+                self.fail("unreachable")
+
+            def test_two(self) -> None:
+                self.fail("unreachable")
+
+        class _FailCase(unittest.TestCase):
+            def test_boom(self) -> None:
+                self.fail("expected failure")
+
+        fake_mods: dict[str, types.ModuleType] = {}
+        for name, cls in (
+            ("_avi_fake_win_ci_ok", _OkCase),
+            ("_avi_fake_win_ci_skip_deco", _AllSkippedDecoCase),
+            ("_avi_fake_win_ci_skip_cls", _AllSkippedSetupClassCase),
+            ("_avi_fake_win_ci_empty", None),
+            ("_avi_fake_win_ci_fail", _FailCase),
+        ):
+            m = types.ModuleType(name)
+            if cls is not None:
+                setattr(m, cls.__name__, cls)
+            fake_mods[name] = m
+
+        with mock.patch.dict(sys.modules, fake_mods):
+            # 1. Passing module -> rc=0, [OK]
+            out_ok, err_ok, runner_ok = io.StringIO(), io.StringIO(), io.StringIO()
+            rc_ok, reps_ok = runner_mod.run_modules(
+                ["_avi_fake_win_ci_ok"], verbosity=0, stream=runner_ok, out=out_ok, err=err_ok
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual([r.status for r in reps_ok], ["OK"])
+            self.assertIn("[OK] _avi_fake_win_ci_ok: discovered=1 ran=1 executed=1 skipped=0", out_ok.getvalue())
+
+            # 2. Any full-module skip (decorator, setUpClass, or empty) alongside a passing module -> rc=2, [ZERO-EXEC]
+            for bad_name in ("_avi_fake_win_ci_skip_deco", "_avi_fake_win_ci_skip_cls", "_avi_fake_win_ci_empty"):
+                out_z, err_z, runner_z = io.StringIO(), io.StringIO(), io.StringIO()
+                rc_z, reps_z = runner_mod.run_modules(
+                    ["_avi_fake_win_ci_ok", bad_name], verbosity=0, stream=runner_z, out=out_z, err=err_z
+                )
+                self.assertEqual(rc_z, 2, (bad_name, out_z.getvalue(), err_z.getvalue()))
+                self.assertEqual([r.status for r in reps_z], ["OK", "ZERO-EXEC"], bad_name)
+                self.assertIn(f"[ZERO-EXEC] {bad_name}:", out_z.getvalue())
+                self.assertIn(bad_name, err_z.getvalue())
+
+            # 3. Failing module -> rc=1, [FAIL]
+            out_f, err_f, runner_f = io.StringIO(), io.StringIO(), io.StringIO()
+            rc_f, reps_f = runner_mod.run_modules(
+                ["_avi_fake_win_ci_fail"], verbosity=0, stream=runner_f, out=out_f, err=err_f
+            )
+            self.assertEqual(rc_f, 1)
+            self.assertEqual([r.status for r in reps_f], ["FAIL"])
+            self.assertIn("[FAIL] _avi_fake_win_ci_fail:", out_f.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -220,6 +220,7 @@ class TestSuppressParser(unittest.TestCase):
 
 
 class TestLoadSuppressAndConflicts(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: unprivileged os.symlink rejection test")
     def test_load_suppress_missing_symlink_nonregular_encoding_and_size_limit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -339,6 +340,7 @@ class TestAtomicReplaceIfUnchanged(unittest.TestCase):
     def tearDown(self) -> None:
         clear_hotwords_cache()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: 0600 mode, dir fsync, and os.symlink")
     def test_cas_create_update_noop_concurrent_conflict_and_locked_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

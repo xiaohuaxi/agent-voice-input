@@ -1201,6 +1201,7 @@ class TestAgyRefinerGeneralHistory(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertEqual(delta3, [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: executable shebang fake agy CLI script")
     def test_agy_global_warm_unadmitted_empty_delta_eviction_cold_rebuild_and_rollover(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1353,6 +1354,7 @@ class TestAgyRefinerGeneralHistory(unittest.TestCase):
             # Turn 5 (stale snapshot) safely cold-rebuilt CID-3
             self.assertNotEqual(prompts_log[5]["sessionId"], prompts_log[4]["sessionId"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: executable shebang fake agy CLI script")
     def test_agy_app_scope_always_cold_starts_no_multi_app_pool(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1403,6 +1405,7 @@ class TestAgyRefinerGeneralHistory(unittest.TestCase):
             self.assertEqual(len(prompts_log), 2)
             self.assertNotEqual(prompts_log[0]["sessionId"], prompts_log[1]["sessionId"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: executable shebang fake agy CLI script")
     def test_agy_cold_trimmed_personal_history_refines_without_corrupting_sent_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1443,6 +1446,7 @@ class TestAgyRefinerGeneralHistory(unittest.TestCase):
             finally:
                 ref.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: executable shebang fake agy CLI script")
     def test_agy_general_default_rollover_cap_is_60_and_honors_smaller_positive_cap(self) -> None:
         self.assertEqual(_AGY_GENERAL_HISTORY_MAX_TURNS, 60)
         with tempfile.TemporaryDirectory() as td:
@@ -2279,6 +2283,7 @@ class TestGeneralHistoryRealWorldE2EScenarios(unittest.TestCase):
                         snap_before,
                     )
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: executable shebang fake agy CLI script")
     def test_e2e_app_scope_no_collision_consistent_turn1_turn2_http_cache_key_and_agy_cold_start(self) -> None:
         """(c) scope='app': Foo Bar.exe vs Foo_Bar.exe never collide; Turn 1 (empty) and Turn 2 (non-empty)
         share identical HTTP prompt_cache_key per bucket; AGY cold-starts every turn in app scope."""
@@ -2412,6 +2417,7 @@ class TestGeneralHistoryRealWorldE2EScenarios(unittest.TestCase):
             self.assertEqual(len(agy_prompts), 3)
             self.assertEqual(len({p["sessionId"] for p in agy_prompts}), 3)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: executable shebang fake agy CLI script")
     def test_e2e_agy_n2_concurrent_burst_identical_text_eviction_epoch_and_60_turn_rollover(self) -> None:
         """(d) AgyRefiner + FAKE_AGY_SCRIPT: N=2 concurrent burst warm resume, identical-text whole-chunk
         eviction cold rebuild via eviction_epoch, and 60-turn rolling rebuild."""

@@ -127,6 +127,11 @@ def _write_oauth_store(
     p = auth_dir / STORE_FILENAME
     p.write_text(json.dumps(data), encoding="utf-8")
     os.chmod(p, 0o600)
+    if os.name == "nt":
+        from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+        _win32_harden_private_dacl(auth_dir, is_dir=True)
+        _win32_harden_private_dacl(p, is_dir=False)
     return p
 
 
@@ -174,6 +179,7 @@ class TestGeneralHistoryPersistConfig(unittest.TestCase):
         with self.assertRaises(ConfigError):
             _validate_general_history_config(GeneralHistoryConfig(persist="invalid"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: 0700 directory mode assertion")
     def test_resolve_general_history_dir_isolation_and_create(self) -> None:
         self.assertIsNone(resolve_general_history_dir(env={}))
 
@@ -476,6 +482,7 @@ class TestReceiverFingerprintAndPersistenceStore(unittest.TestCase):
             "",
         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: 0600 file mode assertion")
     def test_persistence_three_modes_orphan_cleanup_no_ttl_and_isolated_env(self) -> None:
         fp = compute_receiver_fingerprint(provider="deepseek")
         cfg = GeneralHistoryConfig(enabled=True, scope="global", max_chars=2000, chunk_chars=500)
@@ -622,6 +629,7 @@ class TestReceiverFingerprintAndPersistenceStore(unittest.TestCase):
             self.assertTrue(any("flock unsupported" in m for m in logs_u))
             p_u.close_and_release()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: os.symlink and os.getuid owner checks")
     def test_security_fail_open_corruption_oversize_symlink_and_redaction(self) -> None:
         fp = compute_receiver_fingerprint(provider="deepseek")
         cfg = GeneralHistoryConfig(enabled=True, scope="global", max_chars=2000, chunk_chars=500)

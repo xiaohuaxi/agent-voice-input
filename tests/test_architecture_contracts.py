@@ -6,6 +6,7 @@ import builtins
 import dis
 import importlib
 import inspect
+import os
 from pathlib import Path
 import re
 import sys
@@ -1013,6 +1014,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             self.assertEqual(reg_data.get("cli"), "claude")
             self.assertEqual(reg_data.get("jsonl_path"), str(iso_tp))
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: AF_UNIX fast-path socket and XDG runtime dir")
     def test_entry_fast_path_toggle_cancel_avoids_heavy_imports_and_matches_runtime_dir(self) -> None:
         import json
         import os
@@ -2613,6 +2615,7 @@ class TestPhase1BStructuralContracts(unittest.TestCase):
 class TestPhase1BRealBoundaryGuards(unittest.TestCase):
     """Real stdlib boundary tests (upper-bound timing only to stay rock-solid on slow CI)."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: AF_UNIX control.sock slow-drip test")
     def test_control_ipc_and_fast_entry_enforce_total_deadline_under_slow_drip_peer(self) -> None:
         import io
         import socket
@@ -2893,6 +2896,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             self.assertNotIn(str(ws), tr._repo_cache)
             self.assertEqual(len(tr._prior_cache), 0)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: self-signaled SIGTERM urgent shutdown test")
     def test_busy_daemon_stop_shares_single_deadline_urgent_sigterm_skips_archive_and_releases_lock(
         self,
     ) -> None:

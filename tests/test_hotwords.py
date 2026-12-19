@@ -402,6 +402,7 @@ class ReadEditSeparationLockAndSymlinkTests(unittest.TestCase):
     def tearDown(self) -> None:
         clear_hotwords_cache()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: symlink and 0700/0600 mode assertions")
     def test_directory_symlink_allowed_leaf_file_symlink_rejected_and_zero_lockfiles(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -768,6 +769,7 @@ class ReadEditSeparationLockAndSymlinkTests(unittest.TestCase):
             self.assertEqual(r_rm_again.not_found, ("Alpha",))
             self.assertIn("Alpha # bad\u2028sep\n", p.read_text(encoding="utf-8"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: directory symlink, flock, and os.fchmod")
     def test_concurrent_directory_flock_atomic_rollback_encoding_and_ctime_reload(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

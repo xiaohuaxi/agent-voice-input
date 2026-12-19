@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -91,6 +92,11 @@ def _write_chatgpt_oauth_store(app_home: Path, *, access_token: str = "oauth-tok
         encoding="utf-8",
     )
     os.chmod(store_path, 0o600)
+    if os.name == "nt":
+        from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+        _win32_harden_private_dacl(auth_dir, is_dir=True)
+        _win32_harden_private_dacl(store_path, is_dir=False)
     return auth_dir
 
 
@@ -326,7 +332,7 @@ class TestBundle4NoopFallbackAndProtocolEcho(unittest.TestCase):
         # 4. AgyRefiner: Turn 1 succeeds -> Turn 2 protocol echo blocked & dirty state NOT committed -> Turn 3 rebuilds fresh session
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            fake_bin = tmp / "agy"
+            fake_bin = tmp / ("agy.exe" if os.name == "nt" else "agy")
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
             cfg_agy = Config(refiner=RefinerConfig(provider="agy", max_retries=2))
@@ -600,7 +606,7 @@ class TestBundle4AffinityKeysAndProtocolDetails(unittest.TestCase):
         # 4. AgyRefiner general mode hard guard: never creates/reuses thread_state even if session_key passed
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            fake_bin = tmp / "agy"
+            fake_bin = tmp / ("agy.exe" if os.name == "nt" else "agy")
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
             cfg_agy = Config(refiner=RefinerConfig(provider="agy"))

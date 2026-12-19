@@ -773,6 +773,7 @@ class TestHotwordsTailRecallIntegration(unittest.TestCase):
         finally:
             resp_ref.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: executable shebang fake agy CLI script")
     def test_agy_175kb_stepwise_degradation_warm_resume_and_echo_strip(self) -> None:
         # 1. Unit: _agy_fit_full_prompt stepwise fallback (full -> recalled-only -> draft-only -> error)
         sys_p = "SYS"

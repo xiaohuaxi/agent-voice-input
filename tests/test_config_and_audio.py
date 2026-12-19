@@ -24,10 +24,9 @@ if str(_SRC_ROOT) not in sys.path:
 
 
 def _is_ci() -> bool:
-    return (
-        os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
-        or os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}
-    )
+    if os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    return os.name != "nt" and os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
 
 from agent_voice_input.audio_proc import (  # noqa: E402
     AudioError,
@@ -1192,6 +1191,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         _ = redact_secrets(evil, {})
         self.assertLess(time.monotonic() - t0, 0.25)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: XDG runtime dir, 0700 mode, os.getuid, and os.symlink")
     def test_runtime_dir_creation_mode_0700_symlink_and_owner_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rt_xdg = get_runtime_dir({"XDG_RUNTIME_DIR": tmp}, create=True)
@@ -1819,6 +1819,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             ):
                 self.assertEqual(resolve_app_home_dir(None), fake_home / ".agent-voice-input")
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: umask, 0700/0755 modes, symlinks, and os.getuid")
     def test_ensure_app_dir_symlinks_recursive_0700_and_error_guards(self) -> None:
         import stat
 
@@ -1939,6 +1940,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             from agent_voice_input.config import _ensure_app_parent_dirs
             _ensure_app_parent_dirs(Path("/"), os.getuid())
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: .cache runtime dir, symlinks, and 0755/0700 modes")
     def test_bootstrap_env_isolation_external_config_env_and_recordings_dir(self) -> None:
         import stat
 
@@ -2188,6 +2190,7 @@ class AudioProcTests(unittest.TestCase):
             pcm_le = decode_to_16k_mono_pcm(wav_le)
         self.assertEqual(pcm_le, b"\x34\x12\xcd\xab")
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: SIGTERM/SIGKILL pipe recorder drain")
     def test_streaming_pipe_recorder_zero_loss_on_sigkill_and_live_ffmpeg_drain(self) -> None:
         from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
 
@@ -2311,8 +2314,9 @@ class AudioProcTests(unittest.TestCase):
             (pdir / "native").write_text("", encoding="utf-8")
             with mock.patch("agent_voice_input.platform_wsl.WSLG_PULSE_SOCK", str(Path(td) / "no_wslg_sock")):
                 derived = _pulse_env({"XDG_RUNTIME_DIR": td})
-            self.assertEqual(derived["PULSE_SERVER"], f"unix:{pdir / 'native'}")
+            self.assertEqual(derived["PULSE_SERVER"], f"unix:{td}/pulse/native")
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: 0600/0700 mode assertions on failed audio ring buffer")
     def test_default_timeouts_pause_splitting_and_failed_audio_ring_buffer(self) -> None:
         default_cfg = Config()
         self.assertEqual(default_cfg.asr.timeout_sec, 60.0)
@@ -2489,6 +2493,7 @@ class AudioProcTests(unittest.TestCase):
                 pcm_back = decode_to_16k_mono_pcm(mp3_bytes)
                 self.assertGreater(len(pcm_back), 60000 * 2)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: ~/.local/bin/ffmpeg fallback and 0700 mode assertions")
     def test_ffmpeg_fallback_and_recordings_parent_perms(self) -> None:
         import stat
         from agent_voice_input._remote_probe import _is_trusted_runtime_dir

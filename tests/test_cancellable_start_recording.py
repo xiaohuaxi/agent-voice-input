@@ -12,6 +12,7 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from agent_voice_input import _os_compat
 from agent_voice_input.cancel import CancelToken, OperationCancelled
 from agent_voice_input.config import AudioConfig, Config
 from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
@@ -38,11 +39,7 @@ def _wait_for_pid_file(pid_file: Path, timeout_sec: float = 3.0) -> int:
 def _assert_pid_dead(tc: unittest.TestCase, pid: int, timeout_sec: float = 1.5) -> None:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        except PermissionError:
+        if not _os_compat.pid_is_alive(pid, treat_perm_as_alive=False):
             return
         time.sleep(0.01)
     tc.fail(f"orphan subprocess pid={pid} is still alive after cancel cleanup")

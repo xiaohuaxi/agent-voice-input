@@ -359,6 +359,7 @@ class Batch3AConfigContractTests(unittest.TestCase):
 
 
 class Batch3AArchiveEngineTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: 0700/0600 archive directory and file mode assertions")
     def test_short_id_貫通_12_fields_modes_and_ordered_archive(self) -> None:
         wav = _voiced_wav(0.6)
         with tempfile.TemporaryDirectory() as td:
@@ -1006,6 +1007,7 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
             ("codex", None),
         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: unprivileged symlink monthly JSONL refusal test")
     def test_audio_failure_still_writes_transcript_with_null_audio_file_and_symlink_refused(self) -> None:
         wav = _voiced_wav(0.5)
         with tempfile.TemporaryDirectory() as td:

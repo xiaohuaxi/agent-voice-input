@@ -171,6 +171,7 @@ class TestStage2HotwordsAndDoubaoV0181(unittest.TestCase):
 
 
 class TestStarterHotwordsInitAndGeneralModeV0181(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: 0600 mode assertion on personal.txt")
     def test_init_creates_starter_personal_hotwords_and_never_overwrites_even_with_force(self) -> None:
         self.assertGreaterEqual(len(DEFAULT_PERSONAL_HOTWORDS_TERMS), 15)
         self.assertLessEqual(len(DEFAULT_PERSONAL_HOTWORDS_TERMS), 20)
@@ -291,6 +292,7 @@ class TestRefinerPriorityAndEffortV0181(unittest.TestCase):
 
 
 class TestOobeFixesV0181(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: unprivileged bin wrapper symlink test")
     def test_bin_wrapper_python_version_guard_rejects_lt_310(self) -> None:
         wrapper_path = _REPO_ROOT / "bin" / "agent-voice-input"
         code = (
@@ -712,6 +714,11 @@ class TestOobeFixesV0181(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(store_path, 0o600)
+            if os.name == "nt":
+                from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+                _win32_harden_private_dacl(auth_dir, is_dir=True)
+                _win32_harden_private_dacl(store_path, is_dir=False)
             cfg_c1, env_c1 = load_config(
                 env={
                     "HOME": str(home),
@@ -1034,6 +1041,11 @@ class TestOobeFixesV0181(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(store_path, 0o600)
+            if os.name == "nt":
+                from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+
+                _win32_harden_private_dacl(auth_dir, is_dir=True)
+                _win32_harden_private_dacl(store_path, is_dir=False)
             cfg, merged_env = load_config(
                 env={
                     "HOME": str(home),
