@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Improved post-failure visibility across displays and Linux notification centers (ROADMAP #16 Layer 1)**:
+  - Unified default HUD auto-hide duration to `5000 ms` across Python (`hud.py`), macOS (`mac_shim/HudLayout.swift`), and Windows/WSL2 (`win_shim/HudPill.cs`) for the exact 5 retryable failure states (`error_retry`, `asr_empty_retry`, `paste_failed_retry`, `partial_asr`, `partial_asr_copied`), while keeping non-retryable failure states (`*_unsaved`, `error`, `asr_empty`, `paste_failed`) and `refiner_fallback` unchanged.
+  - Updated macOS (`mac_shim/HudPanel.swift`) and Windows/WSL2 (`win_shim/HudPill.cs`) so terminal failure toasts emitted with `clearMain = true` bypass both main-HUD and prior-toast anchor inheritance and re-anchor to the active foreground display, while strictly preserving concurrent recording/refining (`clearMain = false`) and non-failure toast anchoring.
+  - Updated native Linux (`platform_linux.py`) to emit the 5 retryable failure states as standalone non-transient desktop notifications (`transient = false`, `replaces_id = 0`, redacted fixed error copy) detached from `_hud_toast_id` replacement and `CloseNotification` auto-close/teardown lifecycles so they can persist in GNOME/KDE notification history.
+
 ## [0.27.2] - 2026-12-20
 
 ### Added

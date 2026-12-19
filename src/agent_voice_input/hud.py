@@ -140,6 +140,27 @@ STARTING_MIC_HUD_COPY: tuple[str, str] = (
     "◐ Starting microphone…",
 )
 
+RETRYABLE_FAILURE_HUD_STATES: frozenset[str] = frozenset(
+    {
+        "error_retry",
+        "asr_empty_retry",
+        "paste_failed_retry",
+        "partial_asr",
+        "partial_asr_copied",
+    }
+)
+
+TERMINAL_FAILURE_HUD_STATES: frozenset[str] = frozenset(
+    {
+        *RETRYABLE_FAILURE_HUD_STATES,
+        "error",
+        "asr_empty",
+        "paste_failed",
+        "partial_asr_unsaved",
+        "partial_asr_copied_unsaved",
+    }
+)
+
 HUD_STATE_DURATIONS_MS: dict[str, int] = {
     "done": 900,
     "copied": 5000,
@@ -152,16 +173,16 @@ HUD_STATE_DURATIONS_MS: dict[str, int] = {
     "mic_permission": 3200,
     "mic_disconnected": 2200,
     "audio_recovered": 2400,
-    "partial_asr": 3200,
+    "partial_asr": 5000,
     "partial_asr_unsaved": 3200,
-    "partial_asr_copied": 3200,
+    "partial_asr_copied": 5000,
     "partial_asr_copied_unsaved": 3200,
     "refiner_fallback": 4000,
-    "asr_empty_retry": 3200,
+    "asr_empty_retry": 5000,
     "asr_empty": 2600,
-    "paste_failed_retry": 3200,
+    "paste_failed_retry": 5000,
     "paste_failed": 2600,
-    "error_retry": 3200,
+    "error_retry": 5000,
     "error": 2600,
 }
 
@@ -738,8 +759,10 @@ __all__ = [
     "HudCall",
     "MainHudState",
     "POSIX_LOCALE_VARS",
+    "RETRYABLE_FAILURE_HUD_STATES",
     "STARTING_MIC_HUD_COPY",
     "TAP_MODE_HINT_COPY",
+    "TERMINAL_FAILURE_HUD_STATES",
     "TOO_SHORT_HUD_COPY",
     "VALID_UI_LANGUAGES",
     "VALID_UI_POSITIONS",

@@ -892,10 +892,12 @@ public static partial class VoiceWinShim {
             if (_hud.AnchoredWorkArea != mon1 || _hud.AnchoredDpi != 96)
                 throw new InvalidOperationException("single-slot check: recording bgCount clear jumped monitor");
 
-            // 5) clearMain=true hides main slot while toast slot remains intact in-place; hide_toast clears toast
+            // 5) clearMain=true hides main slot while non-failure toast keeps monitor 1 anchor in-place; hide_toast clears toast
             UpdateHud("cancelled", "", 0, "bottom", 0, 0, "toast", true, null, 0);
             if (_hud.IsShown || _hud.CurrentBgCount != 0 || !_toastHud.IsShown || !object.ReferenceEquals(_toastHud, firstToastRef))
                 throw new InvalidOperationException("single-slot check: clearMain isolation failed");
+            if (_toastHud.AnchoredWorkArea != mon1 || _toastHud.AnchoredDpi != 96)
+                throw new InvalidOperationException("single-slot check: non-failure cancelled clearMain jumped monitor");
             UpdateHud("hide_toast", "", 0);
             if (_toastHud.IsShown)
                 throw new InvalidOperationException("single-slot check: hide_toast failed");
@@ -906,6 +908,40 @@ public static partial class VoiceWinShim {
             UpdateHud("hide_toast", "", 0);
             if (_toastHud.IsShown)
                 throw new InvalidOperationException("single-slot check: hide_toast failed to clear initial_silence");
+            // 5c) Dual-screen terminal failure re-anchor:
+            //     - concurrent error_retry (clearMain=false) while main HUD is on mon1 MUST stay on mon1 (5000ms)
+            //     - terminal error_retry / partial_asr_copied (clearMain=true) MUST bypass both main HUD and prior toast anchors -> mon2 (5000ms)
+            //     - terminal failure with only prior toast visible on mon2 MUST bypass prior toast anchor -> mon1
+            _headlessDefaultWa = mon1;
+            _headlessDefaultDpi = 96;
+            UpdateHud("recording", "", 0, "bottom", 60, 15, "", null, true, 1);
+            if (!_hud.IsShown || _hud.AnchoredWorkArea != mon1 || _hud.AnchoredDpi != 96)
+                throw new InvalidOperationException("single-slot check: reanchor setup recording on mon1 failed");
+            _headlessDefaultWa = mon2;
+            _headlessDefaultDpi = 144;
+            UpdateHud("error_retry", "", 0, "bottom", 0, 0, "toast", false, null, 0);
+            if (!_hud.IsShown || !_toastHud.IsShown || _toastHud.LastAutoHideMs != 5000 || _toastHud.AnchoredWorkArea != mon1 || _toastHud.AnchoredDpi != 96)
+                throw new InvalidOperationException("single-slot check: concurrent error_retry (clearMain=false) jumped monitor");
+            UpdateHud("error_retry", "", 0, "bottom", 0, 0, "toast", true, null, 0);
+            if (_hud.IsShown || !_toastHud.IsShown || !object.ReferenceEquals(_toastHud, firstToastRef) || _toastHud.LastAutoHideMs != 5000 || _toastHud.AnchoredWorkArea != mon2 || _toastHud.AnchoredDpi != 144)
+                throw new InvalidOperationException("single-slot check: terminal error_retry (clearMain=true) failed to re-anchor to mon2");
+            _headlessDefaultWa = mon1;
+            _headlessDefaultDpi = 96;
+            UpdateHud("partial_asr_copied", "", 0, "bottom", 0, 0, "toast", true, null, 0);
+            if (_hud.IsShown || !_toastHud.IsShown || !object.ReferenceEquals(_toastHud, firstToastRef) || _toastHud.LastAutoHideMs != 5000 || _toastHud.AnchoredWorkArea != mon1 || _toastHud.AnchoredDpi != 96)
+                throw new InvalidOperationException("single-slot check: terminal partial_asr_copied (clearMain=true) failed to bypass prior toast anchor to mon1");
+            foreach (string retrySt in new string[] { "error_retry", "asr_empty_retry", "paste_failed_retry", "partial_asr", "partial_asr_copied" }) {
+                if (!IsTerminalFailureToastState(retrySt))
+                    throw new InvalidOperationException("single-slot check: missing terminal failure state " + retrySt);
+                UpdateHud(retrySt, "", 0, "bottom", 0, 0, "toast", true, null, 0);
+                if (_toastHud.LastAutoHideMs != 5000)
+                    throw new InvalidOperationException("single-slot check: retryable failure duration != 5000 for " + retrySt);
+            }
+            if (IsTerminalFailureToastState("cancelled") || IsTerminalFailureToastState("copied") || IsTerminalFailureToastState("refiner_fallback") || IsTerminalFailureToastState("initial_silence"))
+                throw new InvalidOperationException("single-slot check: non-failure state marked terminal failure");
+            UpdateHud("hide_all", "", 0);
+            _headlessDefaultWa = mon2;
+            _headlessDefaultDpi = 144;
 
             // 5) Fresh recording start (not already recording) DOES re-anchor to monitor 2
             UpdateHud("recording", "", 0, "bottom", 60, 15, "", null, true, 0);

@@ -51,6 +51,7 @@ from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .cancel import CancelToken, OperationCancelled, sleep_cooperative
 from .config import Config, is_hermetic_env, redact_secrets
 from .hud import (
+    RETRYABLE_FAILURE_HUD_STATES,
     default_hud_duration_ms,
     format_hud_text,
     hud_layer_for_state,
@@ -901,6 +902,7 @@ class LinuxPlatform:
         self._hud_closed_done = False
         self._hud_pending_main: dict[str, Any] | None = None
         self._hud_pending_toast: dict[str, Any] | None = None
+        self._hud_pending_alerts: list[dict[str, Any]] = []
         self._hud_pending_closes: list[tuple[str, int, int]] = []
         self._hud_main_id: int = 0
         self._hud_toast_id: int = 0
@@ -2730,6 +2732,16 @@ class LinuxPlatform:
         if t is not None:
             t.cancel()
 
+    def _enqueue_hud_close_locked(self, slot: str, gen: int, notify_id: int) -> None:
+        if notify_id <= 0:
+            return
+        for idx, (ex_slot, ex_gen, ex_id) in enumerate(self._hud_pending_closes):
+            if ex_id == notify_id:
+                if ex_slot == slot and gen > ex_gen:
+                    self._hud_pending_closes[idx] = (slot, gen, notify_id)
+                return
+        self._hud_pending_closes.append((slot, gen, notify_id))
+
     def _schedule_hud_auto_close_locked(self, slot: str, gen: int, duration_ms: int) -> None:
         self._cancel_hud_timer_locked(slot)
         if duration_ms <= 0 or self._hud_stop or self._closed:
@@ -2742,7 +2754,7 @@ class LinuxPlatform:
                 cur_gen = self._hud_main_gen if slot == "main" else self._hud_toast_gen
                 cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
                 if cur_gen == gen and cur_id > 0:
-                    self._hud_pending_closes.append((slot, gen, cur_id))
+                    self._enqueue_hud_close_locked(slot, gen, cur_id)
                     self._ensure_hud_worker_locked()
                     self._hud_cv.notify_all()
 
@@ -2781,13 +2793,13 @@ class LinuxPlatform:
                     self._hud_pending_main = None
                     self._cancel_hud_timer_locked("main")
                     if self._hud_main_id > 0:
-                        self._hud_pending_closes.append(("main", self._hud_main_gen, self._hud_main_id))
+                        self._enqueue_hud_close_locked("main", self._hud_main_gen, self._hud_main_id)
                 if close_toast:
                     self._hud_toast_gen += 1
                     self._hud_pending_toast = None
                     self._cancel_hud_timer_locked("toast")
                     if self._hud_toast_id > 0:
-                        self._hud_pending_closes.append(("toast", self._hud_toast_gen, self._hud_toast_id))
+                        self._enqueue_hud_close_locked("toast", self._hud_toast_gen, self._hud_toast_id)
                 if self._hud_pending_closes:
                     self._ensure_hud_worker_locked()
                     self._hud_cv.notify_all()
@@ -2821,43 +2833,72 @@ class LinuxPlatform:
                 self._hud_pending_main = None
                 self._cancel_hud_timer_locked("main")
                 if self._hud_main_id > 0:
-                    self._hud_pending_closes.append(("main", self._hud_main_gen, self._hud_main_id))
+                    self._enqueue_hud_close_locked("main", self._hud_main_gen, self._hud_main_id)
             if clear_toast is True and eff_layer != "toast":
                 self._hud_toast_gen += 1
                 self._hud_pending_toast = None
                 self._cancel_hud_timer_locked("toast")
                 if self._hud_toast_id > 0:
-                    self._hud_pending_closes.append(("toast", self._hud_toast_gen, self._hud_toast_id))
+                    self._enqueue_hud_close_locked("toast", self._hud_toast_gen, self._hud_toast_id)
 
-            item = {
-                "slot": eff_layer,
-                "state": st,
-                "summary": eff_text,
-                "expire_ms": int(eff_dur),
-                "enqueued_ts": time.monotonic(),
-            }
-            if eff_layer == "main":
-                self._hud_main_gen += 1
-                item["gen"] = self._hud_main_gen
-                self._hud_pending_main = item
-                self._cancel_hud_timer_locked("main")
-            else:
+            is_standalone_failure = (
+                eff_layer == "toast" and st in RETRYABLE_FAILURE_HUD_STATES
+            )
+            if is_standalone_failure:
+                safe_summary = redact_secrets(eff_text, self.env, cfg=self.cfg)
+                # Close any active transient toast before emitting the independent persistent failure alert.
                 self._hud_toast_gen += 1
-                item["gen"] = self._hud_toast_gen
-                self._hud_pending_toast = item
+                self._hud_pending_toast = None
                 self._cancel_hud_timer_locked("toast")
+                if self._hud_toast_id > 0:
+                    self._enqueue_hud_close_locked("toast", self._hud_toast_gen, self._hud_toast_id)
+                if len(self._hud_pending_alerts) >= 8:
+                    self._hud_pending_alerts.pop(0)
+                self._hud_pending_alerts.append(
+                    {
+                        "slot": "alert",
+                        "state": st,
+                        "summary": safe_summary,
+                        "expire_ms": int(eff_dur),
+                        "gen": 0,
+                        "enqueued_ts": time.monotonic(),
+                    }
+                )
+            else:
+                item = {
+                    "slot": eff_layer,
+                    "state": st,
+                    "summary": eff_text,
+                    "expire_ms": int(eff_dur),
+                    "enqueued_ts": time.monotonic(),
+                }
+                if eff_layer == "main":
+                    self._hud_main_gen += 1
+                    item["gen"] = self._hud_main_gen
+                    self._hud_pending_main = item
+                    self._cancel_hud_timer_locked("main")
+                else:
+                    self._hud_toast_gen += 1
+                    item["gen"] = self._hud_toast_gen
+                    self._hud_pending_toast = item
+                    self._cancel_hud_timer_locked("toast")
 
             self._ensure_hud_worker_locked()
             self._hud_cv.notify_all()
 
     def _run_gdbus_notify(
-        self, *, replaces_id: int, summary: str, expire_ms: int
+        self,
+        *,
+        replaces_id: int,
+        summary: str,
+        expire_ms: int,
+        transient: bool = True,
     ) -> tuple[bool, int | None]:
         gdbus_bin = self._which("gdbus")
         if not gdbus_bin:
             return False, None
         hints = format_gvariant_hints_dict(
-            {"transient": True, "urgency": ("byte", 1), "category": "device"}
+            {"transient": bool(transient), "urgency": ("byte", 1), "category": "device"}
         )
         cmd = [
             gdbus_bin,
@@ -2953,6 +2994,7 @@ class LinuxPlatform:
                     not self._hud_stop
                     and not self._hud_pending_closes
                     and self._hud_pending_main is None
+                    and not self._hud_pending_alerts
                     and self._hud_pending_toast is None
                 ):
                     self._hud_cv.wait()
@@ -2964,37 +3006,59 @@ class LinuxPlatform:
                     close_item = self._hud_pending_closes.pop(0)
                 else:
                     # Respect rate limit <=4/s (except recording which dispatches promptly).
-                    cand = (
-                        self._hud_pending_main
-                        if self._hud_pending_main is not None
-                        else self._hud_pending_toast
-                    )
-                    assert cand is not None
+                    # Keep unsent standalone failure alerts queued across backoff via bounded _hud_cv wait
+                    # so a prior CloseNotification failure cannot drop an unsent retryable failure alert.
                     now = time.monotonic()
-                    if cand["state"] != "recording":
+                    if self._hud_pending_main is not None:
+                        cand = self._hud_pending_main
+                        if cand["state"] != "recording":
+                            wait_s = (self._hud_last_send_ts + HUD_MIN_INTERVAL_SEC) - now
+                            if wait_s > 0.0:
+                                self._hud_cv.wait(timeout=wait_s)
+                                continue
+                        notify_item = self._hud_pending_main
+                        self._hud_pending_main = None
+                        replaces_id = self._hud_main_id
+                    elif self._hud_pending_alerts:
+                        backoff_wait = self._hud_backoff_until - now
+                        if backoff_wait > 0.0:
+                            # Drain stale transient toast immediately during backoff while retaining unsent alerts.
+                            if self._hud_pending_toast is not None:
+                                notify_item = self._hud_pending_toast
+                                self._hud_pending_toast = None
+                                replaces_id = self._hud_toast_id
+                            else:
+                                self._hud_cv.wait(timeout=backoff_wait)
+                                continue
+                        else:
+                            wait_s = (self._hud_last_send_ts + HUD_MIN_INTERVAL_SEC) - now
+                            if wait_s > 0.0:
+                                self._hud_cv.wait(timeout=wait_s)
+                                continue
+                            notify_item = self._hud_pending_alerts.pop(0)
+                            replaces_id = 0
+                    elif self._hud_pending_toast is not None:
                         wait_s = (self._hud_last_send_ts + HUD_MIN_INTERVAL_SEC) - now
                         if wait_s > 0.0:
                             self._hud_cv.wait(timeout=wait_s)
                             continue
-                    if self._hud_pending_main is not None:
-                        notify_item = self._hud_pending_main
-                        self._hud_pending_main = None
-                        replaces_id = self._hud_main_id
-                    elif self._hud_pending_toast is not None:
                         notify_item = self._hud_pending_toast
                         self._hud_pending_toast = None
                         replaces_id = self._hud_toast_id
 
             if close_item is not None:
-                slot, gen, nid = close_item
+                slot, _gen, nid = close_item
                 now = time.monotonic()
                 if now >= self._hud_backoff_until:
                     if self._run_gdbus_close(nid):
                         self._record_hud_success()
                         with self._hud_cv:
-                            if slot == "main" and self._hud_main_gen == gen and self._hud_main_id == nid:
+                            self._hud_pending_closes = [
+                                item for item in self._hud_pending_closes if item[2] != nid
+                            ]
+                            if slot == "main" and self._hud_main_id == nid:
                                 self._hud_main_id = 0
-                            elif slot == "toast" and self._hud_toast_gen == gen and self._hud_toast_id == nid:
+                            elif slot == "toast" and self._hud_toast_id == nid:
                                 self._hud_toast_id = 0
                     else:
                         self._record_hud_failure()
@@ -3007,18 +3071,32 @@ class LinuxPlatform:
             if now < self._hud_backoff_until:
                 continue
 
-            ok, new_id = self._run_gdbus_notify(
-                replaces_id=replaces_id,
-                summary=str(notify_item["summary"]),
-                expire_ms=int(notify_item["expire_ms"]),
-            )
+            slot = str(notify_item["slot"])
+            if slot == "alert":
+                ok, new_id = self._run_gdbus_notify(
+                    replaces_id=0,
+                    summary=str(notify_item["summary"]),
+                    expire_ms=int(notify_item["expire_ms"]),
+                    transient=False,
+                )
+            else:
+                ok, new_id = self._run_gdbus_notify(
+                    replaces_id=replaces_id,
+                    summary=str(notify_item["summary"]),
+                    expire_ms=int(notify_item["expire_ms"]),
+                )
             self._hud_last_send_ts = time.monotonic()
             if not ok:
                 self._record_hud_failure()
                 continue
             self._record_hud_success()
 
-            slot = str(notify_item["slot"])
+            if slot == "alert":
+                # Detached non-transient notification: intentionally never registered in
+                # _hud_toast_id / _hud_timers / CloseNotification so desktop notification
+                # history preserves the retryable failure across subsequent toasts and teardown.
+                continue
+
             gen = int(notify_item["gen"])
             exp_ms = int(notify_item["expire_ms"])
             late_close_id = 0
@@ -3028,7 +3106,7 @@ class LinuxPlatform:
                     if self._hud_closed_done:
                         late_close_id = eff_id
                     elif eff_id > 0:
-                        self._hud_pending_closes.append((slot, gen, eff_id))
+                        self._enqueue_hud_close_locked(slot, gen, eff_id)
                 elif slot == "main":
                     if self._hud_main_gen == gen:
                         self._hud_main_id = eff_id
@@ -3039,7 +3117,7 @@ class LinuxPlatform:
                             self._hud_main_id = eff_id
                     elif eff_id > 0:
                         self._hud_main_id = eff_id
-                        self._hud_pending_closes.append(("main", self._hud_main_gen, eff_id))
+                        self._enqueue_hud_close_locked("main", self._hud_main_gen, eff_id)
                 else:
                     if self._hud_toast_gen == gen:
                         self._hud_toast_id = eff_id
@@ -3050,7 +3128,7 @@ class LinuxPlatform:
                             self._hud_toast_id = eff_id
                     elif eff_id > 0:
                         self._hud_toast_id = eff_id
-                        self._hud_pending_closes.append(("toast", self._hud_toast_gen, eff_id))
+                        self._enqueue_hud_close_locked("toast", self._hud_toast_gen, eff_id)
             if late_close_id > 0 and time.monotonic() >= self._hud_backoff_until:
                 self._run_gdbus_close(late_close_id, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
 
@@ -3120,6 +3198,7 @@ class LinuxPlatform:
                 self._cancel_hud_timer_locked(slot)
             self._hud_pending_main = None
             self._hud_pending_toast = None
+            self._hud_pending_alerts.clear()
             hud_worker = self._hud_worker
             self._hud_worker = None
             self._hud_cv.notify_all()

@@ -246,6 +246,19 @@ func isCancellableMainHudState(_ state: String) -> Bool {
     return st == "recording" || st == "recognizing" || st == "processing" || st == "refining"
 }
 
+func isTerminalFailureToastState(_ state: String) -> Bool {
+    let st = state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch st {
+    case "error_retry", "error", "asr_empty_retry", "asr_empty",
+         "paste_failed_retry", "paste_failed",
+         "partial_asr", "partial_asr_unsaved",
+         "partial_asr_copied", "partial_asr_copied_unsaved":
+        return true
+    default:
+        return false
+    }
+}
+
 func formatHoldCancelHint(zh: Bool) -> String {
     zh ? "继续按住取消…" : "keep holding to cancel…"
 }
@@ -447,7 +460,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 3200,
+            autoHideMs: 5000,
             iconKind: "warning"
         )
     case "partial_asr_unsaved":
@@ -473,7 +486,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 3200,
+            autoHideMs: 5000,
             iconKind: "warning"
         )
     case "partial_asr_copied_unsaved":
@@ -512,7 +525,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 3200,
+            autoHideMs: 5000,
             iconKind: "warning"
         )
     case "asr_empty":
@@ -538,7 +551,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 3200,
+            autoHideMs: 5000,
             iconKind: "cross"
         )
     case "error_retry":
@@ -551,7 +564,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 3200,
+            autoHideMs: 5000,
             iconKind: "cross"
         )
     case "no_mic":

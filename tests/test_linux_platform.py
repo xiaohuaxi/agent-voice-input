@@ -2982,6 +2982,437 @@ class TestLinuxHudAndBeep(unittest.TestCase):
 
         self.assertEqual(close_calls, [601, 601])
 
+    def test_retryable_failure_notifications_are_non_transient_and_isolated_from_toast_lifecycle(
+        self,
+    ) -> None:
+        notify_cmds: list[list[str]] = []
+        closed_ids: list[int] = []
+        id_seq = iter([700, 701, 801, 802, 901, 902])
+
+        def fake_run(cmd, **kwargs):
+            del kwargs
+            c = list(cmd)
+            if any("Notify" in x for x in c):
+                notify_cmds.append(c)
+                nid = next(id_seq, 999)
+                return _cp(f"(uint32 {nid},)\n")
+            if any("CloseNotification" in x for x in c):
+                closed_ids.append(int(c[-1]))
+                return _cp("()\n")
+            return _cp("")
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+
+        def _wait_for(pred) -> bool:
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl:
+                if pred():
+                    return True
+                time.sleep(0.005)
+            return bool(pred())
+
+        with (
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                # 1) Active main slot (700) + transient toast (701)
+                plat.hud("recognizing", text="Transcribing...")
+                self.assertTrue(_wait_for(lambda: len(notify_cmds) == 1 and plat._hud_main_id == 700))
+                plat.hud("initial_silence", text="! No speech detected yet", layer="toast", clear_main=False)
+                self.assertTrue(_wait_for(lambda: len(notify_cmds) == 2 and plat._hud_toast_id == 701))
+
+                # 2) Retryable failure (error_retry, clear_main=True) closes prior main (700) & transient toast (701),
+                #    then emits a standalone non-transient notification (801) with replaces_id=0 and expire_ms=5000.
+                plat.hud("error_retry", clear_main=True)
+                self.assertTrue(_wait_for(lambda: len(notify_cmds) == 3))
+                self.assertIn(700, closed_ids)
+                self.assertIn(701, closed_ids)
+
+                alert1 = notify_cmds[2]
+                # gdbus Notify args: [..., app_name, replaces_id, icon, summary, body, actions, hints, expire_ms]
+                self.assertEqual(alert1[-7], "0")
+                self.assertIn("'transient': <false>", alert1[-2])
+                self.assertNotIn("<true>", alert1[-2])
+                self.assertEqual(alert1[-1], "5000")
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 0)
+                    self.assertNotIn("toast", plat._hud_timers)
+
+                # 3) Second retryable failure (partial_asr_copied) also emits standalone (802) with replaces_id=0
+                plat.hud("partial_asr_copied", clear_main=True)
+                self.assertTrue(_wait_for(lambda: len(notify_cmds) == 4))
+                alert2 = notify_cmds[3]
+                self.assertEqual(alert2[-7], "0")
+                self.assertIn("'transient': <false>", alert2[-2])
+                self.assertEqual(alert2[-1], "5000")
+
+                # 4) Subsequent ordinary/hotword-style toast uses transient=True and replaces_id=0 (901),
+                #    never replacing standalone failure IDs 801 / 802.
+                plat.hud("copied", text="Copied", layer="toast", clear_main=False)
+                self.assertTrue(_wait_for(lambda: len(notify_cmds) == 5 and plat._hud_toast_id == 901))
+                toast_cmd = notify_cmds[4]
+                self.assertEqual(toast_cmd[-7], "0")
+                self.assertIn("'transient': <true>", toast_cmd[-2])
+
+                # 5) hide_toast / recording / hide_all / close() close ordinary toast 901 & main 902,
+                #    and MUST NEVER CloseNotification on standalone failure IDs 801 or 802.
+                plat.hud("hide_toast")
+                self.assertTrue(_wait_for(lambda: 901 in closed_ids))
+                plat.hud("recording", text="Recording...")
+                self.assertTrue(_wait_for(lambda: len(notify_cmds) == 6 and plat._hud_main_id == 902))
+                plat.hud("hide_all")
+                self.assertTrue(_wait_for(lambda: 902 in closed_ids))
+            finally:
+                plat.close()
+
+        self.assertNotIn(801, closed_ids)
+        self.assertNotIn(802, closed_ids)
+
+    def test_retryable_failure_notification_covers_exact_five_states_redacts_and_skips_close_on_teardown(
+        self,
+    ) -> None:
+        notify_cmds: list[list[str]] = []
+        closed_ids: list[int] = []
+        inflight_entered = threading.Event()
+        release_inflight = threading.Event()
+        gate_next = [False]
+        next_nid = [1000]
+
+        def fake_run(cmd, **kwargs):
+            del kwargs
+            c = list(cmd)
+            if any("Notify" in x for x in c):
+                notify_cmds.append(c)
+                if gate_next[0]:
+                    gate_next[0] = False
+                    inflight_entered.set()
+                    release_inflight.wait(timeout=2.0)
+                next_nid[0] += 1
+                return _cp(f"(uint32 {next_nid[0]},)\n")
+            if any("CloseNotification" in x for x in c):
+                closed_ids.append(int(c[-1]))
+                return _cp("()\n")
+            return _cp("")
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+
+        def _wait_count(n: int) -> bool:
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl:
+                if len(notify_cmds) >= n:
+                    return True
+                time.sleep(0.005)
+            return len(notify_cmds) >= n
+
+        with (
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                # 1) All 5 retryable failure states emit non-transient 5000ms standalone alerts
+                retry_states = (
+                    "error_retry",
+                    "asr_empty_retry",
+                    "paste_failed_retry",
+                    "partial_asr",
+                    "partial_asr_copied",
+                )
+                for idx, st in enumerate(retry_states, start=1):
+                    plat.hud(st, clear_main=True)
+                    self.assertTrue(_wait_count(idx), st)
+                    nc = notify_cmds[idx - 1]
+                    self.assertEqual(nc[-7], "0", st)
+                    self.assertIn("'transient': <false>", nc[-2], st)
+                    self.assertEqual(nc[-1], "5000", st)
+
+                # 2) Non-retryable failure states keep transient=True and original durations
+                base_n = len(notify_cmds)
+                for offset, (st, exp_ms) in enumerate(
+                    (
+                        ("error", "2600"),
+                        ("asr_empty", "2600"),
+                        ("paste_failed", "2600"),
+                        ("partial_asr_unsaved", "3200"),
+                        ("partial_asr_copied_unsaved", "3200"),
+                    ),
+                    start=1,
+                ):
+                    plat.hud(st, clear_main=True)
+                    self.assertTrue(_wait_count(base_n + offset), st)
+                    nc = notify_cmds[base_n + offset - 1]
+                    self.assertIn("'transient': <true>", nc[-2], st)
+                    self.assertEqual(nc[-1], exp_ms, st)
+
+                # 3) Secret redaction safeguard on standalone failure summary
+                red_idx = len(notify_cmds) + 1
+                plat.hud(
+                    "error_retry",
+                    text="✕ API key sk-1234567890abcdef1234567890 failed",
+                    clear_main=True,
+                )
+                self.assertTrue(_wait_count(red_idx))
+                self.assertNotIn("sk-1234567890abcdef1234567890", notify_cmds[red_idx - 1][-5])
+
+                # 4) In-flight standalone failure completing during close() must NOT be closed
+                gate_next[0] = True
+                plat.hud("error_retry", clear_main=True)
+                self.assertTrue(inflight_entered.wait(timeout=2.0))
+                inflight_id = next_nid[0] + 1
+                t_close = threading.Thread(
+                    target=lambda: plat.close(deadline=time.monotonic() + 2.0),
+                    daemon=True,
+                )
+                t_close.start()
+                with plat._hud_cv:
+                    stopped = plat._hud_cv.wait_for(lambda: plat._hud_stop, timeout=2.0)
+                self.assertTrue(stopped)
+                release_inflight.set()
+                t_close.join(timeout=3.0)
+                self.assertFalse(t_close.is_alive())
+            finally:
+                release_inflight.set()
+                plat.close()
+
+        self.assertNotIn(inflight_id, closed_ids)
+
+    def test_retryable_failure_alert_survives_prior_close_backoff_and_wakes_on_shutdown(self) -> None:
+        notify_cmds: list[list[str]] = []
+        close_attempts: list[int] = []
+        close_failed_evt = threading.Event()
+        alert_sent_evt = threading.Event()
+        next_nid = [300]
+
+        def fake_run(cmd, **kwargs):
+            del kwargs
+            c = list(cmd)
+            if any("Notify" in x for x in c):
+                notify_cmds.append(c)
+                next_nid[0] += 1
+                if "'transient': <false>" in c[-2]:
+                    alert_sent_evt.set()
+                return _cp(f"(uint32 {next_nid[0]},)\n")
+            if any("CloseNotification" in x for x in c):
+                close_attempts.append(int(c[-1]))
+                close_failed_evt.set()
+                # Simulate notification server rejecting CloseNotification -> triggers global HUD backoff
+                return _cp("", stderr="Error: failed to close notification", returncode=1)
+            return _cp("")
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        with (
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+            mock.patch("agent_voice_input.platform_linux.HUD_BACKOFF_INITIAL_SEC", 0.05),
+        ):
+            try:
+                # 1) Active transient toast (301)
+                plat.hud("initial_silence", text="! No speech detected yet", layer="toast", clear_main=False)
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 301:
+                            break
+                    time.sleep(0.005)
+                self.assertEqual(plat._hud_toast_id, 301)
+
+                # 2) Emit error_retry: CloseNotification(301) fails and triggers 50ms backoff;
+                #    the unsent standalone failure alert MUST stay queued and be sent exactly once after backoff expires.
+                plat.hud("error_retry", clear_main=True)
+                self.assertTrue(close_failed_evt.wait(timeout=2.0))
+                self.assertTrue(alert_sent_evt.wait(timeout=2.0))
+                alerts = [c for c in notify_cmds if "'transient': <false>" in c[-2]]
+                self.assertEqual(len(alerts), 1)
+                self.assertEqual(alerts[0][-7], "0")
+                self.assertEqual(alerts[0][-1], "5000")
+                self.assertEqual(close_attempts, [301])
+            finally:
+                plat.close()
+
+        # 3) Long backoff wait for unsent standalone alert must wake immediately and exit worker on close()
+        real_monotonic = time.monotonic
+        worker_entered_backoff = threading.Event()
+        worker_ref: list[threading.Thread | None] = [None]
+
+        def tracked_monotonic() -> float:
+            if threading.current_thread().name == "avi-linux-hud":
+                worker_entered_backoff.set()
+            return real_monotonic()
+
+        plat2 = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        with (
+            mock.patch.object(plat2, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("(uint32 401,)\n")),
+            mock.patch("agent_voice_input.platform_linux.time.monotonic", side_effect=tracked_monotonic),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+            mock.patch("agent_voice_input.platform_linux.HUD_BACKOFF_INITIAL_SEC", 30.0),
+        ):
+            plat2._record_hud_failure()
+            plat2.hud("error_retry", clear_main=True)
+            with plat2._hud_cv:
+                worker_ref[0] = plat2._hud_worker
+            self.assertIsNotNone(worker_ref[0])
+            self.assertTrue(worker_entered_backoff.wait(timeout=2.0))
+            # Wait until worker releases _hud_cv to enter Condition.wait(timeout=backoff_wait)
+            with plat2._hud_cv:
+                self.assertEqual(len(plat2._hud_pending_alerts), 1)
+            plat2.close(deadline=real_monotonic() + 2.0)
+            assert worker_ref[0] is not None
+            self.assertFalse(worker_ref[0].is_alive())
+
+    def test_inflight_same_id_toast_replace_deduplicates_close_before_standalone_failure_alert(
+        self,
+    ) -> None:
+        notify_cmds: list[list[str]] = []
+        close_ids: list[int] = []
+        replace_inflight = threading.Event()
+        release_replace = threading.Event()
+        alert_sent = threading.Event()
+        notify_call = [0]
+
+        def fake_run(cmd, **kwargs):
+            del kwargs
+            c = list(cmd)
+            if any("Notify" in x for x in c):
+                notify_cmds.append(c)
+                notify_call[0] += 1
+                if notify_call[0] == 1:
+                    return _cp("(uint32 31,)\n")
+                if notify_call[0] == 2:
+                    # In-place toast replace returning the same notification ID 31
+                    replace_inflight.set()
+                    release_replace.wait(timeout=2.0)
+                    return _cp("(uint32 31,)\n")
+                alert_sent.set()
+                return _cp("(uint32 42,)\n")
+            if any("CloseNotification" in x for x in c):
+                nid = int(c[-1])
+                close_ids.append(nid)
+                # First close succeeds; a duplicate close on the same ID fails (triggering backoff if sent)
+                if close_ids.count(nid) > 1:
+                    return _cp("", stderr="Error: already closed", returncode=1)
+                return _cp("()\n")
+            return _cp("")
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        with (
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                # 1) First transient toast gets ID 31
+                plat.hud("initial_silence", text="! No speech detected yet", layer="toast", clear_main=False)
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 31:
+                            break
+                    time.sleep(0.005)
+                self.assertEqual(plat._hud_toast_id, 31)
+
+                # 2) Start in-place replacement (replaces_id=31) and hold it in flight
+                plat.hud("mic_no_stream", clear_main=False)
+                self.assertTrue(replace_inflight.wait(timeout=2.0))
+
+                # 3) While replace(31) is still in flight, error_retry arrives (queues close for 31 + standalone alert)
+                plat.hud("error_retry", clear_main=True)
+                release_replace.set()
+
+                # 4) CloseNotification(31) must be deduplicated to a single call with zero backoff,
+                #    and error_retry standalone alert must be emitted once cleanly.
+                self.assertTrue(alert_sent.wait(timeout=2.0))
+                self.assertEqual(close_ids, [31])
+                self.assertEqual(plat._hud_backoff_sec, 0.0)
+                alerts = [c for c in notify_cmds if "'transient': <false>" in c[-2]]
+                self.assertEqual(len(alerts), 1)
+                self.assertEqual(alerts[0][-7], "0")
+                self.assertEqual(alerts[0][-1], "5000")
+            finally:
+                release_replace.set()
+                plat.close()
+
+    def test_inflight_close_notification_deduplicates_concurrent_close_and_clears_slot(
+        self,
+    ) -> None:
+        notify_cmds: list[list[str]] = []
+        close_ids: list[int] = []
+        close_inflight = threading.Event()
+        release_close = threading.Event()
+        alert_sent = threading.Event()
+        followup_toast_sent = threading.Event()
+        next_nid = [30]
+
+        def fake_run(cmd, **kwargs):
+            del kwargs
+            c = list(cmd)
+            if any("Notify" in x for x in c):
+                notify_cmds.append(c)
+                next_nid[0] += 1
+                nid = next_nid[0]
+                if "'transient': <false>" in c[-2]:
+                    alert_sent.set()
+                elif len(notify_cmds) >= 3:
+                    followup_toast_sent.set()
+                return _cp(f"(uint32 {nid},)\n")
+            if any("CloseNotification" in x for x in c):
+                nid = int(c[-1])
+                close_ids.append(nid)
+                if len(close_ids) == 1:
+                    close_inflight.set()
+                    release_close.wait(timeout=2.0)
+                    return _cp("()\n")
+                # Duplicate close on already-closed ID fails -> would trigger 5s backoff if ever sent
+                return _cp("", stderr="Error: already closed", returncode=1)
+            return _cp("")
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        with (
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                # 1) Active transient toast gets ID 31
+                plat.hud("initial_silence", text="! No speech detected yet", layer="toast", clear_main=False)
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 31:
+                            break
+                    time.sleep(0.005)
+                self.assertEqual(plat._hud_toast_id, 31)
+
+                # 2) hide_toast starts CloseNotification(31) and holds it in flight
+                plat.hud("hide_toast")
+                self.assertTrue(close_inflight.wait(timeout=2.0))
+
+                # 3) Concurrent error_retry arrives while CloseNotification(31) is still in flight,
+                #    advancing _hud_toast_gen and enqueueing a second close for ID 31 + standalone alert
+                plat.hud("error_retry", clear_main=False)
+                release_close.set()
+
+                # 4) Once CloseNotification(31) completes, duplicate close for 31 is purged,
+                #    _hud_toast_id is cleared to 0, backoff stays 0.0, alert sends once,
+                #    and a follow-up transient toast still dispatches immediately with replaces_id=0.
+                self.assertTrue(alert_sent.wait(timeout=2.0))
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 0)
+                    self.assertEqual(plat._hud_pending_closes, [])
+                self.assertEqual(close_ids, [31])
+                self.assertEqual(plat._hud_backoff_sec, 0.0)
+
+                plat.hud("cancelled", clear_main=False)
+                self.assertTrue(followup_toast_sent.wait(timeout=2.0))
+                self.assertEqual(notify_cmds[-1][-7], "0")
+                self.assertEqual(close_ids, [31])
+            finally:
+                release_close.set()
+                plat.close()
+
     def test_beep_uses_pacat_or_pw_cat_and_silently_skips_when_disabled_or_missing(self) -> None:
         cfg = Config()
         cfg.audio.beep = True

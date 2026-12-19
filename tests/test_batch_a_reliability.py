@@ -1132,13 +1132,13 @@ class TestA4BadEncodingHotwordsDegradation(unittest.TestCase):
 class TestA5UnifiedDeliveryHudAndDiagnoseContract(unittest.TestCase):
     def test_hud_copy_layers_and_durations_for_new_reliability_states(self) -> None:
         expected = [
-            ("partial_asr", "! 部分语音未识别，可重试", "! Partial speech missed, retry available", 3200),
+            ("partial_asr", "! 部分语音未识别，可重试", "! Partial speech missed, retry available", 5000),
             ("partial_asr_unsaved", "! 部分语音未识别", "! Partial speech missed", 3200),
-            ("partial_asr_copied", "! 已复制，部分未识别可重试", "! Copied; partial missed, can retry", 3200),
+            ("partial_asr_copied", "! 已复制，部分未识别可重试", "! Copied; partial missed, can retry", 5000),
             ("partial_asr_copied_unsaved", "! 已复制，部分语音未识别", "! Copied; partial speech missed", 3200),
-            ("asr_empty_retry", "! 识别为空，已存录音可重试", "! Empty transcript, audio saved for retry", 3200),
+            ("asr_empty_retry", "! 识别为空，已存录音可重试", "! Empty transcript, audio saved for retry", 5000),
             ("asr_empty", "✕ 识别为空", "✕ Empty transcript", 2600),
-            ("paste_failed_retry", "✕ 填入失败，已存录音可重试", "✕ Insert failed, audio saved for retry", 3200),
+            ("paste_failed_retry", "✕ 填入失败，已存录音可重试", "✕ Insert failed, audio saved for retry", 5000),
             ("paste_failed", "✕ 填入失败", "✕ Failed to insert text", 2600),
         ]
         for state, zh_txt, en_txt, dur in expected:

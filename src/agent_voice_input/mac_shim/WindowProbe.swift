@@ -715,7 +715,7 @@ private func queryCgFrontmostWindowMatch(forPid pid: Int) -> (windowId: Int, fra
     return selectFrontmostWindowCgMatch(from: candidates, ownerPid: pid)
 }
 
-func queryFrontmostWindowCgMatch() -> (pid: Int, windowId: Int, frame: CGRect?)? {
+func queryFrontmostWindowCgMatch(useAxFrameCache: Bool = true) -> (pid: Int, windowId: Int, frame: CGRect?)? {
     guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
     let pid = Int(app.processIdentifier)
     guard pid > 0 && pid != Int(ProcessInfo.processInfo.processIdentifier) else { return nil }
@@ -723,8 +723,8 @@ func queryFrontmostWindowCgMatch() -> (pid: Int, windowId: Int, frame: CGRect?)?
     // WindowServer in-memory lookup identifies the active windowId and fallback CG bounds without blocking on hung apps.
     let cgMatch = queryCgFrontmostWindowMatch(forPid: pid)
     let windowId = cgMatch?.windowId ?? 0
-    // Fast path: reuse recent background AX geometry cache ONLY if it matches BOTH current PID and current windowId.
-    if windowId > 0, let cached = FrontmostWindowFrameCache.shared.freshFrame(forPid: pid, windowId: windowId) {
+    // Fast path: reuse recent background AX geometry cache ONLY if allowed and matching BOTH current PID and current windowId.
+    if useAxFrameCache, windowId > 0, let cached = FrontmostWindowFrameCache.shared.freshFrame(forPid: pid, windowId: windowId) {
         return (pid, windowId, cached)
     }
     return (pid, windowId, cgMatch?.frame)

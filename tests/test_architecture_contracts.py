@@ -986,6 +986,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "import os; "
                 "from agent_voice_input import session_title as _st; "
                 "_st._find_ancestor_cli = lambda *a, **k: (os.getpid(), ['claude']); "
+                "_st.write_osc2 = lambda *a, **k: True; "
                 if os.name == "nt"
                 else ""
             )
@@ -1529,6 +1530,56 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
 
         self.assertEqual(mac_default_ms, hud_mod.DEFAULT_ERROR_HUD_DURATION_MS)
         self.assertEqual(win_default_ms, hud_mod.DEFAULT_ERROR_HUD_DURATION_MS)
+
+        # ROADMAP #16 Layer 1: exact 5 retryable failure states unified to 5000 ms across all three ends;
+        # non-retryable failure states and refiner_fallback keep their original durations.
+        expected_retryable_5s = {
+            "error_retry",
+            "asr_empty_retry",
+            "paste_failed_retry",
+            "partial_asr",
+            "partial_asr_copied",
+        }
+        self.assertEqual(set(hud_mod.RETRYABLE_FAILURE_HUD_STATES), expected_retryable_5s)
+        for st in sorted(expected_retryable_5s):
+            self.assertEqual(hud_mod.default_hud_duration_ms(st), 5000, st)
+            self.assertEqual(mac_durations[st], 5000, st)
+            self.assertEqual(win_durations[st], 5000, st)
+        for st, orig_ms in (
+            ("partial_asr_unsaved", 3200),
+            ("partial_asr_copied_unsaved", 3200),
+            ("error", 2600),
+            ("asr_empty", 2600),
+            ("paste_failed", 2600),
+            ("refiner_fallback", 4000),
+        ):
+            self.assertEqual(hud_mod.default_hud_duration_ms(st), orig_ms, st)
+            if st in mac_durations:
+                self.assertEqual(mac_durations[st], orig_ms, st)
+            if st in win_durations:
+                self.assertEqual(win_durations[st], orig_ms, st)
+
+    def test_terminal_failure_reanchor_contract_across_three_ends(self) -> None:
+        m_mac_tf = re.search(
+            r"func isTerminalFailureToastState\([^{]+\{(.*?)\n\}",
+            self.mac_swift,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_mac_tf)
+        mac_tf_states = set(re.findall(r'"([^"]+)"', m_mac_tf.group(1)))  # type: ignore[union-attr]
+
+        m_win_tf = re.search(
+            r"public static bool IsTerminalFailureToastState\([^{]+\{(.*?)\n    \}",
+            self.win_ps1,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_win_tf)
+        win_tf_states = set(re.findall(r's\s*==\s*"([^"]+)"', m_win_tf.group(1)))  # type: ignore[union-attr]
+
+        py_tf_states = set(hud_mod.TERMINAL_FAILURE_HUD_STATES)
+        self.assertEqual(mac_tf_states, py_tf_states)
+        self.assertEqual(win_tf_states, py_tf_states)
+        self.assertTrue(set(hud_mod.RETRYABLE_FAILURE_HUD_STATES).issubset(py_tf_states))
 
     def test_toast_layer_is_single_slot_without_queue_stacking(self) -> None:
         # macOS: single optional NSPanel slot + in-place timer cancellation

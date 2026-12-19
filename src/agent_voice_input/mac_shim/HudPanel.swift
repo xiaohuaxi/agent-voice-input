@@ -266,6 +266,11 @@ final class HudPillController {
     var debugToastUpdateCount: Int { toastUpdateCount }
     var debugToastLastText: String { toastLastText }
     var debugToastLastAutoHideMs: Int { toastLastAutoHideMs }
+    var debugAnchoredVisibleFrame: NSRect { anchoredVisibleFrame }
+    var debugAnchoredScale: CGFloat { anchoredScale }
+    var debugAnchorSessionGen: UInt64 { anchorSessionGen }
+    var debugHeadlessScreenProvider: (() -> (scale: CGFloat, visibleFrame: NSRect))? = nil
+    var debugHeadlessAnchorWindowProvider: (() -> (pid: Int, windowId: Int))? = nil
 
     init(hotkeyLabel: String, hotkeyLabelEn: String, isPtt: Bool, headless: Bool = false) {
         self.hotkeyLabel = hotkeyLabel
@@ -411,12 +416,56 @@ final class HudPillController {
         return (scale, vf)
     }
 
+    private func canApplyAxAnchorCorrection(
+        sessionGen: UInt64,
+        pid: Int,
+        windowId: Int,
+        livePid: Int,
+        liveWindowId: Int
+    ) -> Bool {
+        guard isMainVisible || isToastVisible else { return false }
+        guard pid > 0, windowId > 0 else { return false }
+        guard anchorSessionGen == sessionGen, anchoredWindowPid == pid, anchoredWindowId == windowId else { return false }
+        return livePid == pid && liveWindowId == windowId
+    }
+
+    func debugApplyHeadlessAxAnchorCorrection(
+        sessionGen: UInt64,
+        pid: Int,
+        windowId: Int,
+        livePid: Int,
+        liveWindowId: Int,
+        correctedScale: CGFloat,
+        correctedFrame: NSRect
+    ) -> Bool {
+        guard headless else { return false }
+        guard canApplyAxAnchorCorrection(
+            sessionGen: sessionGen,
+            pid: pid,
+            windowId: windowId,
+            livePid: livePid,
+            liveWindowId: liveWindowId
+        ) else {
+            return false
+        }
+        anchoredScale = correctedScale
+        anchoredVisibleFrame = correctedFrame
+        return true
+    }
+
     private func applyBackgroundAxAnchorCorrection(sessionGen: UInt64, pid: Int, windowId: Int, axFrame: CGRect?) {
-        guard !headless, (isMainVisible || isToastVisible) else { return }
-        guard anchorSessionGen == sessionGen, anchoredWindowPid == pid, anchoredWindowId == windowId else { return }
-        guard let axFrame = axFrame else { return }
+        guard !headless, let axFrame = axFrame else { return }
         // Only apply correction if the live frontmost window is STILL the exact same (pid, windowId).
-        guard let live = queryFrontmostWindowCgMatch(), live.pid == pid, live.windowId == windowId else { return }
+        guard let live = queryFrontmostWindowCgMatch() else { return }
+        guard canApplyAxAnchorCorrection(
+            sessionGen: sessionGen,
+            pid: pid,
+            windowId: windowId,
+            livePid: live.pid,
+            liveWindowId: live.windowId
+        ) else {
+            return
+        }
         let screens = NSScreen.screens
         guard screens.count > 1 else { return }
         let (newScale, newVf) = pickScreenMetrics(screens: screens, focusedFrame: axFrame)
@@ -435,7 +484,22 @@ final class HudPillController {
         }
     }
 
-    private func activeScreenMetrics() -> (scale: CGFloat, visibleFrame: NSRect) {
+    private func activeScreenMetrics(bypassAxCache: Bool = false) -> (scale: CGFloat, visibleFrame: NSRect) {
+        if headless {
+            anchorSessionGen &+= 1
+            if let winProv = debugHeadlessAnchorWindowProvider {
+                let win = winProv()
+                anchoredWindowPid = win.pid
+                anchoredWindowId = win.windowId
+            } else {
+                anchoredWindowPid = 0
+                anchoredWindowId = 0
+            }
+            if let provider = debugHeadlessScreenProvider {
+                return provider()
+            }
+            return (2.0, NSRect(x: 0.0, y: 0.0, width: 1440.0, height: 900.0))
+        }
         let screens = NSScreen.screens
         if screens.count <= 1 {
             anchoredWindowPid = 0
@@ -445,9 +509,10 @@ final class HudPillController {
         anchorSessionGen &+= 1
         let gen = anchorSessionGen
         // Never perform synchronous AXUIElement IPC on the main thread when positioning HUD.
-        // Use windowId-keyed background AX cache or fast CGWindowListCopyWindowInfo,
-        // and trigger a non-blocking background AX refresh that corrects this HUD in place if still on the same window.
-        let match = queryFrontmostWindowCgMatch()
+        // Use windowId-keyed background AX cache (bypassed on explicit terminal-failure re-anchor
+        // so first frame uses fresh CG window bounds) and trigger a non-blocking background AX refresh
+        // that corrects this HUD in place if still on the same window.
+        let match = queryFrontmostWindowCgMatch(useAxFrameCache: !bypassAxCache)
         let focusedFrame = match?.frame
         if let m = match, m.pid > 0, m.windowId > 0 {
             anchoredWindowPid = m.pid
@@ -462,9 +527,9 @@ final class HudPillController {
         return pickScreenMetrics(screens: screens, focusedFrame: focusedFrame)
     }
 
-    private func resolveAnchoredScreenMetrics(refresh: Bool) -> (scale: CGFloat, visibleFrame: NSRect) {
+    private func resolveAnchoredScreenMetrics(refresh: Bool, bypassAxCache: Bool = false) -> (scale: CGFloat, visibleFrame: NSRect) {
         if refresh || anchoredVisibleFrame.width <= 0.0 || (!isMainVisible && !isToastVisible) {
-            let (s, vf) = activeScreenMetrics()
+            let (s, vf) = activeScreenMetrics(bypassAxCache: bypassAxCache)
             anchoredScale = s
             anchoredVisibleFrame = vf
         }
@@ -903,6 +968,7 @@ final class HudPillController {
                 self.maxDurationSec = max(0, maxDurationSec)
                 self.warnRemainSec = (self.maxDurationSec > 0) ? (warnRemainSec > 0 ? warnRemainSec : recordingCountdownWarnSec(self.maxDurationSec)) : 0
                 if !isWaveRecording {
+                    _ = resolveAnchoredScreenMetrics(refresh: !isToastVisible)
                     isWaveRecording = true
                     recStartMs = monotonicMs()
                 }
@@ -910,6 +976,7 @@ final class HudPillController {
                 stopWaveTimer()
                 self.maxDurationSec = 0; self.warnRemainSec = 0
                 recBgCount = 0; lastBgCount = 0
+                _ = resolveAnchoredScreenMetrics(refresh: false)
             }
             isMainVisible = true
             return
@@ -981,16 +1048,19 @@ final class HudPillController {
         style: HudVisualStyle,
         customText: String,
         durationMs: Int,
-        position: String
+        position: String,
+        forceRefreshAnchor: Bool = false
     ) {
         toastHideWorkItem?.cancel(); toastHideWorkItem = nil
         let rawTxt = customText.isEmpty ? style.defaultText : customText
         let autoHideMs = (durationMs > 0) ? durationMs : style.autoHideMs
+        let shouldRefreshAnchor = forceRefreshAnchor || !(isMainVisible || isToastVisible)
         ensureToastSlot()
         toastUpdateCount += 1
         toastLastText = rawTxt
         toastLastAutoHideMs = autoHideMs
         if headless {
+            _ = resolveAnchoredScreenMetrics(refresh: shouldRefreshAnchor, bypassAxCache: forceRefreshAnchor)
             isToastVisible = true
             return
         }
@@ -1036,7 +1106,7 @@ final class HudPillController {
         toastLabel.isHidden = !hasBody
 
         let textSize = hasBody ? toastLabel.frame.size : NSSize(width: 0, height: 17)
-        let (scale, vf) = resolveAnchoredScreenMetrics(refresh: !(isMainVisible || isToastVisible))
+        let (scale, vf) = resolveAnchoredScreenMetrics(refresh: shouldRefreshAnchor, bypassAxCache: forceRefreshAnchor)
         let geom = computeStatusHudLayout(
             isToast: true,
             hasIcon: hasIcon,
@@ -1049,7 +1119,7 @@ final class HudPillController {
         let toastW = geom.pillW
         let toastH = geom.pillH
         let toastX = snapToPixel(vf.midX - toastW / 2.0, scale: scale)
-        let mainSlotH: CGFloat = isMainVisible ? max(36.0, currentMainPillH) : 36.0
+        let mainSlotH: CGFloat = (isMainVisible && !forceRefreshAnchor) ? max(36.0, currentMainPillH) : 36.0
         let toastY = computeHudToastY(visibleMinY: vf.minY, visibleMaxY: vf.maxY, mainH: mainSlotH, toastH: toastH, position: position)
         lastToastPosition = position
         currentToastSize = NSSize(width: toastW, height: toastH)
@@ -1133,11 +1203,13 @@ final class HudPillController {
                 preserveHoldPreview: preserveHoldPreview
             )
         } else {
+            let reanchorTerminalFailure = (clearMain == true) && isTerminalFailureToastState(st)
             updateToast(
                 style: style,
                 customText: customText,
                 durationMs: durationMs,
-                position: position
+                position: position,
+                forceRefreshAnchor: reanchorTerminalFailure
             )
             if clearMain == true {
                 hideMain()

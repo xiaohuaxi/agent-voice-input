@@ -678,6 +678,174 @@ private func runHudLayoutSelfCheck() throws -> Int {
     ctrl.setHoldCancelPreview(true)
     try assertLayout(!ctrl.debugMainVisible && !ctrl.debugToastVisible && !ctrl.debugHoldPreviewActive, "slot hide_all clears both")
 
+    // Verify dual-screen re-anchor ONLY on terminal failure toasts with clearMain=true,
+    // bypassing both main HUD and prior toast anchor inheritance while preserving concurrent anchor invariants.
+    let screen1 = NSRect(x: 0.0, y: 0.0, width: 1440.0, height: 900.0)
+    let screen2 = NSRect(x: 1440.0, y: 0.0, width: 2560.0, height: 1440.0)
+    var activeScreen: (scale: CGFloat, visibleFrame: NSRect) = (2.0, screen1)
+    let anchorCtrl = HudPillController(hotkeyLabel: "右 Ctrl", hotkeyLabelEn: "Right Ctrl", isPtt: false, headless: true)
+    anchorCtrl.debugHeadlessScreenProvider = { activeScreen }
+    defer { anchorCtrl.close() }
+
+    // 1) Start recording on screen1
+    anchorCtrl.update(state: "recording", customText: "", durationMs: 0, bgCount: 1)
+    try assertLayout(anchorCtrl.debugMainVisible && anchorCtrl.debugAnchoredVisibleFrame == screen1 && anchorCtrl.debugAnchoredScale == 2.0, "reanchor init recording on screen1")
+
+    // 2) Switch foreground to screen2 while recording continues -> concurrent failure (clearMain=false) MUST stay anchored on screen1
+    activeScreen = (1.0, screen2)
+    anchorCtrl.update(state: "error_retry", customText: "", durationMs: 0, layer: "toast", clearMain: false)
+    try assertLayout(
+        anchorCtrl.debugMainVisible
+            && anchorCtrl.debugToastVisible
+            && anchorCtrl.debugToastLastAutoHideMs == 5000
+            && anchorCtrl.debugAnchoredVisibleFrame == screen1
+            && anchorCtrl.debugAnchoredScale == 2.0,
+        "reanchor concurrent error_retry (clearMain=false) preserves screen1 anchor"
+    )
+
+    // 3) Non-failure toast (cancelled) with clearMain=true while main+toast are on screen1 MUST NOT re-anchor to screen2
+    anchorCtrl.update(state: "cancelled", customText: "", durationMs: 0, layer: "toast", clearMain: true)
+    try assertLayout(
+        !anchorCtrl.debugMainVisible
+            && anchorCtrl.debugToastVisible
+            && anchorCtrl.debugAnchoredVisibleFrame == screen1
+            && anchorCtrl.debugAnchoredScale == 2.0,
+        "reanchor non-failure cancelled (clearMain=true) keeps screen1 anchor"
+    )
+
+    // 4) Terminal failure (error_retry) with clearMain=true while BOTH main (recognizing) AND prior toast are on screen1
+    //    MUST bypass both anchor sources and re-anchor to screen2, hiding main and reusing single toast slot
+    activeScreen = (2.0, screen1)
+    anchorCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    anchorCtrl.update(state: "recognizing", customText: "", durationMs: 0, layer: "main")
+    anchorCtrl.update(state: "initial_silence", customText: "", durationMs: 0, layer: "toast", clearMain: false)
+    try assertLayout(anchorCtrl.debugMainVisible && anchorCtrl.debugToastVisible && anchorCtrl.debugAnchoredVisibleFrame == screen1, "reanchor setup main+toast on screen1")
+    activeScreen = (1.0, screen2)
+    anchorCtrl.update(state: "error_retry", customText: "", durationMs: 0, layer: "toast", clearMain: true)
+    try assertLayout(
+        !anchorCtrl.debugMainVisible
+            && anchorCtrl.debugToastVisible
+            && anchorCtrl.debugToastSlotCount == 1
+            && anchorCtrl.debugToastLastAutoHideMs == 5000
+            && anchorCtrl.debugAnchoredVisibleFrame == screen2
+            && anchorCtrl.debugAnchoredScale == 1.0,
+        "reanchor terminal error_retry (clearMain=true) bypasses main+toast anchor to screen2"
+    )
+
+    // 5) Terminal failure (partial_asr_copied) with clearMain=true when ONLY prior toast is visible on screen2
+    //    MUST bypass prior toast anchor and re-anchor to screen1
+    activeScreen = (2.0, screen1)
+    anchorCtrl.update(state: "partial_asr_copied", customText: "", durationMs: 0, layer: "toast", clearMain: true)
+    try assertLayout(
+        !anchorCtrl.debugMainVisible
+            && anchorCtrl.debugToastVisible
+            && anchorCtrl.debugToastSlotCount == 1
+            && anchorCtrl.debugToastLastAutoHideMs == 5000
+            && anchorCtrl.debugAnchoredVisibleFrame == screen1
+            && anchorCtrl.debugAnchoredScale == 2.0,
+        "reanchor terminal partial_asr_copied (clearMain=true) bypasses prior toast anchor to screen1"
+    )
+
+    // 6) Background AX anchor correction generation guard across terminal failure re-anchor + hideMain():
+    //    stale pre-reanchor gen MUST NOT overwrite screen2 anchor; current gen after hideMain() MUST still apply
+    //    while toast remains visible on the same window, and MUST stop applying after hideToast().
+    var activeWin: (pid: Int, windowId: Int) = (100, 10)
+    let axCtrl = HudPillController(hotkeyLabel: "右 Ctrl", hotkeyLabelEn: "Right Ctrl", isPtt: false, headless: true)
+    axCtrl.debugHeadlessScreenProvider = { activeScreen }
+    axCtrl.debugHeadlessAnchorWindowProvider = { activeWin }
+    defer { axCtrl.close() }
+
+    activeScreen = (2.0, screen1)
+    activeWin = (100, 10)
+    axCtrl.update(state: "recognizing", customText: "", durationMs: 0, layer: "main")
+    let staleGen = axCtrl.debugAnchorSessionGen
+    try assertLayout(axCtrl.debugMainVisible && axCtrl.debugAnchoredVisibleFrame == screen1, "ax-guard init recognizing on screen1")
+
+    activeScreen = (1.0, screen2)
+    activeWin = (200, 20)
+    axCtrl.update(state: "error_retry", customText: "", durationMs: 0, layer: "toast", clearMain: true)
+    let freshGen = axCtrl.debugAnchorSessionGen
+    try assertLayout(
+        !axCtrl.debugMainVisible
+            && axCtrl.debugToastVisible
+            && freshGen != staleGen
+            && axCtrl.debugAnchoredVisibleFrame == screen2,
+        "ax-guard terminal failure advanced gen and kept toast visible after hideMain"
+    )
+    // Stale AX callback from pre-reanchor session MUST be ignored
+    let staleApplied = axCtrl.debugApplyHeadlessAxAnchorCorrection(
+        sessionGen: staleGen,
+        pid: 100,
+        windowId: 10,
+        livePid: 100,
+        liveWindowId: 10,
+        correctedScale: 2.0,
+        correctedFrame: screen1
+    )
+    try assertLayout(!staleApplied && axCtrl.debugAnchoredVisibleFrame == screen2, "ax-guard rejects stale pre-reanchor generation")
+    // Current gen with drifted live window MUST be ignored
+    let driftedApplied = axCtrl.debugApplyHeadlessAxAnchorCorrection(
+        sessionGen: freshGen,
+        pid: 200,
+        windowId: 20,
+        livePid: 200,
+        liveWindowId: 99,
+        correctedScale: 2.0,
+        correctedFrame: screen1
+    )
+    try assertLayout(!driftedApplied && axCtrl.debugAnchoredVisibleFrame == screen2, "ax-guard rejects drifted live window")
+    // Current gen after hideMain() with matching live window MUST still refine toast anchor
+    let screen2Refined = NSRect(x: 1440.0, y: 24.0, width: 2560.0, height: 1416.0)
+    let freshApplied = axCtrl.debugApplyHeadlessAxAnchorCorrection(
+        sessionGen: freshGen,
+        pid: 200,
+        windowId: 20,
+        livePid: 200,
+        liveWindowId: 20,
+        correctedScale: 1.5,
+        correctedFrame: screen2Refined
+    )
+    try assertLayout(freshApplied && axCtrl.debugAnchoredVisibleFrame == screen2Refined && axCtrl.debugAnchoredScale == 1.5, "ax-guard applies current gen correction after hideMain while toast visible")
+    // Stale AX callback with SAME (pid, windowId) but expired generation MUST be ignored
+    activeScreen = (2.0, screen1)
+    activeWin = (200, 20)
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recognizing", customText: "", durationMs: 0, layer: "main")
+    let sameWinStaleGen = axCtrl.debugAnchorSessionGen
+    activeScreen = (1.0, screen2)
+    axCtrl.update(state: "error_retry", customText: "", durationMs: 0, layer: "toast", clearMain: true)
+    let sameWinFreshGen = axCtrl.debugAnchorSessionGen
+    try assertLayout(
+        !axCtrl.debugMainVisible
+            && axCtrl.debugToastVisible
+            && sameWinFreshGen != sameWinStaleGen
+            && axCtrl.debugAnchoredVisibleFrame == screen2,
+        "ax-guard same-window reanchor advanced gen"
+    )
+    let sameWinStaleApplied = axCtrl.debugApplyHeadlessAxAnchorCorrection(
+        sessionGen: sameWinStaleGen,
+        pid: 200,
+        windowId: 20,
+        livePid: 200,
+        liveWindowId: 20,
+        correctedScale: 2.0,
+        correctedFrame: screen1
+    )
+    try assertLayout(!sameWinStaleApplied && axCtrl.debugAnchoredVisibleFrame == screen2, "ax-guard rejects same-(pid,windowId) stale generation")
+
+    // After hideToast() hides last visible HUD, current gen MUST no longer apply
+    axCtrl.update(state: "hide_toast", customText: "", durationMs: 0)
+    let afterHideApplied = axCtrl.debugApplyHeadlessAxAnchorCorrection(
+        sessionGen: sameWinFreshGen,
+        pid: 200,
+        windowId: 20,
+        livePid: 200,
+        liveWindowId: 20,
+        correctedScale: 2.0,
+        correctedFrame: screen1
+    )
+    try assertLayout(!afterHideApplied && !axCtrl.debugToastVisible, "ax-guard rejects correction after hideToast")
+
     return cases
 }
 
@@ -1102,7 +1270,16 @@ func runSelfCheck() -> Int32 {
         try check(stCancelled.layer == "toast" && stCancelled.iconKind == "empty_ring" && stCancelled.autoHideMs == 1600 && stCancelled.defaultText == "○ 已取消", "style cancelled")
         try check(stNoMic.layer == "toast" && stNoMic.iconKind == "cross" && stNoMic.bg == stBusy.bg && stNoMic.border != stBusy.border, "style no_mic")
         try check(stPerm.layer == "toast" && stPerm.iconKind == "cross" && stPerm.autoHideMs == 3200, "style mic_permission")
-        try check(stPaste.layer == "toast" && stPaste.iconKind == "cross" && stPaste.border == stNoMic.border, "style paste_failed")
+        try check(stPaste.layer == "toast" && stPaste.iconKind == "cross" && stPaste.autoHideMs == 2600 && stPaste.border == stNoMic.border, "style paste_failed")
+        for retrySt in ["error_retry", "asr_empty_retry", "paste_failed_retry", "partial_asr", "partial_asr_copied"] {
+            let rs = resolveHudVisualStyle(state: retrySt, zh: true)
+            try check(rs.layer == "toast" && rs.autoHideMs == 5000 && isTerminalFailureToastState(retrySt), "style retryable failure \(retrySt) 5000ms")
+        }
+        for (nonRetrySt, expMs) in [("partial_asr_unsaved", 3200), ("partial_asr_copied_unsaved", 3200), ("asr_empty", 2600), ("paste_failed", 2600), ("error", 2600)] {
+            let nrs = resolveHudVisualStyle(state: nonRetrySt, zh: true)
+            try check(nrs.layer == "toast" && nrs.autoHideMs == expMs && isTerminalFailureToastState(nonRetrySt), "style non-retryable failure \(nonRetrySt) \(expMs)ms")
+        }
+        try check(!isTerminalFailureToastState("cancelled") && !isTerminalFailureToastState("copied") && !isTerminalFailureToastState("refiner_fallback") && !isTerminalFailureToastState("initial_silence"), "non-failure states excluded from terminal failure reanchor")
         try check(stRecog.layer == "main" && stRecog.iconKind == "recognizing", "style recognizing")
         try check(stCopiedMain.layer == "main" && stCopiedMain.iconKind == "done" && stCopiedMain.autoHideMs == 5000 && stCopiedMain.bg != stBusy.bg, "style copied main")
         try check(

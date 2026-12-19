@@ -904,6 +904,20 @@ public static partial class VoiceWinShim {
         return s == "recording" || s == "recognizing" || s == "processing" || s == "refining";
     }
 
+    public static bool IsTerminalFailureToastState(string st) {
+        string s = (st ?? "").Trim().ToLowerInvariant();
+        return s == "error_retry"
+            || s == "error"
+            || s == "asr_empty_retry"
+            || s == "asr_empty"
+            || s == "paste_failed_retry"
+            || s == "paste_failed"
+            || s == "partial_asr"
+            || s == "partial_asr_unsaved"
+            || s == "partial_asr_copied"
+            || s == "partial_asr_copied_unsaved";
+    }
+
     public static string FormatHoldCancelHint(bool zh) {
         return zh ? "\u7EE7\u7EED\u6309\u4F4F\u53D6\u6D88\u2026" : "keep holding to cancel\u2026";
     }
@@ -968,13 +982,13 @@ public static partial class VoiceWinShim {
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 2400; iconKind = "warning";
         } else if (st == "partial_asr") {
             txt = zh ? "! \u90E8\u5206\u8BED\u97F3\u672A\u8BC6\u522B\uFF0C\u53EF\u91CD\u8BD5" : "! Partial speech missed, retry available";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 3200; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 5000; iconKind = "warning";
         } else if (st == "partial_asr_unsaved") {
             txt = zh ? "! \u90E8\u5206\u8BED\u97F3\u672A\u8BC6\u522B" : "! Partial speech missed";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 3200; iconKind = "warning";
         } else if (st == "partial_asr_copied") {
             txt = zh ? "! \u5DF2\u590D\u5236\uFF0C\u90E8\u5206\u672A\u8BC6\u522B\u53EF\u91CD\u8BD5" : "! Copied; partial missed, can retry";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 3200; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 5000; iconKind = "warning";
         } else if (st == "partial_asr_copied_unsaved") {
             txt = zh ? "! \u5DF2\u590D\u5236\uFF0C\u90E8\u5206\u8BED\u97F3\u672A\u8BC6\u522B" : "! Copied; partial speech missed";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 3200; iconKind = "warning";
@@ -983,16 +997,16 @@ public static partial class VoiceWinShim {
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 4000; iconKind = "warning";
         } else if (st == "asr_empty_retry") {
             txt = zh ? "! \u8BC6\u522B\u4E3A\u7A7A\uFF0C\u5DF2\u5B58\u5F55\u97F3\u53EF\u91CD\u8BD5" : "! Empty transcript, audio saved for retry";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 3200; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 5000; iconKind = "warning";
         } else if (st == "asr_empty") {
             txt = zh ? "\u2715 \u8BC6\u522B\u4E3A\u7A7A" : "\u2715 Empty transcript";
             bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 2600; iconKind = "cross";
         } else if (st == "paste_failed_retry") {
             txt = zh ? "\u2715 \u586B\u5165\u5931\u8D25\uFF0C\u5DF2\u5B58\u5F55\u97F3\u53EF\u91CD\u8BD5" : "\u2715 Insert failed, audio saved for retry";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 3200; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 5000; iconKind = "cross";
         } else if (st == "error_retry") {
             txt = zh ? "\u2715 \u8BC6\u522B\u5931\u8D25\uFF0C\u5DF2\u5B58\u5F55\u97F3\u53EF\u91CD\u8BD5" : "\u2715 Transcription failed, audio saved for retry";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 3200; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 5000; iconKind = "cross";
         } else if (st == "no_mic") {
             txt = zh ? "\u2715 \u65E0\u53EF\u7528\u9EA6\u514B\u98CE" : "\u2715 No microphone found";
             bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 2200; iconKind = "cross";
@@ -1117,10 +1131,11 @@ public static partial class VoiceWinShim {
             } else {
                 Rectangle? anchorWa = null;
                 int anchorDpi = 0;
-                if (_hud != null && !_hud.IsDisposed && _hud.IsShown && _hud.AnchoredWorkArea.Width > 0) {
+                bool reanchorTerminalFailure = (clearMain == true) && IsTerminalFailureToastState(st);
+                if (!reanchorTerminalFailure && _hud != null && !_hud.IsDisposed && _hud.IsShown && _hud.AnchoredWorkArea.Width > 0) {
                     anchorWa = _hud.AnchoredWorkArea;
                     anchorDpi = _hud.AnchoredDpi;
-                } else if (_toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown && _toastHud.AnchoredWorkArea.Width > 0) {
+                } else if (!reanchorTerminalFailure && _toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown && _toastHud.AnchoredWorkArea.Width > 0) {
                     anchorWa = _toastHud.AnchoredWorkArea;
                     anchorDpi = _toastHud.AnchoredDpi;
                 } else if (headless && _headlessDefaultWa.Width > 0 && _headlessDefaultWa.Height > 0) {
