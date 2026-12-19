@@ -1624,6 +1624,8 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
         self.assertEqual(format_copied_hud_text("hotkey_held", "en"), "✓ Copied (modifier held)")
         self.assertEqual(format_copied_hud_text("send_input_failed", "zh"), "✓ 已复制(无法自动粘贴)")
         self.assertEqual(format_copied_hud_text("send_input_failed", "en"), "✓ Copied (manual paste needed)")
+        self.assertEqual(format_copied_hud_text("send_input_partial", "zh"), "✓ 已复制(无法自动粘贴)")
+        self.assertEqual(format_copied_hud_text("send_input_partial", "en"), "✓ Copied (manual paste needed)")
         self.assertEqual(format_copied_hud_text("focus_changed", "zh"), "✓ 已复制(窗口已切换)")
         self.assertEqual(format_copied_hud_text("focus_changed", "en"), "✓ Copied (window switched)")
 
@@ -1658,6 +1660,8 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
             ("key_held", "zh", "✓ 已复制(检测到按键按住)"),
             ("hotkey_held", "en", "✓ Copied (modifier held)"),
             ("send_input_failed", "en", "✓ Copied (manual paste needed)"),
+            ("send_input_partial", "zh", "✓ 已复制(无法自动粘贴)"),
+            ("send_input_partial", "en", "✓ Copied (manual paste needed)"),
             ("focus_changed", "en", None),
         ):
             with tempfile.TemporaryDirectory() as td:

@@ -595,8 +595,22 @@ public static partial class VoiceWinShim {
         return ins;
     }
 
-    public static bool SendPasteChord(string chord) {
+    public static string ClassifySendInputResult(uint sent, uint expected) {
+        if (expected > 0u && sent == expected) return "ok";
+        if (sent > 0u && sent < expected) return "send_input_partial";
+        return "send_input_failed";
+    }
+
+    public static bool SendPasteChord(string chord, out uint sentCount, out uint expectedCount, out int win32Error) {
         INPUT[] ins = BuildPasteChordInputs(chord);
-        return SendInput((uint)ins.Length, ins, Marshal.SizeOf(typeof(INPUT))) == (uint)ins.Length;
+        expectedCount = (uint)ins.Length;
+        sentCount = SendInput(expectedCount, ins, Marshal.SizeOf(typeof(INPUT)));
+        win32Error = (sentCount == expectedCount) ? 0 : Marshal.GetLastWin32Error();
+        return sentCount == expectedCount;
+    }
+
+    public static bool SendPasteChord(string chord) {
+        uint s, n; int e;
+        return SendPasteChord(chord, out s, out n, out e);
     }
 }

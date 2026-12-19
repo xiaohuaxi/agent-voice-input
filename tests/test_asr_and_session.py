@@ -1196,6 +1196,62 @@ class AsrProvidersTests(unittest.TestCase):
         self.assertEqual(res_cancel.latency_ms, 1200)
         self.assertEqual(len(captured), 0)
 
+        # 6. All three MP3 pre-compression call sites forward env, min(15.0, eff_timeout),
+        #    cancel_token, and is_cancelled, and short-circuit before Base64/HTTP on cancel.
+        from agent_voice_input.cancel import CancelToken
+
+        big_wav = pack_pcm16_mono_wav([500] * 64000)  # > 96_000 bytes so single-hop triggers MP3
+        custom_env_all = {
+            "OPENROUTER_API_KEY": "sk-or-v1-mp3-pass",
+            "GEMINI_API_KEY": "AIza-mp3-pass",
+            "PATH": "/custom/mp3/bin",
+        }
+
+        def _noop_transport(req: HttpRequest) -> HttpResponse:
+            captured.append(req)
+            return HttpResponse(status=200, headers={}, body=b"{}")
+
+        for provider_name, cfg_api, cfg_model, cfg_timeout, exp_enc_timeout in (
+            ("openrouter", "audio-transcriptions", "openai/gpt-4o-mini-transcribe", 4.5, 4.5),
+            ("openrouter", "chat-completions", "google/gemini-2.5-flash", 60.0, 15.0),
+            ("gemini", "auto", "gemini-2.5-flash", 3.0, 3.0),
+        ):
+            with self.subTest(provider=provider_name, api=cfg_api):
+                captured.clear()
+                seen_kwargs: list[dict[str, object]] = []
+                tok = CancelToken()
+
+                def _cancel_in_encode(_wav: bytes, **kw: object) -> bytes:
+                    seen_kwargs.append(dict(kw))
+                    tok.cancel("user_cancel")
+                    return fake_mp3
+
+                cfg_p = Config()
+                cfg_p.asr.provider = provider_name
+                cfg_p.asr.api = cfg_api
+                cfg_p.asr.model = cfg_model
+                cfg_p.asr.timeout_sec = cfg_timeout
+                with mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    side_effect=_cancel_in_encode,
+                ), mock.patch("agent_voice_input.asr_providers.base64.b64encode") as b64_mock:
+                    prov_p = create_asr_provider(
+                        cfg_p,
+                        resolve_credentials(cfg_p, custom_env_all),
+                        env=custom_env_all,
+                        transport=_noop_transport,
+                        sleep_fn=lambda _: None,
+                    )
+                    res_p = prov_p.transcribe(big_wav, context=ctx, cancel_token=tok)
+                self.assertEqual(res_p.text, "")
+                self.assertEqual(len(captured), 0)
+                b64_mock.assert_not_called()
+                self.assertEqual(len(seen_kwargs), 1)
+                self.assertEqual(seen_kwargs[0]["env"], custom_env_all)
+                self.assertAlmostEqual(float(seen_kwargs[0]["timeout_sec"]), exp_enc_timeout, places=3)  # type: ignore[arg-type]
+                self.assertIs(seen_kwargs[0]["cancel_token"], tok)
+                self.assertTrue(callable(seen_kwargs[0]["is_cancelled"]))
+
     def test_chat_audio_asr_provider_anti_hijacking_sandwich_and_effort_matrix(self) -> None:
         captured: list[HttpRequest] = []
 

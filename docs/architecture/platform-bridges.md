@@ -98,7 +98,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 
 | C# File | Role |
 | --- | --- |
-| `NativeBridge.cs` | `WH_KEYBOARD_LL` hook, `GetForegroundWindow`/`GetWindowText`, `SendInput` paste chords (`resolve_windows_paste_chord`), `PowerBroadcastWindow`. |
+| `NativeBridge.cs` | `WH_KEYBOARD_LL` hook, `GetForegroundWindow`/`GetWindowText`, `SendInput` paste chords (`resolve_windows_paste_chord`, `SendPasteChord` capturing immediate `Marshal.GetLastWin32Error()` and `ClassifySendInputResult` distinguishing `send_input_partial` `0 < sent < n` from `send_input_failed` `sent == 0` with `send_input_sent`/`send_input_expected`/`send_input_err` reply fields), `PowerBroadcastWindow`. |
 | `HotkeyEngine.cs` | Windows tap-toggle / PTT / hold-cancel FSM and paste-blocking key state checks. |
 | `WasapiRecorder.cs` | WASAPI 16 kHz capture, automatic device recovery, initial-silence detector, `rec_gen` gating. |
 | `ClipboardGuard.cs` | Hung-owner guard (`IsHungAppWindow`), `<= 10 MiB` snapshot, transient markers (`AgentVoiceInputTransient`, `CanIncludeInClipboardHistory=0`, `CanUploadToCloudClipboard=0`), pre-`EmptyWhenOpen()` deadline and owned-transient persistent-downgrade gating, post-`EmptyWhenOpen()` timer stop with same-lock snapshot recovery on transient or persistent set failure, lock-free pre-paste ownership check (`IsCurrentTransientClipOwned()`), and `1200ms` restore (<=3 retries at `60ms`) explicitly armed via `ArmPendingClipRestore()` only after `SendPasteChord` succeeds (or flushed immediately on post-write `paste_deadline_exceeded`), gated on `GetClipboardSequenceNumber()` + token match. |

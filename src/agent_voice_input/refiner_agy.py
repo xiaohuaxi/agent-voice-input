@@ -119,7 +119,9 @@ _AGY_ENV_PREFIXES: tuple[str, ...] = (
     "XDG_",
     "LC_",
 )
-_AGY_INTERNAL_TOOLS: frozenset[str] = frozenset({"manage_task", "finish"})
+# Verified 2026-12-19 on agy 1.6.1 (Antigravity ACP Server, avi-refiner tools: []):
+# zero tool_call/tool_call_update events emitted across agent/general/inline-hotword/legacy/multi-model turns.
+_AGY_INTERNAL_TOOLS: frozenset[str] = frozenset()
 _AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "extra", "max")
 _AGY_FILTER_NOTICE = "This request was blocked by Gemini's filters"
 _AGY_REFUSAL_STOPS: frozenset[str] = frozenset({"refusal", "safety", "content_filter"})
@@ -1147,7 +1149,6 @@ class AgyRefiner(BaseRefiner):
         text_chunks: list[str] = []
         thought_chunks = 0
         thought_chars = 0
-        tools_by_id: dict[str, dict[str, Any]] = {}
         denied_calls: list[bool] = []
 
         def _check_tools_and_denial() -> None:
@@ -1155,12 +1156,6 @@ class AgyRefiner(BaseRefiner):
                 raise _AgyRpcError(
                     "agy ACP permission denied",
                     source="denied",
-                )
-            bad = [c for c in tools_by_id.values() if c.get("name") and c.get("name") not in _AGY_INTERNAL_TOOLS]
-            if bad:
-                raise _AgyRpcError(
-                    "agy ACP blocked tool call",
-                    source="tool",
                 )
 
         def _send_rpc(
@@ -1264,13 +1259,12 @@ class AgyRefiner(BaseRefiner):
                     elif isinstance(content, str):
                         thought_chars += len(content)
                 elif st in ("tool_call", "tool_call_update"):
-                    tc_id = str(upd.get("toolCallId") or f"anon_{len(tools_by_id)}")
-                    entry = tools_by_id.setdefault(tc_id, {"name": None})
-                    if upd.get("name") or upd.get("title"):
-                        entry["name"] = upd.get("name") or entry["name"] or upd.get("title")
-                    if entry["name"] and entry["name"] not in _AGY_INTERNAL_TOOLS:
-                        emergency_kill = True
-                        _check_tools_and_denial()
+                    emergency_kill = True
+                    _check_tools_and_denial()
+                    raise _AgyRpcError(
+                        "agy ACP blocked tool call",
+                        source="tool",
+                    )
 
         def _rpc_call(
             method: str,

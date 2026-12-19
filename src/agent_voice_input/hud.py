@@ -307,7 +307,7 @@ def format_copied_hud_text(reason: str = "", lang: str = "en") -> str:
             if zh
             else "✓ Copied — press Ctrl+Shift+V / Ctrl+V to paste"
         )
-    if "send_input_failed" in low:
+    if "send_input_failed" in low or "send_input_partial" in low:
         return "✓ 已复制(无法自动粘贴)" if zh else "✓ Copied (manual paste needed)"
     pair = _STATIC_HUD_COPY["copied"]
     return pair[0] if zh else pair[1]

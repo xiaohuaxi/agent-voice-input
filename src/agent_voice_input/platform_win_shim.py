@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -51,6 +52,7 @@ from .session_model import normalize_explicit_windows_shell_title, parse_window_
 
 SHIM_SCRIPT = Path(__file__).resolve().with_name("win_shim.ps1")
 WIN_SHIM_DIR = Path(__file__).resolve().with_name("win_shim")
+logger = logging.getLogger(__name__)
 WIN_SHIM_COLD_TIMEOUT_SEC: float = 180.0
 WIN_SLOW_START_NOTICE_SEC: float = 2.0
 WIN_FG_PROBE_BUDGET_SEC: float = 3.0
@@ -1431,6 +1433,20 @@ class WinShimPlatformBase(JsonlShimMixin):
         clip_ok = bool(res.get("clipboard"))
         reason = str(res.get("reason") or ("ok" if pasted else ("clipboard_only" if clip_ok else "clipboard_failed")))
         fg_proc = str(res.get("fg_process") or "")
+        if not pasted and (
+            reason in ("send_input_failed", "send_input_partial")
+            or "send_input_sent" in res
+            or "send_input_expected" in res
+        ):
+            logger.warning(
+                "win_shim SendInput incomplete: reason=%s chord=%s sent=%s/%s win32_err=%s fg=%s",
+                redact_secrets(reason, self.env, cfg=self.cfg),
+                paste_chord,
+                res.get("send_input_sent"),
+                res.get("send_input_expected"),
+                res.get("send_input_err"),
+                redact_secrets(fg_proc, self.env, cfg=self.cfg),
+            )
         used_clip_paste = bool(pasted and clip_ok)
         if used_clip_paste:
             self._last_clipboard_paste_mono = time.monotonic()

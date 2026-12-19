@@ -549,7 +549,22 @@ class GeminiAudioProvider(BaseAsrProvider):
         personal_table = _resolve_single_hop_snapshot(context, env=self.env)
         ctx = _coerce_context(context, env=self.env, personal_table=personal_table)
         manual_entries = order_stage2_entries(personal_table.entries) if personal_table is not None else []
-        audio_bytes, audio_fmt = _prepare_single_hop_audio(wav_bytes)
+        eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
+        audio_bytes, audio_fmt = _prepare_single_hop_audio(
+            wav_bytes,
+            timeout_sec=min(15.0, eff_timeout),
+            env=self.env,
+            is_cancelled=eff_cancelled,
+            cancel_token=cancel_token,
+        )
+        if eff_cancelled is not None and eff_cancelled():
+            return AsrResult(
+                text="",
+                provider=self.provider_name,
+                model=model,
+                latency_ms=max(0, int(round((self.clock_fn() - t0) * 1000))),
+                is_single_hop_refined=True,
+            )
         b64_audio = base64.b64encode(audio_bytes).decode("ascii")
         mime_type = f"audio/{audio_fmt}"
 
@@ -625,7 +640,6 @@ class GeminiAudioProvider(BaseAsrProvider):
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         pacer_key = make_rate_pacer_key(self.provider_name, url, cred.value)
 
-        eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
         deadline = self.clock_fn() + eff_timeout
         usage_box: list[_TokenUsageTuple] = [_EMPTY_USAGE]
         audio_tok_box: list[int | None] = [None]
@@ -882,11 +896,26 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             headers["Authorization"] = f"Bearer {api_key}"
 
         t0 = self.clock_fn()
+        eff_timeout = float(self.cfg.asr.timeout_sec)
         if self.provider_name == "openrouter":
             # OpenRouter /api/v1/audio/transcriptions accepts JSON input_audio (raw Base64 mp3/wav),
             # ignores Whisper 'prompt', and supports 'keyterms' on verified upstream STT models.
             # Pre-compress to 64 kbps mono MP3 when ffmpeg is available; gracefully fall back to WAV.
-            audio_bytes, audio_fmt = _prepare_openrouter_stt_audio(wav_bytes)
+            audio_bytes, audio_fmt = _prepare_openrouter_stt_audio(
+                wav_bytes,
+                timeout_sec=min(15.0, max(0.005, eff_timeout)),
+                env=self.env,
+                is_cancelled=eff_cancelled,
+                cancel_token=cancel_token,
+            )
+            if eff_cancelled is not None and eff_cancelled():
+                return AsrResult(
+                    text="",
+                    provider=self.provider_name,
+                    model=model,
+                    latency_ms=max(0, int(round((self.clock_fn() - t0) * 1000))),
+                    is_single_hop_refined=False,
+                )
             b64_audio = base64.b64encode(audio_bytes).decode("ascii")
             json_payload: dict[str, Any] = {
                 "model": model,
@@ -936,7 +965,6 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             )
             headers["Content-Type"] = content_type
 
-        eff_timeout = float(self.cfg.asr.timeout_sec)
         deadline = self.clock_fn() + eff_timeout
 
         def _attempt(rem: float) -> str:
@@ -1320,7 +1348,22 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
         personal_table = _resolve_single_hop_snapshot(context, env=self.env)
         ctx = _coerce_context(context, env=self.env, personal_table=personal_table)
         manual_entries = order_stage2_entries(personal_table.entries) if personal_table is not None else []
-        audio_bytes, audio_fmt = _prepare_single_hop_audio(wav_bytes)
+        eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
+        audio_bytes, audio_fmt = _prepare_single_hop_audio(
+            wav_bytes,
+            timeout_sec=min(15.0, eff_timeout),
+            env=self.env,
+            is_cancelled=eff_cancelled,
+            cancel_token=cancel_token,
+        )
+        if eff_cancelled is not None and eff_cancelled():
+            return AsrResult(
+                text="",
+                provider=self.provider_name,
+                model=model,
+                latency_ms=max(0, int(round((self.clock_fn() - t0) * 1000))),
+                is_single_hop_refined=True,
+            )
         b64_audio = base64.b64encode(audio_bytes).decode("ascii")
         audio_obj = (
             {"data": f"data:audio/{audio_fmt};base64,{b64_audio}", "format": audio_fmt}
@@ -1430,7 +1473,6 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             headers["Authorization"] = f"Bearer {api_key}"
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-        eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
         deadline = self.clock_fn() + eff_timeout
         usage_box: list[_TokenUsageTuple] = [_EMPTY_USAGE]
         audio_tok_box: list[int | None] = [None]

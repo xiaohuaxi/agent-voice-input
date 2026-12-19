@@ -5,6 +5,7 @@ Pure Python 3.10+ standard library implementation (zero third-party dependencies
 from __future__ import annotations
 
 import array
+import contextlib
 from dataclasses import dataclass
 import datetime
 import io
@@ -20,12 +21,13 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 import wave
 
 from . import __version__
 from . import _os_compat
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
+from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
 from .config import (
     UTTERANCE_ID_RE,
     AudioConfig,
@@ -521,13 +523,21 @@ def encode_wav_to_mp3_bytes(
     *,
     ffmpeg_bin: str = "/usr/bin/ffmpeg",
     timeout_sec: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> bytes | None:
-    """Compress PCM WAV bytes in-memory to 16 kHz mono 64 kbps MP3; returns None on failure or non-shrink."""
-    if not wav_bytes:
+    """Compress PCM WAV bytes in-memory to 16 kHz mono 64 kbps MP3; returns None on failure, cancel, or non-shrink."""
+    eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+    if (
+        not wav_bytes
+        or timeout_sec <= 0
+        or (eff_cancelled is not None and eff_cancelled())
+    ):
         return None
     try:
-        exe = resolve_ffmpeg_bin(ffmpeg_bin)
-        proc = subprocess.run(
+        exe = resolve_ffmpeg_bin(ffmpeg_bin, env=env)
+        tree = _os_compat.spawn_process_tree(
             [
                 exe,
                 "-nostdin",
@@ -551,17 +561,141 @@ def encode_wav_to_mp3_bytes(
                 "mp3",
                 "pipe:1",
             ],
-            input=wav_bytes,
+            popen_fn=subprocess.Popen,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout_sec,
-            check=False,
-            **_os_compat.hidden_subprocess_kwargs(),
         )
     except Exception:
         return None
-    out = proc.stdout or b""
-    if proc.returncode != 0 or not out or len(out) >= len(wav_bytes):
+
+    proc = tree.proc
+    stdin_pipe = proc.stdin
+    stdout_pipe = proc.stdout
+    proc_lock = threading.Lock()
+    done = False
+    aborted_evt = threading.Event()
+    wake_evt = threading.Event()
+    chunks: list[bytes] = []
+    stdin_ok = False
+    stdout_eof = False
+    stdout_err = False
+    started_threads: list[threading.Thread] = []
+    t_in: threading.Thread | None = None
+    t_out: threading.Thread | None = None
+
+    def _abort_tree() -> None:
+        aborted_evt.set()
+        wake_evt.set()
+        with proc_lock:
+            if done:
+                return
+            tree.terminate(hard=True)
+
+    def _feed_stdin() -> None:
+        nonlocal stdin_ok
+        if stdin_pipe is None:  # pragma: no cover - PIPE always attached by Popen
+            return
+        wrote_all = False
+        try:
+            view = memoryview(wav_bytes)
+            for off in range(0, len(view), 65536):
+                if aborted_evt.is_set():
+                    break
+                stdin_pipe.write(view[off : off + 65536])
+            else:
+                if not aborted_evt.is_set():
+                    stdin_pipe.flush()
+                    wrote_all = True
+        except (OSError, ValueError):
+            pass
+        finally:
+            close_ok = False
+            try:
+                stdin_pipe.close()
+                close_ok = True
+            except (OSError, ValueError):
+                pass
+            if wrote_all and close_ok and not aborted_evt.is_set():
+                stdin_ok = True
+            wake_evt.set()
+
+    def _drain_stdout() -> None:
+        nonlocal stdout_eof, stdout_err
+        if stdout_pipe is None:  # pragma: no cover - PIPE always attached by Popen
+            return
+        try:
+            while True:
+                buf = stdout_pipe.read(65536)
+                if not buf:
+                    stdout_eof = True
+                    break
+                chunks.append(buf)
+        except (OSError, ValueError):
+            stdout_err = True
+        finally:
+            try:
+                stdout_pipe.close()
+            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
+                pass
+            wake_evt.set()
+
+    cancel_ctx = (
+        cancel_token.on_cancel(_abort_tree)
+        if cancel_token is not None
+        else contextlib.nullcontext()
+    )
+    try:
+        t_in = threading.Thread(target=_feed_stdin, name="avi-mp3-stdin", daemon=True)
+        t_in.start()
+        started_threads.append(t_in)
+        t_out = threading.Thread(target=_drain_stdout, name="avi-mp3-stdout", daemon=True)
+        t_out.start()
+        started_threads.append(t_out)
+
+        deadline = time.monotonic() + float(timeout_sec)
+        with cancel_ctx:
+            while True:
+                wake_evt.clear()
+                if aborted_evt.is_set() or (eff_cancelled is not None and eff_cancelled()):
+                    _abort_tree()
+                    break
+                if not t_in.is_alive() and not t_out.is_alive():
+                    with proc_lock:
+                        if proc.poll() is not None:
+                            done = True
+                            break
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    _abort_tree()
+                    break
+                wake_evt.wait(timeout=min(0.05, rem))
+    except Exception:
+        _abort_tree()
+    finally:
+        with proc_lock:
+            if not done:
+                aborted_evt.set()
+                tree.terminate(hard=True)
+                done = True
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child timeout
+            pass
+        for th in started_threads:
+            th.join(timeout=1.0)
+        for pipe, th in ((stdin_pipe, t_in), (stdout_pipe, t_out)):
+            if pipe is not None and (th is None or th not in started_threads or not th.is_alive()):
+                try:
+                    pipe.close()
+                except (OSError, ValueError):  # pragma: no cover - already closed
+                    pass
+        tree.close()
+
+    if aborted_evt.is_set() or not stdin_ok or stdout_err or not stdout_eof or proc.returncode != 0:
+        return None
+    out = b"".join(chunks)
+    if not out or len(out) >= len(wav_bytes):
         return None
     return out
 

@@ -559,16 +559,18 @@ try {
                                         [VoiceWinShim]::CancelPendingClipRestore()
                                         Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $false; reason = "clipboard_changed"; fg_process = $p2 }
                                     } else {
-                                        $sent = [VoiceWinShim]::SendPasteChord($pasteChord)
+                                        $sentCount = [uint32]0; $expectedCount = [uint32]0; $sendErr = 0
+                                        $sent = [VoiceWinShim]::SendPasteChord($pasteChord, [ref]$sentCount, [ref]$expectedCount, [ref]$sendErr)
                                         if ($sent) {
                                             [VoiceWinShim]::ArmPendingClipRestore()
                                             Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $true; clipboard = $true; reason = "ok"; fg_process = $p2 }
                                         } else {
+                                            $sendReason = [VoiceWinShim]::ClassifySendInputResult($sentCount, $expectedCount)
                                             $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
                                             $clipOk = [bool]$clipRes.ok
                                             if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }
                                             if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                                            Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "send_input_failed" } else { [string]$clipRes.reason }); fg_process = $p2 }
+                                            Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { $sendReason } else { [string]$clipRes.reason }); send_input_sent = [int]$sentCount; send_input_expected = [int]$expectedCount; send_input_err = [int]$sendErr; fg_process = $p2 }
                                         }
                                     }
                                 }

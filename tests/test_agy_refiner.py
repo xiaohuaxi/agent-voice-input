@@ -377,12 +377,39 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 }})
                 time.sleep(5.0)
                 continue
-            if scenario == "internal_tool_ok":
+            if scenario == "forbidden_tool_manage_task":
                 _send({{
                     "jsonrpc": "2.0",
                     "method": "session/update",
-                    "params": {{"update": {{"sessionUpdate": "tool_call", "toolCallId": "tc_ok", "name": "finish"}}}},
+                    "params": {{"update": {{"sessionUpdate": "tool_call", "toolCallId": "tc_mt", "name": "manage_task"}}}},
                 }})
+                time.sleep(5.0)
+                continue
+            if scenario == "forbidden_tool_finish":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{"update": {{"sessionUpdate": "tool_call", "toolCallId": "tc_fin", "name": "finish"}}}},
+                }})
+                time.sleep(5.0)
+                continue
+            if scenario == "forbidden_tool_anonymous":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{"update": {{"sessionUpdate": "tool_call", "toolCallId": "tc_anon"}}}},
+                }})
+                time.sleep(5.0)
+                continue
+            if scenario == "forbidden_tool_non_str_name":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{"update": {{"sessionUpdate": "tool_call_update", "toolCallId": "tc_ns", "name": 123, "title": "   "}}}},
+                }})
+                time.sleep(5.0)
+                continue
+            if scenario == "unsupported_rpc_only":
                 _send({{
                     "jsonrpc": "2.0",
                     "id": 9003,
@@ -1024,9 +1051,16 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             finally:
                 ref.close()
 
-        # 3. Forbidden tool_call (both name+title and title-only) -> immediate kill + tool fallback without leaking title/name
-        for scen in ("forbidden_tool", "forbidden_tool_title"):
-            with tempfile.TemporaryDirectory() as td:
+        # 3. Any tool_call/tool_call_update (regular, title-only, manage_task, finish, anonymous/non-str) -> immediate fail-closed
+        for scen in (
+            "forbidden_tool",
+            "forbidden_tool_title",
+            "forbidden_tool_manage_task",
+            "forbidden_tool_finish",
+            "forbidden_tool_anonymous",
+            "forbidden_tool_non_str_name",
+        ):
+            with self.subTest(tool_scenario=scen), tempfile.TemporaryDirectory() as td:
                 rt_dir, _, env = self._setup_fake_env(td, scenario=scen)
                 ref = AgyRefiner(Config(refiner=RefinerConfig(provider="agy", max_retries=2)), env=env, runtime_dir=rt_dir)
                 t0 = time.monotonic()
@@ -1037,13 +1071,15 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     self.assertIn("agy ACP blocked tool call", res.warning)
                     self.assertNotIn("查找合成口述片段", res.warning)
                     self.assertNotIn("read_file", res.warning)
+                    self.assertNotIn("manage_task", res.warning)
+                    self.assertNotIn("finish", res.warning)
                     self.assertLess(time.monotonic() - t0, 3.0)
                 finally:
                     ref.close()
 
-        # 4. Internal tool (finish) allowed & unsupported server RPC gets -32601
+        # 4. Unsupported server RPC (without any tool call) gets -32601 and refinement still succeeds
         with tempfile.TemporaryDirectory() as td:
-            rt_dir, log_file, env = self._setup_fake_env(td, scenario="internal_tool_ok")
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="unsupported_rpc_only")
             ref = AgyRefiner(Config(refiner=RefinerConfig(provider="agy")), env=env, runtime_dir=rt_dir)
             try:
                 res = ref.refine("internal ok")

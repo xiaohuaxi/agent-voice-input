@@ -48,6 +48,7 @@ from agent_voice_input.refiner_codex_cli import (  # noqa: E402
     _CODEX_CLI_STATES,
     _CODEX_DISABLED_FEATURES,
     _CODEX_REQUIRED_CONFIG_OVERRIDES,
+    _CODEX_SAFE_TOKEN_RE,
     _PREWARM_COOLDOWN_SEC,
     CodexCliRefiner,
     CodexRuntimeStatus,
@@ -55,8 +56,10 @@ from agent_voice_input.refiner_codex_cli import (  # noqa: E402
     _codex_build_app_server_cmd,
     _codex_child_env,
     _codex_extract_unknown_config_fields,
+    _codex_find_disallowed_tool_item,
     _codex_parse_account,
     _codex_parse_model_catalog,
+    _codex_scope_status,
     _codex_select_final_text,
     _codex_select_model_and_effort,
     _codex_unwrap_rpc,
@@ -382,6 +385,53 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                     }},
                 }})
                 active_turn["waiting"] = False
+            elif active_turn["waiting"] and cfg.get("turn_behavior") == "slow_interrupt_malformed_item":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {{"threadId": active_turn["tid"], "turnId": active_turn["turn_id"], "item": "raw-malformed"}},
+                }})
+                # Immediately follow with a valid interrupted turn/completed so the test fails if
+                # malformed-item interception were missing (worker would otherwise be kept alive).
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": active_turn["tid"],
+                        "turn": {{"id": active_turn["turn_id"], "status": "interrupted", "items": []}},
+                    }},
+                }})
+                active_turn["waiting"] = False
+            elif active_turn["waiting"] and cfg.get("turn_behavior") == "slow_interrupt_invalid_scope_tool":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {{"threadId": ["t"], "turnId": 7, "item": {{"id": "it1", "type": "commandExecution"}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": active_turn["tid"],
+                        "turn": {{"id": active_turn["turn_id"], "status": "interrupted", "items": []}},
+                    }},
+                }})
+                active_turn["waiting"] = False
+            elif active_turn["waiting"] and cfg.get("turn_behavior") == "slow_interrupt_other_thread_malformed":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {{"threadId": "thr-other", "turnId": "turn-other", "item": "raw-malformed"}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": active_turn["tid"],
+                        "turn": {{"id": active_turn["turn_id"], "status": "interrupted", "items": []}},
+                    }},
+                }})
+                active_turn["waiting"] = False
         elif method == "turn/start":
             st = _load_state()
             st["turns"] = st.get("turns", 0) + 1
@@ -395,7 +445,12 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
 
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": turn_id, "status": "inProgress", "items": []}}}}}})
 
-            if beh == "slow_interruptible":
+            if beh in (
+                "slow_interruptible",
+                "slow_interrupt_malformed_item",
+                "slow_interrupt_invalid_scope_tool",
+                "slow_interrupt_other_thread_malformed",
+            ):
                 active_turn["tid"] = tid
                 active_turn["turn_id"] = turn_id
                 active_turn["waiting"] = True
@@ -429,6 +484,88 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                         "threadId": tid,
                         "turn": {{"id": turn_id, "status": "completed", "items": [{{"id": "it1", "type": "collabAgentToolCall"}}]}},
                     }},
+                }})
+                continue
+            if beh == "item_malformed_str":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {{"threadId": tid, "turnId": turn_id, "item": "raw"}},
+                }})
+                continue
+            if beh == "item_empty_type":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "it1", "type": ""}}}},
+                }})
+                continue
+            if beh == "tool_invalid_scope_ids":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {{"threadId": ["t"], "turnId": 7, "item": {{"id": "it1", "type": "commandExecution"}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "am1", "type": "agentMessage", "text": "should not pass"}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed", "items": []}}}},
+                }})
+                continue
+            if beh == "tool_whitespace_turn_id":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {{"threadId": tid, "turnId": "   ", "item": {{"id": "it1", "type": "commandExecution"}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "am1", "type": "agentMessage", "text": "should not pass"}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed", "items": []}}}},
+                }})
+                continue
+            if beh == "invalid_scope_non_tool_ignored":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{"threadId": ["x"], "turnId": 7, "item": {{"id": "am_bad", "type": "agentMessage", "text": "POISON_TEXT"}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "am_ok", "type": "agentMessage", "text": "clean output"}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed", "items": []}}}},
+                }})
+                continue
+            if beh == "invalid_scope_turn_completed_then_tool":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "am_ok", "type": "agentMessage", "text": "partial ok"}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{"threadId": tid, "turn": {{"id": 7, "status": "completed", "items": []}}}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "it_late", "type": "commandExecution"}}}},
                 }})
                 continue
             if beh == "server_request":
@@ -1510,11 +1647,118 @@ class TestCodexCliThreadReuseAndLifecycle(unittest.TestCase):
 
 
 class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
+    def test_codex_find_disallowed_tool_item_fail_closed_matrix(self) -> None:
+        # Allowed shapes: whitelisted item types and turn/completed with omitted, None, or empty items
+        allowed_msgs: list[dict[str, object]] = [
+            {"method": 123, "params": {}},
+            {"method": "other/event", "params": {"item": "ignored"}},
+            {"method": "item/started", "params": {"item": {"type": "userMessage"}}},
+            {"method": "item/completed", "params": {"item": {"type": "agentMessage"}}},
+            {"method": "item/completed", "params": {"item": {"type": "reasoning"}}},
+            {"method": "turn/completed", "params": {"turn": {"id": "t1", "status": "completed"}}},
+            {"method": "turn/completed", "params": {"turn": {"id": "t1", "items": None}}},
+            {"method": "turn/completed", "params": {"turn": {"id": "t1", "items": []}}},
+            {
+                "method": "turn/completed",
+                "params": {
+                    "turn": {
+                        "id": "t1",
+                        "items": [{"type": "userMessage"}, {"type": "reasoning"}, {"type": "agentMessage"}],
+                    }
+                },
+            },
+        ]
+        for msg in allowed_msgs:
+            with self.subTest(allowed=msg):
+                self.assertIsNone(_codex_find_disallowed_tool_item(msg))
+
+        # Blocked shapes: malformed params/turn/item/items, non-str/empty/unknown types
+        blocked_cases: list[tuple[dict[str, object], str]] = [
+            ({"method": "item/started", "params": None}, "malformed_params"),
+            ({"method": "item/completed", "params": "bad"}, "malformed_params"),
+            ({"method": "item/started", "params": {}}, "malformed_item"),
+            ({"method": "item/started", "params": {"item": None}}, "malformed_item"),
+            ({"method": "item/started", "params": {"item": "raw"}}, "malformed_item"),
+            ({"method": "item/completed", "params": {"item": []}}, "malformed_item"),
+            ({"method": "item/completed", "params": {"item": 123}}, "malformed_item"),
+            ({"method": "item/started", "params": {"item": {}}}, "invalid_item_type"),
+            ({"method": "item/started", "params": {"item": {"type": None}}}, "invalid_item_type"),
+            ({"method": "item/started", "params": {"item": {"type": 0}}}, "invalid_item_type"),
+            ({"method": "item/completed", "params": {"item": {"type": False}}}, "invalid_item_type"),
+            ({"method": "item/completed", "params": {"item": {"type": []}}}, "invalid_item_type"),
+            ({"method": "item/started", "params": {"item": {"type": ""}}}, "empty_item_type"),
+            ({"method": "item/completed", "params": {"item": {"type": "   "}}}, "empty_item_type"),
+            ({"method": "item/started", "params": {"item": {"type": "commandExecution"}}}, "commandExecution"),
+            ({"method": "turn/completed", "params": None}, "malformed_params"),
+            ({"method": "turn/completed", "params": {}}, "malformed_turn"),
+            ({"method": "turn/completed", "params": {"turn": "bad"}}, "malformed_turn"),
+            ({"method": "turn/completed", "params": {"turn": {"items": "bad"}}}, "malformed_items"),
+            ({"method": "turn/completed", "params": {"turn": {"items": b"bad"}}}, "malformed_items"),
+            ({"method": "turn/completed", "params": {"turn": {"items": {}}}}, "malformed_items"),
+            ({"method": "turn/completed", "params": {"turn": {"items": 42}}}, "malformed_items"),
+            (
+                {"method": "turn/completed", "params": {"turn": {"items": [{"type": "agentMessage"}, "bad"]}}},
+                "malformed_item",
+            ),
+            (
+                {"method": "turn/completed", "params": {"turn": {"items": [{"type": "agentMessage"}, {"type": 1}]}}},
+                "invalid_item_type",
+            ),
+            (
+                {"method": "turn/completed", "params": {"turn": {"items": [{"type": "   "}]}}},
+                "empty_item_type",
+            ),
+            (
+                {"method": "turn/completed", "params": {"turn": {"items": [{"type": "mcpToolCall"}]}}},
+                "mcpToolCall",
+            ),
+        ]
+        for msg, expected in blocked_cases:
+            with self.subTest(blocked=msg):
+                got = _codex_find_disallowed_tool_item(msg)
+                self.assertEqual(got, expected)
+                assert got is not None
+                self.assertIsNotNone(_CODEX_SAFE_TOKEN_RE.match(got))
+
+        # Three-state scope attribution helper:
+        # - "other": explicit valid non-empty string ID belonging to another thread/turn -> skip
+        # - "invalid": explicit malformed/empty/whitespace ID or non-Mapping params/turn -> check tool sentinel only, never consume text/completion
+        # - "match": omitted/None or matching active IDs -> consume normally
+        for msg, exp_status in (
+            ({"method": "item/started", "params": {"threadId": "thr-other", "turnId": "turn-1"}}, "other"),
+            ({"method": "item/started", "params": {"threadId": "thr-1", "turnId": "turn-other"}}, "other"),
+            ({"method": "item/started", "params": {"threadId": "thr-other", "turnId": 7}}, "other"),
+            ({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-other"}}}, "other"),
+            ({"method": "turn/completed", "params": {"threadId": "thr-other", "turn": "bad"}}, "other"),
+            ({"method": "item/started", "params": {"threadId": "thr-1", "turnId": "turn-1"}}, "match"),
+            ({"method": "item/started", "params": {}}, "match"),
+            ({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"status": "completed"}}}, "match"),
+            ({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": None}}}, "match"),
+            ({"method": "item/started", "params": {"threadId": ["t"], "turnId": "turn-1"}}, "invalid"),
+            ({"method": "item/started", "params": {"threadId": "thr-1", "turnId": 7}}, "invalid"),
+            ({"method": "item/started", "params": {"threadId": "   ", "turnId": "   "}}, "invalid"),
+            ({"method": "item/started", "params": {"threadId": "", "turnId": "turn-1"}}, "invalid"),
+            ({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": {"bad": 1}}}}, "invalid"),
+            ({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": "bad"}}, "invalid"),
+            ({"method": "item/started", "params": "bad"}, "invalid"),
+            ({"method": 123, "params": {"threadId": "thr-other"}}, "invalid"),
+        ):
+            with self.subTest(scope_msg=msg):
+                self.assertEqual(
+                    _codex_scope_status(msg, active_thread_id="thr-1", active_turn_id="turn-1"),
+                    exp_status,
+                )
+
     def test_tool_sentinels_and_server_reverse_request_fail_closed(self) -> None:
         for beh, needle in (
             ("tool_started", "disallowed tool item"),
             ("tool_completed", "disallowed tool item"),
             ("tool_in_turn_completed", "disallowed tool item"),
+            ("item_malformed_str", "disallowed tool item"),
+            ("item_empty_type", "disallowed tool item"),
+            ("tool_invalid_scope_ids", "disallowed tool item"),
+            ("tool_whitespace_turn_id", "disallowed tool item"),
+            ("invalid_scope_turn_completed_then_tool", "disallowed tool item"),
             ("server_request", "rejected server request"),
         ):
             with tempfile.TemporaryDirectory() as td:
@@ -1528,6 +1772,7 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 try:
                     res = ref.refine("run ls please", session_key="s-tool")
                     self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertEqual(res.retries, 0)
                     self.assertIn(needle, res.warning)
                     events = _read_log(log_path)
                     # Non-retryable: only 1 spawn, worker discarded and killed
@@ -1536,6 +1781,101 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                     self.assertFalse(is_process_group_alive(pid))
                 finally:
                     ref.close()
+
+        # Non-tool event with invalid scope IDs (e.g. agentMessage with threadId=["x"], turnId=7)
+        # must never be merged into the active turn's output text.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_p, _log_path = _make_fake_codex(
+                td_path, {"turn_behavior": "invalid_scope_non_tool_ignored"}
+            )
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env={"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)},
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                res = ref.refine("draft text", session_key="s-inv-msg")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "clean output")
+                self.assertNotIn("POISON_TEXT", res.text)
+            finally:
+                ref.close()
+
+        # Malformed item or invalid-scope tool item during cancel grace window must emergency-kill
+        # the worker even when immediately followed by a valid interrupted turn/completed.
+        for grace_beh in ("slow_interrupt_malformed_item", "slow_interrupt_invalid_scope_tool"):
+            with self.subTest(grace_beh=grace_beh), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_p, log_path = _make_fake_codex(
+                    td_path, {"turn_behavior": grace_beh}
+                )
+                ref = CodexCliRefiner(
+                    Config(refiner=RefinerConfig(provider="codex-cli")),
+                    env={"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)},
+                    runtime_dir=td_path / "rt",
+                )
+                try:
+                    tok = CancelToken()
+
+                    def _cancel_soon() -> None:
+                        dl = time.monotonic() + 3.0
+                        while time.monotonic() < dl:
+                            if any(e.get("method") == "turn/start" for e in _read_log(log_path)):
+                                break
+                            time.sleep(0.01)
+                        time.sleep(0.05)
+                        tok.cancel("user_cancel")
+
+                    th = threading.Thread(target=_cancel_soon, daemon=True)
+                    th.start()
+                    res = ref.refine("grace malformed", session_key="s-grace-bad", cancel_token=tok)
+                    th.join(timeout=2.0)
+                    self.assertEqual(res.used_fallback, "user_cancel")
+                    events = _read_log(log_path)
+                    self.assertTrue(any(e.get("method") == "turn/interrupt" for e in events))
+                    pid = int(next(e["pid"] for e in events if e["event"] == "spawn"))  # type: ignore[arg-type]
+                    self.assertFalse(is_process_group_alive(pid))
+                finally:
+                    ref.close()
+
+        # Malformed item explicitly addressed to another thread during cancel grace window is
+        # skipped so a valid interrupted completion on the active turn keeps the worker alive.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(
+                td_path, {"turn_behavior": "slow_interrupt_other_thread_malformed"}
+            )
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env={"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)},
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                tok = CancelToken()
+
+                def _cancel_other() -> None:
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl:
+                        if any(e.get("method") == "turn/start" for e in _read_log(log_path)):
+                            break
+                        time.sleep(0.01)
+                    time.sleep(0.05)
+                    tok.cancel("user_cancel")
+
+                th = threading.Thread(target=_cancel_other, daemon=True)
+                th.start()
+                res = ref.refine("grace other thread", session_key="s-grace-other", cancel_token=tok)
+                th.join(timeout=2.0)
+                self.assertEqual(res.used_fallback, "user_cancel")
+                cfg_path.write_text(json.dumps({"turn_behavior": "ok"}), encoding="utf-8")
+                res_next = ref.refine("follow up", session_key="s-grace-other")
+                self.assertEqual(res_next.used_fallback, "")
+                events = _read_log(log_path)
+                self.assertTrue(any(e.get("method") == "turn/interrupt" for e in events))
+                self.assertEqual(sum(1 for e in events if e["event"] == "spawn"), 1)
+            finally:
+                ref.close()
 
     def test_cancel_graceful_interrupt_keeps_worker_and_timeout_escalates_killpg(self) -> None:
         with tempfile.TemporaryDirectory() as td:

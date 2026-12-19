@@ -1413,6 +1413,15 @@ public static partial class VoiceWinShim {
         if ((si[1].u.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) == 0 || (si[2].u.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) == 0 || (si[2].u.ki.dwFlags & KEYEVENTF_KEYUP) == 0)
             throw new InvalidOperationException("BuildPasteChordInputs shift_insert extended flags mismatch");
 
+        if (ClassifySendInputResult(4u, 4u) != "ok")
+            throw new InvalidOperationException("ClassifySendInputResult ok mismatch");
+        if (ClassifySendInputResult(2u, 4u) != "send_input_partial")
+            throw new InvalidOperationException("ClassifySendInputResult partial mismatch");
+        if (ClassifySendInputResult(0u, 4u) != "send_input_failed")
+            throw new InvalidOperationException("ClassifySendInputResult zero mismatch");
+        if (ClassifySendInputResult(0u, 0u) != "send_input_failed")
+            throw new InvalidOperationException("ClassifySendInputResult empty mismatch");
+
         string segIcon, segMain, segHint; bool segSp;
         SplitHudSegments("\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", out segIcon, out segMain, out segHint, out segSp);
         if (segIcon != "\u25CF" || segMain != "\u5F55\u97F3\u4E2D\u2026" || segHint != "(\u6309\u53F3 Ctrl \u7ED3\u675F)" || !segSp)

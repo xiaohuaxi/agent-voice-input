@@ -2459,11 +2459,349 @@ class AudioProcTests(unittest.TestCase):
         valid_1s_wav = pack_pcm16_mono_wav([1000] * 16000)
         with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")):
             self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, ffmpeg_bin="/nonexistent/ffmpeg"))
-        with mock.patch(
-            "agent_voice_input.audio_proc.subprocess.run",
-            side_effect=subprocess.TimeoutExpired(cmd=["ffmpeg"], timeout=0.01),
+
+        # Timeout via real Popen slow child: kills process tree promptly with zero ResourceWarning
+        import contextlib
+        import io as _io
+        import threading
+        from agent_voice_input import audio_proc
+        from agent_voice_input.cancel import CancelToken
+
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def _spawn_sleep_child(cmd: object, **kw: object) -> subprocess.Popen[bytes]:
+            _ = cmd
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                **kw,  # type: ignore[arg-type]
+            )
+            spawned.append(proc)
+            return proc
+
+        def _live_mp3_pump_threads() -> list[threading.Thread]:
+            return [
+                t
+                for t in threading.enumerate()
+                if t.is_alive() and t.name in ("avi-mp3-stdin", "avi-mp3-stdout")
+            ]
+
+        with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
+            "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_sleep_child
         ):
-            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, ffmpeg_bin="/usr/bin/ffmpeg", timeout_sec=0.01))
+            t0 = time.monotonic()
+            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=0.08))
+            self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
+        self.assertTrue(spawned[0].stdin is None or spawned[0].stdin.closed)
+        self.assertTrue(spawned[0].stdout is None or spawned[0].stdout.closed)
+        self.assertEqual(_live_mp3_pump_threads(), [])
+
+        # M1: launcher spawns descendant inheriting stdin/stdout (Scoop-shim / wrapper pattern);
+        # Popen stub returns immediately (so Windows CREATE_SUSPENDED can assign Job & resume thread),
+        # and readiness handshake waits after spawn_process_tree() returns the live tree.
+        spawned.clear()
+        real_spawn_tree = audio_proc._os_compat.spawn_process_tree
+        with tempfile.TemporaryDirectory() as td_launch:
+            ready_file = Path(td_launch) / "descendant_ready.pid"
+            launcher_code = (
+                "import pathlib, subprocess, sys; "
+                f"rf = {str(ready_file)!r}; "
+                "desc = 'import os, pathlib, time; "
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding=\"ascii\"); "
+                "time.sleep(30)'; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import sys; ' + desc, rf]); "
+                "p.wait()"
+            )
+            desc_pid_box: list[int] = [0]
+            handshake_ok = [False]
+            t_after_handshake: list[float] = [0.0]
+
+            def _spawn_launcher_with_descendant(cmd: object, **kw: object) -> subprocess.Popen[bytes]:
+                _ = cmd
+                proc = real_popen([sys.executable, "-c", launcher_code], **kw)  # type: ignore[arg-type]
+                spawned.append(proc)
+                return proc
+
+            def _spawn_tree_and_wait_descendant(*args: object, **kwargs: object) -> object:
+                tree = real_spawn_tree(*args, **kwargs)  # type: ignore[arg-type]
+                dl = time.monotonic() + 3.0
+                pid_val = 0
+                while time.monotonic() < dl:
+                    if ready_file.exists():
+                        try:
+                            raw = ready_file.read_text(encoding="ascii").strip()
+                            parsed = int(raw)
+                            if parsed > 0:
+                                pid_val = parsed
+                                break
+                        except (ValueError, OSError):
+                            pass
+                    time.sleep(0.01)
+                if pid_val <= 0:
+                    tree.terminate(hard=True)
+                    try:
+                        tree.proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    for pipe in (tree.proc.stdin, tree.proc.stdout):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except (OSError, ValueError):
+                                pass
+                    tree.close()
+                    raise RuntimeError("descendant failed to write positive PID")
+                desc_pid_box[0] = pid_val
+                handshake_ok[0] = True
+                t_after_handshake[0] = time.monotonic()
+                return tree
+
+            try:
+                with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
+                    "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_launcher_with_descendant
+                ), mock.patch(
+                    "agent_voice_input.audio_proc._os_compat.spawn_process_tree",
+                    side_effect=_spawn_tree_and_wait_descendant,
+                ):
+                    self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=0.12))
+                self.assertTrue(handshake_ok[0], "descendant failed to signal readiness")
+                self.assertLess(time.monotonic() - t_after_handshake[0], 1.5)
+                self.assertEqual(len(spawned), 1)
+                self.assertIsNotNone(spawned[0].poll())
+                self.assertTrue(spawned[0].stdin is None or spawned[0].stdin.closed)
+                self.assertTrue(spawned[0].stdout is None or spawned[0].stdout.closed)
+                self.assertEqual(_live_mp3_pump_threads(), [])
+            finally:
+                desc_pid = desc_pid_box[0]
+                if desc_pid > 0:
+                    exit_dl = time.monotonic() + 1.0
+                    while time.monotonic() < exit_dl and audio_proc._os_compat.pid_is_alive(desc_pid):
+                        time.sleep(0.01)
+                    if audio_proc._os_compat.pid_is_alive(desc_pid):
+                        try:
+                            os.kill(desc_pid, 9)
+                        except OSError:
+                            pass
+                        self.fail(f"descendant pid {desc_pid} survived timeout teardown")
+
+        # CancelToken.on_cancel fires real tree.terminate synchronously inside cancel() on the
+        # cancelling thread (using real super().on_cancel() and observing real tree.terminate only).
+        spawned.clear()
+        hook_registered = threading.Event()
+        terminate_fired = threading.Event()
+        terminate_thread_id: list[int | None] = [None]
+        terminate_fired_during_cancel = [False]
+        cancel_thread_id: list[int | None] = [None]
+
+        class _ObservableCancelToken(CancelToken):
+            @contextlib.contextmanager
+            def on_cancel(self, fn):  # type: ignore[override]
+                with super().on_cancel(fn):
+                    hook_registered.set()
+                    yield
+
+        tok = _ObservableCancelToken()
+
+        def _spy_spawn_tree(*args: object, **kwargs: object) -> object:
+            tree = real_spawn_tree(*args, **kwargs)  # type: ignore[arg-type]
+            orig_term = tree.terminate
+
+            def _tracked_term(*, hard: bool = False) -> None:
+                if terminate_thread_id[0] is None:
+                    terminate_thread_id[0] = threading.get_ident()
+                terminate_fired.set()
+                orig_term(hard=hard)
+
+            tree.terminate = _tracked_term  # type: ignore[method-assign]
+            return tree
+
+        def _cancel_after_hook_registered() -> None:
+            cancel_thread_id[0] = threading.get_ident()
+            if hook_registered.wait(timeout=2.0):
+                tok.cancel("user_cancel")
+                terminate_fired_during_cancel[0] = terminate_fired.is_set()
+
+        cancel_th = threading.Thread(target=_cancel_after_hook_registered, daemon=True)
+        cancel_th.start()
+        try:
+            with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
+                "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_sleep_child
+            ), mock.patch(
+                "agent_voice_input.audio_proc._os_compat.spawn_process_tree", side_effect=_spy_spawn_tree
+            ):
+                t0 = time.monotonic()
+                self.assertIsNone(
+                    encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=10.0, cancel_token=tok)
+                )
+                self.assertLess(time.monotonic() - t0, 1.5)
+        finally:
+            cancel_th.join(timeout=2.0)
+        self.assertTrue(hook_registered.is_set())
+        self.assertTrue(terminate_fired_during_cancel[0])
+        self.assertEqual(terminate_thread_id[0], cancel_thread_id[0])
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
+        self.assertTrue(spawned[0].stdin is None or spawned[0].stdin.closed)
+        self.assertTrue(spawned[0].stdout is None or spawned[0].stdout.closed)
+        self.assertEqual(_live_mp3_pump_threads(), [])
+
+        # M2: pump Thread.start() failure (both 1st and 2nd thread) cleans up process tree,
+        # closes pipes, joins only started threads, and degrades cleanly to None (WAV fallback).
+        real_thread_cls = threading.Thread
+        for fail_name in ("avi-mp3-stdin", "avi-mp3-stdout"):
+            with self.subTest(fail_pump_thread=fail_name):
+                spawned.clear()
+
+                class _FailingPumpThread(real_thread_cls):
+                    def start(self) -> None:
+                        if self.name == fail_name:
+                            raise RuntimeError(f"injected start failure for {fail_name}")
+                        super().start()
+
+                with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
+                    "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_sleep_child
+                ), mock.patch("agent_voice_input.audio_proc.threading.Thread", _FailingPumpThread):
+                    self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=5.0))
+                self.assertEqual(len(spawned), 1)
+                self.assertIsNotNone(spawned[0].poll())
+                self.assertTrue(spawned[0].stdin is None or spawned[0].stdin.closed)
+                self.assertTrue(spawned[0].stdout is None or spawned[0].stdout.closed)
+                self.assertEqual(_live_mp3_pump_threads(), [])
+
+        # M2: stdout read error after partial bytes returns None (never returns truncated MP3)
+        class _TruncatedStdoutPipe:
+            def __init__(self) -> None:
+                self.closed = False
+                self._calls = 0
+
+            def read(self, _n: int = -1) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    return b"ID3partial"
+                raise OSError("simulated stdout read failure")
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeZeroExitProc:
+            pid = 0
+            returncode = 0
+
+            def __init__(self) -> None:
+                self.stdin = _io.BytesIO()
+                self.stdout = _TruncatedStdoutPipe()
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                _ = timeout
+                return 0
+
+        fake_trunc_proc = _FakeZeroExitProc()
+        fake_trunc_tree = audio_proc._os_compat.ChildProcessTree(fake_trunc_proc)  # type: ignore[arg-type]
+        with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
+            "agent_voice_input.audio_proc._os_compat.spawn_process_tree", return_value=fake_trunc_tree
+        ):
+            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=5.0))
+        self.assertTrue(fake_trunc_proc.stdout.closed)
+        self.assertTrue(fake_trunc_proc.stdin.closed)
+        self.assertEqual(_live_mp3_pump_threads(), [])
+
+        # R2-M1: stdin write failure on Nth chunk must return None even when child exits 0 with partial output
+        multi_chunk_wav = pack_pcm16_mono_wav([1000] * (16000 * 10))  # 320 KB (> 4 chunks of 64 KiB)
+
+        class _FailNthStdinWrapper:
+            def __init__(self, inner: object, fail_at: int) -> None:
+                self._inner = inner
+                self._fail_at = fail_at
+                self._writes = 0
+
+            def write(self, data: object) -> int:
+                self._writes += 1
+                if self._writes >= self._fail_at:
+                    raise BrokenPipeError("injected stdin write failure")
+                return int(self._inner.write(data))  # type: ignore[attr-defined]
+
+            def flush(self) -> None:
+                self._inner.flush()  # type: ignore[attr-defined]
+
+            def close(self) -> None:
+                self._inner.close()  # type: ignore[attr-defined]
+
+        def _spawn_partial_accept_child(cmd: object, **kw: object) -> subprocess.Popen[bytes]:
+            _ = cmd
+            proc = real_popen(
+                [sys.executable, "-c", "import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'ID3trunc')"],
+                **kw,  # type: ignore[arg-type]
+            )
+            proc.stdin = _FailNthStdinWrapper(proc.stdin, fail_at=3)  # type: ignore[assignment]
+            return proc
+
+        with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
+            "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_partial_accept_child
+        ):
+            self.assertIsNone(encode_wav_to_mp3_bytes(multi_chunk_wav, timeout_sec=5.0))
+        self.assertEqual(_live_mp3_pump_threads(), [])
+
+        # is_cancelled callback alone aborts slow child within <= 0.5s
+        spawned.clear()
+        flag = [False]
+        timer2 = threading.Timer(0.05, lambda: flag.__setitem__(0, True))
+        timer2.start()
+        try:
+            with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
+                "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_sleep_child
+            ):
+                t0 = time.monotonic()
+                self.assertIsNone(
+                    encode_wav_to_mp3_bytes(
+                        valid_1s_wav, timeout_sec=10.0, is_cancelled=lambda: flag[0]
+                    )
+                )
+                self.assertLess(time.monotonic() - t0, 0.5)
+        finally:
+            timer2.cancel()
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
+        self.assertEqual(_live_mp3_pump_threads(), [])
+
+        # Pre-cancelled / non-positive timeout_sec never spawns a child
+        pre_tok = CancelToken()
+        pre_tok.cancel("already")
+        with mock.patch("agent_voice_input.audio_proc.subprocess.Popen") as popen_mock:
+            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, cancel_token=pre_tok))
+            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, is_cancelled=lambda: True))
+            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=0.0))
+            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=-1.0))
+            popen_mock.assert_not_called()
+
+        # env is forwarded verbatim to resolve_ffmpeg_bin
+        seen_envs: list[object] = []
+        custom_env = {"PATH": "/custom/bin", "HOME": "/tmp/custom-home"}
+
+        def _capture_env(_preferred: str = "/usr/bin/ffmpeg", *, env: object = None) -> str:
+            seen_envs.append(env)
+            raise FileNotFoundError("stop before spawn")
+
+        with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=_capture_env):
+            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, env=custom_env))
+        self.assertEqual(seen_envs, [custom_env])
+
+        # Output larger than or equal to input WAV returns None (non-shrink guard)
+        def _spawn_bloated_child(cmd: object, **kw: object) -> subprocess.Popen[bytes]:
+            _ = cmd
+            return real_popen(
+                [sys.executable, "-c", "import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data + b'x')"],
+                **kw,  # type: ignore[arg-type]
+            )
+
+        with mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"), mock.patch(
+            "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_bloated_child
+        ):
+            self.assertIsNone(encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=5.0))
         try:
             ff_bin: str | None = resolve_ffmpeg_bin()
         except AudioError:
@@ -2494,6 +2832,25 @@ class AudioProcTests(unittest.TestCase):
                 self.assertLess(len(mp3_bytes), len(wav_4s) // 2)
                 pcm_back = decode_to_16k_mono_pcm(mp3_bytes)
                 self.assertGreater(len(pcm_back), 60000 * 2)
+            # R2-M1 with real ffmpeg: injected 3rd-chunk stdin failure must return None instead of truncated MP3
+            if has_lame:
+                wav_10s = pack_pcm16_mono_wav(
+                    array.array(
+                        "h",
+                        (int(5000 * math.sin(2.0 * math.pi * 220.0 * i / 16000.0)) for i in range(160000)),
+                    )
+                )
+
+                def _spawn_real_ffmpeg_fail_stdin(cmd: object, **kw: object) -> subprocess.Popen[bytes]:
+                    proc = real_popen(cmd, **kw)  # type: ignore[arg-type]
+                    proc.stdin = _FailNthStdinWrapper(proc.stdin, fail_at=3)  # type: ignore[assignment]
+                    return proc
+
+                with mock.patch(
+                    "agent_voice_input.audio_proc.subprocess.Popen", side_effect=_spawn_real_ffmpeg_fail_stdin
+                ):
+                    self.assertIsNone(encode_wav_to_mp3_bytes(wav_10s, ffmpeg_bin=ff_bin, timeout_sec=10.0))
+                self.assertEqual(_live_mp3_pump_threads(), [])
 
     @unittest.skipIf(os.name == "nt", "POSIX-only: ~/.local/bin/ffmpeg fallback and 0700 mode assertions")
     def test_ffmpeg_fallback_and_recordings_parent_perms(self) -> None:

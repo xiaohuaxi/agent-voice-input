@@ -133,28 +133,99 @@ _CODEX_OPT_OUT_NOTIFICATIONS: tuple[str, ...] = (
 _CODEX_ALLOWED_ITEM_TYPES: frozenset[str] = frozenset({"userMessage", "agentMessage", "reasoning"})
 
 
+def _codex_check_item_type(item: Any) -> str | None:
+    """Return disallowed or malformed item label, or ``None`` for an allowed Mapping item."""
+    if not isinstance(item, Mapping):
+        return "malformed_item"
+    raw_type = item.get("type")
+    if not isinstance(raw_type, str):
+        return "invalid_item_type"
+    it_type = raw_type.strip()
+    if not it_type:
+        return "empty_item_type"
+    if it_type not in _CODEX_ALLOWED_ITEM_TYPES:
+        return it_type
+    return None
+
+
+def _codex_check_scope_id(raw_id: Any, expected: str) -> str:
+    """Classify one scope ID field as ``'other'``, ``'invalid'``, or ``'match'``."""
+    if raw_id is None:
+        return "match"
+    if not isinstance(raw_id, str):
+        return "invalid"
+    val = raw_id.strip()
+    if not val:
+        return "invalid"
+    if expected and val != expected:
+        return "other"
+    return "match"
+
+
+def _codex_scope_status(
+    msg: Mapping[str, Any],
+    *,
+    active_thread_id: str,
+    active_turn_id: str,
+) -> str:
+    """Classify notification scope as ``'other'``, ``'invalid'``, or ``'match'``."""
+    method = msg.get("method")
+    if not isinstance(method, str):
+        return "invalid"
+    params = msg.get("params")
+    if not isinstance(params, Mapping):
+        return "invalid"
+    tid_status = (
+        _codex_check_scope_id(params["threadId"], active_thread_id)
+        if "threadId" in params
+        else "match"
+    )
+    if method == "turn/completed":
+        turn_obj = params.get("turn")
+        if not isinstance(turn_obj, Mapping):
+            return "other" if tid_status == "other" else "invalid"
+        turn_status = (
+            _codex_check_scope_id(turn_obj["id"], active_turn_id)
+            if "id" in turn_obj
+            else "match"
+        )
+    else:
+        turn_status = (
+            _codex_check_scope_id(params["turnId"], active_turn_id)
+            if "turnId" in params
+            else "match"
+        )
+    if tid_status == "other" or turn_status == "other":
+        return "other"
+    if tid_status == "invalid" or turn_status == "invalid":
+        return "invalid"
+    return "match"
+
+
 def _codex_find_disallowed_tool_item(msg: Mapping[str, Any]) -> str | None:
-    """Return disallowed tool item type in ``item/started``, ``item/completed``, or ``turn/completed.items``."""
+    """Return disallowed or malformed item type in ``item/started``, ``item/completed``, or ``turn/completed.items``."""
     method = msg.get("method")
     if not isinstance(method, str):
         return None
-    params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+    params = msg.get("params")
     if method in ("item/started", "item/completed"):
-        item = params.get("item")
-        if isinstance(item, Mapping):
-            it_type = str(item.get("type") or "").strip()
-            if it_type and it_type not in _CODEX_ALLOWED_ITEM_TYPES:
-                return it_type
-        return None
+        if not isinstance(params, Mapping):
+            return "malformed_params"
+        return _codex_check_item_type(params.get("item"))
     if method == "turn/completed":
-        turn_obj = params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
+        if not isinstance(params, Mapping):
+            return "malformed_params"
+        turn_obj = params.get("turn")
+        if not isinstance(turn_obj, Mapping):
+            return "malformed_turn"
         items = turn_obj.get("items")
-        if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
-            for it in items:
-                if isinstance(it, Mapping):
-                    it_type = str(it.get("type") or "").strip()
-                    if it_type and it_type not in _CODEX_ALLOWED_ITEM_TYPES:
-                        return it_type
+        if items is None:
+            return None
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+            return "malformed_items"
+        for it in items:
+            if (bad := _codex_check_item_type(it)) is not None:
+                return bad
     return None
 
 _CODEX_NON_RETRYABLE_SOURCES: frozenset[str] = frozenset(
@@ -1793,15 +1864,22 @@ class CodexCliRefiner(BaseRefiner):
                     if "id" in msg and "method" in msg:
                         emergency_kill = True
                         return False
+                    scope = _codex_scope_status(
+                        msg, active_thread_id=active_thread_id, active_turn_id=active_turn_id
+                    )
+                    if scope == "other":
+                        continue
                     if _codex_find_disallowed_tool_item(msg) is not None:
                         emergency_kill = True
                         return False
+                    if scope != "match":
+                        continue
                     if msg.get("method") == "turn/completed":
                         params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
                         turn_obj = params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
-                        m_tid = str(params.get("threadId") or "")
-                        m_turn_id = str(turn_obj.get("id") or "")
-                        if m_tid == active_thread_id and (not m_turn_id or m_turn_id == active_turn_id):
+                        raw_tid = params.get("threadId")
+                        m_tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
+                        if m_tid == active_thread_id:
                             m_status = str(turn_obj.get("status") or "").strip().lower()
                             if m_status != "interrupted":
                                 emergency_kill = True
@@ -2215,22 +2293,21 @@ class CodexCliRefiner(BaseRefiner):
                     return
                 if method in _CODEX_OPT_OUT_NOTIFICATIONS:
                     return
-                params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
-                msg_tid = str(params.get("threadId") or "")
-                if msg_tid and msg_tid != active_thread_id:
+                scope = _codex_scope_status(
+                    msg, active_thread_id=active_thread_id, active_turn_id=active_turn_id
+                )
+                if scope == "other":
                     return
-                if method == "turn/completed":
-                    turn_obj = params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
-                    msg_turn_id = str(turn_obj.get("id") or "")
-                    if active_turn_id and msg_turn_id and msg_turn_id != active_turn_id:
-                        return
+                if method in ("item/started", "item/completed", "turn/completed"):
                     if (bad_tool := _codex_find_disallowed_tool_item(msg)) is not None:
                         _trigger_tool_sentinel(bad_tool)
-                    completed_turn_obj = turn_obj
+                if scope != "match":
                     return
-
-                msg_turn_id = str(params.get("turnId") or "")
-                if active_turn_id and msg_turn_id and msg_turn_id != active_turn_id:
+                params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+                if method == "turn/completed":
+                    completed_turn_obj = (
+                        params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
+                    )
                     return
 
                 if method == "model/rerouted":
@@ -2266,13 +2343,9 @@ class CodexCliRefiner(BaseRefiner):
                     return
 
                 if method == "item/started":
-                    if (bad_tool := _codex_find_disallowed_tool_item(msg)) is not None:
-                        _trigger_tool_sentinel(bad_tool)
                     return
 
                 if method == "item/completed":
-                    if (bad_tool := _codex_find_disallowed_tool_item(msg)) is not None:
-                        _trigger_tool_sentinel(bad_tool)
                     item = params.get("item")
                     if isinstance(item, Mapping):
                         it_type = str(item.get("type") or "").strip()

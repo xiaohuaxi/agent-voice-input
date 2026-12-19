@@ -4386,6 +4386,7 @@ class VoiceInputDaemon:
                     "manual_paste",
                     "focus_unknown",
                     "send_input_failed",
+                    "send_input_partial",
                 )
             ):
                 return format_copied_hud_text(

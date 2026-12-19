@@ -454,17 +454,47 @@ def _normalize_single_hop_text(
     return "" if cleaned in _LITERAL_EMPTY_QUOTES else cleaned
 
 
-def _prepare_single_hop_audio(wav_bytes: bytes) -> tuple[bytes, str]:
+def _prepare_single_hop_audio(
+    wav_bytes: bytes,
+    *,
+    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    timeout_sec: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
+) -> tuple[bytes, str]:
     if len(wav_bytes) >= SINGLE_HOP_MP3_MIN_WAV_BYTES:
-        mp3_bytes = encode_wav_to_mp3_bytes(wav_bytes)
+        mp3_bytes = encode_wav_to_mp3_bytes(
+            wav_bytes,
+            ffmpeg_bin=ffmpeg_bin,
+            timeout_sec=timeout_sec,
+            env=env,
+            is_cancelled=is_cancelled,
+            cancel_token=cancel_token,
+        )
         if mp3_bytes is not None:
             return mp3_bytes, "mp3"
     return wav_bytes, "wav"
 
 
-def _prepare_openrouter_stt_audio(wav_bytes: bytes) -> tuple[bytes, str]:
+def _prepare_openrouter_stt_audio(
+    wav_bytes: bytes,
+    *,
+    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    timeout_sec: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
+) -> tuple[bytes, str]:
     """Pre-compress OpenRouter /audio/transcriptions WAV to 64 kbps mono MP3 when ffmpeg is available."""
-    mp3_bytes = encode_wav_to_mp3_bytes(wav_bytes)
+    mp3_bytes = encode_wav_to_mp3_bytes(
+        wav_bytes,
+        ffmpeg_bin=ffmpeg_bin,
+        timeout_sec=timeout_sec,
+        env=env,
+        is_cancelled=is_cancelled,
+        cancel_token=cancel_token,
+    )
     if mp3_bytes is not None:
         return mp3_bytes, "mp3"
     return wav_bytes, "wav"

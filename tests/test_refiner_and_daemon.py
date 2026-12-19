@@ -659,14 +659,100 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
         self.assertIn("Set-ClipboardSafe", shim)
         self.assertIn("Set-ClipboardPersistent", shim)
         self.assertIn("$clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true", shim)
-        self.assertIn('if ($clipOk) { "send_input_failed" } else { [string]$clipRes.reason }', shim)
+        self.assertIn("$sendReason = [VoiceWinShim]::ClassifySendInputResult($sentCount, $expectedCount)", shim)
+        self.assertIn('if ($clipOk) { $sendReason } else { [string]$clipRes.reason }', shim)
+        self.assertIn("send_input_sent = [int]$sentCount; send_input_expected = [int]$expectedCount; send_input_err = [int]$sendErr", shim)
         self.assertNotIn("$fbOk", shim)
-        m_send = re.search(r"public static bool SendPasteChord\([^)]*\)\s*\{[^}]*\}", shim, re.S)
-        self.assertIsNotNone(m_send)
-        assert m_send is not None
-        self.assertNotIn("Thread.Sleep", m_send.group(0))
+        send_defs = re.findall(r"public static bool SendPasteChord\([^)]*\)\s*\{[^}]*\}", shim, re.S)
+        self.assertGreaterEqual(len(send_defs), 2)
+        for sd in send_defs:
+            self.assertNotIn("Thread.Sleep", sd)
         ps1_only = SHIM_SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("Start-Sleep", ps1_only.split('elseif ($op -eq "paste")', 1)[1])
+
+    def test_win_shim_send_input_partial_and_failed_logging(self) -> None:
+        from unittest import mock
+        from agent_voice_input import platform_win_shim
+
+        custom_secret = "tok-custom-env-secret-9876543210"
+        cfg = Config()
+        cfg.asr.api_key_env = "CUSTOM_WIN_TEST_KEY"
+        plat = WslPlatform(cfg, env={"CUSTOM_WIN_TEST_KEY": custom_secret})
+        origin = ForegroundWindow(hwnd=101, process="WindowsTerminal", title="bash")
+        secret_speech = "super secret dictated body sk-proj-0123456789abcdef0123456789abcdef"
+
+        for reply, exp_clip, exp_reason in (
+            (
+                {
+                    "ok": True,
+                    "pasted": False,
+                    "clipboard": True,
+                    "reason": "send_input_partial",
+                    "send_input_sent": 2,
+                    "send_input_expected": 4,
+                    "send_input_err": 5,
+                    "fg_process": f"WindowsTerminal-{custom_secret}",
+                },
+                True,
+                "send_input_partial",
+            ),
+            (
+                {
+                    "ok": True,
+                    "pasted": False,
+                    "clipboard": True,
+                    "reason": "send_input_failed",
+                    "send_input_sent": 0,
+                    "send_input_expected": 4,
+                    "send_input_err": 5,
+                    "fg_process": "WindowsTerminal",
+                },
+                True,
+                "send_input_failed",
+            ),
+            (
+                {
+                    "ok": True,
+                    "pasted": False,
+                    "clipboard": False,
+                    "reason": "clipboard_changed",
+                    "send_input_sent": 1,
+                    "send_input_expected": 4,
+                    "send_input_err": 5,
+                    "fg_process": "WindowsTerminal",
+                },
+                False,
+                "clipboard_changed",
+            ),
+        ):
+            with self.subTest(reply_reason=reply["reason"]):
+                def _fake_rpc(req: dict[str, object], **_kw: object) -> dict[str, object]:
+                    if req.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    return dict(reply)
+
+                with mock.patch.object(plat, "_ensure_shim", return_value=True), mock.patch.object(
+                    plat, "_flush_shim_events", return_value=True
+                ), mock.patch.object(
+                    plat, "_dispatch_paste_rpc", side_effect=_fake_rpc
+                ), self.assertLogs(platform_win_shim.logger, level="WARNING") as cm:
+                    out = plat.deliver_text(
+                        secret_speech,
+                        1,
+                        origin_window=origin,
+                    )
+                self.assertFalse(out.pasted)
+                self.assertEqual(out.clipboard, exp_clip)
+                self.assertEqual(out.reason, exp_reason)
+                self.assertFalse(out.used_clipboard_paste)
+                joined = "\n".join(cm.output)
+                self.assertIn("win_shim SendInput incomplete:", joined)
+                self.assertIn(f"reason={exp_reason}", joined)
+                self.assertIn(f"sent={reply['send_input_sent']}/{reply['send_input_expected']}", joined)
+                self.assertIn("win32_err=5", joined)
+                self.assertNotIn("super secret dictated body", joined)
+                self.assertNotIn("sk-proj-", joined)
+                self.assertNotIn(custom_secret, joined)
 
 
 class RefinerProtocolAndFallbackTests(unittest.TestCase):
@@ -9995,10 +10081,10 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         )
         self.assertLess(
             post_transient_block.index("[VoiceWinShim]::IsCurrentTransientClipOwned()"),
-            post_transient_block.index("[VoiceWinShim]::SendPasteChord($pasteChord)"),
+            post_transient_block.index("[VoiceWinShim]::SendPasteChord($pasteChord,"),
         )
         self.assertLess(
-            post_transient_block.index("[VoiceWinShim]::SendPasteChord($pasteChord)"),
+            post_transient_block.index("[VoiceWinShim]::SendPasteChord($pasteChord,"),
             post_transient_block.index("[VoiceWinShim]::ArmPendingClipRestore()"),
         )
         dl_branch = post_transient_block.split(
