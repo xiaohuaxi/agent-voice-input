@@ -50,6 +50,7 @@ from .hotwords_budget import (
 from .http_retry import (
     _RATE_PACER,
     classify_http_failure,
+    classify_http_response_rate_limit,
     compute_retry_delay,
     effective_max_retries_for_error,
 )
@@ -83,6 +84,8 @@ class AsrError(RuntimeError):
         retry_after_sec: float | None = None,
         is_concurrency_limit: bool = False,
         retries_used: int = 0,
+        rate_limit_noted: bool = False,
+        request_sent: bool = True,
     ) -> None:
         safe = redact_secrets(message, env, cfg=cfg, extra_secrets=extra_secrets)
         super().__init__(safe)
@@ -90,6 +93,8 @@ class AsrError(RuntimeError):
         self.retry_after_sec = retry_after_sec
         self.is_concurrency_limit = is_concurrency_limit
         self.retries_used = max(0, int(retries_used))
+        self.rate_limit_noted = bool(rate_limit_noted)
+        self.request_sent = bool(request_sent)
         self.__cause__ = None
         self.__context__ = None
         self.__suppress_context__ = True
@@ -651,6 +656,8 @@ class BaseAsrProvider:
         retry_after_sec: float | None = None,
         is_concurrency_limit: bool = False,
         retries_used: int = 0,
+        rate_limit_noted: bool = False,
+        request_sent: bool = True,
     ) -> AsrError:
         secrets = [*self.creds.all_secret_values(), *extra_secrets]
         return AsrError(
@@ -662,6 +669,8 @@ class BaseAsrProvider:
             retry_after_sec=retry_after_sec,
             is_concurrency_limit=is_concurrency_limit,
             retries_used=retries_used,
+            rate_limit_noted=rate_limit_noted,
+            request_sent=request_sent,
         )
 
     def _fail_http(
@@ -691,6 +700,7 @@ class BaseAsrProvider:
             retry_kind=rkind,
             retry_after_sec=rafter,
             is_concurrency_limit=is_conc,
+            rate_limit_noted=bool(getattr(resp, "rate_limit_noted", False)),
         )
 
     def _safe_excerpt(
@@ -732,6 +742,7 @@ class BaseAsrProvider:
                 "refusing forbidden chatgpt.com/backend-api/* URL",
                 extra_secrets=extra_secrets,
                 retry_kind="never",
+                request_sent=False,
             )
         now = self.clock_fn()
         budget_sec = max(float(self.cfg.asr.timeout_sec), float(req.timeout_sec))
@@ -741,13 +752,16 @@ class BaseAsrProvider:
                 "ASR request cancelled",
                 extra_secrets=extra_secrets,
                 retry_kind="never",
+                request_sent=False,
             )
         if now > logical_deadline:
             raise self._fail(
                 f"ASR HTTP request timed out before send (budget={budget_sec:.2f}s)",
                 extra_secrets=extra_secrets,
-                retry_kind="transient",
+                retry_kind="never",
+                request_sent=False,
             )
+        sent = False
         try:
             with _RATE_PACER.guard(
                 pacer_key,
@@ -762,13 +776,15 @@ class BaseAsrProvider:
                         "ASR request cancelled",
                         extra_secrets=extra_secrets,
                         retry_kind="never",
+                        request_sent=False,
                     )
                 now_send = self.clock_fn()
                 if now_send > logical_deadline:
                     raise self._fail(
                         f"ASR HTTP request timed out before send (budget={budget_sec:.2f}s)",
                         extra_secrets=extra_secrets,
-                        retry_kind="transient",
+                        retry_kind="never",
+                        request_sent=False,
                     )
                 eff_req = req
                 if eff_tok is not None and eff_req.cancel_token is None:
@@ -781,7 +797,20 @@ class BaseAsrProvider:
                     )
                 if self.clock_fn is time.monotonic and eff_req.deadline is None:
                     eff_req = replace(eff_req, deadline=logical_deadline)
+                sent = True
                 resp = self.transport(eff_req)
+                if pacer_key:
+                    is_rl, rl_after, rl_conc = classify_http_response_rate_limit(
+                        self.provider_name, resp.status, resp.headers, resp.body
+                    )
+                    if is_rl:
+                        _RATE_PACER.note_rate_limit(
+                            pacer_key,
+                            now=self.clock_fn(),
+                            retry_after_sec=rl_after,
+                            is_concurrency=rl_conc,
+                        )
+                        resp = replace(resp, rate_limit_noted=True)
         except AsrError:
             raise
         except Exception as exc:
@@ -790,10 +819,11 @@ class BaseAsrProvider:
                     "ASR request cancelled",
                     extra_secrets=extra_secrets,
                     retry_kind="never",
+                    request_sent=sent,
                 ) from None
-            rkind = classify_transport_error(exc)
+            rkind = classify_transport_error(exc) if sent else "never"
             raise self._fail(
-                str(exc), extra_secrets=extra_secrets, retry_kind=rkind
+                str(exc), extra_secrets=extra_secrets, retry_kind=rkind, request_sent=sent
             ) from None
 
         if eff_cancelled is not None and eff_cancelled():
@@ -825,13 +855,14 @@ class BaseAsrProvider:
         if err.retry_kind not in ("rate_limit", "transient"):
             return False
         now = self.clock_fn()
-        if err.retry_kind == "rate_limit":
+        if err.retry_kind == "rate_limit" and not err.rate_limit_noted:
             _RATE_PACER.note_rate_limit(
                 pacer_key,
                 now=now,
                 retry_after_sec=err.retry_after_sec,
                 is_concurrency=err.is_concurrency_limit,
             )
+            err.rate_limit_noted = True
         eff_max_retries = effective_max_retries_for_error(max_retries, err.retry_kind)
         if retries_used >= eff_max_retries:
             return False
@@ -871,37 +902,41 @@ class BaseAsrProvider:
         attempt_fn: Callable[[float], str],
         budget_sec: float | None = None,
         cancel_token: CancelToken | None = None,
-        max_retries_override: int | None = None,
+        prior_retries_used: int = 0,
     ) -> tuple[str, int, bool]:
         """Run ``attempt_fn(rem_sec)`` with bounded retries; returns ``(text, retries_used, cancelled)``."""
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
-        max_retries = (
-            max(0, int(self.cfg.asr.max_retries))
-            if max_retries_override is None
-            else max(0, int(max_retries_override))
-        )
+        prior = max(0, int(prior_retries_used))
+        max_retries = max(0, int(self.cfg.asr.max_retries))
         eff_budget = float(self.cfg.asr.timeout_sec) if budget_sec is None else float(budget_sec)
         retries_used = 0
+        retry_pending = False
         while True:
             if eff_cancelled is not None and eff_cancelled():
                 return "", retries_used, True
             raw_rem = deadline - self.clock_fn()
             rem = (
                 eff_budget
-                if (retries_used == 0 and raw_rem >= eff_budget - 0.02)
+                if (prior == 0 and not retry_pending and raw_rem >= eff_budget - 0.02)
                 else max(0.005, raw_rem)
             )
             try:
                 out = attempt_fn(rem)
+                if retry_pending:
+                    retries_used += 1
+                    retry_pending = False
                 if eff_cancelled is not None and eff_cancelled():
                     return "", retries_used, True
                 return out, retries_used, False
             except AsrError as err:
+                if retry_pending and err.request_sent:
+                    retries_used += 1
+                retry_pending = False
                 if eff_cancelled is not None and eff_cancelled():
                     return "", retries_used, True
-                if not self._maybe_backoff_before_retry(
+                if not err.request_sent or not self._maybe_backoff_before_retry(
                     err,
-                    retries_used=retries_used,
+                    retries_used=prior + retries_used,
                     max_retries=max_retries,
                     deadline=deadline,
                     pacer_key=pacer_key,
@@ -910,9 +945,9 @@ class BaseAsrProvider:
                 ):
                     if eff_cancelled is not None and eff_cancelled():
                         return "", retries_used, True
-                    err.retries_used = retries_used
+                    err.retries_used = prior + retries_used
                     raise
-                retries_used += 1
+                retry_pending = True
 
     def transcribe(
         self,

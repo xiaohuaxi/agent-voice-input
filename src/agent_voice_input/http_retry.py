@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import datetime
 import email.utils
 import hashlib
+import json
 import math
 import random
 import re
@@ -266,6 +267,68 @@ def classify_http_failure(
     return "never", None, False
 
 
+def classify_http_response_rate_limit(
+    provider: str,
+    status: int,
+    headers: Mapping[str, str],
+    body: bytes,
+) -> tuple[bool, float | None, bool]:
+    """Detect confirmed HTTP/vendor rate-limit responses before releasing pacer serial locks."""
+    prov = provider.strip().lower()
+    api_code = ""
+    api_msg = ""
+    if prov == "doubao":
+        api_code = _header_ci(headers, "x-api-status-code")
+        api_msg = _header_ci(headers, "x-api-message")
+        if status == 200 and api_code in ("20000000", "20000001", "20000002", "20000003"):
+            return False, None, False
+    elif status == 200:
+        if not body:
+            return False, None, False
+        low_b = body.lower()
+        if (
+            b"error" not in low_b
+            and b"throttl" not in low_b
+            and b"resource_exhausted" not in low_b
+            and b"rate_limit" not in low_b
+        ):
+            return False, None, False
+
+    data: Mapping[str, Any] = {}
+    non_json = False
+    stripped = body.strip()
+    if stripped:
+        try:
+            parsed = json.loads(stripped.decode("utf-8", errors="replace"))
+            if isinstance(parsed, Mapping):
+                data = parsed
+            else:
+                non_json = True
+        except ValueError:
+            non_json = True
+
+    if prov == "doubao":
+        hdr_obj = data.get("header") if isinstance(data.get("header"), Mapping) else {}
+        if not api_code:
+            api_code = str(hdr_obj.get("code") or data.get("code") or "").strip()
+        if not api_msg:
+            api_msg = str(hdr_obj.get("message") or data.get("message") or "").strip()
+            if not api_msg and stripped:
+                api_msg = stripped[:512].decode("utf-8", errors="replace").strip()
+        non_json = non_json and not api_code
+
+    rkind, rafter, is_conc = classify_http_failure(
+        prov,
+        status,
+        headers,
+        data,
+        non_json=non_json,
+        api_code=api_code,
+        api_msg=api_msg,
+    )
+    return rkind == "rate_limit", rafter, is_conc
+
+
 _HTTP_CAT_PARAM_ERR_RE = re.compile(
     r"(?i)\b(?:unsupported|invalid|unknown)\s+(?:\w+\s+)?(?:parameter|param|value|argument|field|option|header|setting|config)\b"
 )
@@ -515,31 +578,32 @@ class _ProviderRatePacer:
         del is_concurrency  # Any HTTP 429 / rate_limit serializes during cooldown to prevent chunk collision.
         with self._lock:
             b = self._buckets.get(key)
-            was_cooling = b is not None and now < b.cooldown_until
+            was_cooling = b is not None and now < max(b.cooldown_until, b.serialize_until)
             if b is None:
                 b = _PacerBucket()
                 self._buckets[key] = b
-            base_interval = max(b.min_interval_sec, float(min_interval_sec))
             if was_cooling:
                 base_interval = min(
                     self.MAX_ADAPTIVE_MIN_INTERVAL_SEC,
-                    max(base_interval, b.min_interval_sec * 1.5),
+                    max(float(min_interval_sec), b.min_interval_sec * 1.5),
                 )
+            else:
+                base_interval = float(min_interval_sec)
             if retry_after_sec is not None and retry_after_sec > 0:
                 base_interval = max(
                     base_interval,
                     min(float(retry_after_sec), self.MAX_ADAPTIVE_MIN_INTERVAL_SEC),
                 )
             b.min_interval_sec = base_interval
-            cd_until = now + float(cooldown_sec)
-            b.cooldown_until = max(b.cooldown_until, cd_until)
-            b.serialize_until = max(b.serialize_until, cd_until)
             floor_wait = (
                 max(b.min_interval_sec, float(retry_after_sec))
                 if (retry_after_sec is not None and retry_after_sec > 0)
                 else b.min_interval_sec
             )
             b.next_allowed_at = max(b.next_allowed_at, now + floor_wait)
+            cd_until = max(now + float(cooldown_sec), b.next_allowed_at)
+            b.cooldown_until = max(b.cooldown_until, cd_until)
+            b.serialize_until = max(b.serialize_until, cd_until)
 
     @contextlib.contextmanager
     def guard(

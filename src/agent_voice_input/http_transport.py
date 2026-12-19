@@ -78,6 +78,7 @@ class HttpResponse:
     status: int
     headers: Mapping[str, str]
     body: bytes
+    rate_limit_noted: bool = field(default=False, compare=False, repr=False)
 
     def json(self) -> dict[str, Any]:
         text = self.body.decode("utf-8", errors="replace").strip()

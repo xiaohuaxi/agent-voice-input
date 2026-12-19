@@ -76,13 +76,20 @@ def get_cached_doubao_slot(cache_key: str) -> tuple[str, str] | None:
         return _DOUBAO_SLOT_CACHE.get(cache_key)
 
 
+def _bounded_slot_status_code(api_code: str, http_status: int) -> str:
+    """Return a bounded numeric status token so upstream free text never leaks into diagnostics."""
+    code = api_code.strip()
+    if code.isdigit() and len(code) <= 16:
+        return code
+    return f"HTTP {http_status}"
+
+
 class _DoubaoSlotUnavailableError(Exception):
     """Internal signal that a candidate resource_id is not granted or not allowed on endpoint."""
 
-    def __init__(self, status_code: str, detail: str) -> None:
-        super().__init__(detail)
+    def __init__(self, status_code: str) -> None:
+        super().__init__(status_code)
         self.status_code = status_code
-        self.detail = detail
 
 
 def _resolve_doubao_base_url(raw_base: str) -> str:
@@ -194,7 +201,8 @@ class DoubaoAsrProvider(BaseAsrProvider):
             raise self._fail(
                 f"Doubao {stage} ({rid}) timed out (budget={eff_budget:.2f}s)",
                 extra_secrets=secrets,
-                retry_kind="transient",
+                retry_kind="never",
+                request_sent=False,
             )
         return rem
 
@@ -262,61 +270,70 @@ class DoubaoAsrProvider(BaseAsrProvider):
         slot_errors: list[str] = []
         retries_box = [0]
 
-        for mode, rid in candidates:
-            self._checkpoint_cancel(cancel_token, eff_cancelled)
-            try:
-                if mode == "flash":
-                    text = self._run_flash(
-                        base_url,
-                        auth_hdrs,
-                        rid,
-                        body_bytes,
-                        deadline,
-                        secrets,
-                        budget_sec=eff_timeout,
-                        pacer_key=pacer_key,
-                        retries_box=retries_box,
-                        is_cancelled=eff_cancelled,
-                        cancel_token=cancel_token,
-                    )
-                else:
-                    text = self._run_submit_and_query(
-                        base_url,
-                        auth_hdrs,
-                        rid,
-                        body_bytes,
-                        t0,
-                        deadline,
-                        secrets,
-                        budget_sec=eff_timeout,
-                        pacer_key=pacer_key,
-                        retries_box=retries_box,
-                        is_cancelled=eff_cancelled,
-                        cancel_token=cancel_token,
-                    )
+        try:
+            for mode, rid in candidates:
                 self._checkpoint_cancel(cancel_token, eff_cancelled)
-                if is_auto_slot:
+                try:
+                    if mode == "flash":
+                        text = self._run_flash(
+                            base_url,
+                            auth_hdrs,
+                            rid,
+                            body_bytes,
+                            deadline,
+                            secrets,
+                            budget_sec=eff_timeout,
+                            pacer_key=pacer_key,
+                            retries_box=retries_box,
+                            is_cancelled=eff_cancelled,
+                            cancel_token=cancel_token,
+                        )
+                    else:
+                        text = self._run_submit_and_query(
+                            base_url,
+                            auth_hdrs,
+                            rid,
+                            body_bytes,
+                            t0,
+                            deadline,
+                            secrets,
+                            budget_sec=eff_timeout,
+                            pacer_key=pacer_key,
+                            retries_box=retries_box,
+                            is_cancelled=eff_cancelled,
+                            cancel_token=cancel_token,
+                        )
+                    self._checkpoint_cancel(cancel_token, eff_cancelled)
+                    if is_auto_slot:
+                        with _DOUBAO_SLOT_LOCK:
+                            _DOUBAO_SLOT_CACHE[cache_key] = (mode, rid)
+                    latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
+                    return AsrResult(
+                        text=strip_lenticular_artifacts(text).strip(),
+                        provider=self.provider_name,
+                        model=model,
+                        latency_ms=latency_ms,
+                        is_single_hop_refined=False,
+                        retries=retries_box[0],
+                    )
+                except _DoubaoSlotUnavailableError as slot_exc:
                     with _DOUBAO_SLOT_LOCK:
-                        _DOUBAO_SLOT_CACHE[cache_key] = (mode, rid)
-                latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
-                return AsrResult(
-                    text=strip_lenticular_artifacts(text).strip(),
-                    provider=self.provider_name,
-                    model=model,
-                    latency_ms=latency_ms,
-                    is_single_hop_refined=False,
-                    retries=retries_box[0],
+                        if _DOUBAO_SLOT_CACHE.get(cache_key) == (mode, rid):
+                            _DOUBAO_SLOT_CACHE.pop(cache_key, None)
+                    slot_errors.append(f"{rid}({mode}): {slot_exc.status_code}")
+                    continue
+        except OperationCancelled as cancel_exc:
+            if retries_box[0] > 0:
+                cancel_exc.retries_used = max(
+                    retries_box[0],
+                    int(getattr(cancel_exc, "retries_used", 0) or 0),
                 )
-            except _DoubaoSlotUnavailableError as slot_exc:
-                with _DOUBAO_SLOT_LOCK:
-                    if _DOUBAO_SLOT_CACHE.get(cache_key) == (mode, rid):
-                        _DOUBAO_SLOT_CACHE.pop(cache_key, None)
-                slot_errors.append(f"{rid}({mode}): {slot_exc.status_code} {slot_exc.detail}")
-                continue
+            raise
 
         raise self._fail(
             "Doubao ASR: no granted/allowed resource slot available: " + "; ".join(slot_errors),
             extra_secrets=secrets,
+            retries_used=retries_box[0],
         )
 
     def probe_ping(self, *, timeout_sec: float = 30.0) -> tuple[str, int, str]:
@@ -386,7 +403,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     if is_ok:
                         return "OK", ms, f"OK ({ms}ms, slot={rid}/{mode})"
                 if self._is_recoverable_slot_error(resp.status, api_code, api_msg):
-                    slot_errors.append(f"{rid}({mode}): {api_code or resp.status}")
+                    slot_errors.append(f"{rid}({mode}): {_bounded_slot_status_code(api_code, resp.status)}")
                     continue
                 if resp.status in (401, 403):
                     auth_hint = (
@@ -467,6 +484,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
     ) -> str:
         max_retries = max(0, int(self.cfg.asr.max_retries))
         rbox = retries_box if retries_box is not None else [0]
+        retry_pending = False
         while True:
             self._checkpoint_cancel(cancel_token, is_cancelled)
             try:
@@ -494,6 +512,9 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     is_cancelled=is_cancelled,
                     cancel_token=cancel_token,
                 )
+                if retry_pending:
+                    rbox[0] += 1
+                    retry_pending = False
                 non_json = False
                 try:
                     data = resp.json()
@@ -512,7 +533,9 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     return str(res.get("text") or "").strip() if isinstance(res, dict) else ""
                 is_rl, _ = _is_doubao_rate_limit(resp.status, api_code, api_msg)
                 if not is_rl and self._is_recoverable_slot_error(resp.status, api_code, api_msg):
-                    raise _DoubaoSlotUnavailableError(api_code or str(resp.status), api_msg)
+                    raise _DoubaoSlotUnavailableError(
+                        _bounded_slot_status_code(api_code, resp.status)
+                    )
                 cat = classify_http_error_category(
                     resp.status,
                     non_json=non_json and not api_code,
@@ -532,8 +555,11 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     api_msg=api_msg,
                 )
             except AsrError as err:
+                if retry_pending and err.request_sent:
+                    rbox[0] += 1
+                retry_pending = False
                 self._checkpoint_cancel(cancel_token, is_cancelled)
-                if not self._maybe_backoff_before_retry(
+                if not err.request_sent or not self._maybe_backoff_before_retry(
                     err,
                     retries_used=rbox[0],
                     max_retries=max_retries,
@@ -545,7 +571,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
                     err.retries_used = rbox[0]
                     raise
-                rbox[0] += 1
+                retry_pending = True
 
     def _run_submit_and_query(
         self,
@@ -568,6 +594,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
         common_headers: dict[str, str] = {}
 
         # Phase 1: submit task (retries on rate_limit / transient errors)
+        retry_pending = False
         while True:
             self._checkpoint_cancel(cancel_token, is_cancelled)
             try:
@@ -595,6 +622,9 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     is_cancelled=is_cancelled,
                     cancel_token=cancel_token,
                 )
+                if retry_pending:
+                    rbox[0] += 1
+                    retry_pending = False
                 sub_non_json = False
                 try:
                     submit_data = submit_resp.json()
@@ -610,7 +640,9 @@ class DoubaoAsrProvider(BaseAsrProvider):
                 if not is_rl and self._is_recoverable_slot_error(
                     submit_resp.status, sub_code, sub_msg
                 ):
-                    raise _DoubaoSlotUnavailableError(sub_code or str(submit_resp.status), sub_msg)
+                    raise _DoubaoSlotUnavailableError(
+                        _bounded_slot_status_code(sub_code, submit_resp.status)
+                    )
                 cat = classify_http_error_category(
                     submit_resp.status,
                     non_json=sub_non_json and not sub_code,
@@ -630,8 +662,11 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     api_msg=sub_msg,
                 )
             except AsrError as err:
+                if retry_pending and err.request_sent:
+                    rbox[0] += 1
+                retry_pending = False
                 self._checkpoint_cancel(cancel_token, is_cancelled)
-                if not self._maybe_backoff_before_retry(
+                if not err.request_sent or not self._maybe_backoff_before_retry(
                     err,
                     retries_used=rbox[0],
                     max_retries=max_retries,
@@ -643,13 +678,14 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
                     err.retries_used = rbox[0]
                     raise
-                rbox[0] += 1
+                retry_pending = True
 
         # Phase 2: poll /query reusing the exact same X-Api-Request-Id under unified deadline
         query_body = b"{}"
         wait_sec = _doubao_poll_wait_sec(0.0)
         poll_t0 = self.clock_fn()
         need_poll_sleep = True
+        retry_pending = False
 
         while True:
             self._checkpoint_cancel(cancel_token, is_cancelled)
@@ -685,6 +721,9 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     is_cancelled=is_cancelled,
                     cancel_token=cancel_token,
                 )
+                if retry_pending:
+                    rbox[0] += 1
+                    retry_pending = False
                 q_non_json = False
                 try:
                     q_data = q_resp.json()
@@ -728,8 +767,11 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     api_msg=q_msg,
                 )
             except AsrError as err:
+                if retry_pending and err.request_sent:
+                    rbox[0] += 1
+                retry_pending = False
                 self._checkpoint_cancel(cancel_token, is_cancelled)
-                if not self._maybe_backoff_before_retry(
+                if not err.request_sent or not self._maybe_backoff_before_retry(
                     err,
                     retries_used=rbox[0],
                     max_retries=max_retries,
@@ -741,6 +783,6 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
                     err.retries_used = rbox[0]
                     raise
-                rbox[0] += 1
+                retry_pending = True
                 need_poll_sleep = False
 

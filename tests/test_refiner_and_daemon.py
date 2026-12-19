@@ -14606,7 +14606,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         three_chunk_wav = pack_pcm16_mono_wav(seg + pause + seg + pause + seg)
         single_chunk_wav = pack_pcm16_mono_wav(seg)
 
-        # 1. Multi-chunk failure via _transcribe_wav_chunks populates both exception attrs and _Stage1State
+        # 1. Multi-chunk failure via _transcribe_wav_chunks deterministically aggregates exact retries (2 + 5 = 7)
         class _ChunkFail429Asr(BaseAsrProvider):
             provider_name = "openrouter"
             max_chunk_sec = 2.6
@@ -14614,19 +14614,38 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             def __init__(self) -> None:
                 self._lk = threading.Lock()
                 self._n = 0
+                self._chunk1_done = threading.Event()
+                self._chunk2_entered = threading.Event()
 
-            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+            def transcribe(
+                self,
+                wav_bytes: bytes,
+                context: AsrContext | None = None,
+                *,
+                cancel_token: CancelToken | None = None,
+                **_kw: object,
+            ) -> AsrResult:
                 del wav_bytes, context
                 with self._lk:
                     self._n += 1
                     idx = self._n
                 if idx == 1:
+                    self._chunk2_entered.wait(timeout=2.0)
+                    self._chunk1_done.set()
                     return AsrResult("第一段", "openrouter", "microsoft/mai-transcribe-2.5", 10, False, retries=2)
-                raise AsrError(
-                    "openrouter audio/transcriptions HTTP 429 (rate_limited)",
-                    retry_kind="rate_limit",
-                    retries_used=5,
-                )
+                if idx == 2:
+                    self._chunk2_entered.set()
+                    self._chunk1_done.wait(timeout=2.0)
+                    raise AsrError(
+                        "openrouter audio/transcriptions HTTP 429 (rate_limited)",
+                        retry_kind="rate_limit",
+                        retries_used=5,
+                    )
+                ev = threading.Event()
+                if cancel_token is not None:
+                    with cancel_token.on_cancel(ev.set):
+                        ev.wait(timeout=2.0)
+                raise AsrError("ASR request cancelled", retry_kind="never")
 
         st_multi = _Stage1State(t_total0=time.monotonic())
         with self.assertRaises(AsrError) as cm_multi:
@@ -14640,11 +14659,11 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             )
         self.assertEqual(st_multi.asr_chunks, 3)
         self.assertEqual(len(st_multi.asr_chunk_secs), 3)
-        self.assertGreaterEqual(st_multi.asr_retries, 5)
+        self.assertEqual(st_multi.asr_retries, 7)
         self.assertEqual(getattr(cm_multi.exception, "_asr_chunks", 0), 3)
-        self.assertGreaterEqual(getattr(cm_multi.exception, "_asr_retries", 0), 5)
+        self.assertEqual(getattr(cm_multi.exception, "_asr_retries", 0), 7)
 
-        # 2. Daemon multi-chunk ASR failure writes real asr_chunks, asr_chunk_secs, and asr_retries to diag.jsonl
+        # 2. Daemon multi-chunk ASR failure writes exact asr_chunks, asr_chunk_secs, and asr_retries=7 to diag.jsonl
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             rt = base / "rt"
@@ -14685,7 +14704,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 self.assertFalse(rec["ok"])
                 self.assertEqual(rec["asr_chunks"], 3)
                 self.assertEqual(len(rec["asr_chunk_secs"]), 3)
-                self.assertGreaterEqual(rec["asr_retries"], 5)
+                self.assertEqual(rec["asr_retries"], 7)
             finally:
                 daemon.close()
 
@@ -14735,7 +14754,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             finally:
                 daemon2.close()
 
-            # 4. CLI `retry` multi-chunk failure also writes real asr_chunks & asr_retries into diag.jsonl
+            # 4. CLI `retry` multi-chunk failure also writes exact asr_chunks=3 & asr_retries=7 into diag.jsonl
             rt3 = base / "rt3"
             rt3.mkdir(mode=0o700)
             saved_3 = save_failed_audio(three_chunk_wav, rt3, label="multi-fail")
@@ -14755,7 +14774,78 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             self.assertFalse(hist3[0]["ok"])
             self.assertEqual(hist3[0]["asr_chunks"], 3)
             self.assertEqual(len(hist3[0]["asr_chunk_secs"]), 3)
-            self.assertGreaterEqual(hist3[0]["asr_retries"], 5)
+            self.assertEqual(hist3[0]["asr_retries"], 7)
+
+            # 5. Multi-chunk user cancel preserves completed chunk retries + OperationCancelled retries (2 + 1 = 3)
+            from agent_voice_input.cancel import CancelToken, OperationCancelled
+
+            cancel_tok = CancelToken()
+            chunk1_finished = threading.Event()
+            chunk2_waiting = threading.Event()
+
+            class _ChunkCancelRetriesAsr(BaseAsrProvider):
+                provider_name = "doubao"
+                max_chunk_sec = 2.6
+
+                def __init__(self) -> None:
+                    self._lk = threading.Lock()
+                    self._n = 0
+
+                def transcribe(
+                    self,
+                    wav_bytes: bytes,
+                    context: AsrContext | None = None,
+                    *,
+                    cancel_token: CancelToken | None = None,
+                    **_kw: object,
+                ) -> AsrResult:
+                    del wav_bytes, context
+                    with self._lk:
+                        self._n += 1
+                        idx = self._n
+                    if idx == 1:
+                        chunk2_waiting.wait(timeout=2.0)
+                        chunk1_finished.set()
+                        return AsrResult("第一段", "doubao", "bigmodel", 10, False, retries=2)
+                    if idx == 2:
+                        chunk2_waiting.set()
+                        chunk1_finished.wait(timeout=2.0)
+                        ev = threading.Event()
+                        assert cancel_token is not None
+                        with cancel_token.on_cancel(ev.set):
+                            ev.wait(timeout=2.0)
+                        raise OperationCancelled("cancelled", retries_used=1)
+                    ev = threading.Event()
+                    if cancel_token is not None:
+                        with cancel_token.on_cancel(ev.set):
+                            ev.wait(timeout=2.0)
+                    raise OperationCancelled("cancelled")
+
+            def _cancel_after_chunk1() -> None:
+                chunk1_finished.wait(timeout=2.0)
+                time.sleep(0.03)
+                cancel_tok.cancel("cancelled")
+
+            cancel_th = threading.Thread(target=_cancel_after_chunk1, daemon=True)
+            cancel_th.start()
+            st_cancel = _Stage1State(t_total0=time.monotonic())
+            try:
+                with self.assertRaises(OperationCancelled) as cm_can:
+                    _transcribe_wav_chunks(
+                        three_chunk_wav,
+                        eff_asr=_ChunkCancelRetriesAsr(),
+                        asr_ctx=None,
+                        floor_dbfs=-50.0,
+                        max_chunk_sec=None,
+                        cancel_token=cancel_tok,
+                        state_out=st_cancel,
+                    )
+            finally:
+                cancel_th.join(timeout=2.0)
+            self.assertEqual(st_cancel.asr_chunks, 3)
+            self.assertEqual(len(st_cancel.asr_chunk_secs), 3)
+            self.assertEqual(st_cancel.asr_retries, 3)
+            self.assertEqual(cm_can.exception.retries_used, 3)
             reset_rate_limit_pacers()
 
     def test_platform_deliver_text_clipboard_only_across_macos_win_and_linux(self) -> None:

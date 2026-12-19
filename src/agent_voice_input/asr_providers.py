@@ -262,31 +262,26 @@ class DashScopeAsrProvider(BaseAsrProvider):
                         retry_kind="transient",
                         retries_used=retries_used,
                     )
-                remaining_retries = max(0, max(0, int(self.cfg.asr.max_retries)) - retries_used)
-                try:
-                    rescue_raw, rescue_retries, rescue_cancelled = self._execute_with_retry(
+                rescue_raw, rescue_retries, rescue_cancelled = self._execute_with_retry(
+                    deadline=deadline,
+                    pacer_key=pacer_key,
+                    is_cancelled=eff_cancelled,
+                    cancel_token=cancel_token,
+                    prior_retries_used=retries_used,
+                    attempt_fn=lambda rem: route_fn(
+                        url,
+                        headers,
+                        model,
+                        data_uri,
+                        "",
+                        cred.value,
+                        timeout_sec=rem,
                         deadline=deadline,
                         pacer_key=pacer_key,
                         is_cancelled=eff_cancelled,
                         cancel_token=cancel_token,
-                        max_retries_override=remaining_retries,
-                        attempt_fn=lambda rem: route_fn(
-                            url,
-                            headers,
-                            model,
-                            data_uri,
-                            "",
-                            cred.value,
-                            timeout_sec=rem,
-                            deadline=deadline,
-                            pacer_key=pacer_key,
-                            is_cancelled=eff_cancelled,
-                            cancel_token=cancel_token,
-                        ),
-                    )
-                except AsrError as rescue_err:
-                    rescue_err.retries_used = retries_used + max(0, int(rescue_err.retries_used))
-                    raise
+                    ),
+                )
                 retries_used += rescue_retries
                 if rescue_cancelled:
                     cancelled = True

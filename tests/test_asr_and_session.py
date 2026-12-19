@@ -6040,6 +6040,568 @@ class SessionCtxTests(unittest.TestCase):
         self.assertEqual(cm_db.exception.retries_used, 5)
         reset_rate_limit_pacers()
 
+    def test_doubao_slot_failure_omits_upstream_text_preserves_retries_and_cancel_retries(self) -> None:
+        from agent_voice_input.cancel import CancelToken, OperationCancelled
+        from agent_voice_input.daemon_pipeline import (
+            PipelineResult,
+            _Stage1State,
+            _transcribe_wav_chunks,
+            build_pipeline_summary,
+        )
+
+        reset_rate_limit_pacers()
+        reset_doubao_slot_cache()
+        env = {"DOUBAO_SPEECH_API_KEY": "db-key-" + ("s" * 16)}
+        wav = _sample_wav()
+
+        # 1. Slot 1 hits 1x 429 retry then 45000030 with email in api_msg; remaining slots also denied
+        #    (including non-numeric status code containing another email) -> final AsrError & diag summary
+        #    NEVER leak upstream prose/emails and preserve retries_used == 1.
+        now_box = [100.0]
+        seen: list[str] = []
+
+        def _tx_slot_leak(req: HttpRequest) -> HttpResponse:
+            rid = req.headers.get("X-Api-Resource-Id", "")
+            seen.append(rid)
+            if len(seen) == 1:
+                return HttpResponse(
+                    429,
+                    {"x-api-status-code": "45000292", "x-api-message": "quota exceeded for types: qps"},
+                    b"{}",
+                )
+            if rid == "volc.bigasr.auc_turbo":
+                return HttpResponse(
+                    403,
+                    {
+                        "x-api-status-code": "45000030",
+                        "x-api-message": "account alice@example.com resource not granted for tenant acme",
+                    },
+                    b"{}",
+                )
+            if rid == "volc.seedasr.auc":
+                return HttpResponse(
+                    403,
+                    {
+                        "x-api-status-code": "bad:bob@example.com",
+                        "x-api-message": "resource not granted",
+                    },
+                    b"{}",
+                )
+            return HttpResponse(
+                403,
+                {"x-api-status-code": "45000030", "x-api-message": "user carol@example.com denied"},
+                b"{}",
+            )
+
+        cfg = Config()
+        cfg.asr.provider = "doubao"
+        cfg.asr.max_retries = 2
+        prov = create_asr_provider(
+            cfg,
+            resolve_credentials(cfg, env),
+            env=env,
+            transport=_tx_slot_leak,
+            clock_fn=lambda: now_box[0],
+            sleep_fn=lambda s: now_box.__setitem__(0, now_box[0] + max(0.0, float(s))),
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(AsrError) as cm_slot:
+            prov.transcribe(wav)
+        err_msg = str(cm_slot.exception)
+        self.assertIn("volc.bigasr.auc_turbo(flash): 45000030", err_msg)
+        self.assertIn("volc.seedasr.auc(submit): HTTP 403", err_msg)
+        self.assertIn("volc.bigasr.auc(submit): 45000030", err_msg)
+        for leaked in ("alice@example.com", "bob@example.com", "carol@example.com", "acme"):
+            self.assertNotIn(leaked, err_msg)
+        self.assertEqual(cm_slot.exception.retries_used, 1)
+
+        summary = build_pipeline_summary(
+            1,
+            PipelineResult(
+                ok=False,
+                seq_id=1,
+                error=str(cm_slot.exception),
+                asr_retries=cm_slot.exception.retries_used,
+            ),
+        )
+        self.assertEqual(summary["asr_retries"], 1)
+        self.assertNotIn("alice@example.com", summary["error"])
+        self.assertNotIn("bob@example.com", summary["error"])
+
+        # 2. Doubao single-chunk cancel during attempt 2 preserves retries_used == 1 on OperationCancelled & state_out
+        reset_rate_limit_pacers()
+        reset_doubao_slot_cache()
+        tok = CancelToken()
+        db_calls = [0]
+        db_now = [200.0]
+
+        def _tx_cancel_on_retry(_req: HttpRequest) -> HttpResponse:
+            db_calls[0] += 1
+            if db_calls[0] == 1:
+                return HttpResponse(
+                    429,
+                    {"x-api-status-code": "45000292", "x-api-message": "quota exceeded for types: qps"},
+                    b"{}",
+                )
+            tok.cancel("cancelled")
+            return HttpResponse(
+                429,
+                {"x-api-status-code": "45000292", "x-api-message": "quota exceeded for types: qps"},
+                b"{}",
+            )
+
+        cfg_c = Config()
+        cfg_c.asr.provider = "doubao"
+        cfg_c.asr.doubao_resource_id = "volc.bigasr.auc_turbo"
+        cfg_c.asr.max_retries = 2
+        prov_c = create_asr_provider(
+            cfg_c,
+            resolve_credentials(cfg_c, env),
+            env=env,
+            transport=_tx_cancel_on_retry,
+            clock_fn=lambda: db_now[0],
+            sleep_fn=lambda s: db_now.__setitem__(0, db_now[0] + max(0.0, float(s))),
+            rand_fn=lambda: 0.0,
+        )
+        st_single = _Stage1State(t_total0=time.monotonic())
+        with self.assertRaises(OperationCancelled) as cm_oc:
+            _transcribe_wav_chunks(
+                wav,
+                eff_asr=prov_c,
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                cancel_token=tok,
+                state_out=st_single,
+            )
+        self.assertEqual(db_calls[0], 2)
+        self.assertEqual(cm_oc.exception.retries_used, 1)
+        self.assertEqual(st_single.asr_retries, 1)
+        reset_rate_limit_pacers()
+
+    def test_pacer_long_retry_after_cooldown_reset_serial_lock_ordering_and_unsent_retry_count(self) -> None:
+        from agent_voice_input.http_retry import (
+            _RATE_PACER,
+            classify_http_response_rate_limit,
+            make_rate_pacer_key,
+        )
+
+        wav = _sample_wav()
+        env = {
+            "OPENROUTER_API_KEY": "sk-or-test-" + ("p" * 16),
+            "DOUBAO_SPEECH_API_KEY": "db-key-" + ("p" * 16),
+        }
+
+        # 1. Retry-After: 120s (>60s default cooldown) keeps cooldown & serialization active for full 120s,
+        #    and after cooldown ends, a new 429 resets min_interval_sec back to DEFAULT_MIN_INTERVAL_SEC (0.55s).
+        reset_rate_limit_pacers()
+        now_v = [100.0]
+        or_calls = [0]
+
+        def _tx_ra120(_req: HttpRequest) -> HttpResponse:
+            or_calls[0] += 1
+            if or_calls[0] == 1:
+                return HttpResponse(429, {"Retry-After": "120"}, b'{"error":{"message":"slow down"}}')
+            return HttpResponse(429, {}, b'{"error":{"message":"rate limited"}}')
+
+        cfg = Config()
+        cfg.asr.provider = "openrouter"
+        cfg.asr.timeout_sec = 10.0
+        cfg.asr.max_retries = 2
+        prov = create_asr_provider(
+            cfg,
+            resolve_credentials(cfg, env),
+            env=env,
+            transport=_tx_ra120,
+            clock_fn=lambda: now_v[0],
+            sleep_fn=lambda s: now_v.__setitem__(0, now_v[0] + max(0.0, float(s))),
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(AsrError) as cm1:
+            prov.transcribe(wav)
+        self.assertEqual(or_calls[0], 1)
+        self.assertEqual(cm1.exception.retries_used, 0)
+
+        pacer_key = make_rate_pacer_key("openrouter", cfg.asr.base_url or "https://openrouter.ai/api/v1", env["OPENROUTER_API_KEY"])
+        b = _RATE_PACER._buckets[pacer_key]
+        self.assertAlmostEqual(b.next_allowed_at, 220.0, places=3)
+        self.assertAlmostEqual(b.cooldown_until, 220.0, places=3)
+        self.assertAlmostEqual(b.serialize_until, 220.0, places=3)
+        self.assertAlmostEqual(b.min_interval_sec, _RATE_PACER.MAX_ADAPTIVE_MIN_INTERVAL_SEC, places=3)
+
+        # At t=161s (past 60s default, inside 120s Retry-After), a new request with 10s budget is rejected in guard
+        # without ever hitting transport!
+        now_v[0] = 161.0
+        with self.assertRaises(AsrError) as cm2:
+            prov.transcribe(wav)
+        self.assertEqual(or_calls[0], 1)
+        self.assertEqual(cm2.exception.retries_used, 0)
+        self.assertIn("rate-limit pacing exceeded", str(cm2.exception))
+
+        # After cooldown fully ends (t=221s), a fresh 429 without Retry-After resets min_interval_sec to 0.55s
+        now_v[0] = 221.0
+        cfg_zero = Config()
+        cfg_zero.asr.provider = "openrouter"
+        cfg_zero.asr.timeout_sec = 10.0
+        cfg_zero.asr.max_retries = 0
+        prov_z = create_asr_provider(
+            cfg_zero,
+            resolve_credentials(cfg_zero, env),
+            env=env,
+            transport=_tx_ra120,
+            clock_fn=lambda: now_v[0],
+            sleep_fn=lambda s: now_v.__setitem__(0, now_v[0] + max(0.0, float(s))),
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(AsrError):
+            prov_z.transcribe(wav)
+        self.assertEqual(or_calls[0], 2)
+        self.assertAlmostEqual(
+            _RATE_PACER._buckets[pacer_key].min_interval_sec,
+            _RATE_PACER.DEFAULT_MIN_INTERVAL_SEC,
+            places=3,
+        )
+
+        # 2. Serial lock ordering: 429 with Retry-After: 10 is registered BEFORE releasing inflight_lock,
+        #    so Thread 2 waiting on inflight_lock NEVER sneaks out before the 10s Retry-After AND a single 429
+        #    is only noted once (never double-widening min_interval_sec).
+        reset_rate_limit_pacers()
+        t_start = 500.0
+        _RATE_PACER.note_rate_limit(
+            pacer_key,
+            now=t_start,
+            retry_after_sec=None,
+            min_interval_sec=0.01,
+            cooldown_sec=30.0,
+        )
+        with _RATE_PACER._lock:
+            _RATE_PACER._buckets[pacer_key].next_allowed_at = t_start
+            _RATE_PACER._buckets[pacer_key].min_interval_sec = 0.01
+
+        t1_in_tx = threading.Event()
+        release_t1 = threading.Event()
+        t2_sleeps: list[float] = []
+        t2_sent = [False]
+        t2_clock = [t_start]
+        t2_err: list[BaseException] = []
+
+        def _tx_t1(_req: HttpRequest) -> HttpResponse:
+            t1_in_tx.set()
+            release_t1.wait(timeout=3.0)
+            return HttpResponse(429, {"Retry-After": "10"}, b'{"error":{"message":"rate limited"}}')
+
+        def _tx_t2(_req: HttpRequest) -> HttpResponse:
+            t2_sent[0] = True
+            return HttpResponse(200, {"content-type": "application/json"}, b'{"text":"t2 ok"}')
+
+        cfg_ord = Config()
+        cfg_ord.asr.provider = "openrouter"
+        cfg_ord.asr.timeout_sec = 20.0
+        cfg_ord.asr.max_retries = 0
+        prov_t1 = create_asr_provider(
+            cfg_ord,
+            resolve_credentials(cfg_ord, env),
+            env=env,
+            transport=_tx_t1,
+            clock_fn=lambda: t_start,
+            sleep_fn=lambda _s: None,
+        )
+        prov_t2 = create_asr_provider(
+            cfg_ord,
+            resolve_credentials(cfg_ord, env),
+            env=env,
+            transport=_tx_t2,
+            clock_fn=lambda: t2_clock[0],
+            sleep_fn=lambda s: (t2_sleeps.append(round(s, 3)), t2_clock.__setitem__(0, t2_clock[0] + s))[0],  # type: ignore[func-returns-value]
+        )
+
+        t1_done = threading.Event()
+
+        def _run_t1() -> None:
+            try:
+                prov_t1.transcribe(wav)
+            except AsrError:
+                pass
+            finally:
+                t1_done.set()
+
+        def _run_t2() -> None:
+            try:
+                prov_t2.transcribe(wav)
+            except BaseException as exc:
+                t2_err.append(exc)
+
+        th1 = threading.Thread(target=_run_t1, daemon=True)
+        th2 = threading.Thread(target=_run_t2, daemon=True)
+        th1.start()
+        self.assertTrue(t1_in_tx.wait(timeout=2.0))
+        th2.start()
+        # Give Thread 2 time to reach inflight_lock.acquire() while Thread 1 holds inflight_lock
+        time.sleep(0.05)
+        self.assertFalse(t2_sent[0])
+        release_t1.set()
+        th1.join(timeout=2.0)
+        th2.join(timeout=2.0)
+        self.assertTrue(t1_done.is_set())
+        self.assertEqual(t2_err, [])
+        self.assertTrue(t2_sent[0])
+        # Thread 2 observed Retry-After: 10 registered before Thread 1 released inflight_lock!
+        self.assertGreaterEqual(sum(t2_sleeps), 10.0)
+
+        # Single-registration check: fresh bucket with 1x 429 (Retry-After: 1.0) keeps min_interval_sec == 1.0 (not 1.5!)
+        reset_rate_limit_pacers()
+        cfg_once = Config()
+        cfg_once.asr.provider = "openrouter"
+        cfg_once.asr.max_retries = 0
+        prov_once = create_asr_provider(
+            cfg_once,
+            resolve_credentials(cfg_once, env),
+            env=env,
+            transport=lambda _r: HttpResponse(429, {"Retry-After": "1"}, b'{"error":{"message":"rl"}}'),
+            clock_fn=lambda: 600.0,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(AsrError):
+            prov_once.transcribe(wav)
+        self.assertAlmostEqual(_RATE_PACER._buckets[pacer_key].min_interval_sec, 1.0, places=3)
+
+        # 3. Guard-rejected retry (transport never called on attempt 2) MUST NOT increment retries_used!
+        reset_rate_limit_pacers()
+        now_u = [700.0]
+        unsent_calls = [0]
+
+        def _tx_unsent(_req: HttpRequest) -> HttpResponse:
+            unsent_calls[0] += 1
+            return HttpResponse(429, {"Retry-After": "1"}, b'{"error":{"message":"rate limited"}}')
+
+        def _sleep_inject_long_ra(sec: float) -> None:
+            now_u[0] += sec
+            # Sibling chunk receives Retry-After: 120 while this chunk was sleeping backoff
+            _RATE_PACER.note_rate_limit(pacer_key, now=now_u[0], retry_after_sec=120.0)
+
+        cfg_u = Config()
+        cfg_u.asr.provider = "openrouter"
+        cfg_u.asr.timeout_sec = 10.0
+        cfg_u.asr.max_retries = 2
+        prov_u = create_asr_provider(
+            cfg_u,
+            resolve_credentials(cfg_u, env),
+            env=env,
+            transport=_tx_unsent,
+            clock_fn=lambda: now_u[0],
+            sleep_fn=_sleep_inject_long_ra,
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(AsrError) as cm_u:
+            prov_u.transcribe(wav)
+        self.assertEqual(unsent_calls[0], 1)
+        self.assertEqual(cm_u.exception.retries_used, 0)
+
+        # Same check for Doubao _run_flash
+        reset_rate_limit_pacers()
+        reset_doubao_slot_cache()
+        db_u_now = [800.0]
+        db_u_calls = [0]
+        db_pacer_key = make_rate_pacer_key(
+            "doubao", "https://openspeech.bytedance.com/api/v3/auc/bigmodel", f"|{env['DOUBAO_SPEECH_API_KEY']}"
+        )
+
+        def _db_sleep_inject(sec: float) -> None:
+            db_u_now[0] += sec
+            _RATE_PACER.note_rate_limit(db_pacer_key, now=db_u_now[0], retry_after_sec=120.0)
+
+        cfg_db_u = Config()
+        cfg_db_u.asr.provider = "doubao"
+        cfg_db_u.asr.doubao_resource_id = "volc.bigasr.auc_turbo"
+        cfg_db_u.asr.timeout_sec = 10.0
+        cfg_db_u.asr.max_retries = 2
+        prov_db_u = create_asr_provider(
+            cfg_db_u,
+            resolve_credentials(cfg_db_u, env),
+            env=env,
+            transport=lambda _r: (
+                db_u_calls.__setitem__(0, db_u_calls[0] + 1),
+                HttpResponse(429, {"x-api-status-code": "45000292", "x-api-message": "quota exceeded for types: qps"}, b"{}"),
+            )[1],
+            clock_fn=lambda: db_u_now[0],
+            sleep_fn=_db_sleep_inject,
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(AsrError) as cm_db_u:
+            prov_db_u.transcribe(wav)
+        self.assertEqual(db_u_calls[0], 1)
+        self.assertEqual(cm_db_u.exception.retries_used, 0)
+
+        # 4. classify_http_response_rate_limit edge cases
+        self.assertEqual(classify_http_response_rate_limit("openrouter", 200, {}, b""), (False, None, False))
+        self.assertEqual(classify_http_response_rate_limit("openrouter", 200, {}, b'{"text":"hello"}'), (False, None, False))
+        self.assertEqual(
+            classify_http_response_rate_limit("openrouter", 200, {}, b'{"text":"fix the error in main.py"}'),
+            (False, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit("openrouter", 200, {}, b'{"error":{"code":429,"message":"rl"}}'),
+            (True, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit("openrouter", 429, {"Retry-After": "3"}, b"Too Many Requests"),
+            (True, 3.0, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit("openrouter", 429, {}, b"[1, 2, 3]"),
+            (True, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit(
+                "openrouter", 429, {}, b'{"error":{"code":"insufficient_quota","message":"quota"}}'
+            ),
+            (False, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit("doubao", 200, {"x-api-status-code": "20000000"}, b'{"result":{"text":"ok"}}'),
+            (False, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit("doubao", 403, {}, b'{"header":{"code":"45000292","message":"quota exceeded for types: qps"}}'),
+            (True, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit("doubao", 429, {}, b"rate limit exceeded"),
+            (True, None, False),
+        )
+        reset_rate_limit_pacers()
+
+    def test_dashscope_recitation_rescue_shares_unified_retry_budget_by_error_kind(self) -> None:
+        env = {"DASHSCOPE_API_KEY": "ali_" + ("u" * 16)}
+        wav = _sample_wav()
+        ctx = AsrContext(
+            hotwords=(
+                "AlphaTerm",
+                "BetaTerm",
+                "GammaTerm",
+                "DeltaTerm",
+                "EpsilonTerm",
+                "ZetaTerm",
+                "EtaTerm",
+                "ThetaTerm",
+            )
+        )
+        recite_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "AlphaTerm, BetaTerm, GammaTerm, DeltaTerm, EpsilonTerm, ZetaTerm, EtaTerm, ThetaTerm"
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        clean_body = json.dumps(
+            {"choices": [{"message": {"content": "正常口述内容"}}]}
+        ).encode("utf-8")
+        rl_resp = HttpResponse(429, {"Retry-After": "1"}, b'{"error":{"code":"Throttling.RateQuota","message":"rate limit"}}')
+        s503_resp = HttpResponse(503, {}, b'{"error":{"code":"ServiceUnavailable","message":"busy"}}')
+
+        def _run_case(max_retries: int, responses: list[HttpResponse]) -> tuple[AsrResult | None, AsrError | None, int]:
+            reset_rate_limit_pacers()
+            now_d = [1000.0]
+            idx = [0]
+
+            def _tx(_req: HttpRequest) -> HttpResponse:
+                i = idx[0]
+                idx[0] += 1
+                now_d[0] += 0.1
+                return responses[i] if i < len(responses) else responses[-1]
+
+            cfg = Config()
+            cfg.asr.provider = "dashscope"
+            cfg.asr.max_retries = max_retries
+            cfg.asr.timeout_sec = 60.0
+            prov = create_asr_provider(
+                cfg,
+                resolve_credentials(cfg, env),
+                env=env,
+                transport=_tx,
+                clock_fn=lambda: now_d[0],
+                sleep_fn=lambda s: now_d.__setitem__(0, now_d[0] + max(0.0, float(s))),
+                rand_fn=lambda: 0.0,
+            )
+            try:
+                return prov.transcribe(wav, context=ctx), None, idx[0]
+            except AsrError as err:
+                return None, err, idx[0]
+
+        # 1. max_retries=2: primary uses 1x 429 retry then recites; rescue hits persistent 429 ->
+        #    total retries strictly capped at 5 (1 primary + 4 rescue = 5 retries, 7 HTTP calls total, NEVER 6/8!)
+        res1, err1, calls1 = _run_case(
+            2,
+            [
+                rl_resp,
+                HttpResponse(200, {"content-type": "application/json"}, recite_body),
+                rl_resp,
+                rl_resp,
+                rl_resp,
+                rl_resp,
+                rl_resp,
+                rl_resp,
+            ],
+        )
+        self.assertIsNone(res1)
+        assert err1 is not None
+        self.assertEqual(calls1, 7)
+        self.assertEqual(err1.retries_used, 5)
+
+        # 2. max_retries=2: primary uses 2x 429 retries then recites; rescue STILL gets remaining 3x 429 retries!
+        res2, err2, calls2 = _run_case(
+            2,
+            [
+                rl_resp,
+                rl_resp,
+                HttpResponse(200, {"content-type": "application/json"}, recite_body),
+                rl_resp,
+                rl_resp,
+                HttpResponse(200, {"content-type": "application/json"}, clean_body),
+            ],
+        )
+        self.assertIsNone(err2)
+        assert res2 is not None
+        self.assertEqual(res2.text, "正常口述内容")
+        self.assertTrue(res2.recitation_rescued)
+        self.assertEqual(res2.retries, 4)
+        self.assertEqual(calls2, 6)
+
+        # 3. max_retries=2: primary uses 2x 429 retries then recites; rescue hits transient 503 ->
+        #    transient cap is 2 so rescue does 0 retries and reports cumulative retries_used == 2.
+        res3, err3, calls3 = _run_case(
+            2,
+            [
+                rl_resp,
+                rl_resp,
+                HttpResponse(200, {"content-type": "application/json"}, recite_body),
+                s503_resp,
+                s503_resp,
+            ],
+        )
+        self.assertIsNone(res3)
+        assert err3 is not None
+        self.assertEqual(calls3, 4)
+        self.assertEqual(err3.retries_used, 2)
+
+        # 4. max_retries=0: primary recites -> rescue still performs its 1 initial request, hits 429 -> 0 retries!
+        res4, err4, calls4 = _run_case(
+            0,
+            [
+                HttpResponse(200, {"content-type": "application/json"}, recite_body),
+                rl_resp,
+                rl_resp,
+            ],
+        )
+        self.assertIsNone(res4)
+        assert err4 is not None
+        self.assertEqual(calls4, 2)
+        self.assertEqual(err4.retries_used, 0)
+        reset_rate_limit_pacers()
+
 
 if __name__ == "__main__":
     unittest.main()

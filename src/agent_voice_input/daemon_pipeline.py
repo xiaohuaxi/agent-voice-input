@@ -748,6 +748,11 @@ def _transcribe_wav_chunks(
             single_res = eff_asr.transcribe(
                 wav_bytes, context=asr_ctx, is_cancelled=cancel_check, cancel_token=cancel_token
             )
+        except OperationCancelled as single_cancel:
+            single_retries = max(0, int(getattr(single_cancel, "retries_used", 0) or 0))
+            if state_out is not None and single_retries > 0:
+                state_out.asr_retries = max(int(state_out.asr_retries or 0), single_retries)
+            raise
         except Exception as single_exc:
             single_retries = max(0, int(getattr(single_exc, "retries_used", 0) or 0))
             if state_out is not None:
@@ -803,7 +808,12 @@ def _transcribe_wav_chunks(
                         if r_used > chunk_retries[idx]:
                             chunk_retries[idx] = r_used
                 return res
-            except OperationCancelled:
+            except OperationCancelled as cancel_exc:
+                r_used = max(0, int(getattr(cancel_exc, "retries_used", 0) or 0))
+                if r_used > 0:
+                    with first_exc_lock:
+                        if r_used > chunk_retries[idx]:
+                            chunk_retries[idx] = r_used
                 return None
             except Exception as exc:
                 r_used = max(0, int(getattr(exc, "retries_used", 0) or 0))
@@ -882,10 +892,6 @@ def _transcribe_wav_chunks(
                 all_done = not pending
                 with first_exc_lock:
                     total_fail_retries = sum(chunk_retries)
-                if state_out is not None:
-                    state_out.asr_chunks = len(infos)
-                    state_out.asr_chunk_secs = chunk_secs
-                    state_out.asr_retries = total_fail_retries
                 try:
                     setattr(err, "_asr_chunks", len(infos))
                     setattr(err, "_asr_chunk_secs", chunk_secs)
@@ -900,9 +906,25 @@ def _transcribe_wav_chunks(
                     if fut.done() and not fut.cancelled() and fut.exception() is None:
                         results[idx] = fut.result()
         finally:
+            with first_exc_lock:
+                total_chunk_retries = sum(chunk_retries)
+            if state_out is not None:
+                state_out.asr_chunks = len(infos)
+                state_out.asr_chunk_secs = chunk_secs
+                state_out.asr_retries = max(int(state_out.asr_retries or 0), total_chunk_retries)
             pool.shutdown(wait=all_done, cancel_futures=True)
 
-    _raise_if_cancelled(cancel_token, cancel_check=cancel_check)
+    try:
+        _raise_if_cancelled(cancel_token, cancel_check=cancel_check)
+    except OperationCancelled as cancel_exc:
+        with first_exc_lock:
+            total_cancel_retries = sum(chunk_retries)
+        if total_cancel_retries > 0:
+            cancel_exc.retries_used = max(
+                total_cancel_retries,
+                int(getattr(cancel_exc, "retries_used", 0) or 0),
+            )
+        raise
 
     def _sum_opt(vals: Sequence[int | None]) -> int | None:
         present = [v for v in vals if v is not None]
