@@ -142,6 +142,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
         sys.exit(1)
 
     model_options = [
+        {{"value": "gemini-helium", "name": "Gemini Helium"}},
         {{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}},
         {{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}},
         {{"value": "gpt-oss-120b-medium", "name": "Fixed Medium"}},
@@ -483,11 +484,11 @@ class TestAgyConfigAndContracts(unittest.TestCase):
     def test_provider_tables_api_and_auto_exclusion(self) -> None:
         self.assertIn("agy", VALID_REFINER_PROVIDERS)
         self.assertNotIn("agy", REFINER_AUTO_PRIORITY)
-        self.assertEqual(DEFAULT_REFINER_MODELS["agy"], "gemini-4-hydrogen")
+        self.assertEqual(DEFAULT_REFINER_MODELS["agy"], "gemini-helium")
         self.assertEqual(DEFAULT_REFINER_EFFORTS["agy"], "low")
 
         cfg = Config(refiner=RefinerConfig(provider="agy"))
-        self.assertEqual(cfg.refiner.effective_model("agy"), "gemini-4-hydrogen")
+        self.assertEqual(cfg.refiner.effective_model("agy"), "gemini-helium")
         self.assertEqual(cfg.refiner.effective_effort("agy"), "low")
         self.assertEqual(cfg.refiner.effective_api("agy"), "agy-acp")
         self.assertFalse(cfg.refiner.has_explicit_effort("agy"))
@@ -508,7 +509,7 @@ class TestAgyConfigAndContracts(unittest.TestCase):
 
             # Explicit effort tracking via load_config
             cfg_file = root / "config.toml"
-            cfg_file.write_text('[refiner]\nprovider = "agy"\nmodel = "gemini-4-hydrogen-medium"\n', encoding="utf-8")
+            cfg_file.write_text('[refiner]\nprovider = "agy"\nmodel = "gemini-helium-medium"\n', encoding="utf-8")
             loaded, _ = load_config(config_path=cfg_file, env=env, home_dir=root, load_default_env_files=False)
             self.assertFalse(loaded.refiner.has_explicit_effort("agy"))
             self.assertEqual(loaded.refiner.effort, "low")
@@ -567,7 +568,7 @@ class TestAgyConfigAndContracts(unittest.TestCase):
             exp_ok = explain_pipeline_selection(cfg_agy, env={"HOME": td, "PATH": str(bin_dir)})
             self.assertEqual(exp_ok["refiner"]["provider"], "agy")
             self.assertEqual(exp_ok["refiner"]["api"], "agy-acp")
-            self.assertEqual(exp_ok["refiner"]["model"], "gemini-4-hydrogen")
+            self.assertEqual(exp_ok["refiner"]["model"], "gemini-helium")
             self.assertEqual(exp_ok["refiner"]["effort"], "low")
             self.assertTrue(exp_ok["refiner"]["ready"])
             self.assertIn(str(path_agy), exp_ok["refiner"]["reason"])
@@ -617,16 +618,20 @@ class TestAgyConfigAndContracts(unittest.TestCase):
         self.assertIsNone(_agy_select_reject_option_id("not-a-list"))
 
         # Model & effort matching
-        self.assertEqual(_agy_match_model("gemini-4-hydrogen", ["gemini-4-hydrogen"]), ("gemini-4-hydrogen", None))
+        self.assertEqual(_agy_match_model("gemini-helium", ["gemini-helium"]), ("gemini-helium", None))
         self.assertEqual(
-            _agy_match_model("gemini-4-hydrogen-medium", ["gemini-4-hydrogen"]),
-            ("gemini-4-hydrogen", "medium"),
+            _agy_match_model("gemini-helium-medium", ["gemini-helium"]),
+            ("gemini-helium", "medium"),
+        )
+        self.assertEqual(
+            _agy_match_model("gemini-helium-minimal", ["gemini-helium"]),
+            ("gemini-helium", "minimal"),
         )
         with self.assertRaises(_AgyRpcError) as cm_empty:
-            _agy_match_model("gemini-4-hydrogen", [])
+            _agy_match_model("gemini-helium", [])
         self.assertEqual(cm_empty.exception.source, "config")
         with self.assertRaises(_AgyRpcError) as cm_unk:
-            _agy_match_model("nonexistent-model", ["gemini-4-hydrogen"])
+            _agy_match_model("nonexistent-model", ["gemini-helium"])
         self.assertEqual(cm_unk.exception.source, "config")
 
         cfg_opts = [
@@ -636,35 +641,71 @@ class TestAgyConfigAndContracts(unittest.TestCase):
                 "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}],
             }
         ]
+        cfg_with_minimal = [
+            {
+                "id": "thought_level",
+                "currentValue": "high",
+                "options": [
+                    {"value": "minimal"},
+                    {"value": "low"},
+                    {"value": "medium"},
+                    {"value": "high"},
+                    {"value": "xhigh"},
+                ],
+            }
+        ]
         self.assertEqual(
             _agy_match_effort(
-                "gemini-4-hydrogen", "none", effort_explicit=True, implied_effort=None, config_options=cfg_opts
+                "gemini-helium", "none", effort_explicit=True, implied_effort=None, config_options=cfg_opts
             ),
             "low",
         )
         self.assertEqual(
             _agy_match_effort(
-                "gemini-4-hydrogen", "minimal", effort_explicit=True, implied_effort=None, config_options=cfg_opts
+                "gemini-helium", "minimal", effort_explicit=True, implied_effort=None, config_options=cfg_opts
             ),
             "low",
         )
         self.assertEqual(
             _agy_match_effort(
-                "gemini-4-hydrogen", "max", effort_explicit=True, implied_effort=None, config_options=cfg_opts
+                "gemini-helium", "minimal", effort_explicit=True, implied_effort=None, config_options=cfg_with_minimal
+            ),
+            "minimal",
+        )
+        self.assertEqual(
+            _agy_match_effort(
+                "gemini-helium", "none", effort_explicit=True, implied_effort=None, config_options=cfg_with_minimal
+            ),
+            "minimal",
+        )
+        self.assertEqual(
+            _agy_match_effort(
+                "gemini-helium", "low", effort_explicit=False, implied_effort="minimal", config_options=cfg_with_minimal
+            ),
+            "minimal",
+        )
+        with self.assertRaises(_AgyRpcError) as cm_min_conf:
+            _agy_match_effort(
+                "gemini-helium", "low", effort_explicit=True, implied_effort="minimal", config_options=cfg_with_minimal
+            )
+        self.assertEqual(cm_min_conf.exception.source, "config")
+        self.assertEqual(
+            _agy_match_effort(
+                "gemini-helium", "max", effort_explicit=True, implied_effort=None, config_options=cfg_opts
             ),
             "xhigh",
         )
         # Model suffix + default non-explicit effort uses suffix cleanly
         self.assertEqual(
             _agy_match_effort(
-                "gemini-4-hydrogen", "low", effort_explicit=False, implied_effort="medium", config_options=cfg_opts
+                "gemini-helium", "low", effort_explicit=False, implied_effort="medium", config_options=cfg_opts
             ),
             "medium",
         )
         # Conflict between suffix and explicit effort raises config error
         with self.assertRaises(_AgyRpcError) as cm_conf:
             _agy_match_effort(
-                "gemini-4-hydrogen", "high", effort_explicit=True, implied_effort="low", config_options=cfg_opts
+                "gemini-helium", "high", effort_explicit=True, implied_effort="low", config_options=cfg_opts
             )
         self.assertEqual(cm_conf.exception.source, "config")
         # Fixed-effort / non-thinking model without thought_level: "none" is ignored safely
@@ -686,7 +727,7 @@ class TestAgyConfigAndContracts(unittest.TestCase):
         cfg_with_none = [{"id": "thought_level", "options": [{"value": "none"}, {"value": "low"}, {"value": "high"}]}]
         self.assertEqual(
             _agy_match_effort(
-                "gemini-4-hydrogen", "none", effort_explicit=True, implied_effort=None, config_options=cfg_with_none
+                "gemini-helium", "none", effort_explicit=True, implied_effort=None, config_options=cfg_with_none
             ),
             "none",
         )
@@ -697,6 +738,11 @@ class TestAgyConfigAndContracts(unittest.TestCase):
             ),
             "medium",
         )
+        with self.assertRaises(_AgyRpcError) as cm_min_unsup:
+            _agy_match_effort(
+                "gemini-3.8-pro", "minimal", effort_explicit=True, implied_effort=None, config_options=cfg_med_only
+            )
+        self.assertEqual(cm_min_unsup.exception.source, "config")
         # xhigh maps to extra when backend only offers extra
         cfg_extra = [{"id": "thought_level", "options": [{"value": "low"}, {"value": "extra"}]}]
         self.assertEqual(
@@ -755,8 +801,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 )
                 self.assertEqual(r1.used_fallback, "")
                 self.assertEqual(r1.provider, "agy")
-                self.assertEqual(r1.model, "gemini-4-hydrogen")
-                self.assertEqual(r1.text, "CLEAN[gemini-4-hydrogen/low]: 你好测试第一句")
+                self.assertEqual(r1.model, "gemini-helium")
+                self.assertEqual(r1.text, "CLEAN[gemini-helium/low]: 你好测试第一句")
                 self.assertEqual(r1.input_tokens, 1500)
                 self.assertEqual(r1.cached_input_tokens, 0)
                 self.assertEqual(r1.output_tokens, 50)
@@ -784,7 +830,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     fallback_context="block one context",
                 )
                 self.assertEqual(r2.used_fallback, "")
-                self.assertEqual(r2.text, "CLEAN[gemini-4-hydrogen/low]: 第二句继续")
+                self.assertEqual(r2.text, "CLEAN[gemini-helium/low]: 第二句继续")
                 self.assertEqual(r2.input_tokens, 1400)
                 self.assertEqual(r2.cached_input_tokens, 1200)
                 self.assertEqual(r2.output_tokens, 45)
@@ -797,7 +843,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     fallback_context="block one context",
                 )
                 self.assertEqual(r3.used_fallback, "")
-                self.assertEqual(r3.text, "CLEAN[gemini-4-hydrogen/low]: 第三句轮转")
+                self.assertEqual(r3.text, "CLEAN[gemini-helium/low]: 第三句轮转")
 
                 # Turn 4: context prefix invalidated -> opens fresh session/new even though turn_count < max_turns
                 r4 = ref.refine(
@@ -896,18 +942,18 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rt_dir, _, env = self._setup_fake_env(td)
             # Suffix without explicit effort -> splits cleanly
-            cfg_ok = Config(refiner=RefinerConfig(provider="agy", model="gemini-4-hydrogen-medium"))
+            cfg_ok = Config(refiner=RefinerConfig(provider="agy", model="gemini-helium-medium"))
             ref_ok = AgyRefiner(cfg_ok, env=env, runtime_dir=rt_dir)
             try:
                 res = ref_ok.refine("hello suffix")
                 self.assertEqual(res.used_fallback, "")
-                self.assertEqual(res.model, "gemini-4-hydrogen")
-                self.assertEqual(res.text, "CLEAN[gemini-4-hydrogen/medium]: hello suffix")
+                self.assertEqual(res.model, "gemini-helium")
+                self.assertEqual(res.text, "CLEAN[gemini-helium/medium]: hello suffix")
             finally:
                 ref_ok.close()
 
             # Suffix conflicts with explicit effort -> non-retryable config fallback
-            cfg_bad = Config(refiner=RefinerConfig(provider="agy", model="gemini-4-hydrogen-low", effort="high"))
+            cfg_bad = Config(refiner=RefinerConfig(provider="agy", model="gemini-helium-low", effort="high"))
             ref_bad = AgyRefiner(cfg_bad, env=env, runtime_dir=rt_dir)
             try:
                 res_bad = ref_bad.refine("hello conflict")
@@ -1628,9 +1674,9 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 ra = ref.refine("会话A正文", session_key="sess-A", fallback_context="ctx-A")
                 rb = ref.refine("会话B正文", session_key="sess-B", fallback_context="ctx-B")
                 self.assertEqual(ra.used_fallback, "")
-                self.assertEqual(ra.text, "CLEAN[gemini-4-hydrogen/low]: 会话A正文")
+                self.assertEqual(ra.text, "CLEAN[gemini-helium/low]: 会话A正文")
                 self.assertEqual(rb.used_fallback, "")
-                self.assertEqual(rb.text, "CLEAN[gemini-4-hydrogen/low]: 会话B正文")
+                self.assertEqual(rb.text, "CLEAN[gemini-helium/low]: 会话B正文")
                 self.assertNotIn("PRE_PROMPT_STRAY_TEXT", ra.text)
                 self.assertNotIn("PRE_PROMPT_STRAY_TEXT", rb.text)
                 self.assertNotIn("LEAKED_FROM_SESSION_A", rb.text)
@@ -1653,13 +1699,13 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 with patch.object(threading.Timer, "start", side_effect=RuntimeError("can't start new thread")):
                     r1 = ref.refine("定时器失败也返回结果", session_key="sess-timer", fallback_context="ctx-t")
                 self.assertEqual(r1.used_fallback, "")
-                self.assertEqual(r1.text, "CLEAN[gemini-4-hydrogen/low]: 定时器失败也返回结果")
+                self.assertEqual(r1.text, "CLEAN[gemini-helium/low]: 定时器失败也返回结果")
                 self.assertIsNone(ref._worker)
                 self.assertEqual(len(ref._active_procs), 0)
                 # Locks must be released: a follow-up refine on the same session_key succeeds immediately without deadlocking
                 r2 = ref.refine("后续轮次不死锁", session_key="sess-timer", fallback_context="ctx-t")
                 self.assertEqual(r2.used_fallback, "")
-                self.assertEqual(r2.text, "CLEAN[gemini-4-hydrogen/low]: 后续轮次不死锁")
+                self.assertEqual(r2.text, "CLEAN[gemini-helium/low]: 后续轮次不死锁")
             finally:
                 ref.close()
 
@@ -1858,7 +1904,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             ):
                 cli_doctor._cmd_doctor(cfg, merged_env, as_json=False, ping=False, remote_ping=False)
             doc_out = buf_doc.getvalue()
-            self.assertIn("[refiner]   OK agy (model=gemini-4-hydrogen, api=agy-acp, effort=low", doc_out)
+            self.assertIn("[refiner]   OK agy (model=gemini-helium, api=agy-acp, effort=low", doc_out)
             self.assertIn(str(fake_agy), doc_out)
 
             buf_miss = io.StringIO()

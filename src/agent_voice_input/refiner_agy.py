@@ -121,7 +121,7 @@ _AGY_ENV_PREFIXES: tuple[str, ...] = (
     "LC_",
 )
 _AGY_INTERNAL_TOOLS: frozenset[str] = frozenset({"manage_task", "finish"})
-_AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("low", "medium", "high", "xhigh", "extra", "max")
+_AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "extra", "max")
 _AGY_FILTER_NOTICE = "This request was blocked by Gemini's filters"
 _AGY_REFUSAL_STOPS: frozenset[str] = frozenset({"refusal", "safety", "content_filter"})
 _AGY_KNOWN_ERROR_STOPS: frozenset[str] = frozenset({"max_tokens", "cancelled", "max_turn_requests"})
@@ -442,8 +442,6 @@ def _agy_option_values(entry: Mapping[str, Any] | None) -> list[str]:
 
 def _agy_canonical_effort_token(raw: str) -> str:
     low = raw.strip().lower()
-    if low in ("none", "minimal"):
-        return "low"
     if low in ("max", "extra"):
         return "xhigh"
     return low
@@ -516,9 +514,14 @@ def _agy_match_effort(
             if lvl in tl_values:
                 return lvl
         return tl_values[0]
-    cand = _agy_canonical_effort_token(desired)
-    if cand == "xhigh" and "extra" in tl_values and "xhigh" not in tl_values:
-        cand = "extra"
+    if desired == "minimal":
+        if "minimal" in tl_values:
+            return "minimal"
+        cand = "low"
+    else:
+        cand = _agy_canonical_effort_token(desired)
+        if cand == "xhigh" and "extra" in tl_values and "xhigh" not in tl_values:
+            cand = "extra"
     if cand not in tl_values:
         raise _AgyRpcError(
             f"agy model {target_model or '<default>'!r} does not accept effort {desired!r} "

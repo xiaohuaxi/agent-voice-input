@@ -108,6 +108,7 @@ def log(rec):
     with open(LOG_PATH, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\\n")
 model_options = [
+    {{"value": "gemini-helium", "name": "Gemini Helium"}},
     {{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}},
     {{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}},
 ]
@@ -118,7 +119,7 @@ tl_options = [
 ]
 sessions_cfg = {{}}
 def cfg_opts(sid):
-    cur_m, cur_t = sessions_cfg.get(sid, ("gemini-4-hydrogen", "low"))
+    cur_m, cur_t = sessions_cfg.get(sid, ("gemini-helium", "low"))
     return [
         {{"id": "model", "currentValue": cur_m, "options": model_options}},
         {{"id": "thought_level", "currentValue": cur_t, "options": tl_options}},
@@ -140,15 +141,15 @@ for raw in sys.stdin:
     elif method == "session/new":
         sid_seq += 1
         sid = f"11111111-2222-3333-4444-{{sid_seq:012d}}"
-        sessions_cfg[sid] = ("gemini-4-hydrogen", "low")
+        sessions_cfg[sid] = ("gemini-helium", "low")
         resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": cfg_opts(sid)}}}}
     elif method == "session/resume":
         sid = params.get("sessionId", "")
-        sessions_cfg.setdefault(sid, ("gemini-4-hydrogen", "low"))
+        sessions_cfg.setdefault(sid, ("gemini-helium", "low"))
         resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": cfg_opts(sid)}}}}
     elif method == "session/set_config_option":
         sid = params.get("sessionId", "")
-        cur_m, cur_t = sessions_cfg.get(sid, ("gemini-4-hydrogen", "low"))
+        cur_m, cur_t = sessions_cfg.get(sid, ("gemini-helium", "low"))
         if params.get("configId") == "model":
             cur_m = params.get("value", cur_m)
         elif params.get("configId") == "thought_level":
