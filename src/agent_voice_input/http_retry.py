@@ -267,6 +267,9 @@ def classify_http_failure(
     return "never", None, False
 
 
+_DOUBAO_NON_ERROR_CODES = frozenset({"20000000", "20000001", "20000002", "20000003"})
+
+
 def classify_http_response_rate_limit(
     provider: str,
     status: int,
@@ -280,7 +283,7 @@ def classify_http_response_rate_limit(
     if prov == "doubao":
         api_code = _header_ci(headers, "x-api-status-code")
         api_msg = _header_ci(headers, "x-api-message")
-        if status == 200 and api_code in ("20000000", "20000001", "20000002", "20000003"):
+        if status == 200 and api_code in _DOUBAO_NON_ERROR_CODES:
             return False, None, False
     elif status == 200:
         if not body:
@@ -311,6 +314,10 @@ def classify_http_response_rate_limit(
         hdr_obj = data.get("header") if isinstance(data.get("header"), Mapping) else {}
         if not api_code:
             api_code = str(hdr_obj.get("code") or data.get("code") or "").strip()
+        if status == 200 and api_code in _DOUBAO_NON_ERROR_CODES:
+            return False, None, False
+        if status == 200 and not non_json and not api_code and isinstance(data.get("result"), Mapping):
+            return False, None, False
         if not api_msg:
             api_msg = str(hdr_obj.get("message") or data.get("message") or "").strip()
             if not api_msg and stripped:
@@ -542,6 +549,7 @@ def compute_retry_delay(
 @dataclass
 class _PacerBucket:
     next_allowed_at: float = 0.0
+    blocked_until: float = 0.0
     cooldown_until: float = 0.0
     serialize_until: float = 0.0
     min_interval_sec: float = 0.55
@@ -600,7 +608,8 @@ class _ProviderRatePacer:
                 if (retry_after_sec is not None and retry_after_sec > 0)
                 else b.min_interval_sec
             )
-            b.next_allowed_at = max(b.next_allowed_at, now + floor_wait)
+            b.blocked_until = max(b.blocked_until, now + floor_wait)
+            b.next_allowed_at = max(b.next_allowed_at, b.blocked_until)
             cd_until = max(now + float(cooldown_sec), b.next_allowed_at)
             b.cooldown_until = max(b.cooldown_until, cd_until)
             b.serialize_until = max(b.serialize_until, cd_until)
@@ -662,14 +671,16 @@ class _ProviderRatePacer:
             with self._lock:
                 now2 = clock_fn()
                 if now2 < b.cooldown_until:
-                    slot_at = max(now2, b.next_allowed_at)
+                    slot_at = max(now2, b.next_allowed_at, b.blocked_until)
                     if deadline is not None and slot_at >= deadline:
                         raise TimeoutError("rate-limit pacing exceeded remaining timeout budget")
                     b.next_allowed_at = slot_at + b.min_interval_sec
                     wait_sec = max(0.0, slot_at - now2)
+                    waited_until = slot_at
                 else:
                     wait_sec = 0.0
-            if wait_sec > 0:
+                    waited_until = now2
+            while wait_sec > 0:
                 waited = True
                 sleep_cooperative(
                     wait_sec,
@@ -677,6 +688,19 @@ class _ProviderRatePacer:
                     is_cancelled=eff_cancelled,
                     cancel_token=cancel_token,
                 )
+                if eff_cancelled is not None and eff_cancelled():
+                    break
+                with self._lock:
+                    now_after = clock_fn()
+                    if b.blocked_until > waited_until and b.blocked_until > now_after:
+                        target_at = b.blocked_until
+                        if deadline is not None and target_at >= deadline:
+                            raise TimeoutError("rate-limit pacing exceeded remaining timeout budget")
+                        b.next_allowed_at = max(b.next_allowed_at, target_at + b.min_interval_sec)
+                        wait_sec = target_at - now_after
+                        waited_until = target_at
+                    else:
+                        wait_sec = 0.0
             yield waited
         finally:
             if acquired_serial:

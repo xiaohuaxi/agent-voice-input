@@ -6602,6 +6602,279 @@ class SessionCtxTests(unittest.TestCase):
         self.assertEqual(err4.retries_used, 0)
         reset_rate_limit_pacers()
 
+    def test_r1_followup_pacer_recheck_and_doubao_200_success_no_false_rate_limit(self) -> None:
+        from agent_voice_input.asr_doubao import reset_doubao_slot_cache
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.http_retry import (
+            _RATE_PACER,
+            classify_http_response_rate_limit,
+            make_rate_pacer_key,
+        )
+
+        # 1a. Two-thread deterministic regression: Thread A enters a short pacer wait (1.26s -> 1.56s);
+        #     while A is sleeping, Thread B registers Retry-After: 10 at t=1.26s.
+        #     When A wakes up at t=1.56s, A MUST re-check blocked_until and wait until 11.26s
+        #     instead of sending early at 1.56s, AND must NOT double-wait on its own next_allowed_at slot!
+        reset_rate_limit_pacers()
+        pkey = "openrouter|openrouter.ai|r1_followup_recheck"
+        # Prime bucket with an initial short 429 block at t=0.001s, then advance next_allowed_at to 1.56s
+        _RATE_PACER.note_rate_limit(pkey, now=0.001, retry_after_sec=None, min_interval_sec=0.55)
+        with _RATE_PACER._lock:
+            _RATE_PACER._buckets[pkey].next_allowed_at = 1.56
+
+        clock_a = [1.26]
+        sleeps_a: list[float] = []
+        sent_at_a: list[float] = []
+        a_in_first_sleep = threading.Event()
+        b_registered_ra = threading.Event()
+        err_a: list[BaseException] = []
+
+        def _sleep_a(sec: float) -> None:
+            sleeps_a.append(round(sec, 4))
+            if len(sleeps_a) == 1:
+                a_in_first_sleep.set()
+                self.assertTrue(b_registered_ra.wait(timeout=2.0))
+            clock_a[0] += sec
+
+        def _run_a() -> None:
+            try:
+                with _RATE_PACER.guard(
+                    pkey,
+                    deadline=30.0,
+                    clock_fn=lambda: clock_a[0],
+                    sleep_fn=_sleep_a,
+                ) as waited:
+                    self.assertTrue(waited)
+                    sent_at_a.append(round(clock_a[0], 4))
+            except BaseException as exc:
+                err_a.append(exc)
+
+        def _run_b() -> None:
+            self.assertTrue(a_in_first_sleep.wait(timeout=2.0))
+            _RATE_PACER.note_rate_limit(pkey, now=1.26, retry_after_sec=10.0)
+            b_registered_ra.set()
+
+        th_a = threading.Thread(target=_run_a, daemon=True)
+        th_b = threading.Thread(target=_run_b, daemon=True)
+        th_a.start()
+        th_b.start()
+        th_a.join(timeout=3.0)
+        th_b.join(timeout=3.0)
+        self.assertEqual(err_a, [])
+        self.assertEqual(len(sleeps_a), 2)
+        self.assertAlmostEqual(sleeps_a[0], 0.3, places=3)
+        self.assertAlmostEqual(sleeps_a[1], 9.7, places=3)
+        self.assertEqual(sent_at_a, [11.26])
+        # Next caller after A gets staggered beyond 11.26 + min_interval_sec
+        self.assertGreater(
+            _RATE_PACER._buckets[pkey].next_allowed_at,
+            11.26,
+        )
+
+        # 1b. If the newly registered Retry-After exceeds Thread A's deadline, A aborts with TimeoutError
+        #     after waking up instead of sleeping past deadline or sending early.
+        reset_rate_limit_pacers()
+        pkey_to = "openrouter|openrouter.ai|r1_followup_recheck_timeout"
+        _RATE_PACER.note_rate_limit(pkey_to, now=0.001, retry_after_sec=None, min_interval_sec=0.55)
+        with _RATE_PACER._lock:
+            _RATE_PACER._buckets[pkey_to].next_allowed_at = 1.56
+
+        clock_to = [1.26]
+        sleeps_to: list[float] = []
+        entered_yield = [False]
+        to_in_sleep = threading.Event()
+        b_done_to = threading.Event()
+        err_to: list[BaseException] = []
+
+        def _sleep_to(sec: float) -> None:
+            sleeps_to.append(round(sec, 4))
+            to_in_sleep.set()
+            self.assertTrue(b_done_to.wait(timeout=2.0))
+            clock_to[0] += sec
+
+        def _run_a_to() -> None:
+            try:
+                with _RATE_PACER.guard(
+                    pkey_to,
+                    deadline=5.0,
+                    clock_fn=lambda: clock_to[0],
+                    sleep_fn=_sleep_to,
+                ):
+                    entered_yield[0] = True
+            except BaseException as exc:
+                err_to.append(exc)
+
+        def _run_b_to() -> None:
+            self.assertTrue(to_in_sleep.wait(timeout=2.0))
+            _RATE_PACER.note_rate_limit(pkey_to, now=1.26, retry_after_sec=10.0)
+            b_done_to.set()
+
+        th_a2 = threading.Thread(target=_run_a_to, daemon=True)
+        th_b2 = threading.Thread(target=_run_b_to, daemon=True)
+        th_a2.start()
+        th_b2.start()
+        th_a2.join(timeout=3.0)
+        th_b2.join(timeout=3.0)
+        self.assertFalse(entered_yield[0])
+        self.assertEqual(len(sleeps_to), 1)
+        self.assertEqual(len(err_to), 1)
+        self.assertIsInstance(err_to[0], TimeoutError)
+
+        # 1c. Normal pacing without any new note_rate_limit sleeps once and does NOT re-wait on own slot;
+        #     cooperative cancel during wait exits immediately without looping.
+        reset_rate_limit_pacers()
+        pkey_ok = "openrouter|openrouter.ai|r1_followup_no_double_wait"
+        _RATE_PACER.note_rate_limit(pkey_ok, now=10.0, retry_after_sec=1.0, min_interval_sec=0.55)
+        clock_ok = [10.0]
+        sleeps_ok: list[float] = []
+        with _RATE_PACER.guard(
+            pkey_ok,
+            deadline=30.0,
+            clock_fn=lambda: clock_ok[0],
+            sleep_fn=lambda s: (sleeps_ok.append(round(s, 4)), clock_ok.__setitem__(0, clock_ok[0] + s))[0],  # type: ignore[func-returns-value]
+        ):
+            pass
+        self.assertEqual(sleeps_ok, [1.0])
+        self.assertAlmostEqual(clock_ok[0], 11.0, places=3)
+
+        tok = CancelToken()
+        clock_c = [11.0]
+        sleeps_c: list[float] = []
+
+        def _sleep_cancel(sec: float) -> None:
+            sleeps_c.append(round(sec, 4))
+            _RATE_PACER.note_rate_limit(pkey_ok, now=11.0, retry_after_sec=10.0)
+            tok.cancel("user abort")
+
+        with _RATE_PACER.guard(
+            pkey_ok,
+            deadline=30.0,
+            clock_fn=lambda: clock_c[0],
+            sleep_fn=_sleep_cancel,
+            cancel_token=tok,
+        ):
+            pass
+        self.assertEqual(len(sleeps_c), 1)
+
+        # 2. Doubao HTTP 200 success JSON without x-api-status-code header MUST NEVER trigger rate limit
+        #    even when transcript text contains "rate limit" or "too many requests".
+        self.assertEqual(
+            classify_http_response_rate_limit(
+                "doubao",
+                200,
+                {},
+                b'{"code":"20000000","result":{"text":"please fix the rate limit issue"}}',
+            ),
+            (False, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit(
+                "doubao",
+                200,
+                {},
+                b'{"header":{"code":20000000},"result":{"text":"too many requests"}}',
+            ),
+            (False, None, False),
+        )
+        for non_err_code in ("20000001", "20000002", "20000003"):
+            self.assertEqual(
+                classify_http_response_rate_limit(
+                    "doubao",
+                    200,
+                    {},
+                    json.dumps({"header": {"code": non_err_code}, "note": "rate limit"}).encode("utf-8"),
+                ),
+                (False, None, False),
+            )
+        self.assertEqual(
+            classify_http_response_rate_limit(
+                "doubao",
+                200,
+                {},
+                b'{"result":{"text":"too many requests"}}',
+            ),
+            (False, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit(
+                "doubao",
+                200,
+                {},
+                b'{"result":{"text":"please fix the rate limit issue"}}',
+            ),
+            (False, None, False),
+        )
+        # Contrast: actual Doubao rate-limit error on HTTP 200 without result dict is STILL detected
+        self.assertEqual(
+            classify_http_response_rate_limit(
+                "doubao",
+                200,
+                {},
+                b'{"code":"45000292","message":"quota exceeded for types: qps"}',
+            ),
+            (True, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit(
+                "doubao",
+                200,
+                {},
+                b'{"message":"too many requests"}',
+            ),
+            (True, None, False),
+        )
+
+        # End-to-end Doubao provider check: 3 consecutive HTTP 200 transcriptions containing
+        # "rate limit" / "too many requests" (without x-api-status-code header) neither sleep nor activate pacer!
+        reset_rate_limit_pacers()
+        reset_doubao_slot_cache()
+        env_db = {"DOUBAO_SPEECH_API_KEY": "db_key_" + ("z" * 16)}
+        wav = _sample_wav()
+        cfg_db = Config()
+        cfg_db.asr.provider = "doubao"
+        cfg_db.asr.doubao_resource_id = "volc.bigasr.auc_turbo"
+        cfg_db.asr.max_retries = 2
+        db_bodies = [
+            b'{"code":"20000000","result":{"text":"please fix the rate limit issue"}}',
+            b'{"header":{"code":20000000},"result":{"text":"too many requests"}}',
+            b'{"result":{"text":"too many requests and rate limit"}}',
+        ]
+        db_idx = [0]
+        db_sleeps: list[float] = []
+        db_now = [2000.0]
+
+        def _tx_db_ok(_req: HttpRequest) -> HttpResponse:
+            body = db_bodies[db_idx[0]]
+            db_idx[0] += 1
+            return HttpResponse(200, {"content-type": "application/json"}, body)
+
+        prov_db = create_asr_provider(
+            cfg_db,
+            resolve_credentials(cfg_db, env_db),
+            env=env_db,
+            transport=_tx_db_ok,
+            clock_fn=lambda: db_now[0],
+            sleep_fn=lambda s: db_sleeps.append(s),
+        )
+        db_pacer_key = make_rate_pacer_key(
+            "doubao",
+            "https://openspeech.bytedance.com/api/v3/auc/bigmodel",
+            f"|{env_db['DOUBAO_SPEECH_API_KEY']}",
+        )
+        expected_texts = [
+            "please fix the rate limit issue",
+            "too many requests",
+            "too many requests and rate limit",
+        ]
+        for expected in expected_texts:
+            res = prov_db.transcribe(wav)
+            self.assertEqual(res.text, expected)
+            self.assertEqual(res.retries, 0)
+        self.assertEqual(db_sleeps, [])
+        self.assertNotIn(db_pacer_key, _RATE_PACER._buckets)
+        reset_rate_limit_pacers()
+        reset_doubao_slot_cache()
+
 
 if __name__ == "__main__":
     unittest.main()
