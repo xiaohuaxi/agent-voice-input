@@ -5751,6 +5751,148 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             finally:
                 daemon.close()
 
+    def test_auto_stop_not_sent_timeout_absorbs_late_toggle_during_slow_cancel(self) -> None:
+        """A1 regression: on auto-stop _ShimWriteTimeout(not_sent), _mark_auto_stop_done() must
+        stamp AFTER bounded cancel_recording() completes so a user toggle pressed during a >1.5s
+        cleanup is absorbed as already_stopped rather than opening a fresh recording generation."""
+        from agent_voice_input.config import AudioConfig, Config, HotkeyConfig
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.llm_common import AsrResult
+        from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome, _ShimWriteTimeout
+        from agent_voice_input.refiner_core import NoopRefiner
+
+        class _NoopAsr:
+            provider_name = "noop"
+            model = "noop"
+
+            def transcribe(self, wav_bytes: bytes, context: Any = None, **kwargs: Any) -> AsrResult:
+                del wav_bytes, context, kwargs
+                return AsrResult(text="unused", provider="noop", model="noop", latency_ms=1)
+
+        fake_now = [100.0]
+        in_cancel = threading.Event()
+        release_cancel = threading.Event()
+
+        class _SlowCancelNotSentPlatform:
+            platform_name = "win_mock"
+            last_audio_error = ""
+            _last_stop_recorder_lost = False
+
+            def __init__(self) -> None:
+                self.start_count = 0
+                self.cancel_deadlines: list[float | None] = []
+
+            def start_event_listener(self, cb: Any) -> None:
+                del cb
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(hwnd=7, process="Code", title="codex")
+
+            def start_recording(self, *args: Any, **kwargs: Any) -> None:
+                del args, kwargs
+                self.start_count += 1
+
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+                del drain
+                raise _ShimWriteTimeout("stop write timed out before send", write_status="not_sent")
+
+            def cancel_recording(self, *, deadline: float | None = None) -> None:
+                self.cancel_deadlines.append(deadline)
+                # Simulate cleanup taking > 1.5s (the auto-stop absorption window).
+                fake_now[0] += 1.6
+                in_cancel.set()
+                release_cancel.wait(timeout=3.0)
+                fake_now[0] += 0.2
+
+            def hud(self, *args: Any, **kwargs: Any) -> None:
+                del args, kwargs
+
+            def beep(self, kind: str) -> None:
+                del kind
+
+            def deliver_text(self, *args: Any, **kwargs: Any) -> PasteOutcome:
+                del args, kwargs
+                return PasteOutcome(pasted=True, clipboard=False)
+
+            def close(self, *, deadline: float | None = None) -> None:
+                del deadline
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            plat = _SlowCancelNotSentPlatform()
+            daemon = VoiceInputDaemon(
+                Config(
+                    audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                    hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ),
+                env={"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_NoopAsr(),
+                refiner=NoopRefiner(),
+                clock_fn=lambda: fake_now[0],
+            )
+            win = ForegroundWindow(hwnd=7, process="Code", title="codex")
+            auto_stop_res: list[dict[str, Any]] = []
+            late_toggle_res: list[dict[str, Any]] = []
+            try:
+                start_res = daemon.handle_trigger("toggle", win, silent_hud=True)
+                self.assertTrue(start_res.get("ok"), start_res)
+                orig_seq = int(start_res["seq_id"])
+                self.assertEqual(plat.start_count, 1)
+
+                th_auto = threading.Thread(
+                    target=lambda: auto_stop_res.append(
+                        daemon.handle_trigger("toggle", win, silent_hud=True, expected_seq_id=orig_seq)
+                    ),
+                    daemon=True,
+                )
+                th_auto.start()
+                self.assertTrue(in_cancel.wait(timeout=3.0), "cancel_recording did not start")
+
+                # User presses toggle during the slow cleanup (1.6s after auto-stop started).
+                th_late = threading.Thread(
+                    target=lambda: late_toggle_res.append(
+                        daemon.handle_trigger("toggle", win, silent_hud=True)
+                    ),
+                    daemon=True,
+                )
+                th_late.start()
+
+                # Wait until the late toggle command is queued on the capture lane with arrival_ts=101.6.
+                queued_dl = time.monotonic() + 3.0
+                queued = False
+                while time.monotonic() < queued_dl:
+                    with daemon._capture_cv:
+                        if len(daemon._capture_q) >= 1:
+                            queued = True
+                            break
+                    time.sleep(0.005)
+                self.assertTrue(queued, "late toggle was not queued during cancel_recording")
+
+                release_cancel.set()
+                th_auto.join(timeout=3.0)
+                th_late.join(timeout=3.0)
+                self.assertFalse(th_auto.is_alive())
+                self.assertFalse(th_late.is_alive())
+
+                self.assertEqual(len(auto_stop_res), 1)
+                self.assertFalse(auto_stop_res[0].get("ok"), auto_stop_res[0])
+                self.assertEqual(auto_stop_res[0].get("state"), "idle")
+                self.assertEqual(len(plat.cancel_deadlines), 1)
+                self.assertIsNotNone(plat.cancel_deadlines[0])
+
+                self.assertEqual(len(late_toggle_res), 1)
+                self.assertTrue(late_toggle_res[0].get("ok"), late_toggle_res[0])
+                self.assertEqual(late_toggle_res[0].get("ignored"), "already_stopped", late_toggle_res[0])
+                self.assertEqual(late_toggle_res[0].get("state"), "idle")
+                self.assertEqual(plat.start_count, 1, "late toggle must NOT start a new recording generation")
+                self.assertEqual(daemon.seq_id, orig_seq)
+            finally:
+                release_cancel.set()
+                daemon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

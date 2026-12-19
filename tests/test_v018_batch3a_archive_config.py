@@ -1743,6 +1743,158 @@ class Batch3ADiagAndStatusTests(unittest.TestCase):
             self.assertNotIn(untrusted_sid, diag_key)
             self.assertRegex(diag_key, r"^remote:devbox:claude:sha256-[0-9a-f]{12}$")
 
+    def test_remote_failed_audio_filename_and_diag_summary_omit_remote_cwd_and_sid(self) -> None:
+        """A5 regression: failed-audio stashing for remote SSH sessions uses an opaque
+        ``remote-<sha256[:8]>`` label so neither remote workspace basenames nor raw remote
+        session IDs appear in ``failed/*.wav`` filenames or ``diag.jsonl`` ``saved_audio``."""
+        from agent_voice_input.config import ProviderCredentials
+        from agent_voice_input.daemon_pipeline import _derive_failed_label
+        from agent_voice_input.session_model import SessionSnapshot
+        from agent_voice_input.workspace_ctx import SessionMatch
+
+        remote_cwd = "/srv/clients/top-secret-client-repo"
+        remote_sid = "untrusted-remote-sid-9999"
+        remote_snap = SessionSnapshot(
+            match=SessionMatch(
+                cli="claude",
+                session_id=remote_sid,
+                jsonl_path="",
+                cwd=remote_cwd,
+                matched_by="remote_proc",
+                origin="remote",
+                host_name="prod-box",
+            ),
+            clean_turns=(),
+            generation=1,
+            git_status="",
+            hotwords=(),
+            byte_offset=0,
+        )
+
+        # Direct unit checks on _derive_failed_label across remote detection paths & local control
+        win_with_cwd = ForegroundWindow(
+            hwnd=1, process="WezTerm", title="ssh prod-box", cwd="/srv/win-secret-dir"
+        )
+        lbl_remote = _derive_failed_label(remote_snap, win_with_cwd, workspace_cwd="/srv/ws-secret-dir")
+        self.assertRegex(lbl_remote, r"^remote-[0-9a-f]{8}$")
+        for forbidden in ("top-secret-client-repo", remote_sid, "prod-box", "win-secret-dir", "ws-secret-dir"):
+            self.assertNotIn(forbidden, lbl_remote)
+
+        # Also catch matched_by="remote_ssh" even if origin/host_name are defaulted, plus empty session_key fallback
+        snap_matched_by = SessionSnapshot(
+            match=SessionMatch(
+                cli="claude",
+                session_id=remote_sid,
+                jsonl_path="",
+                cwd=remote_cwd,
+                matched_by="remote_ssh",
+                origin="local",
+                host_name="",
+            ),
+            clean_turns=(),
+            generation=1,
+            git_status="",
+            hotwords=(),
+            byte_offset=0,
+        )
+        lbl_mb = _derive_failed_label(snap_matched_by, win_with_cwd)
+        self.assertRegex(lbl_mb, r"^remote-[0-9a-f]{8}$")
+        self.assertNotIn("top-secret-client-repo", lbl_mb)
+        self.assertNotIn(remote_sid, lbl_mb)
+
+        class _BlankKeyRemoteSnap:
+            session_key = ""
+            match = SessionMatch(
+                cli="claude",
+                session_id=remote_sid,
+                jsonl_path="",
+                cwd=remote_cwd,
+                matched_by="remote_proc",
+                origin="remote",
+                host_name="prod-box",
+            )
+
+        lbl_blank_key = _derive_failed_label(_BlankKeyRemoteSnap(), win_with_cwd)  # type: ignore[arg-type]
+        self.assertRegex(lbl_blank_key, r"^remote-[0-9a-f]{8}$")
+
+        # Positive control: local sessions still use workspace basename
+        local_snap = SessionSnapshot(
+            match=SessionMatch(
+                cli="claude",
+                session_id="local-sid-1234",
+                jsonl_path="",
+                cwd="/Users/dev/local-project",
+                matched_by="registry",
+                origin="local",
+                host_name="",
+            ),
+            clean_turns=(),
+            generation=1,
+            git_status="",
+            hotwords=(),
+            byte_offset=0,
+        )
+        self.assertEqual(_derive_failed_label(local_snap, ForegroundWindow()), "local-project")
+
+        # End-to-end failed stash via run_pipeline_once -> saved_audio file & diag.jsonl summary
+        class _EmptyAsr:
+            provider_name = "dashscope"
+            model = "qwen3-asr-flash"
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **kwargs: object) -> AsrResult:
+                del wav_bytes, context, kwargs
+                return AsrResult(text="", provider="dashscope", model="qwen3-asr-flash", latency_ms=5)
+
+        class _RemoteTracker:
+            def sync_session(self, *args: object, **kwargs: object) -> SessionSnapshot:
+                del args, kwargs
+                return remote_snap
+
+            def build_asr_context(self, *args: object, **kwargs: object) -> AsrContext:
+                del args, kwargs
+                return AsrContext()
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False),
+            )
+            res = run_pipeline_once(
+                _voiced_wav(0.6),
+                cfg=cfg,
+                creds=ProviderCredentials(),
+                tracker=_RemoteTracker(),  # type: ignore[arg-type]
+                asr_provider=_EmptyAsr(),  # type: ignore[arg-type]
+                refiner=NoopRefiner(),
+                platform=None,
+                origin_window=win_with_cwd,
+                audio_source="avfoundation",
+                seq_id=7,
+                dry_run=False,
+                runtime_dir=rt,
+                env={"HOME": td},
+            )
+            self.assertFalse(res.ok)
+            self.assertEqual(res.skipped_reason, "empty_asr")
+            self.assertTrue(res.saved_audio, "failed remote utterance should stash audio for retry")
+            saved_path = Path(res.saved_audio)
+            self.assertTrue(saved_path.is_file())
+            self.assertRegex(saved_path.name, r"remote-[0-9a-f]{8}\.wav$")
+
+            summary = build_pipeline_summary(7, res)
+            append_diag_record(rt, summary)
+            diag_rows = read_diag_history(rt, limit=5)
+            self.assertEqual(len(diag_rows), 1)
+            diag_json = json.dumps(diag_rows[0], ensure_ascii=False)
+            for forbidden in ("top-secret-client-repo", remote_sid, "win-secret-dir"):
+                self.assertNotIn(forbidden, saved_path.name)
+                self.assertNotIn(forbidden, str(summary.get("saved_audio") or ""))
+                self.assertNotIn(forbidden, diag_json)
+            self.assertRegex(str(diag_rows[0]["session_key"]), r"^remote:prod-box:claude:sha256-[0-9a-f]{12}$")
+
 
 if __name__ == "__main__":
     unittest.main()

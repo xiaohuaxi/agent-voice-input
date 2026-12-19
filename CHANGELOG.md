@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Windows stop-timeout capture cleanup & auto-stop absorption**: When `stop_recording()` fails with a `not_sent` write timeout against the native Windows/WSL shim, the daemon now runs a bounded `cancel_recording()` cleanup before returning to idle and stamps the auto-stop absorption window after cleanup finishes so late `toggle` presses during cleanup are absorbed instead of starting a new recording.
+- **Inline hotword bounded edit lock & `selftest_wav` preview isolation**: Bounded `personal.txt` write-lock acquisition during voice hotword updates (gracefully skipping with a busy toast instead of stalling commit) and forced `selftest_wav` inline hotword runs into preview-only mode so diagnostics never mutate `personal.txt`.
+- **Linux X11 clipboard protection on read failure**: When reading the prior X11 clipboard fails during auto-paste, the daemon skips unsafe empty-restore overwrites and protects the newly written clipboard payload.
+- **Remote SSH session privacy in failed-audio filenames & `diag.jsonl` summaries**: Hardened remote probe `session_id` schema validation, hashed non-UUID remote session IDs in `diag.jsonl` / `status` summaries, and replaced raw remote workspace directory names / session IDs in `failed/` audio filenames with opaque `remote-<hash>` labels so untrusted remote identifiers never leak into filenames or `saved_audio` diagnostics.
+
 ## [0.27.0] - 2026-12-19
 
 ### Added

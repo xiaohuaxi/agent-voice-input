@@ -413,7 +413,7 @@ def build_pipeline_summary(
     if res.gate and res.gate.steady_noise_gated:
         summary["steady_noise_gated"] = True
     if res.saved_audio:
-        summary["saved_audio"] = res.saved_audio
+        summary["saved_audio"] = clean_str(res.saved_audio)
     if dry_run:
         summary["dry_run"] = True
     if recorder_lost:
@@ -538,9 +538,34 @@ def _join_chunk_texts(parts: Sequence[str]) -> str:
     return "".join(out).strip()
 
 
+def _is_remote_session_snapshot(snap: SessionSnapshot | None) -> bool:
+    if snap is None:
+        return False
+    raw_key = str(getattr(snap, "session_key", "") or "").strip()
+    m = getattr(snap, "match", None)
+    origin = str(getattr(m, "origin", "") or "").strip().lower()
+    host_name = str(getattr(m, "host_name", "") or "").strip()
+    matched_by = str(getattr(m, "matched_by", "") or "").strip().lower()
+    return (
+        raw_key.startswith("remote:")
+        or origin == "remote"
+        or bool(host_name)
+        or matched_by == "remote"
+        or matched_by.startswith("remote_")
+    )
+
+
 def _derive_failed_label(
     snap: SessionSnapshot | None, win: ForegroundWindow, workspace_cwd: str = ""
 ) -> str:
+    if _is_remote_session_snapshot(snap):
+        m = getattr(snap, "match", None)
+        seed = str(getattr(snap, "session_key", "") or "").strip() or "|".join(
+            str(getattr(m, attr, "") or "").strip()
+            for attr in ("host_name", "cli", "session_id", "cwd")
+        )
+        digest = hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:8]
+        return f"remote-{digest}"
     for cwd_cand in ((snap.match.cwd if snap else ""), win.cwd, workspace_cwd):
         if cwd_cand and cwd_cand.strip():
             name = Path(cwd_cand.strip().rstrip("/\\")).name

@@ -140,7 +140,8 @@ self.state (derived deterministically in _recompute_state_locked):
   ```text
   (_oauth_reload_lock | _deliver_lock) -> _hud_lock -> (_lock / _commit_cv / _capture_cv) -> leaf locks
   ```
-  - Standalone non-nested locks/semaphores: `_oauth_keepalive_lock` (acquired sequentially, never nested with `_lock`), `_selftest_lock` (outermost serializer for `selftest_wav`), `_probe_sem` (`BoundedSemaphore(4)` bounding concurrent `probe_route`).
+  - Outermost concurrency admission controls (may acquire `_lock` and other locks inside their critical sections): `_selftest_lock` (outermost serializer for `selftest_wav`), `_probe_sem` (`BoundedSemaphore(4)` bounding concurrent `probe_route`).
+  - Standalone non-nested lock: `_oauth_keepalive_lock` (acquired sequentially, never nested with `_lock`).
   - Leaf locks: `CancelToken._lock`, `task.stash_lock`, `DeferredPasteController._dp_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
 - **Pure HUD Diffing (`hud.py`)**:
   - `derive_main_hud()` computes desired main-layer state from locked daemon fields.

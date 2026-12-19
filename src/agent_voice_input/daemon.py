@@ -3641,7 +3641,6 @@ class VoiceInputDaemon:
             if not eff_silent and not self._stop_evt.is_set():
                 self.platform.beep("stop")
         except Exception as exc:
-            _mark_auto_stop_done()
             if origin_tok_snap is not None:
                 origin_tok_snap.cancel("cancelled")
             if isinstance(exc, _ShimWriteTimeout) and exc.write_status == "not_sent":
@@ -3654,6 +3653,7 @@ class VoiceInputDaemon:
                     )
                 except Exception:
                     pass
+            _mark_auto_stop_done()
             return self._handle_capture_failure(
                 cur_seq,
                 exc,

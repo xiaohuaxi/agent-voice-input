@@ -1926,7 +1926,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                     record_diag_fn=lambda _s: None,
                 )
                 self.assertTrue(summary_pure.get("ok"), summary_pure)
-                self.assertFalse(summary_pure.get("inline_hotwords_changed"), summary_pure)
+                self.assertIs(summary_pure["summary"]["inline_hotwords_changed"], False, summary_pure)
                 self.assertEqual(personal.read_text(encoding="utf-8"), "OriginalTerm\n")
                 self.assertEqual(plat.deliver_calls, [])
 
@@ -1954,7 +1954,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                     record_diag_fn=lambda _s: None,
                 )
                 self.assertTrue(summary_mixed.get("ok"), summary_mixed)
-                self.assertFalse(summary_mixed.get("inline_hotwords_changed"), summary_mixed)
+                self.assertIs(summary_mixed["summary"]["inline_hotwords_changed"], False, summary_mixed)
                 self.assertEqual(personal.read_text(encoding="utf-8"), "OriginalTerm\n")
                 self.assertEqual(len(plat.deliver_calls), 1)
                 self.assertEqual(plat.deliver_calls[0]["text"], "测试正文。")
