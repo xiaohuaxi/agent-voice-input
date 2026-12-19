@@ -95,8 +95,9 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
     def _log(entry):
         if not log_path:
             return
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\\n")
+        payload = (json.dumps(entry, ensure_ascii=False) + "\\n").encode("utf-8")
+        with open(log_path, "ab") as fh:
+            fh.write(payload)
 
     def _load_state():
         if state_path and os.path.exists(state_path):
@@ -107,8 +108,10 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
     def _save_state(st):
         if not state_path:
             return
-        with open(state_path, "w", encoding="utf-8") as fh:
+        tmp_path = state_path + "." + str(os.getpid()) + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(st, fh)
+        os.replace(tmp_path, state_path)
 
     def _send(obj):
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
@@ -178,6 +181,12 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
         mid = msg.get("id")
         method = msg.get("method")
         params = msg.get("params") or {{}}
+        prompt_idx = 0
+        if method == "session/prompt":
+            st = _load_state()
+            st["prompts"] = st.get("prompts", 0) + 1
+            prompt_idx = st["prompts"]
+            _save_state(st)
         _log({{"event": "rpc", "pid": os.getpid(), "call_idx": call_idx, "method": method, "params": params}})
 
         if method == "initialize":
@@ -267,10 +276,6 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
         elif method == "session/prompt":
             sid = params.get("sessionId", "")
             cur_model, cur_tl = sessions_cfg.get(sid, ("gemini-4-carbon", "high"))
-            st = _load_state()
-            st["prompts"] = st.get("prompts", 0) + 1
-            prompt_idx = st["prompts"]
-            _save_state(st)
             text = "".join(p.get("text", "") for p in (params.get("prompt") or []) if isinstance(p, dict))
             if scenario == "slow_hang" or (scenario == "slow_resume_expired" and call_idx == 3):
                 time.sleep(30.0)
@@ -278,7 +283,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 continue
             if scenario == "eof_on_call2" and prompt_idx == 2:
                 sys.exit(0)
-            if scenario == "forbidden_tool_on_prompt2" and prompt_idx == 2:
+            if scenario == "forbidden_tool_on_prompt2" and call_idx == 1 and prompt_idx == 2:
                 _send({{
                     "jsonrpc": "2.0",
                     "method": "session/update",
@@ -286,7 +291,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 }})
                 time.sleep(5.0)
                 continue
-            if scenario == "slow_hang_on_prompt2" and prompt_idx == 2:
+            if scenario == "slow_hang_on_prompt2" and call_idx == 1 and prompt_idx == 2:
                 time.sleep(30.0)
                 _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
                 continue
@@ -1412,13 +1417,17 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             rt_dir, _, env = self._setup_fake_env(td, scenario="slow_resume_expired")
-            ref = AgyRefiner(Config(refiner=RefinerConfig(provider="agy", timeout_sec=0.5, max_retries=0)), env=env, runtime_dir=rt_dir)
+            ref = AgyRefiner(Config(refiner=RefinerConfig(provider="agy", timeout_sec=10.0, max_retries=0)), env=env, runtime_dir=rt_dir)
             try:
                 r1 = ref.refine("seed", session_key="sess-dl", fallback_context="ctx")
-                self.assertEqual(r1.used_fallback, "")
+                self.assertEqual(r1.used_fallback, "", f"r1 failed: warning={r1.warning!r}")
                 self.assertEqual(ref.evict_connections(), 1)
+                ref.cfg.refiner.timeout_sec = 0.5
                 t0 = time.monotonic()
-                r2 = ref.refine("fallback timeout", session_key="sess-dl", fallback_context="ctx")
+                try:
+                    r2 = ref.refine("fallback timeout", session_key="sess-dl", fallback_context="ctx")
+                finally:
+                    ref.cfg.refiner.timeout_sec = 10.0
                 elapsed = time.monotonic() - t0
                 self.assertEqual(r2.used_fallback, "asr_draft")
                 self.assertLess(elapsed, 1.5)
@@ -1617,75 +1626,76 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
         # 4. Forbidden tool / cancel / timeout on turn 2 immediately kills warm worker, clears thread_state, and turn 3 starts fresh
         for scen, turn2_timeout_s, use_cancel in (
             ("forbidden_tool_on_prompt2", 10.0, False),
-            ("slow_hang_on_prompt2", 0.25, False),
+            ("slow_hang_on_prompt2", 0.5, False),
             ("slow_hang_on_prompt2", 10.0, True),
         ):
-            with tempfile.TemporaryDirectory() as td:
-                rt_dir, log_file, env = self._setup_fake_env(td, scenario=scen)
-                ref = AgyRefiner(
-                    Config(refiner=RefinerConfig(provider="agy", timeout_sec=10.0, max_retries=0)),
-                    env=env,
-                    runtime_dir=rt_dir,
-                    idle_ttl_sec=60.0,
-                )
-                try:
-                    r1 = ref.refine("turn 1 ok", session_key="sess-fail", fallback_context="ctx-f")
-                    self.assertEqual(r1.used_fallback, "")
-                    pid_old = ref._worker.proc.pid  # type: ignore[union-attr]
-
-                    tok = CancelToken() if use_cancel else None
-                    prompt2_seen = threading.Event()
-                    th = None
-                    if tok is not None:
-                        def _cancel_on_prompt2(
-                            lf: Path = log_file,
-                            tk: CancelToken = tok,
-                            seen: threading.Event = prompt2_seen,
-                        ) -> None:
-                            dl_p2 = time.monotonic() + 3.0
-                            while time.monotonic() < dl_p2:
-                                try:
-                                    evs = _read_jsonl(lf)
-                                except (OSError, json.JSONDecodeError):
-                                    evs = []
-                                if sum(1 for e in evs if e.get("event") == "rpc" and e.get("method") == "session/prompt") >= 2:
-                                    seen.set()
-                                    break
-                                time.sleep(0.005)
-                            tk.cancel("user_cancelled")
-
-                        th = threading.Thread(target=_cancel_on_prompt2, daemon=True)
-                        th.start()
-                    ref.cfg.refiner.timeout_sec = turn2_timeout_s
+            with self.subTest(scenario=scen, turn2_timeout_s=turn2_timeout_s, use_cancel=use_cancel):
+                with tempfile.TemporaryDirectory() as td:
+                    rt_dir, log_file, env = self._setup_fake_env(td, scenario=scen)
+                    ref = AgyRefiner(
+                        Config(refiner=RefinerConfig(provider="agy", timeout_sec=10.0, max_retries=0)),
+                        env=env,
+                        runtime_dir=rt_dir,
+                        idle_ttl_sec=60.0,
+                    )
                     try:
-                        r2 = ref.refine("turn 2 fail", session_key="sess-fail", fallback_context="ctx-f", cancel_token=tok)
-                    finally:
-                        ref.cfg.refiner.timeout_sec = 10.0
-                        if th is not None:
-                            th.join(timeout=1.0)
-                    self.assertNotEqual(r2.used_fallback, "")
-                    if use_cancel:
-                        self.assertTrue(
-                            prompt2_seen.is_set(),
-                            "fake agy process did not reach second session/prompt before cancel",
-                        )
-                        self.assertEqual(r2.used_fallback, "user_cancelled")
-                    self.assertIsNone(ref._worker)
-                    self.assertEqual(len(ref._active_procs), 0)
-                    self.assertFalse(_agy_group_alive(pid_old))
-                    self.assertEqual(ref._threads[("sess-fail", "agent")].conversation_id, "")
+                        r1 = ref.refine("turn 1 ok", session_key="sess-fail", fallback_context="ctx-f")
+                        self.assertEqual(r1.used_fallback, "", f"r1 failed: warning={r1.warning!r}")
+                        pid_old = ref._worker.proc.pid  # type: ignore[union-attr]
 
-                    # Turn 3 starts fresh on a brand-new PID with session/new
-                    r3 = ref.refine("turn 3 fresh", session_key="sess-fail", fallback_context="ctx-f")
-                    self.assertEqual(r3.used_fallback, "")
-                    pid_new = ref._worker.proc.pid  # type: ignore[union-attr]
-                    self.assertNotEqual(pid_old, pid_new)
-                finally:
-                    ref.close()
-                events = _read_jsonl(log_file)
-                new_rpcs = [e["method"] for e in events if e["event"] == "rpc" and e["pid"] == pid_new]
-                self.assertIn("session/new", new_rpcs)
-                self.assertNotIn("session/resume", new_rpcs)
+                        tok = CancelToken() if use_cancel else None
+                        prompt2_seen = threading.Event()
+                        th = None
+                        if tok is not None:
+                            def _cancel_on_prompt2(
+                                lf: Path = log_file,
+                                tk: CancelToken = tok,
+                                seen: threading.Event = prompt2_seen,
+                            ) -> None:
+                                dl_p2 = time.monotonic() + 3.0
+                                while time.monotonic() < dl_p2:
+                                    try:
+                                        evs = _read_jsonl(lf)
+                                    except (OSError, json.JSONDecodeError):
+                                        evs = []
+                                    if sum(1 for e in evs if e.get("event") == "rpc" and e.get("method") == "session/prompt") >= 2:
+                                        seen.set()
+                                        break
+                                    time.sleep(0.005)
+                                tk.cancel("user_cancelled")
+
+                            th = threading.Thread(target=_cancel_on_prompt2, daemon=True)
+                            th.start()
+                        ref.cfg.refiner.timeout_sec = turn2_timeout_s
+                        try:
+                            r2 = ref.refine("turn 2 fail", session_key="sess-fail", fallback_context="ctx-f", cancel_token=tok)
+                        finally:
+                            ref.cfg.refiner.timeout_sec = 10.0
+                            if th is not None:
+                                th.join(timeout=1.0)
+                        self.assertNotEqual(r2.used_fallback, "")
+                        if use_cancel:
+                            self.assertTrue(
+                                prompt2_seen.is_set(),
+                                "fake agy process did not reach second session/prompt before cancel",
+                            )
+                            self.assertEqual(r2.used_fallback, "user_cancelled", f"r2 warning={r2.warning!r}")
+                        self.assertIsNone(ref._worker)
+                        self.assertEqual(len(ref._active_procs), 0)
+                        self.assertFalse(_agy_group_alive(pid_old))
+                        self.assertEqual(ref._threads[("sess-fail", "agent")].conversation_id, "")
+
+                        # Turn 3 starts fresh on a brand-new PID with session/new
+                        r3 = ref.refine("turn 3 fresh", session_key="sess-fail", fallback_context="ctx-f")
+                        self.assertEqual(r3.used_fallback, "", f"r3 failed: warning={r3.warning!r}")
+                        pid_new = ref._worker.proc.pid  # type: ignore[union-attr]
+                        self.assertNotEqual(pid_old, pid_new)
+                    finally:
+                        ref.close()
+                    events = _read_jsonl(log_file)
+                    new_rpcs = [e["method"] for e in events if e["event"] == "rpc" and e["pid"] == pid_new]
+                    self.assertIn("session/new", new_rpcs)
+                    self.assertNotIn("session/resume", new_rpcs)
 
     def test_review_hardening_session_id_filter_timer_error_sanitized_errors_and_deadline(self) -> None:
         # 1. Interleaved session/update chunks from another sessionId or before session/prompt never contaminate output
