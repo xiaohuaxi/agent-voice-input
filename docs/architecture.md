@@ -94,6 +94,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `asr_providers.py`, `asr_doubao.py` | Cloud/local ASR factory (`openrouter` 64kbps MP3 pre-compression w/ WAV fallback, `dashscope`, `doubao`, `gemini`, `openai`, `deepseek`, `groq`, `siliconflow`, `openai-compatible`). |
 | `refiner.py`, `refiner_core.py` | Stage 2 factory, prompt/context chunk builders, retry loop, Stage 1 raw fallback. |
 | `general_history.py` | Pure in-memory `general`-mode personal dictation history (10K sealed chunks, 40K cap, global/app scope, zero disk I/O). |
+| `general_history_store.py` | Atomic single-file persistence (`general/history.json`), receiver SHA-256 fingerprint isolation, and non-blocking directory locking for `GeneralHistoryStore`. |
 | `refiner_responses.py` | `OpenAIResponsesRefiner` for official OpenAI Responses API (`openai` API key) and official Sign in with ChatGPT OAuth (`chatgpt`, alias `codex`, pinned to `https://api.openai.com/v1/responses`). |
 | `openai_oauth.py` | Standalone stdlib-only OpenAI / ChatGPT OAuth 2.0 + PKCE + OIDC client (RS256 JWKS verification, `0600` `auth/chatgpt.json`, local-first logout, 14-day keepalive, zero business-module imports). |
 | `refiner_codex_cli.py` | Local official Codex CLI (`codex app-server`) Stage 2 refiner subprocess (ChatGPT subscription only, 4-step handshake, dynamic MCP disable, ephemeral thread LRU, fail-closed tool sentinels). |
@@ -108,10 +109,11 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `hotwords.py` | Personal hotwords & suppress-table model, parser, stat-validated loader cache. |
 | `hotwords_budget.py` | Provider Stage 1/2 item/char quota projection and prompt hint formatting. |
 | `hotwords_edit.py` | Directory-locked atomic editor and CAS replacement for hotword/suppress files. |
+| `inline_hotwords.py` | Deterministic core for voice-managed personal hotwords (lexical pre-gate, TTL recent-utterance ring buffer, strict protocol/grounding validation, bounded-lock CAS updates). |
 | `config.py`, `config_toml.py` | `config.toml` loader (vendored `py_zerokit.toml` / `tomli`), `CREDENTIAL_ENV_ORDER`, `redact_secrets`. |
 | `_entry.py`, `__init__.py` | Pre-import Python 3.10+ guard, POSIX-only fast `control.sock` IPC (`toggle`/`cancel`; Windows falls back to standard CLI), timeout constants. |
 | `cli.py`, `cli_common.py` | Top-level CLI parser/dispatch and shared formatting/path/credential helpers. |
-| `cli_{run,setup,auth,doctor,ping,hotwords}.py` | Subcommands (`start`/`stop`/`restart`/`once`/`retry`, `init`/`integrate`/`hotkey`, `auth login\|status\|logout`, `doctor`, `ping`, `hotwords`). |
+| `cli_{run,setup,auth,doctor,ping,hotwords,service}.py` | Subcommands (`start`/`stop`/`restart`/`once`/`retry`, `init`/`integrate`/`hotkey`, `auth login\|status\|logout`, `doctor`, `ping`, `hotwords`, `install-service`/`uninstall-service`/`service-status`). |
 
 ## Global Invariants & Non-Goals
 

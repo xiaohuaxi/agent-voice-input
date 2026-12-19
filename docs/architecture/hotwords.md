@@ -1,7 +1,7 @@
 # Hotwords Projection & AI-Driven Incremental Review
 
 > **Audience**: AI coding agents modifying runtime hotword parsing/budgeting, CLI edits, `suppress.txt`, `hotwords-review.json`, or `.agents/skills/manage-hotwords/`.
-> **Modules**: `hotwords.py`, `hotwords_budget.py`, `hotwords_edit.py`, `cli_hotwords.py`; skill `.agents/skills/manage-hotwords/scripts/{review_state,review_cycle,validate_hotwords,extract_corpus}.py`.
+> **Modules**: `hotwords.py`, `hotwords_budget.py`, `hotwords_edit.py`, `inline_hotwords.py`, `cli_hotwords.py`; skill `.agents/skills/manage-hotwords/scripts/{review_state,review_cycle,validate_hotwords,extract_corpus}.py`.
 
 ## 1. Data Layout, Single-Writer Ownership & Symlink Contract
 
@@ -9,7 +9,7 @@ All personal state lives under `~/.agent-voice-input/` (`AGENT_VOICE_INPUT_HOME`
 
 | File | Cap | Writer / Reader | Ownership & Isolation |
 | :--- | :--- | :--- | :--- |
-| `hotwords/personal.txt` | `256 KiB` / `2,000` | User / CLI / `apply`; daemon read-only hot-reload | **Runtime truth**. Plain WYSIWYG (`!pin`, `Term <- alias`, `#` comment). No machine metadata. |
+| `hotwords/personal.txt` | `256 KiB` / `2,000` | User / CLI / `apply` / daemon inline commands (§7, locked CAS); stat-validated hot-reload | **Runtime truth**. Plain WYSIWYG (`!pin`, `Term <- alias`, `#` comment). No machine metadata. |
 | `hotwords/suppress.txt` | `256 KiB` / `2,000` | User / `apply` (`reject`) | **Permanent blocklist** (term or alias). **Never read on Stage 1/2 hot paths**. |
 | `hotwords-review.json` | `2 MiB` (`0600`) | `review_cycle.py` exclusive | **Local-only state** (git-ignored). Deleting spares `personal.txt`/`suppress.txt`, resets pending/`defer`/ages/`local_note` to 30d scan. |
 
@@ -39,7 +39,7 @@ Storage stays decoupled from narrow ASR caps via deterministic runtime projectio
 
 ## 3. Sandwich AI-Driven Review Pipeline (`review_cycle.py`)
 
-Runtime refiner never auto-edits `personal.txt`. Offline evolution runs a 3-stage sandwich:
+Ordinary dictation without an explicit inline hotword command (§7) never auto-edits `personal.txt`. Offline evolution runs a 3-stage sandwich:
 
 1. **Deterministic Unlocked `prepare`**:
    - Scans `transcripts/` + Claude/Codex/AGY root sessions from `cursor - 48h` (`CURSOR_OVERLAP_HOURS = 48`; cold default `30d`).
@@ -130,7 +130,7 @@ Runtime refiner never auto-edits `personal.txt`. Offline evolution runs a 3-stag
   - When a gated turn contains an anaphora cue (e.g., `"刚才那个错了"`), `<recent_dictation read_only="true">` is appended to the non-cached `final_block` so cross-turn mishearing aliases and delete targets can be grounded (only utterances actually injected into `<recent_dictation>` participate in grounding).
 - **Deterministic grounding, 2-char CJK alias rule & protection**:
   - `strip_and_parse_inline_hotwords` validates `{"v": 1, "ops": [...]}` (`add_term`, `add_alias`, `remove_term`, `remove_alias`), enforcing grounding against the current draft and injected `<recent_dictation>` after stripping `<avi_hotword_ops>`/`<avi_vocab_gate>` tags and using ASCII word boundaries `(?<![A-Za-z0-9_])...(?![A-Za-z0-9_])` for ASCII word edges (strictly for `add_alias.alias`, `remove_term.term`, and **both** `term` and `alias` on `remove_alias`; allowing high-confidence 2-char CJK aliases when explicitly cited), rejecting control chars, secrets (whole-batch fail-closed via `_contains_secret` including CJK-adjacent ASCII tokens with generic toast), unclosed/malformed tags, and ungated forged tags (`gate_disabled`).
-  - `apply_inline_hotword_ops` runs synchronously at ordered commit time (`seq_id`) under a single `hotwords_edit_lock` + CAS `replace_hotwords_file_if_unchanged` write to `personal.txt` (auto hot-reloaded on the next utterance via stat-validated cache).
+  - `apply_inline_hotword_ops` runs synchronously at ordered commit time (`seq_id`) under a single bounded-timeout `hotwords_edit_lock` (`INLINE_HOTWORDS_LOCK_TIMEOUT_SEC = 2.5s`; lock contention skips safely with a busy toast and log notice instead of blocking subsequent ordered commits) + CAS `replace_hotwords_file_if_unchanged` write to `personal.txt` (auto hot-reloaded on the next utterance via stat-validated cache). `selftest_wav` (including `deliver=True`) and `probe_route` always force preview-only `dry_run=True` and never mutate `personal.txt`.
   - Protection guardrails: `remove_term` refuses `!`-pinned entries and `# keep` entries (`protected` skip; `remove_alias` remains allowed so users can remove individual misheard aliases while keeping the canonical term and its `!`/`# keep` protection); `add_term` / `add_alias` read `hotwords/suppress.txt` under the same edit lock and refuse blocked terms/aliases (`suppressed` skip, fail-closed when `suppress.txt` is unreadable).
 - **Commit-time delivery, toast & privacy boundaries**:
   - `pure_command`: never pastes, never touches clipboard, never writes `general_history`, never archives (`[archive]`), and on complete ASR (`asr_missed_chunks == 0`) never stashes to `failed/` (even on write error, malformed JSON, or protected skip), clears the main `refining` HUD, and emits a Chinese result toast via `layer="toast", clear_main=False` (`once` CLI prints `[hotwords] ...` to `stderr`; `dry_run=True` previews without writing `personal.txt`).

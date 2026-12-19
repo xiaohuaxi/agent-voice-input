@@ -74,7 +74,7 @@ Five active refiner classes (plus `NoopRefiner`) map onto **6 wire topologies**:
   - System: `messages[0]`; `messages[1].content` array `{"type":"text"}` + `cache_control: {"type":"ephemeral"}` + top-level `session_id` on `openrouter.ai`.
 - **Chat Completions Flat String**:
   - `OpenAICompatibleRefiner` (`deepseek`, `dashscope`, `volcengine`, `groq`, `siliconflow`, `openai-compatible`, custom/chat `openai`, compat `gemini`, other `openrouter`).
-  - System: `messages[0]`; `messages[1].content` single `"\n\n"`-joined string (`session_id` on `openrouter.ai`, `prompt_cache_key` on `api.openai.com` only).
+  - System: `messages[0]`; `messages[1].content` single `"\n\n"`-joined string (`session_id` on `openrouter.ai` only; explicit `prompt_cache_key` is emitted by `OpenAIResponsesRefiner` on strict official `https://api.openai.com/v1/responses`).
 - **AGY ACP Persistent Incremental**:
   - `AgyRefiner` (`refiner.provider = "agy"`), single persistent `agy acp` worker (`60m` idle TTL, `session/list` warmup).
   - Cold: `[avi-refiner]\n` header + `175,000` B UTF-8 guard (injecting `sys_prompt` via `_meta.antigravity.systemPrompt.append` across both `agent` and `general` modes when supported and stripping the duplicated `sys_prompt` body + `\n\n` separator while retaining the `[avi-refiner]\n` header); warm: retains `[avi-refiner]\n` header + `compute_context_delta` suffix/new blocks only, reuses `conversation_id` KV state.

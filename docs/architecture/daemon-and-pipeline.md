@@ -86,20 +86,20 @@ self.state (derived deterministically in _recompute_state_locked):
 
 ### Linear Utterance Execution (`run_utterance`)
 1. **Audio Gate**: lock-free CPU execution via `_execute_audio_gate()`.
-2. **Stage 1 (serialized under `_stage1_active` + `_stage1_lock`)**:
+2. **Stage 1 (serialized via `_stage1_active` on `_commit_cv`)**:
    - Resolves `_OriginWindowProbe` (`4.0s` cap) and runs `_resolve_stage1_context()` (session snapshot + hotwords).
    - Pre-warms stateful refiner via `prepare_session` and executes `_transcribe_wav_chunks()`.
 3. **Chunked ASR (`_transcribe_wav_chunks`)**:
    - `inspect_wav_chunks()` splits audio exceeding `180.0s` (`610.0s` single-hop, clamped by provider `max_chunk_sec`) at pauses (`300ms` -> `100ms` -> 160ms energy valley).
    - Runs up to `MAX_ASR_CHUNK_CONCURRENCY = 5` threads under a child `CancelToken`; first chunk error cancels siblings with `0.25s` grace.
    - Empty chunks passing voiced gating increment `asr_missed_chunks` (`partial_asr` HUD + `failed/` stash).
-4. **Stage 2 Refiner (concurrent across 2 workers outside `_stage1_lock`)**:
+4. **Stage 2 Refiner (concurrent across 2 workers outside Stage 1 serialization)**:
    - Skipped when `refiner.provider == "off"` or `asr_res.is_single_hop_refined` without `force_on_single_hop`.
    - Refiner errors fall back to Stage 1 raw text with `refiner_fallback` HUD (`4000ms` pasted / `4500ms` copied).
 5. **Ordered Commit Gate (`_commit_cv`)**:
    - `_can_commit_locked()` blocks until all earlier non-cancelled tasks have `commit_done = True`, preserving spoken dictation order.
 6. **Delivery (`_deliver_lock`) & Publish**:
-   - Enforces `before_commit=task.cancel_token.try_commit` and consecutive clipboard paste settle windows (`WslPlatform`: `1.2s`, `MacOSPlatform`: `1.2s`, `LinuxPlatform` X11: `1.2s` / Wayland: `0.0s`, fallback `DEFAULT_PASTE_SETTLE_SEC = 0.15s`; zero delay for direct Ghostty / `tmux` delivery).
+   - Enforces `before_commit=task.cancel_token.try_commit` and consecutive clipboard paste settle windows (`WinShimPlatformBase` [`WslPlatform` / `WindowsPlatform`]: `1.2s`, `MacOSPlatform`: `1.2s`, `LinuxPlatform` X11: `1.2s` / Wayland: `0.0s`, fallback `DEFAULT_PASTE_SETTLE_SEC = 0.15s`; zero delay for direct Ghostty / `tmux` delivery).
    - On macOS single-instance Ghostty / `tmux` `focus_changed` fallback with `delivery.deferred_paste_timeout_sec > 0`, optionally arms `DeferredPasteController` (`deferred_paste.py`: single leaf lock `_dp_lock`, lazy `avi-deferred-paste` thread, monotonic `_gen` captured at recording start, dual-clock timeout, one-shot delivery under non-blocking `_deliver_lock`).
    - Appends `diag.jsonl`, emits HUD diff, and spawns optional `[archive]`.
 - **WSL2 Audio Fallback**: Empty `pulse`/`winmm` or all-zero `pulse` capture invokes `platform.switch_to_fallback_audio()` (`switched_fallback=True`).
@@ -138,9 +138,10 @@ self.state (derived deterministically in _recompute_state_locked):
 
 - **Strict Global Lock Hierarchy (never invert; never do blocking I/O under `_hud_lock` or `_lock`)**:
   ```text
-  (_stage1_lock | _deliver_lock) -> _hud_lock -> (_lock / _commit_cv / _capture_cv) -> leaf locks
+  (_oauth_reload_lock | _deliver_lock) -> _hud_lock -> (_lock / _commit_cv / _capture_cv) -> leaf locks
   ```
-  Leaf locks: `CancelToken._lock`, `task.stash_lock`, `DeferredPasteController._dp_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
+  - Standalone non-nested locks/semaphores: `_oauth_keepalive_lock` (acquired sequentially, never nested with `_lock`), `_selftest_lock` (outermost serializer for `selftest_wav`), `_probe_sem` (`BoundedSemaphore(4)` bounding concurrent `probe_route`).
+  - Leaf locks: `CancelToken._lock`, `task.stash_lock`, `DeferredPasteController._dp_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
 - **Pure HUD Diffing (`hud.py`)**:
   - `derive_main_hud()` computes desired main-layer state from locked daemon fields.
   - `plan_main_hud_transition()` emits minimal `HudCall` diffs so upper-slot toasts never overwrite active main pills.
