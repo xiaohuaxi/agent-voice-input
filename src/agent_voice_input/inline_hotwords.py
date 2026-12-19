@@ -72,7 +72,6 @@ _EMPTY_DRAFT_SHELL_RE = re.compile(
 _EMPTY_CODE_FENCE_RE = re.compile(
     r"(?:^|\n)[ \t]*```[^\n`]*[ \t]*(?:\n[ \t]*)*```[ \t]*(?=\n|\Z)|```[ \t]*```"
 )
-_TRAILING_OPEN_FENCE_RE = re.compile(r"(?:^|\n)[ \t]*```[^\n`]*\s*\Z")
 _RECENT_PROSE_PUNCT_RE = re.compile(
     r"(?<![A-Za-z0-9，。！？、；：])[，。！？、；：]+|"
     r"[，。！？、；：]+(?![A-Za-z0-9，。！？、；：])|"
@@ -612,13 +611,13 @@ def _validate_and_fold_ops(
             validated.append(InlineHotwordOp(op=op, term=term))
 
     # Idempotent folding: drop redundant add_term when add_alias targets the same term (CI).
-    alias_add_terms = {o.term.casefold() for o in validated if o.op == "add_alias"}
+    alias_add_terms = {o.term.lower() for o in validated if o.op == "add_alias"}
     deduped: list[InlineHotwordOp] = []
     seen: set[tuple[str, str, str]] = set()
     for op_obj in validated:
-        if op_obj.op == "add_term" and op_obj.term.casefold() in alias_add_terms:
+        if op_obj.op == "add_term" and op_obj.term.lower() in alias_add_terms:
             continue
-        key = (op_obj.op, op_obj.term.casefold(), op_obj.alias.casefold())
+        key = (op_obj.op, op_obj.term.lower(), op_obj.alias.lower())
         if key not in seen:
             seen.add(key)
             deduped.append(op_obj)
@@ -628,6 +627,27 @@ def _validate_and_fold_ops(
 
 def _has_substantive_body(text: str) -> bool:
     return any(ch.isalnum() for ch in text)
+
+
+def has_bare_inline_hotword_ops_payload(text: str, *, draft: str) -> bool:
+    """Return True when ``text`` leaks a bare inline-hotword ops JSON payload without sentinel tags."""
+    if not text or '"ops"' in (draft or "").lower() or '"v"' not in text or '"ops"' not in text:
+        return False
+    if not any(op in text.lower() for op in VALID_INLINE_HOTWORD_OPS):
+        return False
+    decoder, pos = json.JSONDecoder(), text.find("{")
+    while pos != -1:
+        try:
+            obj, _ = decoder.raw_decode(text, pos)
+        except ValueError:
+            obj = None
+        if isinstance(obj, Mapping) and "v" in obj and isinstance(obj.get("ops"), list) and any(
+            isinstance(it, Mapping) and isinstance(it.get("op"), str) and it["op"].strip().lower() in VALID_INLINE_HOTWORD_OPS
+            for it in obj["ops"]
+        ):
+            return True
+        pos = text.find("{", pos + 1)
+    return False
 
 
 def strip_and_parse_inline_hotwords(
@@ -675,9 +695,7 @@ def strip_and_parse_inline_hotwords(
     if "<asr_draft_to_clean>" not in draft_low:
         stripped = _EMPTY_DRAFT_SHELL_RE.sub("", stripped)
     stripped = _EMPTY_CODE_FENCE_RE.sub("", stripped)
-    if had_unclosed:
-        stripped = _TRAILING_OPEN_FENCE_RE.sub("", stripped)
-    clean_body = stripped.strip()
+    clean_body = "" if had_unclosed else stripped.strip()
 
     def _reject(
         parse_error: str | None,

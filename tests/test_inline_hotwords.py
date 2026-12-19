@@ -690,12 +690,15 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
             self.assertTrue(res.had_sentinel, raw)
             self.assertEqual(res.parse_error, "malformed sentinel tag", raw)
 
-        # High 3: 4 abnormal remnant shapes without real prose -> clean_body="" (triggering draft backfill)
+        # High 3: Abnormal remnant shapes without real prose (and any unclosed open sentinel) ->
+        # clean_body="" (triggering draft backfill)
         remnant_cases = (
             '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops>。',
             '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops></avi_hotword_ops',
             '{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops>',
             '<avi_hotword_ops',
+            '帮我看下配置。\n<avi_hotword_ops',
+            '明天发合同。\n<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}\n记得先让法务审核。',
         )
         for raw in remnant_cases:
             res = strip_and_parse_inline_hotwords(raw, draft="把 Qdrant 加进词库")
@@ -710,9 +713,8 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
             ('帮我看下配置。\n<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops></avi_hotword_ops', "帮我看下配置。"),
             ('帮我看下配置。\n{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops>', "帮我看下配置。"),
             ('先看下 {broken} 再说。\n{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops>', "先看下 {broken} 再说。"),
-            ('帮我看下配置。\n<avi_hotword_ops', "帮我看下配置。"),
             ('{"a": 1}</avi_hotword_ops>', '{"a": 1}'),
-            # Self-closing / unclosed stray tags never swallow following real prose
+            # Self-closing / stray close tags never swallow following real prose
             ("请看<avi_hotword_ops/>配置和日志", "请看配置和日志"),
             ("提交前</avi_hotword_ops必须确认", "提交前必须确认"),
             # Orphan JSON without "v" key (e.g. Quill Delta doc) is preserved intact
@@ -872,12 +874,25 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
         self.assertEqual(res_uc.ops, ())
         self.assertEqual(res_uc.parse_error, "unclosed sentinel tag")
 
-        # 4. Mixed + unclosed truncated JSON -> preserves body, strips trailing JSON
+        # 4. Mixed + unclosed truncated JSON -> forces draft backfill (clean_body="") so trailing prose is never lost
         raw_mixed_trunc = '帮我看下配置。\n<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term"'
         res_mt = strip_and_parse_inline_hotwords(raw_mixed_trunc, draft="帮我看下配置，把词加进词库")
         self.assertEqual(res_mt.kind, "normal")
-        self.assertEqual(res_mt.clean_body, "帮我看下配置。")
+        self.assertEqual(res_mt.clean_body, "")
         self.assertEqual(res_mt.ops, ())
+        self.assertEqual(res_mt.parse_error, "unclosed sentinel tag")
+
+        # 4b. Unclosed sentinel sandwiched between two prose sentences -> forces draft backfill
+        raw_sandwiched = (
+            '明天发合同。\n<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}\n记得先让法务审核。'
+        )
+        res_sw = strip_and_parse_inline_hotwords(
+            raw_sandwiched, draft="明天发合同，记得先让法务审核。"
+        )
+        self.assertEqual(res_sw.kind, "normal")
+        self.assertEqual(res_sw.clean_body, "")
+        self.assertEqual(res_sw.ops, ())
+        self.assertEqual(res_sw.parse_error, "unclosed sentinel tag")
 
         # 5. Trailing open code fence + truncated sentinel -> stripped cleanly, anti-swallow
         raw_fenced_trunc = '```json\n<avi_hotword_ops>{"v":1,"ops":['
@@ -947,6 +962,87 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
         self.assertEqual(res_dr.kind, "normal")
         self.assertEqual(res_dr.ops, ())
         self.assertEqual(res_dr.rejected_reasons, (SECRET_REJECTED_REASON,))
+
+    def test_op_folding_uses_lower_consistent_with_hotwords_identity(self) -> None:
+        # Maße.lower() == "maße" != "masse" == Masse.lower() (unlike .casefold() where both -> "masse")
+        raw_rm = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"Maße"},'
+            '{"op":"remove_term","term":"Masse"},'
+            '{"op":"remove_term","term":"masse"}'
+            "]}</avi_hotword_ops>"
+        )
+        res_rm = strip_and_parse_inline_hotwords(
+            raw_rm,
+            draft="把 Maße 和 Masse 都从词库删掉",
+        )
+        self.assertEqual(res_rm.kind, "pure_command")
+        self.assertEqual(
+            res_rm.ops,
+            (
+                InlineHotwordOp("remove_term", "Maße"),
+                InlineHotwordOp("remove_term", "Masse"),
+            ),
+        )
+
+        # add_alias("Masse", ...) must NOT fold away add_term("Maße"), while add_term("maße") folds into add_alias("Maße", ...)
+        raw_add = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_term","term":"Maße"},'
+            '{"op":"add_alias","term":"Masse","alias":"马塞"}'
+            "]}</avi_hotword_ops>"
+        )
+        res_add = strip_and_parse_inline_hotwords(
+            raw_add,
+            draft="把 Maße 加进词库，另外把马塞映射为 Masse",
+        )
+        self.assertEqual(
+            res_add.ops,
+            (
+                InlineHotwordOp("add_term", "Maße"),
+                InlineHotwordOp("add_alias", "Masse", "马塞"),
+            ),
+        )
+
+    def test_bare_inline_hotword_ops_payload_detection(self) -> None:
+        bare = '{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}'
+        self.assertTrue(ihw.has_bare_inline_hotword_ops_payload(bare, draft="把 Qdrant 加进词库"))
+        self.assertTrue(
+            ihw.has_bare_inline_hotword_ops_payload(
+                f"明天发合同。\n{bare}", draft="明天发合同，把 Qdrant 加进词库"
+            )
+        )
+        self.assertTrue(
+            ihw.has_bare_inline_hotword_ops_payload(
+                f"先看下 {{broken}} 再说。\n```json\n{bare}\n```",
+                draft="把 DevOps 加进热词库",
+            )
+        )
+        # Draft explicitly containing "ops" JSON example -> preserved, not false-positived
+        self.assertFalse(
+            ihw.has_bare_inline_hotword_ops_payload(
+                f"示例：{bare}",
+                draft=f"保留这个 JSON 示例 {bare}",
+            )
+        )
+        # Negative / non-protocol cases (covering all branches)
+        self.assertFalse(ihw.has_bare_inline_hotword_ops_payload("", draft="hi"))
+        self.assertFalse(ihw.has_bare_inline_hotword_ops_payload("普通正文", draft="普通正文"))
+        self.assertFalse(
+            ihw.has_bare_inline_hotword_ops_payload(
+                '{"v":1,"ops":[{"insert":"Hello"}]}', draft="保留文档"
+            )
+        )
+        self.assertFalse(
+            ihw.has_bare_inline_hotword_ops_payload(
+                '{"a":1} "v" "ops" add_term', draft="普通文本"
+            )
+        )
+        self.assertFalse(
+            ihw.has_bare_inline_hotword_ops_payload(
+                '{"v":1,"ops":[{"op":"other"}]} add_term', draft="普通文本"
+            )
+        )
 
 
 class TestApplyInlineHotwordOps(unittest.TestCase):

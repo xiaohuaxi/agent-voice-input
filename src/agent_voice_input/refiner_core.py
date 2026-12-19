@@ -59,6 +59,7 @@ from .inline_hotwords import (
     _escape_recent_dictation_text,
     _has_substantive_body,
     build_inline_hotwords_turn_suffix,
+    has_bare_inline_hotword_ops_payload,
     strip_and_parse_inline_hotwords,
 )
 from .llm_common import (
@@ -225,10 +226,13 @@ def _is_protocol_block_echo(
     has_personal_history: bool = False,
     strip_vocab_echo: bool = True,
     recent_utterances: Sequence[RecentUtterance] = (),
+    check_inline_ops: bool = False,
 ) -> bool:
     """Return True when model output echoes internal ``<task_reminder>`` or protocol reference headers/blocks."""
     if not out_txt or not out_txt.strip():
         return False
+    if check_inline_ops and has_bare_inline_hotword_ops_payload(out_txt, draft=clean_draft):
+        return True
     out_low = out_txt.lower()
     draft_low = clean_draft.lower()
     for phrase in _TASK_REMINDER_PHRASE_MARKERS:
@@ -1019,6 +1023,7 @@ def _run_refiner_retry_loop(
                                 has_personal_history=has_personal_history,
                                 strip_vocab_echo=has_vocabulary_hints,
                                 recent_utterances=eff_recent,
+                                check_inline_ops=True,
                             ):
                                 raise _RefinerAttemptError(
                                     "refiner echoed protocol block", retry_kind="never"
@@ -1037,6 +1042,7 @@ def _run_refiner_retry_loop(
                             has_personal_history=has_personal_history,
                             strip_vocab_echo=has_vocabulary_hints,
                             recent_utterances=eff_recent,
+                            check_inline_ops=True,
                         ):
                             raise _RefinerAttemptError(
                                 "refiner echoed protocol block", retry_kind="never"

@@ -2397,6 +2397,167 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 daemon.stop()
                 ref.close()
 
+    def test_unclosed_sandwiched_sentinel_and_bare_ops_payload_end_to_end(self) -> None:
+        """P1 #1 & P1 #2 end-to-end: unclosed sandwiched sentinel backfills full draft; bare ops JSON is blocked."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            (app_dir / "hotwords").mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            personal = app_dir / "hotwords" / "personal.txt"
+            personal.write_text("BaseTerm\n", encoding="utf-8")
+
+            win = ForegroundWindow(hwnd=7, process="WeChat", bundle_id="com.tencent.xinWeChat", title="ContractChat")
+            plat = _ScriptedPlatform(win)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            bare_json = '{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}'
+            drafts = [
+                # Turn 1 (P1 #2 pure bare JSON): blocked -> pastes draft, no disk write, no RecentUtteranceBuffer
+                "把 Qdrant 加进热词库",
+                # Turn 2 (P1 #2 prose + trailing bare JSON): blocked -> pastes draft, no disk write, no RecentUtteranceBuffer
+                "明天发合同，把 Qdrant 加进热词库",
+                # Turn 3 (P1 #1 unclosed sentinel sandwiched between two prose sentences): backfills full draft
+                "明天发合同，记得先让法务审核。",
+                # Turn 4 (P1 #2 negative guard): draft explicitly mentions JSON with "ops" -> preserved!
+                f"保留这个示例 {bare_json}",
+            ]
+            model_outputs = [
+                bare_json,
+                f"明天发合同。\n{bare_json}",
+                f"明天发合同。\n<avi_hotword_ops>{bare_json}\n记得先让法务审核。",
+                f"保留这个示例 {bare_json}",
+            ]
+            out_idx = {"n": 0}
+
+            def _respond(_body: dict[str, Any]) -> str:
+                txt = model_outputs[out_idx["n"]]
+                out_idx["n"] += 1
+                return txt
+
+            ref = self._make_responses_refiner(cfg, env, _respond)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=_SeqAsr(drafts),
+                refiner=ref,
+                runtime_dir=rt_dir,
+            )
+            wav = _make_voiced_wav()
+            try:
+                _run_daemon_turn(daemon, wav, seq_id=1, win=win)
+                self.assertEqual((daemon.last_result or {}).get("refiner_fallback"), "asr_draft")
+                self.assertIsNone((daemon.last_result or {}).get("inline_hotwords_kind"))
+                _run_daemon_turn(daemon, wav, seq_id=2, win=win)
+                self.assertEqual((daemon.last_result or {}).get("refiner_fallback"), "asr_draft")
+                self.assertIsNone((daemon.last_result or {}).get("inline_hotwords_kind"))
+                # After both bare-JSON turns, RecentUtteranceBuffer MUST remain completely empty!
+                self.assertEqual(daemon._recent_utterances._buckets, {})
+                self.assertEqual(personal.read_text(encoding="utf-8"), "BaseTerm\n")
+                self.assertEqual([c["text"] for c in plat.deliver_calls], drafts[:2])
+                for call in plat.deliver_calls:
+                    self.assertNotIn('"ops"', call["text"])
+
+                # Turn 3: unclosed sentinel between two sentences -> backfills full draft (2nd sentence NOT lost!)
+                _run_daemon_turn(daemon, wav, seq_id=3, win=win)
+                self.assertEqual((daemon.last_result or {}).get("refiner_fallback"), "")
+                self.assertEqual((daemon.last_result or {}).get("inline_hotwords_kind"), "normal")
+                self.assertEqual((daemon.last_result or {}).get("inline_hotwords_ops"), 0)
+                self.assertEqual(plat.deliver_calls[2]["text"], "明天发合同，记得先让法务审核。")
+                self.assertIn("记得先让法务审核", plat.deliver_calls[2]["text"])
+                self.assertEqual(personal.read_text(encoding="utf-8"), "BaseTerm\n")
+
+                # Turn 4: draft explicitly contains "ops" JSON example -> preserved intact, NOT rejected!
+                _run_daemon_turn(daemon, wav, seq_id=4, win=win)
+                self.assertEqual((daemon.last_result or {}).get("refiner_fallback"), "")
+                self.assertEqual(plat.deliver_calls[3]["text"], drafts[3])
+                self.assertEqual(personal.read_text(encoding="utf-8"), "BaseTerm\n")
+            finally:
+                daemon.stop()
+                ref.close()
+
+            # Direct refiner retry-loop assertion for draft_backfilled=True on sandwiched unclosed sentinel
+            ref_sw = self._make_responses_refiner(
+                cfg,
+                env,
+                lambda _b: f"明天发合同。\n<avi_hotword_ops>{bare_json}\n记得先让法务审核。",
+            )
+            try:
+                res_sw = ref_sw.refine("明天发合同，记得先让法务审核。", mode="general")
+                self.assertEqual(res_sw.text, "明天发合同，记得先让法务审核。")
+                self.assertTrue(res_sw.draft_backfilled)
+                self.assertEqual(res_sw.used_fallback, "")
+                assert res_sw.inline_hotwords is not None
+                self.assertEqual(res_sw.inline_hotwords.kind, "normal")
+                self.assertEqual(res_sw.inline_hotwords.ops, ())
+                self.assertEqual(res_sw.inline_hotwords.parse_error, "unclosed sentinel tag")
+            finally:
+                ref_sw.close()
+
+        # Stateful AgyRefiner & CodexCliRefiner MUST block thread/conversation commit on bare ops JSON!
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            env = _env_for_home(Path(td))
+            bare_json = '{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}'
+
+            def _fake_acp(
+                self_ref: AgyRefiner, **kw: Any
+            ) -> tuple[str, str, str, tuple[int | None, int | None, int | None, int | None], int]:
+                _ = self_ref
+                if kw.get("sys_prompt_appended_out") is not None:
+                    kw["sys_prompt_appended_out"][0] = True
+                return f"明天发合同。\n{bare_json}", "cid-bare-1", "gemini-4-hydrogen", (100, 0, 10, 0), 0
+
+            cfg_agy = Config(
+                refiner=RefinerConfig(provider="agy", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            ref_agy = AgyRefiner(cfg_agy, env=env, runtime_dir=rt)
+            try:
+                with (
+                    patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=("fake-agy", "")),
+                    patch.object(AgyRefiner, "_run_acp_session", new=_fake_acp),
+                ):
+                    r_agy = ref_agy.refine("明天发合同，把 Qdrant 加进词库", session_key="bare-s1", mode="agent")
+                    self.assertEqual(r_agy.used_fallback, "asr_draft")
+                    self.assertEqual(r_agy.text, "明天发合同，把 Qdrant 加进词库")
+                    self.assertIsNone(r_agy.inline_hotwords)
+                    st = ref_agy._threads.get(("bare-s1", "agent"))
+                    self.assertEqual(st.conversation_id if st else "", "")
+            finally:
+                ref_agy.close()
+
+            def _fake_codex(
+                self_ref: CodexCliRefiner, **kw: Any
+            ) -> tuple[str, str, int, str, str, tuple[int | None, int | None, int | None, int | None], int | None, int, str]:
+                _ = (self_ref, kw)
+                return bare_json, "thr-bare-1", 1, "gpt-6.1-terra", "low", (100, 0, 10, 0), 100, 1, "plus"
+
+            cfg_cx = Config(
+                refiner=RefinerConfig(provider="codex-cli", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            ref_cx = CodexCliRefiner(cfg_cx, env=env, runtime_dir=rt)
+            try:
+                with (
+                    patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=("fake-codex", "")),
+                    patch.object(CodexCliRefiner, "_run_app_server_session", new=_fake_codex),
+                ):
+                    r_cx = ref_cx.refine("把 Qdrant 加进词库", session_key="bare-s2", mode="agent")
+                    self.assertEqual(r_cx.used_fallback, "asr_draft")
+                    self.assertEqual(r_cx.text, "把 Qdrant 加进词库")
+                    self.assertIsNone(r_cx.inline_hotwords)
+                    st_cx = ref_cx._threads.get(("bare-s2", "agent"))
+                    self.assertEqual(st_cx.thread_id if st_cx else "", "")
+            finally:
+                ref_cx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
