@@ -195,7 +195,7 @@ _RECENT_DICTATION_CLOSE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _RECENT_DICTATION_ENTRY_PREFIX_RE = re.compile(
-    r"^\s*(#\d+[ \t]+(?:draft|final):)(?:\s|$)",
+    r"^\s*(#[1-9]\s*(?:draft|final)\s*:)",
     re.IGNORECASE,
 )
 _PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
@@ -269,15 +269,15 @@ def _is_protocol_block_echo(
         for line in cleaned_out.splitlines():
             if (m := _PERSONAL_LOG_ENTRY_PREFIX_RE.match(line)) and m.group(1).lower() not in draft_low:
                 return True
+    draft_norm_low = " ".join(draft_low.split())
+    check_texts = (out_txt,) if backfilled else (out_txt, cleaned_out)
+    for text_to_scan in check_texts:
+        for line in text_to_scan.splitlines():
+            if m := _RECENT_DICTATION_ENTRY_PREFIX_RE.match(line):
+                prefix_low = " ".join(m.group(1).lower().split())
+                if prefix_low not in draft_norm_low:
+                    return True
     if recent_utterances:
-        draft_norm_low = " ".join(draft_low.split())
-        check_texts = (out_txt,) if backfilled else (out_txt, cleaned_out)
-        for text_to_scan in check_texts:
-            for line in text_to_scan.splitlines():
-                if m := _RECENT_DICTATION_ENTRY_PREFIX_RE.match(line):
-                    prefix_low = " ".join(m.group(1).lower().split())
-                    if prefix_low not in draft_norm_low:
-                        return True
         for idx, item in enumerate(recent_utterances, start=1):
             for kind_name, raw_field in (("draft", item.draft), ("final", item.final)):
                 if raw_field:

@@ -58,11 +58,14 @@ _STRICT_HOTWORD_OPS_CLOSE_RE = re.compile(r"</avi_hotword_ops\s*>", re.IGNORECAS
 
 # Lenient cleanup regexes — strictly for stripping/sanitizing, NEVER for authorizing ops.
 _HOTWORD_OPS_BLOCK_RE = re.compile(
-    r"<avi_hotword_ops[^>]*>(.*?)(</avi_hotword_ops[^>]*>|\Z)", re.IGNORECASE | re.DOTALL
+    r"<avi_hotword_ops\b[^>\n]*?(?<!/)>(.*?)(</avi_hotword_ops\b[^>\n]*>|\Z)",
+    re.IGNORECASE | re.DOTALL,
 )
-_HOTWORD_OPS_UNCLOSED_OPEN_TAIL_RE = re.compile(r"<avi_hotword_ops[^>]*\Z", re.IGNORECASE)
-_HOTWORD_OPS_STRAY_CLOSE_RE = re.compile(r"</avi_hotword_ops(?:[^>]*>|[^\s>]*)", re.IGNORECASE)
-_HOTWORD_OPS_STRAY_RE = re.compile(r"</?avi_hotword_ops(?:[^>]*>|[^\s>]*)", re.IGNORECASE)
+_HOTWORD_OPS_UNCLOSED_OPEN_TAIL_RE = re.compile(
+    r"<avi_hotword_ops(?:\s+[A-Za-z_][A-Za-z0-9_-]*=[^>\n]*)?\s*\Z", re.IGNORECASE
+)
+_HOTWORD_OPS_STRAY_CLOSE_RE = re.compile(r"</avi_hotword_ops(?:\b[^>\n]*>|\s*\Z|)", re.IGNORECASE)
+_HOTWORD_OPS_STRAY_RE = re.compile(r"</?avi_hotword_ops(?:\b[^>\n]*>|\s*\Z|)", re.IGNORECASE)
 _EMPTY_DRAFT_SHELL_RE = re.compile(
     r"<asr_draft_to_clean\b[^>]*>\s*</asr_draft_to_clean\s*>", re.IGNORECASE | re.DOTALL
 )
@@ -71,7 +74,8 @@ _EMPTY_CODE_FENCE_RE = re.compile(
 )
 _TRAILING_OPEN_FENCE_RE = re.compile(r"(?:^|\n)[ \t]*```[^\n`]*\s*\Z")
 _RECENT_PROSE_PUNCT_RE = re.compile(
-    r"[，。！？、；：]+|"
+    r"(?<![A-Za-z0-9，。！？、；：])[，。！？、；：]+|"
+    r"[，。！？、；：]+(?![A-Za-z0-9，。！？、；：])|"
     r"[,!?;:]+(?=\s|[，。！？、；：]|\Z)|"
     r"(?<=[^\s.])\.(?=\s|[，。！？、；：]|\Z)"
 )
@@ -107,12 +111,26 @@ def _is_cjk_char(ch: str) -> bool:
     )
 
 
+_RECENT_TOKEN_CONNECTORS: frozenset[str] = frozenset("._+-")
+
+
 def _is_non_cjk_word_char(ch: str) -> bool:
     if _is_cjk_char(ch):
         return False
     if ch == "_":
         return True
     return unicodedata.category(ch)[0] in ("L", "N", "M")
+
+
+def _is_recent_token_char(text: str, idx: int) -> bool:
+    ch = text[idx]
+    if _is_non_cjk_word_char(ch):
+        return True
+    if ch not in _RECENT_TOKEN_CONNECTORS:
+        return False
+    return (idx > 0 and _is_non_cjk_word_char(text[idx - 1])) or (
+        idx + 1 < len(text) and _is_non_cjk_word_char(text[idx + 1])
+    )
 
 
 def _strip_orphan_ops_before_close(text: str) -> str:
@@ -129,7 +147,7 @@ def _strip_orphan_ops_before_close(text: str) -> str:
                 except ValueError:
                     pos = prefix.find("{", pos + 1)
                     continue
-                if isinstance(parsed, Mapping) and "ops" in parsed:
+                if isinstance(parsed, Mapping) and "v" in parsed and "ops" in parsed:
                     cut_start = pos
                     break
                 pos = prefix.find("{", pos + 1)
@@ -178,10 +196,10 @@ def _truncate_recent_field(
     head_end = head_budget
     if (
         head_end > 0
-        and _is_non_cjk_word_char(cleaned[head_end - 1])
-        and _is_non_cjk_word_char(cleaned[head_end])
+        and _is_recent_token_char(cleaned, head_end - 1)
+        and _is_recent_token_char(cleaned, head_end)
     ):
-        while head_end > 0 and _is_non_cjk_word_char(cleaned[head_end - 1]):
+        while head_end > 0 and _is_recent_token_char(cleaned, head_end - 1):
             head_end -= 1
     head = cleaned[:head_end].rstrip()
 
@@ -189,10 +207,10 @@ def _truncate_recent_field(
     tail_start = n - tail_budget
     if (
         tail_start < n
-        and _is_non_cjk_word_char(cleaned[tail_start - 1])
-        and _is_non_cjk_word_char(cleaned[tail_start])
+        and _is_recent_token_char(cleaned, tail_start - 1)
+        and _is_recent_token_char(cleaned, tail_start)
     ):
-        while tail_start < n and _is_non_cjk_word_char(cleaned[tail_start]):
+        while tail_start < n and _is_recent_token_char(cleaned, tail_start):
             tail_start += 1
     tail = cleaned[tail_start:].lstrip()
 
@@ -462,7 +480,7 @@ def _strip_protocol_tags_for_grounding(text: str) -> str:
 
 
 def _has_inline_grounding_match(haystack_norm: str, needle_norm: str) -> bool:
-    """Multilingual case-folded grounding match preserving CJK substrings and non-CJK word boundaries."""
+    """Multilingual lowercased grounding match preserving CJK substrings and non-CJK word boundaries."""
     if not haystack_norm or not needle_norm:
         return False
     check_left = not _is_cjk_char(needle_norm[0])
@@ -504,8 +522,8 @@ def _is_text_grounded(
     draft: str,
     recent_utterances: Sequence[RecentUtterance],
 ) -> bool:
-    """Return True iff ``needle_text`` appears (Unicode case-folded, multilingual word-bounded) outside protocol tags."""
-    needle = unicodedata.normalize("NFC", needle_text).casefold()
+    """Return True iff ``needle_text`` appears (NFC lowercased, multilingual word-bounded) outside protocol tags."""
+    needle = unicodedata.normalize("NFC", needle_text).lower()
     if not needle:
         return False
     for raw_text in (
@@ -515,7 +533,7 @@ def _is_text_grounded(
         if raw_text:
             hay = unicodedata.normalize(
                 "NFC", _strip_protocol_tags_for_grounding(raw_text)
-            ).casefold()
+            ).lower()
             if hay and _has_inline_grounding_match(hay, needle):
                 return True
     return False
@@ -624,12 +642,17 @@ def strip_and_parse_inline_hotwords(
     draft_low = (draft or "").lower()
 
     # Never let protocol literals dictated in asr_draft turn into authorized dictionary writes;
-    # preserve the speaker's dictated text intact.
+    # preserve the speaker's dictated text intact (backfilling draft if model replaced everything with protocol).
     if "<avi_hotword_ops" in draft_low:
         has_marker = bool(_HOTWORD_OPS_ANY_MARKER_RE.search(text))
+        clean_body = text.strip()
+        if has_marker:
+            stripped_literal, _ = _strip_hotword_protocol_raw(text)
+            if not _has_substantive_body(stripped_literal):
+                clean_body = (draft or "").strip()
         return InlineHotwordParseResult(
             kind="normal",
-            clean_body=text.strip(),
+            clean_body=clean_body,
             ops=(),
             had_sentinel=has_marker,
             rejected_reasons=(),

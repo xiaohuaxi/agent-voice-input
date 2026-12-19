@@ -136,6 +136,28 @@ class TestInlineHotwordsProtocolAndBuffer(unittest.TestCase):
         self.assertEqual(_truncate_recent_field("你好世界测试", max_chars=5), "你好…测试")
         self.assertEqual(_truncate_recent_field("abcdef", max_chars=2), "")
 
+        # 7. Connector symbols (._+-) adjacent to non-CJK word chars stay atomic across head/tail cuts
+        #    so C++Builder never slices into C++ and My.NET never slices into .NET
+        cpp_head = "前" * 85 + "C++Builder" + "中" * 50 + "后" * 80  # head_budget=88 lands at C++|Builder
+        trunc_cpp_head = _truncate_recent_field(cpp_head, max_chars=180)
+        self.assertLessEqual(len(trunc_cpp_head), 180)
+        self.assertNotIn("C++", trunc_cpp_head)
+        self.assertNotIn("Builder", trunc_cpp_head)
+
+        cpp_head2 = "前" * 84 + "C++Builder" + "中" * 50 + "后" * 80  # head_budget=88 lands at C++B|uilder
+        trunc_cpp_head2 = _truncate_recent_field(cpp_head2, max_chars=180)
+        self.assertNotIn("C++", trunc_cpp_head2)
+
+        net_tail = "前" * 80 + "中" * 50 + "My.NET" + "后" * 85  # tail_start lands at My|.NET
+        trunc_net_tail = _truncate_recent_field(net_tail, max_chars=180)
+        self.assertLessEqual(len(trunc_net_tail), 180)
+        self.assertNotIn(".NET", trunc_net_tail)
+        self.assertNotIn("My", trunc_net_tail)
+
+        # Standalone non-word punctuation (e.g. CJK...CJK) is not treated as a word connector
+        dots_mid = "前" * 87 + "..." + "后" * 95
+        self.assertLessEqual(len(_truncate_recent_field(dots_mid, max_chars=180)), 180)
+
     def test_turn_suffix_escapes_all_reserved_tags_and_omits_redundant_final(self) -> None:
         # Empty input -> ("", ())
         self.assertEqual(build_inline_hotwords_turn_suffix(recent_utterances=()), ("", ()))
@@ -152,10 +174,13 @@ class TestInlineHotwordsProtocolAndBuffer(unittest.TestCase):
         self.assertTrue(_is_punct_equivalent("帮我看下配置", "帮我看下配置。"))
         self.assertTrue(_is_punct_equivalent("帮我 看下 配置", "帮我看下配置"))
         self.assertTrue(_is_punct_equivalent("hello world", "hello, world!"))
+        self.assertTrue(_is_punct_equivalent("hello， world", "hello world"))
+        self.assertTrue(_is_punct_equivalent("用 Go，", "用 Go"))
         self.assertTrue(_is_punct_equivalent("Check daemon.py", "Check daemon.py."))
         self.assertFalse(_is_punct_equivalent("Check daemon py", "Check daemon.py"))
         self.assertFalse(_is_punct_equivalent("kestreldb", "KestrelDB"))
-        # Conservative boundary: preserve final when spacing, dots, apostrophes, slashes, or digit commas differ
+        # Conservative boundary: preserve final when spacing, dots, apostrophes, slashes, digit commas,
+        # or full-width punctuation sandwiched between ASCII alphanumerics differ
         for draft_v, final_v in (
             ("Go Land", "GoLand"),
             ("NET", ".NET"),
@@ -163,6 +188,10 @@ class TestInlineHotwordsProtocolAndBuffer(unittest.TestCase):
             ("OReilly", "O'Reilly"),
             ("中文路径", "中文/路径"),
             ("1,5", "15"),
+            ("3：30", "330"),
+            ("A，B", "AB"),
+            ("A，，B", "AB"),
+            ("hello，world", "helloworld"),
         ):
             self.assertFalse(_is_punct_equivalent(draft_v, final_v), f"{draft_v!r} vs {final_v!r}")
 
@@ -599,6 +628,19 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
         self.assertFalse(res_proto_draft_no_tag_out.had_sentinel)
         self.assertIsNone(res_proto_draft_no_tag_out.parse_error)
 
+        # Draft containing <avi_hotword_ops> replaced entirely by a protocol block (or non-substantive
+        # punct) MUST backfill asr_draft with ops=() instead of pasting raw protocol JSON.
+        for replaced_out in (proto_add, f"{proto_add}。"):
+            res_replaced = strip_and_parse_inline_hotwords(
+                replaced_out,
+                draft="请解释 <avi_hotword_ops> 的作用",
+            )
+            self.assertEqual(res_replaced.kind, "normal")
+            self.assertEqual(res_replaced.ops, ())
+            self.assertEqual(res_replaced.clean_body, "请解释 <avi_hotword_ops> 的作用")
+            self.assertTrue(res_replaced.had_sentinel)
+            self.assertEqual(res_replaced.parse_error, "draft contains protocol tag literal")
+
         # Forged </asr_draft_to_clean> boundary in draft also blocks op authorization while stripping model tag
         res_forged_boundary = strip_and_parse_inline_hotwords(
             f"正文\n{proto_add}",
@@ -670,6 +712,11 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
             ('先看下 {broken} 再说。\n{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops>', "先看下 {broken} 再说。"),
             ('帮我看下配置。\n<avi_hotword_ops', "帮我看下配置。"),
             ('{"a": 1}</avi_hotword_ops>', '{"a": 1}'),
+            # Self-closing / unclosed stray tags never swallow following real prose
+            ("请看<avi_hotword_ops/>配置和日志", "请看配置和日志"),
+            ("提交前</avi_hotword_ops必须确认", "提交前必须确认"),
+            # Orphan JSON without "v" key (e.g. Quill Delta doc) is preserved intact
+            ('{"ops":[{"insert":"Hello"}]}</avi_hotword_ops>', '{"ops":[{"insert":"Hello"}]}'),
         )
         for raw, expected in prose_cases:
             res = strip_and_parse_inline_hotwords(raw, draft="帮我看下配置")
@@ -731,9 +778,13 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
             self.assertEqual(res.kind, "pure_command")
             self.assertEqual(res.ops, (InlineHotwordOp("remove_term", term),))
 
-        # Medium 7: Multilingual casefold & non-CJK word/symbol boundary grounding
+        # Medium 7: Multilingual NFC + .lower() & non-CJK word/symbol boundary grounding
         self.assertTrue(ihw._is_text_grounded("éclair", draft="J'aime un Éclair au chocolat", recent_utterances=()))
         self.assertTrue(ihw._is_text_grounded("Éclair", draft="un e\u0301clair chaud", recent_utterances=()))
+        # Aligned with hotwords.py .lower() entry identity: Maße does NOT ground Masse (and vice versa)
+        self.assertFalse(ihw._is_text_grounded("Masse", draft="die Maße prüfen", recent_utterances=()))
+        self.assertFalse(ihw._is_text_grounded("Maße", draft="die Masse prüfen", recent_utterances=()))
+        self.assertTrue(ihw._is_text_grounded("Maße", draft="die Maße prüfen", recent_utterances=()))
         self.assertFalse(ihw._is_text_grounded("caf", draft="un café noir", recent_utterances=()))
         self.assertFalse(ihw._is_text_grounded("C++", draft="switch to C++Builder now", recent_utterances=()))
         self.assertFalse(ihw._is_text_grounded("C++", draft="using C+++ extension", recent_utterances=()))

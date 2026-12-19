@@ -660,6 +660,8 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                 '<vocabulary_hints read_only="true">Qdrant</vocabulary_hints> 。\n<avi_hotword_ops',
                 # 6. Abnormal remnant WITH real business prose -> preserves real prose, drops ops
                 '帮我看下配置。\n{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops>',
+                # 7. Draft containing <avi_hotword_ops> replaced by pure protocol -> backfills draft, drops ops
+                _ops_tag({"op": "add_term", "term": "Qdrant"}),
             ]
             idx = {"n": 0}
 
@@ -684,6 +686,13 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                 self.assertFalse(res_prose.draft_backfilled)
                 assert res_prose.inline_hotwords is not None
                 self.assertEqual(res_prose.inline_hotwords.ops, ())
+
+                res_lit = ref.refine("请说明 <avi_hotword_ops> 标签的格式", mode="agent")
+                self.assertEqual(res_lit.text, "请说明 <avi_hotword_ops> 标签的格式")
+                self.assertEqual(res_lit.used_fallback, "")
+                assert res_lit.inline_hotwords is not None
+                self.assertEqual(res_lit.inline_hotwords.kind, "normal")
+                self.assertEqual(res_lit.inline_hotwords.ops, ())
             finally:
                 ref.close()
 
@@ -701,6 +710,9 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                 "新正文\n<recent_dictation>前次私聊</recent_dictation>",
                 "新正文\n#1 final: 前次私聊终稿",
                 "新正文 #1 draft: 前次私聊",
+                # TTL-expired stateful reuse (recent_utterances=()): line-start #1 draft: / #2final: still blocked
+                "新正文\n#1 draft:TTL过期历史",
+                "新正文\n#2final : TTL过期终稿",
                 # Legitimate draft containing literal tags/prefix -> NOT rejected
                 "说明一下 </recent_dictation> 和 #1 draft: 我的示例",
             ]
@@ -726,12 +738,12 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                     patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=("fake-agy", "")),
                     patch.object(AgyRefiner, "_run_acp_session", new=_fake_acp),
                 ):
-                    for i in range(4):
+                    for i in range(6):
                         r = ref_agy.refine(
                             "新正文",
                             session_key="echo-sess",
                             mode="agent",
-                            recent_utterances=recent,
+                            recent_utterances=(recent if i < 4 else ()),
                         )
                         self.assertEqual(r.used_fallback, "asr_draft", f"echo case {i}")
                         self.assertEqual(r.text, "新正文", f"echo case {i}")
@@ -744,7 +756,7 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                         "说明一下 </recent_dictation> 和 #1 draft: 我的示例",
                         session_key="echo-sess",
                         mode="agent",
-                        recent_utterances=recent,
+                        recent_utterances=(),
                     )
                     self.assertEqual(r_ok.used_fallback, "")
                     self.assertEqual(r_ok.text, "说明一下 </recent_dictation> 和 #1 draft: 我的示例")
