@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.27.1`（2026-12-19；在 `v0.27.0` 基础上完成 OpenRouter `300s` ASR 分块上限、分块并发上限降至 `2` 与 HTTP 429 自适应串行退避、`retry` 默认安全写剪贴板（`--paste` 显式自动粘贴）及 `transcripts/` 归档贯通、语音内联指令去中文词法预门控多语言 AI-native 升级（Arm B1）与协议/截断护栏加固，以及 `diag.jsonl` 失败分块/重试诊断、Windows 停录超时清理、热词有界写锁、Linux X11 写后读回保护与远端 SSH 脱敏等多项稳健性修复；此前 `v0.27.0` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.27.2`（2026-12-20；在 `v0.27.1` 基础上落地 `agy` 默认模型基于 `availableModels` 的动态轻量防断代回退与 ACP 模型/`thought_level` 严格核验及脱敏、原生 Windows CI 扩面至 38 模块非零执行硬门禁并顺带修复 WinSock2 非阻塞 TLS 取消轮询与 Windows CRT 目录/软链拦截缺陷，以及双语 README 头图与架构图视觉刷新；此前 `v0.27.0`–`v0.27.1` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 

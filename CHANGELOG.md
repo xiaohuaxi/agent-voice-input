@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.2] - 2026-12-20
+
 ### Added
-- **Lightweight `availableModels` fallback on the default `agy` refiner path**: Propagated `model_explicit = cfg.refiner.has_explicit_model("agy")` through `AgyRefiner.refine()`, `AgyRefiner.probe_ping()`, and `cli_ping._probe_stage_ping()` (fixing `cli_ping.py` so implicit default `agy` configs no longer flip `_model_explicit` to `True`). Explicit `refiner.model` configs remain strictly exact-matched and fail closed (`source="config"`), while the implicit default path tries exact case-insensitive `gemini-helium` first and, if retired from `agy acp`'s advertised model options, selects the highest-priority lightweight `gemini-*` candidate (`boron > beryllium > lithium > helium > flash-lite > hydrogen > flash`, then version descending and original order, strictly excluding `orchestrator`/`neon`/`carbon`/`pro`/`claude`/`opus`/`sonnet`/`ultra`)—failing closed if no lightweight Gemini candidate exists so it never silently upgrades to expensive models.
+- **Lightweight `availableModels` fallback on the default `agy` refiner path & strict ACP model/`thought_level` verification**: Propagated `model_explicit = cfg.refiner.has_explicit_model("agy")` through `AgyRefiner.refine()`, `AgyRefiner.probe_ping()`, and `cli_ping._probe_stage_ping()` (fixing `cli_ping.py` so implicit default `agy` configs no longer flip `_model_explicit` to `True`). Explicit `refiner.model` configs remain strictly exact-matched and fail closed (`source="config"`), while the implicit default path tries exact case-insensitive `gemini-helium` first and, if retired from `agy acp`'s advertised model options, selects the highest-priority lightweight `gemini-*` candidate (`boron > beryllium > lithium > helium > flash-lite > hydrogen > flash`, then version descending with date-segment stripping and original order, strictly excluding `orchestrator`/`neon`/`carbon`/`pro`/`claude`/`opus`/`sonnet`/`ultra`)—failing closed if no lightweight Gemini candidate exists so it never silently upgrades to expensive models. Hardened `session/set_config_option` reply handling to verify that both `model` and `thought_level` switches take effect (rejecting silent no-ops and confirming `thought_level` replies did not alter the active `model`), track attempted resolved models on failure/fallback (`resolved_model_out`), and sanitize/redact model labels across fallback logs, ping output, and transcript archive records.
+
+### Changed
+- **Expanded native Windows CI matrix to 38 modules with a per-module non-zero execution gate**: Upgraded `scripts/run_windows_ci_tests.py` to load and execute each curated Windows test module individually and enforce `discovered > 0` and `executed > 0` (exiting with code `2` on any silently all-skipped module, including `setUpClass`/`setUpModule` skips, with `subTest` deduplication), expanding native Windows CI coverage from 18 to 38 cross-platform modules (`test_config_and_audio`, `test_hotwords*`, `test_general_history*`, `test_architecture_contracts`, `test_chatgpt_oauth_integration`, `test_long_running_resilience`, `test_initial_silence_alert`, `test_diagnose`, `test_capture_lane_b1`, etc.) while keeping POSIX assertions intact.
+- **Refreshed bilingual README visuals**: Updated English and Chinese hero and architecture diagrams (`docs/assets/{hero,architecture}-{en,zh}.png`).
+
+### Fixed
+- **WinSock2 non-blocking TLS/plaintext cancel polling on Windows**: Added `_DeadlineSocketIO._readinto_tls_nonblocking()` and short `select()` abort-polling slices in `http_transport.py` (gated via `_os_compat.needs_socket_read_abort_poll()`) so cross-thread HTTP/HTTPS cancellation wakes promptly on Windows instead of blocking in `recv_into()` until peer reply or `SO_RCVTIMEO`.
+- **Windows CRT directory & symlink/reparse interception in hotword loading**: Hardened `hotwords.py` on Windows (where `os.O_NOFOLLOW` is absent and `os.open()` on directories raises `PermissionError`) with pre-open `lstat`/`is_reparse_link` leaf symlink/reparse rejection and directory/non-regular-file diagnostics across `personal.txt` and `suppress.txt`, aligning security guardrails with POSIX semantics, and resolved native Windows 11 compatibility issues across the expanded 38-module test suite.
 
 ## [0.27.1] - 2026-12-19
 
@@ -512,7 +522,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.1...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.2...HEAD
+[0.27.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.1...v0.27.2
 [0.27.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.4...v0.27.0
 [0.26.4]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.3...v0.26.4
