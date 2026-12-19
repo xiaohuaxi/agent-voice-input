@@ -56,6 +56,8 @@ from .http_transport import (
 from .inline_hotwords import (
     InlineHotwordParseResult,
     RecentUtterance,
+    _escape_recent_dictation_text,
+    _has_substantive_body,
     build_inline_hotwords_turn_suffix,
     strip_and_parse_inline_hotwords,
 )
@@ -184,6 +186,18 @@ _PERSONAL_LOG_CLOSE_LINE_OR_TAIL_RE = re.compile(
 _PERSONAL_LOG_ENTRY_PREFIX_RE = re.compile(
     r"^\s*(\[\d{2}-\d{2} \d{2}:\d{2}(?: [^\]\n]{1,48})?\])\s+"
 )
+_RECENT_DICTATION_OPEN_RE = re.compile(
+    r"<recent_dictation(?:[\s/>]|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_RECENT_DICTATION_CLOSE_RE = re.compile(
+    r"</recent_dictation(?:\s*>|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_RECENT_DICTATION_ENTRY_PREFIX_RE = re.compile(
+    r"^\s*(#\d+[ \t]+(?:draft|final):)(?:\s|$)",
+    re.IGNORECASE,
+)
 _PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
     "[read-only background log",
     "[read-only prior session reference",
@@ -210,6 +224,7 @@ def _is_protocol_block_echo(
     *,
     has_personal_history: bool = False,
     strip_vocab_echo: bool = True,
+    recent_utterances: Sequence[RecentUtterance] = (),
 ) -> bool:
     """Return True when model output echoes internal ``<task_reminder>`` or protocol reference headers/blocks."""
     if not out_txt or not out_txt.strip():
@@ -227,6 +242,10 @@ def _is_protocol_block_echo(
         _PERSONAL_LOG_CLOSE_LINE_OR_TAIL_RE.search(out_txt)
         and "</personal_dictation_log>" not in draft_low
     ):
+        return True
+    if _RECENT_DICTATION_OPEN_RE.search(out_txt) and "<recent_dictation" not in draft_low:
+        return True
+    if _RECENT_DICTATION_CLOSE_RE.search(out_txt) and "</recent_dictation" not in draft_low:
         return True
     for marker in _PROTOCOL_HEADER_MARKERS:
         if marker in out_low and marker not in draft_low:
@@ -250,6 +269,25 @@ def _is_protocol_block_echo(
         for line in cleaned_out.splitlines():
             if (m := _PERSONAL_LOG_ENTRY_PREFIX_RE.match(line)) and m.group(1).lower() not in draft_low:
                 return True
+    if recent_utterances:
+        draft_norm_low = " ".join(draft_low.split())
+        check_texts = (out_txt,) if backfilled else (out_txt, cleaned_out)
+        for text_to_scan in check_texts:
+            for line in text_to_scan.splitlines():
+                if m := _RECENT_DICTATION_ENTRY_PREFIX_RE.match(line):
+                    prefix_low = " ".join(m.group(1).lower().split())
+                    if prefix_low not in draft_norm_low:
+                        return True
+        for idx, item in enumerate(recent_utterances, start=1):
+            for kind_name, raw_field in (("draft", item.draft), ("final", item.final)):
+                if raw_field:
+                    escaped_field = _escape_recent_dictation_text(raw_field)
+                    for cand_field in (raw_field.strip(), escaped_field):
+                        if not cand_field:
+                            continue
+                        rec_line = f"#{idx} {kind_name}: {cand_field}".lower()
+                        if rec_line in out_low and rec_line not in draft_low:
+                            return True
     return False
 
 
@@ -980,6 +1018,7 @@ def _run_refiner_retry_loop(
                                 clean_draft,
                                 has_personal_history=has_personal_history,
                                 strip_vocab_echo=has_vocabulary_hints,
+                                recent_utterances=eff_recent,
                             ):
                                 raise _RefinerAttemptError(
                                     "refiner echoed protocol block", retry_kind="never"
@@ -997,6 +1036,7 @@ def _run_refiner_retry_loop(
                             clean_draft,
                             has_personal_history=has_personal_history,
                             strip_vocab_echo=has_vocabulary_hints,
+                            recent_utterances=eff_recent,
                         ):
                             raise _RefinerAttemptError(
                                 "refiner echoed protocol block", retry_kind="never"
@@ -1004,6 +1044,15 @@ def _run_refiner_retry_loop(
                         cleaned_out, draft_backfilled = _clean_model_out(
                             parse_res.clean_body, clean_draft, strip_vocab_echo=has_vocabulary_hints
                         )
+                        if (
+                            parse_res.had_sentinel
+                            and not draft_backfilled
+                            and not _has_substantive_body(cleaned_out)
+                        ):
+                            cleaned_out, draft_backfilled = (
+                                strip_lenticular_artifacts(clean_draft).strip(),
+                                True,
+                            )
                         inline_res = parse_res if parse_res.had_sentinel else None
                 return RefinerResult(
                     cleaned_out,

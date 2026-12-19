@@ -12,7 +12,7 @@ All Stage 2 refiners build `(context_blocks, final_block)` via `refiner_core.py:
 ```text
 System Prompt: resolve_refiner_prompt(cfg, mode="agent"|"general", has_personal_history=bool)
   REFINER_HEADER + DICTATION_GOAL_AND_RULES + MODE_GUIDANCE [+ GENERAL_PERSONAL_HISTORY_GUIDANCE] + OUTPUT_LINE
-  + [optional extra_instructions] + CODEX_NO_TOOLS_NOTE  (idempotent, all providers)
+  + [optional INLINE_HOTWORDS_SYSTEM_ADDENDUM] + [optional extra_instructions] + CODEX_NO_TOOLS_NOTE  (idempotent, all providers)
 ------------------------------------------------------------------------------
 context_blocks[0]      (optional, agent & general, byte-constant across turns)
   <vocabulary_hints read_only="true">  <= 350 items / 3,000 chars (personal.txt)
@@ -29,6 +29,8 @@ final_block            (per-turn dynamic tail)
      (post-Stage-1 recalled long-tail personal entries overflowing Block 0, <= 16 / 500c)
   3. <asr_draft_to_clean> current ASR draft </asr_draft_to_clean>
   4. <task_reminder> sandwich tail reminder (edit latest draft only, plain text)
+  5. [optional agent & general] <recent_dictation read_only="true">
+     (up to 2 recent turns / 180s TTL / <= 180c per field when inline_commands=true)
 ```
 
 ### 1.1 Block Stability, Compaction Rescue & Eviction Invariants
@@ -101,7 +103,7 @@ Five active refiner classes (plus `NoopRefiner`) map onto **6 wire topologies**:
 #### AGY ACP (`refiner_agy.py`)
 - **`175,000` B UTF-8 hard guard (`_AGY_MAX_PROMPT_BYTES`)**: prevents `agy acp` (v1.5.21) silent tail truncation above `192,000` B UTF-8 (drops `<asr_draft_to_clean>`/`<task_reminder>` while returning `end_turn`), enforced before send and at `_run_acp_session` entry.
 - **Cold & warm tail degradation (`_agy_fit_full_prompt` / warm resume)**:
-  - Mandatory `[avi-refiner]\n + sys_prompt` + `final_block` (if optional tail blocks push cold base or warm `delta_blocks + final_block` over `175,000` B, degrades step-wise: keep `recalled_vocabulary` without `<workspace_git_status>` -> bare draft-only `final_block`; only falls back to cold rebuild on warm over-budget or raises non-retryable `payload_too_large` -> `asr_draft` if bare draft still exceeds the limit).
+  - Mandatory `[avi-refiner]\n + sys_prompt` + `final_block`: when approaching `175,000` B, degrades step-wise by dropping optional dynamic `<recent_dictation>` **first** (clearing turn grounding in sync without setting `static_trimmed`, so intact static history CIDs—including `general_history.scope="global"`—still commit), then keeping `recalled_vocabulary` without `<workspace_git_status>`, then bare draft-only `final_block`; only falls back to cold rebuild on warm over-budget or raises non-retryable `payload_too_large` -> `asr_draft` if bare draft still exceeds the limit.
   - Keeps intact Block 0 (`has_input_vocab` tracks static `context_blocks[0]` only; if dropped for huge draft, refines normally but **never commits `conversation_id`**).
   - Keeps newest history blocks; first overflowing reference block is UTF-8 head-cut (`_agy_head_cut_reference_block`, tail `>= 2048 B`, aligned `"\n\n["` -> `"\n"`, intact tags).
 - **Logical watermark & state hygiene**:
@@ -142,16 +144,16 @@ Five active refiner classes (plus `NoopRefiner`) map onto **6 wire topologies**:
 - **Scoped GPT `agent`-mode anti-compression guard (`GPT_ANTI_COMPRESSION_ADDENDUM`)**: Standalone constant in `prompts.py` (never merged into shared `REFINER_SYSTEM_PROMPT`, `REFINER_GENERAL_SYSTEM_PROMPT`, or `REFINER_TASK_REMINDER`) appended exclusively by `OpenAIResponsesRefiner` and `CodexCliRefiner` when `mode != "general"` (`agent` mode) to prevent long-monologue over-compression and unsolicited list conversion while keeping Rules 2–3 filler/repeat/self-correction cleanup active. Leaving it off `general` mode, `codex-cli` probes (`probe_base`), and `AgyRefiner` / `GeminiRefiner` protects `general` fluency and non-GPT providers from regression.
 - **Trailing `<task_reminder>` (`build_final_refiner_block`)**: always immediately follows `<asr_draft_to_clean>`, leveraging recency bias to edit only the latest draft.
 
-### 3.2 `7 + 1` Reserved Boundary Tag Neutralization (`_remote_probe.py:_neutralize_reserved_boundary_tags`)
-- Applied via `normalize_reference_block_body` in `format_prior_session_reference_chunk`, `format_session_reference_chunk`, `format_workspace_git_block`, single-hop `attach_single_hop_context`, and per-entry in `GeneralHistoryStore.append` (plus idempotent boundary neutralization in `format_personal_dictation_chunk`; Block 0 uses full XML escaping).
-- Whitelist (8 tags, case-insensitive, single-line followed by whitespace/`/`/`>`/EOL): `vocabulary_hints`, `prior_session_reference`, `session_reference_log`, `personal_dictation_log`, `workspace_git_status`, `asr_draft_to_clean`, `task_reminder`, `session_context` -> replaces opening `<` with `&lt;`.
+### 3.2 11 Reserved Boundary Tag Neutralization (`_remote_probe.py:_neutralize_reserved_boundary_tags`)
+- Applied via `normalize_reference_block_body` in `format_prior_session_reference_chunk`, `format_session_reference_chunk`, `format_workspace_git_block`, single-hop `attach_single_hop_context`, `_escape_recent_dictation_text`, and per-entry in `GeneralHistoryStore.append` (plus idempotent boundary neutralization in `format_personal_dictation_chunk`; Block 0 uses full XML escaping).
+- Whitelist (11 tags, case-insensitive, single-line followed by whitespace/`/`/`>`/EOL): `vocabulary_hints`, `prior_session_reference`, `session_reference_log`, `personal_dictation_log`, `workspace_git_status`, `asr_draft_to_clean`, `task_reminder`, `session_context`, `recent_dictation`, `avi_hotword_ops`, `personal_hotword_command_exception` -> replaces opening `<` with `&lt;`.
 - **Three invariants**:
   1. **Never** escape `&` or ordinary `<` (`Vec<T>`, `a < b`, existing `&lt;`) -> strictly idempotent & prefix-monotonic (re-wrapping `AgyRefiner` suffix never creates `&amp;lt;`).
-  2. **Never** escape user draft inside `<asr_draft_to_clean>`.
+  2. **Never** escape user draft inside `<asr_draft_to_clean>` (when `asr_draft` itself contains `<avi_hotword_ops` or `</asr_draft_to_clean`, inline hotword parsing refuses op authorization and preserves dictated protocol literals instead of executing echoed examples).
   3. **Never** run global `html.unescape` on output.
 
 ### 3.3 Echo Rejection, Passthrough & Hard Red Lines (`refiner_core.py`)
-- **Unified protocol-block echo rejection**: `_run_refiner_retry_loop` (all 5 active refiners) calls `_is_protocol_block_echo(out_txt, clean_draft)` against `_TASK_REMINDER_PHRASE_MARKERS`, `_PROTOCOL_HEADER_MARKERS` (incl. `"additional context terms (read-only):"`, `"skills (spelling reference only):"`), `read_only="true"` tags, standalone/tail `</personal_dictation_log>`, and mimicked `[MM-DD HH:MM ...]` personal-log entry prefixes absent from `clean_draft`. Hits raise `_RefinerAttemptError("refiner echoed protocol block", retry_kind="never")` -> `used_fallback="asr_draft"`, fallback HUD, blocks `AgyRefiner` / `CodexCliRefiner` thread watermark commit.
+- **Unified protocol-block echo rejection**: `_run_refiner_retry_loop` (all 5 active refiners) calls `_is_protocol_block_echo(out_txt, clean_draft)` against `_TASK_REMINDER_PHRASE_MARKERS`, `_PROTOCOL_HEADER_MARKERS` (incl. `"additional context terms (read-only):"`, `"skills (spelling reference only):"`, `"[read-only recent dictation"`), `read_only="true"` tags, standalone/tail `</personal_dictation_log>`, `<recent_dictation` / `</recent_dictation>` tags (with or without attributes), mimicked `[MM-DD HH:MM ...]` personal-log entry prefixes, and injected `#N draft:` / `#N final:` recent-dictation lines absent from `clean_draft`. Hits raise `_RefinerAttemptError("refiner echoed protocol block", retry_kind="never")` -> `used_fallback="asr_draft"`, discard any ops, fallback HUD, and block `AgyRefiner` / `CodexCliRefiner` thread watermark commit.
 - `_clean_out` strips benign outer `<asr_draft_to_clean>` / `<vocabulary_hints>` only when absent from `clean_draft`.
 - **Passthrough & fallback no-strip invariant**: `NoopRefiner`, `single_hop_passthrough`, and `_fallback_result` run only `strip_lenticular_artifacts(clean_draft).strip()` (drops empty `【】`), **bypassing `_clean_out`** so dictated tag literals survive intact.
 - **Hard Red Lines**:

@@ -56,6 +56,7 @@ from agent_voice_input.inline_hotwords import (  # noqa: E402
     RecentUtteranceBuffer,
     SECRET_REJECTED_REASON,
     SECRET_REJECTED_TOAST,
+    build_inline_hotwords_turn_suffix,
 )
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner  # noqa: E402
@@ -75,6 +76,7 @@ from agent_voice_input.refiner_codex_cli import (  # noqa: E402
 from agent_voice_input.refiner_core import (  # noqa: E402
     RefinerResult,
     build_final_refiner_block,
+    format_personal_dictation_chunk,
     resolve_refiner_prompt,
 )
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
@@ -453,9 +455,15 @@ class TestPromptAndChannelInjection(unittest.TestCase):
         self.assertIn("<task_reminder>CUSTOM_REMINDER</task_reminder>", replaced)
         self.assertTrue(replaced.endswith(recent_suffix))
 
-        # 2. _agy_fit_full_prompt drops <recent_dictation> FIRST near 175 KB ceiling
+        # 2. _agy_fit_full_prompt drops <recent_dictation> FIRST near 175 KB ceiling WITHOUT setting static_trimmed
         sys_p = resolve_refiner_prompt(Config(hotwords=HotwordsConfig(inline_commands=True)), mode="agent")
-        near_limit_ctx = "<session_reference_log>\n" + ("x" * (_AGY_MAX_PROMPT_BYTES - len(sys_p.encode("utf-8")) - len(fin.encode("utf-8")) + 40)) + "\n</session_reference_log>"
+        near_overhead = (
+            len(f"[avi-refiner]\n{sys_p}\n\n".encode("utf-8"))
+            + len(fin.encode("utf-8"))
+            + len("<session_reference_log>\n\n</session_reference_log>\n\n".encode("utf-8"))
+        )
+        near_limit_ctx = "<session_reference_log>\n" + ("x" * (_AGY_MAX_PROMPT_BYTES - near_overhead + 40)) + "\n</session_reference_log>"
+        static_trimmed_near = [True]
         fitted_near, _, _, trimmed_near = _agy_fit_full_prompt(
             sys_p,
             (near_limit_ctx,),
@@ -463,8 +471,11 @@ class TestPromptAndChannelInjection(unittest.TestCase):
             "add PyTorch to hotwords",
             inline_hotwords_suffix=recent_suffix,
             max_bytes=_AGY_MAX_PROMPT_BYTES,
+            static_trimmed_out=static_trimmed_near,
         )
         self.assertTrue(trimmed_near)
+        self.assertFalse(static_trimmed_near[0])
+        self.assertIn(near_limit_ctx, fitted_near)
         self.assertNotIn('<recent_dictation read_only="true">', fitted_near)
         self.assertLessEqual(len(fitted_near.encode("utf-8")), _AGY_MAX_PROMPT_BYTES)
 
@@ -628,6 +639,223 @@ class TestPromptAndChannelInjection(unittest.TestCase):
             self.assertEqual(res_ungrounded.inline_hotwords.kind, "normal")
             self.assertEqual(res_ungrounded.inline_hotwords.ops, ())
 
+    def test_abnormal_sentinel_remnants_and_recent_echo_end_to_end(self) -> None:
+        # High 3: All 4 GPT Astra abnormal sentinel remnants end-to-end through _run_refiner_retry_loop
+        with tempfile.TemporaryDirectory() as td:
+            env = _env_for_home(Path(td))
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            remnant_outputs = [
+                # 1. Valid sentinel + trailing period (no prose) -> backfill asr_draft
+                _ops_tag({"op": "add_term", "term": "Qdrant"}) + "。",
+                # 2. Valid sentinel + truncated closing tag -> backfill asr_draft
+                _ops_tag({"op": "add_term", "term": "Qdrant"}) + "</avi_hotword_ops",
+                # 3. Orphan JSON payload with close tag only -> backfill asr_draft
+                '{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops>',
+                # 4. Truncated opening tag without '>' -> backfill asr_draft
+                "<avi_hotword_ops",
+                # 5. Vocab echo + trailing punct after anomalous sentinel -> refiner_core safety net backfills
+                '<vocabulary_hints read_only="true">Qdrant</vocabulary_hints> 。\n<avi_hotword_ops',
+                # 6. Abnormal remnant WITH real business prose -> preserves real prose, drops ops
+                '帮我看下配置。\n{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops>',
+            ]
+            idx = {"n": 0}
+
+            def _tx(_req: HttpRequest) -> HttpResponse:
+                out = remnant_outputs[idx["n"]]
+                idx["n"] += 1
+                return _sse_resp(out)
+
+            ref = OpenAIResponsesRefiner(cfg, env=env, transport=_tx)
+            try:
+                for i in range(5):
+                    res = ref.refine("把 Qdrant 加进词库", mode="agent", vocabulary_hints="Qdrant")
+                    self.assertEqual(res.text, "把 Qdrant 加进词库", f"case {i}")
+                    self.assertTrue(res.draft_backfilled, f"case {i}")
+                    self.assertEqual(res.used_fallback, "", f"case {i}")
+                    assert res.inline_hotwords is not None
+                    self.assertEqual(res.inline_hotwords.kind, "normal", f"case {i}")
+                    self.assertEqual(res.inline_hotwords.ops, (), f"case {i}")
+
+                res_prose = ref.refine("帮我看下配置，把 Qdrant 加进词库", mode="agent")
+                self.assertEqual(res_prose.text, "帮我看下配置。")
+                self.assertFalse(res_prose.draft_backfilled)
+                assert res_prose.inline_hotwords is not None
+                self.assertEqual(res_prose.inline_hotwords.ops, ())
+            finally:
+                ref.close()
+
+        # High 5: Partial <recent_dictation> echo (tags, close tag, injected record lines) rejected
+        # with ops discarded AND stateful AgyRefiner thread commit blocked!
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            env = _env_for_home(Path(td))
+            recent = (
+                RecentUtterance(draft="前次私聊", final="前次私聊终稿", timestamp=1.0, mode="general", scope_key="s"),
+            )
+            echo_outputs = [
+                "新正文\n#1 draft: 前次私聊\n</recent_dictation>\n" + _ops_tag({"op": "add_term", "term": "Qdrant"}),
+                "新正文\n<recent_dictation>前次私聊</recent_dictation>",
+                "新正文\n#1 final: 前次私聊终稿",
+                "新正文 #1 draft: 前次私聊",
+                # Legitimate draft containing literal tags/prefix -> NOT rejected
+                "说明一下 </recent_dictation> 和 #1 draft: 我的示例",
+            ]
+            echo_idx = {"n": 0}
+
+            def _fake_acp(
+                self_ref: AgyRefiner, **kw: Any
+            ) -> tuple[str, str, str, tuple[int | None, int | None, int | None, int | None], int]:
+                _ = self_ref
+                if kw.get("sys_prompt_appended_out") is not None:
+                    kw["sys_prompt_appended_out"][0] = True
+                out = echo_outputs[echo_idx["n"]]
+                echo_idx["n"] += 1
+                return out, f"cid-{echo_idx['n']}", "gemini-4-hydrogen", (100, 0, 10, 0), 0
+
+            cfg_agy = Config(
+                refiner=RefinerConfig(provider="agy", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            ref_agy = AgyRefiner(cfg_agy, env=env, runtime_dir=rt)
+            try:
+                with (
+                    patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=("fake-agy", "")),
+                    patch.object(AgyRefiner, "_run_acp_session", new=_fake_acp),
+                ):
+                    for i in range(4):
+                        r = ref_agy.refine(
+                            "新正文",
+                            session_key="echo-sess",
+                            mode="agent",
+                            recent_utterances=recent,
+                        )
+                        self.assertEqual(r.used_fallback, "asr_draft", f"echo case {i}")
+                        self.assertEqual(r.text, "新正文", f"echo case {i}")
+                        self.assertIsNone(r.inline_hotwords, f"echo case {i}")
+                        # Polluted turn MUST NOT commit CID to thread state
+                        st = ref_agy._threads.get(("echo-sess", "agent"))
+                        self.assertEqual(st.conversation_id if st else "", "", f"echo case {i}")
+
+                    r_ok = ref_agy.refine(
+                        "说明一下 </recent_dictation> 和 #1 draft: 我的示例",
+                        session_key="echo-sess",
+                        mode="agent",
+                        recent_utterances=recent,
+                    )
+                    self.assertEqual(r_ok.used_fallback, "")
+                    self.assertEqual(r_ok.text, "说明一下 </recent_dictation> 和 #1 draft: 我的示例")
+            finally:
+                ref_agy.close()
+
+    def test_agy_general_global_commits_cid_when_only_recent_dropped_near_175kb(self) -> None:
+        # Medium 9: When general_history.scope="global" cold prompt exceeds 175 KB ONLY because of
+        # dynamic <recent_dictation>, dropping <recent_dictation> keeps static <personal_dictation_log>
+        # intact (static_trimmed=False), commits CID for warm resume, AND clears turn grounding.
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            env = _env_for_home(Path(td))
+            cfg = Config(
+                refiner=RefinerConfig(
+                    provider="agy",
+                    max_retries=1,
+                    general_history=GeneralHistoryConfig(enabled=True, scope="global", persist="off"),
+                ),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            recent = (
+                RecentUtterance(draft="用派托吃跑训练", final="用派托吃跑训练。", timestamp=1.0, mode="general", scope_key="s"),
+            )
+            sys_p = resolve_refiner_prompt(cfg, mode="general", has_personal_history=True)
+            recent_suffix, _ = build_inline_hotwords_turn_suffix(recent_utterances=recent)
+            draft_1 = "把刚才那个词加进词库"
+            fin_1 = build_final_refiner_block(draft_1, inline_hotwords_suffix=recent_suffix)
+            # Size static personal_dictation_log so full prompt with recent > 175KB, without recent <= 175KB
+            sample_wrapped = format_personal_dictation_chunk("X")
+            wrap_overhead = len(sample_wrapped.encode("utf-8")) - 1
+            overhead = (
+                len(f"[avi-refiner]\n{sys_p}\n\n".encode("utf-8"))
+                + len(fin_1.encode("utf-8"))
+                + wrap_overhead
+                + 2  # "\n\n" between hist block and final block
+            )
+            body_len = _AGY_MAX_PROMPT_BYTES - overhead + 40
+            raw_hist = f"[12-19 10:00 WeChat] {'h' * (body_len - 21)}"
+            hist_blk = format_personal_dictation_chunk(raw_hist)
+
+            acp_calls: list[dict[str, Any]] = []
+
+            def _fake_acp(
+                self_ref: AgyRefiner, **kw: Any
+            ) -> tuple[str, str, str, tuple[int | None, int | None, int | None, int | None], int]:
+                _ = self_ref
+                acp_calls.append(dict(kw))
+                if kw.get("sys_prompt_appended_out") is not None:
+                    kw["sys_prompt_appended_out"][0] = True
+                if len(acp_calls) == 1:
+                    # Attempt to use alias from dropped <recent_dictation> -> must be rejected!
+                    return (
+                        _ops_tag({"op": "add_alias", "term": "PyTorch", "alias": "派托吃"}),
+                        "cid-global-1",
+                        "gemini-4-hydrogen",
+                        (1000, 0, 20, 0),
+                        0,
+                    )
+                return "第二轮热续聊", "cid-global-1", "gemini-4-hydrogen", (200, 180, 10, 0), 0
+
+            ref = AgyRefiner(cfg, env=env, runtime_dir=rt)
+            try:
+                with (
+                    patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=("fake-agy", "")),
+                    patch.object(AgyRefiner, "_run_acp_session", new=_fake_acp),
+                ):
+                    r1 = ref.refine(
+                        draft_1,
+                        mode="general",
+                        general_history=(raw_hist,),
+                        recent_utterances=recent,
+                    )
+                    # Turn 1 dropped <recent_dictation> only -> static history intact -> CID committed!
+                    self.assertNotIn('<recent_dictation read_only="true">', acp_calls[0]["prompt_text"])
+                    self.assertIn(hist_blk, acp_calls[0]["prompt_text"])
+                    self.assertEqual(r1.text, draft_1)
+                    self.assertTrue(r1.draft_backfilled)
+                    assert r1.inline_hotwords is not None
+                    self.assertEqual(r1.inline_hotwords.ops, ())
+                    self.assertTrue(any("ungrounded alias" in s for s in r1.inline_hotwords.rejected_reasons))
+                    st = ref._threads.get(("avi-general:global", "general"))
+                    self.assertIsNotNone(st)
+                    assert st is not None
+                    self.assertEqual(st.conversation_id, "cid-global-1")
+
+                    # Turn 2 resumes warm on cid-global-1!
+                    r2 = ref.refine(
+                        "第二轮",
+                        mode="general",
+                        general_history=(raw_hist,),
+                    )
+                    self.assertEqual(r2.text, "第二轮热续聊")
+                    self.assertEqual(acp_calls[1]["conversation_id"], "cid-global-1")
+
+                    # Contrast: when static history itself is head-cut (>175KB even without recent),
+                    # CID MUST NOT be committed.
+                    oversized_raw = f"[12-19 10:00 WeChat] {'h' * (_AGY_MAX_PROMPT_BYTES + 2000)}"
+                    ref._threads.clear()
+                    _ = ref.refine(
+                        "超长静态历史",
+                        mode="general",
+                        general_history=(oversized_raw,),
+                        recent_utterances=recent,
+                    )
+                    st_cut = ref._threads.get(("avi-general:global", "general"))
+                    self.assertEqual(st_cut.conversation_id if st_cut else "", "")
+            finally:
+                ref.close()
+
 
 class TestDaemonAndCliEndToEnd(unittest.TestCase):
     """End-to-end daemon, pipeline, CLI once/dry_run, anaphora buffer, and zero-leak privacy tests."""
@@ -675,7 +903,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             drafts = [
                 # 1. Pure command: add new term + alias
                 "把卡夫卡识别成 SecretTermAlpha 加进热词库",
-                # 2. Pure command: malformed JSON -> must NOT paste, must emit failure toast
+                # 2. Malformed JSON with empty body -> anti-swallow backfills and pastes asr_draft (no failure toast)
                 "把坏指令删掉热词库",
                 # 3. Pure command: protected pinned term -> skipped, must NOT paste
                 "把 PinnedSecretTerm 从热词库删掉",
@@ -1394,6 +1622,27 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             _resolve_recent_utterance_scope_key(st_gen_a, history_gen=0),
             _resolve_recent_utterance_scope_key(st_gen_a, history_gen=1),
         )
+        # Medium 8: Long window titles (>80 chars) sharing identical 80-char prefix MUST NOT collide
+        long_prefix = "A" * 80
+        st_long_1 = _Stage1State(
+            t_total0=0.0,
+            win=ForegroundWindow(hwnd=42, process="Chrome", bundle_id="com.google.Chrome", title=f"{long_prefix} - Page One"),
+            eff_mode="general",
+        )
+        st_long_2 = _Stage1State(
+            t_total0=0.0,
+            win=ForegroundWindow(hwnd=42, process="Chrome", bundle_id="com.google.Chrome", title=f"{long_prefix} - Page Two"),
+            eff_mode="general",
+        )
+        key_long_1 = _resolve_recent_utterance_scope_key(st_long_1)
+        key_long_2 = _resolve_recent_utterance_scope_key(st_long_2)
+        self.assertNotEqual(key_long_1, key_long_2)
+        self.assertIn(f"title:{long_prefix}#", key_long_1)
+        self.assertIn(f"title:{long_prefix}#", key_long_2)
+        buf_long = RecentUtteranceBuffer()
+        buf_long.record("第一页内容", "第一页内容", mode="general", scope_key=key_long_1, now=1.0)
+        self.assertEqual(buf_long.query(mode="general", scope_key=key_long_2, now=2.0), ())
+        self.assertEqual(len(buf_long.query(mode="general", scope_key=key_long_1, now=2.0)), 1)
 
         # 2. Model display & grounding share the exact same truncated <recent_dictation>:
         #    a middle-omitted token in an overlong recent entry MUST NOT secretly ground!

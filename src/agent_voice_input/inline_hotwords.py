@@ -20,12 +20,12 @@ import stat
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+import unicodedata
 
 from ._remote_probe import _neutralize_reserved_boundary_tags
 from . import hotwords as hw
 from . import hotwords_edit as hwe
 from .config import ConfigError, redact_secrets
-from .hotwords_budget import _has_boundary_match, _is_ascii_word_char
 from .prompts import INLINE_HOTWORDS_SYSTEM_ADDENDUM
 
 # ---------------------------------------------------------------------------
@@ -50,10 +50,19 @@ MAX_RECENT_UTTERANCE_FIELD_CHARS: int = 180
 _MAX_RECENT_BUCKETS: int = 32
 _MAX_TOAST_CHARS: int = 60
 
+_HOTWORD_OPS_OPEN_MARKER_RE = re.compile(r"<avi_hotword_ops", re.IGNORECASE)
+_HOTWORD_OPS_CLOSE_MARKER_RE = re.compile(r"</avi_hotword_ops", re.IGNORECASE)
+_HOTWORD_OPS_ANY_MARKER_RE = re.compile(r"</?avi_hotword_ops", re.IGNORECASE)
+_STRICT_HOTWORD_OPS_OPEN_RE = re.compile(r"<avi_hotword_ops>", re.IGNORECASE)
+_STRICT_HOTWORD_OPS_CLOSE_RE = re.compile(r"</avi_hotword_ops\s*>", re.IGNORECASE)
+
+# Lenient cleanup regexes — strictly for stripping/sanitizing, NEVER for authorizing ops.
 _HOTWORD_OPS_BLOCK_RE = re.compile(
-    r"<avi_hotword_ops\b[^>]*>(.*?)(</avi_hotword_ops\s*>|\Z)", re.IGNORECASE | re.DOTALL
+    r"<avi_hotword_ops[^>]*>(.*?)(</avi_hotword_ops[^>]*>|\Z)", re.IGNORECASE | re.DOTALL
 )
-_HOTWORD_OPS_STRAY_RE = re.compile(r"</?avi_hotword_ops\b[^>]*>", re.IGNORECASE)
+_HOTWORD_OPS_UNCLOSED_OPEN_TAIL_RE = re.compile(r"<avi_hotword_ops[^>]*\Z", re.IGNORECASE)
+_HOTWORD_OPS_STRAY_CLOSE_RE = re.compile(r"</avi_hotword_ops(?:[^>]*>|[^\s>]*)", re.IGNORECASE)
+_HOTWORD_OPS_STRAY_RE = re.compile(r"</?avi_hotword_ops(?:[^>]*>|[^\s>]*)", re.IGNORECASE)
 _EMPTY_DRAFT_SHELL_RE = re.compile(
     r"<asr_draft_to_clean\b[^>]*>\s*</asr_draft_to_clean\s*>", re.IGNORECASE | re.DOTALL
 )
@@ -61,13 +70,15 @@ _EMPTY_CODE_FENCE_RE = re.compile(
     r"(?:^|\n)[ \t]*```[^\n`]*[ \t]*(?:\n[ \t]*)*```[ \t]*(?=\n|\Z)|```[ \t]*```"
 )
 _TRAILING_OPEN_FENCE_RE = re.compile(r"(?:^|\n)[ \t]*```[^\n`]*\s*\Z")
-_RECENT_COMPARE_STRIP_RE = re.compile(
-    r"(?:\s|"
-    r"[，。！？、；：“”‘’（）《》【】〈〉「」『』—…·～,!?;\"'()\[\]{}]|"
-    r"(?<![A-Za-z0-9])[.:/-](?![A-Za-z0-9])|"
-    r"(?<=[A-Za-z0-9])[.:](?![A-Za-z0-9])|"
-    r"(?<![A-Za-z0-9])[.:](?=[A-Za-z0-9]))+"
+_RECENT_PROSE_PUNCT_RE = re.compile(
+    r"[，。！？、；：]+|"
+    r"[,!?;:]+(?=\s|[，。！？、；：]|\Z)|"
+    r"(?<=[^\s.])\.(?=\s|[，。！？、；：]|\Z)"
 )
+_RECENT_CJK_SPACE_RE = re.compile(
+    r"(?<=[\u3400-\u9fff\uf900-\ufaff])\s+(?=[\u3400-\u9fff\uf900-\ufaff])"
+)
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _NON_ASCII_TO_ASCII_ALNUM_RE = re.compile(r"([^\x00-\x7f])([A-Za-z0-9_])")
 _ASCII_ALNUM_TO_NON_ASCII_RE = re.compile(r"([A-Za-z0-9_])([^\x00-\x7f])")
 _INLINE_EXTRA_SECRET_RE = re.compile(
@@ -81,6 +92,65 @@ _KEEP_COMMENT_RE = re.compile(r"#.*\bkeep\b", re.IGNORECASE)
 # ---------------------------------------------------------------------------
 
 
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x3040 <= cp <= 0x30FF
+        or 0x3130 <= cp <= 0x318F
+        or 0x31F0 <= cp <= 0x31FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xAC00 <= cp <= 0xD7AF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFF66 <= cp <= 0xFF9F
+        or 0x20000 <= cp <= 0x323AF
+    )
+
+
+def _is_non_cjk_word_char(ch: str) -> bool:
+    if _is_cjk_char(ch):
+        return False
+    if ch == "_":
+        return True
+    return unicodedata.category(ch)[0] in ("L", "N", "M")
+
+
+def _strip_orphan_ops_before_close(text: str) -> str:
+    """Strip an orphan ``{"v":...,"ops":[...]}`` JSON object immediately before a stray ``</avi_hotword_ops``."""
+    out = text
+    while (m := _HOTWORD_OPS_STRAY_CLOSE_RE.search(out)) is not None:
+        prefix = out[: m.start()].rstrip()
+        cut_start = m.start()
+        if prefix.endswith("}"):
+            pos = prefix.find("{")
+            while pos != -1:
+                try:
+                    parsed = json.loads(prefix[pos:])
+                except ValueError:
+                    pos = prefix.find("{", pos + 1)
+                    continue
+                if isinstance(parsed, Mapping) and "ops" in parsed:
+                    cut_start = pos
+                    break
+                pos = prefix.find("{", pos + 1)
+        out = out[:cut_start] + out[m.end() :]
+    return out
+
+
+def _strip_hotword_protocol_raw(text: str, *, replacement: str = "") -> tuple[str, bool]:
+    """Leniently strip ``<avi_hotword_ops>`` blocks, unclosed tails, orphan payloads, and stray tags."""
+    if not text or not _HOTWORD_OPS_ANY_MARKER_RE.search(text):
+        return text, False
+    had_unclosed = any(not m.group(2) for m in _HOTWORD_OPS_BLOCK_RE.finditer(text))
+    cleaned = _HOTWORD_OPS_BLOCK_RE.sub(replacement, text)
+    if _HOTWORD_OPS_UNCLOSED_OPEN_TAIL_RE.search(cleaned):
+        had_unclosed = True
+        cleaned = _HOTWORD_OPS_UNCLOSED_OPEN_TAIL_RE.sub(replacement, cleaned)
+    cleaned = _strip_orphan_ops_before_close(cleaned)
+    cleaned = _HOTWORD_OPS_STRAY_RE.sub(replacement, cleaned)
+    return cleaned, had_unclosed
+
+
 def _flatten_recent_text(text: str) -> str:
     return (text or "").strip().replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
@@ -89,10 +159,10 @@ def _truncate_recent_field(
     text: str,
     max_chars: int = MAX_RECENT_UTTERANCE_FIELD_CHARS,
 ) -> str:
-    """Head-tail truncate ``text`` to <= ``max_chars`` without splitting ASCII identifier tokens.
+    """Head-tail truncate ``text`` to <= ``max_chars`` without splitting non-CJK word tokens.
 
-    Prevents truncation from slicing an identifier like ``GoLand`` into ``Go`` and manufacturing
-    a false word-boundary grounding match.
+    Prevents truncation from slicing an identifier like ``GoLand`` into ``Go`` or ``café`` into
+    ``caf`` and manufacturing a false word-boundary grounding match.
     """
     cleaned = _flatten_recent_text(text)
     limit = max(1, int(max_chars))
@@ -108,10 +178,10 @@ def _truncate_recent_field(
     head_end = head_budget
     if (
         head_end > 0
-        and _is_ascii_word_char(cleaned[head_end - 1])
-        and _is_ascii_word_char(cleaned[head_end])
+        and _is_non_cjk_word_char(cleaned[head_end - 1])
+        and _is_non_cjk_word_char(cleaned[head_end])
     ):
-        while head_end > 0 and _is_ascii_word_char(cleaned[head_end - 1]):
+        while head_end > 0 and _is_non_cjk_word_char(cleaned[head_end - 1]):
             head_end -= 1
     head = cleaned[:head_end].rstrip()
 
@@ -119,10 +189,10 @@ def _truncate_recent_field(
     tail_start = n - tail_budget
     if (
         tail_start < n
-        and _is_ascii_word_char(cleaned[tail_start - 1])
-        and _is_ascii_word_char(cleaned[tail_start])
+        and _is_non_cjk_word_char(cleaned[tail_start - 1])
+        and _is_non_cjk_word_char(cleaned[tail_start])
     ):
-        while tail_start < n and _is_ascii_word_char(cleaned[tail_start]):
+        while tail_start < n and _is_non_cjk_word_char(cleaned[tail_start]):
             tail_start += 1
     tail = cleaned[tail_start:].lstrip()
 
@@ -135,11 +205,32 @@ def _truncate_recent_field(
     return ""
 
 
+def _prepare_recent_field(
+    text: str,
+    max_chars: int = MAX_RECENT_UTTERANCE_FIELD_CHARS,
+) -> str:
+    """Strip ``<avi_hotword_ops>`` protocol blocks/tails BEFORE lossy head-tail truncation."""
+    stripped, _ = _strip_hotword_protocol_raw(text or "", replacement=" ")
+    if stripped != (text or ""):
+        stripped = _MULTI_SPACE_RE.sub(" ", stripped)
+    return _truncate_recent_field(stripped, max_chars=max_chars)
+
+
+def _normalize_for_punct_compare(text: str) -> str:
+    s = _RECENT_PROSE_PUNCT_RE.sub("", text.strip())
+    s = " ".join(s.split())
+    return _RECENT_CJK_SPACE_RE.sub("", s)
+
+
 def _is_punct_equivalent(draft: str, final: str) -> bool:
-    """Return True when ``final`` differs from ``draft`` only by whitespace or prose punctuation."""
+    """Return True only when ``final`` differs from ``draft`` by clear prose punctuation or CJK spacing.
+
+    Conservative by design: preserves ``final`` whenever whitespace, dots, apostrophes, slashes,
+    or digit separators could affect identifier, path, number, or word boundaries.
+    """
     if draft == final:
         return True
-    return _RECENT_COMPARE_STRIP_RE.sub("", draft) == _RECENT_COMPARE_STRIP_RE.sub("", final)
+    return _normalize_for_punct_compare(draft) == _normalize_for_punct_compare(final)
 
 
 @dataclass(frozen=True)
@@ -201,8 +292,8 @@ class RecentUtteranceBuffer:
         if redact_fn is not None:
             if _contains_secret(raw_d, redact_fn) or _contains_secret(raw_f, redact_fn):
                 return False
-        d = _truncate_recent_field(raw_d, max_chars=self._max_field_chars)
-        f = _truncate_recent_field(raw_f, max_chars=self._max_field_chars)
+        d = _prepare_recent_field(raw_d, max_chars=self._max_field_chars)
+        f = _prepare_recent_field(raw_f, max_chars=self._max_field_chars)
         if not d and not f:
             return False
         norm_mode = (mode or "agent").strip().lower()
@@ -282,8 +373,8 @@ def build_inline_hotwords_turn_suffix(
     effective_recent: list[RecentUtterance] = []
 
     for item in recent_utterances[-eff_max_items:]:
-        trunc_d = _truncate_recent_field(item.draft, max_chars=eff_max_chars)
-        trunc_f = _truncate_recent_field(item.final, max_chars=eff_max_chars)
+        trunc_d = _prepare_recent_field(item.draft, max_chars=eff_max_chars)
+        trunc_f = _prepare_recent_field(item.final, max_chars=eff_max_chars)
         include_final = bool(trunc_f) and (
             not trunc_d or not _is_punct_equivalent(trunc_d, trunc_f)
         )
@@ -338,10 +429,6 @@ class InlineHotwordParseResult:
     parse_error: str | None = None
 
 
-def _ascii_lower(text: str) -> str:
-    return "".join(ch.lower() if ch.isascii() else ch for ch in text)
-
-
 def _contains_secret(text: str, redact_fn: Callable[[str], str]) -> bool:
     if not text:
         return False
@@ -370,9 +457,45 @@ def _raw_ops_contain_secret(raw_ops: Sequence[Any], redact_fn: Callable[[str], s
 def _strip_protocol_tags_for_grounding(text: str) -> str:
     if not text:
         return ""
-    cleaned = _HOTWORD_OPS_BLOCK_RE.sub(" ", text)
-    cleaned = _HOTWORD_OPS_STRAY_RE.sub(" ", cleaned)
+    cleaned, _ = _strip_hotword_protocol_raw(text, replacement=" ")
     return cleaned
+
+
+def _has_inline_grounding_match(haystack_norm: str, needle_norm: str) -> bool:
+    """Multilingual case-folded grounding match preserving CJK substrings and non-CJK word boundaries."""
+    if not haystack_norm or not needle_norm:
+        return False
+    check_left = not _is_cjk_char(needle_norm[0])
+    check_right = not _is_cjk_char(needle_norm[-1])
+    left_is_symbol = check_left and not _is_non_cjk_word_char(needle_norm[0])
+    right_is_symbol = check_right and not _is_non_cjk_word_char(needle_norm[-1])
+    nlen = len(needle_norm)
+    hlen = len(haystack_norm)
+    start = 0
+    while True:
+        pos = haystack_norm.find(needle_norm, start)
+        if pos == -1:
+            return False
+        end = pos + nlen
+        left_ok = (
+            not check_left
+            or pos == 0
+            or (
+                not _is_non_cjk_word_char(haystack_norm[pos - 1])
+                and (not left_is_symbol or haystack_norm[pos - 1] != needle_norm[0])
+            )
+        )
+        right_ok = (
+            not check_right
+            or end == hlen
+            or (
+                not _is_non_cjk_word_char(haystack_norm[end])
+                and (not right_is_symbol or haystack_norm[end] != needle_norm[-1])
+            )
+        )
+        if left_ok and right_ok:
+            return True
+        start = pos + 1
 
 
 def _is_text_grounded(
@@ -381,15 +504,19 @@ def _is_text_grounded(
     draft: str,
     recent_utterances: Sequence[RecentUtterance],
 ) -> bool:
-    """Return True iff ``needle_text`` appears (ASCII CI, ASCII word-bounded) outside protocol tags."""
-    needle = _ascii_lower(needle_text)
+    """Return True iff ``needle_text`` appears (Unicode case-folded, multilingual word-bounded) outside protocol tags."""
+    needle = unicodedata.normalize("NFC", needle_text).casefold()
+    if not needle:
+        return False
     for raw_text in (
         draft,
         *(field for item in recent_utterances for field in (item.draft, item.final)),
     ):
         if raw_text:
-            hay = _ascii_lower(_strip_protocol_tags_for_grounding(raw_text))
-            if hay and needle and _has_boundary_match(hay, needle):
+            hay = unicodedata.normalize(
+                "NFC", _strip_protocol_tags_for_grounding(raw_text)
+            ).casefold()
+            if hay and _has_inline_grounding_match(hay, needle):
                 return True
     return False
 
@@ -481,6 +608,10 @@ def _validate_and_fold_ops(
     return tuple(deduped), tuple(rejected)
 
 
+def _has_substantive_body(text: str) -> bool:
+    return any(ch.isalnum() for ch in text)
+
+
 def strip_and_parse_inline_hotwords(
     raw_output: str,
     *,
@@ -488,121 +619,103 @@ def strip_and_parse_inline_hotwords(
     recent_utterances: Sequence[RecentUtterance] = (),
     redact_fn: Callable[[str], str] | None = None,
 ) -> InlineHotwordParseResult:
-    """Strip all sentinel tags unconditionally and authorize ONLY a single closed trailing block."""
+    """Strip all sentinel tags leniently and authorize ONLY a single strictly valid trailing block."""
     text = raw_output or ""
-    blocks = list(_HOTWORD_OPS_BLOCK_RE.finditer(text))
-    had_unclosed_ops = any(not m.group(2) for m in blocks)
-    stripped = _HOTWORD_OPS_BLOCK_RE.sub("", text)
-    had_stray_ops = bool(_HOTWORD_OPS_STRAY_RE.search(stripped))
-    if had_stray_ops:
-        stripped = _HOTWORD_OPS_STRAY_RE.sub("", stripped)
-    had_sentinel = bool(blocks or had_stray_ops)
-    if had_sentinel:
-        if "<asr_draft_to_clean>" not in (draft or "").lower():
-            stripped = _EMPTY_DRAFT_SHELL_RE.sub("", stripped)
-        stripped = _EMPTY_CODE_FENCE_RE.sub("", stripped)
-        if had_unclosed_ops:
-            stripped = _TRAILING_OPEN_FENCE_RE.sub("", stripped)
-    clean_body = stripped.strip()
+    draft_low = (draft or "").lower()
 
-    if not had_sentinel:
+    # Never let protocol literals dictated in asr_draft turn into authorized dictionary writes;
+    # preserve the speaker's dictated text intact.
+    if "<avi_hotword_ops" in draft_low:
+        has_marker = bool(_HOTWORD_OPS_ANY_MARKER_RE.search(text))
         return InlineHotwordParseResult(
             kind="normal",
-            clean_body=clean_body,
+            clean_body=text.strip(),
+            ops=(),
+            had_sentinel=has_marker,
+            rejected_reasons=(),
+            parse_error=("draft contains protocol tag literal" if has_marker else None),
+        )
+
+    open_markers = list(_HOTWORD_OPS_OPEN_MARKER_RE.finditer(text))
+    close_markers = list(_HOTWORD_OPS_CLOSE_MARKER_RE.finditer(text))
+    if not open_markers and not close_markers:
+        return InlineHotwordParseResult(
+            kind="normal",
+            clean_body=text.strip(),
             ops=(),
             had_sentinel=False,
             rejected_reasons=(),
             parse_error=None,
         )
 
-    # Anti-swallow invariant: malformed, unclosed, multi-block, non-trailing, or all-rejected
-    # sentinels MUST return kind="normal" (ops=()) so callers safely fall back to asr_draft
-    # instead of silently swallowing user speech.
-    if len(blocks) > 1:
+    stripped, had_unclosed = _strip_hotword_protocol_raw(text)
+    if "<asr_draft_to_clean>" not in draft_low:
+        stripped = _EMPTY_DRAFT_SHELL_RE.sub("", stripped)
+    stripped = _EMPTY_CODE_FENCE_RE.sub("", stripped)
+    if had_unclosed:
+        stripped = _TRAILING_OPEN_FENCE_RE.sub("", stripped)
+    clean_body = stripped.strip()
+
+    def _reject(
+        parse_error: str | None,
+        rejected_reasons: tuple[str, ...] = (),
+    ) -> InlineHotwordParseResult:
+        # Anti-swallow: an anomalous or rejected sentinel must never replace user speech with
+        # stray punctuation or protocol fragments; keep only substantive business prose.
+        safe_body = clean_body if _has_substantive_body(clean_body) else ""
         return InlineHotwordParseResult(
             kind="normal",
-            clean_body=clean_body,
+            clean_body=safe_body,
             ops=(),
             had_sentinel=True,
-            rejected_reasons=(),
-            parse_error="multiple sentinel blocks",
+            rejected_reasons=rejected_reasons,
+            parse_error=parse_error,
         )
 
-    if not blocks or had_stray_ops:
-        return InlineHotwordParseResult(
-            kind="normal",
-            clean_body=clean_body,
-            ops=(),
-            had_sentinel=True,
-            rejected_reasons=(),
-            parse_error="malformed sentinel tag",
-        )
+    if "</asr_draft_to_clean" in draft_low:
+        return _reject("draft contains forged boundary tag")
 
-    block = blocks[0]
-    if not block.group(2):
-        return InlineHotwordParseResult(
-            kind="normal",
-            clean_body=clean_body,
-            ops=(),
-            had_sentinel=True,
-            rejected_reasons=(),
-            parse_error="unclosed sentinel tag",
-        )
+    # Strict authorization: independent of lenient cleanup, require exact single <avi_hotword_ops>
+    # + single </avi_hotword_ops> (allowing trailing whitespace before > and after block), with zero
+    # extra attributes, self-closing slashes, suffix variants, or nested/duplicate markers.
+    strict_open = list(_STRICT_HOTWORD_OPS_OPEN_RE.finditer(text))
+    strict_close = list(_STRICT_HOTWORD_OPS_CLOSE_RE.finditer(text))
+    if not (
+        len(open_markers) == 1
+        and len(close_markers) == 1
+        and len(strict_open) == 1
+        and len(strict_close) == 1
+        and strict_open[0].end() <= strict_close[0].start()
+    ):
+        if (
+            len(open_markers) > 1
+            and len(strict_open) == len(open_markers)
+            and len(close_markers) == len(open_markers)
+        ):
+            return _reject("multiple sentinel blocks")
+        if len(open_markers) == 1 and not close_markers:
+            return _reject("unclosed sentinel tag")
+        return _reject("malformed sentinel tag")
 
-    if text[block.end() :].strip():
-        return InlineHotwordParseResult(
-            kind="normal",
-            clean_body=clean_body,
-            ops=(),
-            had_sentinel=True,
-            rejected_reasons=(),
-            parse_error="sentinel must appear at end of output",
-        )
+    if text[strict_close[0].end() :].strip():
+        return _reject("sentinel must appear at end of output")
 
-    raw_payload = block.group(1).strip()
+    raw_payload = text[strict_open[0].end() : strict_close[0].start()].strip()
     try:
         payload = json.loads(raw_payload)
     except ValueError as exc:
-        return InlineHotwordParseResult(
-            kind="normal",
-            clean_body=clean_body,
-            ops=(),
-            had_sentinel=True,
-            rejected_reasons=(),
-            parse_error=f"invalid json: {exc}",
-        )
+        return _reject(f"invalid json: {exc}")
 
     if not isinstance(payload, Mapping):
-        return InlineHotwordParseResult(
-            kind="normal",
-            clean_body=clean_body,
-            ops=(),
-            had_sentinel=True,
-            rejected_reasons=(),
-            parse_error="payload must be a JSON object",
-        )
+        return _reject("payload must be a JSON object")
 
     version = payload.get("v")
     if isinstance(version, bool) or version != 1:
-        return InlineHotwordParseResult(
-            kind="normal",
-            clean_body=clean_body,
-            ops=(),
-            had_sentinel=True,
-            rejected_reasons=(),
-            parse_error=f"unsupported protocol version: {version!r}",
-        )
+        return _reject(f"unsupported protocol version: {version!r}")
 
     raw_ops = payload.get("ops")
     if not isinstance(raw_ops, list) or not (1 <= len(raw_ops) <= MAX_INLINE_HOTWORD_OPS):
-        return InlineHotwordParseResult(
-            kind="normal",
-            clean_body=clean_body,
-            ops=(),
-            had_sentinel=True,
-            rejected_reasons=(),
-            parse_error=f"ops must be a list of 1..{MAX_INLINE_HOTWORD_OPS} items",
-        )
+        return _reject(f"ops must be a list of 1..{MAX_INLINE_HOTWORD_OPS} items")
 
     valid_ops, rejected_reasons = _validate_and_fold_ops(
         raw_ops,
@@ -614,11 +727,8 @@ def strip_and_parse_inline_hotwords(
     # Only classify as pure_command when >= 1 valid op survived validation/grounding/redaction
     # AND no business body remains; zero valid ops always fall back to "normal" (never swallow).
     if not valid_ops:
-        kind = "normal"
-    elif not clean_body:
-        kind = "pure_command"
-    else:
-        kind = "mixed"
+        return _reject(None, rejected_reasons=rejected_reasons)
+    kind = "pure_command" if not clean_body else "mixed"
 
     return InlineHotwordParseResult(
         kind=kind,

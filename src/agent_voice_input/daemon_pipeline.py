@@ -2313,7 +2313,12 @@ def _resolve_recent_utterance_scope_key(st: _Stage1State, *, history_gen: int = 
     app_scope = normalize_app_bucket_id(process=st.win.process, bundle_id=st.win.bundle_id)
     if not app_scope:
         return ""
-    win_title = " ".join((st.win.title or "").split())[:80]
+    full_title = " ".join((st.win.title or "").split())
+    if len(full_title) > 80:
+        title_hash = hashlib.sha256(full_title.encode("utf-8")).hexdigest()[:12]
+        win_title = f"{full_title[:80]}#{title_hash}"
+    else:
+        win_title = full_title
     has_hwnd = st.win.hwnd > 0
     if not has_hwnd and not win_title:
         return ""

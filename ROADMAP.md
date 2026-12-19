@@ -367,7 +367,6 @@
   - **统一单次/常驻提交业务判断、精修请求准备与 Windows 单代录音状态**：触发条件——下次新增提交期用户副作用（如新持久化通道）、新增精修渠道/上下文块，或再次改动 Windows WASAPI 采集状态机时：① 提取 `run_pipeline_once` 与 `finalize_commit_slot_outcome` 共用的纯提交业务决策（保留常驻 FIFO/HUD 与单次 stdout 各自执行外壳）；② 在 `refiner_core.py` 收敛 5 路精修器重复的 `PreparedRefinerTurn` 轮次请求准备；③ 将 `WinShimPlatformBase` 分散在多处异常分支清理的 `_winmm_*` / `_rec_writer` / 待处理事件收敛为单代录音会话对象；④ 同步按需评估 OpenRouter MP3 预压缩纳入可取消耗时预算。
   - **本地 CLI JSON-RPC 精修器公共 Worker 基类抽取与超长函数拆瘦**：触发条件——启动 `refiner.provider = "claude"` 第 3 条本地 CLI 渠道前，或下次重构 `codex-cli` / `agy` 协议层时，先抽取 `_LocalCliWorkerBase` 复用进程树、`StdinPipeWriter`、stdout/stderr 读线程、队列、60m idle 定时器与 LRU 线程表，并将 `CodexCliRefiner._run_app_server_session`（830L）和 `AgyRefiner._run_acp_session`（525L）按握手/会话/流式轮次/取消收尾清晰分段。
   - **扩大原生 Windows CI 覆盖面与测试按域归档纪律**：渐进将纯跨平台离线测试模块（如 `test_config_and_audio.py`、`test_hotwords.py`、`test_general_history.py`、`test_architecture_contracts.py`）补入 `scripts/run_windows_ci_tests.py`，并补充逐关键模块非零实际执行校验（防单模块静默全跳）；同步确立测试新增纪律——后续新特性与缺陷回归一律按领域模块命名或归入对应域测试文件，不再新增 `test_v0XX_batchN_*` / `test_mN_*` 批次命名碎片文件（既有历史文件仅在触及对应模块大改时顺手按域归并）。
-- **内联热词去硬编码词法预门控 / AI-native 意图判定优化专题（规划待研）**：当前一期（`v0.27.0` C1-B）依赖静态正则 `lexical_pre_gate` + `has_cross_turn_anaphora` 在亚毫秒级拦截非指令口述以保零额外开销；但硬编码词法预门控对自然口语隐式跨轮纠错（如不含“听错了/热词/词库”等显式线索的“刚才那个不是 X，是 Y”）存在天然漏召回边界，且每补一条口语表达都面临词法维护债与正常口述误触发张力。后续开展专项研究，在严守**前缀缓存 100% 命中、零额外 LLM 调用、纯指令零误贴、非指令零延迟膨胀与极低误触率**前提下，探索弱化或去掉硬编码词法预门控、让二阶段精修模型原生承担指令意图判定（含跨轮隐式纠错上下文窗口与安全确认/护栏策略）的可行方案，并以真实留出集 A/B 实证召回与误触率后定案。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

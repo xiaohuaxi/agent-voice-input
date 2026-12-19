@@ -290,14 +290,19 @@ def _agy_fit_full_prompt(
     recalled_vocabulary: str = "",
     task_reminder: str = REFINER_TASK_REMINDER,
     inline_hotwords_suffix: str = "",
+    static_trimmed_out: list[bool] | None = None,
 ) -> tuple[str, bool, bool, bool]:
     """Assemble a cold-turn AGY prompt within ``max_bytes`` UTF-8 bytes.
 
     Returns ``(prompt_text, kept_vocab, kept_prior, trimmed)`` where ``kept_vocab`` and
     ``kept_prior`` indicate whether the emitted prompt includes a static Block 0
-    ``<vocabulary_hints>`` or ``<prior_session_reference>`` block. Raises non-retryable
-    ``_AgyRpcError`` with ``source="payload_too_large"`` if the required head + draft still
-    exceeds ``max_bytes``.
+    ``<vocabulary_hints>`` or ``<prior_session_reference>`` block, and ``trimmed`` reports
+    whether any dynamic tail or static context block was dropped/cut. When provided,
+    ``static_trimmed_out`` receives ``[static_trimmed]`` tracking ONLY whether static
+    ``context_blocks`` (Block 0 vocab or history blocks) were dropped/head-cut, so dropping
+    only dynamic ``<recent_dictation>`` does not discard a valid static-history CID.
+    Raises non-retryable ``_AgyRpcError`` with ``source="payload_too_large"`` if the required
+    head + draft still exceeds ``max_bytes``.
     """
     limit = _AGY_MAX_PROMPT_BYTES if max_bytes is None else int(max_bytes)
     head = f"{_AGY_PROMPT_PREFIX}{sys_prompt}"
@@ -331,6 +336,7 @@ def _agy_fit_full_prompt(
         eff_final = candidates[1]
         base_bytes = len(f"{head}\n\n{eff_final}".encode("utf-8"))
     trimmed = eff_final != candidates[0]
+    static_trimmed = False
 
     remaining = limit - base_bytes
     vocab_blk: str | None = None
@@ -349,6 +355,7 @@ def _agy_fit_full_prompt(
             kept_vocab = True
         else:
             trimmed = True
+            static_trimmed = True
 
     kept_hist_rev: list[str] = []
     for idx in range(len(hist_blocks) - 1, -1, -1):
@@ -359,6 +366,7 @@ def _agy_fit_full_prompt(
             remaining -= cost
         else:
             trimmed = True
+            static_trimmed = True
             cut_blk = _agy_head_cut_reference_block(blk, remaining - 2)
             if cut_blk:
                 kept_hist_rev.append(cut_blk)
@@ -369,6 +377,8 @@ def _agy_fit_full_prompt(
     all_blocks = [*kept_prefix, *kept_hist_rev]
     prompt_text = "\n\n".join((head, *all_blocks, eff_final))
     kept_prior = any(b.startswith("<prior_session_reference") for b in kept_hist_rev)
+    if static_trimmed_out is not None:
+        static_trimmed_out[:] = [static_trimmed]
     return prompt_text, kept_vocab, kept_prior, trimmed
 
 
@@ -1951,6 +1961,7 @@ class AgyRefiner(BaseRefiner):
                 track_sess = thread_state is not None
 
                 def _run_cold_turn() -> tuple[str, str, str, _TokenUsageTuple, int, bool, bool, bool]:
+                    static_trimmed_box = [False]
                     full_prompt, kept_vocab, kept_prior, trimmed = _agy_fit_full_prompt(
                         sys_prompt,
                         context_blocks,
@@ -1959,7 +1970,9 @@ class AgyRefiner(BaseRefiner):
                         max_bytes=_AGY_MAX_PROMPT_BYTES,
                         recalled_vocabulary=recalled_vocabulary,
                         inline_hotwords_suffix=inline_suffix,
+                        static_trimmed_out=static_trimmed_box,
                     )
+                    static_trimmed = static_trimmed_box[0]
                     effective_recent_box[0] = (
                         grounding_recent
                         if (not inline_suffix or full_prompt.endswith(inline_suffix))
@@ -1967,13 +1980,14 @@ class AgyRefiner(BaseRefiner):
                     )
                     if trimmed:
                         logger.info(
-                            "agy cold prompt trimmed to %d UTF-8 bytes (kept_vocab=%s, kept_prior=%s)",
+                            "agy cold prompt trimmed to %d UTF-8 bytes (kept_vocab=%s, kept_prior=%s, static_trimmed=%s)",
                             len(full_prompt.encode("utf-8")),
                             kept_vocab,
                             kept_prior,
+                            static_trimmed,
                         )
                     can_commit = ((not has_input_vocab) or kept_vocab) and not (
-                        is_general_global_thread and trimmed
+                        is_general_global_thread and static_trimmed
                     )
                     rem_timeout = _remaining_or_timeout()
                     acp_touched_box[0] = True
