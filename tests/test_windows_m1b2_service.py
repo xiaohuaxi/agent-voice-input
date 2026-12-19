@@ -525,8 +525,30 @@ class TestWindowsAutostartRegistryLifecycle(unittest.TestCase):
             self.assertIn(cli_service._LAUNCHER_MARKER, launcher_src)
             self.assertIn(repr(str(long_src)), launcher_src)
             self.assertIn(repr(str(app_home_med)), launcher_src)
-            self.assertIn(repr(str(long_cfg.resolve())), launcher_src)
+            # On native Windows, _resolve_path_str preserves absolute drive/UNC paths verbatim
+            # (including 8.3 short %TEMP% paths like C:\Users\RUNNER~1\... without calling
+            # Path.resolve()); on POSIX cross-platform runs, POSIX temp paths fall through
+            # to Path.resolve().
+            expected_cfg = str(long_cfg) if os.name == "nt" else str(long_cfg.resolve())
+            self.assertIn(repr(expected_cfg), launcher_src)
             self.assertIn("agent_voice_input.cli", launcher_src)
+
+            # Explicit cross-platform regression: Windows 8.3 short paths (such as GitHub Actions
+            # runner %TEMP% under C:\Users\RUNNER~1\...) are preserved verbatim in the launcher.
+            short_src = r"C:\Users\RUNNER~1\AppData\Local\Temp\avi-83\src_" + "x" * 90
+            short_cfg = r"C:\Users\RUNNER~1\AppData\Local\Temp\avi-83\cfg_" + "y" * 90 + r"\config.toml"
+            short_home = r"C:\Users\RUNNER~1\AppData\Local\Temp\avi-83\h2"
+            short_plan = cli_service._plan_windows_autostart(
+                python_executable=r"C:\Python312\pythonw.exe",
+                config_path=short_cfg,
+                env={"AGENT_VOICE_INPUT_HOME": short_home},
+                source_dir=short_src,
+            )
+            self.assertTrue(short_plan["uses_launcher"])
+            self.assertLessEqual(len(short_plan["command"]), cli_service.WINDOWS_RUN_VALUE_MAX_CHARS)
+            self.assertIn(repr(short_src), short_plan["launcher_script"])
+            self.assertIn(repr(short_home), short_plan["launcher_script"])
+            self.assertIn(repr(short_cfg), short_plan["launcher_script"])
 
             # Idempotent re-install reports changed=False; status recognizes managed launcher.
             inst_pyw_again = cli_service.install_windows_autostart(
