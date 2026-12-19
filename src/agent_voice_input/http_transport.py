@@ -611,31 +611,66 @@ class _DeadlineSocketIO(socket.SocketIO):
         self._on_close = on_close
         self._is_aborted = is_aborted
 
+    def _readinto_tls_nonblocking(self, b: Any) -> int:
+        assert self._is_aborted is not None
+        self._checkClosed()
+        self._checkReadable()
+        if self._timeout_occurred:  # type: ignore[attr-defined]
+            raise OSError("cannot read from timed out object")
+        orig_to = self._sock.gettimeout()  # type: ignore[attr-defined]
+        self._sock.settimeout(0.0)  # type: ignore[attr-defined]
+        try:
+            while True:
+                if self._is_aborted():
+                    raise OSError(_ABORT_ERRNO, "HTTP socket read aborted")
+                dl_tls = self._deadline_getter()
+                if dl_tls is not None:
+                    rem_tls = dl_tls - time.monotonic()
+                    if rem_tls <= 0:
+                        self._timeout_occurred = True  # type: ignore[attr-defined]
+                        raise TimeoutError("HTTP socket read exceeded deadline")
+                    wait_s = min(0.05, rem_tls)
+                else:
+                    wait_s = 0.05
+                try:
+                    return self._sock.recv_into(b)  # type: ignore[attr-defined]
+                except ssl.SSLWantReadError:
+                    rlist, wlist = [self._sock], []
+                except ssl.SSLWantWriteError:
+                    rlist, wlist = [], [self._sock]
+                select.select(rlist, wlist, [self._sock], max(0.001, wait_s))
+        finally:
+            try:
+                self._sock.settimeout(orig_to)  # type: ignore[attr-defined]
+            except OSError:  # pragma: no cover - defensive restore if socket closed concurrently
+                pass
+
     def readinto(self, b: Any) -> int | None:
         if _USE_SELECT_ABORT_POLL and self._is_aborted is not None:
+            if isinstance(self._sock, ssl.SSLSocket):
+                return self._readinto_tls_nonblocking(b)
             # On Windows (WinSock2), shutdown(SD_BOTH) from another thread does not wake
             # a blocking recv_into() until the peer responds or SO_RCVTIMEO expires.
             # Wait in short select() slices so cancellation wakes promptly.
             if self._is_aborted():
                 raise OSError(_ABORT_ERRNO, "HTTP socket read aborted")
-            if not (isinstance(self._sock, ssl.SSLSocket) and self._sock.pending() > 0):
-                while True:
-                    dl_poll = self._deadline_getter()
-                    if dl_poll is not None:
-                        rem_poll = dl_poll - time.monotonic()
-                        if rem_poll <= 0:
-                            self._timeout_occurred = True  # type: ignore[attr-defined]
-                            raise TimeoutError("HTTP socket read exceeded deadline")
-                        wait_s = min(0.05, rem_poll)
-                    else:
-                        wait_s = 0.05
-                    ready, _, err_ready = select.select(
-                        [self._sock], [], [self._sock], max(0.001, wait_s)
-                    )
-                    if self._is_aborted():
-                        raise OSError(_ABORT_ERRNO, "HTTP socket read aborted")
-                    if ready or err_ready:
-                        break
+            while True:
+                dl_poll = self._deadline_getter()
+                if dl_poll is not None:
+                    rem_poll = dl_poll - time.monotonic()
+                    if rem_poll <= 0:
+                        self._timeout_occurred = True  # type: ignore[attr-defined]
+                        raise TimeoutError("HTTP socket read exceeded deadline")
+                    wait_s = min(0.05, rem_poll)
+                else:
+                    wait_s = 0.05
+                ready, _, err_ready = select.select(
+                    [self._sock], [], [self._sock], max(0.001, wait_s)
+                )
+                if self._is_aborted():
+                    raise OSError(_ABORT_ERRNO, "HTTP socket read aborted")
+                if ready or err_ready:
+                    break
         dl = self._deadline_getter()
         if dl is not None:
             rem = dl - time.monotonic()

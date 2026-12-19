@@ -982,8 +982,16 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                     "transcript_path": str(iso_tp),
                 }
             )
+            win_stub = (
+                "import os; "
+                "from agent_voice_input import session_title as _st; "
+                "_st._find_ancestor_cli = lambda *a, **k: (os.getpid(), ['claude']); "
+                if os.name == "nt"
+                else ""
+            )
             code = (
                 "import io, sys; "
+                f"{win_stub}"
                 "from agent_voice_input.cli import main; "
                 f"sys.stdin = io.StringIO({payload!r}); "
                 "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "

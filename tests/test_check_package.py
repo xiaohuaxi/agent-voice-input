@@ -519,6 +519,11 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
                 with self.subTest(case="fail"):
                     self.fail("subtest boom")
 
+        class _SubtestErrCase(unittest.TestCase):
+            def test_subtest_err(self) -> None:
+                with self.subTest(case="err"):
+                    raise RuntimeError("subtest runtime boom")
+
         class _FailAndTearDownErrCase(unittest.TestCase):
             def tearDown(self) -> None:
                 raise RuntimeError("teardown boom")
@@ -539,6 +544,7 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             ("_avi_fake_win_ci_sub_all_skip", _SubtestAllSkippedCase),
             ("_avi_fake_win_ci_sub_mixed", _SubtestMixedPassSkipCase),
             ("_avi_fake_win_ci_sub_fail", _SubtestFailCase),
+            ("_avi_fake_win_ci_sub_err", _SubtestErrCase),
             ("_avi_fake_win_ci_fail_td", _FailAndTearDownErrCase),
             ("_avi_fake_win_ci_empty", None),
             ("_avi_fake_win_ci_fail", _FailCase),
@@ -606,6 +612,16 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             self.assertEqual([r.status for r in reps_sf], ["FAIL"])
             self.assertEqual(reps_sf[0].executed, 1)
             self.assertEqual(reps_sf[0].failures, 1)
+
+            # 4b. subTest runtime exception -> rc=1, executed=1, errors=1, [FAIL]
+            out_se, err_se, runner_se = io.StringIO(), io.StringIO(), io.StringIO()
+            rc_se, reps_se = runner_mod.run_modules(
+                ["_avi_fake_win_ci_sub_err"], verbosity=0, stream=runner_se, out=out_se, err=err_se
+            )
+            self.assertEqual(rc_se, 1)
+            self.assertEqual([r.status for r in reps_se], ["FAIL"])
+            self.assertEqual(reps_se[0].executed, 1)
+            self.assertEqual(reps_se[0].errors, 1)
 
             # 5. Test failure + tearDown error -> rc=1, executed=1 (deduplicated, never 2), failures=1, errors=1
             out_td, err_td, runner_td = io.StringIO(), io.StringIO(), io.StringIO()

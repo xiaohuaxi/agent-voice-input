@@ -10,6 +10,7 @@ import sys
 import threading
 from typing import Any, Mapping, Sequence
 
+from . import _os_compat
 from .config import (
     ConfigError,
     ensure_app_dir,
@@ -852,6 +853,15 @@ def _store_cache_entry(cache_key: str, sig: tuple[int, int, int, int, int], tabl
         _HOTWORDS_CACHE[cache_key] = (sig, table)
 
 
+def _is_leaf_link_without_nofollow(target: Path) -> bool:
+    """Best-effort pre-open symlink/reparse check on platforms lacking ``os.O_NOFOLLOW``."""
+    try:
+        st_pre = os.lstat(target)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st_pre.st_mode) or _os_compat.is_reparse_link(st_pre)
+
+
 def _load_hotwords_core(
     path_str: str | Path | None = None,
     *,
@@ -880,6 +890,13 @@ def _load_hotwords_core(
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     binary = getattr(os, "O_BINARY", 0)
+    if nofollow == 0 and _is_leaf_link_without_nofollow(target):
+        _evict_cache_key(cache_key, use_cache=use_cache)
+        warn = (
+            f"refusing to read hotwords through symlink {target}; "
+            "symlink the hotwords/ directory instead"
+        )
+        return HotwordsTable(path=target, exists=False, file_warnings=(warn,)), None
     try:
         fd = os.open(str(target), os.O_RDONLY | nofollow | binary)
     except FileNotFoundError:
@@ -1179,6 +1196,12 @@ def load_suppress_table(
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
     binary = getattr(os, "O_BINARY", 0)
+    if nofollow == 0 and _is_leaf_link_without_nofollow(target):
+        warn = (
+            f"refusing to read suppress file through symlink {target}; "
+            "symlink the hotwords/ directory instead"
+        )
+        return SuppressTable(path=target, exists=False, file_warnings=(warn,))
     try:
         fd = os.open(str(target), os.O_RDONLY | nofollow | nonblock | binary)
     except FileNotFoundError:

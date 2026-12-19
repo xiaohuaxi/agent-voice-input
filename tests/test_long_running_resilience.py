@@ -1543,6 +1543,163 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
             _KEEPALIVE_POOL.evict_all()
             proxy_live.stop()
 
+    def test_deadline_socketio_tls_nonblocking_cancel_and_timeout_restore(self) -> None:
+        import select as _select
+        import socket as _socket
+        import ssl as _ssl
+
+        from agent_voice_input import http_transport as ht
+
+        class _FakeSslSocket(_ssl.SSLSocket):
+            def __init__(self, raw_sock: _socket.socket, on_recv_into: object) -> None:
+                self._raw = raw_sock
+                self._on_recv_into = on_recv_into
+                self._io_refs = 0
+
+            def fileno(self) -> int:
+                return self._raw.fileno()
+
+            def gettimeout(self) -> float | None:
+                return self._raw.gettimeout()
+
+            def settimeout(self, value: float | None) -> None:
+                self._raw.settimeout(value)
+
+            def recv_into(self, buf: bytearray, nbytes: int = 0, flags: int = 0) -> int:
+                return self._on_recv_into(self, buf)  # type: ignore[operator]
+
+            def _decref_socketios(self) -> None:
+                self._io_refs = max(0, self._io_refs - 1)
+
+        # 1. TLS 1.3 NewSessionTicket / control record consumed then SSLWantReadError -> prompt cancel & timeout restore
+        s_cli, s_srv = _socket.socketpair()
+        try:
+            s_cli.settimeout(12.5)
+            s_srv.sendall(b"NST")  # Make TCP readable to emulate a TLS control record with no app plaintext
+            aborted = False
+            seen_timeouts: list[float | None] = []
+            consumed_ctrl = False
+
+            def _recv_ctrl_then_want_read(sock: _FakeSslSocket, _buf: bytearray) -> int:
+                nonlocal consumed_ctrl
+                seen_timeouts.append(sock.gettimeout())
+                if not consumed_ctrl:
+                    # Drain the control record bytes on non-blocking socket, then report no plaintext yet
+                    consumed_ctrl = True
+                    sock._raw.recv(16)
+                raise _ssl.SSLWantReadError("TLS control record only")
+
+            fake_ssl = _FakeSslSocket(s_cli, _recv_ctrl_then_want_read)
+            dio = ht._DeadlineSocketIO(
+                fake_ssl,
+                "r",
+                deadline_getter=lambda: time.monotonic() + 10.0,
+                is_aborted=lambda: aborted,
+            )
+
+            def _trigger_abort() -> None:
+                nonlocal aborted
+                aborted = True
+
+            timer = threading.Timer(0.04, _trigger_abort)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                with mock.patch.object(ht, "_USE_SELECT_ABORT_POLL", True):
+                    with self.assertRaises(OSError) as cm_ab:
+                        dio.readinto(bytearray(64))
+            finally:
+                timer.cancel()
+                dio.close()
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertEqual(cm_ab.exception.errno, ht._ABORT_ERRNO)
+            self.assertTrue(consumed_ctrl)
+            self.assertTrue(seen_timeouts and all(to == 0.0 for to in seen_timeouts))
+            self.assertEqual(s_cli.gettimeout(), 12.5)
+        finally:
+            s_cli.close()
+            s_srv.close()
+
+        # 2. SSLWantWriteError (write-set select, deadline=None) then data delivery -> restores original timeout
+        s_cli2, s_srv2 = _socket.socketpair()
+        try:
+            s_cli2.settimeout(7.25)
+            calls2 = 0
+            select_calls: list[tuple[list[object], list[object], float]] = []
+            real_select = _select.select
+
+            def _spy_select(rlist: list[object], wlist: list[object], xlist: list[object], timeout: float):
+                select_calls.append((list(rlist), list(wlist), timeout))
+                return real_select(rlist, wlist, xlist, timeout)
+
+            def _recv_want_write_then_ok(sock: _FakeSslSocket, buf: bytearray) -> int:
+                nonlocal calls2
+                calls2 += 1
+                self.assertEqual(sock.gettimeout(), 0.0)
+                if calls2 == 1:
+                    raise _ssl.SSLWantWriteError("TLS key update flush")
+                buf[:2] = b"OK"
+                return 2
+
+            fake_ssl2 = _FakeSslSocket(s_cli2, _recv_want_write_then_ok)
+            dio2 = ht._DeadlineSocketIO(
+                fake_ssl2,
+                "r",
+                deadline_getter=lambda: None,
+                is_aborted=lambda: False,
+            )
+            buf2 = bytearray(16)
+            try:
+                with (
+                    mock.patch.object(ht, "_USE_SELECT_ABORT_POLL", True),
+                    mock.patch.object(ht.select, "select", side_effect=_spy_select),
+                ):
+                    n = dio2.readinto(buf2)
+            finally:
+                dio2.close()
+            self.assertEqual(n, 2)
+            self.assertEqual(bytes(buf2[:2]), b"OK")
+            self.assertEqual(len(select_calls), 1)
+            self.assertEqual(select_calls[0][0], [])
+            self.assertEqual(select_calls[0][1], [fake_ssl2])
+            self.assertLessEqual(select_calls[0][2], 0.05)
+            self.assertEqual(s_cli2.gettimeout(), 7.25)
+        finally:
+            s_cli2.close()
+            s_srv2.close()
+
+        # 3. Deadline expiry under persistent SSLWantReadError -> TimeoutError, timeout restore, & subsequent read rejected
+        s_cli3, s_srv3 = _socket.socketpair()
+        try:
+            s_cli3.settimeout(9.0)
+
+            def _recv_always_want_read(sock: _FakeSslSocket, _buf: bytearray) -> int:
+                self.assertEqual(sock.gettimeout(), 0.0)
+                raise _ssl.SSLWantReadError("still waiting")
+
+            fake_ssl3 = _FakeSslSocket(s_cli3, _recv_always_want_read)
+            dl3 = time.monotonic() + 0.08
+            dio3 = ht._DeadlineSocketIO(
+                fake_ssl3,
+                "r",
+                deadline_getter=lambda: dl3,
+                is_aborted=lambda: False,
+            )
+            t_dl = time.monotonic()
+            try:
+                with mock.patch.object(ht, "_USE_SELECT_ABORT_POLL", True):
+                    with self.assertRaises(TimeoutError):
+                        dio3.readinto(bytearray(32))
+                    self.assertLess(time.monotonic() - t_dl, 0.5)
+                    self.assertEqual(s_cli3.gettimeout(), 9.0)
+                    with self.assertRaises(OSError):
+                        dio3.readinto(bytearray(32))
+            finally:
+                dio3.close()
+        finally:
+            s_cli3.close()
+            s_srv3.close()
+
     def test_caller_proxy_authorization_stripped_from_origin_and_direct_requests(self) -> None:
         caller_auth = "Basic " + base64.b64encode(b"caller:hdr-secret").decode("ascii")
         url_auth = "Basic " + base64.b64encode(b"urluser:url-secret").decode("ascii")

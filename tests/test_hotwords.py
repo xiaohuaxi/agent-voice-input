@@ -1531,6 +1531,84 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
         )
         self.assertEqual(compat, f"{DYNAMIC_TAIL_VOCAB_PREFIX}Alpha, Beta")
 
+    def test_o_nofollow_zero_preopen_lstat_rejects_symlinks_and_reparse_links(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from agent_voice_input import hotwords as hw_mod
+        from agent_voice_input.hotwords import load_suppress_table
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hw_dir = tmp / "hotwords"
+            hw_dir.mkdir(parents=True)
+            personal = hw_dir / "personal.txt"
+            suppress = hw_dir / "suppress.txt"
+            personal.write_text("Ghostty\n", encoding="utf-8")
+            suppress.write_text("NoisyTerm\n", encoding="utf-8")
+            missing = hw_dir / "missing.txt"
+            env = {"HOME": str(tmp), "USERPROFILE": str(tmp)}
+
+            with mock.patch.object(os, "O_NOFOLLOW", 0, create=True):
+                # 1. Normal regular files and missing files work cleanly when O_NOFOLLOW == 0
+                t_ok = load_hotwords_table(personal, env=env, use_cache=False)
+                self.assertTrue(t_ok.exists)
+                self.assertEqual(t_ok.terms, ("Ghostty",))
+                s_ok = load_suppress_table(suppress, env=env)
+                self.assertTrue(s_ok.exists)
+                self.assertEqual(s_ok.whole_terms, ("NoisyTerm",))
+                t_miss = load_hotwords_table(missing, env=env, use_cache=False)
+                self.assertFalse(t_miss.exists)
+                self.assertEqual(t_miss.file_warnings, ())
+                s_miss = load_suppress_table(missing, env=env)
+                self.assertFalse(s_miss.exists)
+                self.assertEqual(s_miss.file_warnings, ())
+
+                real_lstat = os.lstat
+
+                def _lstat_for_targets(fake_st: object):
+                    targets = {str(personal), str(suppress)}
+
+                    def _wrapped(p: object, *a: object, **kw: object):
+                        if str(p) in targets:
+                            return fake_st
+                        return real_lstat(p, *a, **kw)  # type: ignore[arg-type]
+
+                    return _wrapped
+
+                # 2. Pre-open lstat symlink (stat.S_ISLNK) refused before os.open
+                fake_lnk = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
+                with (
+                    mock.patch.object(hw_mod.os, "lstat", side_effect=_lstat_for_targets(fake_lnk)),
+                    mock.patch.object(hw_mod.os, "open", side_effect=AssertionError("must not open symlink")),
+                ):
+                    t_lnk = load_hotwords_table(personal, env=env, use_cache=False)
+                    self.assertFalse(t_lnk.exists)
+                    self.assertEqual(len(t_lnk.file_warnings), 1)
+                    self.assertIn("symlink the hotwords/ directory instead", t_lnk.file_warnings[0])
+
+                    s_lnk = load_suppress_table(suppress, env=env)
+                    self.assertFalse(s_lnk.exists)
+                    self.assertEqual(len(s_lnk.file_warnings), 1)
+                    self.assertIn("symlink the hotwords/ directory instead", s_lnk.file_warnings[0])
+
+                # 3. Pre-open Windows reparse link (_os_compat.is_reparse_link) refused before os.open
+                fake_reg_reparse = SimpleNamespace(st_mode=stat.S_IFREG | 0o666)
+                with (
+                    mock.patch.object(hw_mod.os, "lstat", side_effect=_lstat_for_targets(fake_reg_reparse)),
+                    mock.patch.object(hw_mod._os_compat, "is_reparse_link", return_value=True),
+                    mock.patch.object(hw_mod.os, "open", side_effect=AssertionError("must not open reparse link")),
+                ):
+                    t_rp = load_hotwords_table(personal, env=env, use_cache=False)
+                    self.assertFalse(t_rp.exists)
+                    self.assertEqual(len(t_rp.file_warnings), 1)
+                    self.assertIn("symlink the hotwords/ directory instead", t_rp.file_warnings[0])
+
+                    s_rp = load_suppress_table(suppress, env=env)
+                    self.assertFalse(s_rp.exists)
+                    self.assertEqual(len(s_rp.file_warnings), 1)
+                    self.assertIn("symlink the hotwords/ directory instead", s_rp.file_warnings[0])
+
 
 if __name__ == "__main__":
     unittest.main()

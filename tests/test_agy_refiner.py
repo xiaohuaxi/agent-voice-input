@@ -257,7 +257,10 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 if scenario != "ignore_model_switch":
                     cur_model = val
             elif cid == "thought_level":
-                if scenario != "ignore_tl_switch":
+                if scenario == "tl_reverts_model":
+                    cur_tl = val
+                    cur_model = "gemini-4-carbon"
+                elif scenario != "ignore_tl_switch":
                     cur_tl = val
             sessions_cfg[sid] = (cur_model, cur_tl)
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": _cfg_opts(sid)}}}})
@@ -4443,10 +4446,67 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             methods = [e["method"] for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
             self.assertNotIn("session/prompt", methods)
 
+        # 3b. thought_level switch reply silently reverting model fails closed (source="config", zero inference, no loaded_sessions)
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="tl_reverts_model")
+            env["AGY_TEST_MODELS"] = json.dumps(["gemini-4-carbon", "gemini-lithium"])
+            ref = AgyRefiner(
+                Config(
+                    refiner=RefinerConfig(
+                        provider="agy",
+                        model="gemini-lithium",
+                        effort="low",
+                        max_retries=2,
+                        include_git_status=False,
+                    )
+                ),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                res = ref.refine("切思考档模型漂移回归", session_key="sess-tl-model-drift")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertEqual(res.retries, 0)
+                self.assertIn("thought_level switch changed model", res.warning)
+                self.assertIn("gemini-lithium", res.warning)
+                self.assertIn("gemini-4-carbon", res.warning)
+                self.assertIsNone(ref._worker)
+                # Direct internal assertion on source="config" and zero loaded_sessions pollution
+                workdir = ref._ensure_agent_workdir()
+                with self.assertRaises(_AgyRpcError) as cm_rpc:
+                    ref._run_acp_session(
+                        agy_bin=env["AGY_BIN"],
+                        workdir=workdir,
+                        timeout_sec=10.0,
+                        prompt_text="切思考档模型漂移直接检查",
+                        requested_model="gemini-lithium",
+                        model_explicit=True,
+                        requested_effort="low",
+                        effort_explicit=True,
+                    )
+                self.assertEqual(cm_rpc.exception.source, "config")
+                self.assertIn("gemini-lithium", str(cm_rpc.exception))
+                self.assertIn("gemini-4-carbon", str(cm_rpc.exception))
+                if ref._worker is not None:
+                    self.assertEqual(ref._worker.loaded_sessions, {})
+            finally:
+                ref.close()
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            methods = [e["method"] for e in rpcs]
+            self.assertNotIn("session/prompt", methods)
+            cfg_calls = [
+                (e["params"].get("configId"), e["params"].get("value"))
+                for e in rpcs
+                if e.get("method") == "session/set_config_option"
+            ]
+            self.assertIn(("model", "gemini-lithium"), cfg_calls)
+            self.assertIn(("thought_level", "low"), cfg_calls)
+
         # 4. doctor --ping (allow_inference=True) also fails closed on model / thought_level mismatch
         for scen, expected_msg in (
             ("ignore_model_switch", "model switch"),
             ("ignore_tl_switch", "thought_level switch"),
+            ("tl_reverts_model", "thought_level switch changed model"),
         ):
             with tempfile.TemporaryDirectory() as td:
                 rt_dir, log_file, env = self._setup_fake_env(td, scenario=scen)

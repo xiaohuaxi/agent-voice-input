@@ -1621,6 +1621,24 @@ class AgyRefiner(BaseRefiner):
                                     f"(currentValue={safe_tl!r})",
                                     source="config",
                                 )
+                            tl_model_entry = _agy_config_entry(config_options, "model")
+                            tl_reported_model = (
+                                str(tl_model_entry.get("currentValue") or "").strip()
+                                if isinstance(tl_model_entry, Mapping)
+                                else ""
+                            )
+                            if (
+                                resolved_model
+                                and tl_reported_model
+                                and tl_reported_model.lower() != resolved_model.lower()
+                            ):
+                                safe_target = _agy_safe_model_label(resolved_model, self.env, self.cfg)
+                                safe_reported = _agy_safe_model_label(tl_reported_model, self.env, self.cfg)
+                                raise _AgyRpcError(
+                                    f"agy ACP thought_level switch changed model from {safe_target!r} "
+                                    f"to {safe_reported!r}",
+                                    source="config",
+                                )
                 if track_loaded_session and use_reusable:
                     worker.record_loaded_session(sid, model_key, effort_key, resolved_model)
 
