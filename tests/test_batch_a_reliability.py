@@ -1554,6 +1554,44 @@ class TestA5UnifiedDeliveryHudAndDiagnoseContract(unittest.TestCase):
             self.assertEqual(rec_once["skipped_reason"], "delivery_error")
             self.assertFalse(rec_once["has_saved_audio"])
 
+    def test_a6_cli_exception_redacts_saved_audio_in_diag_only(self) -> None:
+        secret = "dummy_secret_value_for_test"
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rt = base / f"rt_{secret}"
+            rt.mkdir(mode=0o700)
+            home = base / "home"
+            home.mkdir(mode=0o700)
+            orig_wav = save_failed_audio(_voiced_wav(0.6), rt, duration_sec=2.0, label="retry-secret")
+            assert orig_wav is not None
+            plat = _StubPlatform(_voiced_wav(0.6))
+            cli_env = {
+                "HOME": str(home),
+                "PATH": "",
+                "DISPLAY": ":99",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "OPENAI_API_KEY": secret,
+            }
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, cli_env, clear=True),
+                mock.patch.object(plat, "deliver_text", side_effect=RuntimeError("cli_paste_rpc_boom")),
+                mock.patch("agent_voice_input.daemon.create_platform", return_value=plat),
+                mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_SequenceAsr(["CLI重试脱敏测试"])),
+                redirect_stderr(err_buf),
+            ):
+                rc = cli_mod.main(["retry", "--refiner", "off"])
+            self.assertEqual(rc, 1)
+            self.assertIn(str(orig_wav), err_buf.getvalue())
+            diag_lines = [
+                json.loads(line)
+                for line in (rt / "diag.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(diag_lines), 1)
+            self.assertNotIn(secret, diag_lines[0]["saved_audio"])
+            self.assertIn("[REDACTED]", diag_lines[0]["saved_audio"])
+
 
 if __name__ == "__main__":
     unittest.main()

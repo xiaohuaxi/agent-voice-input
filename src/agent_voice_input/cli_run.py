@@ -268,7 +268,9 @@ def _run_wav_or_live(
             if pr_err := str(getattr(exc, "_paste_reason", "") or ""):
                 err_rec["paste_reason"] = pr_err
             if saved_p:
-                err_rec["saved_audio"] = saved_p
+                err_rec["saved_audio"] = redact_secrets(
+                    saved_p, env, cfg=cfg, extra_secrets=creds_err.all_secret_values()
+                )
                 print(
                     f"[agent-voice-input] saved failed audio: {saved_p} (recover via 'agent-voice-input retry')",
                     file=sys.stderr,
