@@ -75,6 +75,9 @@ _RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
     "asr_draft_to_clean",
     "task_reminder",
     "session_context",
+    "recent_dictation",
+    "avi_hotword_ops",
+    "personal_hotword_command_exception",
 )
 _RESERVED_BOUNDARY_TAG_RE = re.compile(
     r"<(?=/?" + "(?:" + "|".join(_RESERVED_BOUNDARY_TAGS) + r")(?:[ \t\r/>]|$))",

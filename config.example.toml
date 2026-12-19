@@ -266,8 +266,10 @@ extra_instructions = []
 # [hotwords] Personal hotwords voice management (~/.agent-voice-input/hotwords/personal.txt)
 # =============================================================================
 [hotwords]
-# Allow direct spoken hotword commands during dictation (e.g., "把 Qdrant 加进个人词库",
-# "不是黑盒，是 headless，记进词库") to update personal.txt automatically with a HUD toast.
+# Allow direct spoken hotword commands in any language during Stage 2 text refinement
+# (e.g., "add KestrelDB to hotwords", "把 Qdrant 加进个人词库", "不是黑盒，是 headless，记进词库")
+# to update personal.txt automatically with a HUD toast. Keeps a short-lived (180s, max 2 turns,
+# in-memory only) recent-dictation buffer per scope for cross-turn alias grounding.
 inline_commands = true
 
 

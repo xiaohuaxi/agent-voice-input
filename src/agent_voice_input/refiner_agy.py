@@ -254,24 +254,25 @@ def _agy_final_block_candidates(
     task_reminder: str = REFINER_TASK_REMINDER,
     inline_hotwords_suffix: str = "",
 ) -> list[str]:
-    """Return ordered fallback candidates for ``final_block``: full -> recalled-only -> draft-only."""
-    candidates = [_agy_replace_task_reminder(final_block, task_reminder)]
+    """Return ordered fallback candidates: full -> drop recent_dictation -> recalled-only -> draft-only."""
+    full_cand = _agy_replace_task_reminder(final_block, task_reminder)
+    candidates = [full_cand]
+    if inline_hotwords_suffix and full_cand.endswith(inline_hotwords_suffix):
+        without_recent = full_cand[: -len(inline_hotwords_suffix)]
+        if without_recent not in candidates:
+            candidates.append(without_recent)
     if (recalled_vocabulary or "").strip():
         recalled_only = _agy_replace_task_reminder(
             build_final_refiner_block(
                 clean_draft,
                 recalled_vocabulary=recalled_vocabulary,
-                inline_hotwords_suffix=inline_hotwords_suffix,
             ),
             task_reminder,
         )
         if recalled_only not in candidates:
             candidates.append(recalled_only)
     draft_only = _agy_replace_task_reminder(
-        build_final_refiner_block(
-            clean_draft,
-            inline_hotwords_suffix=inline_hotwords_suffix,
-        ),
+        build_final_refiner_block(clean_draft),
         task_reminder,
     )
     if draft_only not in candidates:
@@ -320,6 +321,15 @@ def _agy_fit_full_prompt(
             f"agy payload_too_large: required prompt exceeds {limit} UTF-8 bytes",
             source="payload_too_large",
         )
+    if (
+        inline_hotwords_suffix
+        and eff_final == candidates[0]
+        and len(candidates) > 1
+        and base_bytes + sum(len(b.encode("utf-8")) + 2 for b in context_blocks) > limit
+    ):
+        # Drop <recent_dictation> tail first when approaching the 175 KB ceiling so static context survives.
+        eff_final = candidates[1]
+        base_bytes = len(f"{head}\n\n{eff_final}".encode("utf-8"))
     trimmed = eff_final != candidates[0]
 
     remaining = limit - base_bytes
@@ -1710,10 +1720,8 @@ class AgyRefiner(BaseRefiner):
 
         eff_mode = (mode or "agent").strip().lower() or "agent"
         inline_enabled = bool(self.cfg.hotwords.inline_commands)
-        gate_enabled, inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
+        inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
             self.cfg,
-            clean_draft,
-            mode=eff_mode,
             recent_utterances=recent_utterances,
         )
         context_blocks, final_block = build_refiner_request_blocks(
@@ -1843,6 +1851,7 @@ class AgyRefiner(BaseRefiner):
         local_payload_reject_box: list[bool] = [False]
         pending_thread_commit: list[tuple[str, int, bool, bool]] = []
         effective_used_prior_box: list[bool] = [False]
+        effective_recent_box: list[tuple[RecentUtterance, ...]] = [grounding_recent]
         thought_stats_box: list[int] = [0, 0]
         try:
             if lock_err := _agy_acquire_lock_until(
@@ -1864,6 +1873,7 @@ class AgyRefiner(BaseRefiner):
                 pending_thread_commit.clear()
                 local_payload_reject_box[0] = False
                 effective_used_prior_box[0] = False
+                effective_recent_box[0] = grounding_recent
                 thought_stats_box[0] = 0
                 thought_stats_box[1] = 0
                 attempt_deadline = min(overall_deadline, self.clock_fn() + req_timeout)
@@ -1949,6 +1959,11 @@ class AgyRefiner(BaseRefiner):
                         max_bytes=_AGY_MAX_PROMPT_BYTES,
                         recalled_vocabulary=recalled_vocabulary,
                         inline_hotwords_suffix=inline_suffix,
+                    )
+                    effective_recent_box[0] = (
+                        grounding_recent
+                        if (not inline_suffix or full_prompt.endswith(inline_suffix))
+                        else ()
                     )
                     if trimmed:
                         logger.info(
@@ -2043,6 +2058,11 @@ class AgyRefiner(BaseRefiner):
                             run_cold = True
                         else:
                             try:
+                                effective_recent_box[0] = (
+                                    grounding_recent
+                                    if (not inline_suffix or resume_prompt.endswith(inline_suffix))
+                                    else ()
+                                )
                                 rem_timeout = _remaining_or_timeout()
                                 acp_touched_box[0] = True
                                 out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
@@ -2132,18 +2152,13 @@ class AgyRefiner(BaseRefiner):
                 thought_stats_fn=lambda: (thought_stats_box[0], thought_stats_box[1]),
                 has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
                 has_personal_history=has_personal_history,
-                inline_hotwords_gate_enabled=gate_enabled,
                 inline_hotwords_recent_utterances=grounding_recent,
+                inline_hotwords_recent_fn=lambda: effective_recent_box[0],
             )
             if not res.used_fallback:
                 res = replace(res, used_prior_session=effective_used_prior_box[0])
-            inline_protocol_echo = bool(
-                res.inline_hotwords is not None
-                and res.inline_hotwords.parse_error == "protocol_echo"
-            )
             succeeded = (
                 not res.used_fallback
-                and not inline_protocol_echo
                 and not self._closed
                 and not (eff_cancelled is not None and eff_cancelled())
                 and self.clock_fn() <= overall_deadline + 1e-9

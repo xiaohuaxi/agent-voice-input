@@ -1,10 +1,11 @@
-"""Deterministic core for voice-managed personal hotwords (inline commands, Phase 1 / C1-B).
+"""Deterministic core for voice-managed personal hotwords (multilingual AI-native Arm B1).
 
 Pure Python 3.10+ standard library implementation:
 - Static highest-priority system prompt addendum (100% invariant across turns for prefix-cache hit)
-- Per-turn loose lexical pre-gate, cross-turn anaphora detector, and turn suffix builder
-- Bounded, TTL-scoped, secret-filtered in-memory recent-utterance ring buffer
-- Unconditional sentinel stripping, strict JSON/schema/grounding validation, idempotent op folding
+- Bounded, TTL-scoped, secret-filtered in-memory recent-utterance ring buffer with
+  ASCII-identifier-boundary-safe head-tail truncation and shared grounding text
+- Unconditional sentinel stripping, strict single-trailing-block protocol & grounding validation,
+  anti-swallow fallback on malformed/all-rejected ops, and idempotent op folding
 - Single-lock atomic CAS updates to ``personal.txt`` with ``suppress.txt`` & ``# keep``/``!`` protection
 """
 from __future__ import annotations
@@ -20,17 +21,17 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from ._remote_probe import _neutralize_reserved_boundary_tags
 from . import hotwords as hw
 from . import hotwords_edit as hwe
 from .config import ConfigError, redact_secrets
-from .hotwords_budget import _has_boundary_match
+from .hotwords_budget import _has_boundary_match, _is_ascii_word_char
 from .prompts import INLINE_HOTWORDS_SYSTEM_ADDENDUM
 
 # ---------------------------------------------------------------------------
-# Protocol constants & static system-prompt addendum (C1-B)
+# Protocol constants & static system-prompt addendum
 # ---------------------------------------------------------------------------
 
-VOCAB_GATE_OPEN: str = "<avi_vocab_gate>enabled</avi_vocab_gate>"
 HOTWORD_OPS_OPEN: str = "<avi_hotword_ops>"
 HOTWORD_OPS_CLOSE: str = "</avi_hotword_ops>"
 MAX_INLINE_HOTWORD_OPS: int = 5
@@ -43,16 +44,12 @@ LOCK_BUSY_SKIPPED_REASON: str = "lock_busy"
 LOCK_BUSY_TOAST: str = "热词库正忙，已跳过本次写入"
 INLINE_HOTWORDS_LOCK_TIMEOUT_SEC: float = 2.5
 
-DEFAULT_RECENT_UTTERANCE_MAXLEN: int = 3
+DEFAULT_RECENT_UTTERANCE_MAXLEN: int = 2
 DEFAULT_RECENT_UTTERANCE_TTL_SEC: float = 180.0
-MAX_RECENT_UTTERANCE_FIELD_CHARS: int = 400
+MAX_RECENT_UTTERANCE_FIELD_CHARS: int = 180
 _MAX_RECENT_BUCKETS: int = 32
 _MAX_TOAST_CHARS: int = 60
 
-_VOCAB_GATE_BLOCK_RE = re.compile(
-    r"<avi_vocab_gate\b[^>]*>.*?</avi_vocab_gate\s*>", re.IGNORECASE | re.DOTALL
-)
-_VOCAB_GATE_STRAY_RE = re.compile(r"</?avi_vocab_gate\b[^>]*>", re.IGNORECASE)
 _HOTWORD_OPS_BLOCK_RE = re.compile(
     r"<avi_hotword_ops\b[^>]*>(.*?)(</avi_hotword_ops\s*>|\Z)", re.IGNORECASE | re.DOTALL
 )
@@ -64,8 +61,12 @@ _EMPTY_CODE_FENCE_RE = re.compile(
     r"(?:^|\n)[ \t]*```[^\n`]*[ \t]*(?:\n[ \t]*)*```[ \t]*(?=\n|\Z)|```[ \t]*```"
 )
 _TRAILING_OPEN_FENCE_RE = re.compile(r"(?:^|\n)[ \t]*```[^\n`]*\s*\Z")
-_RECENT_TAG_INJECT_RE = re.compile(
-    r"<(?=(?:/|(?:recent_dictation|avi_vocab_gate|avi_hotword_ops)\b))", re.IGNORECASE
+_RECENT_COMPARE_STRIP_RE = re.compile(
+    r"(?:\s|"
+    r"[，。！？、；：“”‘’（）《》【】〈〉「」『』—…·～,!?;\"'()\[\]{}]|"
+    r"(?<![A-Za-z0-9])[.:/-](?![A-Za-z0-9])|"
+    r"(?<=[A-Za-z0-9])[.:](?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])[.:](?=[A-Za-z0-9]))+"
 )
 _NON_ASCII_TO_ASCII_ALNUM_RE = re.compile(r"([^\x00-\x7f])([A-Za-z0-9_])")
 _ASCII_ALNUM_TO_NON_ASCII_RE = re.compile(r"([A-Za-z0-9_])([^\x00-\x7f])")
@@ -74,59 +75,71 @@ _INLINE_EXTRA_SECRET_RE = re.compile(
 )
 _KEEP_COMMENT_RE = re.compile(r"#.*\bkeep\b", re.IGNORECASE)
 
+
 # ---------------------------------------------------------------------------
-# Lexical pre-gate & cross-turn anaphora detection
+# In-memory recent-utterance ring buffer & safe head-tail truncation
 # ---------------------------------------------------------------------------
 
-_PRE_GATE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"词库|热词|词表|生词本|personal\.txt|别名表", re.IGNORECASE),
-    re.compile(
-        r"误听|听错了|听成了|老听成|老被听成|每次都听成|总是听成|老是听成|别听成|别再听成|"
-        r"识别成|识别错|打错了|写错了"
-    ),
-    re.compile(
-        r"误听别名|加个别名|删掉别名|去掉别名|移除别名|别名移除|删除别名|映射到|映射成"
-    ),
-    re.compile(
-        r"(?:记进|加进|加到|加入|写进|写入|存进|存到|收录|新增一个词).{0,10}(?:词库|热词|词表|字典|表里)"
-    ),
-    re.compile(r"(?:从词库|从热词|词库里|热词表里).{0,12}(?:删|移|去|清)"),
-    re.compile(
-        r"以后都写成|以后统一写成|以后写成|别写成|别再写成|记住这个词|记一下这个词|"
-        r"记一下名字|记住这个人名|记一下这个人名|记住人名|不要映射|别再把"
-    ),
-)
 
-_GENERAL_EXTRA_PRE_GATE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:记住|记一下|记进|加进|加到|收录).{0,6}人名|人名.{0,6}(?:记进|加进|加到|写成|听成)"),
-)
-
-_ANAPHORA_CUE_RE = re.compile(
-    r"刚才|刚刚|上一句|上句|前一句|前面那个|上面那个|前面说|上条|上一个|前一条|前面那条"
-)
+def _flatten_recent_text(text: str) -> str:
+    return (text or "").strip().replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
-def lexical_pre_gate(draft: str, *, mode: str = "agent") -> bool:
-    """Return True when ``draft`` contains loose lexical cues for a hotword dictionary command."""
-    text = (draft or "").strip()
-    if not text:
-        return False
-    if any(pat.search(text) for pat in _PRE_GATE_PATTERNS):
+def _truncate_recent_field(
+    text: str,
+    max_chars: int = MAX_RECENT_UTTERANCE_FIELD_CHARS,
+) -> str:
+    """Head-tail truncate ``text`` to <= ``max_chars`` without splitting ASCII identifier tokens.
+
+    Prevents truncation from slicing an identifier like ``GoLand`` into ``Go`` and manufacturing
+    a false word-boundary grounding match.
+    """
+    cleaned = _flatten_recent_text(text)
+    limit = max(1, int(max_chars))
+    if len(cleaned) <= limit:
+        return cleaned
+    if limit <= 2:
+        return ""
+    sep = " … " if limit >= 7 else "…"
+    avail = limit - len(sep)
+    head_budget = avail // 2
+    tail_budget = avail - head_budget
+
+    head_end = head_budget
+    if (
+        head_end > 0
+        and _is_ascii_word_char(cleaned[head_end - 1])
+        and _is_ascii_word_char(cleaned[head_end])
+    ):
+        while head_end > 0 and _is_ascii_word_char(cleaned[head_end - 1]):
+            head_end -= 1
+    head = cleaned[:head_end].rstrip()
+
+    n = len(cleaned)
+    tail_start = n - tail_budget
+    if (
+        tail_start < n
+        and _is_ascii_word_char(cleaned[tail_start - 1])
+        and _is_ascii_word_char(cleaned[tail_start])
+    ):
+        while tail_start < n and _is_ascii_word_char(cleaned[tail_start]):
+            tail_start += 1
+    tail = cleaned[tail_start:].lstrip()
+
+    if head and tail:
+        return f"{head}{sep}{tail}"
+    if head:
+        return f"{head}…"
+    if tail:
+        return f"…{tail}"
+    return ""
+
+
+def _is_punct_equivalent(draft: str, final: str) -> bool:
+    """Return True when ``final`` differs from ``draft`` only by whitespace or prose punctuation."""
+    if draft == final:
         return True
-    if (mode or "agent").strip().lower() == "general":
-        return any(pat.search(text) for pat in _GENERAL_EXTRA_PRE_GATE_PATTERNS)
-    return False
-
-
-def has_cross_turn_anaphora(draft: str) -> bool:
-    """Return True when ``draft`` references an immediately preceding dictation turn."""
-    text = (draft or "").strip()
-    return bool(text and _ANAPHORA_CUE_RE.search(text))
-
-
-# ---------------------------------------------------------------------------
-# In-memory recent-utterance ring buffer
-# ---------------------------------------------------------------------------
+    return _RECENT_COMPARE_STRIP_RE.sub("", draft) == _RECENT_COMPARE_STRIP_RE.sub("", final)
 
 
 @dataclass(frozen=True)
@@ -181,15 +194,17 @@ class RecentUtteranceBuffer:
         now: float | None = None,
     ) -> bool:
         """Record one utterance in memory; skips entire entry when ``redact_fn`` flags secrets."""
-        d = (draft or "").strip()
-        f = (final or "").strip()
-        if not d and not f:
+        raw_d = (draft or "").strip()
+        raw_f = (final or "").strip()
+        if not raw_d and not raw_f:
             return False
         if redact_fn is not None:
-            if _contains_secret(d, redact_fn) or _contains_secret(f, redact_fn):
+            if _contains_secret(raw_d, redact_fn) or _contains_secret(raw_f, redact_fn):
                 return False
-        d = d[: self._max_field_chars]
-        f = f[: self._max_field_chars]
+        d = _truncate_recent_field(raw_d, max_chars=self._max_field_chars)
+        f = _truncate_recent_field(raw_f, max_chars=self._max_field_chars)
+        if not d and not f:
+            return False
         norm_mode = (mode or "agent").strip().lower()
         norm_scope = (scope_key or "").strip()
         key = (norm_mode, norm_scope)
@@ -239,49 +254,66 @@ class RecentUtteranceBuffer:
 
 
 def _escape_recent_dictation_text(text: str) -> str:
-    """Neutralize closing/protocol XML-like tags inside ``<recent_dictation>`` payload."""
-    cleaned = (text or "").strip().replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    """Neutralize all reserved boundary opening/closing tags inside ``<recent_dictation>`` payload."""
+    cleaned = _flatten_recent_text(text)
     if not cleaned:
         return ""
-    return _RECENT_TAG_INJECT_RE.sub("&lt;", cleaned)
+    return _neutralize_reserved_boundary_tags(cleaned)
 
 
 def build_inline_hotwords_turn_suffix(
     *,
-    draft: str,
-    mode: str = "agent",
     recent_utterances: Sequence[RecentUtterance] = (),
-) -> tuple[bool, str]:
-    """Build per-turn gate suffix (and optional ``<recent_dictation>`` block on anaphora).
+    max_items: int = DEFAULT_RECENT_UTTERANCE_MAXLEN,
+    max_field_chars: int = MAX_RECENT_UTTERANCE_FIELD_CHARS,
+) -> tuple[str, tuple[RecentUtterance, ...]]:
+    """Build lightweight ``<recent_dictation>`` turn suffix and exact matching grounding entries.
 
-    Returns ``(False, "")`` when the lexical pre-gate does not trigger so ungated turns carry
-    zero extra prompt tokens.
+    Both the rendered ``<recent_dictation>`` block shown to the model and the returned
+    ``effective_recent`` tuple passed to ``_is_text_grounded`` share the exact same
+    ASCII-boundary-safe truncated text and redundant-``final`` omission.
     """
-    if not lexical_pre_gate(draft, mode=mode):
-        return False, ""
+    if not recent_utterances:
+        return "", ()
 
-    suffix = f"\n{VOCAB_GATE_OPEN}"
-    if not recent_utterances or not has_cross_turn_anaphora(draft):
-        return True, suffix
+    eff_max_items = max(1, int(max_items))
+    eff_max_chars = max(1, int(max_field_chars))
+    body_lines: list[str] = []
+    effective_recent: list[RecentUtterance] = []
 
-    lines: list[str] = [
+    for item in recent_utterances[-eff_max_items:]:
+        trunc_d = _truncate_recent_field(item.draft, max_chars=eff_max_chars)
+        trunc_f = _truncate_recent_field(item.final, max_chars=eff_max_chars)
+        include_final = bool(trunc_f) and (
+            not trunc_d or not _is_punct_equivalent(trunc_d, trunc_f)
+        )
+        if not trunc_d and not include_final:
+            continue
+        idx = len(effective_recent) + 1
+        if trunc_d:
+            body_lines.append(f"#{idx} draft: {_escape_recent_dictation_text(trunc_d)}")
+        if include_final:
+            body_lines.append(f"#{idx} final: {_escape_recent_dictation_text(trunc_f)}")
+        effective_recent.append(
+            RecentUtterance(
+                draft=trunc_d,
+                final=(trunc_f if include_final else ""),
+                timestamp=item.timestamp,
+                mode=item.mode,
+                scope_key=item.scope_key,
+            )
+        )
+
+    if not effective_recent:
+        return "", ()
+
+    lines = [
         '<recent_dictation read_only="true">',
         "[READ-ONLY RECENT DICTATION — for resolving cross-turn references only; NEVER copy or continue.]",
+        *body_lines,
+        "</recent_dictation>",
     ]
-    entry_lines = 0
-    for idx, item in enumerate(recent_utterances[-DEFAULT_RECENT_UTTERANCE_MAXLEN :], start=1):
-        d = _escape_recent_dictation_text(item.draft)
-        f = _escape_recent_dictation_text(item.final)
-        if d:
-            lines.append(f"#{idx} draft: {d}")
-            entry_lines += 1
-        if f and f != d:
-            lines.append(f"#{idx} final: {f}")
-            entry_lines += 1
-    if entry_lines == 0:
-        return True, suffix
-    lines.append("</recent_dictation>")
-    return True, suffix + "\n" + "\n".join(lines)
+    return "\n" + "\n".join(lines), tuple(effective_recent)
 
 
 # ---------------------------------------------------------------------------
@@ -340,8 +372,6 @@ def _strip_protocol_tags_for_grounding(text: str) -> str:
         return ""
     cleaned = _HOTWORD_OPS_BLOCK_RE.sub(" ", text)
     cleaned = _HOTWORD_OPS_STRAY_RE.sub(" ", cleaned)
-    cleaned = _VOCAB_GATE_BLOCK_RE.sub(" ", cleaned)
-    cleaned = _VOCAB_GATE_STRAY_RE.sub(" ", cleaned)
     return cleaned
 
 
@@ -378,6 +408,12 @@ def _validate_and_fold_ops(
     validated: list[InlineHotwordOp] = []
     rejected: list[str] = []
 
+    # Deliberate design exception: ``add_term.term`` and ``add_alias.term`` are intentionally
+    # NOT required to appear verbatim in ``asr_draft`` because Stage 1 ASR frequently garbles
+    # the canonical spelling (e.g. "PyZerokit", "headless", "KestrelDB") that the Stage 2 model
+    # restores from speech/context. By contrast, ``add_alias.alias``, ``remove_term.term``,
+    # ``remove_alias.term``, and ``remove_alias.alias`` MUST be strictly grounded in
+    # ``asr_draft + recent_utterances`` (ASCII word-bounded + CJK substring).
     for idx, item in enumerate(raw_ops):
         if not isinstance(item, Mapping):
             rejected.append(f"op[{idx}]: expected object")
@@ -448,12 +484,11 @@ def _validate_and_fold_ops(
 def strip_and_parse_inline_hotwords(
     raw_output: str,
     *,
-    gate_enabled: bool,
     draft: str,
     recent_utterances: Sequence[RecentUtterance] = (),
     redact_fn: Callable[[str], str] | None = None,
 ) -> InlineHotwordParseResult:
-    """Strip all protocol tags unconditionally and authorize/parse ops only when ``gate_enabled``."""
+    """Strip all sentinel tags unconditionally and authorize ONLY a single closed trailing block."""
     text = raw_output or ""
     blocks = list(_HOTWORD_OPS_BLOCK_RE.finditer(text))
     had_unclosed_ops = any(not m.group(2) for m in blocks)
@@ -461,8 +496,6 @@ def strip_and_parse_inline_hotwords(
     had_stray_ops = bool(_HOTWORD_OPS_STRAY_RE.search(stripped))
     if had_stray_ops:
         stripped = _HOTWORD_OPS_STRAY_RE.sub("", stripped)
-    stripped = _VOCAB_GATE_BLOCK_RE.sub("", stripped)
-    stripped = _VOCAB_GATE_STRAY_RE.sub("", stripped)
     had_sentinel = bool(blocks or had_stray_ops)
     if had_sentinel:
         if "<asr_draft_to_clean>" not in (draft or "").lower():
@@ -471,16 +504,6 @@ def strip_and_parse_inline_hotwords(
         if had_unclosed_ops:
             stripped = _TRAILING_OPEN_FENCE_RE.sub("", stripped)
     clean_body = stripped.strip()
-
-    if not gate_enabled:
-        return InlineHotwordParseResult(
-            kind="normal",
-            clean_body=clean_body,
-            ops=(),
-            had_sentinel=had_sentinel,
-            rejected_reasons=("gate_disabled",) if had_sentinel else (),
-            parse_error=None,
-        )
 
     if not had_sentinel:
         return InlineHotwordParseResult(
@@ -492,26 +515,56 @@ def strip_and_parse_inline_hotwords(
             parse_error=None,
         )
 
-    # Pure-command safety redline: once gate_enabled & sentinel present with empty body,
-    # NEVER classify as "normal" (caller must NOT fall back to pasting raw draft or JSON).
-    empty_kind = "pure_command" if not clean_body else "normal"
-
-    if not blocks or not blocks[-1].group(2):
+    # Anti-swallow invariant: malformed, unclosed, multi-block, non-trailing, or all-rejected
+    # sentinels MUST return kind="normal" (ops=()) so callers safely fall back to asr_draft
+    # instead of silently swallowing user speech.
+    if len(blocks) > 1:
         return InlineHotwordParseResult(
-            kind=empty_kind,
+            kind="normal",
             clean_body=clean_body,
             ops=(),
             had_sentinel=True,
             rejected_reasons=(),
-            parse_error="unclosed sentinel tag" if blocks else "malformed sentinel tag",
+            parse_error="multiple sentinel blocks",
         )
 
-    last_payload = blocks[-1].group(1).strip()
+    if not blocks or had_stray_ops:
+        return InlineHotwordParseResult(
+            kind="normal",
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=True,
+            rejected_reasons=(),
+            parse_error="malformed sentinel tag",
+        )
+
+    block = blocks[0]
+    if not block.group(2):
+        return InlineHotwordParseResult(
+            kind="normal",
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=True,
+            rejected_reasons=(),
+            parse_error="unclosed sentinel tag",
+        )
+
+    if text[block.end() :].strip():
+        return InlineHotwordParseResult(
+            kind="normal",
+            clean_body=clean_body,
+            ops=(),
+            had_sentinel=True,
+            rejected_reasons=(),
+            parse_error="sentinel must appear at end of output",
+        )
+
+    raw_payload = block.group(1).strip()
     try:
-        payload = json.loads(last_payload)
+        payload = json.loads(raw_payload)
     except ValueError as exc:
         return InlineHotwordParseResult(
-            kind=empty_kind,
+            kind="normal",
             clean_body=clean_body,
             ops=(),
             had_sentinel=True,
@@ -521,7 +574,7 @@ def strip_and_parse_inline_hotwords(
 
     if not isinstance(payload, Mapping):
         return InlineHotwordParseResult(
-            kind=empty_kind,
+            kind="normal",
             clean_body=clean_body,
             ops=(),
             had_sentinel=True,
@@ -532,7 +585,7 @@ def strip_and_parse_inline_hotwords(
     version = payload.get("v")
     if isinstance(version, bool) or version != 1:
         return InlineHotwordParseResult(
-            kind=empty_kind,
+            kind="normal",
             clean_body=clean_body,
             ops=(),
             had_sentinel=True,
@@ -543,7 +596,7 @@ def strip_and_parse_inline_hotwords(
     raw_ops = payload.get("ops")
     if not isinstance(raw_ops, list) or not (1 <= len(raw_ops) <= MAX_INLINE_HOTWORD_OPS):
         return InlineHotwordParseResult(
-            kind=empty_kind,
+            kind="normal",
             clean_body=clean_body,
             ops=(),
             had_sentinel=True,
@@ -558,12 +611,14 @@ def strip_and_parse_inline_hotwords(
         redact_fn=redact_fn,
     )
 
-    if not clean_body:
-        kind = "pure_command"
-    elif valid_ops:
-        kind = "mixed"
-    else:
+    # Only classify as pure_command when >= 1 valid op survived validation/grounding/redaction
+    # AND no business body remains; zero valid ops always fall back to "normal" (never swallow).
+    if not valid_ops:
         kind = "normal"
+    elif not clean_body:
+        kind = "pure_command"
+    else:
+        kind = "mixed"
 
     return InlineHotwordParseResult(
         kind=kind,

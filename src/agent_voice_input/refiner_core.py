@@ -54,7 +54,6 @@ from .http_transport import (
     urllib_http_transport,
 )
 from .inline_hotwords import (
-    DEFAULT_RECENT_UTTERANCE_MAXLEN,
     InlineHotwordParseResult,
     RecentUtterance,
     build_inline_hotwords_turn_suffix,
@@ -410,25 +409,13 @@ def resolve_refiner_prompt(
 
 def _prepare_inline_hotwords_turn(
     cfg: Config,
-    clean_draft: str,
     *,
-    mode: str,
     recent_utterances: Sequence[RecentUtterance] = (),
-) -> tuple[bool, str, tuple[RecentUtterance, ...]]:
-    """Return ``(gate_enabled, turn_suffix, injected_recent_utterances)`` for Stage 2 text refinement turns."""
+) -> tuple[str, tuple[RecentUtterance, ...]]:
+    """Return ``(turn_suffix, injected_recent_utterances)`` for Stage 2 text refinement turns."""
     if not cfg.hotwords.inline_commands:
-        return False, "", ()
-    gate_enabled, suffix = build_inline_hotwords_turn_suffix(
-        draft=clean_draft,
-        mode=mode,
-        recent_utterances=recent_utterances,
-    )
-    injected_recent = (
-        tuple(recent_utterances[-DEFAULT_RECENT_UTTERANCE_MAXLEN :])
-        if (gate_enabled and "<recent_dictation" in suffix)
-        else ()
-    )
-    return gate_enabled, suffix, injected_recent
+        return "", ()
+    return build_inline_hotwords_turn_suffix(recent_utterances=recent_utterances)
 
 
 def _compose_codex_instructions(sys_prompt: str) -> str:
@@ -854,8 +841,8 @@ def _run_refiner_retry_loop(
     thought_stats_fn: Callable[[], tuple[int, int]] | None = None,
     has_vocabulary_hints: bool = False,
     has_personal_history: bool = False,
-    inline_hotwords_gate_enabled: bool = False,
     inline_hotwords_recent_utterances: Sequence[RecentUtterance] = (),
+    inline_hotwords_recent_fn: Callable[[], Sequence[RecentUtterance]] | None = None,
 ) -> RefinerResult:
     deadline = t0 + tsec
     max_retries = max(0, int(cfg.refiner.max_retries))
@@ -957,24 +944,23 @@ def _run_refiner_retry_loop(
                     )
                     inline_res = None
                 else:
+                    eff_recent = (
+                        inline_hotwords_recent_fn()
+                        if inline_hotwords_recent_fn is not None
+                        else inline_hotwords_recent_utterances
+                    )
                     parse_res = strip_and_parse_inline_hotwords(
                         out_txt,
-                        gate_enabled=inline_hotwords_gate_enabled,
                         draft=clean_draft,
-                        recent_utterances=inline_hotwords_recent_utterances,
+                        recent_utterances=eff_recent,
                         redact_fn=lambda s: redact_secrets(s, env, cfg=cfg, extra_secrets=secrets),
                     )
-                    if inline_hotwords_gate_enabled and parse_res.had_sentinel:
+                    if parse_res.ops:
                         if parse_res.kind == "pure_command":
                             cleaned_out, draft_backfilled, inline_res = "", False, parse_res
                         elif _is_pure_protocol_block_echo(parse_res.clean_body, clean_draft):
-                            cleaned_out, draft_backfilled = "", False
-                            inline_res = replace(
-                                parse_res,
-                                kind="pure_command",
-                                clean_body="",
-                                ops=(),
-                                parse_error="protocol_echo",
+                            raise _RefinerAttemptError(
+                                "refiner echoed protocol block", retry_kind="never"
                             )
                         else:
                             cleaned_body, body_empty = _clean_model_out(
@@ -1180,7 +1166,6 @@ class _HttpTransportRefiner(BaseRefiner):
         used_prior_session: bool = False,
         has_vocabulary_hints: bool = False,
         has_personal_history: bool = False,
-        inline_hotwords_gate_enabled: bool = False,
         inline_hotwords_recent_utterances: Sequence[RecentUtterance] = (),
     ) -> RefinerResult:
         if is_forbidden_chatgpt_backend_api_url(url):
@@ -1240,7 +1225,6 @@ class _HttpTransportRefiner(BaseRefiner):
             cancel_token=cancel_token,
             has_vocabulary_hints=has_vocabulary_hints,
             has_personal_history=has_personal_history,
-            inline_hotwords_gate_enabled=inline_hotwords_gate_enabled,
             inline_hotwords_recent_utterances=inline_hotwords_recent_utterances,
         )
 

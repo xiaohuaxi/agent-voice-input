@@ -1367,10 +1367,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
             return _fallback_result(clean_draft, self.provider_name, model, t0, self.clock_fn, _cancel_kind())
 
         inline_enabled = bool(self.cfg.hotwords.inline_commands)
-        gate_enabled, inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
+        inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
             self.cfg,
-            clean_draft,
-            mode=mode,
             recent_utterances=recent_utterances,
         )
         context_blocks, final_block = build_refiner_request_blocks(
@@ -1571,7 +1569,6 @@ class OpenAIResponsesRefiner(BaseRefiner):
             cancel_token=cancel_token,
             has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
             has_personal_history=has_personal,
-            inline_hotwords_gate_enabled=gate_enabled,
             inline_hotwords_recent_utterances=grounding_recent,
         )
 

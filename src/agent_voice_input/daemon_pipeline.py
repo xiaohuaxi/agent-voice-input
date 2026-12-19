@@ -90,7 +90,6 @@ from .inline_hotwords import (
     SECRET_REJECTED_TOAST,
     _contains_secret,
     apply_inline_hotword_ops,
-    lexical_pre_gate,
 )
 from .llm_common import AsrResult
 from .platform_common import (
@@ -2567,7 +2566,6 @@ def _execute_stage2_refine(
         and inline_commands_enabled
         and recent_utterances is not None
         and st.asr_res.text
-        and lexical_pre_gate(st.asr_res.text, mode=st.eff_mode)
     ):
         scope_key = _resolve_recent_utterance_scope_key(st, history_gen=recent_utterances_gen)
         if scope_key:
@@ -2920,6 +2918,7 @@ def run_pipeline_once(
                 and cfg.hotwords.inline_commands
                 and not dry_run
                 and not delivery_failed
+                and (st.eff_mode != "general" or (paste_out is not None and bool(paste_out.pasted)))
                 and st.asr_missed_chunks == 0
                 and audio_source not in ("selftest_wav", "probe_route")
                 and ref_res is not None
@@ -3747,6 +3746,7 @@ def finalize_commit_slot_outcome(
         and inline_commands_enabled
         and not task.no_paste
         and not delivery_failed
+        and (st.eff_mode != "general" or (paste_out is not None and bool(paste_out.pasted)))
         and st.asr_missed_chunks == 0
         and task.audio_source not in ("selftest_wav", "probe_route")
         and ref_res is not None

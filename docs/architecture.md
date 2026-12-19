@@ -109,7 +109,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `hotwords.py` | Personal hotwords & suppress-table model, parser, stat-validated loader cache. |
 | `hotwords_budget.py` | Provider Stage 1/2 item/char quota projection and prompt hint formatting. |
 | `hotwords_edit.py` | Directory-locked atomic editor and CAS replacement for hotword/suppress files. |
-| `inline_hotwords.py` | Deterministic core for voice-managed personal hotwords (lexical pre-gate, TTL recent-utterance ring buffer, strict protocol/grounding validation, bounded-lock CAS updates). |
+| `inline_hotwords.py` | Deterministic core for multilingual AI-native voice-managed personal hotwords (TTL recent-utterance ring buffer with boundary-safe truncation, strict single-trailing-sentinel & grounding validation, anti-swallow fallback, bounded-lock CAS updates). |
 | `config.py`, `config_toml.py` | `config.toml` loader (vendored `py_zerokit.toml` / `tomli`), `CREDENTIAL_ENV_ORDER`, `redact_secrets`. |
 | `_entry.py`, `__init__.py` | Pre-import Python 3.10+ guard, POSIX-only fast `control.sock` IPC (`toggle`/`cancel`; Windows falls back to standard CLI), timeout constants. |
 | `cli.py`, `cli_common.py` | Top-level CLI parser/dispatch and shared formatting/path/credential helpers. |
