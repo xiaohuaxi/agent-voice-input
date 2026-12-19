@@ -43,13 +43,15 @@ from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
     PipelineResult,
     classify_capture_error,
-    plan_commit_hud_calls,
 )
 from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
 from agent_voice_input.hud import (  # noqa: E402
+    MainHudState,
     _classify_upstream_error,
+    derive_main_hud,
     format_asr_error_hud_text,
     format_refiner_fallback_hud_text,
+    plan_main_hud_transition,
 )
 from agent_voice_input.platform_common import (  # noqa: E402
     ForegroundWindow,
@@ -745,25 +747,24 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
                 self.assertNotIn("secret", rendered)
                 self.assertNotIn("sk-leak", rendered)
 
-    def test_plan_commit_hud_calls_and_daemon_exits_forward_custom_error_text(self) -> None:
-        # 1. plan_commit_hud_calls forwards custom text for error/error_retry across all 3 branches
+    def test_plan_main_hud_transition_and_daemon_exits_forward_custom_error_text(self) -> None:
+        # 1. plan_main_hud_transition forwards custom text for error/error_retry across all 3 branches
         for hud_st in ("error", "error_retry"):
             for rec_a, next_s in ((True, ""), (False, "recognizing"), (False, "")):
-                calls, _ = plan_commit_hud_calls(
-                    silent_hud=False,
+                desired = derive_main_hud(
+                    capture_phase=("live" if rec_a else "idle"),
+                    capture_silent=False,
+                    visible_bg_stage=next_s,
+                    visible_bg_count=0,
+                )
+                calls, _ = plan_main_hud_transition(
+                    MainHudState(state="recognizing", bg_count=0),
+                    desired,
                     rec_active=rec_a,
-                    recording_active=rec_a,
-                    stopping_capture=False,
-                    cur_silent_hud=False,
-                    main_hud_state="recognizing",
-                    main_hud_visible=True,
-                    main_hud_bg_count=0,
-                    next_vis_stage=next_s,
-                    vis_inflight=0,
-                    hud_st=hud_st,
-                    copied_hud_text="✕ 语音鉴权失败，已存录音可重试",
-                    hud_dur_ms=0,
-                    beep_k="error",
+                    event_state=hud_st,
+                    event_text="✕ 语音鉴权失败，已存录音可重试",
+                    event_duration_ms=0,
+                    event_silent=False,
                 )
                 matched = [c for c in calls if c[0] == hud_st]
                 self.assertEqual(len(matched), 1)

@@ -1023,6 +1023,7 @@ class WinShimPlatformBase(JsonlShimMixin):
         drain: bool = True,
         _discard: bool = False,
         _expected_gen: int | None = None,
+        _deadline: float | None = None,
     ) -> tuple[bytes, str]:
         with self._winmm_state_lock:
             if _expected_gen is not None and self._winmm_gen != _expected_gen:
@@ -1056,15 +1057,14 @@ class WinShimPlatformBase(JsonlShimMixin):
             try:
                 # Single generous wait on the serial JSONL pipe: avoids queuing a duplicate 25MB
                 # rec_stop that would block the immediately following rec_start.
-                res = (
-                    self._shim_rpc(
-                        stop_req,
-                        timeout_sec=self._rec_stop_timeout_sec,
-                        allow_retry=False,
-                        target_writer=rec_writer,
-                    )
-                    or {}
-                )
+                rpc_kw: dict[str, Any] = {
+                    "timeout_sec": self._rec_stop_timeout_sec,
+                    "allow_retry": False,
+                    "target_writer": rec_writer,
+                }
+                if _deadline is not None:
+                    rpc_kw["deadline"] = _deadline
+                res = self._shim_rpc(stop_req, **rpc_kw) or {}
                 b64 = str(res.get("wav_b64") or "")
                 wav = base64.b64decode(b64) if b64 else b""
                 if not _discard and stop_gen > 0 and (wav or res.get("rec_gen") == stop_gen or res.get("rec_error")):
@@ -1099,7 +1099,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                     )
         return self._stop_fallback_capture(drain_sec=drain_sec, next_gen=next_gen)
 
-    def cancel_recording(self) -> None:
+    def cancel_recording(self, *, deadline: float | None = None) -> None:
         self._stop_level_streamer()
         with self._winmm_state_lock:
             is_winmm = self._rec_mode == "winmm" or self._winmm_rpc_dispatched
@@ -1111,7 +1111,14 @@ class WinShimPlatformBase(JsonlShimMixin):
                 else None
             )
         try:
-            self.stop_recording(drain=False, _discard=True, _expected_gen=expected_gen)
+            stop_kw: dict[str, Any] = {
+                "drain": False,
+                "_discard": True,
+                "_expected_gen": expected_gen,
+            }
+            if deadline is not None:
+                stop_kw["_deadline"] = deadline
+            self.stop_recording(**stop_kw)
         except _ShimWriteTimeout as wto:
             if wto.write_status != "not_sent":
                 return

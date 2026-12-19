@@ -3239,6 +3239,105 @@ class AudioProcTests(unittest.TestCase):
                 "not_logged_in",
             )
 
+    def test_audio_prune_and_list_skip_reparse_junction_dirs_and_entries(self) -> None:
+        from agent_voice_input import _os_compat
+        from agent_voice_input.audio_proc import (
+            list_failed_audios,
+            list_saved_recordings,
+            prune_failed_audio_dir,
+            prune_saved_recordings_dir,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt = root / "rt"
+            fdir = rt / "failed"
+            rdir = root / "audio"
+            fdir.mkdir(parents=True)
+            rdir.mkdir(parents=True)
+
+            old_wav = fdir / "20260101-000000_2s_err.wav"
+            old_wav.write_bytes(b"RIFFdata")
+            os.utime(old_wav, (1000.0, 1000.0))
+
+            old_mp3 = rdir / "20260101-000000-abcd.mp3"
+            old_mp3.write_bytes(b"ID3data")
+            os.utime(old_mp3, (1000.0, 1000.0))
+            new_mp3 = rdir / "20260101-000001-abce.mp3"
+            new_mp3.write_bytes(b"ID3data2")
+            os.utime(new_mp3, (2000.0, 2000.0))
+
+            # 1. Simulate Windows NTFS directory junction via is_reparse_link -> must neither list nor delete
+            fdir_ino = os.lstat(fdir).st_ino
+            rdir_ino = os.lstat(rdir).st_ino
+            with mock.patch.object(
+                _os_compat,
+                "is_reparse_link",
+                side_effect=lambda st: st.st_ino in (fdir_ino, rdir_ino),
+            ):
+                self.assertEqual(list_failed_audios(rt, now_ts=100_000.0), [])
+                prune_failed_audio_dir(fdir, now_ts=100_000.0, max_files=0, max_age_sec=1.0)
+                self.assertTrue(old_wav.exists(), "junction failed/ target files must never be deleted")
+
+                self.assertEqual(list_saved_recordings(rdir), [])
+                prune_saved_recordings_dir(rdir, max_count=1, now_ts=100_000.0)
+                self.assertTrue(old_mp3.exists(), "junction audio/ target files must never be deleted")
+
+            # 2. Simulate reparse-link entry inside real directory -> skipped while normal siblings work
+            old_wav_ino = os.lstat(old_wav).st_ino
+            old_mp3_ino = os.lstat(old_mp3).st_ino
+            subdir_wav = fdir / "fake_dir.wav"
+            subdir_wav.mkdir()
+            with mock.patch.object(
+                _os_compat,
+                "is_reparse_link",
+                side_effect=lambda st: st.st_ino in (old_wav_ino, old_mp3_ino),
+            ):
+                self.assertEqual(list_failed_audios(rt, now_ts=1001.0), [])
+                prune_failed_audio_dir(fdir, now_ts=100_000.0, max_files=0, max_age_sec=1.0)
+                self.assertTrue(old_wav.exists(), "reparse-link entry must not be unlinked")
+                self.assertTrue(subdir_wav.is_dir(), "directory named *.wav must not be touched")
+
+                self.assertEqual(list_saved_recordings(rdir), [new_mp3])
+                prune_saved_recordings_dir(rdir, max_count=1, now_ts=100_000.0)
+                self.assertTrue(old_mp3.exists())
+                self.assertTrue(new_mp3.exists())
+
+            # 3. Normal real directory still prunes expired WAV and excess archived recordings
+            prune_failed_audio_dir(fdir, now_ts=100_000.0, max_files=10, max_age_sec=3600.0)
+            self.assertFalse(old_wav.exists())
+            prune_saved_recordings_dir(rdir, max_count=1, now_ts=100_000.0)
+            self.assertFalse(old_mp3.exists())
+            self.assertTrue(new_mp3.exists())
+
+    def test_redact_secrets_handles_cjk_adjacent_tokens_and_github_pats(self) -> None:
+        syn_sk = "sk-" + "abcDEF123456"
+        syn_gsk = "gsk_" + "1234567890abcdef"
+        syn_aiza = "AIza" + "SyDaGmWKa4JsXZ1234"
+        syn_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcd1234"
+        syn_ghp = "ghp_" + "1234567890abcdef1234"
+        syn_gh_pat = "github_pat_" + "1234567890abcdefghij1234"
+
+        for sample, tok in (
+            (f"把{syn_sk}加进词库", syn_sk),
+            (f"词条{syn_gsk}结尾", syn_gsk),
+            (f"测试{syn_aiza}前缀", syn_aiza),
+            (f"令牌{syn_jwt}结束", syn_jwt),
+            (f"我的{syn_ghp}凭证", syn_ghp),
+            (f"新{syn_gh_pat}令牌", syn_gh_pat),
+            (f"请求头Bearer {syn_jwt}完了", syn_jwt),
+        ):
+            out = redact_secrets(sample, {})
+            self.assertNotIn(tok, out, f"failed to redact {sample!r}")
+            self.assertIn("[REDACTED]", out, f"missing [REDACTED] in {out!r}")
+
+        # Must NOT false-positive on normal English compound words
+        for safe in (
+            "please ask-something about task-manager and disk-usage",
+            "the cupbearer carried water",
+        ):
+            self.assertEqual(redact_secrets(safe, {}), safe)
+
 
 if __name__ == "__main__":
     unittest.main()

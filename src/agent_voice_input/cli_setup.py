@@ -598,11 +598,12 @@ def _cmd_hotkey(
 
     src_env = dict(os.environ if env is None else env)
     act = (action or "").strip().lower()
-    if sys.platform == "darwin" or (sys.platform == "linux" and is_wsl(src_env)) or sys.platform != "linux":
+    if sys.platform != "linux" or is_wsl(src_env):
         plat_tag = "darwin" if sys.platform == "darwin" else ("wsl2" if sys.platform == "linux" else sys.platform)
         msg = (
             f"'hotkey {act}' manages native Linux desktop shortcuts (GNOME gsettings / KDE Plasma kglobalaccel). "
-            "On macOS and Windows/WSL2, configure [hotkey].key in ~/.agent-voice-input/config.toml "
+            "On macOS, Windows, and WSL2, configure [hotkey].key in config.toml "
+            "(~/.agent-voice-input/config.toml on macOS/WSL2 or %LOCALAPPDATA%\\agent-voice-input\\config.toml on Windows) "
             "and test with 'agent-voice-input key-test'."
         )
         if as_json:

@@ -1590,7 +1590,8 @@ class LinuxPlatform:
             self.last_audio_error = "" if wav else rec.diagnostic_summary()
         return wav, "pulse"
 
-    def cancel_recording(self) -> None:
+    def cancel_recording(self, *, deadline: float | None = None) -> None:
+        _ = deadline
         with self._rec_state_lock:
             self._rec_gen += 1
             rec = self._active_rec
@@ -2617,13 +2618,19 @@ class LinuxPlatform:
                     return PasteOutcome(
                         False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
                     )
+                needs_second_write = (
+                    fallback_clipboard_text is not None and fallback_clipboard_text != text
+                )
                 cur_clip = _read_current_x11_text()
-                if cur_clip is not None and cur_clip != text_bytes:
+                if (cur_clip is not None and cur_clip != text_bytes) or (
+                    needs_second_write and cur_clip is None
+                ):
                     return PasteOutcome(
                         False, False, "clipboard_changed", orig_proc, used_clipboard_paste=False
                     )
                 clip_ok = True
-                if fallback_clipboard_text is not None and fallback_clipboard_text != text:
+                if needs_second_write:
+                    assert fallback_clipboard_text is not None
                     clip_ok = self._write_x11_clipboard_bytes(
                         fallback_clipboard_text.encode("utf-8"),
                         target="UTF8_STRING",

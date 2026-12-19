@@ -409,12 +409,9 @@ def _format_cli_config_flag(
 
 def _format_auth_login_cmd(profile: str | None = None) -> str:
     """Format ``agent-voice-input auth login`` preserving a non-default ``--profile``."""
-    prof = (profile or "").strip()
-    if not prof or prof == "default":
-        return "agent-voice-input auth login"
-    if prof.startswith("-"):
-        return f"agent-voice-input auth login --profile={shlex.quote(prof)}"
-    return f"agent-voice-input auth login --profile {shlex.quote(prof)}"
+    from .config import format_auth_login_cmd
+
+    return format_auth_login_cmd(profile)
 
 
 def _recover_utf8_surrogates(token: str) -> str:

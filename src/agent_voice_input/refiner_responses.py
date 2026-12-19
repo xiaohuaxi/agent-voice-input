@@ -19,13 +19,13 @@ import urllib.request
 import uuid
 
 from .cancel import CancelToken, OperationCancelled
-from .cli_common import _format_auth_login_cmd
 from .config import (
     Config,
     ConfigError,
     OPENAI_DEFAULT_BASE_URL,
     ProviderCredentials,
     REFINER_PROVIDER_ALIASES,
+    format_auth_login_cmd as _format_auth_login_cmd,
     redact_secrets,
     resolve_credentials,
     resolve_deepseek_endpoint_url,

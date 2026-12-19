@@ -5607,6 +5607,150 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 gate_file.write_text("go", encoding="utf-8")
                 wplat.close()
 
+    def test_daemon_stop_not_sent_timeout_cancels_live_windows_capture_and_never_kills_next_gen(
+        self,
+    ) -> None:
+        """Daemon stop_recording() hitting _ShimWriteTimeout(not_sent) MUST run bounded cancel_recording()
+        to stop the still-live native capture before returning idle, without cancelling on partial/sent."""
+        from agent_voice_input.asr_base import BaseAsrProvider
+        from agent_voice_input.config import AudioConfig, Config, HotkeyConfig
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.llm_common import AsrResult
+        from agent_voice_input.platform_common import ForegroundWindow, _ShimWriteTimeout
+        from agent_voice_input.platform_wsl import WslPlatform
+        from agent_voice_input.refiner_core import NoopRefiner
+
+        class _NoopAsr:
+            provider_name = "noop"
+            model = "noop"
+
+            def transcribe(self, wav_bytes: bytes, context: Any = None, **kwargs: Any) -> AsrResult:
+                del wav_bytes, context, kwargs
+                return AsrResult(text="unused", provider="noop", model="noop", latency_ms=1)
+
+        mock_shim_src = (
+            "import json, sys\n"
+            "log_path = sys.argv[1]\n"
+            "print(json.dumps({'event': 'ready', 'ok': True, 'caps': ['wasapi_v2']}), flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    msg = json.loads(line)\n"
+            "    with open(log_path, 'a', encoding='utf-8') as f:\n"
+            "        f.write(json.dumps(msg) + '\\n')\n"
+            "    cmd = msg.get('cmd')\n"
+            "    sid = msg.get('seq_id', 0)\n"
+            "    if cmd == 'quit':\n"
+            "        break\n"
+            "    if cmd == 'rec_start':\n"
+            "        print(json.dumps({'reply': True, 'seq_id': sid, 'ok': True}), flush=True)\n"
+            "    elif cmd == 'rec_stop':\n"
+            "        print(json.dumps({'reply': True, 'seq_id': sid, 'ok': True, 'rec_gen': msg.get('rec_gen', 0), 'wav_b64': ''}), flush=True)\n"
+            "    elif sid:\n"
+            "        print(json.dumps({'reply': True, 'seq_id': sid, 'ok': True}), flush=True)\n"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            cmd_log = Path(td) / "cmds.jsonl"
+            wplat = WslPlatform(
+                Config(audio=AudioConfig(wsl_source="wasapi", tail_drain_sec=0.0)),
+                env={"HOME": td},
+                shim_cmd_factory=lambda: [sys.executable, "-u", "-c", mock_shim_src, str(cmd_log)],
+            )
+            cancel_deadlines: list[float | None] = []
+            orig_cancel = wplat.cancel_recording
+            orig_stop = wplat.stop_recording
+
+            def _tracking_cancel(*, deadline: float | None = None) -> None:
+                cancel_deadlines.append(deadline)
+                orig_cancel(deadline=deadline)
+
+            daemon = VoiceInputDaemon(
+                Config(
+                    audio=AudioConfig(wsl_source="wasapi", tail_drain_sec=0.0),
+                    hotkey=HotkeyConfig(debounce_ms=0),
+                ),
+                env={"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)},
+                runtime_dir=rt,
+                platform=wplat,
+                asr_provider=_NoopAsr(),
+                refiner=NoopRefiner(),
+            )
+            try:
+                wplat.start_event_listener(lambda _e: None)
+                with (
+                    mock.patch.object(wplat, "get_foreground_window", return_value=ForegroundWindow(hwnd=1, process="Code", title="t")),
+                    mock.patch.object(wplat, "cancel_recording", side_effect=_tracking_cancel),
+                ):
+                    start_res = daemon.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(start_res.get("ok"), start_res)
+                    with wplat._winmm_state_lock:
+                        orig_gen = wplat._winmm_gen
+                        self.assertEqual(wplat._rec_mode, "winmm")
+
+                    # Case 1: stop_recording() hits not_sent timeout -> daemon runs bounded cancel_recording()
+                    # which sends rec_stop(discard=True, rec_gen=orig_gen) and clears live winmm session.
+                    failed_once = [False]
+
+                    def _fail_not_sent_once(*args: Any, **kwargs: Any) -> tuple[bytes, str]:
+                        if not failed_once[0]:
+                            failed_once[0] = True
+                            wplat._rec_stop_timeout_sec = 0.0
+                            try:
+                                return orig_stop(*args, **kwargs)
+                            finally:
+                                wplat._rec_stop_timeout_sec = 5.0
+                        return orig_stop(*args, **kwargs)
+
+                    with mock.patch.object(wplat, "stop_recording", side_effect=_fail_not_sent_once):
+                        stop_res = daemon.handle_trigger("ptt_stop", silent_hud=True)
+                    self.assertFalse(stop_res.get("ok"), stop_res)
+                    self.assertEqual(stop_res.get("state"), "idle")
+                    self.assertEqual(len(cancel_deadlines), 1)
+                    self.assertIsNotNone(cancel_deadlines[0])
+                    with wplat._winmm_state_lock:
+                        self.assertEqual(wplat._rec_mode, "")
+                        self.assertIsNone(wplat._rec_writer)
+
+                    dl = time.monotonic() + 2.0
+                    stop_cmds: list[dict[str, Any]] = []
+                    while time.monotonic() < dl:
+                        rows = [
+                            json.loads(ln)
+                            for ln in cmd_log.read_text(encoding="utf-8").splitlines()
+                            if ln.strip()
+                        ]
+                        stop_cmds = [r for r in rows if r.get("cmd") == "rec_stop"]
+                        if stop_cmds:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(len(stop_cmds), 1)
+                    self.assertEqual(stop_cmds[0].get("rec_gen"), orig_gen)
+                    self.assertIs(stop_cmds[0].get("discard"), True)
+
+                    # Case 2: Subsequent recording starts cleanly on a new generation and is unaffected.
+                    start2 = daemon.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(start2.get("ok"), start2)
+                    with wplat._winmm_state_lock:
+                        self.assertGreater(wplat._winmm_gen, orig_gen)
+                        self.assertEqual(wplat._rec_mode, "winmm")
+
+                    # Case 3: partial write timeout MUST NOT invoke cancel_recording() again.
+                    cancel_deadlines.clear()
+                    with mock.patch.object(
+                        wplat,
+                        "stop_recording",
+                        side_effect=_ShimWriteTimeout("partial", write_status="partial"),
+                    ):
+                        stop2 = daemon.handle_trigger("ptt_stop", silent_hud=True)
+                    self.assertFalse(stop2.get("ok"), stop2)
+                    self.assertEqual(cancel_deadlines, [])
+            finally:
+                daemon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

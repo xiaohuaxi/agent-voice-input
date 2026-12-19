@@ -77,11 +77,8 @@ from .hotwords_budget import (
     recall_stage2_overflow_vocabulary_hints,
 )
 from .hud import (
-    MainHudState,
-    derive_main_hud,
     format_asr_error_hud_text,
     is_toast_hud_state,
-    plan_main_hud_transition,
     resolve_ui_language,
 )
 from .inline_hotwords import (
@@ -151,6 +148,7 @@ _TRANSCRIPT_SESSION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9
 _TRANSCRIPT_REMOTE_SESSION_ID_RE: re.Pattern[str] = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+_REMOTE_WORKSPACE_SESSION_ID_RE: re.Pattern[str] = re.compile(r"^cwd-[0-9a-f]{12}$")
 _SUSPICIOUS_SESSION_SECRET_RE: re.Pattern[str] = re.compile(
     r"(?:^|[._-])(?:sk[-_]|pk_|rk_|gsk_|gh[pousr]_|github_pat_|glpat-|xox[bpar]-|"
     r"aiza|akia|asia|bearer|eyj[a-z0-9_-]{5,}\.|hf_|npm_|pypi-|ya29\.)",
@@ -255,6 +253,48 @@ def _derive_delivery_status(res: PipelineResult, *, dry_run: bool) -> str:
     return "undelivered_recoverable" if res.saved_audio else "undelivered_unrecoverable"
 
 
+def _sanitize_diag_session_key(
+    session: SessionSnapshot | None,
+    *,
+    redact_fn: Callable[[str], str],
+) -> str:
+    """Return a privacy-safe ``session_key`` for ``status`` / ``diag.jsonl`` telemetry.
+
+    Remote probe session IDs cross a trust boundary: allow only strict UUIDs or
+    ``cwd-<12hex>`` workspace pseudo-IDs verbatim, and hash any non-standard or
+    secret-like session ID to an irreversible ``sha256-<12hex>`` digest while
+    leaving internal tracker/refiner cache keys untouched.
+    """
+    if session is None:
+        return ""
+    raw_key = str(getattr(session, "session_key", "") or "")
+    m = getattr(session, "match", None)
+    if m is None:
+        return redact_fn(raw_key)
+    origin = str(getattr(m, "origin", "") or "").strip().lower()
+    host_name = str(getattr(m, "host_name", "") or "").strip()
+    cli = str(getattr(m, "cli", "") or "").strip()
+    sid = str(getattr(m, "session_id", "") or "").strip()
+    is_remote = origin == "remote" or bool(host_name) or raw_key.startswith("remote:")
+    if is_remote:
+        safe_host = redact_fn(host_name)
+        safe_cli = redact_fn(cli)
+        if not sid:
+            return f"remote:{safe_host}:{safe_cli}:"
+        if (
+            (_TRANSCRIPT_REMOTE_SESSION_ID_RE.match(sid) or _REMOTE_WORKSPACE_SESSION_ID_RE.match(sid))
+            and not _SUSPICIOUS_SESSION_SECRET_RE.search(sid)
+            and redact_fn(sid) == sid
+        ):
+            return f"remote:{safe_host}:{safe_cli}:{sid}"
+        digest = hashlib.sha256(sid.encode("utf-8", errors="replace")).hexdigest()[:12]
+        return f"remote:{safe_host}:{safe_cli}:sha256-{digest}"
+    if sid and (_SUSPICIOUS_SESSION_SECRET_RE.search(sid) or redact_fn(raw_key) != raw_key):
+        digest = hashlib.sha256(sid.encode("utf-8", errors="replace")).hexdigest()[:12]
+        return f"{redact_fn(cli)}:sha256-{digest}"
+    return redact_fn(raw_key)
+
+
 def build_pipeline_summary(
     seq_id: int,
     res: PipelineResult,
@@ -287,7 +327,7 @@ def build_pipeline_summary(
         "audio_source": res.audio_source,
         "mode": res.mode,
         "switched_fallback": res.switched_fallback,
-        "session_key": res.session.session_key if res.session else "",
+        "session_key": _sanitize_diag_session_key(res.session, redact_fn=clean_str),
         "matched_by": _sanitize_matched_by(res.session),
         "asr_provider": res.asr.provider if res.asr else "",
         "asr_model": res.asr.model if res.asr else "",
@@ -2440,11 +2480,7 @@ def _build_refine_kwargs(
         refine_kw["general_history_eviction_epoch"] = general_history_eviction_epoch
     if recent_utterances:
         refine_kw["recent_utterances"] = tuple(recent_utterances)
-    if (
-        general_eligible
-        and (general_history_enabled or bool(general_history_chunks))
-        and supports_oauth_account_pin
-    ):
+    if supports_oauth_account_pin:
         if oauth_pinned_profile:
             refine_kw["pinned_profile"] = oauth_pinned_profile
         if oauth_expected_account_sub:
@@ -2704,6 +2740,8 @@ def run_pipeline_once(
             will_refine = _will_run_stage2_refiner(cfg, eff_refiner, st.asr_res)
             if will_refine and on_stage is not None:
                 on_stage("refining")
+            is_probe_or_selftest = audio_source in ("selftest_wav", "probe_route")
+            inline_hw_dry_run = bool(dry_run or is_probe_or_selftest)
             ref_res = _execute_stage2_refine(
                 st,
                 refiner=eff_refiner,
@@ -2713,7 +2751,7 @@ def run_pipeline_once(
                 cancel_reason_fn=_cancel_reason,
                 isolate_refiner_session=isolate_refiner_session,
                 will_run_stage2=will_refine,
-                recent_utterances=recent_utterances,
+                recent_utterances=(None if inline_hw_dry_run else recent_utterances),
                 inline_commands_enabled=bool(cfg.hotwords.inline_commands),
             )
             eff_redact_str = lambda s: redact_secrets(
@@ -2747,7 +2785,7 @@ def run_pipeline_once(
                 apply_res = _apply_inline_hotwords_outcome(
                     inline_hw,
                     env=eff_env,
-                    dry_run=dry_run,
+                    dry_run=inline_hw_dry_run,
                     draft=st.asr_res.text,
                     redact_fn=eff_redact_str,
                 )
@@ -2820,7 +2858,7 @@ def run_pipeline_once(
                 _apply_inline_hotwords_outcome(
                     inline_hw,
                     env=eff_env,
-                    dry_run=dry_run,
+                    dry_run=inline_hw_dry_run,
                     draft=st.asr_res.text,
                     redact_fn=eff_redact_str,
                 )
@@ -3563,7 +3601,7 @@ def finalize_commit_slot_outcome(
         apply_res = _apply_inline_hotwords_outcome(
             inline_hw,
             env=env,
-            dry_run=bool(task.no_paste),
+            dry_run=bool(task.no_paste or task.audio_source in ("selftest_wav", "probe_route")),
             draft=st.asr_res.text,
             redact_fn=eff_redact_text,
         )
@@ -3629,7 +3667,7 @@ def finalize_commit_slot_outcome(
         _apply_inline_hotwords_outcome(
             inline_hw,
             env=env,
-            dry_run=bool(task.no_paste),
+            dry_run=bool(task.no_paste or task.audio_source in ("selftest_wav", "probe_route")),
             draft=st.asr_res.text,
             redact_fn=eff_redact_text,
         )
@@ -3814,50 +3852,3 @@ def run_selftest_wav_request(
             deadline_timer.cancel()
         if cancel_token is not None and parent_hook_id:
             cancel_token.unregister_abort(parent_hook_id)
-
-
-def plan_commit_hud_calls(
-    *,
-    silent_hud: bool,
-    rec_active: bool,
-    recording_active: bool,
-    stopping_capture: bool,
-    cur_silent_hud: bool,
-    main_hud_state: str,
-    main_hud_visible: bool,
-    main_hud_bg_count: int,
-    next_vis_stage: str,
-    vis_inflight: int,
-    hud_st: str,
-    copied_hud_text: str,
-    hud_dur_ms: int,
-    beep_k: str,
-) -> tuple[list[tuple[str, str, int, str | None, bool | None, bool | None, int]], str]:
-    """Compute HUD call tuples and beep kind for a finalized utterance via derived main HUD."""
-    capture_phase = (
-        "stopping"
-        if stopping_capture
-        else ("live" if recording_active else "idle")
-    )
-    prev = MainHudState(
-        state=(main_hud_state if main_hud_visible else ""),
-        bg_count=(main_hud_bg_count if (main_hud_visible and main_hud_state == "recording") else 0),
-    )
-    desired = derive_main_hud(
-        capture_phase=capture_phase,
-        capture_silent=cur_silent_hud,
-        visible_bg_stage=next_vis_stage,
-        visible_bg_count=vis_inflight,
-    )
-    eff_rec_active = bool(rec_active or recording_active or stopping_capture)
-    hud_calls, _ = plan_main_hud_transition(
-        prev,
-        desired,
-        rec_active=eff_rec_active,
-        event_state=hud_st,
-        event_text=copied_hud_text,
-        event_duration_ms=hud_dur_ms,
-        event_silent=silent_hud,
-    )
-    play_beep = "" if (silent_hud or eff_rec_active) else beep_k
-    return hud_calls, play_beep

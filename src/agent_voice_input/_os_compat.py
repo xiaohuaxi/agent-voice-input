@@ -3651,6 +3651,7 @@ def acquire_dir_lock(
     directory: PathLike,
     *,
     blocking: bool,
+    timeout: float | None = None,
     sidecar_lock_path: PathLike | Callable[[], PathLike | None] | None = None,
     nofollow: bool = False,
     expected_uid: int | None = None,
@@ -3677,7 +3678,10 @@ def acquire_dir_lock(
             mkdir_private(lock_path.parent, mode=0o700)
         else:
             lock_path = Path(dir_str) / ".dir.lock"
-        with _zerokit_file_lock.acquire(lock_path, blocking=blocking, mode=0o600):
+        acq_kw: dict[str, Any] = {"blocking": blocking, "mode": 0o600}
+        if timeout is not None:
+            acq_kw["timeout"] = timeout
+        with _zerokit_file_lock.acquire(lock_path, **acq_kw):
             yield
         return
 
@@ -3703,7 +3707,10 @@ def acquire_dir_lock(
             raise open_error_factory(exc) from None
         raise
     try:
-        with _zerokit_file_lock.fd_lock(dfd, blocking=blocking):
+        fd_kw: dict[str, Any] = {"blocking": blocking}
+        if timeout is not None:
+            fd_kw["timeout"] = timeout
+        with _zerokit_file_lock.fd_lock(dfd, **fd_kw):
             yield
     finally:
         _close_quietly(dfd)

@@ -39,6 +39,9 @@ VALID_INLINE_HOTWORD_OPS: frozenset[str] = frozenset(
 )
 SECRET_REJECTED_REASON: str = "secret_detected"
 SECRET_REJECTED_TOAST: str = "含敏感信息，已跳过词库写入"
+LOCK_BUSY_SKIPPED_REASON: str = "lock_busy"
+LOCK_BUSY_TOAST: str = "热词库正忙，已跳过本次写入"
+INLINE_HOTWORDS_LOCK_TIMEOUT_SEC: float = 2.5
 
 DEFAULT_RECENT_UTTERANCE_MAXLEN: int = 3
 DEFAULT_RECENT_UTTERANCE_TTL_SEC: float = 180.0
@@ -1013,6 +1016,7 @@ def apply_inline_hotword_ops(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     redact_fn: Callable[[str], str] | None = None,
+    lock_timeout_sec: float | None = INLINE_HOTWORDS_LOCK_TIMEOUT_SEC,
 ) -> InlineHotwordApplyResult:
     """Apply validated inline hotword ops to ``<app_dir>/hotwords/personal.txt`` atomically.
 
@@ -1059,7 +1063,9 @@ def apply_inline_hotword_ops(
                 personal_path, suppress_path, ops, env=env
             )
         else:
-            with hwe.hotwords_edit_lock(personal_path, env=env):
+            with hwe.hotwords_edit_lock(
+                personal_path, env=env, timeout=lock_timeout_sec
+            ):
                 existing_bytes, has_bom, outcome = _plan_inline_hotword_ops(
                     personal_path, suppress_path, ops, env=env
                 )
@@ -1098,6 +1104,15 @@ def apply_inline_hotword_ops(
             skipped_reasons=outcome.skipped_reasons,
             toast_text=toast,
             error=None,
+        )
+    except hwe.LockBusyError:
+        return InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=dry_run,
+            skipped_reasons=(LOCK_BUSY_SKIPPED_REASON,),
+            toast_text=LOCK_BUSY_TOAST,
+            error="hotwords edit lock busy",
         )
     except (ConfigError, OSError) as exc:
         return InlineHotwordApplyResult(

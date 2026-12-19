@@ -1806,6 +1806,271 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 daemon.stop()
                 ref.close()
 
+    def test_oauth_account_pin_passed_with_recent_utterances_when_general_history_disabled(self) -> None:
+        """A3 regression: with general_history disabled, both general and agent turns MUST pass
+        pinned_profile & expected_account_sub to OAuth-pin-capable refiners so recent_utterances
+        captured under account A can never be sent under account B after a mid-flight switch."""
+        import time
+
+        from agent_voice_input.daemon_pipeline import _Stage1State, _build_refine_kwargs
+        from agent_voice_input.inline_hotwords import RecentUtterance
+        from agent_voice_input.llm_common import AsrResult
+
+        win = ForegroundWindow(hwnd=7, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+        recent = (
+            RecentUtterance(
+                draft="刚才说了卡夫卡",
+                final="刚才说了卡夫卡。",
+                timestamp=time.monotonic(),
+                mode="general",
+                scope_key="app:wechat|hwnd:7|title:Chat",
+            ),
+        )
+        for mode in ("general", "agent"):
+            st = _Stage1State(
+                t_total0=time.monotonic(),
+                queue_wait_ms=0,
+                win=win,
+                eff_mode=mode,
+                asr_res=AsrResult(
+                    text="刚才那个卡夫卡听错了，是 Kafka，加进词库",
+                    provider="fake",
+                    model="m",
+                    latency_ms=1,
+                ),
+            )
+            kw = _build_refine_kwargs(
+                st,
+                tracker=None,
+                general_history_enabled=False,
+                recent_utterances=recent,
+                oauth_pinned_profile="work",
+                oauth_expected_account_sub="sub-account-A",
+                supports_oauth_account_pin=True,
+            )
+            self.assertEqual(kw.get("pinned_profile"), "work", mode)
+            self.assertEqual(kw.get("expected_account_sub"), "sub-account-A", mode)
+            self.assertEqual(kw.get("recent_utterances"), recent, mode)
+
+        # Control: non-OAuth-pin refiner does not receive OAuth pinning kwargs
+        st_plain = _Stage1State(t_total0=time.monotonic(), queue_wait_ms=0, win=win, eff_mode="general")
+        kw_plain = _build_refine_kwargs(
+            st_plain,
+            tracker=None,
+            general_history_enabled=False,
+            recent_utterances=recent,
+            oauth_pinned_profile="work",
+            oauth_expected_account_sub="sub-account-A",
+            supports_oauth_account_pin=False,
+        )
+        self.assertNotIn("pinned_profile", kw_plain)
+        self.assertNotIn("expected_account_sub", kw_plain)
+
+    def test_selftest_wav_with_deliver_true_never_mutates_personal_hotwords(self) -> None:
+        """A4.1 regression: selftest_wav (even with deliver=True) must preview inline hotwords
+        without mutating real personal.txt on disk."""
+        from agent_voice_input.daemon_pipeline import run_selftest_wav_request
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            (app_dir / "hotwords").mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            personal = app_dir / "hotwords" / "personal.txt"
+            personal.write_text("OriginalTerm\n", encoding="utf-8")
+
+            wav_path = home / "sample.wav"
+            wav_path.write_bytes(_make_voiced_wav())
+            win = ForegroundWindow(hwnd=1, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+            plat = _ScriptedPlatform(win)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            creds = resolve_credentials(cfg, env)
+
+            # 1. Pure command with deliver=True
+            ref_pure = self._make_responses_refiner(
+                cfg, env, lambda _b: _ops_tag({"op": "add_term", "term": "SelftestPureTerm"})
+            )
+            # 2. Mixed command with deliver=True
+            ref_mixed = self._make_responses_refiner(
+                cfg,
+                env,
+                lambda _b: "测试正文。\n" + _ops_tag({"op": "add_term", "term": "SelftestMixedTerm"}),
+            )
+            try:
+                summary_pure = run_selftest_wav_request(
+                    {"no_diag": True},
+                    wav_path=wav_path,
+                    origin_win=win,
+                    deliver=True,
+                    eff_deadline=None,
+                    stop_evt=threading.Event(),
+                    cancel_token=None,
+                    peer_disconnected=None,
+                    cfg=cfg,
+                    creds=creds,
+                    selftest_tracker=None,
+                    asr_provider=_SeqAsr(["把 SelftestPureTerm 加进热词库"]),
+                    refiner=ref_pure,
+                    platform=plat,
+                    runtime_dir=rt_dir,
+                    env=env,
+                    known_cwds_snap=(),
+                    alloc_seq_fn=lambda _no_diag: 1,
+                    deliver_for_selftest_fn=lambda txt, **kw: plat.deliver_text(txt, **kw),
+                    build_summary_fn=lambda seq, res, dry: build_pipeline_summary(seq, res, dry_run=dry),
+                    record_diag_fn=lambda _s: None,
+                )
+                self.assertTrue(summary_pure.get("ok"), summary_pure)
+                self.assertFalse(summary_pure.get("inline_hotwords_changed"), summary_pure)
+                self.assertEqual(personal.read_text(encoding="utf-8"), "OriginalTerm\n")
+                self.assertEqual(plat.deliver_calls, [])
+
+                summary_mixed = run_selftest_wav_request(
+                    {"no_diag": True},
+                    wav_path=wav_path,
+                    origin_win=win,
+                    deliver=True,
+                    eff_deadline=None,
+                    stop_evt=threading.Event(),
+                    cancel_token=None,
+                    peer_disconnected=None,
+                    cfg=cfg,
+                    creds=creds,
+                    selftest_tracker=None,
+                    asr_provider=_SeqAsr(["测试正文，顺便把 SelftestMixedTerm 加进词库"]),
+                    refiner=ref_mixed,
+                    platform=plat,
+                    runtime_dir=rt_dir,
+                    env=env,
+                    known_cwds_snap=(),
+                    alloc_seq_fn=lambda _no_diag: 2,
+                    deliver_for_selftest_fn=lambda txt, **kw: plat.deliver_text(txt, **kw),
+                    build_summary_fn=lambda seq, res, dry: build_pipeline_summary(seq, res, dry_run=dry),
+                    record_diag_fn=lambda _s: None,
+                )
+                self.assertTrue(summary_mixed.get("ok"), summary_mixed)
+                self.assertFalse(summary_mixed.get("inline_hotwords_changed"), summary_mixed)
+                self.assertEqual(personal.read_text(encoding="utf-8"), "OriginalTerm\n")
+                self.assertEqual(len(plat.deliver_calls), 1)
+                self.assertEqual(plat.deliver_calls[0]["text"], "测试正文。")
+            finally:
+                ref_pure.close()
+                ref_mixed.close()
+
+    def test_daemon_no_paste_does_not_read_or_inject_recent_utterances(self) -> None:
+        """A4.2 regression: no_paste turns must neither read/inject nor record RecentUtteranceBuffer."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            app_dir.mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            win = ForegroundWindow(hwnd=9, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+            plat = _ScriptedPlatform(win)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            seen_recent_args: list[tuple[Any, ...]] = []
+
+            from agent_voice_input.refiner_core import BaseRefiner
+
+            class _CaptureRecentRefiner(BaseRefiner):
+                provider_name = "fake"
+                model = "fake-m"
+
+                def refine(self, asr_res: Any, **kw: Any) -> RefinerResult:
+                    seen_recent_args.append(tuple(kw.get("recent_utterances") or ()))
+                    txt = asr_res.text if hasattr(asr_res, "text") else str(asr_res)
+                    return RefinerResult(text=txt, provider="fake", model="fake-m", latency_ms=1)
+
+            ref = _CaptureRecentRefiner()
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=_SeqAsr(["先说一句卡夫卡", "刚才那个卡夫卡听错了，把 Kafka 加进词库"]),
+                refiner=ref,
+                runtime_dir=rt_dir,
+            )
+            wav = _make_voiced_wav()
+            try:
+                _run_daemon_turn(daemon, wav, seq_id=1, win=win, no_paste=False)
+                _run_daemon_turn(daemon, wav, seq_id=2, win=win, no_paste=True)
+                self.assertEqual(len(seen_recent_args), 2)
+                self.assertEqual(seen_recent_args[1], (), "no_paste turn must not read or inject recent_utterances")
+            finally:
+                daemon.stop()
+
+    def test_daemon_hotword_lock_busy_does_not_block_ordered_commit_queue(self) -> None:
+        """A4.3 regression: bounded hotwords edit lock timeout skips cleanly and unblocks subsequent utterances."""
+        from agent_voice_input import hotwords_edit as hwe
+        from agent_voice_input import inline_hotwords as ihw
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            (app_dir / "hotwords").mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            personal = app_dir / "hotwords" / "personal.txt"
+            personal.write_text("BaseTerm\n", encoding="utf-8")
+
+            win = ForegroundWindow(hwnd=1, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+            plat = _ScriptedPlatform(win)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            ref = self._make_responses_refiner(
+                cfg,
+                env,
+                lambda body: (
+                    _ops_tag({"op": "add_term", "term": "LockedTerm"})
+                    if "<avi_vocab_gate>enabled</avi_vocab_gate>" in body["input"][-1]["content"][0]["text"]
+                    else "后续正常口述。"
+                ),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=_SeqAsr(["把 LockedTerm 加进热词库", "后续正常口述"]),
+                refiner=ref,
+                runtime_dir=rt_dir,
+            )
+            wav = _make_voiced_wav()
+            log_msgs: list[str] = []
+            orig_apply = ihw.apply_inline_hotword_ops
+
+            def _short_timeout_apply(*args: Any, **kwargs: Any) -> Any:
+                kwargs["lock_timeout_sec"] = 0.05
+                return orig_apply(*args, **kwargs)
+
+            try:
+                with (
+                    hwe.hotwords_edit_lock(personal, env=env),
+                    patch("agent_voice_input.daemon_pipeline.apply_inline_hotword_ops", side_effect=_short_timeout_apply),
+                    patch.object(daemon, "_log_info", side_effect=log_msgs.append),
+                ):
+                    _run_daemon_turn(daemon, wav, seq_id=1, win=win)
+                    _run_daemon_turn(daemon, wav, seq_id=2, win=win)
+
+                self.assertEqual(personal.read_text(encoding="utf-8"), "BaseTerm\n")
+                self.assertEqual([c["text"] for c in plat.deliver_calls], ["后续正常口述。"])
+                self.assertTrue(any("lock busy" in m for m in log_msgs), log_msgs)
+                self.assertFalse(any("LockedTerm" in m for m in log_msgs), log_msgs)
+            finally:
+                daemon.stop()
+                ref.close()
+
 
 if __name__ == "__main__":
     unittest.main()

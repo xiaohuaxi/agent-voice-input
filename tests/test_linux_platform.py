@@ -2345,6 +2345,53 @@ class TestLinuxDelivery(unittest.TestCase):
         finally:
             plat.close()
 
+    def test_x11_post_write_fallback_refuses_second_write_when_readback_is_none(self) -> None:
+        """A5 regression: when backlog requires a second clipboard write, unreadable/None readback
+        (e.g. user copied an image or read timed out) MUST refuse overwriting the clipboard."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+        writes: list[bytes] = []
+
+        def _record_write(
+            data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4
+        ) -> bool:
+            del target, deadline, cap_sec
+            writes.append(data)
+            return True
+
+        try:
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", side_effect=[0x222, 0x333]),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old")),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_record_write),
+                mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    return_value=None,
+                ),
+                mock.patch.object(plat, "beep") as m_beep,
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=AssertionError("xdotool must not run after focus drift"),
+                ),
+            ):
+                out = plat.deliver_text(
+                    "second",
+                    seq_id=2041,
+                    origin_window=gui_win,
+                    fallback_clipboard_text="first\n\nsecond",
+                )
+
+            self.assertFalse(out.pasted)
+            self.assertFalse(out.clipboard)
+            self.assertFalse(out.used_clipboard_paste)
+            self.assertEqual(out.reason, "clipboard_changed")
+            self.assertEqual(writes, [b"second"], "must not perform second backlog write on None readback")
+            m_beep.assert_not_called()
+        finally:
+            plat.close()
+
     def test_x11_post_write_fallback_preserves_user_copy_without_backlog(self) -> None:
         """Without backlog text, user copy after focus drift must report clipboard_changed (never fake clipboard=True)."""
         plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)

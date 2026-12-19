@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -4002,14 +4003,33 @@ def explain_pipeline_selection(
 
 
 # ---------------------------------------------------------------------------
-# Secret redaction
+# Secret redaction & auth CLI hint formatting
 # ---------------------------------------------------------------------------
 
-_BEARER_RE = re.compile(r"(\bBearer\s+)[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
-_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}")
-_GSK_TOKEN_RE = re.compile(r"\bgsk_[A-Za-z0-9_-]{12,}")
-_AIZA_TOKEN_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{12,}")
-_JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\b")
+
+def format_auth_login_cmd(profile: str | None = None) -> str:
+    """Format ``agent-voice-input auth login`` preserving a non-default ``--profile``."""
+    prof = (profile or "").strip()
+    if not prof or prof == "default":
+        return "agent-voice-input auth login"
+    if prof.startswith("-"):
+        return f"agent-voice-input auth login --profile={shlex.quote(prof)}"
+    return f"agent-voice-input auth login --profile {shlex.quote(prof)}"
+
+
+# Use ASCII word boundaries (?<![A-Za-z0-9_]) instead of Unicode \b so secrets
+# immediately adjacent to CJK/non-ASCII prose (e.g. "把sk-abc123456加进词库")
+# are still matched without false-positiving on English compound words.
+_BEARER_RE = re.compile(r"(?<![A-Za-z0-9_])(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
+_SK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{6,}")
+_GSK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])gsk_[A-Za-z0-9_-]{12,}")
+_GH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_])"
+)
+_AIZA_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{12,}")
+_JWT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_])"
+)
 _URL_USERINFO_SECRET_RE = re.compile(r"(https?://[^/\s:@]+:)[^/\s@]+(@)", re.IGNORECASE)
 _SECRET_KEY_ALT = (
     r"x-api-key|x-api-access-key|x-api-app-key|x-goog-api-key|chatgpt[-_]account[-_]id|authorization|"
@@ -4026,12 +4046,12 @@ _ESCAPED_QUOTED_KEYVAL_SECRET_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _AUTH_HEADER_LINE_RE = re.compile(
-    r"(\bauthorization\s*[:=]\s*)(?:(['\"])(?:\\[^\r\n]|(?!\2)[^\\\r\n])*\2|"
+    r"(?<![A-Za-z0-9_])(authorization\s*[:=]\s*)(?:(['\"])(?:\\[^\r\n]|(?!\2)[^\\\r\n])*\2|"
     r"(?:(?:Bearer|Basic|Token|ApiKey|Digest)\s+)?[^\s\"',;}\]\r\n]+)",
     re.IGNORECASE,
 )
 _UNQUOTED_HEADER_SECRET_RE = re.compile(
-    r"(\b(?:x-api-key|x-api-access-key|x-api-app-key|x-goog-api-key|chatgpt[-_]account[-_]id|"
+    r"(?<![A-Za-z0-9_])((?:x-api-key|x-api-access-key|x-api-app-key|x-goog-api-key|chatgpt[-_]account[-_]id|"
     r"access_?token|refresh_?token|id_?token|auth_?token|account_?id)\s*[:=]\s*)"
     r"(?:(['\"])(?:\\[^\r\n]|(?!\2)[^\\\r\n])*\2|[^\s\"',;}\]\r\n]+)",
     re.IGNORECASE,
@@ -4124,6 +4144,7 @@ def redact_secrets(
     out = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
     out = _SK_TOKEN_RE.sub("[REDACTED]", out)
     out = _GSK_TOKEN_RE.sub("[REDACTED]", out)
+    out = _GH_TOKEN_RE.sub("[REDACTED]", out)
     out = _AIZA_TOKEN_RE.sub("[REDACTED]", out)
     out = _JWT_TOKEN_RE.sub("[REDACTED]", out)
     return out

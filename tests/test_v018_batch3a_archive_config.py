@@ -1688,6 +1688,61 @@ class Batch3ADiagAndStatusTests(unittest.TestCase):
             self.assertEqual(live_tr_rows[0]["version"], pkg_version)
             self.assertEqual(live_tr_rows[0]["build_id"], "aaaaaaaaaaaa")
 
+    def test_remote_probe_session_id_schema_and_diag_summary_sanitization(self) -> None:
+        """A5 regression: remote probe rejects malformed free-text session_ids and diag summary
+        hashes any non-UUID / non-cwd remote session_id instead of persisting untrusted text."""
+        from agent_voice_input.daemon_pipeline import PipelineResult, build_pipeline_summary
+        from agent_voice_input.remote_ssh import _validate_probe_response_schema
+        from agent_voice_input.session_model import SessionSnapshot
+        from agent_voice_input.workspace_ctx import SessionMatch
+
+        # 1. Schema validation rejects slashes, colons, equals, and non-ASCII free text
+        for bad_sid in ("a/b", "a:b", "token=abc", "中文sid", "-leading-dash"):
+            with self.assertRaisesRegex(ValueError, "invalid remote session_id"):
+                _validate_probe_response_schema(
+                    {"ok": True, "cli": "claude", "session_id": bad_sid, "turns": []}
+                )
+
+        # 2. build_pipeline_summary allows strict remote UUID and cwd-<12hex>, hashes other remote SIDs
+        def _summary_for(cli: str, sid: str, *, origin: str = "remote", host: str = "devbox") -> str:
+            snap = SessionSnapshot(
+                match=SessionMatch(
+                    cli=cli,
+                    session_id=sid,
+                    jsonl_path="",
+                    cwd="/srv/repo",
+                    matched_by="remote_proc" if origin == "remote" else "registry",
+                    origin=origin,
+                    host_name=host,
+                ),
+                clean_turns=(),
+                generation=1,
+                git_status="",
+                hotwords=(),
+                byte_offset=0,
+            )
+            res = PipelineResult(
+                seq_id=1,
+                ok=True,
+                audio_source="avfoundation",
+                mode="agent",
+                session=snap,
+            )
+            return str(build_pipeline_summary(1, res)["session_key"])
+
+        uuid_sid = "550e8400-e29b-41d4-a716-446655440000"
+        self.assertEqual(_summary_for("claude", uuid_sid), f"remote:devbox:claude:{uuid_sid}")
+        self.assertEqual(
+            _summary_for("workspace", "cwd-deadbeef1234"),
+            "remote:devbox:workspace:cwd-deadbeef1234",
+        )
+
+        # Non-UUID remote hex token or secret-like SID is hashed in diag summary (internal state_key unaffected)
+        for untrusted_sid in ("deadbeef" * 8, "sk-leaked1234567890", "arbitrary-free-text-sid"):
+            diag_key = _summary_for("claude", untrusted_sid)
+            self.assertNotIn(untrusted_sid, diag_key)
+            self.assertRegex(diag_key, r"^remote:devbox:claude:sha256-[0-9a-f]{12}$")
+
 
 if __name__ == "__main__":
     unittest.main()

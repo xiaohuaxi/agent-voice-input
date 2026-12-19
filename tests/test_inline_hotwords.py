@@ -1182,6 +1182,47 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         with self.assertRaises(ConfigError):
             _validate_config(bad_cfg2)
 
+    def test_apply_inline_hotword_ops_lock_busy_timeout_skips_cleanly(self) -> None:
+        import time
+
+        from agent_voice_input import hotwords_edit as hwe
+        from agent_voice_input.inline_hotwords import (
+            LOCK_BUSY_SKIPPED_REASON,
+            LOCK_BUSY_TOAST,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            app_dir = home / ".agent-voice-input"
+            rt_dir = home / "rt"
+            (app_dir / "hotwords").mkdir(parents=True)
+            rt_dir.mkdir(parents=True)
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_dir),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+            }
+            personal = app_dir / "hotwords" / "personal.txt"
+            personal.write_text("ExistingTerm\n", encoding="utf-8")
+
+            # Hold the directory lock via a second open file description (triggers real LockBusyError)
+            with hwe.hotwords_edit_lock(personal, env=env):
+                t0 = time.monotonic()
+                res = apply_inline_hotword_ops(
+                    app_dir,
+                    [InlineHotwordOp("add_term", "BlockedTerm")],
+                    env=env,
+                    lock_timeout_sec=0.05,
+                )
+                elapsed = time.monotonic() - t0
+            self.assertFalse(res.applied)
+            self.assertFalse(res.changed)
+            self.assertEqual(res.skipped_reasons, (LOCK_BUSY_SKIPPED_REASON,))
+            self.assertEqual(res.toast_text, LOCK_BUSY_TOAST)
+            self.assertIsNotNone(res.error)
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(personal.read_text(encoding="utf-8"), "ExistingTerm\n")
+
 
 if __name__ == "__main__":
     unittest.main()

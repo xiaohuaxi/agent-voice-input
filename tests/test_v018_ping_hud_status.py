@@ -22,18 +22,18 @@ from agent_voice_input.llm_common import AsrResult
 from agent_voice_input.config import AsrConfig, Config, HotkeyConfig, RefinerConfig, UiConfig, resolve_credentials
 from agent_voice_input.control_ipc import _sanitize_hotwords_status_counts
 from agent_voice_input.daemon import VoiceInputDaemon
-from agent_voice_input.daemon_pipeline import (
-    classify_delivered_commit_hud,
-    plan_commit_hud_calls,
-)
+from agent_voice_input.daemon_pipeline import classify_delivered_commit_hud
 from agent_voice_input.diagnose import collect_live_diagnostics
 from agent_voice_input.http_transport import HttpRequest, HttpResponse
 from agent_voice_input.hud import (
+    MainHudState,
     default_hud_duration_ms,
+    derive_main_hud,
     format_hud_text,
     format_refiner_fallback_hud_text,
     hud_layer_for_state,
     is_toast_hud_state,
+    plan_main_hud_transition,
 )
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
 from agent_voice_input.refiner import create_refiner
@@ -637,23 +637,22 @@ class RefinerFallbackHudTests(unittest.TestCase):
             "copied",
         )
 
-        # plan_commit_hud_calls forwards custom text for refiner_fallback across idle, rec_active, next_vis_stage
+        # plan_main_hud_transition forwards custom text for refiner_fallback across idle, rec_active, next_vis_stage
         for rec_a, next_s in ((False, ""), (True, ""), (False, "recognizing")):
-            calls, _ = plan_commit_hud_calls(
-                silent_hud=False,
+            desired = derive_main_hud(
+                capture_phase=("live" if rec_a else "idle"),
+                capture_silent=False,
+                visible_bg_stage=next_s,
+                visible_bg_count=0,
+            )
+            calls, _ = plan_main_hud_transition(
+                MainHudState(state="refining", bg_count=0),
+                desired,
                 rec_active=rec_a,
-                recording_active=rec_a,
-                stopping_capture=False,
-                cur_silent_hud=False,
-                main_hud_state="refining",
-                main_hud_visible=True,
-                main_hud_bg_count=0,
-                next_vis_stage=next_s,
-                vis_inflight=0,
-                hud_st="refiner_fallback",
-                copied_hud_text="⚠ 已贴原文(精修鉴权失败)",
-                hud_dur_ms=4000,
-                beep_k="",
+                event_state="refiner_fallback",
+                event_text="⚠ 已贴原文(精修鉴权失败)",
+                event_duration_ms=4000,
+                event_silent=False,
             )
             rf_calls = [c for c in calls if c[0] == "refiner_fallback"]
             self.assertEqual(len(rf_calls), 1)

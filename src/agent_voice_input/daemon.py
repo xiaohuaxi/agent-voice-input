@@ -171,6 +171,7 @@ from .platform_common import (
     MicrophoneUnavailableError,
     NoMicrophoneError,
     PasteOutcome,
+    _ShimWriteTimeout,
 )
 from .platform_linux import LinuxPlatform, validate_linux_desktop_session
 from .platform_macos import MacOSPlatform
@@ -187,6 +188,7 @@ _LOG_ROTATE_CHECK_INTERVAL_SEC: float = 60.0
 _FAILED_PRUNE_CHECK_INTERVAL_SEC: float = 3600.0
 _OAUTH_KEEPALIVE_CHECK_INTERVAL_SEC: float = 6 * 3600.0
 _OAUTH_KEEPALIVE_TIMEOUT_SEC: float = 15.0
+_STOP_NOT_SENT_CANCEL_BUDGET_SEC: float = 2.0
 _CLOSE_JOIN_TIMEOUT_SEC: float = 3.0
 _PLATFORM_CLOSE_RESERVE_SEC: float = 2.5
 _OAUTH_SIG_NEEDS_CONVERGE: object = object()
@@ -627,10 +629,10 @@ class VoiceInputDaemon:
             eff_settle = float(paste_settle_sec)
         self._paste_settle_sec = max(0.0, eff_settle)
         # Strict global lock hierarchy:
-        # _stage1_lock / _deliver_lock -> _hud_lock (H) -> _lock / _commit_cv / _capture_cv (L) -> Leaf locks
+        # _oauth_reload_lock / _deliver_lock -> _hud_lock (H) -> _lock / _commit_cv / _capture_cv (L) -> Leaf locks
+        # (_oauth_keepalive_lock is acquired sequentially and never nested with _lock)
         self._hud_lock = threading.Lock()
         self._lock = threading.Lock()
-        self._stage1_lock = threading.Lock()
         self._stage1_active: bool = False
         self._stop_evt = threading.Event()
         self._shutdown_urgent_evt = threading.Event()
@@ -3642,6 +3644,16 @@ class VoiceInputDaemon:
             _mark_auto_stop_done()
             if origin_tok_snap is not None:
                 origin_tok_snap.cancel("cancelled")
+            if isinstance(exc, _ShimWriteTimeout) and exc.write_status == "not_sent":
+                # Zero bytes reached the native shim, so stop_recording() restored the live
+                # capture session for the current generation. Run a bounded cancel before
+                # returning to idle so the native recorder cannot stay active after failure.
+                try:
+                    self.platform.cancel_recording(
+                        deadline=time.monotonic() + _STOP_NOT_SENT_CANCEL_BUDGET_SEC
+                    )
+                except Exception:
+                    pass
             return self._handle_capture_failure(
                 cur_seq,
                 exc,
@@ -4497,6 +4509,9 @@ class VoiceInputDaemon:
             self._emit_hud_calls_unlocked(hud_calls)
         if play_beep:
             self.platform.beep(play_beep)
+        apply_res = st.inline_hotwords_apply
+        if apply_res is not None and "lock_busy" in apply_res.skipped_reasons:
+            self._log_info("inline hotwords edit skipped: lock busy")
 
     def run_utterance(self, task: _QueuedUtterance) -> None:
         """Execute one utterance end-to-end on a single linear pipeline worker thread."""
@@ -4571,7 +4586,7 @@ class VoiceInputDaemon:
                 run_exc = exc
                 gate_ok = False
 
-            # 2. Stage 1 serialized under self._stage1_lock (origin -> context -> ASR)
+            # 2. Stage 1 serialized via self._stage1_active on self._commit_cv (origin -> context -> ASR)
             if gate_ok and run_exc is None and not st.skipped_reason:
                 with self._commit_cv:
                     while (
@@ -4585,33 +4600,32 @@ class VoiceInputDaemon:
                     )
                     self._stage1_active = True
                 try:
-                    with self._stage1_lock:
-                        _execute_stage1(
-                            st,
-                            task.raw_wav,
-                            cfg=self.cfg,
-                            env=self.env,
-                            tracker=self.tracker,
-                            eff_asr=self.asr_provider,
-                            eff_refiner=utt_refiner,
-                            platform=self.platform,
-                            origin_window=task.origin_win,
-                            window_title_override=None,
-                            audio_source=task.audio_source,
-                            explicit_mode="auto",
-                            seq_id=task.seq_id,
-                            max_chunk_sec=None,
-                            is_current_seq=None,
-                            is_cancelled=cancel_fn,
-                            cancel_token=task.cancel_token,
-                            cancel_check=cancel_fn,
-                            cancel_reason_fn=reason_fn,
-                            archive_sink=self._register_archive_thread,
-                            recorder_lost=task.recorder_lost,
-                            origin_probe=task.origin_probe,
-                            origin_resolve_timeout_sec=self._origin_resolve_timeout_sec,
-                            gate_done=True,
-                        )
+                    _execute_stage1(
+                        st,
+                        task.raw_wav,
+                        cfg=self.cfg,
+                        env=self.env,
+                        tracker=self.tracker,
+                        eff_asr=self.asr_provider,
+                        eff_refiner=utt_refiner,
+                        platform=self.platform,
+                        origin_window=task.origin_win,
+                        window_title_override=None,
+                        audio_source=task.audio_source,
+                        explicit_mode="auto",
+                        seq_id=task.seq_id,
+                        max_chunk_sec=None,
+                        is_current_seq=None,
+                        is_cancelled=cancel_fn,
+                        cancel_token=task.cancel_token,
+                        cancel_check=cancel_fn,
+                        cancel_reason_fn=reason_fn,
+                        archive_sink=self._register_archive_thread,
+                        recorder_lost=task.recorder_lost,
+                        origin_probe=task.origin_probe,
+                        origin_resolve_timeout_sec=self._origin_resolve_timeout_sec,
+                        gate_done=True,
+                    )
                     task.origin_win = st.win
                 except Exception as exc:
                     if rsn := reason_fn():
@@ -4625,7 +4639,7 @@ class VoiceInputDaemon:
             if st.skipped_reason and task.origin_cancel_token is not None:
                 task.origin_cancel_token.cancel(st.skipped_reason)
 
-            # 3. Stage 2 refine (up to N=2 concurrent workers, outside _stage1_lock)
+            # 3. Stage 2 refine (up to N=2 concurrent workers, outside Stage 1 serialization)
             if run_exc is None and not st.skipped_reason:
                 assert st.asr_res is not None
                 will_refine = _will_run_stage2_refiner(self.cfg, utt_refiner, st.asr_res)
@@ -4645,7 +4659,7 @@ class VoiceInputDaemon:
                         cancel_reason_fn=reason_fn,
                         general_history=utt_history,
                         will_run_stage2=will_refine,
-                        recent_utterances=utt_recent,
+                        recent_utterances=(None if task.no_paste else utt_recent),
                         recent_utterances_gen=utt_hist_gen,
                         inline_commands_enabled=bool(self.cfg.hotwords.inline_commands),
                         oauth_pinned_profile=utt_oauth_profile,

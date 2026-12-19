@@ -37,7 +37,11 @@ from agent_voice_input.config import (  # noqa: E402
     select_refiner_provider,
 )
 from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
-from agent_voice_input.daemon_pipeline import plan_commit_hud_calls  # noqa: E402
+from agent_voice_input.hud import (  # noqa: E402
+    MainHudState,
+    derive_main_hud,
+    plan_main_hud_transition,
+)
 from agent_voice_input.hotwords import (  # noqa: E402
     DEFAULT_PERSONAL_HOTWORDS_TEMPLATE,
     DEFAULT_PERSONAL_HOTWORDS_TERMS,
@@ -1760,44 +1764,42 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
             finally:
                 daemon.close()
 
-    def test_plan_commit_hud_transitions_refining_to_recognizing_during_stopping_capture(self) -> None:
-        calls, beep = plan_commit_hud_calls(
-            silent_hud=False,
-            rec_active=True,
-            recording_active=False,
-            stopping_capture=True,
-            cur_silent_hud=False,
-            main_hud_state="refining",
-            main_hud_visible=True,
-            main_hud_bg_count=0,
-            next_vis_stage="",
-            vis_inflight=0,
-            hud_st="done",
-            copied_hud_text="",
-            hud_dur_ms=0,
-            beep_k="done",
+    def test_plan_main_hud_transitions_refining_to_recognizing_during_stopping_capture(self) -> None:
+        prev = MainHudState(state="refining", bg_count=0)
+        desired = derive_main_hud(
+            capture_phase="stopping",
+            capture_silent=False,
+            visible_bg_stage="",
+            visible_bg_count=0,
         )
-        self.assertEqual(beep, "")
+        calls, _ = plan_main_hud_transition(
+            prev,
+            desired,
+            rec_active=True,
+            event_state="done",
+            event_text="",
+            event_duration_ms=0,
+            event_silent=False,
+        )
         self.assertEqual(calls[0][0], "recognizing")
 
-        # Silent stopping capture MUST NOT set recognizing HUD; last visible task clears HUD with no beep
-        calls_silent_stop, beep_silent_stop = plan_commit_hud_calls(
-            silent_hud=False,
-            rec_active=True,
-            recording_active=False,
-            stopping_capture=True,
-            cur_silent_hud=True,
-            main_hud_state="recognizing",
-            main_hud_visible=True,
-            main_hud_bg_count=0,
-            next_vis_stage="",
-            vis_inflight=0,
-            hud_st="",
-            copied_hud_text="",
-            hud_dur_ms=0,
-            beep_k="done",
+        # Silent stopping capture MUST NOT set recognizing HUD; last visible task clears HUD
+        prev_silent = MainHudState(state="recognizing", bg_count=0)
+        desired_silent = derive_main_hud(
+            capture_phase="stopping",
+            capture_silent=True,
+            visible_bg_stage="",
+            visible_bg_count=0,
         )
-        self.assertEqual(beep_silent_stop, "")
+        calls_silent_stop, _ = plan_main_hud_transition(
+            prev_silent,
+            desired_silent,
+            rec_active=True,
+            event_state="",
+            event_text="",
+            event_duration_ms=0,
+            event_silent=False,
+        )
         self.assertEqual([c[0] for c in calls_silent_stop], ["hide"])
 
     def test_silent_stop_interleaved_with_visible_completion_and_stop_error_hides_hud(self) -> None:

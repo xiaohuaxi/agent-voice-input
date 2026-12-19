@@ -296,6 +296,9 @@ def decode_probe_stdout(
     return _validate_probe_response_schema(parsed)
 
 
+_REMOTE_PROBE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
 def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
     if not bool(data.get("ok")):
         return {"ok": False, "reason": str(data.get("reason") or "failed")[:128]}
@@ -313,7 +316,7 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_sid, str) or len(raw_sid) > 128:
         raise ValueError("invalid remote session_id")
     sid = raw_sid.strip().lower()
-    if not sid or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in sid):
+    if not sid or not _REMOTE_PROBE_SESSION_ID_RE.match(sid):
         raise ValueError("invalid remote session_id")
     not_mod = bool(data.get("not_modified") or data.get("unchanged"))
     turns_out: list[tuple[str, str]] = []

@@ -44,6 +44,7 @@ LAYER_1_MODULES: tuple[str, ...] = (
     "llm_common.py",
     "hotwords.py",
     "hotwords_budget.py",
+    "inline_hotwords.py",
     "hud.py",
     "cancel.py",
     "general_history.py",
@@ -379,6 +380,13 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 violations.append(f"{fname}:{lineno} forbidden ctypes import")
             for lineno in _find_module_imports(tree, "fcntl"):
                 violations.append(f"{fname}:{lineno} forbidden fcntl import")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level >= 1:
+                    mod = node.module or ""
+                    if mod == "cli" or mod.startswith("cli_"):
+                        violations.append(
+                            f"{fname}:{node.lineno} forbidden Layer-1 reverse import from {mod}"
+                        )
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_repo_wide_platform_branch_and_ctypes_allowlist(self) -> None:

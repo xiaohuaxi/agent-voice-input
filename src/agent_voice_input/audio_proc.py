@@ -920,6 +920,31 @@ def _sanitize_failed_label(raw: str) -> str:
     return cleaned[:32]
 
 
+def _is_safe_real_dir(path: Path) -> bool:
+    """Return True iff ``path`` is an existing real directory (not a symlink or NTFS junction) owned by current UID."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if _os_compat.is_reparse_link(st) or not stat.S_ISDIR(st.st_mode):
+        return False
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and st.st_uid != geteuid():
+        return False
+    return True
+
+
+def _lstat_safe_regular_file(path: Path) -> os.stat_result | None:
+    """Return ``lstat`` result iff ``path`` is a regular file (never a symlink/reparse link or dir)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if _os_compat.is_reparse_link(st) or not stat.S_ISREG(st.st_mode):
+        return None
+    return st
+
+
 def prune_failed_audio_dir(
     failed_dir: Path,
     *,
@@ -927,7 +952,7 @@ def prune_failed_audio_dir(
     max_files: int = FAILED_AUDIO_MAX_FILES,
     max_age_sec: float = FAILED_AUDIO_MAX_AGE_SEC,
 ) -> None:
-    if not failed_dir.is_dir() or failed_dir.is_symlink():
+    if not _is_safe_real_dir(failed_dir):
         return
     now = time.time() if now_ts is None else now_ts
     alive: list[tuple[float, str, Path]] = []
@@ -936,11 +961,8 @@ def prune_failed_audio_dir(
     except OSError:
         return
     for entry in entries:
-        try:
-            if entry.is_symlink():
-                continue
-            st = entry.stat()
-        except OSError:
+        st = _lstat_safe_regular_file(entry)
+        if st is None:
             continue
         if entry.name.startswith("."):
             if (entry.name.endswith(".tmp") or entry.name.startswith(".rec-")) and (now - st.st_mtime) > 600.0:
@@ -1034,18 +1056,17 @@ def list_failed_audios(
 ) -> list[Path]:
     """Return unexpired saved failed WAV paths ordered newest-first (read-only; does not mutate disk)."""
     fdir = get_failed_audio_dir(runtime_dir, create=False)
-    if not fdir.is_dir() or fdir.is_symlink():
+    if not _is_safe_real_dir(fdir):
         return []
     now = time.time() if now_ts is None else now_ts
     enforce_ttl = max_age_sec is not None and max_age_sec > 0
     items: list[tuple[float, str, Path]] = []
     try:
         for entry in fdir.iterdir():
-            if entry.name.startswith(".") or not entry.name.lower().endswith(".wav") or entry.is_symlink():
+            if entry.name.startswith(".") or not entry.name.lower().endswith(".wav"):
                 continue
-            try:
-                st = entry.stat()
-            except OSError:
+            st = _lstat_safe_regular_file(entry)
+            if st is None:
                 continue
             if st.st_size <= 0:
                 continue
@@ -1129,7 +1150,7 @@ def prune_saved_recordings_dir(
     now_ts: float | None = None,
 ) -> None:
     """Retain at most ``max_count`` newest archived audio files (new ``<id>.*`` & legacy ``rec-*``); 0 disables pruning."""
-    if not recordings_dir.is_dir() or recordings_dir.is_symlink():
+    if not _is_safe_real_dir(recordings_dir):
         return
     now = time.time() if now_ts is None else now_ts
     eff_max = int(max_count)
@@ -1139,11 +1160,8 @@ def prune_saved_recordings_dir(
     except OSError:
         return
     for entry in entries:
-        try:
-            if entry.is_symlink():
-                continue
-            st = entry.stat()
-        except OSError:
+        st = _lstat_safe_regular_file(entry)
+        if st is None:
             continue
         if entry.name.startswith("."):
             if (entry.name.endswith(".tmp") or entry.name.startswith(".rec-")) and (now - st.st_mtime) > 600.0:
@@ -1166,16 +1184,15 @@ def prune_saved_recordings_dir(
 
 def list_saved_recordings(recordings_dir: Path) -> list[Path]:
     """Return archived audio files (``<id>.*`` and legacy ``rec-*``) ordered newest-first (read-only)."""
-    if not recordings_dir.is_dir() or recordings_dir.is_symlink():
+    if not _is_safe_real_dir(recordings_dir):
         return []
     items: list[tuple[int, str, Path]] = []
     try:
         for entry in recordings_dir.iterdir():
-            if not _is_saved_recording_entry(entry) or entry.is_symlink():
+            if not _is_saved_recording_entry(entry):
                 continue
-            try:
-                st = entry.stat()
-            except OSError:
+            st = _lstat_safe_regular_file(entry)
+            if st is None:
                 continue
             if st.st_size > 0:
                 items.append((st.st_mtime_ns, entry.name, entry))
