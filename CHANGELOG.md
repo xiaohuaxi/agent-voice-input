@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-19
+
 ### Changed
 - **OpenRouter 300s ASR chunking, chunk concurrency cap 2, and adaptive HTTP 429 serial backoff**: Declared `OPENROUTER_ASR_MAX_CHUNK_SEC = 300.0` on `OpenRouterASRProvider` (safe for both 64 kbps MP3 ~3.1 MB and WAV fallback ~12.8 MB < 25 MB, while keeping `dashscope` at `180.0s`, `deepseek` at `115.0s`, `openai`/`doubao`/`groq`/`siliconflow` at `180.0s`, and single-hop at `610.0s`), updated `_transcribe_wav_chunks` so unspecified `max_chunk_sec` adopts provider-declared ceilings while explicit overrides remain clamped to provider hard limits, lowered `MAX_ASR_CHUNK_CONCURRENCY` from `5` to `2`, serialized `_ProviderRatePacer` during cooldown on any HTTP 429 (`rate_limit`) with adaptive interval widening honoring `Retry-After`, and allowed up to `max(max_retries, 5)` controlled 429 retries inside `timeout_sec` and `cancel_token` budgets whenever `max_retries > 0` (strictly keeping `0` retries when `max_retries = 0`).
 - **Safe clipboard-default `retry` (`--paste` opt-in) & `transcripts/` archival**: Changed `agent-voice-input retry` to copy recovered text persistently to the clipboard without auto-pasting or restoring the clipboard by default (printing a clear ready-to-paste notice, adding explicit `--paste` for foreground auto-paste and keeping `--no-paste` compatibility while preserving `--dry-run` and `--print` semantics), and enabled `audio_source="retry"` runs to append to `[archive] transcripts/YYYY-MM.jsonl` when `save_transcripts = true` (still excluding `selftest_wav`/`probe_route` and skipping `save_audio` on `retry` to avoid duplicating gate-trimmed `failed/` clips).
@@ -507,7 +509,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.1...HEAD
+[0.27.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.4...v0.27.0
 [0.26.4]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.3...v0.26.4
 [0.26.3]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.2...v0.26.3
