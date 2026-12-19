@@ -44,6 +44,7 @@ from agent_voice_input.inline_hotwords import (
     build_inline_hotwords_turn_suffix,
     strip_and_parse_inline_hotwords,
 )
+from agent_voice_input.refiner_core import _clean_model_out
 
 
 class TestInlineHotwordsProtocolAndBuffer(unittest.TestCase):
@@ -725,6 +726,38 @@ class TestStripAndParseInlineHotwords(unittest.TestCase):
             self.assertEqual(res.kind, "normal", raw)
             self.assertEqual(res.ops, (), raw)
             self.assertEqual(res.clean_body, expected, raw)
+
+    def test_closing_tag_newline_lf_crlf_and_horizontal_whitespace_never_swallow_prose(self) -> None:
+        """Unified single-line closing-tag rule: LF/CRLF inside </avi_hotword_ops...> never swallows prose."""
+        draft = "明天发合同，记得先让法务审核。"
+        for close_ws in ("\n", "\r\n", "\r"):
+            raw = (
+                "明天发合同，记得先让法务审核。\n"
+                f'<avi_hotword_ops>{{"v":1,"ops":[{{"op":"add_term","term":"Qdrant"}}]}}</avi_hotword_ops{close_ws}>'
+            )
+            res = strip_and_parse_inline_hotwords(raw, draft=draft)
+            self.assertEqual(res.kind, "normal", repr(close_ws))
+            self.assertNotEqual(res.kind, "pure_command", repr(close_ws))
+            self.assertEqual(res.ops, (), repr(close_ws))
+            self.assertEqual(res.clean_body, "", repr(close_ws))
+            self.assertTrue(res.had_sentinel, repr(close_ws))
+            self.assertEqual(res.parse_error, "malformed sentinel tag", repr(close_ws))
+            # Caller backfills full draft so dictated prose is preserved intact (never swallowed).
+            cleaned_out, backfilled = _clean_model_out(res.clean_body, draft)
+            self.assertEqual(cleaned_out, draft, repr(close_ws))
+            self.assertTrue(backfilled, repr(close_ws))
+
+        # Horizontal whitespace inside closing tag IS strictly authorized and preserves prose directly.
+        raw_hws = (
+            "明天发合同，记得先让法务审核。\n"
+            '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_term","term":"Qdrant"}]}</avi_hotword_ops \t>'
+        )
+        res_hws = strip_and_parse_inline_hotwords(raw_hws, draft=draft)
+        self.assertEqual(res_hws.kind, "mixed")
+        self.assertEqual(res_hws.clean_body, "明天发合同，记得先让法务审核。")
+        self.assertEqual(res_hws.ops, (InlineHotwordOp("add_term", "Qdrant"),))
+        self.assertTrue(res_hws.had_sentinel)
+        self.assertIsNone(res_hws.parse_error)
 
     def test_protocol_stripped_before_180_char_truncation_and_multilingual_grounding(self) -> None:
         # High 4: 224-char recent utterance where PyTorch ONLY appears inside <avi_hotword_ops>...</avi_hotword_ops>

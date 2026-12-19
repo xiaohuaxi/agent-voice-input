@@ -53,19 +53,36 @@ _MAX_TOAST_CHARS: int = 60
 _HOTWORD_OPS_OPEN_MARKER_RE = re.compile(r"<avi_hotword_ops", re.IGNORECASE)
 _HOTWORD_OPS_CLOSE_MARKER_RE = re.compile(r"</avi_hotword_ops", re.IGNORECASE)
 _HOTWORD_OPS_ANY_MARKER_RE = re.compile(r"</?avi_hotword_ops", re.IGNORECASE)
+# Shared single-line closing-tag whitespace rule: horizontal whitespace only (never crosses \r/\n).
+_HOTWORD_OPS_CLOSE_WS_PATTERN = r"[ \t]*"
+_HOTWORD_OPS_SAME_LINE_TAG_BODY = r"[^>\r\n]*"
+_HOTWORD_OPS_LENIENT_CLOSE_SUFFIX = (
+    rf"(?:{_HOTWORD_OPS_CLOSE_WS_PATTERN}>|\b{_HOTWORD_OPS_SAME_LINE_TAG_BODY}>)"
+)
 _STRICT_HOTWORD_OPS_OPEN_RE = re.compile(r"<avi_hotword_ops>", re.IGNORECASE)
-_STRICT_HOTWORD_OPS_CLOSE_RE = re.compile(r"</avi_hotword_ops\s*>", re.IGNORECASE)
+_STRICT_HOTWORD_OPS_CLOSE_RE = re.compile(
+    rf"</avi_hotword_ops{_HOTWORD_OPS_CLOSE_WS_PATTERN}>", re.IGNORECASE
+)
 
 # Lenient cleanup regexes — strictly for stripping/sanitizing, NEVER for authorizing ops.
+# Closing tags share the same single-line boundary (no \r or \n before '>') as strict authorization.
 _HOTWORD_OPS_BLOCK_RE = re.compile(
-    r"<avi_hotword_ops\b[^>\n]*?(?<!/)>(.*?)(</avi_hotword_ops\b[^>\n]*>|\Z)",
+    rf"<avi_hotword_ops\b{_HOTWORD_OPS_SAME_LINE_TAG_BODY}?(?<!/)>(.*?)"
+    rf"(</avi_hotword_ops{_HOTWORD_OPS_LENIENT_CLOSE_SUFFIX}|\Z)",
     re.IGNORECASE | re.DOTALL,
 )
 _HOTWORD_OPS_UNCLOSED_OPEN_TAIL_RE = re.compile(
-    r"<avi_hotword_ops(?:\s+[A-Za-z_][A-Za-z0-9_-]*=[^>\n]*)?\s*\Z", re.IGNORECASE
+    rf"<avi_hotword_ops(?:\s+[A-Za-z_][A-Za-z0-9_-]*={_HOTWORD_OPS_SAME_LINE_TAG_BODY})?\s*\Z",
+    re.IGNORECASE,
 )
-_HOTWORD_OPS_STRAY_CLOSE_RE = re.compile(r"</avi_hotword_ops(?:\b[^>\n]*>|\s*\Z|)", re.IGNORECASE)
-_HOTWORD_OPS_STRAY_RE = re.compile(r"</?avi_hotword_ops(?:\b[^>\n]*>|\s*\Z|)", re.IGNORECASE)
+_HOTWORD_OPS_STRAY_CLOSE_RE = re.compile(
+    rf"</avi_hotword_ops(?:{_HOTWORD_OPS_LENIENT_CLOSE_SUFFIX}|\s*\Z|)",
+    re.IGNORECASE,
+)
+_HOTWORD_OPS_STRAY_RE = re.compile(
+    rf"</?avi_hotword_ops(?:{_HOTWORD_OPS_LENIENT_CLOSE_SUFFIX}|\s*\Z|)",
+    re.IGNORECASE,
+)
 _EMPTY_DRAFT_SHELL_RE = re.compile(
     r"<asr_draft_to_clean\b[^>]*>\s*</asr_draft_to_clean\s*>", re.IGNORECASE | re.DOTALL
 )
@@ -650,6 +667,14 @@ def has_bare_inline_hotword_ops_payload(text: str, *, draft: str) -> bool:
     return False
 
 
+def _finalize_stripped_body(text: str, *, draft_low: str) -> str:
+    cleaned = text
+    if "<asr_draft_to_clean>" not in draft_low:
+        cleaned = _EMPTY_DRAFT_SHELL_RE.sub("", cleaned)
+    cleaned = _EMPTY_CODE_FENCE_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def strip_and_parse_inline_hotwords(
     raw_output: str,
     *,
@@ -691,19 +716,14 @@ def strip_and_parse_inline_hotwords(
             parse_error=None,
         )
 
-    stripped, had_unclosed = _strip_hotword_protocol_raw(text)
-    if "<asr_draft_to_clean>" not in draft_low:
-        stripped = _EMPTY_DRAFT_SHELL_RE.sub("", stripped)
-    stripped = _EMPTY_CODE_FENCE_RE.sub("", stripped)
-    clean_body = "" if had_unclosed else stripped.strip()
-
     def _reject(
+        body: str,
         parse_error: str | None,
         rejected_reasons: tuple[str, ...] = (),
     ) -> InlineHotwordParseResult:
         # Anti-swallow: an anomalous or rejected sentinel must never replace user speech with
         # stray punctuation or protocol fragments; keep only substantive business prose.
-        safe_body = clean_body if _has_substantive_body(clean_body) else ""
+        safe_body = body if _has_substantive_body(body) else ""
         return InlineHotwordParseResult(
             kind="normal",
             clean_body=safe_body,
@@ -713,72 +733,82 @@ def strip_and_parse_inline_hotwords(
             parse_error=parse_error,
         )
 
-    if "</asr_draft_to_clean" in draft_low:
-        return _reject("draft contains forged boundary tag")
-
-    # Strict authorization: independent of lenient cleanup, require exact single <avi_hotword_ops>
-    # + single </avi_hotword_ops> (allowing trailing whitespace before > and after block), with zero
-    # extra attributes, self-closing slashes, suffix variants, or nested/duplicate markers.
+    # Strict authorization FIRST: require exact single <avi_hotword_ops> + single
+    # </avi_hotword_ops[ \t]*> at end of output, with zero extra attributes, self-closing slashes,
+    # suffix variants, or nested/duplicate markers. When matched, derive clean_body directly from
+    # text[:strict_open[0].start()] so lenient cleanup / had_unclosed can never overwrite it.
     strict_open = list(_STRICT_HOTWORD_OPS_OPEN_RE.finditer(text))
     strict_close = list(_STRICT_HOTWORD_OPS_CLOSE_RE.finditer(text))
-    if not (
+    has_strict_single_pair = (
         len(open_markers) == 1
         and len(close_markers) == 1
         and len(strict_open) == 1
         and len(strict_close) == 1
         and strict_open[0].end() <= strict_close[0].start()
+    )
+    if (
+        "</asr_draft_to_clean" not in draft_low
+        and has_strict_single_pair
+        and not text[strict_close[0].end() :].strip()
     ):
-        if (
-            len(open_markers) > 1
-            and len(strict_open) == len(open_markers)
-            and len(close_markers) == len(open_markers)
-        ):
-            return _reject("multiple sentinel blocks")
-        if len(open_markers) == 1 and not close_markers:
-            return _reject("unclosed sentinel tag")
-        return _reject("malformed sentinel tag")
+        clean_body = _finalize_stripped_body(text[: strict_open[0].start()], draft_low=draft_low)
+        raw_payload = text[strict_open[0].end() : strict_close[0].start()].strip()
+        try:
+            payload = json.loads(raw_payload)
+        except ValueError as exc:
+            return _reject(clean_body, f"invalid json: {exc}")
 
-    if text[strict_close[0].end() :].strip():
-        return _reject("sentinel must appear at end of output")
+        if not isinstance(payload, Mapping):
+            return _reject(clean_body, "payload must be a JSON object")
 
-    raw_payload = text[strict_open[0].end() : strict_close[0].start()].strip()
-    try:
-        payload = json.loads(raw_payload)
-    except ValueError as exc:
-        return _reject(f"invalid json: {exc}")
+        version = payload.get("v")
+        if isinstance(version, bool) or version != 1:
+            return _reject(clean_body, f"unsupported protocol version: {version!r}")
 
-    if not isinstance(payload, Mapping):
-        return _reject("payload must be a JSON object")
+        raw_ops = payload.get("ops")
+        if not isinstance(raw_ops, list) or not (1 <= len(raw_ops) <= MAX_INLINE_HOTWORD_OPS):
+            return _reject(clean_body, f"ops must be a list of 1..{MAX_INLINE_HOTWORD_OPS} items")
 
-    version = payload.get("v")
-    if isinstance(version, bool) or version != 1:
-        return _reject(f"unsupported protocol version: {version!r}")
+        valid_ops, rejected_reasons = _validate_and_fold_ops(
+            raw_ops,
+            draft=draft,
+            recent_utterances=recent_utterances,
+            redact_fn=redact_fn,
+        )
 
-    raw_ops = payload.get("ops")
-    if not isinstance(raw_ops, list) or not (1 <= len(raw_ops) <= MAX_INLINE_HOTWORD_OPS):
-        return _reject(f"ops must be a list of 1..{MAX_INLINE_HOTWORD_OPS} items")
+        # Only classify as pure_command when >= 1 valid op survived validation/grounding/redaction
+        # AND no business body remains; zero valid ops always fall back to "normal" (never swallow).
+        if not valid_ops:
+            return _reject(clean_body, None, rejected_reasons=rejected_reasons)
+        kind = "pure_command" if not clean_body else "mixed"
 
-    valid_ops, rejected_reasons = _validate_and_fold_ops(
-        raw_ops,
-        draft=draft,
-        recent_utterances=recent_utterances,
-        redact_fn=redact_fn,
-    )
+        return InlineHotwordParseResult(
+            kind=kind,
+            clean_body=clean_body,
+            ops=valid_ops,
+            had_sentinel=True,
+            rejected_reasons=rejected_reasons,
+            parse_error=None,
+        )
 
-    # Only classify as pure_command when >= 1 valid op survived validation/grounding/redaction
-    # AND no business body remains; zero valid ops always fall back to "normal" (never swallow).
-    if not valid_ops:
-        return _reject(None, rejected_reasons=rejected_reasons)
-    kind = "pure_command" if not clean_body else "mixed"
+    # Fallback path (strict authorization did not match): leniently strip protocol blocks/tags
+    # and never authorize ops. Any unclosed block clears clean_body so callers backfill asr_draft.
+    stripped, had_unclosed = _strip_hotword_protocol_raw(text)
+    fallback_body = "" if had_unclosed else _finalize_stripped_body(stripped, draft_low=draft_low)
 
-    return InlineHotwordParseResult(
-        kind=kind,
-        clean_body=clean_body,
-        ops=valid_ops,
-        had_sentinel=True,
-        rejected_reasons=rejected_reasons,
-        parse_error=None,
-    )
+    if "</asr_draft_to_clean" in draft_low:
+        return _reject(fallback_body, "draft contains forged boundary tag")
+    if has_strict_single_pair:
+        return _reject(fallback_body, "sentinel must appear at end of output")
+    if (
+        len(open_markers) > 1
+        and len(strict_open) == len(open_markers)
+        and len(close_markers) == len(open_markers)
+    ):
+        return _reject(fallback_body, "multiple sentinel blocks")
+    if len(open_markers) == 1 and not close_markers:
+        return _reject(fallback_body, "unclosed sentinel tag")
+    return _reject(fallback_body, "malformed sentinel tag")
 
 
 # ---------------------------------------------------------------------------
