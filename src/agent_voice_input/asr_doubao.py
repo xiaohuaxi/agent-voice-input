@@ -543,6 +543,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     cancel_token=cancel_token,
                 ):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
+                    err.retries_used = rbox[0]
                     raise
                 rbox[0] += 1
 
@@ -640,6 +641,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     cancel_token=cancel_token,
                 ):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
+                    err.retries_used = rbox[0]
                     raise
                 rbox[0] += 1
 
@@ -737,6 +739,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     cancel_token=cancel_token,
                 ):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
+                    err.retries_used = rbox[0]
                     raise
                 rbox[0] += 1
                 need_poll_sleep = False

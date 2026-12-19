@@ -132,7 +132,7 @@ from .workspace_ctx import (
     sanitize_matched_by_value,
 )
 
-MAX_ASR_CHUNK_CONCURRENCY: int = 5
+MAX_ASR_CHUNK_CONCURRENCY: int = 2
 ASR_CHUNK_ABORT_GRACE_SEC: float = 0.25
 MAX_PENDING_UTTERANCES: int = 8
 PIPELINE_MAX_CONCURRENCY: int = 2
@@ -193,6 +193,7 @@ class PipelineResult:
     asr_chunks: int = 1
     asr_chunk_secs: tuple[float, ...] = ()
     asr_missed_chunks: int = 0
+    asr_retries: int = 0
     saved_audio: str = ""
     gate_ms: int = 0
     sync_ms: int = 0
@@ -386,8 +387,12 @@ def build_pipeline_summary(
             summary["asr_reasoning_tokens"] = res.asr.reasoning_tokens
         if res.asr.audio_tokens is not None:
             summary["asr_audio_tokens"] = res.asr.audio_tokens
-    if res.asr and res.asr.retries > 0:
-        summary["asr_retries"] = res.asr.retries
+    eff_asr_retries = max(
+        int(res.asr.retries) if res.asr else 0,
+        int(res.asr_retries or 0),
+    )
+    if eff_asr_retries > 0:
+        summary["asr_retries"] = eff_asr_retries
     if res.asr and res.asr.recitation_rescued:
         summary["recitation_rescued"] = True
     if res.asr and res.asr.duration_ms is not None:
@@ -712,34 +717,59 @@ def _transcribe_wav_chunks(
     is_current_seq: Callable[[int], bool] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
+    state_out: _Stage1State | None = None,
 ) -> tuple[AsrResult, int, tuple[float, ...]]:
     cancel_check = _make_cancel_check(seq_id, is_current_seq, is_cancelled, cancel_token)
-    base_chunk_sec = (
-        (SINGLE_HOP_MAX_CHUNK_SEC if _is_single_hop_asr_provider(eff_asr) else DEFAULT_MAX_CHUNK_SEC)
-        if max_chunk_sec is None
-        else float(max_chunk_sec)
-    )
     prov_chunk_sec = getattr(eff_asr, "max_chunk_sec", None)
-    eff_max_chunk_sec = (
-        min(base_chunk_sec, float(prov_chunk_sec))
+    prov_cap = (
+        float(prov_chunk_sec)
         if prov_chunk_sec is not None and float(prov_chunk_sec) > 0
-        else base_chunk_sec
+        else None
     )
+    if max_chunk_sec is None:
+        if prov_cap is not None:
+            eff_max_chunk_sec = prov_cap
+        else:
+            eff_max_chunk_sec = (
+                SINGLE_HOP_MAX_CHUNK_SEC
+                if _is_single_hop_asr_provider(eff_asr)
+                else DEFAULT_MAX_CHUNK_SEC
+            )
+    else:
+        explicit_cap = float(max_chunk_sec)
+        eff_max_chunk_sec = (
+            min(explicit_cap, prov_cap) if prov_cap is not None else explicit_cap
+        )
     norm_floor_dbfs = _normalized_chunk_floor_dbfs(floor_dbfs, gain_db)
     infos = inspect_wav_chunks(wav_bytes, max_chunk_sec=eff_max_chunk_sec, floor_dbfs=norm_floor_dbfs)
     if len(infos) <= 1:
         _raise_if_cancelled(cancel_token, cancel_check=cancel_check)
-        return (
-            eff_asr.transcribe(
+        try:
+            single_res = eff_asr.transcribe(
                 wav_bytes, context=asr_ctx, is_cancelled=cancel_check, cancel_token=cancel_token
-            ),
-            1,
-            (),
-        )
+            )
+        except Exception as single_exc:
+            single_retries = max(0, int(getattr(single_exc, "retries_used", 0) or 0))
+            if state_out is not None:
+                state_out.asr_chunks = 1
+                state_out.asr_chunk_secs = ()
+                state_out.asr_retries = single_retries
+            try:
+                setattr(single_exc, "_asr_chunks", 1)
+                setattr(single_exc, "_asr_chunk_secs", ())
+                setattr(single_exc, "_asr_retries", single_retries)
+            except Exception:
+                pass
+            raise
+        return single_res, 1, ()
 
     chunk_secs = tuple(round(c.duration_sec, 2) for c in infos)
+    if state_out is not None:
+        state_out.asr_chunks = len(infos)
+        state_out.asr_chunk_secs = chunk_secs
     t0 = time.monotonic()
     results: list[AsrResult | None] = [None] * len(infos)
+    chunk_retries: list[int] = [0] * len(infos)
     first_exc_lock = threading.Lock()
     first_exc: list[BaseException] = []
 
@@ -757,24 +787,37 @@ def _transcribe_wav_chunks(
         def _chunk_cancelled() -> bool:
             return batch_tok.is_cancelled() or _outer_cancelled()
 
-        def _work(chunk_wav: bytes) -> AsrResult | None:
+        def _work(idx: int, chunk_wav: bytes) -> AsrResult | None:
             if _chunk_cancelled():
                 return None
             try:
-                return eff_asr.transcribe(
+                res = eff_asr.transcribe(
                     chunk_wav,
                     context=asr_ctx,
                     is_cancelled=_chunk_cancelled,
                     cancel_token=batch_tok,
                 )
+                r_used = max(0, int(getattr(res, "retries", 0) or 0))
+                if r_used > 0:
+                    with first_exc_lock:
+                        if r_used > chunk_retries[idx]:
+                            chunk_retries[idx] = r_used
+                return res
             except OperationCancelled:
                 return None
             except Exception as exc:
+                r_used = max(0, int(getattr(exc, "retries_used", 0) or 0))
                 is_cancel_asr_err = isinstance(exc, AsrError) and "cancelled" in str(exc).lower()
                 if is_cancel_asr_err and (_outer_cancelled() or batch_tok.is_cancelled()):
+                    if r_used > 0:
+                        with first_exc_lock:
+                            if r_used > chunk_retries[idx]:
+                                chunk_retries[idx] = r_used
                     return None
                 should_cancel = False
                 with first_exc_lock:
+                    if r_used > chunk_retries[idx]:
+                        chunk_retries[idx] = r_used
                     if not first_exc:
                         first_exc.append(exc)
                         should_cancel = True
@@ -788,7 +831,7 @@ def _transcribe_wav_chunks(
         all_done = False
         outer_aborted = False
         try:
-            futs = [pool.submit(_work, c.wav_bytes) for c in infos]
+            futs = [pool.submit(_work, idx, c.wav_bytes) for idx, c in enumerate(infos)]
             pending: set[concurrent.futures.Future[AsrResult | None]] = set(futs)
             failed_exc: BaseException | None = None
             while pending:
@@ -837,6 +880,18 @@ def _transcribe_wav_chunks(
                         return_when=concurrent.futures.ALL_COMPLETED,
                     )
                 all_done = not pending
+                with first_exc_lock:
+                    total_fail_retries = sum(chunk_retries)
+                if state_out is not None:
+                    state_out.asr_chunks = len(infos)
+                    state_out.asr_chunk_secs = chunk_secs
+                    state_out.asr_retries = total_fail_retries
+                try:
+                    setattr(err, "_asr_chunks", len(infos))
+                    setattr(err, "_asr_chunk_secs", chunk_secs)
+                    setattr(err, "_asr_retries", total_fail_retries)
+                except Exception:
+                    pass
                 raise err
 
             all_done = not pending
@@ -1036,6 +1091,7 @@ class _Stage1State:
     asr_chunks: int = 1
     asr_chunk_secs: tuple[float, ...] = ()
     asr_missed_chunks: int = 0
+    asr_retries: int = 0
     skipped_reason: str = ""
     ctx_fallback: str = ""
     codex_promoted_sid: str = ""
@@ -1253,6 +1309,10 @@ def _make_pipeline_result(
         asr_chunks=st.asr_chunks,
         asr_chunk_secs=st.asr_chunk_secs,
         asr_missed_chunks=st.asr_missed_chunks,
+        asr_retries=max(
+            int(st.asr_retries or 0),
+            int(st.asr_res.retries) if st.asr_res else 0,
+        ),
         saved_audio=saved_audio,
         gate_ms=st.gate_ms,
         sync_ms=st.sync_ms,
@@ -1425,9 +1485,14 @@ def _maybe_spawn_utterance_archive(
     build_id: str | None = None,
 ) -> threading.Thread | None:
     """Spawn one ordered background archive task (audio first -> transcript JSONL) after delivery."""
-    if not (cfg.archive.save_audio or cfg.archive.save_transcripts):
+    if audio_source in ("selftest_wav", "probe_route"):
         return None
-    if audio_source in ("retry", "selftest_wav"):
+    # Deliberate: retry replays an already gate-processed/trimmed failed/ WAV (and may be run multiple
+    # times on the same file), so allow transcripts/ archival on retry while skipping save_audio to avoid
+    # duplicating or mislabeling processed clips as raw recordings in archive/audio/.
+    want_audio = bool(cfg.archive.save_audio and audio_source != "retry")
+    want_transcripts = bool(cfg.archive.save_transcripts)
+    if not (want_audio or want_transcripts):
         return None
     if not res.ok or not res.final_text.strip() or res.asr is None:
         return None
@@ -1440,7 +1505,7 @@ def _maybe_spawn_utterance_archive(
 
         arch_bytes = b""
         audio_dir: Path | None = None
-        if cfg.archive.save_audio:
+        if want_audio:
             try:
                 if isinstance(raw_wav, (bytes, bytearray, memoryview)):
                     arch_bytes = bytes(raw_wav)
@@ -1455,13 +1520,13 @@ def _maybe_spawn_utterance_archive(
 
         transcripts_dir: Path | None = None
         extra_secrets: tuple[str, ...] = ()
-        if cfg.archive.save_transcripts:
+        if want_transcripts:
             eff_creds = creds if creds is not None else resolve_credentials(cfg, env)
             extra_secrets = tuple(eff_creds.all_secret_values())
         eff_version = __version__ if version is None else version
         if build_id is not None:
             eff_build_id = build_id
-        elif cfg.archive.save_transcripts:
+        elif want_transcripts:
             eff_build_id = compute_package_build_id()
         else:
             eff_build_id = ""
@@ -1475,7 +1540,7 @@ def _maybe_spawn_utterance_archive(
             version=eff_version,
             build_id=eff_build_id,
         )
-        if cfg.archive.save_transcripts:
+        if want_transcripts:
             if rec["draft"] is not None:
                 rec["draft"] = redact_secrets(
                     rec["draft"], env, cfg=cfg, extra_secrets=extra_secrets
@@ -1506,8 +1571,8 @@ def _maybe_spawn_utterance_archive(
             "version": rec["version"],
             "build_id": rec["build_id"],
             "raw_wav_bytes": arch_bytes,
-            "save_audio": bool(cfg.archive.save_audio and audio_dir is not None and arch_bytes),
-            "save_transcripts": bool(cfg.archive.save_transcripts and transcripts_dir is not None),
+            "save_audio": bool(want_audio and audio_dir is not None and arch_bytes),
+            "save_transcripts": bool(want_transcripts and transcripts_dir is not None),
             "audio_max_count": cfg.archive.audio_max_count,
             "audio_dir": audio_dir,
             "transcripts_dir": transcripts_dir,
@@ -2207,6 +2272,7 @@ def _execute_stage1(
             is_current_seq=is_current_seq,
             is_cancelled=is_cancelled,
             cancel_token=cancel_token,
+            state_out=st,
         )
     except Exception as asr_exc:
         if c_rsn := cancel_reason_fn():
@@ -2219,6 +2285,7 @@ def _execute_stage1(
     st.asr_chunks = chunk_count
     st.asr_chunk_secs = chunk_secs
     st.asr_missed_chunks = max(0, int(getattr(asr_res, "missed_chunks", 0) or 0))
+    st.asr_retries = max(0, int(getattr(asr_res, "retries", 0) or 0))
     _checkpoint()
     if not asr_res.text.strip():
         st.skipped_reason = "empty_asr"
@@ -2618,6 +2685,7 @@ def run_pipeline_once(
     audio_source: str = "file",
     seq_id: int = 1,
     dry_run: bool = False,
+    clipboard_only: bool = False,
     is_current_seq: Callable[[int], bool] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
@@ -2865,15 +2933,18 @@ def run_pipeline_once(
                 target_deliv_fn = deliver_text_fn or platform.deliver_text
                 t_deliv0 = time.monotonic()
                 in_delivery = True
-                paste_out = target_deliv_fn(
-                    cand_text,
-                    seq_id=seq_id,
-                    target_hwnd=deliver_win.hwnd,
-                    origin_window=deliver_win,
-                    is_cancelled=cancel_check,
-                    before_commit=(cancel_token.try_commit if cancel_token is not None else None),
-                    same_window_verifier=verifier,
-                )
+                deliv_kw: dict[str, Any] = {
+                    "seq_id": seq_id,
+                    "target_hwnd": deliver_win.hwnd,
+                    "origin_window": deliver_win,
+                    "is_cancelled": cancel_check,
+                    "before_commit": (cancel_token.try_commit if cancel_token is not None else None),
+                    "same_window_verifier": verifier,
+                }
+                if clipboard_only:
+                    deliv_kw["clipboard_only"] = True
+                    deliv_kw["suppress_beep"] = True
+                paste_out = target_deliv_fn(cand_text, **deliv_kw)
                 in_delivery = False
                 deliver_ms = _elapsed_ms(t_deliv0)
                 st.deliver_ms = deliver_ms
@@ -2982,6 +3053,18 @@ def run_pipeline_once(
                 setattr(exc, "_delivery_status", ds_err)
                 if saved_p:
                     setattr(exc, "_saved_audio_path", saved_p)
+                if st.asr_chunks > 1:
+                    setattr(exc, "_asr_chunks", st.asr_chunks)
+                    if st.asr_chunk_secs:
+                        setattr(exc, "_asr_chunk_secs", st.asr_chunk_secs)
+                eff_retries_err = max(
+                    int(st.asr_retries or 0),
+                    int(st.asr_res.retries) if st.asr_res else 0,
+                    int(getattr(exc, "_asr_retries", 0) or 0),
+                    int(getattr(exc, "retries_used", 0) or 0),
+                )
+                if eff_retries_err > 0:
+                    setattr(exc, "_asr_retries", eff_retries_err)
                 if in_delivery:
                     setattr(exc, "_skipped_reason", "delivery_error")
                     setattr(exc, "_paste_reason", "delivery_error")

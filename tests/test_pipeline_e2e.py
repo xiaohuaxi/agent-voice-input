@@ -317,6 +317,7 @@ class _RecordingDeliveryPlatform:
         before_clipboard_write: Callable[[], None] | None = None,
         before_commit: Callable[[], bool] | None = None,
         same_window_verifier: object = None,
+        clipboard_only: bool = False,
     ) -> PasteOutcome:
         del seq_id, target_hwnd, origin_window, fallback_clipboard_text, suppress_beep
         if is_cancelled is not None and is_cancelled():
@@ -329,6 +330,8 @@ class _RecordingDeliveryPlatform:
             return PasteOutcome(False, False, "paste_failed", self._window.process, used_clipboard_paste=False)
         with self._lock:
             self.deliveries.append(text)
+        if clipboard_only:
+            return PasteOutcome(False, True, "clipboard_only", self._window.process, used_clipboard_paste=False)
         return PasteOutcome(True, True, "pasted", self._window.process, used_clipboard_paste=True)
 
     def close(self, *, deadline: float | None = None) -> None:
@@ -609,7 +612,9 @@ class FullPipelineLoopbackE2ETests(unittest.TestCase):
                 self.assertEqual(rc_retry, 0, f"cli retry failed stderr={retry_err.getvalue()!r}")
 
             self.assertEqual(plat_retry.deliveries, ["帮我看下 KVCacheScheduler 和 OpenTelemetry 的超时配置"])
-            self.assertIn("pasted", retry_err.getvalue())
+            self.assertIn("copied to clipboard", retry_err.getvalue())
+            self.assertIn("ready to paste", retry_err.getvalue())
+            self.assertEqual(retry_out.getvalue().strip(), "帮我看下 KVCacheScheduler 和 OpenTelemetry 的超时配置")
 
             # Verify Stage 1 & Stage 2 loopback HTTP both executed on retry and telemetry logged recovery
             self.assertEqual(len(server.asr_requests), 3)
@@ -619,8 +624,28 @@ class FullPipelineLoopbackE2ETests(unittest.TestCase):
             last_tel = hist[-1]
             self.assertEqual(last_tel["audio_source"], "retry")
             self.assertTrue(last_tel["ok"])
-            self.assertEqual(last_tel["delivery_status"], "pasted")
+            self.assertEqual(last_tel["delivery_status"], "copied")
+            self.assertEqual(last_tel["paste_reason"], "clipboard_only")
             self.assertEqual(last_tel["input_tokens"], 14000)
+
+            # Verify explicit `retry --paste` opts into foreground auto-paste
+            plat_retry_paste = _RecordingDeliveryPlatform(b"", win)
+            with (
+                mock.patch.dict(os.environ, iso_env, clear=True),
+                mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_retry_paste),
+            ):
+                paste_out_buf = io.StringIO()
+                paste_err_buf = io.StringIO()
+                with mock.patch("sys.stdout", paste_out_buf), mock.patch("sys.stderr", paste_err_buf):
+                    rc_paste = cli_mod.main(
+                        ["retry", "--paste", "--config", str(cfg_path), "--title", win_title]
+                    )
+                self.assertEqual(rc_paste, 0, f"cli retry --paste failed stderr={paste_err_buf.getvalue()!r}")
+            self.assertEqual(plat_retry_paste.deliveries, ["帮我看下 KVCacheScheduler 和 OpenTelemetry 的超时配置"])
+            self.assertIn("pasted", paste_err_buf.getvalue())
+            self.assertEqual(paste_out_buf.getvalue(), "")
+            hist_after = read_diag_history(rt_dir, limit=10)
+            self.assertEqual(hist_after[-1]["delivery_status"], "pasted")
         finally:
             if daemon is not None:
                 daemon.close()

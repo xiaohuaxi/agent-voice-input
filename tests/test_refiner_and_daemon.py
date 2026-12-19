@@ -2979,11 +2979,11 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertTrue(res_multi.final_text.startswith("整篇精修："))
             self.assertEqual(list_failed_audios(rt), [])  # successful run never writes to failed/
 
-            # 2b. 5-way parallel chunk transcription: 5 chunks run in a single simultaneous wave; >5 chunks cap at 5 while preserving order
+            # 2b. 2-way parallel chunk transcription: 2 chunks run in a single simultaneous wave; >2 chunks cap at 2 while preserving order
             import array as _array
             import wave as _wave
 
-            self.assertEqual(MAX_ASR_CHUNK_CONCURRENCY, 5)
+            self.assertEqual(MAX_ASR_CHUNK_CONCURRENCY, 2)
 
             def _build_distinct_chunks_wav(num_chunks: int) -> bytes:
                 segs: list[int] = []
@@ -3004,9 +3004,9 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 peak = max((abs(int(x)) for x in samples), default=0)
                 return max(0, int(round((peak - 2000) / 600.0)))
 
-            barrier_5 = threading.Barrier(5, timeout=2.0)
+            barrier_2 = threading.Barrier(2, timeout=2.0)
 
-            class _FiveWaveAsr(BaseAsrProvider):
+            class _TwoWaveAsr(BaseAsrProvider):
                 provider_name = "dashscope"
 
                 def __init__(self) -> None:
@@ -3014,20 +3014,20 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
                 def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
                     cid = _chunk_id_from_wav(wav_bytes)
-                    barrier_5.wait()
+                    barrier_2.wait()
                     return AsrResult(f"第{cid + 1}段", "dashscope", "qwen3-asr-flash", 10, False)
 
-            five_res, five_cnt, _ = _transcribe_wav_chunks(
-                _build_distinct_chunks_wav(5),
-                eff_asr=_FiveWaveAsr(),
+            two_res, two_cnt, _ = _transcribe_wav_chunks(
+                _build_distinct_chunks_wav(2),
+                eff_asr=_TwoWaveAsr(),
                 asr_ctx=AsrContext("", "", ""),
                 floor_dbfs=-50.0,
                 max_chunk_sec=3.0,
             )
-            self.assertEqual(five_cnt, 5)
-            self.assertEqual(five_res.text, "第1段，第2段，第3段，第4段，第5段")
+            self.assertEqual(two_cnt, 2)
+            self.assertEqual(two_res.text, "第1段，第2段")
 
-            class _CapFiveAsr(BaseAsrProvider):
+            class _CapTwoAsr(BaseAsrProvider):
                 provider_name = "dashscope"
 
                 def __init__(self) -> None:
@@ -3035,7 +3035,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     self.active = 0
                     self.peak_active = 0
                     self._arrived = 0
-                    self._five_ready = threading.Event()
+                    self._two_ready = threading.Event()
 
                 def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
                     cid = _chunk_id_from_wav(wav_bytes)
@@ -3044,28 +3044,28 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                         if self.active > self.peak_active:
                             self.peak_active = self.active
                         self._arrived += 1
-                        wait_for_wave = self._arrived <= 5
-                        if self._arrived >= 5:
-                            self._five_ready.set()
+                        wait_for_wave = self._arrived <= 2
+                        if self._arrived >= 2:
+                            self._two_ready.set()
                     try:
                         if wait_for_wave:
-                            self._five_ready.wait(timeout=2.0)
+                            self._two_ready.wait(timeout=2.0)
                         return AsrResult(f"第{cid + 1}段", "dashscope", "qwen3-asr-flash", 12, False)
                     finally:
                         with self._lk:
                             self.active -= 1
 
-            cap_asr = _CapFiveAsr()
-            seven_res, seven_cnt, _ = _transcribe_wav_chunks(
-                _build_distinct_chunks_wav(7),
+            cap_asr = _CapTwoAsr()
+            five_res, five_cnt, _ = _transcribe_wav_chunks(
+                _build_distinct_chunks_wav(5),
                 eff_asr=cap_asr,
                 asr_ctx=AsrContext("", "", ""),
                 floor_dbfs=-50.0,
                 max_chunk_sec=3.0,
             )
-            self.assertEqual(seven_cnt, 7)
-            self.assertEqual(cap_asr.peak_active, 5)
-            self.assertEqual(seven_res.text, "第1段，第2段，第3段，第4段，第5段，第6段，第7段")
+            self.assertEqual(five_cnt, 5)
+            self.assertEqual(cap_asr.peak_active, 2)
+            self.assertEqual(five_res.text, "第1段，第2段，第3段，第4段，第5段")
 
             # 3. Daemon ASR failure stashes WAV labeled with cwd basename; subsequent successful recording NEVER deletes it!
             class _BoomThenOkAsr(BaseAsrProvider):
@@ -14583,6 +14583,235 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             self.assertEqual(woken_reasons, ["user_cancelled", "user_cancelled"])
         finally:
             cancel_th.join(timeout=2.0)
+
+    def test_failed_asr_diag_records_real_asr_chunks_and_retries_across_daemon_and_cli(self) -> None:
+        import io
+        import math
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.asr_base import AsrError, BaseAsrProvider
+        from agent_voice_input.audio_proc import save_failed_audio
+        from agent_voice_input.control_ipc import read_diag_history
+        from agent_voice_input.daemon_pipeline import (
+            _Stage1State,
+            _transcribe_wav_chunks,
+            build_pipeline_summary,
+        )
+        from agent_voice_input.http_retry import reset_rate_limit_pacers
+
+        sr = 16000
+        # 440 Hz tone (low ZCR << 0.32) passes live steady-noise gating cleanly
+        tone_1s = [int(6000 * math.sin(2.0 * math.pi * 440.0 * i / sr)) for i in range(sr)]
+        seg = tone_1s * 2  # 2.0s voiced
+        pause = [0] * int(0.5 * sr)  # 0.5s silence
+        three_chunk_wav = pack_pcm16_mono_wav(seg + pause + seg + pause + seg)
+        single_chunk_wav = pack_pcm16_mono_wav(seg)
+
+        # 1. Multi-chunk failure via _transcribe_wav_chunks populates both exception attrs and _Stage1State
+        class _ChunkFail429Asr(BaseAsrProvider):
+            provider_name = "openrouter"
+            max_chunk_sec = 2.6
+
+            def __init__(self) -> None:
+                self._lk = threading.Lock()
+                self._n = 0
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                with self._lk:
+                    self._n += 1
+                    idx = self._n
+                if idx == 1:
+                    return AsrResult("第一段", "openrouter", "microsoft/mai-transcribe-2.5", 10, False, retries=2)
+                raise AsrError(
+                    "openrouter audio/transcriptions HTTP 429 (rate_limited)",
+                    retry_kind="rate_limit",
+                    retries_used=5,
+                )
+
+        st_multi = _Stage1State(t_total0=time.monotonic())
+        with self.assertRaises(AsrError) as cm_multi:
+            _transcribe_wav_chunks(
+                three_chunk_wav,
+                eff_asr=_ChunkFail429Asr(),
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=None,
+                state_out=st_multi,
+            )
+        self.assertEqual(st_multi.asr_chunks, 3)
+        self.assertEqual(len(st_multi.asr_chunk_secs), 3)
+        self.assertGreaterEqual(st_multi.asr_retries, 5)
+        self.assertEqual(getattr(cm_multi.exception, "_asr_chunks", 0), 3)
+        self.assertGreaterEqual(getattr(cm_multi.exception, "_asr_retries", 0), 5)
+
+        # 2. Daemon multi-chunk ASR failure writes real asr_chunks, asr_chunk_secs, and asr_retries to diag.jsonl
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rt = base / "rt"
+            rt.mkdir(mode=0o700)
+            home = base / "home"
+            home.mkdir(mode=0o700)
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(home / ".agent-voice-input"),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "OPENROUTER_API_KEY": "sk-or-test-" + ("x" * 16),
+                "DISPLAY": ":99",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="off"))
+            plat = _FakePlatform(wav_bytes=three_chunk_wav, source="avfoundation")
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_ChunkFail429Asr(),
+                refiner=create_refiner(cfg),
+                tracker=_isolated_tracker(base),
+                paste_settle_sec=0.0,
+            )
+            try:
+                daemon.handle_trigger("toggle")
+                daemon._last_trigger_ts = -1e9
+                daemon.handle_trigger("toggle")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if daemon.state == "idle" and daemon.last_result:
+                        break
+                    time.sleep(0.02)
+                hist = read_diag_history(rt, limit=5)
+                self.assertEqual(len(hist), 1)
+                rec = hist[0]
+                self.assertFalse(rec["ok"])
+                self.assertEqual(rec["asr_chunks"], 3)
+                self.assertEqual(len(rec["asr_chunk_secs"]), 3)
+                self.assertGreaterEqual(rec["asr_retries"], 5)
+            finally:
+                daemon.close()
+
+            # 3. Single-chunk ASR failure in daemon writes asr_retries=5 (and omits bogus asr_chunks>1)
+            class _SingleFail429Asr(BaseAsrProvider):
+                provider_name = "openrouter"
+                max_chunk_sec = 300.0
+
+                def __init__(self) -> None:
+                    pass
+
+                def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                    del wav_bytes, context
+                    raise AsrError(
+                        "openrouter audio/transcriptions HTTP 429 (rate_limited)",
+                        retry_kind="rate_limit",
+                        retries_used=5,
+                    )
+
+            rt2 = base / "rt2"
+            rt2.mkdir(mode=0o700)
+            plat2 = _FakePlatform(wav_bytes=single_chunk_wav, source="avfoundation")
+            daemon2 = VoiceInputDaemon(
+                cfg,
+                env={**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt2)},
+                runtime_dir=rt2,
+                platform=plat2,
+                asr_provider=_SingleFail429Asr(),
+                refiner=create_refiner(cfg),
+                tracker=_isolated_tracker(base),
+                paste_settle_sec=0.0,
+            )
+            try:
+                daemon2.handle_trigger("toggle")
+                daemon2._last_trigger_ts = -1e9
+                daemon2.handle_trigger("toggle")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if daemon2.state == "idle" and daemon2.last_result:
+                        break
+                    time.sleep(0.02)
+                hist2 = read_diag_history(rt2, limit=5)
+                self.assertEqual(len(hist2), 1)
+                self.assertFalse(hist2[0]["ok"])
+                self.assertEqual(hist2[0]["asr_retries"], 5)
+                self.assertNotIn("asr_chunks", hist2[0])
+            finally:
+                daemon2.close()
+
+            # 4. CLI `retry` multi-chunk failure also writes real asr_chunks & asr_retries into diag.jsonl
+            rt3 = base / "rt3"
+            rt3.mkdir(mode=0o700)
+            saved_3 = save_failed_audio(three_chunk_wav, rt3, label="multi-fail")
+            assert saved_3 is not None
+            env3 = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt3)}
+            err_buf = io.StringIO()
+            with (
+                unittest.mock.patch.dict(os.environ, env3, clear=True),
+                unittest.mock.patch("agent_voice_input.daemon.create_platform", return_value=_FakePlatform()),
+                unittest.mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_ChunkFail429Asr()),
+                unittest.mock.patch("sys.stderr", err_buf),
+            ):
+                rc_fail = cli_mod.main(["retry", "--refiner", "off"])
+            self.assertEqual(rc_fail, 1)
+            hist3 = read_diag_history(rt3, limit=5)
+            self.assertEqual(len(hist3), 1)
+            self.assertFalse(hist3[0]["ok"])
+            self.assertEqual(hist3[0]["asr_chunks"], 3)
+            self.assertEqual(len(hist3[0]["asr_chunk_secs"]), 3)
+            self.assertGreaterEqual(hist3[0]["asr_retries"], 5)
+            reset_rate_limit_pacers()
+
+    def test_platform_deliver_text_clipboard_only_across_macos_win_and_linux(self) -> None:
+        from agent_voice_input.platform_linux import LinuxPlatform
+        from agent_voice_input.platform_macos import MacOSPlatform
+        from agent_voice_input.platform_wsl import WslPlatform
+
+        win = ForegroundWindow(hwnd=123, process="Ghostty", title="shell")
+
+        # 1. MacOSPlatform: clipboard_only writes persistently without Cmd+V or focus beep
+        mac = MacOSPlatform(Config(), env={})
+        mac_copied: list[str] = []
+        mac_beeps: list[str] = []
+        with (
+            unittest.mock.patch.object(mac, "_shim_supports_paste_clip", return_value=False),
+            unittest.mock.patch.object(mac, "_copy_to_clipboard", side_effect=lambda t: (mac_copied.append(t), True)[1]),
+            unittest.mock.patch.object(mac, "beep", side_effect=mac_beeps.append),
+            unittest.mock.patch.object(mac, "_query_paste_foreground_window", side_effect=AssertionError("must not probe fg")),
+        ):
+            out_mac = mac.deliver_text("hello mac", seq_id=1, origin_window=win, clipboard_only=True)
+        self.assertEqual((out_mac.pasted, out_mac.clipboard, out_mac.reason, out_mac.used_clipboard_paste), (False, True, "clipboard_only", False))
+        self.assertEqual(mac_copied, ["hello mac"])
+        self.assertEqual(mac_beeps, [])
+
+        # 2. WinShimPlatformBase (WslPlatform / WindowsPlatform): sends force_clipboard_only + suppress_beep directly
+        wsl = WslPlatform(Config(), env={})
+        seen_rpcs: list[dict[str, Any]] = []
+
+        def _fake_rpc(req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            seen_rpcs.append(dict(req))
+            return {"ok": True, "clipboard": True, "pasted": False, "reason": "clipboard_only", "fg_process": "WindowsTerminal"}
+
+        with unittest.mock.patch.object(wsl, "_dispatch_paste_rpc", side_effect=_fake_rpc):
+            out_win = wsl.deliver_text("hello win", seq_id=2, origin_window=win, clipboard_only=True)
+        self.assertEqual((out_win.pasted, out_win.clipboard, out_win.reason, out_win.used_clipboard_paste), (False, True, "clipboard_only", False))
+        self.assertEqual(len(seen_rpcs), 1)
+        self.assertTrue(seen_rpcs[0].get("force_clipboard_only"))
+        self.assertTrue(seen_rpcs[0].get("suppress_beep"))
+
+        # 3. LinuxPlatform: writes persistent clipboard directly without tmux/xdotool or focus beep
+        lin = LinuxPlatform(Config(), env={"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"})
+        lin_copied: list[str] = []
+        lin_beeps: list[str] = []
+        with (
+            unittest.mock.patch.object(lin, "_write_persistent_clipboard", side_effect=lambda t, **_kw: (lin_copied.append(t), True)[1]),
+            unittest.mock.patch.object(lin, "beep", side_effect=lin_beeps.append),
+        ):
+            out_lin = lin.deliver_text(
+                "hello linux",
+                seq_id=3,
+                origin_window=ForegroundWindow(hwnd=456, process="kitty", tmux_pane="%1"),
+                clipboard_only=True,
+            )
+        self.assertEqual((out_lin.pasted, out_lin.clipboard, out_lin.reason, out_lin.used_clipboard_paste), (False, True, "clipboard_only", False))
+        self.assertEqual(lin_copied, ["hello linux"])
+        self.assertEqual(lin_beeps, [])
 
 
 if __name__ == "__main__":

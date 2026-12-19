@@ -1106,7 +1106,7 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
             audio_dir = resolve_archive_audio_dir(env)
             tr_dir = resolve_archive_transcripts_dir(env)
 
-            # 1. Silence, empty ASR, ASR error, delivery failed, cancelled, retry -> 0 archived
+            # 1. Silence, empty ASR, ASR error, delivery failed, cancelled, selftest_wav, probe_route -> 0 archived
             run_pipeline_once(_silence_wav(), cfg=cfg, asr_provider=_StubAsr("x"), dry_run=True, env=env)
             run_pipeline_once(wav, cfg=cfg, asr_provider=_StubAsr("   "), dry_run=True, env=env)
             with self.assertRaises(AsrError):
@@ -1119,11 +1119,39 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
                 env=env,
             )
             run_pipeline_once(wav, cfg=cfg, asr_provider=_StubAsr("cancelled"), is_cancelled=lambda: True, dry_run=True, env=env)
-            run_pipeline_once(wav, cfg=cfg, asr_provider=_StubAsr("retry"), audio_source="retry", dry_run=True, env=env)
             run_pipeline_once(wav, cfg=cfg, asr_provider=_StubAsr("selftest"), audio_source="selftest_wav", dry_run=True, env=env)
+            run_pipeline_once(wav, cfg=cfg, asr_provider=_StubAsr("probe"), audio_source="probe_route", dry_run=True, env=env)
 
             self.assertEqual(list_saved_recordings(audio_dir), [])
             self.assertEqual(list(tr_dir.glob("*.jsonl")) if tr_dir.exists() else [], [])
+
+            # 1b. audio_source="retry" archives transcript (audio_file=None) when save_transcripts=True,
+            #     while skipping save_audio to avoid duplicating gate-trimmed failed/ clips.
+            res_retry_arch = run_pipeline_once(
+                wav, cfg=cfg, asr_provider=_StubAsr("重试归档文本"), audio_source="retry", dry_run=True, env=env
+            )
+            self.assertTrue(res_retry_arch.ok)
+            self.assertEqual(list_saved_recordings(audio_dir), [])
+            retry_files = list(tr_dir.glob("*.jsonl"))
+            self.assertEqual(len(retry_files), 1)
+            retry_rows = [json.loads(ln) for ln in retry_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(retry_rows), 1)
+            self.assertEqual(retry_rows[0]["final"], "重试归档文本")
+            self.assertIsNone(retry_rows[0]["audio_file"])
+            self.assertEqual(retry_rows[0]["id"], res_retry_arch.utterance_id)
+
+            # Retry with save_audio=True & save_transcripts=False writes neither audio nor transcripts.
+            cfg_audio_only = Config(
+                archive=ArchiveConfig(save_transcripts=False, save_audio=True, audio_max_count=5),
+                refiner=RefinerConfig(provider="off"),
+            )
+            run_pipeline_once(
+                wav, cfg=cfg_audio_only, asr_provider=_StubAsr("仅音频不重复落盘"), audio_source="retry", dry_run=True, env=env
+            )
+            self.assertEqual(list_saved_recordings(audio_dir), [])
+            retry_rows_after = [json.loads(ln) for ln in retry_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(retry_rows_after), 1)
+            retry_files[0].unlink()
 
             # 2. Daemon close() waits for slow in-flight archive thread and links 1:1 ID across all 3 places
             archive_entered = threading.Event()

@@ -2370,6 +2370,7 @@ class LinuxPlatform:
         before_commit: Callable[[], bool] | None = None,
         same_window_verifier: Callable[[ForegroundWindow], bool] | None = None,
         deadline: float | None = None,
+        clipboard_only: bool = False,
     ) -> PasteOutcome:
         eff_deadline = (
             deadline if deadline is not None else (time.monotonic() + LINUX_DELIVER_BUDGET_SEC)
@@ -2395,7 +2396,9 @@ class LinuxPlatform:
         def _verify_same(cur_win: ForegroundWindow) -> bool:
             return invoke_same_window_verifier(same_window_verifier, cur_win, deadline=eff_deadline)
 
-        def _fallback_clipboard(reason_if_ok: str, fg_proc: str) -> PasteOutcome:
+        def _fallback_clipboard(
+            reason_if_ok: str, fg_proc: str, *, silent_focus_beep: bool = False
+        ) -> PasteOutcome:
             _ensure_settled()
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", fg_proc)
@@ -2404,7 +2407,7 @@ class LinuxPlatform:
                 fb_txt, deadline=eff_deadline, cap_sec=1.2
             )
             if clip_ok:
-                if not _is_beep_suppressed():
+                if not silent_focus_beep and not _is_beep_suppressed():
                     self.beep("focus")
                 return PasteOutcome(
                     False, True, reason_if_ok, fg_proc, used_clipboard_paste=False
@@ -2414,6 +2417,9 @@ class LinuxPlatform:
             )
 
         orig_proc = origin_window.process if origin_window is not None else ""
+
+        if clipboard_only:
+            return _fallback_clipboard("clipboard_only", orig_proc, silent_focus_beep=True)
 
         # Branch 2: Explicit origin_drifted -> persistent clipboard only.
         if origin_window is not None and origin_window.origin_drifted:

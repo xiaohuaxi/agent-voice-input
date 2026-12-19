@@ -844,7 +844,7 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             finally:
                 d_asr.close()
 
-    def test_retry_help_documents_default_paste_and_dry_run(self) -> None:
+    def test_retry_help_documents_default_clipboard_paste_and_dry_run(self) -> None:
         parser = cli_mod._build_parser()
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
@@ -852,7 +852,9 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
                 parser.parse_args(["retry", "--help"])
         self.assertEqual(ctx.exception.code, 0)
         help_txt = buf.getvalue()
-        self.assertIn("foreground window", help_txt)
+        self.assertIn("clipboard", help_txt.lower())
+        self.assertIn("--paste", help_txt)
+        self.assertIn("--no-paste", help_txt)
         self.assertIn("--dry-run", help_txt)
 
         # Bilingual README retry lines avoid '|' pipe ambiguity

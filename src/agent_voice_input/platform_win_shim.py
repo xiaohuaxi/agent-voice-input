@@ -1193,6 +1193,7 @@ class WinShimPlatformBase(JsonlShimMixin):
         before_clipboard_write: Callable[[], None] | None = None,
         before_commit: Callable[[], bool] | None = None,
         same_window_verifier: Callable[[ForegroundWindow], bool] | None = None,
+        clipboard_only: bool = False,
     ) -> PasteOutcome:
         eff_hwnd = target_hwnd or (origin_window.hwnd if origin_window is not None else 0)
         origin_proc = normalize_app_token(origin_window.process) if origin_window is not None else ""
@@ -1206,6 +1207,7 @@ class WinShimPlatformBase(JsonlShimMixin):
             reason: str = "focus_changed",
             *,
             rpc_deadline: float | None = None,
+            silent_focus_beep: bool = False,
         ) -> PasteOutcome:
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", "")
@@ -1222,7 +1224,7 @@ class WinShimPlatformBase(JsonlShimMixin):
             }
             if fallback_clipboard_text is not None:
                 fb_req["fallback_text"] = fallback_clipboard_text
-            if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
+            if silent_focus_beep or bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
                 fb_req["suppress_beep"] = True
             try:
                 res_fb = self._dispatch_paste_rpc(fb_req, timeout_sec=5.0, deadline=rpc_deadline)
@@ -1246,6 +1248,8 @@ class WinShimPlatformBase(JsonlShimMixin):
             before_clipboard_write()
         if cancelled_fn():
             return PasteOutcome(False, False, "cancelled", "")
+        if clipboard_only:
+            return _fallback_clipboard_via_shim("clipboard_only", silent_focus_beep=True)
         if origin_window is not None and origin_window.origin_drifted:
             return _fallback_clipboard_via_shim()
         orig_session_tok = ""

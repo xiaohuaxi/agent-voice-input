@@ -5672,6 +5672,374 @@ class SessionCtxTests(unittest.TestCase):
                     )
                     self.assertNotIn("LateDiskTerm", chat_body)
 
+    def test_openrouter_300s_chunking_and_provider_hard_caps(self) -> None:
+        import io
+        import wave
+        from agent_voice_input.asr_base import BaseAsrProvider
+        from agent_voice_input.asr_providers import (
+            AudioTranscriptionsAsrProvider,
+            DEEPSEEK_ASR_MAX_CHUNK_SEC,
+            OPENROUTER_ASR_MAX_CHUNK_SEC,
+            OpenRouterASRProvider,
+        )
+        from agent_voice_input.daemon_pipeline import _transcribe_wav_chunks
+        from agent_voice_input.llm_common import AsrResult
+
+        env = {
+            "OPENROUTER_API_KEY": "sk-or-test-" + ("a" * 16),
+            "DASHSCOPE_API_KEY": "sk-ds-test-" + ("b" * 16),
+            "DEEPSEEK_API_KEY": "sk-dk-test-" + ("c" * 16),
+            "OPENAI_API_KEY": "sk-oai-test-" + ("d" * 16),
+            "DOUBAO_SPEECH_API_KEY": "db-key-" + ("e" * 16),
+            "GROQ_API_KEY": "gsk_test_" + ("f" * 16),
+            "SILICONFLOW_API_KEY": "sk-sf-test-" + ("g" * 16),
+            "GEMINI_API_KEY": "AIzaSyTestKey" + ("h" * 16),
+        }
+
+        def _make_prov(provider: str) -> BaseAsrProvider:
+            cfg = Config()
+            cfg.asr.provider = provider
+            return create_asr_provider(cfg, resolve_credentials(cfg, env), env=env)
+
+        or_prov = _make_prov("openrouter")
+        self.assertIsInstance(or_prov, OpenRouterASRProvider)
+        self.assertIsInstance(or_prov, AudioTranscriptionsAsrProvider)
+        self.assertEqual(or_prov.max_chunk_sec, 300.0)
+        self.assertEqual(OPENROUTER_ASR_MAX_CHUNK_SEC, 300.0)
+
+        # Direct AudioTranscriptionsAsrProvider instantiation for openrouter also sets 300s
+        cfg_or = Config()
+        cfg_or.asr.provider = "openrouter"
+        direct_or = AudioTranscriptionsAsrProvider(
+            cfg_or, resolve_credentials(cfg_or, env), provider_name="openrouter", env=env
+        )
+        self.assertEqual(direct_or.max_chunk_sec, 300.0)
+
+        # Other providers keep their existing hard ceilings
+        self.assertEqual(_make_prov("deepseek").max_chunk_sec, DEEPSEEK_ASR_MAX_CHUNK_SEC)
+        for p_name in ("dashscope", "openai", "doubao", "groq", "siliconflow", "gemini"):
+            self.assertIsNone(_make_prov(p_name).max_chunk_sec, p_name)
+
+        # Build fast synthetic PCM WAVs with clear 1s silent pauses between 70s voiced segments
+        sr = 16000
+        voiced_1s = (b"\xa8\x0d\x58\xf2") * (sr // 2)  # +/- 3496 alternating samples (1s)
+        pause_1s = b"\x00\x00" * sr
+
+        def _make_long_wav(seg_secs: Sequence[int]) -> bytes:
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                for idx, sec in enumerate(seg_secs):
+                    wf.writeframes(voiced_1s * sec)
+                    if idx + 1 < len(seg_secs):
+                        wf.writeframes(pause_1s)
+            return buf.getvalue()
+
+        wav_220s = _make_long_wav((70, 70, 78))  # ~220s total (>180s, <300s)
+        wav_340s = _make_long_wav((110, 110, 118))  # ~340s total (>300s)
+        wav_130s = _make_long_wav((64, 65))  # ~130s total (>115s, <180s)
+
+        class _CountingStubAsr(BaseAsrProvider):
+            def __init__(self, prov_name: str, cap: float | None, single_hop: bool = False) -> None:
+                self.provider_name = prov_name
+                self.max_chunk_sec = cap
+                self.single_hop = single_hop
+                self.calls = 0
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                self.calls += 1
+                return AsrResult("ok", self.provider_name, "m", 5, self.single_hop)
+
+        # Default (max_chunk_sec=None): OpenRouter 300s keeps 220s unsplit; DashScope 180s splits into 2
+        or_stub = _CountingStubAsr("openrouter", OPENROUTER_ASR_MAX_CHUNK_SEC)
+        _, or_chunks, _ = _transcribe_wav_chunks(wav_220s, eff_asr=or_stub, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=None)
+        self.assertEqual(or_chunks, 1)
+
+        ds_stub = _CountingStubAsr("dashscope", None)
+        _, ds_chunks, _ = _transcribe_wav_chunks(wav_220s, eff_asr=ds_stub, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=None)
+        self.assertEqual(ds_chunks, 2)
+
+        # Single-hop 610s keeps 340s unsplit, while OpenRouter 300s splits 340s into 2
+        sh_stub = _CountingStubAsr("gemini", None, single_hop=True)
+        _, sh_chunks, _ = _transcribe_wav_chunks(wav_340s, eff_asr=sh_stub, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=None)
+        self.assertEqual(sh_chunks, 1)
+
+        or_340 = _CountingStubAsr("openrouter", OPENROUTER_ASR_MAX_CHUNK_SEC)
+        _, or_340_chunks, _ = _transcribe_wav_chunks(wav_340s, eff_asr=or_340, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=None)
+        self.assertEqual(or_340_chunks, 2)
+
+        # Explicit override smaller than provider cap is respected; larger than provider cap is clamped
+        or_small = _CountingStubAsr("openrouter", OPENROUTER_ASR_MAX_CHUNK_SEC)
+        _, or_small_chunks, _ = _transcribe_wav_chunks(wav_220s, eff_asr=or_small, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=100.0)
+        self.assertGreaterEqual(or_small_chunks, 3)
+
+        or_clamped = _CountingStubAsr("openrouter", OPENROUTER_ASR_MAX_CHUNK_SEC)
+        _, or_clamped_chunks, _ = _transcribe_wav_chunks(wav_340s, eff_asr=or_clamped, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=400.0)
+        self.assertEqual(or_clamped_chunks, 2)
+
+        dk_clamped = _CountingStubAsr("deepseek", DEEPSEEK_ASR_MAX_CHUNK_SEC)
+        _, dk_clamped_chunks, _ = _transcribe_wav_chunks(wav_130s, eff_asr=dk_clamped, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=180.0)
+        self.assertEqual(dk_clamped_chunks, 2)
+
+    def test_plain_429_triggers_pacer_cooldown_serialization_and_retry_after_widening(self) -> None:
+        from agent_voice_input.http_retry import _RATE_PACER
+
+        reset_rate_limit_pacers()
+        key = "openrouter|openrouter.ai|plain429"
+        # 1. Plain 429 (is_concurrency=False) sets serialize_until and widens min_interval from Retry-After
+        _RATE_PACER.note_rate_limit(key, now=100.0, retry_after_sec=1.0, is_concurrency=False)
+        b = _RATE_PACER._buckets[key]
+        self.assertGreaterEqual(b.serialize_until, 160.0)
+        self.assertAlmostEqual(b.min_interval_sec, 1.0, places=3)
+        self.assertAlmostEqual(b.next_allowed_at, 101.0, places=3)
+
+        # 2. Repeated 429 during cooldown widens min_interval_sec smoothly up to cap,
+        #    while huge Retry-After still governs next_allowed_at without corrupting min_interval_sec beyond cap.
+        _RATE_PACER.note_rate_limit(key, now=102.0, retry_after_sec=None, is_concurrency=False)
+        self.assertAlmostEqual(b.min_interval_sec, 1.5, places=3)
+        _RATE_PACER.note_rate_limit(key, now=103.0, retry_after_sec=50.0, is_concurrency=False)
+        self.assertAlmostEqual(b.min_interval_sec, _RATE_PACER.MAX_ADAPTIVE_MIN_INTERVAL_SEC, places=3)
+        self.assertAlmostEqual(b.next_allowed_at, 153.0, places=3)
+
+        # 3. Concurrent callers under plain 429 cooldown serialize strictly (peak_active == 1)
+        reset_rate_limit_pacers()
+        key2 = "openrouter|openrouter.ai|serial429"
+        now_real = time.monotonic()
+        _RATE_PACER.note_rate_limit(
+            key2,
+            now=now_real,
+            retry_after_sec=None,
+            is_concurrency=False,
+            min_interval_sec=0.01,
+            cooldown_sec=10.0,
+        )
+        # Override interval & next_allowed_at to keep unit test deterministic and instant
+        with _RATE_PACER._lock:
+            _RATE_PACER._buckets[key2].min_interval_sec = 0.0
+            _RATE_PACER._buckets[key2].next_allowed_at = now_real
+        entered_first = threading.Event()
+        release_first = threading.Event()
+        second_started = threading.Event()
+        active_lock = threading.Lock()
+        active_cnt = [0]
+        peak_active = [0]
+
+        def _holder() -> None:
+            with _RATE_PACER.guard(key2, deadline=time.monotonic() + 5.0, clock_fn=time.monotonic, sleep_fn=lambda _s: None):
+                with active_lock:
+                    active_cnt[0] += 1
+                    peak_active[0] = max(peak_active[0], active_cnt[0])
+                entered_first.set()
+                release_first.wait(timeout=3.0)
+                with active_lock:
+                    active_cnt[0] -= 1
+
+        def _waiter() -> None:
+            self.assertTrue(entered_first.wait(timeout=2.0))
+            second_started.set()
+            with _RATE_PACER.guard(key2, deadline=time.monotonic() + 5.0, clock_fn=time.monotonic, sleep_fn=lambda _s: None):
+                with active_lock:
+                    active_cnt[0] += 1
+                    peak_active[0] = max(peak_active[0], active_cnt[0])
+                    active_cnt[0] -= 1
+
+        t1 = threading.Thread(target=_holder, daemon=True)
+        t2 = threading.Thread(target=_waiter, daemon=True)
+        t1.start()
+        t2.start()
+        self.assertTrue(second_started.wait(timeout=2.0))
+        time.sleep(0.05)
+        self.assertEqual(peak_active[0], 1)
+        release_first.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        self.assertEqual(peak_active[0], 1)
+        reset_rate_limit_pacers()
+
+    def test_rate_limit_extended_retries_within_timeout_budget_and_zero_retry_guard(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.http_retry import RATE_LIMIT_MIN_MAX_RETRIES, effective_max_retries_for_error
+
+        self.assertEqual(effective_max_retries_for_error(0, "rate_limit"), 0)
+        self.assertEqual(effective_max_retries_for_error(2, "rate_limit"), RATE_LIMIT_MIN_MAX_RETRIES)
+        self.assertEqual(effective_max_retries_for_error(7, "rate_limit"), 7)
+        self.assertEqual(effective_max_retries_for_error(2, "transient"), 2)
+        self.assertEqual(effective_max_retries_for_error(2, "never"), 2)
+
+        env = {
+            "OPENROUTER_API_KEY": "sk-or-test-" + ("r" * 16),
+            "DOUBAO_SPEECH_API_KEY": "db-key-" + ("d" * 16),
+        }
+        wav = _sample_wav()
+
+        def _run_or_case(
+            *,
+            max_retries: int,
+            timeout_sec: float,
+            responder: Any,
+            cancel_token: CancelToken | None = None,
+        ) -> tuple[AsrResult | None, AsrError | None, int, float]:
+            reset_rate_limit_pacers()
+            now_box = [1000.0]
+            calls = [0]
+
+            def _clk() -> float:
+                return now_box[0]
+
+            def _slp(sec: float) -> None:
+                now_box[0] += max(0.0, float(sec))
+
+            def _tx(req: HttpRequest) -> HttpResponse:
+                calls[0] += 1
+                self.assertLessEqual(req.timeout_sec, max(0.005, (1000.0 + timeout_sec) - now_box[0]) + 1e-6)
+                now_box[0] += min(0.2, float(req.timeout_sec))
+                return responder(calls[0], req)
+
+            cfg = Config()
+            cfg.asr.provider = "openrouter"
+            cfg.asr.max_retries = max_retries
+            cfg.asr.timeout_sec = timeout_sec
+            prov = create_asr_provider(
+                cfg,
+                resolve_credentials(cfg, env),
+                env=env,
+                transport=_tx,
+                clock_fn=_clk,
+                sleep_fn=_slp,
+                rand_fn=lambda: 0.0,
+            )
+            try:
+                res = prov.transcribe(wav, cancel_token=cancel_token)
+                return res, None, calls[0], now_box[0] - 1000.0
+            except AsrError as err:
+                return None, err, calls[0], now_box[0] - 1000.0
+
+        # 1. max_retries=2, timeout=60s: 5 consecutive HTTP 429 then 200 -> succeeds with retries=5
+        res_ok, err_ok, calls_ok, _ = _run_or_case(
+            max_retries=2,
+            timeout_sec=60.0,
+            responder=lambda n, _r: (
+                HttpResponse(429, {"Retry-After": "1"}, b'{"error":{"message":"rate limited"}}')
+                if n <= 5
+                else HttpResponse(200, {"content-type": "application/json"}, b'{"text":"recovered after 5x429"}')
+            ),
+        )
+        self.assertIsNone(err_ok)
+        assert res_ok is not None
+        self.assertEqual(res_ok.text, "recovered after 5x429")
+        self.assertEqual(res_ok.retries, 5)
+        self.assertEqual(calls_ok, 6)
+
+        # 2. Persistent 429 exhausts 5 retries and attaches retries_used=5 on AsrError
+        res_ex, err_ex, calls_ex, _ = _run_or_case(
+            max_retries=2,
+            timeout_sec=60.0,
+            responder=lambda _n, _r: HttpResponse(429, {"Retry-After": "1"}, b'{"error":{"message":"rate limited"}}'),
+        )
+        self.assertIsNone(res_ex)
+        assert err_ex is not None
+        self.assertEqual(calls_ex, 6)
+        self.assertEqual(err_ex.retries_used, 5)
+
+        # 3. Transient 503 is NOT widened beyond cfg.asr.max_retries=2
+        _, err_503, calls_503, _ = _run_or_case(
+            max_retries=2,
+            timeout_sec=60.0,
+            responder=lambda _n, _r: HttpResponse(503, {}, b'{"error":{"message":"unavailable"}}'),
+        )
+        assert err_503 is not None
+        self.assertEqual(calls_503, 3)
+        self.assertEqual(err_503.retries_used, 2)
+
+        # 4. Permanent HTTP 400 is never retried
+        _, err_400, calls_400, _ = _run_or_case(
+            max_retries=2,
+            timeout_sec=60.0,
+            responder=lambda _n, _r: HttpResponse(400, {}, b'{"error":{"message":"bad request"}}'),
+        )
+        assert err_400 is not None
+        self.assertEqual(calls_400, 1)
+        self.assertEqual(err_400.retries_used, 0)
+
+        # 5. Tight timeout_sec stops 429 retries strictly within budget (never exceeding timeout_sec)
+        _, err_budget, calls_budget, elapsed_budget = _run_or_case(
+            max_retries=2,
+            timeout_sec=3.5,
+            responder=lambda _n, _r: HttpResponse(429, {"Retry-After": "1"}, b'{"error":{"message":"rate limited"}}'),
+        )
+        assert err_budget is not None
+        self.assertLess(calls_budget, 6)
+        self.assertGreaterEqual(calls_budget, 2)
+        self.assertLessEqual(elapsed_budget, 3.5)
+        self.assertEqual(err_budget.retries_used, calls_budget - 1)
+
+        # 6. Explicit max_retries=0 strictly allows ZERO retries even on HTTP 429
+        _, err_zero, calls_zero, _ = _run_or_case(
+            max_retries=0,
+            timeout_sec=60.0,
+            responder=lambda _n, _r: HttpResponse(429, {"Retry-After": "1"}, b'{"error":{"message":"rate limited"}}'),
+        )
+        assert err_zero is not None
+        self.assertEqual(calls_zero, 1)
+        self.assertEqual(err_zero.retries_used, 0)
+
+        # 7. CancelToken aborts 429 retry loop cleanly without further attempts
+        tok = CancelToken()
+
+        def _cancel_after_first(n: int, _r: HttpRequest) -> HttpResponse:
+            if n == 1:
+                tok.cancel("cancelled")
+            return HttpResponse(429, {"Retry-After": "1"}, b'{"error":{"message":"rate limited"}}')
+
+        res_can, err_can, calls_can, _ = _run_or_case(
+            max_retries=2,
+            timeout_sec=60.0,
+            responder=_cancel_after_first,
+            cancel_token=tok,
+        )
+        self.assertIsNone(err_can)
+        assert res_can is not None
+        self.assertEqual(res_can.text, "")
+        self.assertEqual(calls_can, 1)
+
+        # 8. DoubaoAsrProvider also honors extended 429 retries and records retries_used on failure
+        reset_rate_limit_pacers()
+        reset_doubao_slot_cache()
+        db_now = [2000.0]
+        db_calls = [0]
+
+        def _db_tx(_req: HttpRequest) -> HttpResponse:
+            db_calls[0] += 1
+            db_now[0] += 0.1
+            return HttpResponse(
+                429,
+                {"x-api-status-code": "45000292", "x-api-message": "quota exceeded for types: qps"},
+                b"{}",
+            )
+
+        cfg_db = Config()
+        cfg_db.asr.provider = "doubao"
+        cfg_db.asr.doubao_resource_id = "volc.bigasr.auc_turbo"
+        cfg_db.asr.max_retries = 2
+        cfg_db.asr.timeout_sec = 60.0
+        prov_db = create_asr_provider(
+            cfg_db,
+            resolve_credentials(cfg_db, env),
+            env=env,
+            transport=_db_tx,
+            clock_fn=lambda: db_now[0],
+            sleep_fn=lambda s: db_now.__setitem__(0, db_now[0] + max(0.0, float(s))),
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(AsrError) as cm_db:
+            prov_db.transcribe(wav)
+        self.assertEqual(db_calls[0], 6)
+        self.assertEqual(cm_db.exception.retries_used, 5)
+        reset_rate_limit_pacers()
+
 
 if __name__ == "__main__":
     unittest.main()

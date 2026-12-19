@@ -443,6 +443,19 @@ def format_http_error_summary(status: int, category: str, *, prefix: str = "") -
     return f"{lead}HTTP {status} ({category})"
 
 
+RATE_LIMIT_MIN_MAX_RETRIES: int = 5
+
+
+def effective_max_retries_for_error(max_retries: int, retry_kind: str) -> int:
+    """Return effective retry cap for ``retry_kind`` while strictly honoring ``max_retries == 0``."""
+    base = max(0, int(max_retries))
+    if base <= 0:
+        return 0
+    if retry_kind == "rate_limit":
+        return max(base, RATE_LIMIT_MIN_MAX_RETRIES)
+    return base
+
+
 def compute_retry_delay(
     retry_kind: str,
     retry_index: int,
@@ -476,6 +489,7 @@ class _ProviderRatePacer:
     """Lightweight per-credential request pacer activated ONLY after a real rate-limit event."""
 
     DEFAULT_MIN_INTERVAL_SEC = 0.55
+    MAX_ADAPTIVE_MIN_INTERVAL_SEC = 2.0
     DEFAULT_COOLDOWN_SEC = 60.0
 
     def __init__(self) -> None:
@@ -498,16 +512,33 @@ class _ProviderRatePacer:
     ) -> None:
         if not key:
             return
+        del is_concurrency  # Any HTTP 429 / rate_limit serializes during cooldown to prevent chunk collision.
         with self._lock:
             b = self._buckets.get(key)
+            was_cooling = b is not None and now < b.cooldown_until
             if b is None:
                 b = _PacerBucket()
                 self._buckets[key] = b
-            b.min_interval_sec = max(b.min_interval_sec, float(min_interval_sec))
-            b.cooldown_until = max(b.cooldown_until, now + float(cooldown_sec))
-            if is_concurrency:
-                b.serialize_until = max(b.serialize_until, now + float(cooldown_sec))
-            floor_wait = float(retry_after_sec) if (retry_after_sec and retry_after_sec > 0) else b.min_interval_sec
+            base_interval = max(b.min_interval_sec, float(min_interval_sec))
+            if was_cooling:
+                base_interval = min(
+                    self.MAX_ADAPTIVE_MIN_INTERVAL_SEC,
+                    max(base_interval, b.min_interval_sec * 1.5),
+                )
+            if retry_after_sec is not None and retry_after_sec > 0:
+                base_interval = max(
+                    base_interval,
+                    min(float(retry_after_sec), self.MAX_ADAPTIVE_MIN_INTERVAL_SEC),
+                )
+            b.min_interval_sec = base_interval
+            cd_until = now + float(cooldown_sec)
+            b.cooldown_until = max(b.cooldown_until, cd_until)
+            b.serialize_until = max(b.serialize_until, cd_until)
+            floor_wait = (
+                max(b.min_interval_sec, float(retry_after_sec))
+                if (retry_after_sec is not None and retry_after_sec > 0)
+                else b.min_interval_sec
+            )
             b.next_allowed_at = max(b.next_allowed_at, now + floor_wait)
 
     @contextlib.contextmanager

@@ -129,6 +129,7 @@ def _run_wav_or_live(
     env: dict[str, str],
     suppress_stdout_on_paste: bool = False,
     force_print: bool = False,
+    clipboard_only: bool = False,
 ) -> int:
     from .config import (
         get_runtime_dir,
@@ -242,7 +243,7 @@ def _run_wav_or_live(
         try:
             res = run_pipeline_once(
                 raw_wav, cfg=cfg, platform=plat, origin_window=win, window_title_override=title,
-                audio_source=src, dry_run=dry_run, runtime_dir=rt_dir, env=env,
+                audio_source=src, dry_run=dry_run, clipboard_only=clipboard_only, runtime_dir=rt_dir, env=env,
                 build_id=pkg_build_id, resolved_refiner_provider=resolved_ref_prov,
             )
         except Exception as exc:
@@ -267,6 +268,18 @@ def _run_wav_or_live(
                 err_rec["skipped_reason"] = sk_err
             if pr_err := str(getattr(exc, "_paste_reason", "") or ""):
                 err_rec["paste_reason"] = pr_err
+            asr_chunks_err = int(getattr(exc, "_asr_chunks", 1) or 1)
+            if asr_chunks_err > 1:
+                err_rec["asr_chunks"] = asr_chunks_err
+                asr_chunk_secs_err = getattr(exc, "_asr_chunk_secs", ())
+                if asr_chunk_secs_err:
+                    err_rec["asr_chunk_secs"] = list(asr_chunk_secs_err)
+            asr_retries_err = max(
+                int(getattr(exc, "_asr_retries", 0) or 0),
+                int(getattr(exc, "retries_used", 0) or 0),
+            )
+            if asr_retries_err > 0:
+                err_rec["asr_retries"] = asr_retries_err
             if saved_p:
                 err_rec["saved_audio"] = redact_secrets(
                     saved_p, env, cfg=cfg, extra_secrets=creds_err.all_secret_values()
@@ -385,10 +398,16 @@ def _run_wav_or_live(
                 print(res.final_text)
         else:
             if suppress_stdout_on_paste and res.paste is not None and res.paste.clipboard:
-                print(
-                    f"[agent-voice-input] copied to clipboard ({len(res.final_text)} chars; {res.paste.reason})",
-                    file=sys.stderr,
-                )
+                if res.paste.reason == "clipboard_only":
+                    print(
+                        f"[agent-voice-input] copied to clipboard ({len(res.final_text)} chars; ready to paste)",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"[agent-voice-input] copied to clipboard ({len(res.final_text)} chars; {res.paste.reason})",
+                        file=sys.stderr,
+                    )
             print(res.final_text)
         return 0
     finally:
@@ -445,6 +464,7 @@ def _cmd_retry(args: argparse.Namespace, cfg: Config, env: dict[str, str]) -> in
         env=env,
         suppress_stdout_on_paste=True,
         force_print=bool(getattr(args, "print_stdout", False)),
+        clipboard_only=(not bool(getattr(args, "paste", False))),
     )
 
 

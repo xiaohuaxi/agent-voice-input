@@ -4380,6 +4380,7 @@ class MacOSPlatform(JsonlShimMixin):
         before_clipboard_write: Callable[[], None] | None = None,
         before_commit: Callable[[], bool] | None = None,
         same_window_verifier: Callable[[ForegroundWindow], bool] | None = None,
+        clipboard_only: bool = False,
     ) -> PasteOutcome:
         del target_hwnd
         cancelled_fn = lambda: bool(is_cancelled is not None and is_cancelled())
@@ -4403,7 +4404,9 @@ class MacOSPlatform(JsonlShimMixin):
         def _is_beep_suppressed() -> bool:
             return bool(suppress_beep() if callable(suppress_beep) else suppress_beep)
 
-        def _fallback_to_clipboard(reason_if_ok: str, fg_proc: str) -> PasteOutcome:
+        def _fallback_to_clipboard(
+            reason_if_ok: str, fg_proc: str, *, silent_focus_beep: bool = False
+        ) -> PasteOutcome:
             _ensure_clipboard_settled()
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", fg_proc)
@@ -4416,7 +4419,7 @@ class MacOSPlatform(JsonlShimMixin):
             else:
                 clip_ok = self._copy_to_clipboard(fb_txt)
                 clip_reason = "clipboard_failed"
-            if clip_ok and not _is_beep_suppressed():
+            if clip_ok and not silent_focus_beep and not _is_beep_suppressed():
                 self.beep("focus")
             return PasteOutcome(
                 False,
@@ -4432,6 +4435,12 @@ class MacOSPlatform(JsonlShimMixin):
         def _direct_success(reason_ok: str, fg_proc: str) -> PasteOutcome:
             return PasteOutcome(True, False, reason_ok, fg_proc, used_clipboard_paste=False)
 
+        if clipboard_only:
+            return _fallback_to_clipboard(
+                "clipboard_only",
+                origin_window.process if origin_window else "",
+                silent_focus_beep=True,
+            )
         pre_hold_deadline = deadline_after(MACOS_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
         if origin_window is not None and origin_window.origin_drifted:
             return _fallback_to_clipboard("focus_changed", origin_window.process or "")

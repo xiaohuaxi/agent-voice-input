@@ -51,6 +51,7 @@ from .http_retry import (
     _RATE_PACER,
     classify_http_failure,
     compute_retry_delay,
+    effective_max_retries_for_error,
 )
 from .http_transport import (
     HttpRequest,
@@ -81,12 +82,14 @@ class AsrError(RuntimeError):
         retry_kind: str = "never",
         retry_after_sec: float | None = None,
         is_concurrency_limit: bool = False,
+        retries_used: int = 0,
     ) -> None:
         safe = redact_secrets(message, env, cfg=cfg, extra_secrets=extra_secrets)
         super().__init__(safe)
         self.retry_kind = retry_kind
         self.retry_after_sec = retry_after_sec
         self.is_concurrency_limit = is_concurrency_limit
+        self.retries_used = max(0, int(retries_used))
         self.__cause__ = None
         self.__context__ = None
         self.__suppress_context__ = True
@@ -647,6 +650,7 @@ class BaseAsrProvider:
         retry_kind: str = "never",
         retry_after_sec: float | None = None,
         is_concurrency_limit: bool = False,
+        retries_used: int = 0,
     ) -> AsrError:
         secrets = [*self.creds.all_secret_values(), *extra_secrets]
         return AsrError(
@@ -657,6 +661,7 @@ class BaseAsrProvider:
             retry_kind=retry_kind,
             retry_after_sec=retry_after_sec,
             is_concurrency_limit=is_concurrency_limit,
+            retries_used=retries_used,
         )
 
     def _fail_http(
@@ -827,7 +832,8 @@ class BaseAsrProvider:
                 retry_after_sec=err.retry_after_sec,
                 is_concurrency=err.is_concurrency_limit,
             )
-        if retries_used >= max_retries:
+        eff_max_retries = effective_max_retries_for_error(max_retries, err.retry_kind)
+        if retries_used >= eff_max_retries:
             return False
         if eff_cancelled is not None and eff_cancelled():
             return False
@@ -904,6 +910,7 @@ class BaseAsrProvider:
                 ):
                     if eff_cancelled is not None and eff_cancelled():
                         return "", retries_used, True
+                    err.retries_used = retries_used
                     raise
                 retries_used += 1
 

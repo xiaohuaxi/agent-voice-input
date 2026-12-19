@@ -260,28 +260,33 @@ class DashScopeAsrProvider(BaseAsrProvider):
                         "DashScope hotword recitation detected; insufficient timeout budget for rescue",
                         extra_secrets=(cred.value,),
                         retry_kind="transient",
+                        retries_used=retries_used,
                     )
                 remaining_retries = max(0, max(0, int(self.cfg.asr.max_retries)) - retries_used)
-                rescue_raw, rescue_retries, rescue_cancelled = self._execute_with_retry(
-                    deadline=deadline,
-                    pacer_key=pacer_key,
-                    is_cancelled=eff_cancelled,
-                    cancel_token=cancel_token,
-                    max_retries_override=remaining_retries,
-                    attempt_fn=lambda rem: route_fn(
-                        url,
-                        headers,
-                        model,
-                        data_uri,
-                        "",
-                        cred.value,
-                        timeout_sec=rem,
+                try:
+                    rescue_raw, rescue_retries, rescue_cancelled = self._execute_with_retry(
                         deadline=deadline,
                         pacer_key=pacer_key,
                         is_cancelled=eff_cancelled,
                         cancel_token=cancel_token,
-                    ),
-                )
+                        max_retries_override=remaining_retries,
+                        attempt_fn=lambda rem: route_fn(
+                            url,
+                            headers,
+                            model,
+                            data_uri,
+                            "",
+                            cred.value,
+                            timeout_sec=rem,
+                            deadline=deadline,
+                            pacer_key=pacer_key,
+                            is_cancelled=eff_cancelled,
+                            cancel_token=cancel_token,
+                        ),
+                    )
+                except AsrError as rescue_err:
+                    rescue_err.retries_used = retries_used + max(0, int(rescue_err.retries_used))
+                    raise
                 retries_used += rescue_retries
                 if rescue_cancelled:
                     cancelled = True
@@ -833,8 +838,23 @@ def _is_openai_gpt_transcribe_model(provider_name: str, model: str) -> bool:
     return slug == "gpt-transcribe" or slug.startswith("gpt-transcribe-")
 
 
+OPENROUTER_ASR_MAX_CHUNK_SEC = 300.0
+
+
 class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
     provider_name = "openai-compatible"
+
+    def __init__(
+        self,
+        cfg: Config,
+        creds: ProviderCredentials,
+        *,
+        provider_name: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(cfg, creds, provider_name=provider_name, **kwargs)
+        if self.provider_name == "openrouter" and self.max_chunk_sec is None:
+            self.max_chunk_sec = OPENROUTER_ASR_MAX_CHUNK_SEC
 
     def transcribe(
         self,
@@ -1025,6 +1045,13 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             is_single_hop_refined=False,
             retries=retries_used,
         )
+
+
+class OpenRouterASRProvider(AudioTranscriptionsAsrProvider):
+    """Dedicated OpenRouter STT provider (300s chunk ceiling: 3.1 MB MP3 / 12.8 MB WAV fallback < 25 MB)."""
+
+    provider_name = "openrouter"
+    max_chunk_sec = OPENROUTER_ASR_MAX_CHUNK_SEC
 
 
 OpenAICompatAsrProvider = AudioTranscriptionsAsrProvider
@@ -1587,6 +1614,8 @@ def create_asr_provider(
     if resolved_api == "chat-completions":
         return ChatAudioAsrProvider(cfg, eff_creds, provider_name=provider_name, **kwargs)
     if resolved_api == "audio-transcriptions":
+        if provider_name == "openrouter":
+            return OpenRouterASRProvider(cfg, eff_creds, **kwargs)
         return AudioTranscriptionsAsrProvider(
             cfg, eff_creds, provider_name=provider_name, **kwargs
         )

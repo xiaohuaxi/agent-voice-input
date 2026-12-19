@@ -467,17 +467,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_once.add_argument("--title", help="Optional window title override for session matching")
     p_retry = sub.add_parser(
         "retry",
-        help="List or re-run saved failed voice recordings (default: paste to active window; use --dry-run to view only)",
+        help="List or re-run saved failed voice recordings (default: copy to clipboard without auto-pasting; use --paste to auto-paste)",
         description=(
             "List or re-run saved failed voice recordings. By default, re-running a clip calls your "
-            "configured cloud provider and attempts to paste into the current foreground window; "
-            "--print also prints recovered text to stdout; use --dry-run to view without clipboard/paste."
+            "configured cloud provider and copies recovered text persistently to the clipboard without "
+            "auto-pasting into the foreground window; pass --paste to auto-paste, --print to also print "
+            "to stdout when auto-pasted, or --dry-run to view without clipboard/paste."
         ),
     )
     _add_common_flags(p_retry, is_sub=True)
     p_retry.add_argument("target", nargs="?", default="", help="Optional 1-based index (1=newest), filename, substring, or path")
     p_retry.add_argument("-l", "--list", action="store_true", dest="list_only", help="List saved failed recordings without running")
     p_retry.add_argument("--dry-run", action="store_true", help="Print Stage 1 & Stage 2 output without clipboard/paste")
+    p_retry.add_argument(
+        "--paste",
+        action="store_true",
+        dest="paste",
+        default=False,
+        help="Automatically paste recovered text into the current foreground window (default: copy persistently to clipboard only)",
+    )
+    p_retry.add_argument(
+        "--no-paste",
+        action="store_false",
+        dest="paste",
+        help="Copy recovered text persistently to clipboard without auto-pasting (default; overrides an earlier --paste)",
+    )
     p_retry.add_argument(
         "--print",
         action="store_true",

@@ -94,6 +94,7 @@ class _DummyPlatform:
         self.outcome = outcome or PasteOutcome(True, True, "ok", "ghostty")
         self.closed = False
         self.deliver_calls: list[str] = []
+        self.deliver_kwargs: list[dict[str, object]] = []
 
     def start_event_listener(self, cb: object, *, stop_evt: object = None) -> None:
         del cb
@@ -102,8 +103,11 @@ class _DummyPlatform:
         return ForegroundWindow(hwnd=101, process="ghostty", title="agy")
 
     def deliver_text(self, text: str, seq_id: int, target_hwnd: int = 0, **kwargs: object) -> PasteOutcome:
-        del seq_id, target_hwnd, kwargs
+        del seq_id, target_hwnd
         self.deliver_calls.append(text)
+        self.deliver_kwargs.append(dict(kwargs))
+        if kwargs.get("clipboard_only"):
+            return PasteOutcome(False, True, "clipboard_only", "ghostty", used_clipboard_paste=False)
         return self.outcome
 
     def hud(self, *args: object, **kwargs: object) -> None:
@@ -344,24 +348,61 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
             }
             expected_text = "修复后的终端语音文本"
 
-            # 1. `retry` when pasted=True: stdout is empty (no duplicate terminal echo), stderr confirms paste
-            plat_pasted = _DummyPlatform(PasteOutcome(True, True, "ok", "ghostty"))
-            out1, err1 = io.StringIO(), io.StringIO()
+            # 1. Default `retry` (without --paste): copies persistently to clipboard (clipboard_only=True),
+            #    prints ready-to-paste notice on stderr and recovered text on stdout (no auto-paste).
+            plat_default = _DummyPlatform(PasteOutcome(True, True, "ok", "ghostty"))
+            out0, err0 = io.StringIO(), io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_pasted),
+                mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_default),
                 mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_DummyAsr(expected_text)),
-                redirect_stdout(out1),
-                redirect_stderr(err1),
+                redirect_stdout(out0),
+                redirect_stderr(err0),
             ):
-                rc1 = cli_mod.main(["retry", "unit-retry", "--refiner", "off"])
-            self.assertEqual(rc1, 0)
-            self.assertEqual(plat_pasted.deliver_calls, [expected_text])
-            self.assertEqual(out1.getvalue(), "")
-            self.assertIn(f"[agent-voice-input] pasted ({len(expected_text)} chars)", err1.getvalue())
+                rc0 = cli_mod.main(["retry", "unit-retry", "--refiner", "off"])
+            self.assertEqual(rc0, 0)
+            self.assertEqual(plat_default.deliver_calls, [expected_text])
+            self.assertTrue(plat_default.deliver_kwargs[0].get("clipboard_only"))
+            self.assertTrue(plat_default.deliver_kwargs[0].get("suppress_beep"))
+            self.assertEqual(out0.getvalue().strip(), expected_text)
+            self.assertIn(f"[agent-voice-input] copied to clipboard ({len(expected_text)} chars; ready to paste)", err0.getvalue())
             self.assertTrue(saved.is_file())
 
-            # 2. `retry --print` when pasted=True: prints recovered text to stdout as well
+            # 1b. `retry --no-paste` & `retry --paste --no-paste` stay clipboard-only (last flag wins)
+            for extra_flags in (["--no-paste"], ["--paste", "--no-paste"]):
+                plat_np = _DummyPlatform(PasteOutcome(True, True, "ok", "ghostty"))
+                out_np, err_np = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_np),
+                    mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_DummyAsr(expected_text)),
+                    redirect_stdout(out_np),
+                    redirect_stderr(err_np),
+                ):
+                    rc_np = cli_mod.main(["retry", "unit-retry", "--refiner", "off", *extra_flags])
+                self.assertEqual(rc_np, 0)
+                self.assertTrue(plat_np.deliver_kwargs[0].get("clipboard_only"))
+                self.assertIn("copied to clipboard", err_np.getvalue())
+
+            # 2. `retry --paste` (and `--no-paste --paste`): auto-pastes (clipboard_only not set), stdout empty
+            for paste_flags in (["--paste"], ["--no-paste", "--paste"]):
+                plat_pasted = _DummyPlatform(PasteOutcome(True, True, "ok", "ghostty"))
+                out1, err1 = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_pasted),
+                    mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_DummyAsr(expected_text)),
+                    redirect_stdout(out1),
+                    redirect_stderr(err1),
+                ):
+                    rc1 = cli_mod.main(["retry", "unit-retry", "--refiner", "off", *paste_flags])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(plat_pasted.deliver_calls, [expected_text])
+                self.assertNotIn("clipboard_only", plat_pasted.deliver_kwargs[0])
+                self.assertEqual(out1.getvalue(), "")
+                self.assertIn(f"[agent-voice-input] pasted ({len(expected_text)} chars)", err1.getvalue())
+
+            # 3. `retry --paste --print` when pasted=True: prints recovered text to stdout as well
             plat_print = _DummyPlatform(PasteOutcome(True, True, "ok", "ghostty"))
             out2, err2 = io.StringIO(), io.StringIO()
             with (
@@ -371,12 +412,12 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 redirect_stdout(out2),
                 redirect_stderr(err2),
             ):
-                rc2 = cli_mod.main(["retry", "unit-retry", "--refiner", "off", "--print"])
+                rc2 = cli_mod.main(["retry", "unit-retry", "--refiner", "off", "--paste", "--print"])
             self.assertEqual(rc2, 0)
             self.assertEqual(out2.getvalue().strip(), expected_text)
             self.assertIn("[agent-voice-input] pasted", err2.getvalue())
 
-            # 3. `retry` when focus changed (pasted=False, clipboard=True): still prints to stdout so text is visible
+            # 4. `retry --paste` when focus changed (pasted=False, clipboard=True): still prints to stdout so text is visible
             plat_clip = _DummyPlatform(PasteOutcome(False, True, "focus_changed", "chrome"))
             out3, err3 = io.StringIO(), io.StringIO()
             with (
@@ -386,12 +427,29 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 redirect_stdout(out3),
                 redirect_stderr(err3),
             ):
-                rc3 = cli_mod.main(["retry", "unit-retry", "--refiner", "off"])
+                rc3 = cli_mod.main(["retry", "unit-retry", "--refiner", "off", "--paste"])
             self.assertEqual(rc3, 0)
             self.assertEqual(out3.getvalue().strip(), expected_text)
             self.assertIn("copied to clipboard", err3.getvalue())
+            self.assertIn("focus_changed", err3.getvalue())
 
-            # 4. `once --file` preserves existing stdout printing contract even when pasted=True
+            # 5. `retry --dry-run`: skips delivery/clipboard completely, prints stage summary + text
+            plat_dry = _DummyPlatform(PasteOutcome(True, True, "ok", "ghostty"))
+            out_dry, err_dry = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_dry),
+                mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_DummyAsr(expected_text)),
+                redirect_stdout(out_dry),
+                redirect_stderr(err_dry),
+            ):
+                rc_dry = cli_mod.main(["retry", "unit-retry", "--refiner", "off", "--dry-run"])
+            self.assertEqual(rc_dry, 0)
+            self.assertEqual(plat_dry.deliver_calls, [])
+            self.assertEqual(out_dry.getvalue().strip(), expected_text)
+            self.assertIn("[stage1]", err_dry.getvalue())
+
+            # 6. `once --file` preserves existing stdout printing contract even when pasted=True
             plat_once = _DummyPlatform(PasteOutcome(True, True, "ok", "ghostty"))
             out4, err4 = io.StringIO(), io.StringIO()
             with (
