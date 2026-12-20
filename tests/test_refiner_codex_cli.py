@@ -6216,10 +6216,12 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
             import agent_voice_input.refiner_codex_cli as _codex_mod
 
             real_monotonic = time.monotonic
-            clock_offset = [0.0]
+            virtual_now: list[float | None] = [None]
 
             def _shifted_monotonic() -> float:
-                return real_monotonic() + clock_offset[0]
+                if virtual_now[0] is not None:
+                    return virtual_now[0]
+                return real_monotonic()
 
             class _ShiftedTime:
                 def __init__(self) -> None:
@@ -6257,15 +6259,21 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
 
                 def _spy_proc_wait(timeout: float | None = None) -> int:
                     if in_natural_wait[0] and timeout is not None:
-                        natural_wait_timeouts.append(float(timeout))
-                        return orig_proc_wait(timeout=timeout)
+                        step = float(timeout)
+                        if step <= 0.0:
+                            raise AssertionError(
+                                f"natural-exit wait requested non-positive timeout: {step!r}"
+                            )
+                        natural_wait_timeouts.append(step)
+                        assert virtual_now[0] is not None
+                        virtual_now[0] += step
+                        raise subprocess.TimeoutExpired(w.proc.args, step)
                     try:
                         return orig_proc_wait(timeout=timeout)
                     except subprocess.TimeoutExpired:
                         if not eof_shifted[0] and timeout == 0.3:
-                            rem_now = eff_dl_box[0] - shifted_time.monotonic()
-                            if rem_now > 0.18:
-                                clock_offset[0] += rem_now - 0.18
+                            now_real = real_monotonic()
+                            virtual_now[0] = max(now_real, eff_dl_box[0] - 0.18)
                             eof_shifted[0] = True
                             in_natural_wait[0] = True
                         raise
@@ -6287,15 +6295,28 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
                     res_short = ref_short.refine("short budget draft", session_key="sess-short")
                 self.assertTrue(eof_shifted[0], "expected EOF initial wait to trigger short-budget shift")
                 self.assertTrue(natural_wait_timeouts, "expected natural-exit wait loop to execute")
+                total_natural_wait = sum(natural_wait_timeouts)
+                self.assertGreater(
+                    total_natural_wait,
+                    0.10,
+                    f"natural-exit wait should consume remaining ~0.18s budget, got {natural_wait_timeouts!r}",
+                )
                 self.assertLess(
-                    sum(natural_wait_timeouts),
-                    0.45,
-                    f"natural-exit wait should be bounded by remaining budget (<0.6s), got {natural_wait_timeouts!r}",
+                    total_natural_wait,
+                    0.25,
+                    f"natural-exit wait should be bounded by remaining ~0.18s budget (<0.6s), got {natural_wait_timeouts!r}",
+                )
+                self.assertAlmostEqual(
+                    total_natural_wait,
+                    0.18,
+                    places=4,
+                    msg=f"natural-exit virtual wait should match 0.18s remaining budget, got {natural_wait_timeouts!r}",
                 )
                 self.assertEqual(res_short.used_fallback, "asr_draft")
                 self.assertEqual(len([e for e in _read_log(log_short) if e["event"] == "spawn"]), 1)
                 self.assertEqual(ref_short._get_pruned_disabled_features(str(fake_short)), frozenset())
             finally:
+                in_natural_wait[0] = False
                 ref_short.close()
 
             # 3. Cancellation arriving during worker.stop() cleanup must raise cancelled and never cache.

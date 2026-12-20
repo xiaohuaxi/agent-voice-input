@@ -5954,11 +5954,12 @@ class SessionCtxTests(unittest.TestCase):
         finally:
             release_first.set()
             entered_first.set()
-            if t1 is not None:
-                t1.join(timeout=3.0)
-            if t2 is not None:
-                t2.join(timeout=3.0)
-            reset_rate_limit_pacers()
+            try:
+                for th in (t1, t2):
+                    if th is not None and th.ident is not None:
+                        th.join(timeout=3.0)
+            finally:
+                reset_rate_limit_pacers()
 
     def test_rate_limit_extended_retries_within_timeout_budget_and_zero_retry_guard(self) -> None:
         from agent_voice_input.cancel import CancelToken
@@ -6476,11 +6477,12 @@ class SessionCtxTests(unittest.TestCase):
             self.assertGreaterEqual(sum(t2_sleeps), 10.0)
         finally:
             release_t1.set()
-            if th1 is not None:
-                th1.join(timeout=3.0)
-            if th2 is not None:
-                th2.join(timeout=3.0)
-            reset_rate_limit_pacers()
+            try:
+                for th in (th1, th2):
+                    if th is not None and th.ident is not None:
+                        th.join(timeout=3.0)
+            finally:
+                reset_rate_limit_pacers()
 
         # Single-registration check: fresh bucket with 1x 429 (Retry-After: 1.0) keeps min_interval_sec == 1.0 (not 1.5!)
         reset_rate_limit_pacers()
