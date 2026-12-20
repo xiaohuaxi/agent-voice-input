@@ -271,7 +271,7 @@ class _SameOriginSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if urlparts.scheme.lower() not in ("http", "https", ""):
             _close_quietly(fp)
             raise urllib.error.URLError(
-                f"{msg} - Redirection to url '{newurl}' is not allowed"
+                f"{msg} - Redirection to scheme '{urlparts.scheme}' is not allowed"
             )
         if not urlparts.path and urlparts.netloc:
             parts_list = list(urlparts)
@@ -2234,7 +2234,9 @@ def _execute_keepalive(
 
         loc_parts = urllib.parse.urlparse(raw_loc)
         if loc_parts.scheme.lower() not in ("http", "https", ""):
-            raise urllib.error.URLError(f"Redirection to url '{raw_loc}' is not allowed")
+            raise urllib.error.URLError(
+                f"Redirection to scheme '{loc_parts.scheme}' is not allowed"
+            )
         if not loc_parts.path and loc_parts.netloc:
             parts_list = list(loc_parts)
             parts_list[2] = "/"
@@ -2294,6 +2296,50 @@ _TRANSIENT_OS_ERRNOS = frozenset(
 )
 
 
+_SANITIZED_HTTP_PROTOCOL_ERRORS: tuple[type[BaseException], ...] = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.UnknownProtocol,
+    http.client.UnknownTransferEncoding,
+)
+
+
+def _unwrap_url_error_reason(exc: BaseException) -> BaseException:
+    inner: BaseException = exc
+    seen: set[int] = set()
+    while (
+        isinstance(inner, urllib.error.URLError)
+        and isinstance(inner.reason, BaseException)
+        and id(inner) not in seen
+    ):
+        seen.add(id(inner))
+        inner = inner.reason
+    return inner
+
+
+def _is_sanitized_http_protocol_error(exc: BaseException) -> bool:
+    return isinstance(_unwrap_url_error_reason(exc), _SANITIZED_HTTP_PROTOCOL_ERRORS)
+
+
+def sanitize_transport_exception_text(exc: BaseException) -> str:
+    """Return a bounded, secret-redacted description for a transport exception.
+
+    Replaces malformed HTTP protocol exceptions whose ``str(exc)`` may echo raw
+    upstream response lines with fixed descriptions, matching ``RemoteDisconnected``
+    before its ``BadStatusLine`` superclass.
+    """
+    inner = _unwrap_url_error_reason(exc)
+    if isinstance(inner, http.client.RemoteDisconnected):
+        return "remote end closed connection without response"
+    if isinstance(inner, http.client.BadStatusLine):
+        return "malformed HTTP status line"
+    if isinstance(inner, http.client.UnknownProtocol):
+        return "unsupported HTTP protocol version"
+    if isinstance(inner, http.client.UnknownTransferEncoding):
+        return "unsupported HTTP transfer encoding"
+    return _redact_proxy_error_text(str(exc))
+
+
 def classify_transport_error(exc: BaseException) -> str:
     """Classify low-level socket/TLS/HTTP transport exceptions BEFORE stringification."""
     if isinstance(exc, HttpTransportError):
@@ -2319,9 +2365,7 @@ def classify_transport_error(exc: BaseException) -> str:
     ):
         return "never"
 
-    inner: BaseException = exc
-    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
-        inner = exc.reason
+    inner = _unwrap_url_error_reason(exc)
 
     if isinstance(inner, ssl.SSLCertVerificationError) or isinstance(
         exc, ssl.SSLCertVerificationError
@@ -2398,9 +2442,7 @@ def classify_transport_reason(exc: BaseException) -> str:
     """Map a transport exception to a bounded, prose-free, redacted diagnostic tag."""
     if isinstance(exc, HttpTransportError) and exc.reason:
         return exc.reason
-    inner: BaseException = exc
-    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
-        inner = exc.reason
+    inner = _unwrap_url_error_reason(exc)
 
     if isinstance(inner, (TimeoutError, socket.timeout)):
         return "transport_timeout"
@@ -2536,8 +2578,9 @@ def urllib_http_transport(
             ) from None
         rkind = classify_transport_error(exc)
         treason = classify_transport_reason(exc)
+        safe_exc_text = sanitize_transport_exception_text(exc)
         safe_msg = _redact_proxy_error_text(
-            f"HTTP transport error for {req.url}: {exc}",
+            f"HTTP transport error for {req.url}: {safe_exc_text}",
             raw_proxy_url,
             proxy_route,
             caller_proxy_auth=caller_proxy_auth,

@@ -51,6 +51,7 @@ from .http_transport import (
     _is_loopback_url,
     classify_transport_error,
     make_urllib_http_transport,
+    sanitize_transport_exception_text,
     urllib_http_transport,
 )
 from .inline_hotwords import (
@@ -964,7 +965,10 @@ def _run_refiner_retry_loop(
                 except _RefinerAttemptError:
                     raise
                 except Exception as exc:
-                    raise _RefinerAttemptError(str(exc), retry_kind=classify_transport_error(exc)) from None
+                    rkind = classify_transport_error(exc)
+                    raise _RefinerAttemptError(
+                        sanitize_transport_exception_text(exc), retry_kind=rkind
+                    ) from None
 
                 _check_cancel()
                 if clock_fn() > deadline + 1e-9:

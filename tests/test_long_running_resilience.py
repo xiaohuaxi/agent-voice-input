@@ -21,6 +21,8 @@ import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -40,6 +42,7 @@ from agent_voice_input.http_transport import (  # noqa: E402
     _BoundedDnsResolver,
     _KEEPALIVE_POOL,
     _KeepAlivePool,
+    _SameOriginSafeRedirectHandler,
     _SplitTimeoutHTTPConnection,
     _SplitTimeoutHTTPSConnection,
     _is_idle_socket_stale,
@@ -47,14 +50,21 @@ from agent_voice_input.http_transport import (  # noqa: E402
     _parse_http_proxy_route,
     _redact_proxy_error_text,
     _resolve_system_proxy_key,
+    classify_transport_error,
+    classify_transport_reason,
     evict_all_keepalive_connections,
+    sanitize_transport_exception_text,
     urllib_http_transport,
 )
 from agent_voice_input.platform_common import ForegroundWindow  # noqa: E402
 from agent_voice_input.platform_macos import read_mac_shim_source  # noqa: E402
 from agent_voice_input.platform_wsl import list_win_shim_sources, read_win_shim_source  # noqa: E402
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
-from agent_voice_input.refiner_responses import _InstanceKeepAlivePool  # noqa: E402
+from agent_voice_input.refiner_responses import (  # noqa: E402
+    OpenAIResponsesRefiner,
+    _InstanceKeepAlivePool,
+    _ResponsesAuthTarget,
+)
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.workspace_ctx import SessionMatch  # noqa: E402
 
@@ -1410,7 +1420,11 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                         HttpRequest("https://api.example.invalid/v1/test", "GET", {}, b"", 3.0)
                     )
             self.assertEqual(cm_trunc.exception.retry_kind, "transient")
-            self.assertIn("truncated", str(cm_trunc.exception).lower())
+            self.assertEqual(cm_trunc.exception.reason, "transport_eof")
+            self.assertIn(
+                "remote end closed connection without response",
+                str(cm_trunc.exception).lower(),
+            )
             self.assertEqual(evict_all_keepalive_connections(), 0)
         finally:
             proxy_trunc.stop()
@@ -2994,6 +3008,455 @@ class SessionTrackerShortcutAndBoundedCacheTests(unittest.TestCase):
             self.assertEqual(fake_mgr.calls[0]["etag"], "")
             self.assertEqual(fake_mgr.calls[1]["etag"], "")
             self.assertEqual(tracker._active_state_refs, {})
+
+
+class TransportExceptionSanitizationTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        _KEEPALIVE_POOL.evict_all()
+
+    def test_sanitize_transport_exception_text_hierarchy_and_urlerror_unwrapping(self) -> None:
+        cases = (
+            (
+                http.client.RemoteDisconnected("RemoteSecretLine123"),
+                "remote end closed connection without response",
+                "RemoteSecretLine123",
+                "transient",
+                "transport_eof",
+            ),
+            (
+                http.client.BadStatusLine("HTTP/1.1 200 SampleSecretText"),
+                "malformed HTTP status line",
+                "SampleSecretText",
+                "transient",
+                "transport_eof",
+            ),
+            (
+                http.client.UnknownProtocol("LEAK/9.9"),
+                "unsupported HTTP protocol version",
+                "LEAK/9.9",
+                "transient",
+                "transport_http",
+            ),
+            (
+                http.client.UnknownTransferEncoding("leak-enc"),
+                "unsupported HTTP transfer encoding",
+                "leak-enc",
+                "transient",
+                "transport_http",
+            ),
+        )
+        for exc, expected_msg, secret, expected_rkind, expected_reason in cases:
+            for variant in (
+                exc,
+                urllib.error.URLError(exc),
+                urllib.error.URLError(urllib.error.URLError(exc)),
+            ):
+                with self.subTest(exc=type(exc).__name__, wrapped=type(variant).__name__):
+                    sanitized = sanitize_transport_exception_text(variant)
+                    self.assertEqual(sanitized, expected_msg)
+                    self.assertNotIn(secret, sanitized)
+                    self.assertEqual(classify_transport_error(variant), expected_rkind)
+                    self.assertEqual(classify_transport_reason(variant), expected_reason)
+
+        # String-reason URLError retains controlled rejection phrase for retry classification
+        scheme_err = urllib.error.URLError("Redirection to scheme 'file' is not allowed")
+        self.assertIn("is not allowed", sanitize_transport_exception_text(scheme_err))
+        self.assertEqual(classify_transport_error(scheme_err), "never")
+
+        # Non-protocol exceptions keep diagnostic text with proxy userinfo redacted
+        os_err = OSError("connect failed via http://alice:ProxyPw9988@proxy.local:3128")
+        os_text = sanitize_transport_exception_text(os_err)
+        self.assertNotIn("ProxyPw9988", os_text)
+        self.assertIn("[REDACTED]", os_text)
+
+    def test_urllib_http_transport_sanitizes_malformed_protocol_and_non_http_redirect(self) -> None:
+        raw_responses: list[bytes] = []
+
+        def _serve_raw(srv_sock: socket.socket, payloads: list[bytes]) -> None:
+            for payload in payloads:
+                try:
+                    conn, _ = srv_sock.accept()
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    try:
+                        conn.recv(4096)
+                    except OSError:
+                        pass
+                    if payload:
+                        try:
+                            conn.sendall(payload)
+                        except OSError:
+                            pass
+
+        raw_responses.extend(
+            [
+                b"GARBAGE SampleSecretText\r\n\r\n",
+                b"HTTP/9.9 200 OK\r\nContent-Length: 0\r\n\r\n",
+                b"",
+                (
+                    b"HTTP/1.1 302 Found\r\n"
+                    b"Location: file:///secret/path/private.txt\r\n"
+                    b"Content-Length: 0\r\n\r\n"
+                ),
+            ]
+        )
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+        srv.settimeout(5.0)
+        th = threading.Thread(target=_serve_raw, args=(srv, raw_responses), daemon=True)
+        th.start()
+        clean_env: dict[str, str] = {}
+        try:
+            # 1. Malformed status line -> BadStatusLine sanitized
+            with self.assertRaises(HttpTransportError) as cm_bad:
+                urllib_http_transport(
+                    HttpRequest(f"http://127.0.0.1:{port}/bad", "GET", {}, b"", 3.0),
+                    env=clean_env,
+                )
+            self.assertEqual(cm_bad.exception.retry_kind, "transient")
+            self.assertEqual(cm_bad.exception.reason, "transport_eof")
+            self.assertIn("malformed HTTP status line", str(cm_bad.exception))
+            self.assertNotIn("SampleSecretText", str(cm_bad.exception))
+
+            # 2. Unknown HTTP protocol version over real socket -> UnknownProtocol sanitized
+            with self.assertRaises(HttpTransportError) as cm_proto:
+                urllib_http_transport(
+                    HttpRequest(f"http://127.0.0.1:{port}/proto", "GET", {}, b"", 3.0),
+                    env=clean_env,
+                )
+            self.assertEqual(cm_proto.exception.retry_kind, "transient")
+            self.assertEqual(cm_proto.exception.reason, "transport_http")
+            self.assertIn("unsupported HTTP protocol version", str(cm_proto.exception))
+            self.assertNotIn("HTTP/9.9", str(cm_proto.exception))
+
+            # 3. Abrupt EOF -> RemoteDisconnected sanitized distinctly from BadStatusLine
+            with self.assertRaises(HttpTransportError) as cm_eof:
+                urllib_http_transport(
+                    HttpRequest(f"http://127.0.0.1:{port}/eof", "GET", {}, b"", 3.0),
+                    env=clean_env,
+                )
+            self.assertEqual(cm_eof.exception.retry_kind, "transient")
+            self.assertEqual(cm_eof.exception.reason, "transport_eof")
+            self.assertIn("remote end closed connection without response", str(cm_eof.exception))
+
+            # 4. Non-HTTP redirect -> scheme-only message, retains "is not allowed" -> retry_kind="never"
+            with self.assertRaises(HttpTransportError) as cm_redir:
+                urllib_http_transport(
+                    HttpRequest(f"http://127.0.0.1:{port}/redir", "GET", {}, b"", 3.0),
+                    env=clean_env,
+                )
+            self.assertEqual(cm_redir.exception.retry_kind, "never")
+            self.assertIn("Redirection to scheme 'file' is not allowed", str(cm_redir.exception))
+            self.assertNotIn("/secret/path", str(cm_redir.exception))
+            self.assertNotIn("private.txt", str(cm_redir.exception))
+        finally:
+            srv.close()
+            th.join(timeout=3.0)
+
+        # 5. UnknownProtocol("LEAK/9.9") and UnknownTransferEncoding("leak-enc") via _execute_keepalive
+        for exc_obj, expected_text, secret_tok in (
+            (http.client.UnknownProtocol("LEAK/9.9"), "unsupported HTTP protocol version", "LEAK/9.9"),
+            (
+                http.client.UnknownTransferEncoding("leak-enc"),
+                "unsupported HTTP transfer encoding",
+                "leak-enc",
+            ),
+        ):
+            with mock.patch(
+                "agent_voice_input.http_transport._execute_keepalive",
+                side_effect=exc_obj,
+            ):
+                with self.assertRaises(HttpTransportError) as cm_enc:
+                    urllib_http_transport(
+                        HttpRequest("https://api.example.com/v1/test", "POST", {}, b"{}", 3.0),
+                        env=clean_env,
+                    )
+            self.assertEqual(cm_enc.exception.retry_kind, "transient")
+            self.assertEqual(cm_enc.exception.reason, "transport_http")
+            self.assertIn(expected_text, str(cm_enc.exception))
+            self.assertNotIn(secret_tok, str(cm_enc.exception))
+
+        # 6. Cancellation takes precedence over protocol error text
+        ctok = CancelToken()
+
+        def _cancel_then_bad_status(*args: object, **kwargs: object) -> object:
+            del args, kwargs
+            ctok.cancel("user_cancel")
+            raise http.client.BadStatusLine("HTTP/1.1 200 SampleSecretText")
+
+        with mock.patch(
+            "agent_voice_input.http_transport._execute_keepalive",
+            side_effect=_cancel_then_bad_status,
+        ):
+            with self.assertRaises(HttpTransportError) as cm_can:
+                urllib_http_transport(
+                    HttpRequest(
+                        "https://api.example.com/v1/test",
+                        "POST",
+                        {},
+                        b"{}",
+                        3.0,
+                        cancel_token=ctok,
+                    ),
+                    env=clean_env,
+                )
+        self.assertEqual(cm_can.exception.retry_kind, "never")
+        self.assertEqual(str(cm_can.exception), "HTTP request cancelled")
+
+        # 7. _SameOriginSafeRedirectHandler also omits raw non-HTTP URL path
+        handler = _SameOriginSafeRedirectHandler()
+        with self.assertRaises(urllib.error.URLError) as cm_h:
+            handler.http_error_302(
+                urllib.request.Request("https://api.example.com/v1/asr"),
+                io.BytesIO(b""),
+                302,
+                "Found",
+                {"location": "file:///secret/path/private.txt"},
+            )
+        self.assertIn("Redirection to scheme 'file' is not allowed", str(cm_h.exception))
+        self.assertNotIn("/secret/path", str(cm_h.exception))
+        self.assertEqual(classify_transport_error(cm_h.exception), "never")
+
+    def test_refiner_responses_sanitizes_protocol_errors_direct_proxy_and_probe(self) -> None:
+        auth_target = _ResponsesAuthTarget(
+            url="https://api.openai.com/v1/responses",
+            bearer_token="sk-test",
+            identity_key="id-1",
+        )
+
+        class _PhaseFailConn:
+            def __init__(
+                self,
+                *,
+                header_exc: BaseException | None = None,
+                body_exc: BaseException | None = None,
+                proxy_raw: str = "",
+                proxy_route: object = None,
+            ) -> None:
+                self.sock = None
+                self._aborted = False
+                self._avi_proxy_raw = proxy_raw
+                self._avi_proxy_route = proxy_route
+                self._header_exc = header_exc
+                self._body_exc = body_exc
+
+            def connect(self) -> None:
+                pass
+
+            def request(self, *args: object, **kwargs: object) -> None:
+                del args, kwargs
+
+            def getresponse(self) -> object:
+                if self._header_exc is not None:
+                    raise self._header_exc
+                body_exc = self._body_exc
+
+                class _FakeResp:
+                    status = 200
+                    headers = {"content-type": "text/event-stream"}
+                    chunked = False
+                    length = 0
+                    will_close = True
+
+                    def readline(self, *args: object, **kwargs: object) -> bytes:
+                        del args, kwargs
+                        assert body_exc is not None
+                        raise body_exc
+
+                    def close(self) -> None:
+                        pass
+
+                return _FakeResp()
+
+            def close(self) -> None:
+                pass
+
+        protocol_cases = (
+            (
+                http.client.BadStatusLine("HTTP/1.1 200 SampleSecretText"),
+                "malformed HTTP status line",
+                "SampleSecretText",
+                "transport_eof",
+            ),
+            (
+                http.client.RemoteDisconnected("RemoteSecretLine123"),
+                "remote end closed connection without response",
+                "RemoteSecretLine123",
+                "transport_eof",
+            ),
+            (
+                http.client.UnknownProtocol("LEAK/9.9"),
+                "unsupported HTTP protocol version",
+                "LEAK/9.9",
+                "transport_http",
+            ),
+            (
+                http.client.UnknownTransferEncoding("leak-enc"),
+                "unsupported HTTP transfer encoding",
+                "leak-enc",
+                "transport_http",
+            ),
+        )
+
+        # 1. Direct (no proxy) and proxied paths in both header and body phases
+        proxy_secret = "ProxySecret_7744!"
+        proxy_url = f"http://alice:{proxy_secret}@proxy.corp.local:3128"
+        for use_proxy in (False, True):
+            env = {"OPENAI_API_KEY": "sk-test"}
+            if use_proxy:
+                env["HTTPS_PROXY"] = proxy_url
+            ref = OpenAIResponsesRefiner(Config(), env=env)
+            try:
+                route = (
+                    ref._pool._resolve_proxy_route("https", "api.openai.com", 443)[0]
+                    if use_proxy
+                    else None
+                )
+                for phase in ("header", "body"):
+                    for exc, expected_msg, secret, expected_reason in protocol_cases:
+                        with self.subTest(
+                            use_proxy=use_proxy, phase=phase, exc=type(exc).__name__
+                        ):
+                            conn = _PhaseFailConn(
+                                header_exc=(exc if phase == "header" else None),
+                                body_exc=(exc if phase == "body" else None),
+                                proxy_raw=(proxy_url if use_proxy else ""),
+                                proxy_route=route,
+                            )
+                            with mock.patch.object(
+                                ref, "_acquire_conn", return_value=(conn, False)
+                            ):
+                                with self.assertRaises(HttpTransportError) as cm:
+                                    ref._execute_streaming_attempt(
+                                        auth_target=auth_target,
+                                        session_uuid="sess-1",
+                                        body_bytes=b"{}",
+                                        req_timeout=2.0,
+                                        wall_deadline=None,
+                                        secrets=(),
+                                        eff_cancelled=lambda: False,
+                                        measure_init=False,
+                                        t_init_start=0.0,
+                                    )
+                            self.assertEqual(cm.exception.retry_kind, "transient")
+                            self.assertEqual(cm.exception.reason, expected_reason)
+                            self.assertEqual(str(cm.exception), expected_msg)
+                            self.assertNotIn(secret, str(cm.exception))
+                            self.assertNotIn(proxy_secret, str(cm.exception))
+            finally:
+                ref.close()
+
+        # 2. Direct reused-connection stale retry on RemoteDisconnected/BadStatusLine is preserved
+        ref_stale = OpenAIResponsesRefiner(Config(), env={"OPENAI_API_KEY": "sk-test"})
+        try:
+            attempts = [0]
+
+            class _OkConn(_PhaseFailConn):
+                def getresponse(self) -> object:
+                    class _OkResp:
+                        status = 200
+                        headers = {"content-type": "text/event-stream"}
+                        chunked = False
+                        length = 0
+                        will_close = True
+
+                        def __init__(self) -> None:
+                            self._lines = iter(
+                                [
+                                    b'data: {"type":"response.output_text.delta","delta":"cleaned"}\n',
+                                    b"\n",
+                                    b'data: {"type":"response.completed","response":{"status":"completed"}}\n',
+                                    b"\n",
+                                    b"",
+                                ]
+                            )
+
+                        def readline(self, *args: object, **kwargs: object) -> bytes:
+                            del args, kwargs
+                            return next(self._lines, b"")
+
+                        def close(self) -> None:
+                            pass
+
+                    return _OkResp()
+
+            def _acq_stale(*args: object, **kwargs: object) -> tuple[object, bool]:
+                del args, kwargs
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    return (
+                        _PhaseFailConn(
+                            header_exc=http.client.RemoteDisconnected("StaleSecretDrop")
+                        ),
+                        True,
+                    )
+                return _OkConn(), False
+
+            with mock.patch.object(ref_stale, "_acquire_conn", side_effect=_acq_stale):
+                out_txt, _, _ = ref_stale._execute_streaming_attempt(
+                    auth_target=auth_target,
+                    session_uuid="sess-stale",
+                    body_bytes=b"{}",
+                    req_timeout=2.0,
+                    wall_deadline=None,
+                    secrets=(),
+                    eff_cancelled=lambda: False,
+                    measure_init=False,
+                    t_init_start=0.0,
+                )
+            self.assertEqual(out_txt, "cleaned")
+            self.assertEqual(attempts[0], 2)
+        finally:
+            ref_stale.close()
+
+        # 3. Direct refine() + probe_live_inference() never leak raw status line text
+        cfg = Config()
+        cfg.refiner.provider = "openai"
+        cfg.refiner.max_retries = 1
+        ref_e2e = OpenAIResponsesRefiner(
+            cfg,
+            env={"OPENAI_API_KEY": "sk-test"},
+            sleep_fn=lambda _: None,
+        )
+        try:
+            bad_calls = [0]
+
+            def _acq_bad(*args: object, **kwargs: object) -> tuple[object, bool]:
+                del args, kwargs
+                bad_calls[0] += 1
+                return (
+                    _PhaseFailConn(
+                        header_exc=http.client.BadStatusLine("HTTP/1.1 200 SampleSecretText")
+                    ),
+                    False,
+                )
+
+            with mock.patch.object(ref_e2e, "_acquire_conn", side_effect=_acq_bad):
+                res = ref_e2e.refine("hello world")
+            # Transient classification preserved -> 1 initial + 1 retry = 2 calls
+            self.assertEqual(bad_calls[0], 2)
+            self.assertEqual(res.used_fallback, "asr_draft")
+            self.assertEqual(res.retries, 1)
+            self.assertIn("malformed HTTP status line", res.warning)
+            self.assertNotIn("SampleSecretText", res.warning)
+
+            # probe_live_inference fallback handler also sanitizes raw protocol errors
+            with mock.patch.object(
+                ref_e2e,
+                "_execute_streaming_attempt",
+                side_effect=http.client.UnknownProtocol("LEAK/9.9"),
+            ):
+                status, _, detail = ref_e2e.probe_live_inference(timeout_sec=3.0)
+            self.assertEqual(status, "FAIL")
+            self.assertIn("unsupported HTTP protocol version", detail)
+            self.assertNotIn("LEAK/9.9", detail)
+        finally:
+            ref_e2e.close()
 
 
 if __name__ == "__main__":

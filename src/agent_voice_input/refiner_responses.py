@@ -52,6 +52,7 @@ from .http_transport import (
     _close_quietly,
     _get_proxies_from_env,
     _is_idle_socket_stale,
+    _is_sanitized_http_protocol_error,
     _proxy_bypass_no_dns,
     _redact_proxy_error_text,
     _register_conn_abort,
@@ -60,6 +61,8 @@ from .http_transport import (
     _unregister_conn_abort,
     _validate_request_url,
     classify_transport_error,
+    classify_transport_reason,
+    sanitize_transport_exception_text,
 )
 from .inline_hotwords import RecentUtterance
 from .llm_common import (
@@ -1187,10 +1190,18 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 if (
                     not was_aborted
                     and isinstance(exc, (TimeoutError, socket.timeout, http.client.HTTPException, OSError))
-                    and (proxy_raw or proxy_route is not None)
+                    and (
+                        proxy_raw
+                        or proxy_route is not None
+                        or _is_sanitized_http_protocol_error(exc)
+                    )
                 ):
-                    safe_msg = _redact_proxy_error_text(str(exc), proxy_raw, proxy_route)
-                    raise HttpTransportError(safe_msg, retry_kind=classify_transport_error(exc)) from None
+                    rkind = classify_transport_error(exc)
+                    treason = classify_transport_reason(exc)
+                    safe_msg = _redact_proxy_error_text(
+                        sanitize_transport_exception_text(exc), proxy_raw, proxy_route
+                    )
+                    raise HttpTransportError(safe_msg, retry_kind=rkind, reason=treason) from None
                 raise
 
         assert conn is not None and resp is not None
@@ -1234,10 +1245,18 @@ class OpenAIResponsesRefiner(BaseRefiner):
         except (TimeoutError, socket.timeout, http.client.HTTPException, OSError) as exc:
             if (
                 not (bool(getattr(conn, "_aborted", False)) or eff_cancelled())
-                and (proxy_raw or proxy_route is not None)
+                and (
+                    proxy_raw
+                    or proxy_route is not None
+                    or _is_sanitized_http_protocol_error(exc)
+                )
             ):
-                safe_msg = _redact_proxy_error_text(str(exc), proxy_raw, proxy_route)
-                raise HttpTransportError(safe_msg, retry_kind=classify_transport_error(exc)) from None
+                rkind = classify_transport_error(exc)
+                treason = classify_transport_reason(exc)
+                safe_msg = _redact_proxy_error_text(
+                    sanitize_transport_exception_text(exc), proxy_raw, proxy_route
+                )
+                raise HttpTransportError(safe_msg, retry_kind=rkind, reason=treason) from None
             raise
         finally:
             _unregister_conn_abort(cancel_token, hook_id)
@@ -1735,7 +1754,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             if cancel_token is not None and cancel_token.is_cancelled() and cancel_token.reason == "timeout":
                 return "FAIL", ms, f"FAIL ({ms}ms: {self.provider_name} ping timed out after {budget:.1f}s)"
             safe = redact_secrets(
-                str(exc),
+                sanitize_transport_exception_text(exc),
                 self.env,
                 cfg=self.cfg,
                 extra_secrets=self._extra_redaction_secrets(auth_target),
