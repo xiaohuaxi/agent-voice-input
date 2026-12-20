@@ -53,6 +53,78 @@ jobs:
       - name: Publish distribution to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
 
+  post-publish-verify:
+    name: Verify published PyPI artifact SHA-256 (non-blocking)
+    needs: publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Download verified distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Poll PyPI JSON API and verify wheel & sdist SHA-256 digests
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys, time, urllib.error, urllib.request
+
+          tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v").strip()
+          assert tag_ver, "missing release tag version"
+          expected = {}
+          for name in (
+              f"agent_voice_input-{tag_ver}-py3-none-any.whl",
+              f"agent_voice_input-{tag_ver}.tar.gz",
+          ):
+              p = pathlib.Path("dist") / name
+              assert p.is_file(), f"missing local artifact: {p}"
+              expected[name] = hashlib.sha256(p.read_bytes()).hexdigest()
+
+          url = f"https://pypi.org/pypi/agent-voice-input/{tag_ver}/json"
+          deadline = time.monotonic() + 90.0
+          last_err = "no response yet"
+          while True:
+              rem = deadline - time.monotonic()
+              if rem <= 0:
+                  print(f"error: PyPI SHA-256 verification timed out after 90s ({last_err})", file=sys.stderr)
+                  sys.exit(1)
+              try:
+                  req = urllib.request.Request(
+                      url,
+                      headers={"Accept": "application/json", "User-Agent": "avi-post-publish-verify/1"},
+                  )
+                  with urllib.request.urlopen(req, timeout=max(1.0, min(15.0, rem))) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+                  by_name = {
+                      str(item.get("filename") or ""): str((item.get("digests") or {}).get("sha256") or "")
+                      for item in (payload.get("urls") or [])
+                      if isinstance(item, dict)
+                  }
+                  if all(fn in by_name for fn in expected):
+                      for fn, want_sha in expected.items():
+                          got_sha = by_name[fn].lower()
+                          if got_sha != want_sha:
+                              print(f"error: SHA-256 mismatch for {fn}: pypi={got_sha} local={want_sha}", file=sys.stderr)
+                              sys.exit(1)
+                      for fn, want_sha in expected.items():
+                          print(f"Verified PyPI SHA-256: {fn} = {want_sha}")
+                      sys.exit(0)
+                  last_err = f"PyPI urls incomplete: have={sorted(by_name)}"
+              except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                  last_err = f"{type(exc).__name__}: {exc}"
+              rem_after = deadline - time.monotonic()
+              if rem_after <= 0:
+                  print(f"error: PyPI SHA-256 verification timed out after 90s ({last_err})", file=sys.stderr)
+                  sys.exit(1)
+              time.sleep(min(5.0, rem_after))
+          PY
+
   github-release:
     name: Create GitHub Release from CHANGELOG
     needs: publish

@@ -12,12 +12,16 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import venv
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
@@ -36,7 +40,11 @@ from agent_voice_input import session_registry  # noqa: E402
 from agent_voice_input import session_title  # noqa: E402
 from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock  # noqa: E402
 from agent_voice_input.config import ConfigError  # noqa: E402
-from agent_voice_input.session_model import TitleHint, parse_window_title_hint  # noqa: E402
+from agent_voice_input.session_model import (  # noqa: E402
+    TitleHint,
+    normalize_explicit_windows_shell_title,
+    parse_window_title_hint,
+)
 
 
 def _make_win_env(home: Path, local_appdata: Path | None = None) -> dict[str, str]:
@@ -2680,6 +2688,379 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
                 )
                 self.assertTrue(ok2)
                 self.assertEqual(mock_cim.call_count, 1)
+
+
+@unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell and Win32 APIs")
+class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
+    """Real native Windows execution tests for PowerShell 5.1/7+ hooks, Win32 ctypes/CIM, and title parsing."""
+
+    def _available_powershell_exes(self) -> list[str]:
+        sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        ps51 = shutil.which("powershell.exe") or os.path.join(
+            sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+        )
+        self.assertTrue(os.path.isfile(ps51), f"Windows PowerShell 5.1 not found: {ps51}")
+        exes = [ps51]
+        pwsh = shutil.which("pwsh.exe")
+        if pwsh and os.path.isfile(pwsh) and os.path.normcase(pwsh) != os.path.normcase(ps51):
+            exes.append(pwsh)
+        return exes
+
+    def test_native_windows_voice_prompt_ps1_strict_mode_reload_status_and_unc(self) -> None:
+        prompt_script = REPO_ROOT / "integrations" / "powershell" / "voice-prompt.ps1"
+        prompt_src = prompt_script.read_text(encoding="ascii")
+        # Extract the exact title-computation block from voice-prompt.ps1 so UNC/home/truncation run unmodified
+        start_m = prompt_src.index("if ($loc -match '^[/\\\\]{2}') {")
+        end_m = prompt_src.index("$esc = [char]27", start_m)
+        title_calc_block = prompt_src[start_m:end_m]
+
+        for ps_exe in self._available_powershell_exes():
+            with self.subTest(ps_exe=ps_exe), tempfile.TemporaryDirectory(prefix="avi-win-prompt-") as td:
+                harness = Path(td) / "test_prompt.ps1"
+                harness.write_text(
+                    "\n".join(
+                        [
+                            "param([string]$PromptPath)",
+                            "Set-StrictMode -Version Latest",
+                            "$ErrorActionPreference = 'Stop'",
+                            "function global:prompt { \"ORIG|$?|$global:LASTEXITCODE\" }",
+                            ". $PromptPath",
+                            "$origAfterFirst = $global:__AviOrigPromptFn.ToString()",
+                            ". $PromptPath",
+                            "$origAfterSecond = $global:__AviOrigPromptFn.ToString()",
+                            "if ($origAfterFirst -ne $origAfterSecond) { throw 'repeated dot-source wrapped prompt twice' }",
+                            "if ($origAfterFirst -match '__AviWriteOsc2Title') { throw 'orig prompt recursively captured wrapper' }",
+                            "$global:LASTEXITCODE = 42",
+                            "$null = Write-Output 'ok'",
+                            "$outOk = prompt",
+                            "$exitAfterOk = $global:LASTEXITCODE",
+                            "$global:LASTEXITCODE = 7",
+                            "Write-Error 'synthetic-fail' -ErrorAction SilentlyContinue",
+                            "$outFail = prompt",
+                            "$exitAfterFail = $global:LASTEXITCODE",
+                            "# Also verify default prompt branch when no prior prompt exists",
+                            "Remove-Item Function:\\prompt -ErrorAction SilentlyContinue",
+                            ". $PromptPath",
+                            "$outDefault = prompt",
+                            "# Exercise exact voice-prompt.ps1 title formatting logic for UNC, home subdir, >64 char & control chars",
+                            "$env:USERPROFILE = 'C:\\Users\\AviTester'",
+                            "function Test-Title([string]$loc) {",
+                            "    $title = ''",
+                            title_calc_block,
+                            "    return $title",
+                            "}",
+                            "$longPath = 'C:\\work\\' + ('a' * 60) + '\\leafdir'",
+                            "$res = [ordered]@{",
+                            "    out_ok = $outOk",
+                            "    exit_ok = $exitAfterOk",
+                            "    out_fail = $outFail",
+                            "    exit_fail = $exitAfterFail",
+                            "    default_has_ps = ($outDefault -like 'PS *')",
+                            "    unc = (Test-Title '\\\\filesrv\\share\\proj')",
+                            "    home_sub = (Test-Title 'C:\\Users\\AviTester\\work\\repo')",
+                            "    long_trunc = (Test-Title $longPath)",
+                            "    ctrl_strip = (Test-Title (\"C:\\work\\a\" + [char]7 + \"b\"))",
+                            "}",
+                            "ConvertTo-Json -InputObject $res -Compress",
+                        ]
+                    )
+                    + "\n",
+                    encoding="ascii",
+                )
+                cp = subprocess.run(
+                    [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness), str(prompt_script)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=20.0,
+                    check=False,
+                )
+                self.assertEqual(cp.returncode, 0, f"ps={ps_exe} rc={cp.returncode} stderr={cp.stderr!r} stdout={cp.stdout!r}")
+                data = json.loads(cp.stdout.strip().splitlines()[-1])
+                self.assertEqual(data["out_ok"], "ORIG|True|42")
+                self.assertEqual(data["exit_ok"], 42)
+                self.assertEqual(data["out_fail"], "ORIG|False|7")
+                self.assertEqual(data["exit_fail"], 7)
+                self.assertTrue(data["default_has_ps"])
+                self.assertEqual(data["unc"], r"pwsh | \\unc")
+                self.assertEqual(data["home_sub"], "pwsh | ~/work/repo")
+                self.assertEqual(data["long_trunc"], "pwsh | .../leafdir")
+                self.assertEqual(data["ctrl_strip"], "pwsh | C:/work/ab")
+
+    def test_native_windows_session_hook_ps1_utf8_agy_exact_bytes_and_missing_exe(self) -> None:
+        hook_script = REPO_ROOT / "integrations" / "powershell" / "session-hook.ps1"
+        utf8_payload = json.dumps(
+            {"session_id": "a1b2c3d4-1111-2222-3333-444444444444", "cwd": r"C:\项目\语音输入测试"},
+            ensure_ascii=False,
+        ).encode("utf-8") + b"\n"
+
+        with tempfile.TemporaryDirectory(prefix="avi-win-hook-") as td:
+            root = Path(td)
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            venv_dir = root / "venv"
+            venv.EnvBuilder(with_pip=False, symlinks=False).create(str(venv_dir))
+            stub_pkg = venv_dir / "Lib" / "site-packages" / "agent_voice_input"
+            stub_pkg.mkdir(parents=True, exist_ok=True)
+            (stub_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (stub_pkg / "_entry.py").write_text(
+                "\n".join(
+                    [
+                        "import json, os, pathlib, sys",
+                        "dump = os.environ.get('AVI_HOOK_DUMP_FILE', '')",
+                        "raw = sys.stdin.buffer.read()",
+                        "if dump:",
+                        "    pathlib.Path(dump).write_bytes(raw)",
+                        "    pathlib.Path(dump + '.argv').write_text(json.dumps(sys.argv[1:]), encoding='utf-8')",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            venv_scripts = venv_dir / "Scripts"
+            self.assertTrue((venv_scripts / "python.exe").is_file())
+
+            sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+            for ps_exe in self._available_powershell_exes():
+                # 1. Missing both agent-voice-input.exe and python.exe -> silent degrade + exact agy 0x7B 0x7D 0x0A
+                missing_env = {
+                    "SystemRoot": sys_root,
+                    "PATH": str(empty_dir),
+                    "LOCALAPPDATA": str(empty_dir),
+                    "USERPROFILE": str(empty_dir),
+                    "TEMP": str(root),
+                    "TMP": str(root),
+                }
+                for mode, want_out in (("agy", b"{}\n"), ("claude", b"")):
+                    with self.subTest(case="missing_exe", ps_exe=ps_exe, mode=mode):
+                        cp = subprocess.run(
+                            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(hook_script), "-Mode", mode],
+                            input=utf8_payload,
+                            capture_output=True,
+                            env=missing_env,
+                            timeout=20.0,
+                            check=False,
+                        )
+                        self.assertEqual(cp.returncode, 0, f"stderr={cp.stderr!r}")
+                        self.assertEqual(cp.stdout, want_out)
+
+                # 2. Missing agent-voice-input.exe -> python.exe -I -X utf8 fallback preserves raw UTF-8 Chinese stdin
+                for mode, want_out in (("claude", b""), ("agy", b"{}\n")):
+                    with self.subTest(case="python_fallback_utf8", ps_exe=ps_exe, mode=mode):
+                        dump_file = root / f"dump_{Path(ps_exe).stem}_{mode}.bin"
+                        fb_env = dict(missing_env)
+                        fb_env["PATH"] = str(venv_scripts)
+                        fb_env["AVI_HOOK_DUMP_FILE"] = str(dump_file)
+                        cp = subprocess.run(
+                            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(hook_script), "-Mode", mode],
+                            input=utf8_payload,
+                            capture_output=True,
+                            env=fb_env,
+                            timeout=20.0,
+                            check=False,
+                        )
+                        self.assertEqual(cp.returncode, 0, f"stderr={cp.stderr!r}")
+                        self.assertEqual(cp.stdout, want_out)
+                        self.assertTrue(dump_file.is_file(), f"fallback python stub did not run for {ps_exe}/{mode}")
+                        self.assertEqual(dump_file.read_bytes(), utf8_payload)
+                        got_argv = json.loads(Path(str(dump_file) + ".argv").read_text(encoding="utf-8"))
+                        self.assertEqual(got_argv, ["session-hook", "--cli", mode, "--quiet"])
+
+    def test_native_windows_m2b_win32_ctypes_primitives_and_cim(self) -> None:
+        my_pid = os.getpid()
+        my_ppid = os.getppid()
+
+        # 1. Real CreateToolhelp32Snapshot + PROCESSENTRY32W + ancestor chain
+        parents = _os_compat._snapshot_windows_process_parents()
+        self.assertIn(my_pid, parents)
+        snap_ppid, snap_exe = parents[my_pid]
+        self.assertEqual(snap_ppid, my_ppid)
+        self.assertIn("python", snap_exe.lower())
+
+        chain = _os_compat.iter_windows_ancestor_chain(my_pid)
+        self.assertTrue(chain)
+        self.assertEqual(chain[0][0], my_pid)
+        if my_ppid > 0:
+            self.assertIn(my_ppid, [pid for pid, _ in chain])
+
+        # 2. Real GetProcessTimes creation time (stable positive integer)
+        ct1 = _os_compat.get_windows_process_creation_time(my_pid)
+        ct2 = _os_compat.get_windows_process_creation_time(my_pid)
+        self.assertGreater(ct1, 0)
+        self.assertEqual(ct1, ct2)
+
+        # 3. Real Win32 LockFileEx cross-process probe + real PS 5.1 CIM single & batch cmdline queries
+        with tempfile.TemporaryDirectory(prefix="avi-win-ctypes-") as td:
+            root = Path(td)
+            lock_path = root / "probe.lock"
+            lock_path.write_bytes(b"0\n")
+            ready_flag = root / "ready.flag"
+            stop_flag = root / "stop.flag"
+            self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_path), "unlocked")
+
+            child_code = (
+                "import pathlib, sys, time\n"
+                f"sys.path.insert(0, {str(SRC_ROOT)!r})\n"
+                "from agent_voice_input._vendor.py_zerokit import file_lock\n"
+                f"fl = file_lock.acquire({str(lock_path)!r}, blocking=False)\n"
+                "try:\n"
+                f"    pathlib.Path({str(ready_flag)!r}).write_text('1', encoding='ascii')\n"
+                "    dl = time.monotonic() + 20.0\n"
+                f"    stop = pathlib.Path({str(stop_flag)!r})\n"
+                "    while not stop.exists() and time.monotonic() < dl:\n"
+                "        time.sleep(0.02)\n"
+                "finally:\n"
+                "    fl.release()\n"
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                dl = time.monotonic() + 10.0
+                while time.monotonic() < dl and not ready_flag.exists():
+                    if child.poll() is not None:
+                        err = child.stderr.read().decode("utf-8", errors="replace") if child.stderr else ""
+                        self.fail(f"lock-holder child exited early rc={child.returncode}: {err}")
+                    time.sleep(0.02)
+                self.assertTrue(ready_flag.exists(), "lock-holder child did not acquire lock in time")
+                self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_path), "held")
+
+                single_cmd = _os_compat.read_windows_process_cmdline(my_pid, timeout_sec=10.0)
+                self.assertTrue(single_cmd, "single CIM query returned empty cmdline")
+                self.assertIn("python", single_cmd[0].lower())
+
+                batch_cmds = _os_compat.read_windows_process_cmdlines([my_pid, child.pid], timeout_sec=10.0)
+                self.assertIn(my_pid, batch_cmds)
+                self.assertIn(child.pid, batch_cmds)
+                self.assertIn("python", batch_cmds[child.pid][0].lower())
+            finally:
+                stop_flag.write_text("1", encoding="ascii")
+                try:
+                    child.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=3.0)
+                if child.stderr is not None:
+                    child.stderr.close()
+
+            self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_path), "unlocked")
+
+        # 4. Real SHGetKnownFolderPath Documents lookup in a clean subprocess (immune to prior in-process
+        #    os.environ patching) & CONOUT$ ctypes binding in a CREATE_NO_WINDOW detached child (zero host title pollution)
+        docs_cp = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, sys\n"
+                    f"sys.path.insert(0, {str(SRC_ROOT)!r})\n"
+                    "from agent_voice_input import _os_compat\n"
+                    "print(json.dumps(_os_compat._query_windows_known_documents_dir()))\n"
+                ),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15.0,
+            check=False,
+        )
+        self.assertEqual(docs_cp.returncode, 0, f"stderr={docs_cp.stderr!r}")
+        docs_dir = json.loads(docs_cp.stdout.strip())
+        self.assertTrue(docs_dir and os.path.isdir(docs_dir), f"expected existing Documents dir, got {docs_dir!r}")
+
+        osc_cp = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, sys\n"
+                    f"sys.path.insert(0, {str(SRC_ROOT)!r})\n"
+                    "from agent_voice_input import _os_compat\n"
+                    "print(json.dumps(_os_compat.write_windows_console_osc2('avi-detached-check')))\n"
+                ),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            timeout=15.0,
+            check=False,
+        )
+        self.assertEqual(osc_cp.returncode, 0, f"stderr={osc_cp.stderr!r}")
+        self.assertIs(json.loads(osc_cp.stdout.strip()), False)
+
+    def test_native_windows_python_powershell_title_parsing_differential(self) -> None:
+        ps_exe = self._available_powershell_exes()[0]
+        ps1_text = (REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1").read_text(encoding="ascii")
+        start_idx = ps1_text.index("function Get-NormalizedWindowsShellTitle([string]$title) {")
+        end_idx = ps1_text.index("\ntry {", start_idx)
+        fn_src = ps1_text[start_idx:end_idx]
+
+        titles = [
+            "",
+            "   ",
+            "pwsh | C:/repoA",
+            r"[1/2] Administrator: PS C:\repoA",
+            "管理员: cmd | D:\\work\\proj",
+            "pwsh | C:/work/[#12345678]",
+            r"C:\Users\dev",
+            "agy \u00b7 ~/repo [#a1b2c3d4]",
+            "claude [\u00a7AbCdEf] [@devbox]",
+            "codex [#1a2b3c][@devbox]",
+            "claude [claude:#DEADBEEF]",
+            "old [#11112222] new [#33334444]",
+            "codex 12345678-1111-2222-3333-444444444444",
+            "feat/codex-config",
+            "[2/3] \u25cf claude \u00b7 repo [#cafe1234]",
+            "PS ~/work",
+            r"PS \\server\share",
+        ]
+        with tempfile.TemporaryDirectory(prefix="avi-win-titlediff-") as td:
+            harness = Path(td) / "title_diff.ps1"
+            harness.write_text(
+                fn_src
+                + "\n$raw = [Console]::In.ReadToEnd()\n"
+                + "$items = ConvertFrom-Json $raw\n"
+                + "$out = @()\n"
+                + "foreach ($it in $items) {\n"
+                + "    $s = [string]$it\n"
+                + "    $out += [ordered]@{ shell = (Get-NormalizedWindowsShellTitle $s); tok = (Get-TitleSessionToken $s) }\n"
+                + "}\n"
+                + "ConvertTo-Json -InputObject $out -Compress\n",
+                encoding="ascii",
+            )
+            cp = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                input=json.dumps(titles, ensure_ascii=True),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                timeout=20.0,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, f"stderr={cp.stderr!r}")
+            ps_rows = json.loads(cp.stdout.strip())
+            self.assertEqual(len(ps_rows), len(titles))
+            for title, row in zip(titles, ps_rows):
+                py_shell = normalize_explicit_windows_shell_title(title)
+                hint = parse_window_title_hint(title)
+                py_tok = hint.session_token if hint is not None else ""
+                self.assertEqual(
+                    row["shell"],
+                    py_shell,
+                    f"Get-NormalizedWindowsShellTitle diverged for {title!r}: ps={row['shell']!r} py={py_shell!r}",
+                )
+                self.assertEqual(
+                    row["tok"],
+                    py_tok,
+                    f"Get-TitleSessionToken diverged for {title!r}: ps={row['tok']!r} py={py_tok!r}",
+                )
 
 
 if __name__ == "__main__":

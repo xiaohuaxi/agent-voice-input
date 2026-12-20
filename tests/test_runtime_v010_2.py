@@ -815,28 +815,104 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
 
         self.assertIn("workflow_call:", ci_txt)
         self.assertIn("reusable_call:", ci_txt)
-        self.assertIn("!inputs.reusable_call || inputs.run_external_installers", ci_txt)
-        self.assertIn("!inputs.reusable_call || inputs.upload_dist_artifact", ci_txt)
         self.assertNotIn("github.event_name != 'workflow_call'", ci_txt)
         self.assertNotIn("github.event_name == 'workflow_call'", ci_txt)
         self.assertNotIn("inputs.upload_dist_artifact != false", ci_txt)
         ci_dispatch_block = ci_txt.split("workflow_dispatch:", 1)[1].split("workflow_call:", 1)[0]
         self.assertNotIn("reusable_call:", ci_dispatch_block)
-        self.assertIn("win-shim:", ci_txt)
-        self.assertIn("windows-latest", ci_txt)
-        self.assertIn("-Mode self-check", ci_txt)
-        self.assertIn("macos-15", ci_txt)
+
+        def _extract_step_block(job_block: str, step_name: str) -> str:
+            jb_lines = job_block.splitlines()
+            needle = f"      - name: {step_name}"
+            start = next(i for i, ln in enumerate(jb_lines) if ln == needle)
+            out = [jb_lines[start]]
+            for ln in jb_lines[start + 1 :]:
+                if ln.startswith("      - name: "):
+                    break
+                out.append(ln)
+            return "\n".join(out)
+
+        # Per-job & per-step assertions prevent a single consumer from silently dropping its guard
+        ci_changes = _extract_job_block(ci_txt, "changes")
+        ci_pkg = _extract_job_block(ci_txt, "package-check")
+        ci_test = _extract_job_block(ci_txt, "test")
+        ci_win_shim = _extract_job_block(ci_txt, "win-shim")
+        ci_inst_native = _extract_job_block(ci_txt, "install-sh-native")
+        ci_inst_containers = _extract_job_block(ci_txt, "install-sh-containers")
+
+        self.assertIn("REUSABLE_CALL: ${{ inputs.reusable_call == true && 'true' || 'false' }}", ci_changes)
+        self.assertIn('if [ "$REUSABLE_CALL" = "true" ]; then\n            docs_only="false"', ci_changes)
+        self.assertIn("macos-15", ci_changes)
+
+        ci_pkg_upload = _extract_step_block(ci_pkg, "Upload built distributions")
+        self.assertIn('if: "!inputs.reusable_call || inputs.upload_dist_artifact"', ci_pkg_upload)
+        self.assertIn("actions/upload-artifact@v4", ci_pkg_upload)
+        self.assertIn("scripts/check_package.py", ci_pkg)
+        self.assertIn("twine check", ci_pkg)
+
+        ci_test_dl = _extract_step_block(ci_test, "Download built distributions for wheel smoke (Linux & macOS)")
+        ci_test_smoke = _extract_step_block(ci_test, "Out-of-tree wheel install smoke test (Linux & macOS)")
+        ci_test_shell = _extract_step_block(ci_test, "Static check shell scripts (macOS)")
+        ci_test_mac_inst = _extract_step_block(
+            ci_test, "Dry-run and isolated minimal-PATH cold-start install via install.sh (macOS)"
+        )
+        self.assertIn(
+            "if: matrix.python-version == '3.12' && (!inputs.reusable_call || inputs.upload_dist_artifact)",
+            ci_test_dl,
+        )
+        self.assertIn(
+            "if: matrix.python-version == '3.12' && (!inputs.reusable_call || inputs.upload_dist_artifact)",
+            ci_test_smoke,
+        )
+        self.assertIn("scripts/smoke_wheel.py", ci_test_smoke)
+        self.assertIn(
+            "if: runner.os == 'macOS' && (!inputs.reusable_call || inputs.run_external_installers)",
+            ci_test_mac_inst,
+        )
+        self.assertIn("shellcheck -s sh integrations/remote/remote-title-hook.sh", ci_test_shell)
+        self.assertIn("shellcheck -s bash integrations/claude/voice-title.sh", ci_test_shell)
+
+        self.assertIn(
+            "if: needs.changes.outputs.docs_only != 'true' && (!inputs.reusable_call || inputs.upload_dist_artifact)",
+            ci_win_shim,
+        )
+        ci_win_uv = _extract_step_block(ci_win_shim, "Prepare uv for offline install.ps1 wheel test (Windows)")
+        ci_win_ps1 = _extract_step_block(ci_win_shim, "Offline install.ps1 / uninstall.ps1 local wheel round-trip (Windows)")
+        self.assertIn('if: "!inputs.reusable_call || inputs.run_external_installers"', ci_win_uv)
+        self.assertIn('if: "!inputs.reusable_call || inputs.run_external_installers"', ci_win_ps1)
+        self.assertIn("Get-Command uv -ErrorAction Stop", ci_win_ps1)
+        self.assertIn('if ($inst.installer -ne "uv")', ci_win_ps1)
+        self.assertIn("install.ps1 -SourceDir $whlPath -NoService -SkipDoctor -Json", ci_win_ps1)
+        self.assertIn("uninstall.ps1 -Json", ci_win_ps1)
+        self.assertIn("scripts/smoke_wheel.py", ci_win_shim)
+        self.assertIn("windows-latest", ci_win_shim)
+        self.assertIn("-Mode self-check", ci_win_shim)
+
+        self.assertIn(
+            "if: needs.changes.outputs.docs_only != 'true' && (!inputs.reusable_call || inputs.run_external_installers)",
+            ci_inst_native,
+        )
+        ci_inst_shell = _extract_step_block(
+            ci_inst_native, "Static check shell scripts (POSIX sh, dash, bash, shellcheck)"
+        )
+        self.assertIn("shellcheck -s sh integrations/remote/remote-title-hook.sh", ci_inst_shell)
+        self.assertIn("shellcheck -s bash integrations/claude/voice-title.sh", ci_inst_shell)
+        self.assertIn(
+            "if: needs.changes.outputs.docs_only != 'true' && (!inputs.reusable_call || inputs.run_external_installers)",
+            ci_inst_containers,
+        )
         self.assertNotIn("runs-on: macos-latest", ci_txt)
-        self.assertIn("scripts/smoke_wheel.py", ci_txt)
-        self.assertIn("scripts/check_package.py", ci_txt)
-        self.assertIn("twine check", ci_txt)
 
         pub_header = pub_txt.split("\njobs:\n", 1)[0]
         pub_verify = _extract_job_block(pub_txt, "verify")
         pub_publish = _extract_job_block(pub_txt, "publish")
+        pub_post_verify = _extract_job_block(pub_txt, "post-publish-verify")
         pub_release = _extract_job_block(pub_txt, "github-release")
         self.assertNotIn("id-token: write", pub_header)
         self.assertNotIn("id-token: write", pub_verify)
+        self.assertNotIn("id-token: write", pub_post_verify)
+        self.assertNotIn("contents: write", pub_post_verify)
+        self.assertIn("permissions:\n      contents: read\n    steps:", pub_post_verify)
         self.assertNotIn("id-token: write", pub_release)
         self.assertIn("id-token: write", pub_publish)
         self.assertIn("uses: ./.github/workflows/ci.yml", pub_verify)
@@ -845,6 +921,13 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
         self.assertIn("upload_dist_artifact: true", pub_verify)
         self.assertIn("check_release_tag:", pub_verify)
         self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_publish)
+        self.assertIn("needs: publish", pub_post_verify)
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_post_verify)
+        self.assertIn("continue-on-error: true", pub_post_verify)
+        self.assertIn("https://pypi.org/pypi/agent-voice-input/", pub_post_verify)
+        self.assertIn("sha256", pub_post_verify)
+        self.assertIn("needs: publish", pub_release)
+        self.assertNotIn("post-publish-verify", pub_release)
         self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_release)
         self.assertIn("scripts/check_package.py", pub_release)
         self.assertNotIn("runs-on: macos-latest", pub_txt)

@@ -47,6 +47,9 @@ from agent_voice_input.platform_macos import (  # noqa: E402
     MacOSPlatform,
     SHIM_SCHEMA_VERSION,
     _APPLE_SEP,
+    _CMD_V_SCRIPT,
+    _FRONTMOST_APP_SCRIPT,
+    _FRONTMOST_AXTITLE_SCRIPT,
     _FrontmostProbeResult,
     _GHOSTTY_INPUT_SCRIPT,
     _GHOSTTY_QUERY_SCRIPT,
@@ -9516,6 +9519,31 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             _summarize_osascript_error("execution error: Error: Error: 不能获取对象。 (-1728)\n", kind="ghostty"),
             "ghostty_osascript_error(-1728)",
         )
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS osacompile")
+    def test_builtin_system_applescripts_compile_with_osacompile(self) -> None:
+        compile_bin = shutil.which("osacompile")
+        self.assertTrue(compile_bin, "osacompile must exist on macOS")
+        assert compile_bin
+        with tempfile.TemporaryDirectory(prefix="avi-as-compile-") as td:
+            for name, src in (
+                ("frontmost_app", _FRONTMOST_APP_SCRIPT),
+                ("frontmost_axtitle", _FRONTMOST_AXTITLE_SCRIPT),
+                ("terminal_query", _TERMINAL_QUERY_SCRIPT),
+                ("cmd_v", _CMD_V_SCRIPT),
+            ):
+                with self.subTest(applescript=name):
+                    out_scpt = Path(td) / f"{name}.scpt"
+                    cp_as = subprocess.run(
+                        [compile_bin, "-l", "AppleScript", "-o", str(out_scpt), "-e", src],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    self.assertEqual(cp_as.returncode, 0, f"{name} osacompile failed: {cp_as.stderr}")
+                    self.assertTrue(out_scpt.is_file())
 
     def test_compile_mac_shim_prune_protects_live_processes_and_fails_safe(self) -> None:
         with tempfile.TemporaryDirectory() as td:

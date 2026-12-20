@@ -3297,6 +3297,7 @@ def format_selftest_wav_response(
         "clipboard": bool(summary["clipboard"]),
         "paste_reason": str(summary["paste_reason"]),
         "delivery_status": str(summary["delivery_status"]),
+        "draft_backfilled": bool(res.refined.draft_backfilled) if res.refined is not None else False,
         "summary": dict(summary),
         "routing": routing,
     }

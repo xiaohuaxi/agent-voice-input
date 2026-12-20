@@ -460,13 +460,17 @@ jobs:
             )
           fi
 
-      - name: Static check install.sh (macOS)
+      - name: Static check shell scripts (macOS)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           sh -n install.sh
+          sh -n integrations/remote/remote-title-hook.sh
+          bash -n integrations/claude/voice-title.sh
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -s sh install.sh
+            shellcheck -s sh integrations/remote/remote-title-hook.sh
+            shellcheck -s bash integrations/claude/voice-title.sh
           fi
 
       - name: Dry-run and isolated minimal-PATH cold-start install via install.sh (macOS)
@@ -1086,10 +1090,151 @@ jobs:
             Remove-Item -Recurse -Force -Path $isoAppData -ErrorAction SilentlyContinue
           }
 
-      - name: Clean up Windows wheel smoke venv
+      - name: Prepare uv for offline install.ps1 wheel test (Windows)
+        if: "!inputs.reusable_call || inputs.run_external_installers"
+        shell: powershell
+        run: |
+          $existingUv = Get-Command uv -ErrorAction SilentlyContinue
+          if ($null -ne $existingUv -and $existingUv.Source -and (Test-Path -LiteralPath $existingUv.Source)) {
+            $uvDir = Split-Path -Parent $existingUv.Source
+            Write-Host "Using preinstalled uv at $($existingUv.Source)"
+          } else {
+            $uvVenv = Join-Path $env:RUNNER_TEMP "avi-uv-pre"
+            python -m venv $uvVenv
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create uv preparation venv (rc=$LASTEXITCODE)" }
+            $uvVenvPy = Join-Path $uvVenv "Scripts\python.exe"
+            & $uvVenvPy -m pip install --quiet uv
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install uv into preparation venv (rc=$LASTEXITCODE)" }
+            $uvDir = Join-Path $uvVenv "Scripts"
+            $uvExe = Join-Path $uvDir "uv.exe"
+            if (-not (Test-Path -LiteralPath $uvExe)) { throw "Prepared uv.exe not found: $uvExe" }
+            Write-Host "Prepared isolated uv at $uvExe"
+          }
+          "AVI_OFFLINE_UV_DIR=$uvDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Offline install.ps1 / uninstall.ps1 local wheel round-trip (Windows)
+        if: "!inputs.reusable_call || inputs.run_external_installers"
+        shell: powershell
+        run: |
+          $expectedVer = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
+          if ([string]::IsNullOrWhiteSpace($expectedVer)) { throw "Failed to read version from pyproject.toml" }
+          $whls = @(Get-ChildItem -Path "dist" -Filter "agent_voice_input-*.whl" -File)
+          if ($whls.Count -ne 1) { throw "Expected exactly 1 wheel in dist/, found $($whls.Count)" }
+          $whlPath = $whls[0].FullName
+
+          $instRoot = Join-Path $env:RUNNER_TEMP ("avi-ps1-offline-" + [Guid]::NewGuid().ToString("N"))
+          $aviHome = Join-Path $instRoot "avi-home"
+          $aviRt = Join-Path $instRoot "avi-rt"
+          $uvToolDir = Join-Path $instRoot "uv-tools"
+          $uvBinDir = Join-Path $instRoot "uv-bin"
+          $uvCacheDir = Join-Path $instRoot "uv-cache"
+          $uvPyDir = Join-Path $instRoot "uv-python"
+          $uvInstallDir = Join-Path $instRoot "uv-install"
+          $pyUserBase = Join-Path $instRoot "py-user"
+          $xdgCache = Join-Path $instRoot "cache"
+          foreach ($d in @($aviHome, $aviRt, $uvToolDir, $uvBinDir, $uvCacheDir, $uvPyDir, $uvInstallDir, $pyUserBase, $xdgCache)) {
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+          }
+
+          $savedVars = @{}
+          $trackedVars = @(
+            "PATH", "PYTHONPATH", "AVI_FROM", "AVI_VERSION", "AGENT_VOICE_INPUT_CONFIG",
+            "AGENT_VOICE_INPUT_HOME", "AGENT_VOICE_INPUT_RUNTIME_DIR", "XDG_CACHE_HOME",
+            "UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR",
+            "UV_INSTALL_DIR", "UV_OFFLINE", "UV_PYTHON_PREFERENCE", "UV_PYTHON_DOWNLOADS",
+            "PIP_NO_INDEX", "PIP_DISABLE_PIP_VERSION_CHECK", "PYTHONUSERBASE"
+          )
+          foreach ($k in $trackedVars) {
+            $savedVars[$k] = [Environment]::GetEnvironmentVariable($k, "Process")
+          }
+          try {
+            foreach ($u in @("PYTHONPATH", "AVI_FROM", "AVI_VERSION", "AGENT_VOICE_INPUT_CONFIG")) {
+              Remove-Item ("Env:" + $u) -ErrorAction SilentlyContinue
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:AVI_OFFLINE_UV_DIR)) {
+              $env:PATH = $env:AVI_OFFLINE_UV_DIR + ";" + $env:PATH
+            }
+            $uvCmd = Get-Command uv -ErrorAction Stop
+            if (-not $uvCmd.Source -or -not (Test-Path -LiteralPath $uvCmd.Source)) {
+              throw "uv.exe must be available before offline install.ps1 test (refusing network bootstrap)"
+            }
+            $env:AGENT_VOICE_INPUT_HOME = $aviHome
+            $env:AGENT_VOICE_INPUT_RUNTIME_DIR = $aviRt
+            $env:XDG_CACHE_HOME = $xdgCache
+            $env:UV_TOOL_DIR = $uvToolDir
+            $env:UV_TOOL_BIN_DIR = $uvBinDir
+            $env:UV_CACHE_DIR = $uvCacheDir
+            $env:UV_PYTHON_INSTALL_DIR = $uvPyDir
+            $env:UV_INSTALL_DIR = $uvInstallDir
+            $env:UV_OFFLINE = "1"
+            $env:UV_PYTHON_PREFERENCE = "only-system"
+            $env:UV_PYTHON_DOWNLOADS = "never"
+            $env:PIP_NO_INDEX = "1"
+            $env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
+            $env:PYTHONUSERBASE = $pyUserBase
+
+            $instRaw = powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -SourceDir $whlPath -NoService -SkipDoctor -Json
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 offline wheel install failed (rc=$LASTEXITCODE): $instRaw" }
+            $inst = $instRaw | ConvertFrom-Json
+            if (-not $inst.ok) { throw "install.ps1 returned ok!=true: $instRaw" }
+            if ($inst.installer -ne "uv") { throw "Expected offline installer backend 'uv', got: $($inst.installer)" }
+            if ($inst.version -ne "agent-voice-input $expectedVer") { throw "Unexpected installed version: $($inst.version)" }
+            if ([string]::IsNullOrWhiteSpace($inst.bin_path) -or -not (Test-Path -LiteralPath $inst.bin_path)) {
+              throw "Installed binary missing: $($inst.bin_path)"
+            }
+
+            $verOut = (& $inst.bin_path --version).Trim()
+            if ($LASTEXITCODE -ne 0 -or $verOut -ne "agent-voice-input $expectedVer") {
+              throw "Installed CLI --version mismatch (rc=$LASTEXITCODE): $verOut"
+            }
+            & $inst.bin_path init | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Installed CLI init failed (rc=$LASTEXITCODE)" }
+            $cfgPath = Join-Path $aviHome "config.toml"
+            if (-not (Test-Path -LiteralPath $cfgPath)) { throw "Expected config.toml created by init: $cfgPath" }
+
+            $diagRaw = & $inst.bin_path diagnose --json
+            if ($LASTEXITCODE -ne 0) { throw "Installed CLI diagnose --json failed (rc=$LASTEXITCODE): $diagRaw" }
+            $diag = $diagRaw | ConvertFrom-Json
+            if ($diag.version -ne $expectedVer) { throw "diagnose --json version mismatch: $($diag.version)" }
+
+            if (-not [string]::IsNullOrWhiteSpace($inst.bin_dir)) {
+              $env:PATH = $inst.bin_dir + ";" + $env:PATH
+            }
+            $uninstRaw = powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -Json
+            if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 failed (rc=$LASTEXITCODE): $uninstRaw" }
+            $uninst = $uninstRaw | ConvertFrom-Json
+            if (-not $uninst.ok) { throw "uninstall.ps1 returned ok!=true: $uninstRaw" }
+            if (-not ($uninst.uninstalled_via -contains "uv")) {
+              throw "uninstall.ps1 did not record expected backend 'uv': $uninstRaw"
+            }
+            if (Test-Path -LiteralPath $inst.bin_path) {
+              throw "Installed binary still exists after uninstall.ps1: $($inst.bin_path)"
+            }
+            if (-not (Test-Path -LiteralPath $cfgPath)) {
+              throw "uninstall.ps1 without -Purge unexpectedly removed user config: $cfgPath"
+            }
+            if (-not ($uninst.preserved_paths -contains $aviHome)) {
+              throw "uninstall.ps1 missing preserved user data home '$aviHome': $uninstRaw"
+            }
+            Write-Host "Offline install.ps1 (uv) -> CLI --version/init/diagnose -> uninstall.ps1 verified"
+          } finally {
+            foreach ($k in $trackedVars) {
+              $origVal = $savedVars[$k]
+              if ($null -eq $origVal) {
+                Remove-Item ("Env:" + $k) -ErrorAction SilentlyContinue
+              } else {
+                [Environment]::SetEnvironmentVariable($k, $origVal, "Process")
+              }
+            }
+            Remove-Item -Recurse -Force -Path $instRoot -ErrorAction SilentlyContinue
+          }
+
+      - name: Clean up Windows temporary venvs
         if: always()
         shell: powershell
-        run: Remove-Item -Recurse -Force -Path (Join-Path $env:RUNNER_TEMP "avi-win-smoke") -ErrorAction SilentlyContinue
+        run: |
+          Remove-Item -Recurse -Force -Path (Join-Path $env:RUNNER_TEMP "avi-win-smoke") -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force -Path (Join-Path $env:RUNNER_TEMP "avi-uv-pre") -ErrorAction SilentlyContinue
 
   package-check:
     name: Build and verify sdist & wheel
@@ -1142,15 +1287,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Static check install.sh (POSIX sh, dash, shellcheck)
+      - name: Static check shell scripts (POSIX sh, dash, bash, shellcheck)
         run: |
           set -euo pipefail
           sh -n install.sh
+          sh -n integrations/remote/remote-title-hook.sh
+          bash -n integrations/claude/voice-title.sh
           if [ "${{ runner.os }}" = "Linux" ]; then
             dash -n install.sh
+            dash -n integrations/remote/remote-title-hook.sh
             shellcheck -s sh install.sh
+            shellcheck -s sh integrations/remote/remote-title-hook.sh
+            shellcheck -s bash integrations/claude/voice-title.sh
           elif command -v shellcheck >/dev/null 2>&1; then
             shellcheck -s sh install.sh
+            shellcheck -s sh integrations/remote/remote-title-hook.sh
+            shellcheck -s bash integrations/claude/voice-title.sh
           fi
 
       - name: Dry-run and isolated minimal-PATH cold-start install via install.sh

@@ -66,10 +66,12 @@ from agent_voice_input.audio_proc import process_wav  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     Config,
     RefinerConfig,
+    VALID_REFINER_PROVIDERS,
     ensure_secure_dir,
     expand_user_path,
     get_runtime_dir,
     load_config,
+    normalize_refiner_provider,
     redact_secrets,
     resolve_credentials,
 )
@@ -1767,6 +1769,18 @@ def _match_expected_app(
     return False
 
 
+_VALID_EXPECT_REFINERS: frozenset[str] = (VALID_REFINER_PROVIDERS - {"auto"}) | {"single_hop"}
+
+
+def _normalize_expected_refiner(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return ""
+    if val == "single_hop":
+        return "single_hop"
+    return normalize_refiner_provider(val)
+
+
 def run_layer_b_live_daemon(
     cfg: Config,
     raw_env: Mapping[str, str],
@@ -1781,6 +1795,7 @@ def run_layer_b_live_daemon(
     delay_sec: float,
     show_text: bool,
     expect_app: str = "",
+    expect_refiner: str = "",
 ) -> list[dict[str, Any]]:
     """Layer B: connect to host running daemon control.sock without restarting or disturbing it."""
     checks: list[dict[str, Any]] = []
@@ -1963,7 +1978,19 @@ def run_layer_b_live_daemon(
         checks.append(_make_check("B2_probe_route_live_window", "B", "FAIL", r_live_err))
 
     # B3: selftest_wav (dry-run by default, or opt-in --deliver-live)
+    exp_ref_norm = _normalize_expected_refiner(expect_refiner)
     if skip_selftest_wav and not deliver_live:
+        if exp_ref_norm:
+            checks.append(
+                _make_check(
+                    "B3_selftest_wav",
+                    "B",
+                    "FAIL",
+                    f"cannot verify expected refiner={exp_ref_norm!r} when --skip-selftest-wav is set",
+                    {"expected_refiner": exp_ref_norm},
+                )
+            )
+            return checks
         checks.append(_make_check("B3_selftest_wav", "B", "SKIP", "skipped via --skip-selftest-wav"))
         return checks
 
@@ -2056,6 +2083,17 @@ def run_layer_b_live_daemon(
     if raw_final_chars is None and isinstance(res_st.get("final_text"), str):
         raw_final_chars = len(res_st.get("final_text") or "")
     final_chars = int(raw_final_chars or 0)
+    raw_ref_prov = str(summary.get("refiner_provider") or "").strip()
+    norm_ref_prov = _normalize_expected_refiner(raw_ref_prov)
+    b1_ref_prov = _normalize_expected_refiner(b1_metrics["refiner_provider"])
+    raw_ref_fb = summary.get("refiner_fallback")
+    if isinstance(raw_ref_fb, bool):
+        refiner_fallback = "asr_draft" if raw_ref_fb else ""
+    else:
+        refiner_fallback = str(raw_ref_fb or "").strip()
+    is_single_hop = refiner_fallback == "single_hop_passthrough"
+    is_silent_fallback = bool(refiner_fallback) and not is_single_hop
+    draft_backfilled = bool(res_st.get("draft_backfilled") or summary.get("draft_backfilled"))
 
     b3_metrics: dict[str, Any] = {
         "duration_sec": dur_sec,
@@ -2067,10 +2105,16 @@ def run_layer_b_live_daemon(
         "cached_input_tokens": summary.get("cached_input_tokens"),
         "asr_chars": int(summary.get("asr_chars") or 0),
         "final_chars": final_chars,
+        "refiner_provider": raw_ref_prov,
+        "refiner_fallback": refiner_fallback,
+        "draft_backfilled": draft_backfilled,
+        "single_hop_passthrough": is_single_hop,
         "diag_lines_delta": diag_delta,
         "legacy_telemetry_lines_delta": legacy_telemetry_delta,
         "routing": dict(routing),
     }
+    if exp_ref_norm:
+        b3_metrics["expected_refiner"] = exp_ref_norm
     if deliver_live:
         b3_metrics.update(
             {
@@ -2092,12 +2136,52 @@ def run_layer_b_live_daemon(
         b3_metrics["asr_text"] = redact_fn(res_st.get("asr_text") or "")
         b3_metrics["final_text"] = redact_fn(res_st.get("final_text") or "")
 
+    refiner_fail_reasons: list[str] = []
+    if is_silent_fallback:
+        refiner_fail_reasons.append(
+            f"refiner silently fell back to ASR draft "
+            f"(refiner_provider={raw_ref_prov or b1_ref_prov or '-'}, refiner_fallback={refiner_fallback})"
+        )
+    elif draft_backfilled:
+        refiner_fail_reasons.append(
+            f"refiner returned empty output and backfilled ASR draft "
+            f"(refiner_provider={raw_ref_prov or b1_ref_prov or '-'})"
+        )
+    elif b1_ref_prov not in ("", "off") and not is_single_hop and norm_ref_prov == "off":
+        refiner_fail_reasons.append(
+            f"active refiner={b1_ref_prov!r} unexpectedly reported summary.refiner_provider='off'"
+        )
+    if exp_ref_norm:
+        if exp_ref_norm == "single_hop":
+            if not is_single_hop:
+                refiner_fail_reasons.append(
+                    f"expected single_hop_passthrough, got refiner_provider={raw_ref_prov or '-'} "
+                    f"refiner_fallback={refiner_fallback or '-'}"
+                )
+        elif exp_ref_norm == "off":
+            if norm_ref_prov != "off" or is_single_hop:
+                refiner_fail_reasons.append(
+                    f"expected refiner='off', got refiner_provider={raw_ref_prov or '-'} "
+                    f"refiner_fallback={refiner_fallback or '-'}"
+                )
+        else:
+            if is_single_hop:
+                refiner_fail_reasons.append(
+                    f"expected two-stage refiner={exp_ref_norm!r}, got single_hop_passthrough"
+                )
+            elif norm_ref_prov != exp_ref_norm:
+                refiner_fail_reasons.append(
+                    f"refiner provider mismatch: expected={exp_ref_norm!r} actual={raw_ref_prov or '-'!r}"
+                )
+    refiner_ok = not refiner_fail_reasons
+    refiner_fail_prefix = ("; ".join(refiner_fail_reasons) + "; ") if refiner_fail_reasons else ""
+
     ok_res = bool(res_st.get("ok"))
     no_diag_ok = diag_delta == 0 and legacy_telemetry_delta == 0
     if deliver_live:
         pasted_ok = bool(res_st.get("pasted"))
         delivered_ok = pasted_ok and final_chars > 0
-        passed = ok_res and no_diag_ok and delivered_ok
+        passed = ok_res and no_diag_ok and delivered_ok and refiner_ok
         fail_prefix = ""
         if ok_res and not pasted_ok and bool(res_st.get("clipboard")):
             fail_prefix = (
@@ -2111,18 +2195,21 @@ def run_layer_b_live_daemon(
             )
         elif ok_res and final_chars <= 0:
             fail_prefix = "empty final_chars=0; "
+        fail_prefix = f"{refiner_fail_prefix}{fail_prefix}"
         detail = (
             f"{fail_prefix}ok={ok_res} pasted={b3_metrics['pasted']} clipboard={b3_metrics['clipboard']} "
             f"delivery_status={b3_metrics['delivery_status']} paste_reason={b3_metrics['paste_reason']} "
             f"final_chars={final_chars} asr_ms={b3_metrics['asr_ms']} refine_ms={b3_metrics['refine_ms']} "
+            f"refiner={raw_ref_prov or '-'} fallback={refiner_fallback or '-'} "
             f"rsn_tok={b3_metrics['reasoning_tokens']} mode={routing.get('mode', '')} "
             f"key={routing.get('session_key_masked', '') or '-'} diag_delta={diag_delta} "
             f"legacy_telemetry_delta={legacy_telemetry_delta}"
         )
     else:
-        passed = ok_res and no_diag_ok and final_chars > 0
+        passed = ok_res and no_diag_ok and final_chars > 0 and refiner_ok
         detail = (
-            f"ok={ok_res} asr_ms={b3_metrics['asr_ms']} refine_ms={b3_metrics['refine_ms']} "
+            f"{refiner_fail_prefix}ok={ok_res} asr_ms={b3_metrics['asr_ms']} refine_ms={b3_metrics['refine_ms']} "
+            f"refiner={raw_ref_prov or '-'} fallback={refiner_fallback or '-'} "
             f"rsn_tok={b3_metrics['reasoning_tokens']} final_chars={final_chars} "
             f"mode={routing.get('mode', '')} key={routing.get('session_key_masked', '') or '-'} "
             f"diag_delta={diag_delta} legacy_telemetry_delta={legacy_telemetry_delta}"
@@ -2834,6 +2921,15 @@ def main(argv: list[str] | None = None) -> int:
             "bundle_id or app_name/process verified after --delay-sec before pasting (aborts on mismatch)"
         ),
     )
+    ap.add_argument(
+        "--expect-refiner",
+        default=None,
+        help=(
+            "Strict Layer B refiner channel verification (e.g. agy, codex-cli, chatgpt, openai, "
+            "volcengine, dashscope, off, single_hop): fails on silent ASR-draft fallback, empty-output "
+            "backfill, provider mismatch, or any Layer B SKIP/WARN"
+        ),
+    )
     ap.add_argument("--delay-sec", type=float, default=0.0, help="Seconds to wait before --deliver-live (default: 0)")
     ap.add_argument(
         "--show-text",
@@ -2844,14 +2940,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="Emit structured machine-readable JSON")
     args = ap.parse_args(argv)
 
+    exp_ref_norm = ""
+    if args.expect_refiner is not None:
+        exp_ref_norm = _normalize_expected_refiner(args.expect_refiner)
+        if not exp_ref_norm:
+            ap.error("--expect-refiner must not be empty or whitespace")
+        if exp_ref_norm not in _VALID_EXPECT_REFINERS:
+            ap.error(
+                f"--expect-refiner invalid provider {args.expect_refiner!r}; "
+                f"expected one of {sorted(_VALID_EXPECT_REFINERS)}"
+            )
+
     if args.skip_selftest_wav and args.deliver_live:
         ap.error("--skip-selftest-wav and --deliver-live are mutually exclusive")
+    if args.skip_selftest_wav and exp_ref_norm:
+        ap.error("--skip-selftest-wav and --expect-refiner are mutually exclusive")
     if not args.live_daemon:
         layer_b_only: list[str] = []
         if args.deliver_live:
             layer_b_only.append("--deliver-live")
         if args.expect_app.strip():
             layer_b_only.append("--expect-app")
+        if exp_ref_norm:
+            layer_b_only.append("--expect-refiner")
         if args.skip_selftest_wav:
             layer_b_only.append("--skip-selftest-wav")
         if args.allow_drift:
@@ -2900,6 +3011,7 @@ def main(argv: list[str] | None = None) -> int:
                     delay_sec=max(0.0, float(args.delay_sec)),
                     show_text=bool(args.show_text),
                     expect_app=str(args.expect_app or "").strip(),
+                    expect_refiner=exp_ref_norm,
                 )
             )
     if args.probe_real_clis:
@@ -2910,13 +3022,23 @@ def main(argv: list[str] | None = None) -> int:
         st = str(item.get("status") or "FAIL")
         counts[st] = counts.get(st, 0) + 1
 
+    layer_b_strict_ok = True
+    if exp_ref_norm:
+        layer_b_checks = [c for c in checks if c.get("layer") == "B"]
+        b3_passed = any(
+            c.get("id") in ("B3_selftest_wav", "B3_deliver_live") and c.get("status") == "PASS"
+            for c in layer_b_checks
+        )
+        no_b_warn_or_skip = all(c.get("status") == "PASS" for c in layer_b_checks)
+        layer_b_strict_ok = bool(layer_b_checks) and b3_passed and no_b_warn_or_skip
+
     plat_label = (
         "macos"
         if sys.platform == "darwin"
         else ("wsl2" if _effective_is_wsl(env=raw_env) else sys.platform)
     )
     report: dict[str, Any] = {
-        "ok": bool(checks) and counts["FAIL"] == 0,
+        "ok": bool(checks) and counts["FAIL"] == 0 and layer_b_strict_ok,
         "version": __version__,
         "platform": plat_label,
         "elapsed_ms": max(0, int(round((time.monotonic() - t0) * 1000))),

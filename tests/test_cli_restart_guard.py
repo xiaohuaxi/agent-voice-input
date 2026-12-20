@@ -12,7 +12,9 @@ from unittest import mock
 
 import agent_voice_input.cli as cli_mod
 import agent_voice_input.cli_run as cli_run_mod
+from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock
 from agent_voice_input.config import ensure_secure_dir
+from agent_voice_input.control_ipc import control_endpoint_path
 
 
 class _VirtualClock:
@@ -52,8 +54,11 @@ class _ScopedTimeModule:
 
 def _base_env(td: str, rt_dir: Path) -> dict[str, str]:
     home = ensure_secure_dir(Path(td) / "home")
+    local_app = ensure_secure_dir(Path(td) / "local")
     return {
         "HOME": str(home),
+        "USERPROFILE": str(home),
+        "LOCALAPPDATA": str(local_app),
         "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
         "DASHSCOPE_API_KEY": "sk-unit-dummy-000000",
     }
@@ -135,7 +140,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_recording_state_refuses_immediately_without_waiting_or_stopping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock()
 
@@ -158,7 +163,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_inflight_transitions_to_idle_and_completes_restart(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock(start=10.0)
             statuses = [
@@ -187,7 +192,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_idle_with_pending_count_waits_until_drained(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock()
             statuses = [
@@ -211,7 +216,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_inflight_timeout_exhausts_budget_and_refuses_without_stopping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             start = 50.0
             deadline = start + cli_run_mod.RESTART_INFLIGHT_WAIT_SEC
@@ -251,7 +256,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_new_recording_during_wait_aborts_immediately(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock(start=0.0)
             statuses = [
@@ -278,7 +283,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_transient_unresponsive_after_confirmed_busy_does_not_force_kill_and_recovers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock()
             statuses = [
@@ -302,7 +307,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_persistent_unresponsive_after_confirmed_busy_refuses_safely_on_budget_exhaustion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             start = 20.0
             deadline = start + cli_run_mod.RESTART_INFLIGHT_WAIT_SEC
@@ -347,7 +352,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_stopped_during_inflight_wait_proceeds_with_restart(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock()
             statuses = [
@@ -370,7 +375,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_force_skips_busy_checks_for_recording_and_inflight(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock()
 
@@ -389,7 +394,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_force_still_enforces_config_validation_and_desktop_preflight(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
 
             # 1. Broken config exits 2 even with --force
@@ -437,7 +442,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_keyboard_interrupt_during_wait_returns_130_without_stopping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
 
             class _InterruptClock(_VirtualClock):
@@ -461,7 +466,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_keyboard_interrupt_during_initial_probe_returns_130_without_stopping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
 
             rc, _out, err, m_probe, m_stop, m_start = self._run_restart_cli(
@@ -498,7 +503,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_initial_stopped_and_unresponsive_proceed_with_zero_wait(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
 
             # 1. Initial stopped proceeds silently with zero wait
@@ -643,7 +648,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_p1_scenario_a_pid_change_during_wait_aborts_without_touching_new_instance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock()
             statuses = [
@@ -672,21 +677,17 @@ class RestartBusyGuardTests(unittest.TestCase):
             self.assertIn("untouched", err)
 
     def test_p1_scenario_b_new_instance_takes_over_before_cmd_stop_refuses_without_stopping_or_starting(self) -> None:
-        import fcntl
-
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock()
 
             # Subcase 1: Old instance 111 transitions to stopped during wait, then new instance 222
             # acquires daemon.lock before _cmd_stop(expected_pid=111) runs.
-            held_fd = os.open(str(rt / "daemon.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            os.fchmod(held_fd, 0o600)
-            os.ftruncate(held_fd, 0)
-            os.write(held_fd, b"222\n")
-            fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held_lock = _zerokit_file_lock.acquire(rt / "daemon.lock", blocking=False, mode=0o600)
+            os.ftruncate(held_lock.fileno(), 0)
+            os.write(held_lock.fileno(), b"222\n")
             try:
                 calls = [0]
 
@@ -696,6 +697,17 @@ class RestartBusyGuardTests(unittest.TestCase):
                     if calls[0] == 1:
                         return {"ok": True, "state": "refining", "pending_count": 1, "pid": 111}
                     return {"ok": False, "state": "stopped"}
+
+                from agent_voice_input import control_ipc as control_ipc_mod
+
+                orig_inspect = control_ipc_mod._inspect_daemon_lock_holder
+                inspect_calls = [0]
+
+                def _inspect_111_then_real_lock(rt_arg: Path) -> tuple[bool, int | None]:
+                    inspect_calls[0] += 1
+                    if inspect_calls[0] == 1:
+                        return True, 111
+                    return orig_inspect(rt_arg)
 
                 out, err = io.StringIO(), io.StringIO()
                 with (
@@ -711,7 +723,7 @@ class RestartBusyGuardTests(unittest.TestCase):
                     mock.patch("agent_voice_input.cli_common._is_macbook_laptop", return_value=False),
                     mock.patch(
                         "agent_voice_input.control_ipc._inspect_daemon_lock_holder",
-                        side_effect=[(True, 111), (True, 222)],
+                        side_effect=_inspect_111_then_real_lock,
                     ),
                     mock.patch(
                         "agent_voice_input.control_ipc.probe_daemon_status",
@@ -726,20 +738,26 @@ class RestartBusyGuardTests(unittest.TestCase):
                         "kill",
                         side_effect=AssertionError("must not signal new instance 222"),
                     ) as m_kill,
+                    mock.patch.object(
+                        cli_run_mod._os_compat,
+                        "terminate_process",
+                        side_effect=AssertionError("must not terminate new instance 222"),
+                    ) as m_term,
                     redirect_stdout(out),
                     redirect_stderr(err),
                 ):
                     rc = cli_mod.main(["restart"])
                 self.assertEqual(rc, 1)
+                self.assertGreaterEqual(inspect_calls[0], 2)
                 m_ipc.assert_not_called()
                 m_kill.assert_not_called()
+                m_term.assert_not_called()
                 m_start.assert_not_called()
                 self.assertIn("222", err.getvalue())
                 self.assertIn("111", err.getvalue())
                 self.assertIn("refusing to stop the new daemon instance", err.getvalue())
             finally:
-                fcntl.flock(held_fd, fcntl.LOCK_UN)
-                os.close(held_fd)
+                held_lock.release()
 
             # Subcase 2: New instance 222 wrote live daemon.pid without lock holder PID yet
             rt2 = ensure_secure_dir(Path(td) / "rt2")
@@ -757,19 +775,25 @@ class RestartBusyGuardTests(unittest.TestCase):
                     "kill",
                     side_effect=AssertionError("must not send SIGTERM to live pid 222"),
                 ) as m_kill2,
+                mock.patch.object(
+                    cli_run_mod._os_compat,
+                    "terminate_process",
+                    side_effect=AssertionError("must not terminate live pid 222"),
+                ) as m_term2,
                 redirect_stderr(err2),
             ):
                 rc2 = cli_run_mod._cmd_stop(env2, quiet=True, expected_pid=111)
             self.assertEqual(rc2, 1)
             m_ipc2.assert_not_called()
             m_kill2.assert_not_called()
+            m_term2.assert_not_called()
             self.assertIn("222", err2.getvalue())
             self.assertIn("111", err2.getvalue())
 
     def test_p1_scenario_c_old_instance_exits_cleanly_allows_stop_and_start(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            sock = rt / "control.sock"
+            sock = control_endpoint_path(rt)
             sock.write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             clk = _VirtualClock()
@@ -816,7 +840,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_restart_forwards_expected_pid_to_cmd_stop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
             stop_calls: list[tuple[bool, int | None]] = []
 
@@ -853,7 +877,7 @@ class RestartBusyGuardTests(unittest.TestCase):
             self.assertEqual(m_start.call_args.kwargs.get("restarted_from_pid"), 111)
 
             # When no running daemon exists, expected_pid=None is passed directly.
-            (rt / "control.sock").unlink()
+            control_endpoint_path(rt).unlink()
             stop_calls.clear()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
@@ -877,7 +901,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_p1_unresponsive_lock_holder_pid_change_during_wait_aborts_immediately(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
 
             # Link A: PID 111 inflight enters wait -> first re-probe sees new instance 222 holding lock
@@ -934,7 +958,7 @@ class RestartBusyGuardTests(unittest.TestCase):
     def test_unresponsive_same_pid_lock_holder_consumes_budget_and_initial_unresponsive_recovers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
-            (rt / "control.sock").write_text("", encoding="utf-8")
+            control_endpoint_path(rt).write_text("", encoding="utf-8")
             env = _base_env(td, rt)
 
             # Control 1: Same PID 111 unresponsive with lock_held=True during wait is NOT treated

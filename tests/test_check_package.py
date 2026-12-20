@@ -199,7 +199,9 @@ class CheckPackageTests(unittest.TestCase):
 
             # Missing leading 'v' and non-strict SemVer tags (2-part, leading zero, prerelease suffix)
             for bad_tag in ("0.18.0", "v0.18", "v0.018.0", "v0.18.0rc1", "v0.18.0-beta.1"):
-                with self.subTest(bad_tag=bad_tag), self.assertRaises(check_package.PackageCheckError):
+                with self.subTest(bad_tag=bad_tag), self.assertRaisesRegex(
+                    check_package.PackageCheckError, r"strict SemVer 'vX\.Y\.Z'"
+                ):
                     check_package.check_release_tag(repo, bad_tag)
 
             # Tag does not match pyproject.toml / __init__.py

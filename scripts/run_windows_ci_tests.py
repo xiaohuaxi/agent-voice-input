@@ -38,11 +38,12 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_openai_oauth",
     "tests.test_cli_auth",
     "tests.test_chatgpt_oauth_integration",
-    # Cross-platform config, audio, initial silence, cancel & capture-lane suites
+    # Cross-platform config, audio, initial silence, cancel, restart guard & capture-lane suites
     "tests.test_config_and_audio",
     "tests.test_initial_silence_alert",
     "tests.test_cancel",
     "tests.test_capture_lane_b1",
+    "tests.test_cli_restart_guard",
     "tests.test_phase3a_pipeline_cancel",
     "tests.test_phase3b_linear_pipeline",
     "tests.test_batch_a_reliability",

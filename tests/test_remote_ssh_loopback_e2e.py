@@ -13,7 +13,9 @@ import json
 import math
 import os
 from pathlib import Path
+import pty
 import pwd
+import select
 import shutil
 import socket
 import stat
@@ -119,10 +121,18 @@ def _append_claude_turns(jf: Path, sid: str, cwd: str, turns: list[tuple[str, st
 class _LoopbackSshdFixture:
     """Ephemeral unprivileged loopback ``sshd`` + isolated client SSH config wrapper."""
 
-    def __init__(self, *, sshd_bin: str, ssh_bin: str, ssh_keygen_bin: str) -> None:
+    def __init__(
+        self,
+        *,
+        sshd_bin: str,
+        ssh_bin: str,
+        ssh_keygen_bin: str,
+        extra_setenv: dict[str, str] | None = None,
+    ) -> None:
         self.sshd_bin = sshd_bin
         self.ssh_bin = ssh_bin
         self.ssh_keygen_bin = ssh_keygen_bin
+        self.extra_setenv = dict(extra_setenv or {})
         self.base_dir = Path(tempfile.mkdtemp(prefix="avi-sshd-", dir="/tmp"))
         os.chmod(self.base_dir, 0o700)
         self.rt_dir = self.base_dir / "rt"
@@ -145,7 +155,11 @@ class _LoopbackSshdFixture:
         self.ssh_wrapper = self.base_dir / "ssh_wrapper.sh"
         self.sshd_proc: subprocess.Popen[bytes] | None = None
 
-        self._prepare_keys_and_configs()
+        try:
+            self._prepare_keys_and_configs()
+        except Exception:
+            shutil.rmtree(self.base_dir, ignore_errors=True)
+            raise
 
     def _prepare_keys_and_configs(self) -> None:
         for key_path in (self.host_key, self.client_key):
@@ -186,7 +200,14 @@ class _LoopbackSshdFixture:
                     "UsePAM no",
                     "PermitUserEnvironment no",
                     "PermitUserRC no",
-                    f"SetEnv HOME={self.remote_home} AVI_REMOTE_PROC_ROOT={self.fake_proc}",
+                    "SetEnv "
+                    + " ".join(
+                        [
+                            f"HOME={self.remote_home}",
+                            f"AVI_REMOTE_PROC_ROOT={self.fake_proc}",
+                            *(f"{k}={v}" for k, v in self.extra_setenv.items()),
+                        ]
+                    ),
                     f"AllowUsers {self.user}",
                     "LogLevel ERROR",
                     "Subsystem sftp internal-sftp",
@@ -1036,6 +1057,291 @@ class RemoteSshLoopbackE2ETests(unittest.TestCase):
             )
         finally:
             shutil.rmtree(base_dir, ignore_errors=True)
+
+    def test_real_sshd_loopback_remote_tmux_title_hook_and_pane_isolation(self) -> None:
+        """Real loopback ``sshd`` + isolated dual-pane ``tmux`` + ``remote-title-hook.sh`` (with real ``TMUX_PANE``)."""
+        sshd_bin, ssh_bin, keygen_bin, _git_bin = self._require_loopback_sshd_tools()
+        tmux_bin = shutil.which("tmux")
+        if not tmux_bin:
+            msg = "loopback sshd remote-tmux e2e requires tmux"
+            if os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP") == "1":
+                self.fail(f"AGENT_VOICE_INPUT_CI_NO_SKIP=1: {msg}")
+            self.skipTest(msg)
+        assert tmux_bin
+
+        tmux_dir = Path(tempfile.mkdtemp(prefix="avi-rtmux-", dir="/tmp"))
+        os.chmod(tmux_dir, 0o700)
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        tmux_sock = tmux_dir / "tmux.sock"
+        fixture = _LoopbackSshdFixture(
+            sshd_bin=sshd_bin,
+            ssh_bin=ssh_bin,
+            ssh_keygen_bin=keygen_bin,
+            extra_setenv={"AVI_REMOTE_TMUX_SOCK": str(tmux_sock)},
+        )
+        self.addCleanup(fixture.cleanup)
+        tmux_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(fixture.remote_home),
+            "TERM": "xterm-256color",
+        }
+
+        def _tmux(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [tmux_bin, "-f", "/dev/null", "-S", str(tmux_sock), *args],
+                env=tmux_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+
+        def _safe_kill_tmux() -> None:
+            try:
+                _tmux("kill-server")
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+        self.addCleanup(_safe_kill_tmux)
+
+        def _safe_close_fd(fd: int) -> None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+        def _safe_stop_proc(proc: subprocess.Popen[bytes]) -> None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+            except OSError:
+                pass
+
+        def _write_fake_proc(pid: int, *, comm: str, ppid: int, cwd: str, cmdline: list[str]) -> None:
+            pdir = fixture.fake_proc / str(pid)
+            (pdir / "fd").mkdir(parents=True, exist_ok=True)
+            (pdir / "stat").write_text(
+                f"{pid} ({comm}) S {ppid} {pid} {pid} 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n",
+                encoding="utf-8",
+            )
+            (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+            (pdir / "cmdline").write_bytes(b"\x00".join(a.encode("utf-8") for a in cmdline) + b"\x00")
+            os.symlink(cwd, pdir / "cwd")
+
+        repo_a = fixture.remote_home / "work" / "repo-alpha"
+        repo_b = fixture.remote_home / "work" / "repo-beta"
+        repo_a.mkdir(parents=True)
+        repo_b.mkdir(parents=True)
+        real_a = str(repo_a.resolve())
+        real_b = str(repo_b.resolve())
+
+        sid_a = "aaaa1001-1111-2222-3333-444444444444"
+        sid_b = "bbbb2002-1111-2222-3333-444444444444"
+        t_now = time.time()
+        _write_claude_jsonl(
+            fixture.remote_home,
+            sid_a,
+            real_a,
+            [("user", "Inspect AlphaPaneRouter."), ("assistant", "Checking AlphaPaneRouter.")],
+            mtime=t_now,
+        )
+        _write_claude_jsonl(
+            fixture.remote_home,
+            sid_b,
+            real_b,
+            [("user", "Inspect BetaPaneWorker."), ("assistant", "Checking BetaPaneWorker.")],
+            mtime=t_now,
+        )
+
+        # 1. Start isolated dual-pane tmux server (-f /dev/null) and attach a real PTY client
+        r_new = _tmux("new-session", "-d", "-s", "main", "-c", real_a, "/bin/sh", "-c", "sleep 60")
+        self.assertEqual(r_new.returncode, 0, r_new.stderr)
+        r_split = _tmux("split-window", "-d", "-t", "main:0", "-c", real_b, "/bin/sh", "-c", "sleep 60")
+        self.assertEqual(r_split.returncode, 0, r_split.stderr)
+
+        master_fd, slave_fd = pty.openpty()
+        self.addCleanup(_safe_close_fd, master_fd)
+        self.addCleanup(_safe_close_fd, slave_fd)
+        client_proc = subprocess.Popen(
+            [tmux_bin, "-f", "/dev/null", "-S", str(tmux_sock), "attach-session", "-t", "main"],
+            env=tmux_env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+        )
+        self.addCleanup(_safe_stop_proc, client_proc)
+        dl = time.monotonic() + 5.0
+        while time.monotonic() < dl:
+            if _tmux("list-clients").stdout.strip():
+                break
+            time.sleep(0.05)
+        self.assertTrue(_tmux("list-clients").stdout.strip(), "tmux PTY client did not attach")
+
+        panes_raw = _tmux(
+            "list-panes", "-a", "-F", "#{pane_id}|#{pane_active}|#{pane_pid}|#{pane_current_path}"
+        ).stdout.strip().splitlines()
+        self.assertEqual(len(panes_raw), 2, panes_raw)
+        pane_a_id = pane_b_id = ""
+        pane_a_pid = pane_b_pid = 0
+        for ln in panes_raw:
+            pid_id, active_s, ppid_s, pcwd = ln.split("|", 3)
+            if active_s == "1":
+                pane_a_id, pane_a_pid = pid_id, int(ppid_s)
+            else:
+                pane_b_id, pane_b_pid = pid_id, int(ppid_s)
+        self.assertTrue(pane_a_id and pane_b_id and pane_a_pid > 0 and pane_b_pid > 0)
+
+        # Seed fake_proc with Pane A owning sid_a and Pane B owning sid_b
+        _write_fake_proc(pane_a_pid, comm="sh", ppid=1, cwd=real_a, cmdline=["/bin/sh"])
+        _write_fake_proc(pane_b_pid, comm="sh", ppid=1, cwd=real_b, cmdline=["/bin/sh"])
+        _write_fake_proc(
+            pane_a_pid + 50000,
+            comm="claude",
+            ppid=pane_a_pid,
+            cwd=real_a,
+            cmdline=["claude", "--session-id", sid_a],
+        )
+        _write_fake_proc(
+            pane_b_pid + 50000,
+            comm="claude",
+            ppid=pane_b_pid,
+            cwd=real_b,
+            cmdline=["claude", "--session-id", sid_b],
+        )
+
+        # 2. Execute real integrations/remote/remote-title-hook.sh with real TMUX + TMUX_PANE
+        hook_script = REPO_ROOT / "integrations" / "remote" / "remote-title-hook.sh"
+        hook_master_fd, hook_slave_fd = pty.openpty()
+        self.addCleanup(_safe_close_fd, hook_master_fd)
+        self.addCleanup(_safe_close_fd, hook_slave_fd)
+        hook_slave_tty = os.ttyname(hook_slave_fd)
+
+        def _run_remote_hook(pane_id: str, sid: str, cwd: str) -> bytes:
+            hook_env = {
+                **tmux_env,
+                "TMUX": f"{tmux_sock},1,0",
+                "TMUX_PANE": pane_id,
+                "AVI_TEST_TTY_PATH": hook_slave_tty,
+                "AGENT_VOICE_INPUT_HOST_TAG": "loopbox",
+            }
+            cp = subprocess.run(
+                ["/bin/sh", str(hook_script), "claude"],
+                input=json.dumps({"session_id": sid, "cwd": cwd}),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                env=hook_env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertEqual(cp.stdout, "")
+            out_chunks = bytearray()
+            while select.select([hook_master_fd], [], [], 0.05)[0]:
+                chunk = os.read(hook_master_fd, 4096)
+                if not chunk:
+                    break
+                out_chunks.extend(chunk)
+            return bytes(out_chunks)
+
+        def _read_pane_states() -> dict[str, tuple[str, str]]:
+            out: dict[str, tuple[str, str]] = {}
+            for ln in _tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_active}|#{pane_title}").stdout.strip().splitlines():
+                pid_id, act_s, ptitle = ln.split("|", 2)
+                out[pid_id] = (act_s, ptitle)
+            return out
+
+        osc_a = _run_remote_hook(pane_a_id, sid_a, real_a)
+        self.assertIn(f"[#{sid_a[:8]}] [@loopbox]".encode("utf-8"), osc_a)
+
+        states_after_a = _read_pane_states()
+        self.assertEqual(states_after_a[pane_a_id][0], "1")
+        self.assertTrue(states_after_a[pane_a_id][1].startswith("claude "), states_after_a)
+        self.assertIn(f"repo-alpha [#{sid_a[:8]}] [@loopbox]", states_after_a[pane_a_id][1])
+        self.assertNotIn(sid_a[:8], states_after_a[pane_b_id][1])
+
+        # 2b. While Pane A is STILL active, run remote-title-hook.sh targeting NON-ACTIVE Pane B!
+        #     Verifies $TMUX_PANE targets Pane B specifically without disturbing Pane A's title or focus.
+        osc_b = _run_remote_hook(pane_b_id, sid_b, real_b)
+        self.assertIn(f"[#{sid_b[:8]}] [@loopbox]".encode("utf-8"), osc_b)
+        states_after_bg_b = _read_pane_states()
+        self.assertEqual(states_after_bg_b[pane_a_id][0], "1", "non-active hook must not steal focus from Pane A")
+        self.assertEqual(states_after_bg_b[pane_b_id][0], "0")
+        self.assertIn(f"repo-alpha [#{sid_a[:8]}] [@loopbox]", states_after_bg_b[pane_a_id][1])
+        self.assertIn(f"repo-beta [#{sid_b[:8]}] [@loopbox]", states_after_bg_b[pane_b_id][1])
+
+        # 3. Query via real loopback sshd: active Pane A resolves sid_a via remote_tmux_title
+        fixture.start()
+        host_cfg = RemoteHostConfig(
+            name="loopbox",
+            ssh_target="loopbox",
+            ssh_bin=str(fixture.ssh_wrapper),
+            aliases=("loopbox",),
+        )
+        mgr = RemoteSshManager(
+            RemoteConfig(hosts=(host_cfg,)),
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fixture.client_home)},
+            runtime_dir=fixture.rt_dir,
+            hard_timeout_sec=4.0,
+            enable_multiplexing=True,
+        )
+        self.addCleanup(mgr.close)
+
+        resp_a = mgr.fetch_with_budget(
+            host_cfg,
+            {"v": 1, "title": "tmux [@loopbox]", "include_git": False, "include_repo_files": False},
+            cache_key=("loopbox", "tmux-a", 1),
+            budget_ms=4000,
+        )
+        self.assertIsNotNone(resp_a)
+        assert resp_a is not None
+        self.assertTrue(resp_a["ok"], resp_a)
+        self.assertEqual(resp_a["session_id"], sid_a)
+        self.assertEqual(resp_a["matched_by"], "remote_tmux_title")
+        self.assertEqual(resp_a["cwd"], real_a)
+        self.assertIn("AlphaPaneRouter", resp_a["turns"][0][1])
+
+        # 4. Switch active pane to Pane B (whose title was already set while inactive) -> resolves sid_b cleanly
+        self.assertEqual(_tmux("select-pane", "-t", pane_b_id).returncode, 0)
+        resp_b = mgr.fetch_with_budget(
+            host_cfg,
+            {"v": 1, "title": "tmux [@loopbox]", "include_git": False, "include_repo_files": False},
+            cache_key=("loopbox", "tmux-b", 2),
+            budget_ms=4000,
+        )
+        self.assertIsNotNone(resp_b)
+        assert resp_b is not None
+        self.assertTrue(resp_b["ok"], resp_b)
+        self.assertEqual(resp_b["session_id"], sid_b)
+        self.assertEqual(resp_b["matched_by"], "remote_tmux_title")
+        self.assertIn("BetaPaneWorker", resp_b["turns"][0][1])
+
+        # 5. Cross-pane isolation: switch back to Pane A and inject Pane B's token into Pane A's title.
+        #    Read back Pane A's title to confirm injection landed, then verify _remote_probe refuses sid_b!
+        self.assertEqual(_tmux("select-pane", "-t", pane_a_id).returncode, 0)
+        _run_remote_hook(pane_a_id, sid_b, real_b)
+        states_after_poison = _read_pane_states()
+        self.assertEqual(states_after_poison[pane_a_id][0], "1")
+        self.assertIn(f"[#{sid_b[:8]}] [@loopbox]", states_after_poison[pane_a_id][1])
+
+        resp_iso = mgr.fetch_with_budget(
+            host_cfg,
+            {"v": 1, "title": "tmux [@loopbox]", "include_git": False, "include_repo_files": False},
+            cache_key=("loopbox", "tmux-iso", 3),
+            budget_ms=4000,
+        )
+        self.assertIsNotNone(resp_iso)
+        assert resp_iso is not None
+        self.assertEqual(resp_iso.get("session_id"), sid_a)
+        self.assertEqual(resp_iso.get("matched_by"), "remote_tmux_proc")
+        self.assertNotEqual(resp_iso.get("session_id"), sid_b)
 
 
 if __name__ == "__main__":

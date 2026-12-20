@@ -126,8 +126,12 @@ class TestRegressMatrixLayerB(unittest.TestCase):
         delay_sec: float = 0.0,
         skip_selftest_wav: bool = False,
         events_out: list[str] | None = None,
+        status_refiner_provider: str = "off",
+        expect_refiner: str = "",
+        allow_drift: bool = False,
+        build_id_override: str | None = None,
     ) -> list[dict]:
-        build_id = compute_package_build_id()
+        build_id = compute_package_build_id() if build_id_override is None else build_id_override
         with rm._make_short_tempdir(prefix="avi-t-rm-") as raw_td:
             td = Path(os.path.realpath(raw_td))
             rt_dir = td / "rt"
@@ -150,7 +154,7 @@ class TestRegressMatrixLayerB(unittest.TestCase):
                         "state": "idle",
                         "shim_ok": True,
                         "asr_provider": "dummy",
-                        "refiner_provider": "off",
+                        "refiner_provider": status_refiner_provider,
                     }
                 if cmd == "probe_route":
                     if req.get("use_live_window"):
@@ -207,11 +211,12 @@ class TestRegressMatrixLayerB(unittest.TestCase):
                         lambda s: str(s),
                         runtime_dir_arg=str(rt_dir),
                         wav_arg=str(wav_path),
-                        allow_drift=False,
+                        allow_drift=allow_drift,
                         skip_selftest_wav=skip_selftest_wav,
                         deliver_live=deliver_live,
                         delay_sec=delay_sec,
                         show_text=False,
+                        expect_refiner=expect_refiner,
                     )
             finally:
                 srv.close()
@@ -268,6 +273,301 @@ class TestRegressMatrixLayerB(unittest.TestCase):
         self.assertEqual(b3["status"], "PASS")
         self.assertTrue(b3["metrics"]["pasted"])
         self.assertEqual(b3["metrics"]["final_chars"], 14)
+
+    def test_b3_rejects_silent_refiner_fallback_and_distinguishes_single_hop_and_expect_refiner(self) -> None:
+        # 1. Silent Stage 2 fallback to ASR draft MUST FAIL even when ok=True and pasted=True
+        for deliver_live, cid in ((False, "B3_selftest_wav"), (True, "B3_deliver_live")):
+            with self.subTest(deliver_live=deliver_live):
+                checks_fb = self._run_layer_b_with_stub(
+                    {
+                        "ok": True,
+                        "pasted": True,
+                        "clipboard": False,
+                        "paste_reason": "pasted",
+                        "delivery_status": "pasted",
+                        "summary": {
+                            "asr_ms": 40,
+                            "refine_ms": 120,
+                            "final_chars": 16,
+                            "refiner_provider": "agy",
+                            "refiner_fallback": "asr_draft",
+                        },
+                        "routing": {"mode": "agent"},
+                    },
+                    deliver_live=deliver_live,
+                    status_refiner_provider="agy",
+                )
+                b3 = next(c for c in checks_fb if c["id"] == cid)
+                self.assertEqual(b3["status"], "FAIL")
+                self.assertIn("silently fell back to ASR draft", b3["detail"])
+                self.assertEqual(b3["metrics"]["refiner_fallback"], "asr_draft")
+                self.assertFalse(b3["metrics"]["single_hop_passthrough"])
+
+        # 2. Legitimate single-hop passthrough passes by default, but fails when a Stage 2 provider is expected
+        checks_sh = self._run_layer_b_with_stub(
+            {
+                "ok": True,
+                "summary": {
+                    "asr_ms": 50,
+                    "refine_ms": 0,
+                    "final_chars": 12,
+                    "refiner_provider": "",
+                    "refiner_fallback": "single_hop_passthrough",
+                },
+                "routing": {"mode": "agent"},
+            },
+            deliver_live=False,
+            status_refiner_provider="off",
+        )
+        b3_sh = next(c for c in checks_sh if c["id"] == "B3_selftest_wav")
+        self.assertEqual(b3_sh["status"], "PASS")
+        self.assertTrue(b3_sh["metrics"]["single_hop_passthrough"])
+
+        checks_sh_mismatch = self._run_layer_b_with_stub(
+            {
+                "ok": True,
+                "summary": {
+                    "asr_ms": 50,
+                    "refine_ms": 0,
+                    "final_chars": 12,
+                    "refiner_provider": "",
+                    "refiner_fallback": "single_hop_passthrough",
+                },
+                "routing": {"mode": "agent"},
+            },
+            deliver_live=False,
+            status_refiner_provider="off",
+            expect_refiner="agy",
+        )
+        b3_sh_bad = next(c for c in checks_sh_mismatch if c["id"] == "B3_selftest_wav")
+        self.assertEqual(b3_sh_bad["status"], "FAIL")
+        self.assertIn("single_hop_passthrough", b3_sh_bad["detail"])
+
+        # 3. Expected Stage 2 provider passes on exact match (and codex -> chatgpt alias), fails on mismatch
+        checks_ok = self._run_layer_b_with_stub(
+            {
+                "ok": True,
+                "summary": {
+                    "asr_ms": 40,
+                    "refine_ms": 80,
+                    "final_chars": 18,
+                    "refiner_provider": "chatgpt",
+                    "refiner_fallback": "",
+                },
+                "routing": {"mode": "agent"},
+            },
+            deliver_live=False,
+            status_refiner_provider="chatgpt",
+            expect_refiner="codex",
+        )
+        b3_ok = next(c for c in checks_ok if c["id"] == "B3_selftest_wav")
+        self.assertEqual(b3_ok["status"], "PASS")
+        self.assertEqual(b3_ok["metrics"]["refiner_provider"], "chatgpt")
+
+        checks_wrong = self._run_layer_b_with_stub(
+            {
+                "ok": True,
+                "summary": {
+                    "asr_ms": 40,
+                    "refine_ms": 80,
+                    "final_chars": 18,
+                    "refiner_provider": "openai",
+                    "refiner_fallback": "",
+                },
+                "routing": {"mode": "agent"},
+            },
+            deliver_live=False,
+            status_refiner_provider="openai",
+            expect_refiner="agy",
+        )
+        b3_wrong = next(c for c in checks_wrong if c["id"] == "B3_selftest_wav")
+        self.assertEqual(b3_wrong["status"], "FAIL")
+        self.assertIn("provider mismatch", b3_wrong["detail"])
+
+        # 4. --expect-refiner with skip_selftest_wav must FAIL (cannot mix SKIP into verified pass)
+        checks_skip_ref = self._run_layer_b_with_stub(
+            {"ok": True},
+            deliver_live=False,
+            skip_selftest_wav=True,
+            status_refiner_provider="agy",
+            expect_refiner="agy",
+        )
+        b3_skip_ref = next(c for c in checks_skip_ref if c["id"] == "B3_selftest_wav")
+        self.assertEqual(b3_skip_ref["status"], "FAIL")
+
+        # 5. M5: draft_backfilled=True (empty model output backfilled to ASR draft with refiner_fallback="")
+        #    MUST FAIL, whereas draft_backfilled=False with same text MUST PASS.
+        for deliver_live, cid in ((False, "B3_selftest_wav"), (True, "B3_deliver_live")):
+            with self.subTest(case="draft_backfilled_true", deliver_live=deliver_live):
+                checks_bf = self._run_layer_b_with_stub(
+                    {
+                        "ok": True,
+                        "pasted": True,
+                        "clipboard": False,
+                        "paste_reason": "pasted",
+                        "delivery_status": "pasted",
+                        "draft_backfilled": True,
+                        "asr_text": "嗯",
+                        "final_text": "嗯",
+                        "summary": {
+                            "asr_ms": 30,
+                            "refine_ms": 60,
+                            "final_chars": 1,
+                            "refiner_provider": "agy",
+                            "refiner_fallback": "",
+                        },
+                        "routing": {"mode": "agent"},
+                    },
+                    deliver_live=deliver_live,
+                    status_refiner_provider="agy",
+                    expect_refiner="agy",
+                )
+                b3_bf = next(c for c in checks_bf if c["id"] == cid)
+                self.assertEqual(b3_bf["status"], "FAIL")
+                self.assertIn("backfilled ASR draft", b3_bf["detail"])
+                self.assertTrue(b3_bf["metrics"]["draft_backfilled"])
+
+        checks_not_bf = self._run_layer_b_with_stub(
+            {
+                "ok": True,
+                "draft_backfilled": False,
+                "asr_text": "嗯",
+                "final_text": "嗯",
+                "summary": {
+                    "asr_ms": 30,
+                    "refine_ms": 60,
+                    "final_chars": 1,
+                    "refiner_provider": "agy",
+                    "refiner_fallback": "",
+                },
+                "routing": {"mode": "agent"},
+            },
+            deliver_live=False,
+            status_refiner_provider="agy",
+            expect_refiner="agy",
+        )
+        b3_not_bf = next(c for c in checks_not_bf if c["id"] == "B3_selftest_wav")
+        self.assertEqual(b3_not_bf["status"], "PASS")
+        self.assertFalse(b3_not_bf["metrics"]["draft_backfilled"])
+
+        # 6. S1: full provider alias normalization (doubao/volc/ark -> volcengine, bailian -> dashscope)
+        #    and strict --expect-refiner off (rejects missing summary.refiner_provider).
+        for alias_in, actual_prov in (
+            ("doubao", "volcengine"),
+            ("volc", "volcengine"),
+            ("ark", "volcengine"),
+            ("bailian", "dashscope"),
+        ):
+            with self.subTest(alias=alias_in, actual=actual_prov):
+                checks_al = self._run_layer_b_with_stub(
+                    {
+                        "ok": True,
+                        "draft_backfilled": False,
+                        "summary": {
+                            "asr_ms": 20,
+                            "refine_ms": 40,
+                            "final_chars": 10,
+                            "refiner_provider": actual_prov,
+                            "refiner_fallback": "",
+                        },
+                        "routing": {"mode": "agent"},
+                    },
+                    deliver_live=False,
+                    status_refiner_provider=actual_prov,
+                    expect_refiner=alias_in,
+                )
+                b3_al = next(c for c in checks_al if c["id"] == "B3_selftest_wav")
+                self.assertEqual(b3_al["status"], "PASS", b3_al)
+
+        checks_off_missing = self._run_layer_b_with_stub(
+            {
+                "ok": True,
+                "summary": {"asr_ms": 20, "refine_ms": 0, "final_chars": 10, "refiner_fallback": ""},
+                "routing": {"mode": "general"},
+            },
+            deliver_live=False,
+            status_refiner_provider="off",
+            expect_refiner="off",
+        )
+        b3_off_missing = next(c for c in checks_off_missing if c["id"] == "B3_selftest_wav")
+        self.assertEqual(b3_off_missing["status"], "FAIL")
+
+        checks_off_exact = self._run_layer_b_with_stub(
+            {
+                "ok": True,
+                "summary": {
+                    "asr_ms": 20,
+                    "refine_ms": 0,
+                    "final_chars": 10,
+                    "refiner_provider": "off",
+                    "refiner_fallback": "",
+                },
+                "routing": {"mode": "general"},
+            },
+            deliver_live=False,
+            status_refiner_provider="off",
+            expect_refiner="off",
+        )
+        b3_off_exact = next(c for c in checks_off_exact if c["id"] == "B3_selftest_wav")
+        self.assertEqual(b3_off_exact["status"], "PASS")
+
+    def test_format_selftest_wav_response_exposes_draft_backfilled_boolean(self) -> None:
+        from agent_voice_input.daemon_pipeline import PipelineResult, format_selftest_wav_response
+        from agent_voice_input.llm_common import AsrResult
+        from agent_voice_input.refiner_core import RefinerResult
+
+        base_summary = {"pasted": False, "clipboard": False, "paste_reason": "dry_run", "delivery_status": "dry_run"}
+        for bf in (True, False):
+            res = PipelineResult(
+                seq_id=1,
+                ok=True,
+                final_text="嗯",
+                asr=AsrResult(text="嗯", provider="dummy", model="m", latency_ms=10),
+                refined=RefinerResult(
+                    text="嗯",
+                    provider="agy",
+                    model="gemini-helium",
+                    latency_ms=20,
+                    used_fallback="",
+                    draft_backfilled=bf,
+                ),
+            )
+            payload = format_selftest_wav_response(1, res, base_summary)
+            self.assertIs(payload["draft_backfilled"], bf)
+
+    def test_cli_expect_refiner_rejects_layer_b_warn_and_invalid_flag_combos(self) -> None:
+        # 1. --expect-refiner rejects missing --live-daemon, --skip-selftest-wav, explicit empty/whitespace, auto, and typos
+        for argv in (
+            ["--expect-refiner", "agy"],
+            ["--live-daemon", "--skip-selftest-wav", "--expect-refiner", "agy"],
+            ["--live-daemon", "--expect-refiner", ""],
+            ["--live-daemon", "--expect-refiner", "   "],
+            ["--live-daemon", "--expect-refiner", "auto"],
+            ["--live-daemon", "--expect-refiner", "nonexistent-provider"],
+        ):
+            with self.subTest(argv=argv):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        rm.main(argv)
+                self.assertNotEqual(ctx.exception.code, 0)
+
+        # 2. When --expect-refiner is set and B1 reports WARN (--allow-drift), report["ok"] MUST be False (rc=1)
+        fake_b_checks = [
+            rm._make_check("B1_daemon_status", "B", "WARN", "code_drift detected"),
+            rm._make_check("B3_selftest_wav", "B", "PASS", "ok=True refiner=agy fallback=-"),
+        ]
+        out_buf = io.StringIO()
+        with (
+            mock.patch.object(rm, "load_config", return_value=(Config(), {})),
+            mock.patch.object(rm, "run_layer_b_live_daemon", return_value=fake_b_checks),
+            contextlib.redirect_stdout(out_buf),
+        ):
+            rc = rm.main(["--no-matrix", "--live-daemon", "--allow-drift", "--expect-refiner", "agy", "--json"])
+        self.assertEqual(rc, 1)
+        payload = json.loads(out_buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["counts"]["WARN"], 1)
 
     def test_probe_live_window_runs_after_delay_sec(self) -> None:
         events: list[str] = []
