@@ -1323,7 +1323,7 @@ class TmuxRealIsolatedIntegrationTests(unittest.TestCase):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=2.0,
+                timeout=5.0,
                 check=False,
             )
             self._pre_host_pids = {

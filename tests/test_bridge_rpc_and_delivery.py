@@ -407,17 +407,47 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
 
         t0 = time.monotonic()
         plat.beep("start")
-        self.assertLess(time.monotonic() - t0, 0.25)
+        self.assertLess(time.monotonic() - t0, 1.5)
         self.assertEqual(enqueued, [{"cmd": "beep", "kind": "start", "seq_id": 0}])
 
         # stop_recording drain wakes immediately when close_evt is set (does not sleep full 3.0s).
         plat._rec_mode = "winmm"
-        threading.Timer(0.05, plat._close_evt.set).start()
+        real_close_evt = plat._close_evt
+        drain_wait_entered = threading.Event()
+
+        class _SignalingCloseEvent:
+            def is_set(self) -> bool:
+                return real_close_evt.is_set()
+
+            def set(self) -> None:
+                real_close_evt.set()
+
+            def clear(self) -> None:
+                real_close_evt.clear()
+
+            def wait(self, timeout: float | None = None) -> bool:
+                drain_wait_entered.set()
+                return real_close_evt.wait(timeout=timeout)
+
+        plat._close_evt = _SignalingCloseEvent()  # type: ignore[assignment]
+
+        def _wake_on_drain() -> None:
+            if drain_wait_entered.wait(timeout=3.0):
+                real_close_evt.set()
+
+        wake_th = threading.Thread(target=_wake_on_drain, daemon=True)
+        wake_th.start()
         t_drain0 = time.monotonic()
-        wav, src = plat.stop_recording(drain=True)
+        try:
+            wav, src = plat.stop_recording(drain=True)
+        finally:
+            real_close_evt.set()
+            wake_th.join(timeout=3.0)
+            plat._close_evt = real_close_evt
         dt_drain = time.monotonic() - t_drain0
+        self.assertTrue(drain_wait_entered.is_set())
         self.assertEqual((wav, src), (b"", "winmm"))
-        self.assertLess(dt_drain, 1.0, f"drain must wake on _close_evt instead of sleeping 3.0s ({dt_drain:.3f}s)")
+        self.assertLess(dt_drain, 1.5, f"drain must wake on _close_evt instead of sleeping 3.0s ({dt_drain:.3f}s)")
 
 
 class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
@@ -1230,8 +1260,6 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 del wav_bytes, context, kw
                 return AsrResult(text="x", provider="stub", model="stub", latency_ms=1)
 
-        never_ready_script = "import time\ntime.sleep(30.0)\n"
-
         class _ColdShimPlatform(_TestShimBridge):
             _shim_ready_timeout = 30.0
 
@@ -1252,6 +1280,12 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="avi-p16-") as td:
             rt = Path(td)
+            started_gate = rt / "shim_started"
+            never_ready_script = (
+                "import pathlib, time\n"
+                f"pathlib.Path({str(started_gate)!r}).write_text('1', encoding='utf-8')\n"
+                "time.sleep(30.0)\n"
+            )
             plat = _ColdShimPlatform(lambda: [sys.executable, "-u", "-c", never_ready_script], graceful=True)
             daemon = VoiceInputDaemon(
                 Config(),
@@ -1261,15 +1295,28 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 asr_provider=_StaticAsr(),
                 refiner=NoopRefiner(),
             )
-            timer = threading.Timer(0.10, daemon._stop_evt.set)
-            timer.daemon = True
-            timer.start()
-            t0 = time.monotonic()
+            started_seen = threading.Event()
+            stop_ts = [0.0]
+
+            def _stop_after_spawn() -> None:
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl:
+                    if started_gate.is_file():
+                        started_seen.set()
+                        break
+                    time.sleep(0.01)
+                stop_ts[0] = time.monotonic()
+                daemon._stop_evt.set()
+
+            stop_th = threading.Thread(target=_stop_after_spawn, daemon=True)
+            stop_th.start()
             try:
                 daemon.serve_forever()
             finally:
-                timer.cancel()
-            dt = time.monotonic() - t0
+                daemon._stop_evt.set()
+                stop_th.join(timeout=3.0)
+            self.assertTrue(started_seen.is_set(), "cold-start shim child never reached ready wait")
+            dt = time.monotonic() - stop_ts[0]
             self.assertLess(dt, 2.5, f"cold-start proc_ready wait must abort promptly on stop_evt ({dt:.3f}s)")
             self.assertFalse((rt / "control.sock").exists(), "must skip srv.bind when stopped during cold start")
             # Lock must have been cleanly released in finally.

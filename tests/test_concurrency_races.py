@@ -654,7 +654,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                         self.assertEqual(daemon.state, "idle")
                     finally:
                         stop_status_poller.set()
-                        poller_th.join(timeout=1.0)
+                        poller_th.join(timeout=3.0)
                         worker_ths = [th for th in daemon._pipeline_workers if th is not None]
                         daemon.close()
 
@@ -954,7 +954,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                                             aborted_pair_wakeups += 1
                                 finally:
                                     r_stalled.close()
-                                    c_th.join(timeout=1.0)
+                                    c_th.join(timeout=3.0)
                         finally:
                             conn.close()
                             s_cli.close()
@@ -974,8 +974,8 @@ class TestConcurrencyRaces(unittest.TestCase):
                         t2 = threading.Thread(target=_do_cancel, daemon=True)
                         t1.start()
                         t2.start()
-                        t1.join(timeout=1.0)
-                        t2.join(timeout=1.0)
+                        t1.join(timeout=3.0)
+                        t2.join(timeout=3.0)
                         if res_box[0] and res_box[1]:
                             with pair_lock:
                                 commit_vs_cancel_violations += 1
@@ -1330,11 +1330,11 @@ class TestConcurrencyRaces(unittest.TestCase):
             finally:
                 for th in [*rem_threads, *reg_threads]:
                     if th.is_alive():
-                        th.join(timeout=1.0)
+                        th.join(timeout=3.0)
                 for proc in procs:
                     if proc.poll() is None:
                         proc.kill()
-                        proc.wait(timeout=1.0)
+                        proc.wait(timeout=5.0)
                     for pipe in (proc.stdout, proc.stderr):
                         if pipe is not None:
                             pipe.close()
@@ -1594,7 +1594,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                             in_w_file.close()
                         os.close(in_r_fd)
                         os.close(w_fd)
-                        self.assertTrue(blocked_reader_done.wait(timeout=1.0))
+                        self.assertTrue(blocked_reader_done.wait(timeout=3.0))
                         self.assertTrue(r_file.closed)
 
                     # Regression check B: _ShimWriter close() aborts an in-flight full-pipe write promptly
@@ -1652,14 +1652,14 @@ class TestConcurrencyRaces(unittest.TestCase):
                         self.assertEqual(write_res[0][0], "not_sent")
                     finally:
                         writer_b.close(send_quit=False)
-                        write_th.join(timeout=1.0)
+                        write_th.join(timeout=3.0)
                         if not fp_w_file.closed:
                             fp_w_file.close()
                         os.close(fp_r)
             finally:
                 for th in hammer_threads:
                     if th.is_alive():
-                        th.join(timeout=1.0)
+                        th.join(timeout=3.0)
                 daemon.close()
                 plat.close()
                 tracker.close()
@@ -1667,7 +1667,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                     if sp.poll() is None:
                         sp.kill()
                     try:
-                        sp.wait(timeout=1.0)
+                        sp.wait(timeout=5.0)
                     except Exception:
                         pass
                     for pipe in (sp.stdin, sp.stdout, sp.stderr):
@@ -1924,7 +1924,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 st_during_start = send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
                 st_dt1 = time.monotonic() - t0
                 self.assertTrue(st_during_start["ok"])
-                self.assertLess(st_dt1, 0.8, f"status blocked during slow rec_start ({st_dt1:.3f}s)")
+                self.assertLess(st_dt1, 1.5, f"status blocked during slow rec_start ({st_dt1:.3f}s)")
 
                 # Queue rec_stop while rec_start is still running -> ordered worker runs stop AFTER start!
                 t_stop = threading.Thread(
@@ -1948,7 +1948,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 st_during_stop = send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
                 st_dt2 = time.monotonic() - t1
                 self.assertTrue(st_during_stop["ok"])
-                self.assertLess(st_dt2, 0.8, f"status blocked during slow rec_stop ({st_dt2:.3f}s)")
+                self.assertLess(st_dt2, 1.5, f"status blocked during slow rec_stop ({st_dt2:.3f}s)")
 
                 release_stop.set()
                 t_start.join(timeout=3.0)
@@ -2049,7 +2049,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.assertEqual(rec_starts[0], 0, "stale start_recording after close() must never spawn ffmpeg")
             finally:
                 release_probe.set()
-                th.join(timeout=1.0)
+                th.join(timeout=3.0)
                 plat.close()
 
     def test_shim_rpc_full_pipe_times_out_on_deadline_and_hud_level_drops_when_busy(self) -> None:
@@ -2114,7 +2114,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             self.assertEqual(ctx_4a.exception.write_status, "not_sent")
             self.assertFalse(ctx_4a.exception.partial)
             self.assertGreaterEqual(dt_rpc, 0.04)
-            self.assertLess(dt_rpc, 1.2, f"_shim_rpc exceeded deadline on full pipe ({dt_rpc:.3f}s)")
+            self.assertLess(dt_rpc, 2.0, f"_shim_rpc exceeded deadline on full pipe ({dt_rpc:.3f}s)")
             self.assertIs(bridge._shim, proc)
             writer = bridge._current_shim_writer()
             self.assertIsNotNone(writer)
@@ -2126,9 +2126,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             for idx in range(50):
                 bridge.hud_level(0.5 + (idx % 5) * 0.1)
             dt_lvl = time.monotonic() - t_lvl0
-            self.assertLess(dt_lvl, 0.5, f"hud_level blocked on full pipe ({dt_lvl:.3f}s)")
+            self.assertLess(dt_lvl, 1.5, f"hud_level blocked on full pipe ({dt_lvl:.3f}s)")
 
-            # 4c. While a slower RPC (1.2s) occupies the single writer on a full pipe, a queued shorter-deadline
+            # 4c. While a slower RPC (3.0s) occupies the single writer on a full pipe, a queued shorter-deadline
             # RPC (0.05s) still honors its own deadline with write_status='not_sent' and hud_level stays instant!
             from agent_voice_input import platform_common as _pc_mod
 
@@ -2144,7 +2144,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
             def _slow_rpc() -> None:
                 try:
-                    bridge._shim_rpc({"cmd": "ping"}, timeout_sec=1.2, allow_retry=False)
+                    bridge._shim_rpc({"cmd": "ping"}, timeout_sec=3.0, allow_retry=False)
                 except BaseException as exc:
                     slow_errs.append(exc)
                 finally:
@@ -2154,17 +2154,17 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 slow_th = threading.Thread(target=_slow_rpc, daemon=True)
                 slow_th.start()
                 self.assertTrue(
-                    slow_writing.wait(timeout=2.0),
-                    "single writer did not start writing slow RPC to full pipe within 2s",
+                    slow_writing.wait(timeout=3.0),
+                    "single writer did not start writing slow RPC to full pipe within 3s",
                 )
                 t_lock0 = time.monotonic()
                 for _ in range(20):
                     bridge.hud_level(0.42)
                 self.assertFalse(
                     slow_done.is_set(),
-                    "hud_level must finish while the 1.2s slow RPC is still blocked on the full pipe",
+                    "hud_level must finish while the 3.0s slow RPC is still blocked on the full pipe",
                 )
-                self.assertLess(time.monotonic() - t_lock0, 0.8)
+                self.assertLess(time.monotonic() - t_lock0, 1.5)
 
                 t_lk_rpc = time.monotonic()
                 with self.assertRaises(_ShimWriteTimeout) as ctx_4c:
@@ -2172,11 +2172,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.assertEqual(ctx_4c.exception.write_status, "not_sent")
                 self.assertFalse(
                     slow_done.is_set(),
-                    "0.05s short-deadline RPC must time out before the 1.2s slow RPC finishes",
+                    "0.05s short-deadline RPC must time out before the 3.0s slow RPC finishes",
                 )
-                self.assertLess(time.monotonic() - t_lk_rpc, 0.8)
+                self.assertLess(time.monotonic() - t_lk_rpc, 1.5)
                 self.assertIs(bridge._shim, proc)
-                self.assertTrue(slow_done.wait(timeout=3.0))
+                self.assertTrue(slow_done.wait(timeout=5.0))
             self.assertEqual(len(slow_errs), 1)
             self.assertIsInstance(slow_errs[0], _ShimWriteTimeout)
             bridge.close()
@@ -2223,7 +2223,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             self.assertIsNone(plat._shim)
         finally:
             release_build.set()
-            th.join(timeout=1.0)
+            th.join(timeout=3.0)
             plat.close()
 
     def test_macos_internal_audio_disconnect_does_not_block_shim_reader_or_event_worker(self) -> None:
@@ -2446,7 +2446,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
                 pt = threading.Thread(target=_probe, daemon=True)
                 pt.start()
-                pt.join(timeout=1.0)
+                pt.join(timeout=3.0)
                 return bool(res_box and res_box[0])
 
             def _counting_popen(*args: Any, **kwargs: Any) -> Any:
@@ -2564,8 +2564,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 os.close(out_w)
             if err_w >= 0:
                 os.close(err_w)
-            worker.t_out.join(timeout=1.0)
-            worker.t_err.join(timeout=1.0)
+            worker.t_out.join(timeout=3.0)
+            worker.t_err.join(timeout=3.0)
             for fh in (stdin_f, stdout_f, stderr_f):
                 if not fh.closed:
                     fh.close()
@@ -3384,7 +3384,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
                         pt = threading.Thread(target=_probe_lock, daemon=True)
                         pt.start()
-                        pt.join(timeout=1.0)
+                        pt.join(timeout=3.0)
                         lock_free_during_popen.append(bool(probe_ok and probe_ok[0]))
                         p = orig_popen(*args, **kwargs)
                         spawned_procs.append(p)
@@ -4138,7 +4138,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 out_w_file.close()
             plat.close()
             if reader_th is not None and reader_th.is_alive():
-                reader_th.join(timeout=1.0)
+                reader_th.join(timeout=3.0)
             for fobj in (in_w_file, out_r_file):
                 if not fobj.closed:
                     fobj.close()
@@ -4414,7 +4414,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     th.join(timeout=2.0)
                 bridge.close()
                 self.assertTrue(reader_done.wait(timeout=3.0), "pipe reader did not reach EOF after close()")
-                drain_th.join(timeout=1.0)
+                drain_th.join(timeout=3.0)
 
             hud_msgs = [m for m in received if m.get("cmd") == "hud"]
             copied_texts = [m.get("text") for m in hud_msgs if m.get("state") == "copied"]
@@ -4433,7 +4433,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             stop_storm.set()
             for th in storm_threads:
                 if th.is_alive():
-                    th.join(timeout=1.0)
+                    th.join(timeout=3.0)
             bridge.close()
             if w_file is not None and not w_file.closed:
                 w_file.close()

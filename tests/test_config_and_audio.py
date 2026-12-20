@@ -2576,7 +2576,7 @@ class AudioProcTests(unittest.TestCase):
             finally:
                 desc_pid = desc_pid_box[0]
                 if desc_pid > 0:
-                    exit_dl = time.monotonic() + 1.0
+                    exit_dl = time.monotonic() + 5.0
                     while time.monotonic() < exit_dl and audio_proc._os_compat.pid_is_alive(desc_pid):
                         time.sleep(0.01)
                     if audio_proc._os_compat.pid_is_alive(desc_pid):

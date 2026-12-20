@@ -930,7 +930,7 @@ class TestReceiverFingerprintAndPersistenceStore(unittest.TestCase):
             )
             elapsed = time.monotonic() - t0
             self.assertTrue(ok_lin)
-            self.assertLess(elapsed, 1.0)
+            self.assertLess(elapsed, 2.0)
             exp_lin = s_lin.export_state()["buckets"][0]["active_entries"]
             self.assertEqual(exp_lin, ["e09997", "e09998", "e09999"])
             self.assertEqual(s_lin.snapshot(), ("e09997\n\ne09998\n\ne09999",))

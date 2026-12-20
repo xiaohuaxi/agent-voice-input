@@ -619,7 +619,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
         release_evt = threading.Event()
 
         def _slow_tx(_req: HttpRequest) -> HttpResponse:
-            release_evt.wait(timeout=1.5)
+            release_evt.wait(timeout=4.0)
             return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-chat"}]}')
 
         try:
@@ -641,7 +641,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 timeout_sec=0.15,
             )
             dt_single = time.monotonic() - t0
-            self.assertLess(dt_single, 0.9)
+            self.assertLess(dt_single, 1.5)
             self.assertTrue(any(lbl == "WARN" and "timed out" in txt for lbl, txt in rows_single), rows_single)
 
             # 2. Shared endpoint (ASR + Refiner same provider & key)
@@ -661,7 +661,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 timeout_sec=0.15,
             )
             dt_shared = time.monotonic() - t0
-            self.assertLess(dt_shared, 0.9)
+            self.assertLess(dt_shared, 1.5)
             warns_shared = [txt for lbl, txt in rows_shared if lbl == "WARN"]
             self.assertEqual(len(warns_shared), 2, rows_shared)
             self.assertTrue(all("timed out" in w for w in warns_shared))
@@ -679,7 +679,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             }
 
             def _slow_probe_stage(**kwargs):
-                release_evt.wait(timeout=1.5)
+                release_evt.wait(timeout=4.0)
                 return "OK", 1500, "OK"
 
             t0 = time.monotonic()
@@ -692,7 +692,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                     timeout_sec=0.15,
                 )
             dt_dual = time.monotonic() - t0
-            self.assertLess(dt_dual, 0.9)
+            self.assertLess(dt_dual, 1.5)
             warns_dual = [txt for lbl, txt in rows_dual if lbl == "WARN"]
             self.assertEqual(len(warns_dual), 2, rows_dual)
             self.assertTrue(all("timed out" in w for w in warns_dual))

@@ -5952,7 +5952,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 try:
                     plat_flush._event_q.put({"event": "slow_prev"})
                     plat_flush._event_q.put({"event": "hold_cancel"})
-                    self.assertTrue(blocker_entered.wait(timeout=1.0))
+                    self.assertTrue(blocker_entered.wait(timeout=3.0))
                     try:
                         with (
                             mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"),

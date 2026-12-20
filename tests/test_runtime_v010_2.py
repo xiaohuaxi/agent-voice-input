@@ -186,7 +186,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 self.assertEqual(ctx_err.exception.pid, os.getpid())
                 self.assertTrue(d1.sock_path.exists())
                 self.assertTrue(d1.pid_path.exists())
-                st_after = send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5)
+                st_after = send_control_command(rt, {"cmd": "status"}, timeout_sec=3.0)
                 self.assertTrue(st_after.get("ok"))
 
                 # Unstarted offline instance close() also leaves active runtime files untouched
@@ -215,7 +215,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
 
                 # Shut down d1 while `child` is STILL alive: lock must release cleanly and daemon.lock is NOT unlinked
                 lock_ino_before = d1.lock_path.stat().st_ino
-                send_control_command(rt, {"cmd": "shutdown"}, timeout_sec=1.0)
+                send_control_command(rt, {"cmd": "shutdown"}, timeout_sec=3.0)
                 t1.join(timeout=3.0)
                 self.assertFalse(t1.is_alive())
                 self.assertTrue(d1.lock_path.is_file())

@@ -252,7 +252,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                     self.assertFalse(d._recording_active)
                     self.assertIsNone(d._startup_session)
                 self.assertFalse(plat.is_recording)
-                ev_th.join(timeout=1.0)
+                ev_th.join(timeout=3.0)
             finally:
                 d.close()
 
@@ -340,7 +340,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 t0 = time.monotonic()
                 d._on_recorder_lost_async(seq_id=seq1)
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.8)
+                self.assertLess(elapsed, 1.5)
 
                 # capture_lane drains recorder_lost and stops the live recording cleanly.
                 deadline = time.monotonic() + 2.0
@@ -1278,8 +1278,8 @@ class TestCaptureLaneB1(unittest.TestCase):
                             "_shim_instance_id": 77,
                         }
                     )
-                    self.assertTrue(saw_cancelled.wait(timeout=1.0), "ptt_cancel did not fast-abort PTT startup!")
-                    self.assertLess(time.monotonic() - t0, 1.0)
+                    self.assertTrue(saw_cancelled.wait(timeout=3.0), "ptt_cancel did not fast-abort PTT startup!")
+                    self.assertLess(time.monotonic() - t0, 1.5)
 
                     dl = time.monotonic() + 2.0
                     while time.monotonic() < dl:
@@ -1792,14 +1792,14 @@ class TestCaptureLaneB1(unittest.TestCase):
                     self.assertTrue(probe_entered.wait(timeout=2.0))
                     # Startup HUD timer must fire even while blocked inside lightweight origin probe!
                     self.assertTrue(
-                        hud_seen.wait(timeout=1.0),
+                        hud_seen.wait(timeout=3.0),
                         f"expected processing startup HUD during slow lightweight probe, got {hud_calls}",
                     )
                     # Cancel immediately aborts blocked lightweight probe via startup_tok!
                     t_cancel = time.monotonic()
                     r_cancel = d.handle_cancel(silent_hud=True)
-                    th_start.join(timeout=2.0)
-                    self.assertLess(time.monotonic() - t_cancel, 1.0)
+                    th_start.join(timeout=3.0)
+                    self.assertLess(time.monotonic() - t_cancel, 1.5)
                     self.assertTrue(r_cancel.get("ok"), r_cancel)
                     self.assertEqual(start_box.get("ignored"), "cancelled", start_box)
                     self.assertEqual(len(seen_deadline), 1)

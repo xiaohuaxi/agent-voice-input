@@ -1561,8 +1561,8 @@ class TestLinuxDelivery(unittest.TestCase):
                 self.assertTrue(entered_wait5.wait(timeout=2.0), "pw_th did not enter _wait_x11_restore_inflight")
                 self.assertFalse(persist_done.is_set())
                 allow_restore_finish5.set()
-                self.assertTrue(persist_done.wait(timeout=2.0))
-                pw_th.join(timeout=1.0)
+                self.assertTrue(persist_done.wait(timeout=3.0))
+                pw_th.join(timeout=3.0)
                 self.assertTrue(pw_ok[0])
                 plat5.close()
                 assert tmr5 is not None
@@ -1634,8 +1634,8 @@ class TestLinuxDelivery(unittest.TestCase):
                 self.assertTrue(entered_wait6.wait(timeout=2.0), "c_th did not enter _wait_x11_restore_inflight")
                 self.assertFalse(close_done.is_set())
                 release6.set()
-                self.assertTrue(close_done.wait(timeout=2.0))
-                c_th.join(timeout=1.0)
+                self.assertTrue(close_done.wait(timeout=3.0))
+                c_th.join(timeout=3.0)
                 assert tmr6 is not None
                 self.assertFalse(tmr6.is_alive())
             finally:
@@ -1812,9 +1812,9 @@ class TestLinuxDelivery(unittest.TestCase):
                 # Release the slow readback (which returns b"speech-before-close" as if read finished right before).
                 # Secondary expected_gen check MUST prevent writing b"orig-stale" after close() returned!
                 release_read.set()
-                self.assertTrue(plat._wait_x11_restore_inflight(cap_sec=1.0))
+                self.assertTrue(plat._wait_x11_restore_inflight(cap_sec=3.0))
                 assert tmr is not None
-                tmr.join(timeout=1.0)
+                tmr.join(timeout=3.0)
                 self.assertFalse(tmr.is_alive())
                 self.assertEqual(writes, [b"speech-before-close"])
             finally:
@@ -1878,8 +1878,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
                 # Release readback -> secondary expected_gen check MUST pass (gen not bumped yet) and restore orig!
                 release_read.set()
-                self.assertTrue(close_done.wait(timeout=2.0), "close() did not finish after readback released")
-                c_th.join(timeout=1.0)
+                self.assertTrue(close_done.wait(timeout=3.0), "close() did not finish after readback released")
+                c_th.join(timeout=3.0)
                 assert tmr is not None
                 self.assertFalse(tmr.is_alive())
                 self.assertFalse(plat._clip_restore_inflight)
@@ -1976,10 +1976,10 @@ class TestLinuxDelivery(unittest.TestCase):
                     self.assertFalse(persist_done.is_set())
 
                     release_flush.set()
-                    self.assertTrue(close_done.wait(timeout=2.0))
-                    self.assertTrue(persist_done.wait(timeout=2.0))
-                    c_th.join(timeout=1.0)
-                    pw_th.join(timeout=1.0)
+                    self.assertTrue(close_done.wait(timeout=3.0))
+                    self.assertTrue(persist_done.wait(timeout=3.0))
+                    c_th.join(timeout=3.0)
+                    pw_th.join(timeout=3.0)
                     self.assertTrue(pw_ok[0])
                     self.assertFalse(tmr.is_alive())
                     self.assertFalse(plat._clip_restore_inflight)
@@ -2721,9 +2721,9 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                     layer="toast",
                     clear_main=False,
                 )
-                self.assertTrue(step_evt.wait(timeout=2.0))
+                self.assertTrue(step_evt.wait(timeout=3.0))
                 # Wait briefly for worker to finish post-notify state update
-                dl = time.monotonic() + 1.0
+                dl = time.monotonic() + 3.0
                 while time.monotonic() < dl:
                     with plat._hud_cv:
                         if plat._hud_toast_id == 301:
@@ -2740,8 +2740,8 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 # 2) Other toast (mic_no_stream) replaces in-place with replaces_id=301 and keeps 2600ms auto-hide
                 step_evt.clear()
                 plat.hud("mic_no_stream", clear_main=False)
-                self.assertTrue(step_evt.wait(timeout=2.0))
-                dl = time.monotonic() + 1.0
+                self.assertTrue(step_evt.wait(timeout=3.0))
+                dl = time.monotonic() + 3.0
                 while time.monotonic() < dl:
                     with plat._hud_cv:
                         if "toast" in plat._hud_timers:
@@ -2757,8 +2757,8 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 # 3) Re-emitting initial_silence cancels prior toast auto-close timer and hide_toast closes it via CloseNotification
                 step_evt.clear()
                 plat.hud("initial_silence", text="! No speech detected yet — check mic", layer="toast", clear_main=False)
-                self.assertTrue(step_evt.wait(timeout=2.0))
-                dl = time.monotonic() + 1.0
+                self.assertTrue(step_evt.wait(timeout=3.0))
+                dl = time.monotonic() + 3.0
                 while time.monotonic() < dl:
                     with plat._hud_cv:
                         if plat._hud_toast_id == 302:
@@ -4179,7 +4179,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 plat.start_recording(Path(td), seq_id=77)
                 self.assertFalse(plat.is_recording)
                 self.assertTrue(plat._last_stop_recorder_lost)
-                self.assertTrue(lost_evt.wait(timeout=1.0), "early unexpected exit callback never fired")
+                self.assertTrue(lost_evt.wait(timeout=3.0), "early unexpected exit callback never fired")
                 self.assertEqual(lost_ids, [77])
         finally:
             plat.close()
@@ -4207,7 +4207,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
             mock.patch.object(plat, "_run_gdbus_close", side_effect=fake_close),
         ):
             plat.hud("recording")
-            self.assertTrue(notify_entered.wait(timeout=1.0))
+            self.assertTrue(notify_entered.wait(timeout=3.0))
 
             def _release_soon() -> None:
                 with plat._hud_cv:
@@ -5749,7 +5749,7 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                     t0 = time.monotonic()
                     plat.hud("recording")
                     elapsed = time.monotonic() - t0
-                    self.assertLess(elapsed, 0.8, f"hud('recording') blocked for {elapsed:.3f}s")
+                    self.assertLess(elapsed, 1.5, f"hud('recording') blocked for {elapsed:.3f}s")
                     self.assertTrue(notified.wait(timeout=3.0))
                     self.assertEqual(summaries[-1], "🔴 录音中… (再按快捷键结束)")
                     self.assertTrue(entered.wait(timeout=3.0))

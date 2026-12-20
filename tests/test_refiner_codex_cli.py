@@ -443,8 +443,6 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
             if cfg.get("turn_behavior_by_turn"):
                 beh = cfg["turn_behavior_by_turn"].get(str(turn_num), beh)
 
-            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": turn_id, "status": "inProgress", "items": []}}}}}})
-
             if beh in (
                 "slow_interruptible",
                 "slow_interrupt_malformed_item",
@@ -454,7 +452,11 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                 active_turn["tid"] = tid
                 active_turn["turn_id"] = turn_id
                 active_turn["waiting"] = True
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": turn_id, "status": "inProgress", "items": []}}}}}})
                 continue
+
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": turn_id, "status": "inProgress", "items": []}}}}}})
+
             if beh == "slow_uninterruptible":
                 time.sleep(10.0)
                 continue
@@ -1828,21 +1830,28 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                     runtime_dir=td_path / "rt",
                 )
                 try:
+                    import agent_voice_input.refiner_codex_cli as _codex_mod
+
                     tok = CancelToken()
+                    turn_started = threading.Event()
+                    orig_unwrap = _codex_mod._codex_unwrap_rpc
+
+                    def _spy_unwrap(resp: object, method: str) -> object:
+                        out = orig_unwrap(resp, method)  # type: ignore[arg-type]
+                        if method == "turn/start":
+                            turn_started.set()
+                        return out
 
                     def _cancel_soon() -> None:
-                        dl = time.monotonic() + 3.0
-                        while time.monotonic() < dl:
-                            if any(e.get("method") == "turn/start" for e in _read_log(log_path)):
-                                break
-                            time.sleep(0.01)
-                        time.sleep(0.05)
-                        tok.cancel("user_cancel")
+                        if turn_started.wait(timeout=5.0):
+                            tok.cancel("user_cancel")
 
                     th = threading.Thread(target=_cancel_soon, daemon=True)
                     th.start()
-                    res = ref.refine("grace malformed", session_key="s-grace-bad", cancel_token=tok)
-                    th.join(timeout=2.0)
+                    with mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap):
+                        res = ref.refine("grace malformed", session_key="s-grace-bad", cancel_token=tok)
+                    th.join(timeout=3.0)
+                    self.assertTrue(turn_started.is_set())
                     self.assertEqual(res.used_fallback, "user_cancel")
                     events = _read_log(log_path)
                     self.assertTrue(any(e.get("method") == "turn/interrupt" for e in events))
@@ -1864,21 +1873,28 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 runtime_dir=td_path / "rt",
             )
             try:
+                import agent_voice_input.refiner_codex_cli as _codex_mod
+
                 tok = CancelToken()
+                turn_started = threading.Event()
+                orig_unwrap = _codex_mod._codex_unwrap_rpc
+
+                def _spy_unwrap_other(resp: object, method: str) -> object:
+                    out = orig_unwrap(resp, method)  # type: ignore[arg-type]
+                    if method == "turn/start":
+                        turn_started.set()
+                    return out
 
                 def _cancel_other() -> None:
-                    dl = time.monotonic() + 3.0
-                    while time.monotonic() < dl:
-                        if any(e.get("method") == "turn/start" for e in _read_log(log_path)):
-                            break
-                        time.sleep(0.01)
-                    time.sleep(0.05)
-                    tok.cancel("user_cancel")
+                    if turn_started.wait(timeout=5.0):
+                        tok.cancel("user_cancel")
 
                 th = threading.Thread(target=_cancel_other, daemon=True)
                 th.start()
-                res = ref.refine("grace other thread", session_key="s-grace-other", cancel_token=tok)
-                th.join(timeout=2.0)
+                with mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap_other):
+                    res = ref.refine("grace other thread", session_key="s-grace-other", cancel_token=tok)
+                th.join(timeout=3.0)
+                self.assertTrue(turn_started.is_set())
                 self.assertEqual(res.used_fallback, "user_cancel")
                 cfg_path.write_text(json.dumps({"turn_behavior": "ok"}), encoding="utf-8")
                 res_next = ref.refine("follow up", session_key="s-grace-other")
@@ -1903,21 +1919,28 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 runtime_dir=td_path / "rt",
             )
             try:
+                import agent_voice_input.refiner_codex_cli as _codex_mod
+
                 tok = CancelToken()
+                turn_started = threading.Event()
+                orig_unwrap = _codex_mod._codex_unwrap_rpc
+
+                def _spy_unwrap_int(resp: object, method: str) -> object:
+                    out = orig_unwrap(resp, method)  # type: ignore[arg-type]
+                    if method == "turn/start":
+                        turn_started.set()
+                    return out
 
                 def _cancel_soon() -> None:
-                    dl = time.monotonic() + 3.0
-                    while time.monotonic() < dl:
-                        if any(e.get("method") == "turn/start" for e in _read_log(log_path)):
-                            break
-                        time.sleep(0.01)
-                    time.sleep(0.05)
-                    tok.cancel("user_cancel")
+                    if turn_started.wait(timeout=5.0):
+                        tok.cancel("user_cancel")
 
                 th = threading.Thread(target=_cancel_soon, daemon=True)
                 th.start()
-                r_cancel = ref.refine("slow draft", session_key="s-int", cancel_token=tok)
-                th.join(timeout=2.0)
+                with mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap_int):
+                    r_cancel = ref.refine("slow draft", session_key="s-int", cancel_token=tok)
+                th.join(timeout=3.0)
+                self.assertTrue(turn_started.is_set())
                 self.assertEqual(r_cancel.used_fallback, "user_cancel")
 
                 # Worker survived! Switch to normal behavior and verify same PID reused.
@@ -1942,21 +1965,28 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 runtime_dir=td_path / "rt",
             )
             try:
+                import agent_voice_input.refiner_codex_cli as _codex_mod
+
                 tok2 = CancelToken()
+                turn2_started = threading.Event()
+                orig_unwrap2 = _codex_mod._codex_unwrap_rpc
+
+                def _spy_unwrap_kill(resp: object, method: str) -> object:
+                    out = orig_unwrap2(resp, method)  # type: ignore[arg-type]
+                    if method == "turn/start":
+                        turn2_started.set()
+                    return out
 
                 def _cancel_soon2() -> None:
-                    dl = time.monotonic() + 3.0
-                    while time.monotonic() < dl:
-                        if any(e.get("method") == "turn/start" for e in _read_log(log_path)):
-                            break
-                        time.sleep(0.01)
-                    time.sleep(0.05)
-                    tok2.cancel("cancelled")
+                    if turn2_started.wait(timeout=5.0):
+                        tok2.cancel("cancelled")
 
                 th2 = threading.Thread(target=_cancel_soon2, daemon=True)
                 th2.start()
-                r_kill = ref2.refine("stuck draft", session_key="s-kill", cancel_token=tok2)
-                th2.join(timeout=2.0)
+                with mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap_kill):
+                    r_kill = ref2.refine("stuck draft", session_key="s-kill", cancel_token=tok2)
+                th2.join(timeout=3.0)
+                self.assertTrue(turn2_started.is_set())
                 self.assertEqual(r_kill.used_fallback, "cancelled")
                 ev2 = _read_log(log_path)
                 killed_pid = int(ev2[0]["pid"])  # type: ignore[arg-type]

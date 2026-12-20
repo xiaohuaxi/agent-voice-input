@@ -1081,8 +1081,8 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 # yet handle_cancel() MUST stay blocked until finalize_done is signalled!
                 self.assertFalse(cancel_returned.wait(timeout=0.05))
                 allow_stash_finish.set()
-                self.assertTrue(cancel_returned.wait(timeout=1.0))
-                th_c.join(timeout=1.0)
+                self.assertTrue(cancel_returned.wait(timeout=3.0))
+                th_c.join(timeout=3.0)
 
                 self.assertEqual(len(cancel_box), 1)
                 self.assertTrue(cancel_box[0].get("ok"), cancel_box[0])
@@ -1184,8 +1184,8 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 self.assertTrue(stash_entered2.wait(timeout=2.0))
                 self.assertFalse(cancel_ret2.wait(timeout=0.05))
                 allow_stash2.set()
-                self.assertTrue(cancel_ret2.wait(timeout=1.0))
-                th_c2.join(timeout=1.0)
+                self.assertTrue(cancel_ret2.wait(timeout=3.0))
+                th_c2.join(timeout=3.0)
 
                 self.assertTrue(cancel_box2[0].get("ok"), cancel_box2[0])
                 self.assertEqual(daemon.last_result.get("seq_id"), int(u1["seq_id"]))

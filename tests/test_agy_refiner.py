@@ -1172,7 +1172,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertLess(elapsed, 3.0)
                 self.assertEqual(len(ref._active_procs), 0)
             finally:
-                th.join(timeout=1.0)
+                th.join(timeout=3.0)
                 ref.close()
 
         # 4. close() aborts in-flight call and leaves no active processes
@@ -1720,7 +1720,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                         finally:
                             ref.cfg.refiner.timeout_sec = 10.0
                             if th is not None:
-                                th.join(timeout=1.0)
+                                th.join(timeout=3.0)
                         self.assertNotEqual(r2.used_fallback, "")
                         if use_cancel:
                             self.assertTrue(

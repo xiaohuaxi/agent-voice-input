@@ -303,7 +303,7 @@ class _LoopbackSshdFixture:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=2.0,
+                    timeout=5.0,
                     check=False,
                 )
             except Exception:

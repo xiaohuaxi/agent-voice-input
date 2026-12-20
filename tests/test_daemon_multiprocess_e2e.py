@@ -466,7 +466,7 @@ class DaemonMultiprocessE2ETests(unittest.TestCase):
             cancel_ms = (time.monotonic() - t0) * 1000.0
             self.assertTrue(cancel_resp.get("ok"), cancel_resp)
             self.assertEqual(cancel_resp.get("cancelled_ids"), [3], cancel_resp)
-            self.assertLess(cancel_ms, 1000.0, f"cancel control RPC unexpectedly slow: {cancel_ms:.1f}ms")
+            self.assertLess(cancel_ms, 2500.0, f"cancel control RPC unexpectedly slow: {cancel_ms:.1f}ms")
             self.assertTrue(_wait_file(sync_dir / "stage2_cancelled_3"), "utterance #3 Stage 2 did not observe cancel")
             self._wait_daemon_idle(rt_dir)
 

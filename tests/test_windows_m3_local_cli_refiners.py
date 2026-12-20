@@ -961,7 +961,7 @@ class TestWindowsM3StdinPipeWriter(unittest.TestCase):
             self.assertEqual(out, f"{len(payload)}:False")
         finally:
             stop_process_group(tree, fast=True)
-            writer.shutdown_and_close_stdin(join_timeout=0.5)
+            writer.shutdown_and_close_stdin(join_timeout=3.0)
             for p in (tree.proc.stdout, tree.proc.stderr):
                 if p is not None:
                     p.close()
@@ -1025,7 +1025,7 @@ class TestWindowsM3StdinPipeWriter(unittest.TestCase):
                 )
         finally:
             stop_process_group(tree, fast=True)
-            writer.shutdown_and_close_stdin(join_timeout=0.5)
+            writer.shutdown_and_close_stdin(join_timeout=3.0)
             for p in (tree.proc.stdout, tree.proc.stderr):
                 if p is not None:
                     p.close()
@@ -1068,7 +1068,7 @@ class TestWindowsM3StdinPipeWriter(unittest.TestCase):
             self.assertFalse(writer.close_stdin_if_idle())
         finally:
             stop_process_group(tree, fast=True)
-            closed_ok = writer.shutdown_and_close_stdin(join_timeout=1.0)
+            closed_ok = writer.shutdown_and_close_stdin(join_timeout=3.0)
             self.assertTrue(closed_ok)
             for p in (tree.proc.stdout, tree.proc.stderr):
                 if p is not None:
@@ -1103,12 +1103,12 @@ class TestWindowsM3StdinPipeWriter(unittest.TestCase):
             )
             self.assertFalse(ok)
             self.assertEqual(cb_list, [])
-            self.assertTrue(writer.shutdown_and_close_stdin(join_timeout=1.0))
+            self.assertTrue(writer.shutdown_and_close_stdin(join_timeout=3.0))
             self.assertEqual(cb_list, [])
             self.assertEqual(bytes_written[0], 0)
         finally:
             stop_process_group(tree, fast=True)
-            writer.shutdown_and_close_stdin(join_timeout=0.5)
+            writer.shutdown_and_close_stdin(join_timeout=3.0)
             for p in (tree.proc.stdout, tree.proc.stderr):
                 if p is not None:
                     p.close()
@@ -1152,7 +1152,7 @@ class TestWindowsM3StdinPipeWriter(unittest.TestCase):
         finally:
             unblock_evt.set()
             stop_process_group(tree2, fast=True)
-            writer2.shutdown_and_close_stdin(join_timeout=1.0)
+            writer2.shutdown_and_close_stdin(join_timeout=3.0)
             for p in (tree2.proc.stdout, tree2.proc.stderr):
                 if p is not None:
                     p.close()
@@ -1198,7 +1198,7 @@ class TestWindowsM3StdinPipeWriter(unittest.TestCase):
             self.assertLess(checks[0], 25)
         finally:
             stop_process_group(tree, fast=True)
-            writer.shutdown_and_close_stdin(join_timeout=1.0)
+            writer.shutdown_and_close_stdin(join_timeout=3.0)
             for p in (tree.proc.stdout, tree.proc.stderr):
                 if p is not None:
                     p.close()
@@ -1597,7 +1597,7 @@ class TestWindowsM3ProcessTreeAndJobObject(unittest.TestCase):
             self.assertFalse(tree.is_alive())
         finally:
             stop_process_group(tree, fast=True)
-            writer.shutdown_and_close_stdin(join_timeout=0.5)
+            writer.shutdown_and_close_stdin(join_timeout=3.0)
             for p in (tree.proc.stdout, tree.proc.stderr):
                 if p is not None:
                     p.close()

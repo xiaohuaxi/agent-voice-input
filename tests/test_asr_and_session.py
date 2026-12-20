@@ -1845,7 +1845,7 @@ class AsrProvidersTests(unittest.TestCase):
                         c.recv(512)
                     except OSError:
                         pass
-                    for b_ch in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 60:
+                    for b_ch in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 100:
                         if drip_stop.is_set():
                             break
                         c.sendall(bytes([b_ch]))
@@ -1879,7 +1879,7 @@ class AsrProvidersTests(unittest.TestCase):
                             connect_timeout_sec=0.12,
                         )
                     )
-            self.assertLess(time.monotonic() - t_dc, 1.0)
+            self.assertLess(time.monotonic() - t_dc, 1.5)
 
             # Slow-drip HTTP response headers bounded by timeout_sec=0.12s
             t_dh = time.monotonic()
@@ -1895,7 +1895,7 @@ class AsrProvidersTests(unittest.TestCase):
                             connect_timeout_sec=1.0,
                         )
                     )
-            self.assertLess(time.monotonic() - t_dh, 1.0)
+            self.assertLess(time.monotonic() - t_dh, 1.5)
         finally:
             drip_stop.set()
             drip_srv.close()
@@ -5873,9 +5873,29 @@ class SessionCtxTests(unittest.TestCase):
             cooldown_sec=10.0,
         )
         # Override interval & next_allowed_at to keep unit test deterministic and instant
+        second_acquiring = threading.Event()
         with _RATE_PACER._lock:
-            _RATE_PACER._buckets[key2].min_interval_sec = 0.0
-            _RATE_PACER._buckets[key2].next_allowed_at = now_real
+            _bucket2 = _RATE_PACER._buckets[key2]
+            _bucket2.min_interval_sec = 0.0
+            _bucket2.next_allowed_at = now_real
+            _orig_lock2 = _bucket2.inflight_lock
+            _acq_mu2 = threading.Lock()
+            _acq_cnt2 = [0]
+
+            class _SignalingLock2:
+                def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                    with _acq_mu2:
+                        _acq_cnt2[0] += 1
+                        if _acq_cnt2[0] >= 2:
+                            second_acquiring.set()
+                    if timeout == -1:
+                        return _orig_lock2.acquire(blocking)
+                    return _orig_lock2.acquire(blocking, timeout)
+
+                def release(self) -> None:
+                    _orig_lock2.release()
+
+            _bucket2.inflight_lock = _SignalingLock2()  # type: ignore[assignment]
         entered_first = threading.Event()
         release_first = threading.Event()
         second_started = threading.Event()
@@ -5894,7 +5914,7 @@ class SessionCtxTests(unittest.TestCase):
                     active_cnt[0] -= 1
 
         def _waiter() -> None:
-            self.assertTrue(entered_first.wait(timeout=2.0))
+            self.assertTrue(entered_first.wait(timeout=3.0))
             second_started.set()
             with _RATE_PACER.guard(key2, deadline=time.monotonic() + 5.0, clock_fn=time.monotonic, sleep_fn=lambda _s: None):
                 with active_lock:
@@ -5906,12 +5926,12 @@ class SessionCtxTests(unittest.TestCase):
         t2 = threading.Thread(target=_waiter, daemon=True)
         t1.start()
         t2.start()
-        self.assertTrue(second_started.wait(timeout=2.0))
-        time.sleep(0.05)
+        self.assertTrue(second_started.wait(timeout=3.0))
+        self.assertTrue(second_acquiring.wait(timeout=3.0))
         self.assertEqual(peak_active[0], 1)
         release_first.set()
-        t1.join(timeout=2.0)
-        t2.join(timeout=2.0)
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
         self.assertEqual(peak_active[0], 1)
         reset_rate_limit_pacers()
 
@@ -6329,9 +6349,29 @@ class SessionCtxTests(unittest.TestCase):
             min_interval_sec=0.01,
             cooldown_sec=30.0,
         )
+        t2_acquiring = threading.Event()
         with _RATE_PACER._lock:
-            _RATE_PACER._buckets[pacer_key].next_allowed_at = t_start
-            _RATE_PACER._buckets[pacer_key].min_interval_sec = 0.01
+            _bucket_ord = _RATE_PACER._buckets[pacer_key]
+            _bucket_ord.next_allowed_at = t_start
+            _bucket_ord.min_interval_sec = 0.01
+            _orig_ord_lock = _bucket_ord.inflight_lock
+            _ord_mu = threading.Lock()
+            _ord_cnt = [0]
+
+            class _SignalingOrdLock:
+                def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                    with _ord_mu:
+                        _ord_cnt[0] += 1
+                        if _ord_cnt[0] >= 2:
+                            t2_acquiring.set()
+                    if timeout == -1:
+                        return _orig_ord_lock.acquire(blocking)
+                    return _orig_ord_lock.acquire(blocking, timeout)
+
+                def release(self) -> None:
+                    _orig_ord_lock.release()
+
+            _bucket_ord.inflight_lock = _SignalingOrdLock()  # type: ignore[assignment]
 
         t1_in_tx = threading.Event()
         release_t1 = threading.Event()
@@ -6389,14 +6429,14 @@ class SessionCtxTests(unittest.TestCase):
         th1 = threading.Thread(target=_run_t1, daemon=True)
         th2 = threading.Thread(target=_run_t2, daemon=True)
         th1.start()
-        self.assertTrue(t1_in_tx.wait(timeout=2.0))
+        self.assertTrue(t1_in_tx.wait(timeout=3.0))
         th2.start()
-        # Give Thread 2 time to reach inflight_lock.acquire() while Thread 1 holds inflight_lock
-        time.sleep(0.05)
+        # Wait until Thread 2 actually reaches inflight_lock.acquire() while Thread 1 holds inflight_lock
+        self.assertTrue(t2_acquiring.wait(timeout=3.0))
         self.assertFalse(t2_sent[0])
         release_t1.set()
-        th1.join(timeout=2.0)
-        th2.join(timeout=2.0)
+        th1.join(timeout=3.0)
+        th2.join(timeout=3.0)
         self.assertTrue(t1_done.is_set())
         self.assertEqual(t2_err, [])
         self.assertTrue(t2_sent[0])

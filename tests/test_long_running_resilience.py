@@ -627,6 +627,7 @@ class _LoopbackHttpProxyServer:
         self.truncate_connect_headers = truncate_connect_headers
         self.drop_second_req_after_read = drop_second_req_after_read
         self._stop = threading.Event()
+        self.connect_hang_entered = threading.Event()
         self._lock = threading.Lock()
         self._active_socks: set[socket.socket] = set()
         self._threads: list[threading.Thread] = []
@@ -723,6 +724,7 @@ class _LoopbackHttpProxyServer:
                         )
                         self.connect_requests.append((target, dict(hdrs)))
                     if self.hang_connect:
+                        self.connect_hang_entered.set()
                         self._stop.wait(timeout=5.0)
                         break
                     if self.truncate_connect_headers:
@@ -1435,8 +1437,14 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 self.assertEqual(evict_all_keepalive_connections(), 0)
 
                 tok = CancelToken()
-                timer = threading.Timer(0.05, tok.cancel, args=("user_cancelled",))
-                timer.start()
+                proxy_hang.connect_hang_entered.clear()
+
+                def _cancel_on_hang() -> None:
+                    if proxy_hang.connect_hang_entered.wait(timeout=3.0):
+                        tok.cancel("user_cancelled")
+
+                th_can = threading.Thread(target=_cancel_on_hang, daemon=True)
+                th_can.start()
                 t1 = time.monotonic()
                 try:
                     with self.assertRaises(HttpTransportError) as cm_can:
@@ -1452,7 +1460,8 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                             )
                         )
                 finally:
-                    timer.cancel()
+                    proxy_hang.connect_hang_entered.set()
+                    th_can.join(timeout=3.0)
                 self.assertLess(time.monotonic() - t1, 1.5)
                 self.assertEqual(cm_can.exception.retry_kind, "never")
                 self.assertIn("cancelled", str(cm_can.exception).lower())
@@ -1461,8 +1470,14 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 # Simulate Windows WinSock2 select()-poll abort & deadline path even on POSIX hosts
                 with mock.patch("agent_voice_input.http_transport._USE_SELECT_ABORT_POLL", True):
                     tok_win = CancelToken()
-                    timer_win = threading.Timer(0.05, tok_win.cancel, args=("user_cancelled",))
-                    timer_win.start()
+                    proxy_hang.connect_hang_entered.clear()
+
+                    def _cancel_on_hang_win() -> None:
+                        if proxy_hang.connect_hang_entered.wait(timeout=3.0):
+                            tok_win.cancel("user_cancelled")
+
+                    th_win = threading.Thread(target=_cancel_on_hang_win, daemon=True)
+                    th_win.start()
                     t_win = time.monotonic()
                     try:
                         with self.assertRaises(HttpTransportError) as cm_win:
@@ -1478,7 +1493,8 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                                 )
                             )
                     finally:
-                        timer_win.cancel()
+                        proxy_hang.connect_hang_entered.set()
+                        th_win.join(timeout=3.0)
                     self.assertLess(time.monotonic() - t_win, 1.5)
                     self.assertEqual(cm_win.exception.retry_kind, "never")
 

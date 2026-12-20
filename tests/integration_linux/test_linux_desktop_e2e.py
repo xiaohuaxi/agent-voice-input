@@ -1214,7 +1214,7 @@ def _start_dbus_with_mock_notifications(
                     pass
         err = ""
         try:
-            _, err_out = proc.communicate(timeout=1.0)
+            _, err_out = proc.communicate(timeout=5.0)
             err = err_out or ""
         except subprocess.TimeoutExpired:
             try:
@@ -1225,7 +1225,7 @@ def _start_dbus_with_mock_notifications(
                 except OSError:
                     pass
             try:
-                _, err_out = proc.communicate(timeout=1.0)
+                _, err_out = proc.communicate(timeout=5.0)
                 err = err_out or ""
             except (OSError, subprocess.SubprocessError):
                 err = ""
@@ -2318,7 +2318,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertGreater(nid1, 0)
 
         # Wait past HUD_MIN_INTERVAL_SEC (0.25s) and transition to recognizing -> must replace nid1.
-        time.sleep(0.3)
+        time.sleep(0.45)
         plat.hud("recognizing", "识别中测试")
 
         def _got_second_notify() -> dict[str, Any] | None:

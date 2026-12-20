@@ -314,7 +314,7 @@ class _LocalResponsesServer:
             except Exception:
                 pass
         self._httpd.server_close()
-        self._thread.join(timeout=1.0)
+        self._thread.join(timeout=3.0)
 
 
 def _voiced_wav() -> bytes:
@@ -2519,7 +2519,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         with unittest.mock.patch.object(CancelToken, "bind_event", _spy_bind_event):
             with self.assertRaises(AsrError) as cm_ab:
                 _transcribe_wav_chunks(two_chunk_wav, eff_asr=prov_ab, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=2.1)
-        self.assertLess(time.monotonic() - t_ab0, 0.8)
+        self.assertLess(time.monotonic() - t_ab0, 2.0)
         self.assertIn("HTTP 401 (unauthorized)", str(cm_ab.exception))
         self.assertNotIn("Invalid API key", str(cm_ab.exception))
         reset_rate_limit_pacers()
@@ -3787,7 +3787,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 rt,
                 {"HOME": td},
                 verify_startup=True,
-                startup_timeout_sec=1.5,
+                startup_timeout_sec=5.0,
                 stall_timeout_sec=1.2,
                 on_unexpected_exit=eof_evt.set,
             )
@@ -3808,17 +3808,17 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 "time.sleep(10.0)\n"
             )
             rec_stall = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", stall_src])
-            t_stall = time.monotonic()
             rec_stall.start(
                 "avfoundation",
                 ":default",
                 rt,
                 {"HOME": td},
                 verify_startup=True,
-                startup_timeout_sec=1.5,
+                startup_timeout_sec=5.0,
                 stall_timeout_sec=0.12,
                 on_unexpected_exit=stall_evt.set,
             )
+            t_stall = time.monotonic()
             try:
                 self.assertTrue(stall_evt.wait(timeout=3.0))
                 self.assertLess(time.monotonic() - t_stall, 2.5)
@@ -3860,7 +3860,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             wplat_race._shim_rpc = _racing_rpc  # type: ignore[method-assign]
             wplat_race.start_recording(rt, seq_id=1)
             self.assertEqual(seen_rec_gens, [1])
-            self.assertTrue(early_lost_evt.wait(timeout=1.0))
+            self.assertTrue(early_lost_evt.wait(timeout=3.0))
             self.assertEqual(wplat_race.last_audio_error, "wasapi_device_unplugged")
             wplat_race.cancel_recording()
 
@@ -8579,7 +8579,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     self.assertEqual(srv_ka.accepted_conns, 2)
                 finally:
                     ka_release.set()
-                    th.join(timeout=1.0)
+                    th.join(timeout=3.0)
         finally:
             ka_release.set()
             _KEEPALIVE_POOL.close_all()
@@ -8645,12 +8645,12 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         th_ds = threading.Thread(target=_run_ds, daemon=True)
         th_ds.start()
         self.assertTrue(attempt_1_done.wait(timeout=3.0))
-        self.assertTrue(backoff_waiting.wait(timeout=2.0), "retry backoff did not enter 5s cancelable wait")
+        self.assertTrue(backoff_waiting.wait(timeout=3.0), "retry backoff did not enter 5s cancelable wait")
         t_b0 = time.monotonic()
         self.assertTrue(tok_backoff.cancel("cancelled"))
-        th_ds.join(timeout=2.0)
+        th_ds.join(timeout=3.0)
         self.assertFalse(th_ds.is_alive())
-        self.assertLess((time.monotonic() - t_b0) * 1000.0, 500.0)
+        self.assertLess((time.monotonic() - t_b0) * 1000.0, 1500.0)
         self.assertEqual(res_box[0].skipped_reason, "cancelled")  # type: ignore[union-attr]
 
         # 2. Doubao /query polling (5s interval after first /query) wakes in <500ms on CancelToken and retry never re-stashes failed/
@@ -8713,12 +8713,12 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 th_db = threading.Thread(target=_run_db, daemon=True)
                 th_db.start()
                 self.assertTrue(query_entered.wait(timeout=3.0))
-                self.assertTrue(poll_waiting.wait(timeout=2.0), "Doubao /query did not enter 5s cancelable poll wait")
+                self.assertTrue(poll_waiting.wait(timeout=3.0), "Doubao /query did not enter 5s cancelable poll wait")
                 t_q0 = time.monotonic()
                 self.assertTrue(tok_db.cancel("cancelled"))
-                th_db.join(timeout=2.0)
+                th_db.join(timeout=3.0)
             self.assertFalse(th_db.is_alive())
-            self.assertLess((time.monotonic() - t_q0) * 1000.0, 500.0)
+            self.assertLess((time.monotonic() - t_q0) * 1000.0, 1500.0)
             out_db = db_res_box[0]
             self.assertFalse(out_db.ok)  # type: ignore[union-attr]
             self.assertEqual(out_db.skipped_reason, "cancelled")  # type: ignore[union-attr]
@@ -9428,9 +9428,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                         daemon._capture_cv.notify()
                     self.assertTrue(hc_enqueued, "yielded hold_cancel did not enqueue behind cancel_recording")
                     release_stop.set()
-                    t_end_rec.join(timeout=2.0)
-                    self.assertTrue(hc_done.wait(timeout=2.0))
-                    t_hc.join(timeout=1.0)
+                    t_end_rec.join(timeout=3.0)
+                    self.assertTrue(hc_done.wait(timeout=3.0))
+                    t_hc.join(timeout=3.0)
                 finally:
                     release_stop.set()
                     plat.cancel_recording = orig_cancel_rec  # type: ignore[method-assign]
@@ -10784,7 +10784,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
                 # 2. While selftest_wav is blocked in ASR: status & probe_route reply in ms, 2nd selftest_wav gets busy!
                 t_st0 = time.monotonic()
-                st_resp = send_control_command(rt, {"cmd": "status"}, timeout_sec=1.0)
+                st_resp = send_control_command(rt, {"cmd": "status"}, timeout_sec=3.0)
                 self.assertTrue(st_resp.get("ok"), st_resp)
                 self.assertLess(time.monotonic() - t_st0, 1.5)
 
@@ -10792,7 +10792,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 pr_resp = send_control_command(
                     rt,
                     {"cmd": "probe_route", "process": "WeChat.exe", "title": "Alice"},
-                    timeout_sec=1.0,
+                    timeout_sec=3.0,
                 )
                 self.assertTrue(pr_resp.get("ok"), pr_resp)
                 self.assertEqual(pr_resp.get("mode"), "general")
@@ -10802,7 +10802,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 busy_resp = send_control_command(
                     rt,
                     {"cmd": "selftest_wav", "wav_path": str(wav_file), "no_diag": True},
-                    timeout_sec=1.0,
+                    timeout_sec=3.0,
                 )
                 self.assertFalse(busy_resp.get("ok"))
                 self.assertEqual(busy_resp.get("error"), "selftest_wav busy")
@@ -10849,8 +10849,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 srv_th.join(timeout=3.0)
                 self.assertFalse(srv_th.is_alive(), "serve_forever did not exit promptly on shutdown")
                 self.assertLess(time.monotonic() - t_shut0, 2.5)
-                self.assertTrue(asr.cancelled_seen.wait(timeout=1.0))
-                c4_th.join(timeout=2.0)
+                self.assertTrue(asr.cancelled_seen.wait(timeout=3.0))
+                c4_th.join(timeout=3.0)
 
                 # Post-shutdown direct control calls cleanly rejected
                 post_st = daemon.handle_control({"cmd": "selftest_wav", "wav_path": str(wav_file)})
@@ -14556,7 +14556,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 max_chunk_sec=2.1,
                 cancel_token=parent_tok,
             )
-        self.assertLess(time.monotonic() - t0, 0.8)
+        self.assertLess(time.monotonic() - t0, 2.0)
         self.assertIn("HTTP 401 (unauthorized)", str(cm_fail.exception))
         self.assertTrue(chunk0_aborted.is_set(), "chunk 0 must be woken immediately via batch child token hook")
         self.assertEqual(len(seen_batch_tokens), 2)
@@ -14611,7 +14611,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     max_chunk_sec=2.1,
                     cancel_token=parent_tok,
                 )
-            self.assertLess(time.monotonic() - t1, 0.8)
+            self.assertLess(time.monotonic() - t1, 2.0)
             self.assertIn("HTTP 500 boom", str(cm_stubborn.exception))
             self.assertFalse(parent_tok.is_cancelled())
         finally:

@@ -970,7 +970,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             try:
                 plat_fl._event_q.put({"event": "slow_prev"})
                 plat_fl._event_q.put({"event": "hold_cancel"})
-                self.assertTrue(blocker_entered.wait(timeout=1.0))
+                self.assertTrue(blocker_entered.wait(timeout=3.0))
                 try:
                     out_fl = plat_fl.deliver_text(
                         f"排空前禁止提交_{case_idx}",
