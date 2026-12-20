@@ -629,7 +629,7 @@ class TestDiagnoseStartupFields(unittest.TestCase):
                 ts_iso="2026-12-20T08:00:00+00:00",
                 env=env,
                 cfg=Config(),
-                version="0.27.4",
+                version="0.27.5",
                 build_id="deadbeef",
             )
             tr_path = append_transcript_record(tr_dir, rec, now_ts=1797753600.0)

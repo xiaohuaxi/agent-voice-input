@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.27.4`（2026-12-20；在 `v0.27.3` 基础上落地 CI/发布管线统一与三端安装态 wheel 冒烟/Windows 生产 TCP 桥接及终端实测诊断门禁、内联热词 HUD 胶囊延长至 `6.0s`、Windows PS5.1 `-InputFormat None` 与 `chcp 65001` UTF-8 BOM 修复、守护进程 `_recompute_state_locked` 状态发布时序修复，以及双语 README 概念版配图回归；此前 `v0.27.0`–`v0.27.3` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.27.5`（2026-12-21；在 `v0.27.4` 基础上补齐 `diag.jsonl` / `diagnose` / `status --history --json` 严格白名单脱敏的 `asr_retry_reasons` 与 `refiner_lock_wait_ms` 诊断可观测性、内联热词指令 4 项根治（作用域缓冲防反向投毒、新术语与跨轮纠错防二次听偏、在线拦截 2 字符纯 ASCII 别名、二阶段 `ASR has misheard as:` 非穷举提示及 `pure_command` 16 字段归档与脱敏诊断），以及全仓 27 项测试时序/超时隐患治理与 `docs/verification.md` 防 flaky 约定；此前 `v0.27.0`–`v0.27.4` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 

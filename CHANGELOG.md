@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.5] - 2026-12-21
+
+### Added
+- **Diagnostic observability for ASR retries and refiner lock waits**: Sparsely recorded allowlist-redacted `asr_retry_reasons` and `refiner_lock_wait_ms` across `diag.jsonl`, `diagnose`, and `status --history --json` (covering multi-chunk ASR, Doubao ASR, and in-pipeline user cancellation paths), while sanitizing status history reads and tightening numeric retry-reason matching without leaking raw response bodies or user speech.
+
+### Changed
+- **Hardened voice-managed inline hotword commands, buffer invalidation, and diagnostics**:
+  - Cleared the scoped `RecentUtteranceBuffer` immediately after hotword mutations to prevent stale dictation from reverse-poisoning subsequent inline commands; defaulted newly introduced terms to `add_term` and anchored cross-turn alias corrections preferentially to `<recent_dictation>` to resist secondary ASR mishearing.
+  - Blocked 2-character pure-ASCII aliases online during inline hotword updates, added non-exhaustive `ASR has misheard as:` guidance to Stage 2 vocabulary hints aligned with Rule 6 wording, enabled `[archive]` recording for `pure_command` runs under the existing 16-field transcript contract (with `final = ""` and raw spoken command in `draft`), and added redacted `inline_hotword_reasons` diagnostics to `diag.jsonl` and `diagnose`.
+- **Test-suite timing stability hardening and anti-flaky guidelines**: Remediated 27 timing, concurrency, and timeout fragility issues across the unit and integration test suites (replacing blind sleeps and overly tight wall-clock bounds with post-state-publish synchronization primitives, isolated timeout overrides, and adequate headroom) and documented anti-flaky testing conventions in `docs/verification.md`.
+
 ## [0.27.4] - 2026-12-20
 
 ### Changed
@@ -565,7 +576,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.4...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.5...HEAD
+[0.27.5]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.4...v0.27.5
 [0.27.4]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.3...v0.27.4
 [0.27.3]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.2...v0.27.3
 [0.27.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.1...v0.27.2
