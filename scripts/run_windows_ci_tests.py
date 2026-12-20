@@ -55,13 +55,16 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_v019_hotwords",
     "tests.test_inline_hotwords",
     "tests.test_inline_hotwords_pipeline",
-    # Cross-platform general history, persistence, refiner cache, ASR/audio, HUD, diagnose & archive suites
+    # Cross-platform general history, persistence, refiner cache, ASR/audio, HUD, diagnose, routing & archive suites
     "tests.test_general_history",
     "tests.test_general_history_persistence",
     "tests.test_wave1_bundle3_asr_audio",
     "tests.test_wave1_bundle4_refiner_cache",
     "tests.test_hud_language",
     "tests.test_diagnose",
+    "tests.test_diag_observability",
+    "tests.test_app_scope_and_global_delivery",
+    "tests.test_deferred_paste",
     "tests.test_v018_ping_hud_status",
     "tests.test_v018_batch2_leaf1",
     "tests.test_v018_batch2_leaf2",

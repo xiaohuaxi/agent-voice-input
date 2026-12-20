@@ -1702,8 +1702,9 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             deferred_seen.append((list(cmd), stdin, input, dict(env or {})))
             return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
 
+        fake_osascript = str(Path("/usr/bin/osascript"))
         with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch(
-            "agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/osascript"
+            "agent_voice_input.platform_macos.shutil.which", return_value=fake_osascript
         ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_deferred_subproc):
             self.assertEqual(
                 plat.deferred_paste_direct(
@@ -1714,7 +1715,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             )
         self.assertEqual(len(deferred_seen), 1)
         d_cmd, d_stdin, d_input, d_env = deferred_seen[0]
-        self.assertEqual(d_cmd[:3], ["/usr/bin/osascript", "-l", "JavaScript"])
+        self.assertEqual(d_cmd[:3], [fake_osascript, "-l", "JavaScript"])
         self.assertEqual(d_cmd[-2:], ["--", g_win.surface_id])
         self.assertIsNone(d_stdin)
         self.assertEqual(d_input, deferred_tricky)

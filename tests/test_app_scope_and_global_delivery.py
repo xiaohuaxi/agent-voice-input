@@ -1,8 +1,10 @@
 """Unit tests for v0.8-3 global voice input scope, remote-desktop yielding, context isolation, and cross-platform paste routing."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -553,7 +555,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
                 encoding="utf-8",
             )
             write_session_registry_entry(
-                rt, cli="codex", session_id=sid, jsonl_path=str(rollout), cwd=str(tmp)
+                rt, cli="codex", session_id=sid, jsonl_path=str(rollout), cwd=str(tmp), agent_pid=os.getpid()
             )
             tracker = SessionTracker(home_dir=home, env={"HOME": str(home)}, runtime_dir=rt, proc_root=tmp / "noproc")
             sync_calls = [0]
@@ -573,18 +575,27 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             env_t = {"HOME": str(home), "DASHSCOPE_API_KEY": "sk-test"}
             asr_term = _SpyAsr("检查 secret bg cli symbol", env=env_t)
             ref_term = _SpyRefiner()
-            res_term = run_pipeline_once(
-                _voiced_wav(),
-                cfg=cfg,
-                tracker=tracker,
-                asr_provider=asr_term,
-                refiner=ref_term,
-                platform=plat,
-                origin_window=ForegroundWindow(101, "WindowsTerminal.exe", "codex [#abcd1234]"),
-                audio_source="winmm",
-                dry_run=True,
-                env=env_t,
+            win_pid_ctx = (
+                mock.patch(
+                    "agent_voice_input.session_registry._is_windows_record_pid_live",
+                    side_effect=lambda rec, cli: rec.get("agent_pid") == os.getpid() and cli == "codex",
+                )
+                if os.name == "nt"
+                else contextlib.nullcontext()
             )
+            with win_pid_ctx:
+                res_term = run_pipeline_once(
+                    _voiced_wav(),
+                    cfg=cfg,
+                    tracker=tracker,
+                    asr_provider=asr_term,
+                    refiner=ref_term,
+                    platform=plat,
+                    origin_window=ForegroundWindow(101, "WindowsTerminal.exe", "codex [#abcd1234]"),
+                    audio_source="winmm",
+                    dry_run=True,
+                    env=env_t,
+                )
             self.assertTrue(res_term.ok)
             self.assertEqual(sync_calls[0], 1)
             self.assertIsNotNone(res_term.session)
@@ -697,7 +708,8 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
     def test_wsl_non_terminal_delivery_paste_chords_and_wt_tab_token_conflict(self) -> None:
         from agent_voice_input.session_model import parse_window_title_hint
 
-        plat = WslPlatform(Config(), env={})
+        wsl_env = {"PULSE_SERVER": "unix:/tmp/fake-pulse"}
+        plat = WslPlatform(Config(), env=wsl_env)
         sent_rpcs: list[dict[str, object]] = []
         fg_reply: list[dict[str, object]] = [
             {"ok": True, "hwnd": 700, "process": "WindowsTerminal.exe", "title": "✳ claude [#abcd1234] — Running tests"}
@@ -849,10 +861,11 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
         from agent_voice_input.http_transport import CancelToken
 
         # 1. _effective_paste_hold_timeout_sec aligns with macOS: tap_toggle capped at max(5.0, hold_cancel+2.0)
+        wsl_env = {"PULSE_SERVER": "unix:/tmp/fake-pulse"}
         cfg_tap = Config()
         cfg_tap.hotkey.trigger_mode = "tap_toggle"
         cfg_tap.audio.max_duration_sec = 600
-        plat_tap = WslPlatform(cfg_tap, env={})
+        plat_tap = WslPlatform(cfg_tap, env=wsl_env)
         self.assertEqual(plat_tap._effective_paste_hold_timeout_sec(), 5.0)
         plat_tap._paste_hold_timeout_sec = 0.25
         self.assertEqual(plat_tap._effective_paste_hold_timeout_sec(), 0.25)
@@ -860,19 +873,19 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
         cfg_tap_long = Config()
         cfg_tap_long.hotkey.trigger_mode = "tap_toggle"
         cfg_tap_long.hotkey.hold_cancel_ms = 4000
-        self.assertEqual(WslPlatform(cfg_tap_long, env={})._effective_paste_hold_timeout_sec(), 6.0)
+        self.assertEqual(WslPlatform(cfg_tap_long, env=wsl_env)._effective_paste_hold_timeout_sec(), 6.0)
 
         cfg_ptt = Config()
         cfg_ptt.hotkey.trigger_mode = "ptt"
         cfg_ptt.audio.max_duration_sec = 600
-        self.assertEqual(WslPlatform(cfg_ptt, env={})._effective_paste_hold_timeout_sec(), 602.0)
+        self.assertEqual(WslPlatform(cfg_ptt, env=wsl_env)._effective_paste_hold_timeout_sec(), 602.0)
 
         class _AliveShim:
             def poll(self) -> None:
                 return None
 
         # 2. Barrier timeout (waited_for_key=False, _flush_shim_events -> False) MUST NOT commit normal paste; degrades to clipboard
-        plat_to = WslPlatform(cfg_tap, env={})
+        plat_to = WslPlatform(cfg_tap, env=wsl_env)
         plat_to._shim = _AliveShim()  # type: ignore[assignment]
         plat_to._paste_hold_timeout_sec = 0.05
         rpcs_to: list[dict[str, object]] = []
@@ -921,7 +934,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
         # 3. Real _event_worker blocked past 50ms slice with hold_cancel behind it (both waited_for_key=False and True):
         #    deliver_text retries flush until hold_cancel drains, then cancels with ZERO paste RPCs and uncommitted token!
         for case_idx, ks_values in enumerate(([False], [True, False])):
-            plat_fl = WslPlatform(cfg_tap, env={})
+            plat_fl = WslPlatform(cfg_tap, env=wsl_env)
             plat_fl._shim = _AliveShim()  # type: ignore[assignment]
             plat_fl._paste_hold_timeout_sec = 2.0
             blocker = threading.Event()
