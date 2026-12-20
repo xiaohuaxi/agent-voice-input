@@ -1869,14 +1869,14 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                     Config(refiner=RefinerConfig(provider="codex-cli")),
                     env=env,
                     codex_bin=stub_bin,
-                    timeout_sec=0.2,
+                    timeout_sec=2.0,
                 )
                 elapsed_login = time.monotonic() - t_login
                 self.assertIsNotNone(st_hang)
                 assert st_hang is not None
                 self.assertEqual(st_hang["state"], "error")
                 self.assertIn("timed out", st_hang["reason"])
-                self.assertLess(elapsed_login, 5.0)
+                self.assertLess(elapsed_login, 8.0)
                 login_evs = [
                     ev
                     for ev in _read_jsonl_events(log_path)[before_login_count:]

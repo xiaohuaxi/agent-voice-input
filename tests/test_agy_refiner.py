@@ -244,7 +244,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "conversation not found"}}}})
                 continue
             if scenario == "slow_resume_expired" and call_idx == 2:
-                time.sleep(0.25)
+                time.sleep(0.35)
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "conversation not found"}}}})
                 continue
             sessions_cfg.setdefault(sid, ("gemini-4-carbon", "high"))
@@ -1458,7 +1458,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 r1 = ref.refine("seed", session_key="sess-dl", fallback_context="ctx")
                 self.assertEqual(r1.used_fallback, "", f"r1 failed: warning={r1.warning!r}")
                 self.assertEqual(ref.evict_connections(), 1)
-                ref.cfg.refiner.timeout_sec = 0.5
+                ref.cfg.refiner.timeout_sec = 1.2
                 t0 = time.monotonic()
                 try:
                     r2 = ref.refine("fallback timeout", session_key="sess-dl", fallback_context="ctx")
@@ -1466,7 +1466,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     ref.cfg.refiner.timeout_sec = 10.0
                 elapsed = time.monotonic() - t0
                 self.assertEqual(r2.used_fallback, "asr_draft")
-                self.assertLess(elapsed, 1.5)
+                self.assertLess(elapsed, 3.5)
             finally:
                 ref.close()
 
@@ -1591,27 +1591,39 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 Config(refiner=RefinerConfig(provider="agy")),
                 env=env,
                 runtime_dir=rt_dir,
-                idle_ttl_sec=0.15,
+                idle_ttl_sec=60.0,
             )
             try:
                 r1 = ref.refine("idle seed", session_key="sess-ttl", fallback_context="ttl ctx")
                 self.assertEqual(r1.used_fallback, "")
                 cid1 = ref._threads[("sess-ttl", "agent")].conversation_id
                 self.assertTrue(cid1)
-                pid1 = ref._worker.proc.pid  # type: ignore[union-attr]
+                with ref._state_lock:
+                    self.assertIsNotNone(ref._worker)
+                    assert ref._worker is not None
+                    pid1 = ref._worker.proc.pid
+                    ref._idle_ttl_sec = 0.15
+                    self.assertTrue(ref._arm_idle_timer_locked())
 
                 # Wait for idle reaper timer to reap the worker
-                dl = time.monotonic() + 2.0
+                dl = time.monotonic() + 3.0
                 while time.monotonic() < dl and (ref._worker is not None or len(ref._active_procs) > 0):
                     time.sleep(0.02)
                 self.assertIsNone(ref._worker)
                 self.assertEqual(len(ref._active_procs), 0)
                 self.assertFalse(_agy_group_alive(pid1))
 
+                # Restore wide idle TTL before turn 2 so reading pid2 never races the idle reaper
+                with ref._state_lock:
+                    ref._idle_ttl_sec = 60.0
+
                 # Turn 2 spawns a fresh PID and resumes cid1 via session/resume
                 r2 = ref.refine("after idle", session_key="sess-ttl", fallback_context="ttl ctx")
                 self.assertEqual(r2.used_fallback, "")
-                pid2 = ref._worker.proc.pid  # type: ignore[union-attr]
+                with ref._state_lock:
+                    self.assertIsNotNone(ref._worker)
+                    assert ref._worker is not None
+                    pid2 = ref._worker.proc.pid
                 self.assertNotEqual(pid1, pid2)
                 self.assertEqual(ref._threads[("sess-ttl", "agent")].conversation_id, cid1)
             finally:

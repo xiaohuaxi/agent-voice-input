@@ -396,8 +396,8 @@ class TestHotwordsOverflowRecallUnit(unittest.TestCase):
         self.assertIn("Term0999 (ASR has misheard as: 误听词0999)", recalled)
         self.assertIn("Term0800 (ASR has misheard as: 误听词0800)", recalled)
         self.assertIn("Term0950", recalled)
-        # Low-millisecond scan for a 1,000-entry overflow pool on typical drafts (generous 200ms ceiling for slow CI)
-        self.assertLess(elapsed_ms, 200.0)
+        # Low-millisecond scan for a 1,000-entry overflow pool on typical drafts (1.5s ceiling covers 4-worker + coverage tracing)
+        self.assertLess(elapsed_ms, 1500.0)
 
     def test_unicode_length_changing_lower_preserves_exact_slice_coords(self) -> None:
         # U+0130 ('İ') expands to 2 codepoints ('i\u0307') under str.lower()

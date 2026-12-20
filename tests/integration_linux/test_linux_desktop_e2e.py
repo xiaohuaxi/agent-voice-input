@@ -527,7 +527,25 @@ def _start_null_sink_carrier(
     finally:
         zero_fh.close()
     add_cleanup(_terminate_proc, proc)
-    time.sleep(0.1)
+    pactl_bin = shutil.which("pactl", path=pa_env["PATH"])
+    if pactl_bin:
+        def _carrier_ready() -> bool:
+            if proc.poll() is not None:
+                raise AssertionError(f"pacat null-sink carrier exited prematurely rc={proc.returncode}")
+            r = subprocess.run(
+                [pactl_bin, "list", "short", "sink-inputs"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=pa_env,
+                timeout=2.0,
+                check=False,
+            )
+            return r.returncode == 0 and bool((r.stdout or "").strip())
+
+        _wait_until(_carrier_ready, timeout=5.0, interval=0.05, desc=f"pacat carrier on {sink_name}")
+    else:
+        time.sleep(0.1)
     return proc
 
 
@@ -706,7 +724,7 @@ def _start_weston_x11(
 
     _wait_until(_sock_ready, timeout=10.0, interval=0.05, desc=f"weston socket {sock_path}")
     # Brief settle for weston x11-backend seat initialization.
-    time.sleep(0.25)
+    time.sleep(0.5)
 
     wl_env["WAYLAND_DISPLAY"] = socket_name
     return wl_env
@@ -2047,12 +2065,19 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         ref_4a_dump = json.dumps(server.refiner_requests[-1], ensure_ascii=False)
         self.assertIn(repo_a_marker, ref_4a_dump, "expected repo-a Claude session context in refiner request")
 
+        def _wait_toggle_debounce_clear(min_gap_sec: float = 0.42) -> None:
+            def _ready() -> bool:
+                with daemon._lock:
+                    return (daemon.clock_fn() - daemon._last_trigger_ts) >= min_gap_sec
+
+            _wait_until(_ready, timeout=5.0, interval=0.02, desc=f"daemon toggle debounce >={min_gap_sec}s")
+
         # --- Sub-case 4B: Switch pane mid-recording -> NO mis-paste, fallback to persistent clipboard ---
         pane_a_log.write_bytes(b"")
         pane_b_log.write_bytes(b"")
         text_4b = "切窗格后防误贴降级剪贴板"
         server.refined_text = text_4b
-        time.sleep(0.4)
+        _wait_toggle_debounce_clear()
 
         p3 = _run_fast_toggle("--tmux-socket", str(tmux_sock), "--tmux-pane", pane_a)
         self.assertEqual(p3.returncode, 0, f"4B start failed: {p3.stdout!r} {p3.stderr!r}")
@@ -2108,7 +2133,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         ref_count_before_4c = len(server.refiner_requests)
         text_4c = "Wayland全局快捷键纯通用润色绝不串台"
         server.refined_text = text_4c
-        time.sleep(0.4)
+        _wait_toggle_debounce_clear()
 
         p5 = _run_fast_toggle("--desktop-hotkey")
         self.assertEqual(p5.returncode, 0, f"4C start failed: {p5.stdout!r} {p5.stderr!r}")
@@ -2950,20 +2975,46 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         n_rec = _wait_until(_got_red_dot, timeout=6.0, interval=0.05, desc="KDE 🔴 recording notification")
         nid_rec = int(n_rec["returned_id"])
         self.assertGreater(nid_rec, 0)
+        _wait_until(
+            lambda: plat._hud_main_id == nid_rec,
+            timeout=5.0,
+            interval=0.02,
+            desc="HUD worker recorded initial recording notification id",
+        )
 
         # Immediately send identical recording HUD -> mock returns real ExcessNotificationGeneration
-        plat.hud("recording")
+        throttled_handled = threading.Event()
+        orig_hud_ok = plat._record_hud_success
+        orig_hud_fail = plat._record_hud_failure
 
-        def _got_throttled() -> dict[str, Any] | None:
-            for rec in _read_jsonl(notify_log):
-                if rec.get("method") == "NotifyThrottled":
-                    return rec
-            return None
+        def _wrapped_hud_ok() -> None:
+            orig_hud_ok()
+            throttled_handled.set()
 
-        _wait_until(_got_throttled, timeout=6.0, interval=0.05, desc="Plasma ExcessNotificationGeneration")
-        # Give worker a tick to process the throttled reply, then verify zero backoff & follow-up delivery works!
-        time.sleep(0.35)
-        self.assertEqual(plat._hud_backoff_sec, 0.0, "ExcessNotificationGeneration MUST NOT trigger HUD backoff")
+        def _wrapped_hud_fail() -> None:
+            orig_hud_fail()
+            throttled_handled.set()
+
+        plat._record_hud_success = _wrapped_hud_ok  # type: ignore[method-assign]
+        plat._record_hud_failure = _wrapped_hud_fail  # type: ignore[method-assign]
+        try:
+            plat.hud("recording")
+
+            def _got_throttled() -> dict[str, Any] | None:
+                for rec in _read_jsonl(notify_log):
+                    if rec.get("method") == "NotifyThrottled":
+                        return rec
+                return None
+
+            _wait_until(_got_throttled, timeout=6.0, interval=0.05, desc="Plasma ExcessNotificationGeneration")
+            self.assertTrue(
+                throttled_handled.wait(timeout=5.0),
+                "HUD worker did not finish processing ExcessNotificationGeneration reply",
+            )
+            self.assertEqual(plat._hud_backoff_sec, 0.0, "ExcessNotificationGeneration MUST NOT trigger HUD backoff")
+        finally:
+            plat._record_hud_success = orig_hud_ok  # type: ignore[method-assign]
+            plat._record_hud_failure = orig_hud_fail  # type: ignore[method-assign]
         plat.hud("recognizing")
 
         def _got_recog() -> dict[str, Any] | None:

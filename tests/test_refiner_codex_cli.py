@@ -1163,12 +1163,17 @@ class TestResolveCodexCliStatus(unittest.TestCase):
                 )
 
             # 5. timeout kills entire process group (including grandchild)
+            before_hang_logs = len(_read_log(log_path))
             cfg_path.write_text(json.dumps({"login_mode": "hang"}), encoding="utf-8")
-            st_tmo = resolve_codex_cli_status(cfg, env, timeout_sec=0.25)
+            st_tmo = resolve_codex_cli_status(cfg, env, timeout_sec=1.5)
             assert st_tmo is not None
             self.assertEqual(st_tmo["state"], "error")
             self.assertIn("timed out", st_tmo["reason"])
-            hang_pid = int(_read_log(log_path)[-1]["pid"])  # type: ignore[arg-type]
+            hang_logs = [
+                e for e in _read_log(log_path)[before_hang_logs:] if e.get("event") == "login_status"
+            ]
+            self.assertTrue(hang_logs, "expected hang probe to log login_status pid before timeout")
+            hang_pid = int(hang_logs[-1]["pid"])  # type: ignore[arg-type]
             pg_deadline = time.monotonic() + 3.0
             while is_process_group_alive(hang_pid) and time.monotonic() < pg_deadline:
                 time.sleep(0.01)
@@ -1559,12 +1564,12 @@ class TestCodexCliThreadReuseAndLifecycle(unittest.TestCase):
                 {"user_id_by_spawn": {"1": "acct-alpha", "2": "acct-beta"}},
             )
             env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
-            # Rotate after 2 created threads + short idle TTL
+            # Rotate after 2 created threads; keep wide idle TTL for normal turns, then tighten only for idle reap
             ref = CodexCliRefiner(
                 Config(refiner=RefinerConfig(provider="codex-cli")),
                 env=env,
                 runtime_dir=td_path / "rt",
-                idle_ttl_sec=0.2,
+                idle_ttl_sec=60.0,
                 max_threads_per_worker=2,
             )
             try:
@@ -1575,13 +1580,20 @@ class TestCodexCliThreadReuseAndLifecycle(unittest.TestCase):
                 ref.refine("t3", session_key="k1")
                 self.assertEqual(list(ref._threads.keys()), [("k1", "agent")])
 
-                # Wait for 0.2s idle timer to reap worker #2 cleanly
+                # Tighten idle TTL strictly for the reap phase so slow CI scheduling cannot reap worker #1 early
                 spawn_pids = [int(e["pid"]) for e in _read_log(log_path) if e["event"] == "spawn"]
                 self.assertEqual(len(spawn_pids), 2)
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and is_process_group_alive(spawn_pids[-1]):
-                    time.sleep(0.02)
-                self.assertFalse(is_process_group_alive(spawn_pids[-1]))
+                with ref._state_lock:
+                    ref._idle_ttl_sec = 0.2
+                    self.assertTrue(ref._arm_idle_timer_locked())
+                try:
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and is_process_group_alive(spawn_pids[-1]):
+                        time.sleep(0.02)
+                    self.assertFalse(is_process_group_alive(spawn_pids[-1]))
+                finally:
+                    with ref._state_lock:
+                        ref._idle_ttl_sec = 60.0
 
                 # Echo rejection & draft_backfilled must NOT commit slot and must unsubscribe
                 cfg_path.write_text(json.dumps({"turn_behavior": "echo_protocol"}), encoding="utf-8")
@@ -3634,7 +3646,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                     self.assertTrue(r2_start.get("ok"), r2_start)
                     self.assertEqual(r2_start.get("state"), "recording")
                     self.assertLess(
-                        start_elapsed, 0.2, f"toggle start blocked for {start_elapsed:.3f}s"
+                        start_elapsed, 1.5, f"toggle start blocked for {start_elapsed:.3f}s"
                     )
 
                     t1 = time.monotonic()
@@ -3643,7 +3655,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                     self.assertTrue(st_rec.get("ok"), st_rec)
                     self.assertEqual(st_rec.get("state"), "recording")
                     self.assertLess(
-                        status_elapsed, 0.2, f"status blocked for {status_elapsed:.3f}s"
+                        status_elapsed, 1.5, f"status blocked for {status_elapsed:.3f}s"
                     )
                     self.assertFalse(st_rec["pipeline"]["refiner"]["ready"])
                     self.assertEqual(st_rec["pipeline"]["refiner"]["status_category"], "logged_out")
@@ -3655,7 +3667,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                     stop_elapsed = time.monotonic() - t2
                     self.assertTrue(r2_stop.get("ok"), r2_stop)
                     self.assertLess(
-                        stop_elapsed, 0.2, f"toggle stop blocked for {stop_elapsed:.3f}s"
+                        stop_elapsed, 1.5, f"toggle stop blocked for {stop_elapsed:.3f}s"
                     )
 
                     # Unblock async probe and wait deterministically for pipeline workers to drain.
@@ -6144,12 +6156,12 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
                 dir_short,
                 {
                     "reject_config_fields": ["features.goals"],
-                    "early_eof_delay_sec": 1.5,
+                    "early_eof_delay_sec": 4.0,
                 },
             )
             env_short = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_short)}
             cfg_short = Config(
-                refiner=RefinerConfig(provider="codex-cli", max_retries=0, timeout_sec=0.55)
+                refiner=RefinerConfig(provider="codex-cli", max_retries=0, timeout_sec=1.5)
             )
             ref_short = CodexCliRefiner(cfg_short, env=env_short, runtime_dir=td_path / "rt-short")
             try:

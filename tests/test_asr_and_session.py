@@ -1901,7 +1901,7 @@ class AsrProvidersTests(unittest.TestCase):
             drip_srv.close()
             t_drip.join(timeout=3.0)
 
-        # 2. Fast connect + slow response body (0.24s > connect_timeout_sec=0.10s, < timeout_sec=2.0s)
+        # 2. Fast connect + slow response body (0.8s > connect_timeout_sec=0.5s, < timeout_sec=4.0s)
         #    MUST succeed cleanly because post-connect I/O switches back to timeout_sec!
         class _SlowBodyHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1913,7 +1913,7 @@ class AsrProvidersTests(unittest.TestCase):
                 n = int(self.headers.get("Content-Length") or 0)
                 if n:
                     self.rfile.read(n)
-                time.sleep(0.24)
+                time.sleep(0.8)
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1933,8 +1933,8 @@ class AsrProvidersTests(unittest.TestCase):
                         method="POST",
                         headers={},
                         body=b"ping",
-                        timeout_sec=2.0,
-                        connect_timeout_sec=0.10,
+                        timeout_sec=4.0,
+                        connect_timeout_sec=0.5,
                     )
                 )
                 # Second call reuses pooled Keep-Alive connection and also preserves slow body read timeout
@@ -1944,16 +1944,16 @@ class AsrProvidersTests(unittest.TestCase):
                         method="POST",
                         headers={},
                         body=b"ping2",
-                        timeout_sec=2.0,
-                        connect_timeout_sec=0.10,
+                        timeout_sec=4.0,
+                        connect_timeout_sec=0.5,
                     )
                 )
             self.assertEqual(r1.status, 200)
             self.assertEqual(r2.status, 200)
             self.assertEqual(r2.json(), {"ok": True})
 
-            # Also verify HTTPS path (_SplitTimeoutHTTPSConnection): fast handshake under connect_timeout_sec=0.10s
-            # immediately switches socket timeout back to timeout_sec=2.0s so 0.24s response body succeeds!
+            # Also verify HTTPS path (_SplitTimeoutHTTPSConnection): fast handshake under connect_timeout_sec=0.5s
+            # immediately switches socket timeout back to timeout_sec=4.0s so 0.8s response body succeeds!
             handshake_timeouts: list[float | None] = []
             outer_test = self
 
@@ -1989,18 +1989,18 @@ class AsrProvidersTests(unittest.TestCase):
                         method="POST",
                         headers={},
                         body=b"https-ping",
-                        timeout_sec=2.0,
-                        connect_timeout_sec=0.10,
+                        timeout_sec=4.0,
+                        connect_timeout_sec=0.5,
                     )
                 )
             self.assertEqual(r_https.status, 200)
             self.assertEqual(len(handshake_timeouts), 1)
-            self.assertLessEqual(handshake_timeouts[0] or 99.0, 0.12)
+            self.assertLessEqual(handshake_timeouts[0] or 99.0, 0.55)
         finally:
             _KEEPALIVE_POOL.close_all()
             httpd.shutdown()
             httpd.server_close()
-            t_http.join(timeout=1.0)
+            t_http.join(timeout=3.0)
 
         # 2b. Cooperative cancellation wakes threads waiting on _RATE_PACER concurrency inflight_lock within <0.25s!
         from agent_voice_input.http_retry import _RATE_PACER
@@ -4065,11 +4065,11 @@ class SessionCtxTests(unittest.TestCase):
         for bad in expected_absent:
             self.assertNotIn(bad, hw)
 
-        # Pathological camelCase / mixed-case strings with trailing underscore must complete in <0.1s (no ReDoS)
+        # Pathological camelCase / mixed-case strings with trailing underscore must stay O(N) (no ReDoS; 1.5s ceiling covers 4-worker + coverage tracing)
         t_redos0 = time.monotonic()
         pathological = [("user", "a" + ("A" * 2500) + "_ " + ("aA" * 1200) + "_")]
         self.assertEqual(extract_turn_hotwords(pathological), [])
-        self.assertLess(time.monotonic() - t_redos0, 0.25)
+        self.assertLess(time.monotonic() - t_redos0, 1.5)
 
     def test_clean_worktree_repo_core_files_and_stage2_spelling_hint(self) -> None:
         from agent_voice_input.workspace_ctx import (

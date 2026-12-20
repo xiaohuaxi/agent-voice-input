@@ -2638,7 +2638,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             # 2) Subsequent cleanup + RPC arrive in strict FIFO order on the pipe; full-sent RPC whose
             # reply is lost raises queue.Empty while keeping the shim healthy!
             self.assertEqual(
-                bridge._write_shim_command({"cmd": "rec_release", "rec_gen": 1}, timeout_sec=0.1),
+                bridge._write_shim_command({"cmd": "rec_release", "rec_gen": 1}, timeout_sec=2.0),
                 "sent",
             )
             with self.assertRaises(queue.Empty):
@@ -2668,7 +2668,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     "not_sent",
                 )
                 self.assertEqual(
-                    bridge._write_shim_command({"cmd": "fresh_new"}, timeout_sec=0.1),
+                    bridge._write_shim_command({"cmd": "fresh_new"}, timeout_sec=2.0),
                     "sent",
                 )
                 bridge.close()

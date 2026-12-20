@@ -22,6 +22,17 @@ Offline unit tests, tiered coverage gates, mock boundaries, cross-platform live 
 - **Serial reproduction for debugging**: append `-j 1` to any `check_coverage.py` invocation.
 - **Test isolation**: `tests/` must remain offline and re-entrant—no external network access (local loopback test servers are allowed), and no reads/writes to real host user directories (`~/.agent-voice-input`, `~/.cache`, `$XDG_RUNTIME_DIR`, etc.).
 
+### Anti-Flaky Timing & Concurrency Conventions
+
+Prefer deterministic synchronization primitives (`threading.Event`, `Condition`, gate files, or injectable `clock_fn`) whenever lightweight and non-invasive to `src/`; never add production-only test hooks just to eliminate a `sleep` or timeout. When a test genuinely requires real timeouts or short `sleep` delays (subprocess cold start, real socket/pipe timeouts, or OS-level waits), enforce strict scope isolation and generous upper bounds instead of blanket static AST bans:
+
+1. **Synchronization primitives first, zero production intrusion**: coordinate background threads or subprocesses with `Event`, `Condition`, gate files, or injectable `clock_fn` rather than guessing completion with bare `time.sleep(...)`; when lightweight gating is unavailable, poll state in a bounded loop with an ample deadline.
+2. **Isolate tight timeouts to the exact failing call**: fixtures, reusable instances, and all normal paths must use generous timeouts (local CLI / subprocesses `5–10s`, local sockets/IPC `>= 3s`). Tighten a timeout only around the single step exercising timeout behavior via `mock.patch.object` or a `try`/`finally` override (see `tests/test_refiner_codex_cli.py`).
+3. **Decouple real subprocess cold start from timeout targets**: when verifying that a subprocess starts, logs/spawns grandchildren, and is reaped on timeout, keep the timeout budget well above cross-platform cold-start latency (`>= 1.5s` on POSIX, `>= 2.0s` for Windows `.cmd`/nested Python) or gate on a startup event before starting the timer, and set the blocked child sleep to at least `3–5x` the timeout budget.
+4. **Prevent short TTL / backoff / debounce from leaking into prerequisite steps**: when testing `idle_ttl_sec`, backoff, or debounce, prefer `clock_fn` or complete prerequisite setup and capture handles (such as `pid`) under a wide TTL before tightening only for the target phase; never dereference fields that a background reaper may clear while a short real TTL is active.
+5. **Budget wall-clock upper bounds for 4-worker + coverage overhead**: real `monotonic()` / `perf_counter()` upper-bound assertions for non-blocking checks or ReDoS / `O(N^2)` guards must allow at least `1.5–2.0s` (paired with `>= 5s` blocked baselines) so 4-worker CPU contention and `sys.settrace` branch tracing do not cause spurious failures.
+6. **Give normal-path waits ample headroom**: non-timeout `Event.wait` / `Thread.join` / polling deadlines must be `>= 3.0s` for in-process threads and `>= 5.0s` for real subprocesses, local ports, or `tmux`/SSH/GUI teardown (adding zero latency on the happy path).
+
 ## 2. Tiered Coverage Gate & Mock Policy
 
 Authoritative module tiers, default worker count (`DEFAULT_JOBS = min(CPU, 4)`), and exact numeric thresholds live in `scripts/check_coverage.py` (`TIER_1_MODULES`, `TIER_2_MODULES`, `TIER_3_MODULES`). Adding, renaming, or deleting any `src/agent_voice_input/*.py` module requires updating the tier table in `scripts/check_coverage.py` (and syncing the Tier 1 list in `AGENTS.md`, enforced by `tests/test_architecture_contracts.py`).
