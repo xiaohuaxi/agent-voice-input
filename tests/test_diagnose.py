@@ -2196,6 +2196,135 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
                 self.assertEqual(scr_data["requested_hours"], 1.0)
                 self.assertEqual([r["seq_id"] for r in scr_data["recent_results"]], [7, 8])
 
+    def test_diagnose_restart_cmd_unified_for_code_drift_and_daemon_warning(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.config import compute_config_signature, resolve_config_source_path
+
+        with tempfile.TemporaryDirectory(prefix="avi-diag-restart-cmd-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            cfg_file = root / "custom.toml"
+            cfg_file.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            default_cfg = home / "config.toml"
+            default_cfg.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            orig_custom_sig = compute_config_signature(str(cfg_file), env)
+            orig_custom_path = resolve_config_source_path(str(cfg_file), env)
+            orig_def_sig = compute_config_signature(None, env)
+            orig_def_path = resolve_config_source_path(None, env)
+
+            # Mutate both configs so config_drift triggers alongside code_drift
+            cfg_file.write_text('[refiner]\nprovider = "off"\n[audio]\ntail_drain_sec = 0.25\n', encoding="utf-8")
+            default_cfg.write_text('[refiner]\nprovider = "off"\n[audio]\ntail_drain_sec = 0.25\n', encoding="utf-8")
+
+            # 1. Explicit --config + code drift + config drift -> both lines use `restart --config <path>`
+            online_both_drift = {
+                "ok": True,
+                "pid": 7777,
+                "state": "idle",
+                "version": "0.0.1",
+                "pending_count": 0,
+                "shim_ok": True,
+                "config_sig": orig_custom_sig,
+                "config_path": orig_custom_path,
+                "recent_results": [],
+            }
+            buf_both = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=online_both_drift),
+                redirect_stdout(buf_both),
+            ):
+                rc_both = cli_mod.main(["--config", str(cfg_file), "diagnose"])
+            self.assertEqual(rc_both, 0)
+            md_both = buf_both.getvalue()
+            code_drift_lines = [ln for ln in md_both.splitlines() if ln.startswith("- Version/Code Drift: ")]
+            self.assertEqual(len(code_drift_lines), 1)
+            self.assertTrue(
+                code_drift_lines[0].endswith(" — run `agent-voice-input restart --config <path>`"),
+                code_drift_lines[0],
+            )
+            self.assertIn(
+                "- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart --config <path>`",
+                md_both,
+            )
+            self.assertNotIn("`agent-voice-input restart`", md_both)
+            self.assertNotIn(str(cfg_file), md_both)
+
+            # 2. Explicit --config + unresponsive daemon -> Daemon Warning uses `restart --config <path>`
+            unresponsive_status = {
+                "ok": False,
+                "pid": 7777,
+                "state": "unresponsive",
+                "error": "control socket timed out",
+            }
+            buf_unresp = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=unresponsive_status),
+                redirect_stdout(buf_unresp),
+            ):
+                rc_unresp = cli_mod.main(["--config", str(cfg_file), "diagnose"])
+            self.assertEqual(rc_unresp, 0)
+            md_unresp = buf_unresp.getvalue()
+            self.assertIn("- Daemon: `UNRESPONSIVE`", md_unresp)
+            self.assertIn(
+                "- Daemon Warning: `control socket timed out` (try `agent-voice-input restart --config <path>`)",
+                md_unresp,
+            )
+            self.assertNotIn("`agent-voice-input restart`", md_unresp)
+            self.assertNotIn(str(cfg_file), md_unresp)
+
+            # 3. Default config preserves plain `agent-voice-input restart` for code drift, config drift, and daemon warning
+            online_def_both = {
+                **online_both_drift,
+                "config_sig": orig_def_sig,
+                "config_path": orig_def_path,
+            }
+            buf_def_both = io.StringIO()
+            buf_def_unresp = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True):
+                with (
+                    mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=online_def_both),
+                    redirect_stdout(buf_def_both),
+                ):
+                    rc_def_both = cli_mod.main(["diagnose"])
+                with (
+                    mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=unresponsive_status),
+                    redirect_stdout(buf_def_unresp),
+                ):
+                    rc_def_unresp = cli_mod.main(["diagnose"])
+            self.assertEqual(rc_def_both, 0)
+            self.assertEqual(rc_def_unresp, 0)
+            md_def_both = buf_def_both.getvalue()
+            def_code_drift_lines = [ln for ln in md_def_both.splitlines() if ln.startswith("- Version/Code Drift: ")]
+            self.assertEqual(len(def_code_drift_lines), 1)
+            self.assertTrue(
+                def_code_drift_lines[0].endswith(" — run `agent-voice-input restart`"),
+                def_code_drift_lines[0],
+            )
+            self.assertIn(
+                "- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart`",
+                md_def_both,
+            )
+            self.assertNotIn("--config <path>", md_def_both)
+            md_def_unresp = buf_def_unresp.getvalue()
+            self.assertIn(
+                "- Daemon Warning: `control socket timed out` (try `agent-voice-input restart`)",
+                md_def_unresp,
+            )
+            self.assertNotIn("--config <path>", md_def_unresp)
+
 
 if __name__ == "__main__":
     unittest.main()

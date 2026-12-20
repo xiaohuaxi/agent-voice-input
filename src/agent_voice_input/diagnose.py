@@ -1032,24 +1032,27 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
         "",
         f"- Daemon: `{status_label}` (state=`{d_info['state']}`, pid=`{d_info['pid'] or '-'}`, pending=`{d_info['pending_count']}`, shim_ok=`{d_info['shim_ok']}`)",
     ]
+    raw_cfg_rsn = str(d_info.get("config_drift_reason") or "").strip()
+    cfg_rsn = (
+        raw_cfg_rsn
+        if raw_cfg_rsn in _VALID_CONFIG_DRIFT_REASONS
+        else _CONFIG_DRIFT_REASON_CHANGED
+    )
+    restart_cmd = (
+        "agent-voice-input restart --config <path>"
+        if (
+            d_info.get("config_explicit") is True
+            or (bool(d_info.get("config_drift")) and cfg_rsn == _CONFIG_DRIFT_REASON_DIFFERS)
+        )
+        else "agent-voice-input restart"
+    )
     if d_info.get("error"):
-        lines.append(f"- Daemon Warning: `{d_info['error']}` (try `agent-voice-input restart`)")
+        lines.append(f"- Daemon Warning: `{d_info['error']}` (try `{restart_cmd}`)")
     if d_info.get("code_drift"):
         lines.append(
-            f"- Version/Code Drift: `{d_info.get('drift_reason') or 'mismatch'}` — run `agent-voice-input restart`"
+            f"- Version/Code Drift: `{d_info.get('drift_reason') or 'mismatch'}` — run `{restart_cmd}`"
         )
     if d_info.get("config_drift"):
-        raw_cfg_rsn = str(d_info.get("config_drift_reason") or "").strip()
-        cfg_rsn = (
-            raw_cfg_rsn
-            if raw_cfg_rsn in _VALID_CONFIG_DRIFT_REASONS
-            else _CONFIG_DRIFT_REASON_CHANGED
-        )
-        restart_cmd = (
-            "agent-voice-input restart --config <path>"
-            if (d_info.get("config_explicit") is True or cfg_rsn == _CONFIG_DRIFT_REASON_DIFFERS)
-            else "agent-voice-input restart"
-        )
         lines.append(f"- Config Drift: `{cfg_rsn}` — run `{restart_cmd}`")
     pipeline_summary = str((payload.get("pipeline") or {}).get("summary") or "").strip()
     if pipeline_summary:
