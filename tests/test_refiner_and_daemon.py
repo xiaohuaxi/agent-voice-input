@@ -14991,6 +14991,91 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         self.assertEqual(lin_copied, ["hello linux"])
         self.assertEqual(lin_beeps, [])
 
+    def test_state_transition_to_idle_publishes_last_result_and_main_hud_first(self) -> None:
+        observed_idle: list[tuple[int, dict[str, Any] | None, bool, str]] = []
+
+        class _StateSpyDaemon(VoiceInputDaemon):
+            def __setattr__(self, name: str, value: Any) -> None:
+                prev = self.__dict__.get("state") if name == "state" else None
+                super().__setattr__(name, value)
+                if name == "state" and value == "idle" and prev not in (None, "idle"):
+                    lr = self.__dict__.get("last_result")
+                    hud = self.__dict__.get("_last_main_hud")
+                    observed_idle.append(
+                        (
+                            int(self.__dict__.get("seq_id") or 0),
+                            dict(lr) if isinstance(lr, dict) else None,
+                            bool(getattr(hud, "visible", False)),
+                            str(getattr(hud, "state", "")),
+                        )
+                    )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            rt = tmp / "rt"
+            rt.mkdir(mode=0o700)
+            cfg = Config()
+            cfg.refiner.provider = "off"
+            cfg.audio.min_duration_ms = 50
+            cfg.audio.min_voiced_ms = 20
+            cfg.audio.min_rms = 0.001
+            cfg.hotkey.debounce_ms = 0
+            plat = _FakePlatform(paste_outcome=PasteOutcome(True, True, "ok", "WindowsTerminal"))
+            asr = _FakeAsr("测试状态发布顺序")
+            tracker = SessionTracker(home_dir=home, runtime_dir=rt, proc_root=tmp / "empty_proc", env={})
+            daemon = _StateSpyDaemon(
+                cfg,
+                env={},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=asr,
+                refiner=create_refiner(cfg),
+                tracker=tracker,
+                paste_settle_sec=0.0,
+            )
+            try:
+                # Turn 1: pasted
+                daemon.handle_trigger("toggle", plat.fg)
+                daemon._last_trigger_ts = -1e9
+                daemon.handle_trigger("toggle")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and daemon.state != "idle":
+                    time.sleep(0.005)
+                self.assertEqual(daemon.state, "idle")
+
+                # Turn 2: copied (verifies last_result is already updated rather than stale turn 1)
+                plat.paste_outcome = PasteOutcome(False, True, "focus_changed", "OtherApp")
+                daemon._last_trigger_ts = -1e9
+                daemon.handle_trigger("toggle", plat.fg)
+                daemon._last_trigger_ts = -1e9
+                daemon.handle_trigger("toggle")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and daemon.state != "idle":
+                    time.sleep(0.005)
+                self.assertEqual(daemon.state, "idle")
+            finally:
+                daemon.close()
+
+        self.assertEqual(len(observed_idle), 2, observed_idle)
+        seq1, lr1, vis1, hst1 = observed_idle[0]
+        self.assertEqual(seq1, 1)
+        self.assertIsNotNone(lr1)
+        assert lr1 is not None
+        self.assertEqual(lr1.get("seq_id"), 1)
+        self.assertEqual(lr1.get("delivery_status"), "pasted")
+        self.assertFalse(vis1)
+        self.assertEqual(hst1, "")
+
+        seq2, lr2, vis2, hst2 = observed_idle[1]
+        self.assertEqual(seq2, 2)
+        self.assertIsNotNone(lr2)
+        assert lr2 is not None
+        self.assertEqual(lr2.get("seq_id"), 2)
+        self.assertEqual(lr2.get("delivery_status"), "copied")
+        self.assertFalse(vis2)
+        self.assertEqual(hst2, "")
+
 
 if __name__ == "__main__":
     unittest.main()

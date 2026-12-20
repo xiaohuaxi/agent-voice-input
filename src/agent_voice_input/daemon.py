@@ -1815,7 +1815,6 @@ class VoiceInputDaemon:
         with self._hud_lock:
             calls: list[HudCall] = []
             with self._lock:
-                cur_state = self._recompute_state_locked()
                 if not self._stop_evt.is_set():
                     rec_active = self._recording_active or self._stopping_capture
                     if not (skip_if_capture_busy and rec_active):
@@ -1843,6 +1842,7 @@ class VoiceInputDaemon:
                             event_duration_ms=event_duration_ms,
                             event_silent=event_silent,
                         )
+                cur_state = self._recompute_state_locked()
             self._emit_hud_calls_unlocked(calls)
         return cur_state
 
@@ -2197,13 +2197,13 @@ class VoiceInputDaemon:
                 self._capture_phase = "idle"
                 self._stopping_capture = False
                 self._stopping_silent_hud = False
-                self._recompute_state_locked()
                 if not self._recording_active and self._rec_seq_id == cur_seq:
                     self._recorder_lost_seq = cur_seq
                     self._recorder_lost_start_ts = lost_start_ts
                     self._recorder_lost_ts = lost_ts
                     self._recorder_lost_stop_absorbed = False
                 lost_snap = self._record_result_locked(lr_lost)
+                self._recompute_state_locked()
             self._append_diag(lost_snap)
             if not eff_silent:
                 self._sync_hud(
@@ -2340,7 +2340,6 @@ class VoiceInputDaemon:
                 self._capture_phase = "idle"
                 self._stopping_capture = False
                 self._stopping_silent_hud = False
-            err_state = self._recompute_state_locked()
             lr: dict[str, Any] = {
                 "seq_id": cur_seq,
                 "ok": False,
@@ -2350,6 +2349,7 @@ class VoiceInputDaemon:
             if err_reason:
                 lr["skipped_reason"] = err_reason
             lr_snap = self._record_result_locked(lr)
+            err_state = self._recompute_state_locked()
         self._append_diag(lr_snap)
         if still_cur:
             self._dismiss_initial_silence_toast(cur_seq)
@@ -4475,9 +4475,7 @@ class VoiceInputDaemon:
                 if task in self._pipeline_tasks:
                     self._pipeline_tasks.remove(task)
                 rec_active = self._recording_active or self._stopping_capture
-                self._recompute_state_locked()
                 self._record_result_locked(summary)
-                self._commit_cv.notify_all()
                 if not self._stop_evt.is_set():
                     desired = self._derive_main_hud_locked()
                     hud_calls, self._last_main_hud = plan_main_hud_transition(
@@ -4494,6 +4492,9 @@ class VoiceInputDaemon:
                             self._last_visible_result_seq, int(task.seq_id)
                         )
                     play_beep = "" if (task.silent_hud or rec_active) else beep_k
+                # Publish last_result and _last_main_hud before flipping self.state to idle.
+                self._recompute_state_locked()
+                self._commit_cv.notify_all()
             if emit_inline_toast and apply_res is not None:
                 hud_calls = [
                     *hud_calls,
