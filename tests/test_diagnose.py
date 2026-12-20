@@ -1569,5 +1569,526 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
                 self.assertNotIn(leaked, off_json_text)
 
 
+class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
+    def test_status_failed_audio_count_online_offline_and_safety(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.audio_proc import FAILED_AUDIO_MAX_AGE_SEC, save_failed_audio
+
+        with tempfile.TemporaryDirectory(prefix="avi-status-failed-") as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "AGENT_VOICE_INPUT_CONFIG": "",
+            }
+
+            # 1. No failed/ dir -> count 0, no Failed line, and failed/ must NOT be created
+            for online, expected_rc in ((False, 1), (True, 0)):
+                fake_resp = (
+                    {"ok": True, "pid": 1234, "state": "idle", "version": "0.27.6", "pending_count": 0}
+                    if online
+                    else {"ok": False, "state": "stopped"}
+                )
+                buf_j = io.StringIO()
+                buf_h = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch("agent_voice_input.control_ipc.probe_daemon_status", side_effect=lambda *a, **k: dict(fake_resp)),
+                ):
+                    with redirect_stdout(buf_j):
+                        rc_j = cli_mod.main(["status", "--json"])
+                    with redirect_stdout(buf_h):
+                        rc_h = cli_mod.main(["status"])
+                self.assertEqual(rc_j, expected_rc)
+                self.assertEqual(rc_h, expected_rc)
+                self.assertEqual(json.loads(buf_j.getvalue())["failed_audio_count"], 0)
+                self.assertNotIn("Failed", buf_h.getvalue())
+            self.assertFalse((rt / "failed").exists())
+
+            # 2. Stage 2 valid WAVs + 1 expired WAV + 1 empty + 1 hidden -> count must be 2
+            wav = _voiced_wav(400)
+            p1 = save_failed_audio(wav, rt, label="first")
+            p2 = save_failed_audio(wav, rt, label="second")
+            self.assertIsNotNone(p1)
+            self.assertIsNotNone(p2)
+            fdir = rt / "failed"
+            expired = fdir / "20200101_000000_expired.wav"
+            expired.write_bytes(wav)
+            old_ts = time.time() - FAILED_AUDIO_MAX_AGE_SEC - 120.0
+            os.utime(expired, (old_ts, old_ts))
+            (fdir / "empty.wav").write_bytes(b"")
+            (fdir / ".hidden.wav").write_bytes(wav)
+
+            for online, expected_rc in ((True, 0), (False, 1)):
+                fake_resp = (
+                    {"ok": True, "pid": 2345, "state": "idle", "version": "0.27.6", "pending_count": 0}
+                    if online
+                    else {"ok": False, "state": "stopped"}
+                )
+                buf_j = io.StringIO()
+                buf_h = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch("agent_voice_input.control_ipc.probe_daemon_status", side_effect=lambda *a, **k: dict(fake_resp)),
+                ):
+                    with redirect_stdout(buf_j):
+                        rc_j = cli_mod.main(["status", "--json"])
+                    with redirect_stdout(buf_h):
+                        rc_h = cli_mod.main(["status"])
+                self.assertEqual(rc_j, expected_rc)
+                self.assertEqual(rc_h, expected_rc)
+                self.assertEqual(json.loads(buf_j.getvalue())["failed_audio_count"], 2)
+                human = buf_h.getvalue()
+                self.assertIn("Failed    2 recoverable recording(s) (run 'agent-voice-input retry -l')", human)
+                self.assertNotIn(p1.name, human)  # type: ignore[union-attr]
+                self.assertNotIn(str(fdir), human)
+
+            # 3. Symlinked failed/ directory degrades safely to 0 on POSIX
+            if os.name != "nt":
+                rt_sym = root / "rt_sym"
+                rt_sym.mkdir(mode=0o700)
+                os.symlink(str(fdir), str(rt_sym / "failed"))
+                env_sym = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_sym)}
+                buf_sym = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env_sym, clear=True),
+                    mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                    redirect_stdout(buf_sym),
+                ):
+                    cli_mod.main(["status", "--json"])
+                self.assertEqual(json.loads(buf_sym.getvalue())["failed_audio_count"], 0)
+
+    def test_status_history_human_shows_all_requested_records_without_5_cap(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.control_ipc import append_diag_record
+
+        with tempfile.TemporaryDirectory(prefix="avi-status-hist12-") as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "AGENT_VOICE_INPUT_CONFIG": "",
+            }
+            recs_12 = [
+                {
+                    "id": f"u-hist-{i}",
+                    "ts": 1700009000.0 + i,
+                    "seq_id": i,
+                    "ok": True,
+                    "delivery_status": "pasted",
+                    "total_ms": 100 + i,
+                }
+                for i in range(1, 13)
+            ]
+            for r in recs_12:
+                append_diag_record(rt, r)
+
+            def _fake_online_probe(_rt, *, timeout_sec=8.0, history=None):
+                del timeout_sec
+                out = {"ok": True, "pid": 5678, "state": "idle", "version": "0.27.6", "pending_count": 0}
+                if history is not None:
+                    out["recent_results"] = recs_12[-history:] if history > 0 else []
+                    out["last_result"] = recs_12[-1]
+                return out
+
+            for mode, probe_fn, exp_rc in (
+                ("online", _fake_online_probe, 0),
+                ("offline", lambda *_a, **_kw: {"ok": False, "state": "stopped"}, 1),
+            ):
+                with self.subTest(mode=mode), mock.patch.dict(os.environ, env, clear=True), mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status", side_effect=probe_fn
+                ):
+                    # --history 20 -> all 12 records rendered including earliest #1
+                    buf_20 = io.StringIO()
+                    with redirect_stdout(buf_20):
+                        rc_20 = cli_mod.main(["status", "--history", "20"])
+                    self.assertEqual(rc_20, exp_rc)
+                    out_20 = buf_20.getvalue()
+                    self.assertIn("History   12 record(s) (latest 12):", out_20)
+                    for i in range(1, 13):
+                        self.assertIn(f"#{i} ok pasted {100 + i}ms", out_20)
+
+                    # --history (default const=10) -> records #3..#12
+                    buf_def = io.StringIO()
+                    with redirect_stdout(buf_def):
+                        cli_mod.main(["status", "--history"])
+                    out_def = buf_def.getvalue()
+                    self.assertIn("History   10 record(s) (latest 10):", out_def)
+                    self.assertNotIn("#1 ok pasted", out_def)
+                    self.assertNotIn("#2 ok pasted", out_def)
+                    self.assertIn("#3 ok pasted 103ms", out_def)
+                    self.assertIn("#12 ok pasted 112ms", out_def)
+
+                    # --history 7 -> records #6..#12
+                    buf_7 = io.StringIO()
+                    with redirect_stdout(buf_7):
+                        cli_mod.main(["status", "--history", "7"])
+                    out_7 = buf_7.getvalue()
+                    self.assertIn("History   7 record(s) (latest 7):", out_7)
+                    self.assertIn("#6 ok pasted 106ms", out_7)
+                    self.assertNotIn("#5 ok pasted", out_7)
+
+                    # --history 0 -> empty history notice
+                    buf_0 = io.StringIO()
+                    with redirect_stdout(buf_0):
+                        cli_mod.main(["status", "--history", "0"])
+                    self.assertIn("0 recent records", buf_0.getvalue())
+
+                    # without --history -> no History section and no recent_results in JSON
+                    buf_plain_h = io.StringIO()
+                    with redirect_stdout(buf_plain_h):
+                        cli_mod.main(["status"])
+                    self.assertNotIn("History", buf_plain_h.getvalue())
+                    buf_plain_j = io.StringIO()
+                    with redirect_stdout(buf_plain_j):
+                        cli_mod.main(["status", "--json"])
+                    self.assertNotIn("recent_results", json.loads(buf_plain_j.getvalue()))
+
+    def test_diagnose_config_drift_online_offline_legacy_and_error_semantics(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.config import compute_config_signature, resolve_config_source_path
+        from agent_voice_input.diagnose import (
+            collect_live_diagnostics,
+            format_live_diagnostics_markdown,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="avi-diag-cfgdrift-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            cfg_file = root / "custom.toml"
+            cfg_file.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            orig_sig = compute_config_signature(str(cfg_file), env)
+            orig_path = resolve_config_source_path(str(cfg_file), env)
+
+            # Mutate config file content -> same source path, different signature
+            cfg_file.write_text('[refiner]\nprovider = "off"\n[audio]\ntail_drain_sec = 0.25\n', encoding="utf-8")
+            new_sig = compute_config_signature(str(cfg_file), env)
+            self.assertNotEqual(orig_sig, new_sig)
+
+            online_base = {
+                "ok": True,
+                "pid": 7777,
+                "state": "idle",
+                "version": "0.27.6",
+                "pending_count": 0,
+                "shim_ok": True,
+                "config_sig": orig_sig,
+                "config_path": orig_path,
+                "recent_results": [],
+            }
+
+            # 1. Online + changed config.toml -> config_drift=True + Config Drift markdown line
+            buf_j = io.StringIO()
+            buf_m = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("agent_voice_input.diagnose.probe_daemon_status", side_effect=lambda *a, **k: dict(online_base)),
+            ):
+                with redirect_stdout(buf_j):
+                    rc_j = cli_mod.main(["--config", str(cfg_file), "diagnose", "--json"])
+                with redirect_stdout(buf_m):
+                    rc_m = cli_mod.main(["--config", str(cfg_file), "diagnose"])
+            self.assertEqual(rc_j, 0)
+            self.assertEqual(rc_m, 0)
+            data_drift = json.loads(buf_j.getvalue())
+            self.assertIs(data_drift["daemon"]["config_drift"], True)
+            self.assertEqual(
+                data_drift["daemon"]["config_drift_reason"],
+                "config.toml/.env changed since daemon start",
+            )
+            md_drift = buf_m.getvalue()
+            self.assertIn("- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart`", md_drift)
+
+            # 2. Online + different config source path -> config source differs + --config <path> hint without leaking path
+            other_cfg = root / "other_secret_dir" / "other.toml"
+            other_cfg.parent.mkdir(mode=0o700)
+            other_cfg.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            online_diff_src = {**online_base, "config_path": str(other_cfg)}
+            buf_src_m = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=online_diff_src),
+                redirect_stdout(buf_src_m),
+            ):
+                cli_mod.main(["--config", str(cfg_file), "diagnose"])
+            md_src = buf_src_m.getvalue()
+            self.assertIn("- Config Drift: `config source differs from running daemon` — run `agent-voice-input restart --config <path>`", md_src)
+            self.assertNotIn("other_secret_dir", md_src)
+            self.assertNotIn(str(cfg_file), md_src)
+
+            # 3. Online + matching signature -> config_drift=False
+            online_clean = {**online_base, "config_sig": new_sig}
+            with mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=online_clean):
+                p_clean = collect_live_diagnostics(Config(config_path=str(cfg_file)), env, runtime_dir=rt)
+            self.assertIs(p_clean["daemon"]["config_drift"], False)
+            self.assertEqual(p_clean["daemon"]["config_drift_reason"], "")
+            self.assertNotIn("Config Drift", format_live_diagnostics_markdown(p_clean))
+
+            # 4. Online legacy daemon missing config_sig -> config_drift=False
+            online_legacy = {k: v for k, v in online_base.items() if k not in ("config_sig", "config_path")}
+            with mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=online_legacy):
+                p_leg = collect_live_diagnostics(Config(config_path=str(cfg_file)), env, runtime_dir=rt)
+            self.assertIs(p_leg["daemon"]["config_drift"], False)
+            self.assertEqual(p_leg["daemon"]["config_drift_reason"], "")
+
+            # 5. Offline / unresponsive with stale status.json -> config_drift=False (never guesses from snapshot)
+            (rt / "status.json").write_text(
+                json.dumps({"pid": 9999, "config_sig": "stale-sig", "config_path": "/stale"}),
+                encoding="utf-8",
+            )
+            for off_resp in ({"ok": False, "state": "stopped"}, {"ok": False, "state": "unresponsive", "pid": 9999}):
+                with mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=off_resp):
+                    p_off = collect_live_diagnostics(Config(config_path=str(cfg_file)), env, runtime_dir=rt)
+                self.assertIs(p_off["daemon"]["config_drift"], False)
+                self.assertEqual(p_off["daemon"]["config_drift_reason"], "")
+
+            # 6. Backward compatibility: hand-crafted legacy payload without config_drift keys renders cleanly
+            legacy_md = format_live_diagnostics_markdown(
+                {
+                    "version": "0.27.6",
+                    "diag_elapsed_ms": 1,
+                    "requested_last": 10,
+                    "daemon": {
+                        "online": True,
+                        "state": "idle",
+                        "pid": 1,
+                        "pending_count": 0,
+                        "shim_ok": True,
+                        "asr_provider": "dashscope",
+                        "asr_model": "m",
+                        "refiner_provider": "off",
+                        "refiner_model": "",
+                        "refiner_effort": "",
+                    },
+                    "pipeline": {},
+                    "summary": {"total": 0, "ok_count": 0, "failed_or_skipped": 0, "fallback_count": 0},
+                    "session_match": {"matched": False},
+                    "storage": {"diag_kb": 0.0, "failed_audio_count": 0, "newest_failed_at": ""},
+                    "recent_results": [],
+                    "daemon_log_tail": "",
+                }
+            )
+            self.assertIn("ONLINE", legacy_md)
+            self.assertNotIn("Config Drift", legacy_md)
+
+            # 7. Broken config still exits with ConfigError (code 2), unchanged from existing diagnose behavior
+            bad_cfg = root / "broken.toml"
+            bad_cfg.write_text("not valid toml = = =", encoding="utf-8")
+            err_buf = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(err_buf):
+                rc_bad = cli_mod.main(["--config", str(bad_cfg), "diagnose"])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("config error:", err_buf.getvalue())
+
+    def test_diagnose_hours_window_validation_filtering_ipc_cap_truncation_and_compat_script(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        import datetime
+        import importlib.util
+        import io
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.control_ipc import append_diag_record
+        from agent_voice_input.diagnose import (
+            DIAG_HOURS_ONLINE_IPC_LIMIT,
+            DIAG_HOURS_SCAN_LIMIT,
+            collect_live_diagnostics,
+            format_live_diagnostics_markdown,
+            parse_diag_hours,
+        )
+
+        # 1. Validation: reject <= 0, NaN, inf, -inf, overflow, bool, non-numeric
+        for bad in (0, -0.5, float("nan"), float("inf"), float("-inf"), 1e308, 100000.0, True, "abc"):
+            with self.subTest(bad_hours=bad):
+                with self.assertRaises(ValueError):
+                    parse_diag_hours(bad)
+        for bad_cli in ("0", "-1", "nan", "inf", "-inf", "1e309", "notanumber"):
+            with self.subTest(bad_cli_hours=bad_cli):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+                    cli_mod.main(["diagnose", "--hours", bad_cli])
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertIn("--hours", err_buf.getvalue())
+
+        with tempfile.TemporaryDirectory(prefix="avi-diag-hours-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            cfg_file = root / "cfg.toml"
+            cfg_file.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            now = time.time()
+            iso_in_z = datetime.datetime.fromtimestamp(now - 1800.0, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            iso_in_local = datetime.datetime.fromtimestamp(now - 900.0).strftime("%Y-%m-%dT%H:%M:%S")
+
+            # Deliberately non-monotonic order + invalid/missing/future timestamps
+            rows = [
+                {"id": "r-recent-1", "seq_id": 1, "ts": now - 600.0, "ok": True, "mode": "general", "total_ms": 200},
+                {"id": "r-old-mid", "seq_id": 2, "ts": now - 7200.0, "ok": True, "mode": "general", "total_ms": 210},
+                {"id": "r-recent-z", "seq_id": 3, "ts": iso_in_z, "ok": True, "mode": "general", "total_ms": 220},
+                {"id": "r-bad-ts", "seq_id": 4, "ts": "not-a-timestamp", "ok": True, "mode": "general", "total_ms": 230},
+                {"id": "r-no-ts", "seq_id": 5, "ok": True, "mode": "general", "total_ms": 240},
+                {"id": "r-future", "seq_id": 6, "ts": now + 600.0, "ok": True, "mode": "general", "total_ms": 250},
+                {"id": "r-recent-local", "seq_id": 7, "ts": iso_in_local, "ok": True, "mode": "general", "total_ms": 260},
+                {"id": "r-recent-last", "seq_id": 8, "ts": now - 120.0, "ok": True, "mode": "general", "total_ms": 270},
+            ]
+            for r in rows:
+                append_diag_record(rt, r)
+
+            # 2. Default (no --hours, no --last) preserves requested_last=10 and omits requested_hours
+            p_def = collect_live_diagnostics(Config(), env, runtime_dir=rt)
+            self.assertEqual(p_def["requested_last"], 10)
+            self.assertNotIn("requested_hours", p_def)
+            self.assertEqual(len(p_def["recent_results"]), 8)
+
+            # 3. --hours 1 (no --last) -> default cap 100, non-monotonic preserved, old/invalid/future excluded
+            p_1h = collect_live_diagnostics(Config(), env, runtime_dir=rt, hours=1.0)
+            self.assertEqual(p_1h["requested_last"], 100)
+            self.assertEqual(p_1h["requested_hours"], 1.0)
+            self.assertEqual(p_1h["window_scan_limit"], DIAG_HOURS_SCAN_LIMIT)
+            self.assertIs(p_1h["window_scan_truncated"], False)
+            self.assertEqual([r["seq_id"] for r in p_1h["recent_results"]], [1, 3, 7, 8])
+            self.assertEqual(p_1h["summary"]["total"], 4)
+
+            # 4. --hours 1 --last 2 -> filter by time first, then take last 2
+            p_1h_l2 = collect_live_diagnostics(Config(), env, runtime_dir=rt, hours=1.0, last=2)
+            self.assertEqual(p_1h_l2["requested_last"], 2)
+            self.assertEqual([r["seq_id"] for r in p_1h_l2["recent_results"]], [7, 8])
+
+            # 5. Empty window -> specific window empty message (not legacy "recorded yet")
+            p_empty = collect_live_diagnostics(Config(), env, runtime_dir=rt, hours=0.01)
+            self.assertEqual(p_empty["recent_results"], [])
+            self.assertEqual(p_empty["summary"]["total"], 0)
+            md_empty = format_live_diagnostics_markdown(p_empty)
+            self.assertIn("No utterance diagnostics recorded in the last `0.01h`", md_empty)
+            self.assertNotIn("telemetry", md_empty.lower())
+
+            # 6. Online --hours keeps IPC history capped at 20 while merging local 500 + live memory records
+            seen_ipc_histories: list[int | None] = []
+            live_mem_only = {
+                "id": "r-mem-only",
+                "seq_id": 9,
+                "ts": now - 30.0,
+                "ok": True,
+                "mode": "general",
+                "total_ms": 280,
+            }
+            live_dup = dict(rows[-1])
+
+            def _fake_probe_online(_rt, *, timeout_sec=1.5, history=None):
+                del timeout_sec
+                seen_ipc_histories.append(history)
+                return {
+                    "ok": True,
+                    "pid": 8888,
+                    "state": "idle",
+                    "version": "0.27.6",
+                    "pending_count": 0,
+                    "shim_ok": True,
+                    "recent_results": [live_dup, live_mem_only],
+                }
+
+            with mock.patch("agent_voice_input.diagnose.probe_daemon_status", side_effect=_fake_probe_online):
+                p_online = collect_live_diagnostics(Config(), env, runtime_dir=rt, hours=1.0)
+            self.assertEqual(seen_ipc_histories, [DIAG_HOURS_ONLINE_IPC_LIMIT])
+            self.assertLessEqual(seen_ipc_histories[0], 20)  # type: ignore[arg-type]
+            self.assertEqual([r["seq_id"] for r in p_online["recent_results"]], [1, 3, 7, 8, 9])
+
+            # 7. parse_diag_ts platform OverflowError/OSError on extreme timestamp is skipped safely
+            with mock.patch(
+                "agent_voice_input.diagnose.parse_diag_ts",
+                side_effect=lambda v: (_ for _ in ()).throw(OverflowError("extreme")) if v == "extreme" else now - 60.0,
+            ):
+                from agent_voice_input.diagnose import _filter_records_by_hours
+
+                kept = _filter_records_by_hours(
+                    [{"seq_id": 1, "ts": "extreme"}, {"seq_id": 2, "ts": "ok"}],
+                    hours=1.0,
+                    now_ts=now,
+                )
+            self.assertEqual([r["seq_id"] for r in kept], [2])
+
+            # 8. 500-record scan limit sets window_scan_truncated=True in JSON & Markdown note
+            rt_big = root / "rt_big"
+            rt_big.mkdir(mode=0o700)
+            lines_505 = [
+                json.dumps(
+                    {
+                        "id": f"big-{i}",
+                        "seq_id": i,
+                        "ts": now - 600.0 + (i * 0.5),
+                        "ok": True,
+                        "mode": "general",
+                        "total_ms": 150,
+                    }
+                )
+                for i in range(1, 506)
+            ]
+            (rt_big / DIAG_FILENAME).write_text("\n".join(lines_505) + "\n", encoding="utf-8")
+            p_trunc = collect_live_diagnostics(Config(), env, runtime_dir=rt_big, hours=2.0)
+            self.assertIs(p_trunc["window_scan_truncated"], True)
+            self.assertEqual(len(p_trunc["recent_results"]), 100)
+            self.assertEqual(p_trunc["recent_results"][0]["seq_id"], 406)
+            self.assertEqual(p_trunc["recent_results"][-1]["seq_id"], 505)
+            md_trunc = format_live_diagnostics_markdown(p_trunc)
+            self.assertIn("bounded limit of `500`", md_trunc)
+            self.assertIn("window=`2h`", md_trunc)
+            self.assertNotIn("telemetry", md_trunc.lower())
+            self.assertNotIn("遥测", md_trunc)
+
+            # 9. CLI `diagnose --hours 1 --last 2 --json` + compat wrapper diagnose_live.py
+            buf_cli = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(buf_cli):
+                rc_cli = cli_mod.main(["--config", str(cfg_file), "diagnose", "--hours", "1", "--last", "2", "--json"])
+            self.assertEqual(rc_cli, 0)
+            cli_data = json.loads(buf_cli.getvalue())
+            self.assertEqual(cli_data["requested_hours"], 1.0)
+            self.assertEqual([r["seq_id"] for r in cli_data["recent_results"]], [7, 8])
+
+            diag_script = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "voice-eval" / "scripts" / "diagnose_live.py"
+            if diag_script.is_file():
+                spec = importlib.util.spec_from_file_location("avi_diagnose_live_hours_test", diag_script)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                buf_script = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(buf_script):
+                    rc_scr = mod.main(["--config", str(cfg_file), "--runtime-dir", str(rt), "--hours", "1", "--last", "2", "--json"])
+                self.assertEqual(rc_scr, 0)
+                scr_data = json.loads(buf_script.getvalue())
+                self.assertEqual(scr_data["requested_hours"], 1.0)
+                self.assertEqual([r["seq_id"] for r in scr_data["recent_results"]], [7, 8])
+
+
 if __name__ == "__main__":
     unittest.main()

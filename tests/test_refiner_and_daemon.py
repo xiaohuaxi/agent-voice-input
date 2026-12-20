@@ -7280,6 +7280,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                     {
                         "ok": False,
                         "state": "stopped",
+                        "failed_audio_count": 0,
                         "archive": {
                             "save_transcripts": False,
                             "save_audio": False,

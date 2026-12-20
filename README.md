@@ -170,7 +170,7 @@ agent-voice-input hotkey setup|status|remove                         # Linux GNO
 agent-voice-input start | restart [--force] | stop                   # Manage background daemon
 agent-voice-input status [--history N] [--json]                      # Health, pipeline & hotwords
 agent-voice-input doctor [--ping [--no-infer]] [--remote] [--json]   # Check audio, shim, keys & probe
-agent-voice-input diagnose [--last N] [--json]                       # Latency p50, cache & log tail
+agent-voice-input diagnose [--last N] [--hours H] [--json]           # Latency p50, cache & log tail
 agent-voice-input retry --list                                       # Stashed clips (default copies to clipboard; --paste / retry 1 --dry-run)
 agent-voice-input hotwords list|check|add|remove|path                # Manage personal.txt glossary
 agent-voice-input once --duration 4 --dry-run                        # Test pipeline without pasting

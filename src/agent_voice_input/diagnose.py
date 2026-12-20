@@ -8,6 +8,7 @@ redacted ``daemon.log`` tail, and optional legacy ``codex-home/logs_2.sqlite`` c
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import argparse
 import contextlib
 import hashlib
 import json
@@ -27,14 +28,17 @@ from .audio_proc import list_failed_audios
 from .cancel import deadline_after
 from .config import (
     Config,
+    compute_config_signature,
     get_runtime_dir,
     redact_secrets,
+    resolve_config_source_path,
     resolve_credentials,
 )
 from .control_ipc import (
     DIAG_FILENAME,
     _LEGACY_DIAG_FILENAME,
     describe_daemon_drift,
+    merge_recent_results,
     parse_diag_ts,
     probe_daemon_status,
     read_diag_history,
@@ -87,6 +91,57 @@ _VALID_INLINE_HOTWORDS_KIND_ENUMS: frozenset[str] = frozenset(
 _DELIVER_STALL_MS: int = 600
 _SLOW_LOCK_WAIT_MS: int = 500
 _SLOW_QUEUE_WAIT_MS: int = 500
+DIAG_DEFAULT_LAST: int = 10
+DIAG_HOURS_DEFAULT_LAST: int = 100
+DIAG_MAX_LAST: int = 100
+DIAG_HOURS_SCAN_LIMIT: int = 500
+DIAG_HOURS_ONLINE_IPC_LIMIT: int = 20
+_MAX_DIAG_HOURS: float = 87600.0
+
+
+def parse_diag_hours(raw: Any) -> float:
+    """Validate and return a positive finite ``--hours`` lookback window."""
+    if isinstance(raw, bool):
+        raise ValueError("--hours must be a positive finite number (> 0)")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid --hours value: {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError("--hours must be a positive finite number (> 0)")
+    sec = val * 3600.0
+    if not math.isfinite(sec) or val > _MAX_DIAG_HOURS:
+        raise ValueError(f"--hours value out of range (max {_MAX_DIAG_HOURS:g})")
+    return val
+
+
+def argparse_positive_hours(raw: str) -> float:
+    """Argparse ``type=`` validator for ``diagnose --hours``."""
+    try:
+        return parse_diag_hours(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _filter_records_by_hours(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    hours: float,
+    now_ts: float,
+) -> list[dict[str, Any]]:
+    """Filter records whose timestamp falls inside ``[now_ts - hours * 3600, now_ts]``."""
+    cutoff_ts = now_ts - hours * 3600.0
+    matched: list[dict[str, Any]] = []
+    for rec in candidates:
+        try:
+            rec_ts = parse_diag_ts(rec.get("ts"))
+        except (OSError, OverflowError, ValueError):
+            rec_ts = None
+        if rec_ts is None:
+            continue
+        if cutoff_ts <= rec_ts <= now_ts:
+            matched.append(dict(rec))
+    return matched
 
 
 def _is_record_delivered_ok(rec: Mapping[str, Any]) -> bool:
@@ -702,32 +757,74 @@ def collect_live_diagnostics(
     *,
     runtime_dir: Path | None = None,
     window_title: str = "",
-    last: int = 10,
+    last: int | None = None,
+    hours: float | None = None,
+    config_arg: str | Path | None = None,
 ) -> dict[str, Any]:
     """Collect a redacted, read-only diagnostic snapshot of the local voice-input runtime."""
     t0 = time.monotonic()
+    eff_hours = parse_diag_hours(hours) if hours is not None else None
     creds = resolve_credentials(cfg, env)
     secrets = creds.all_secret_values()
     redact_fn = lambda s: redact_secrets(str(s), env, cfg=cfg, extra_secrets=secrets)
 
     rt_dir = runtime_dir if runtime_dir is not None else get_runtime_dir(env, create=False)
-    last_n = max(1, min(100, int(last)))
+    default_last = DIAG_HOURS_DEFAULT_LAST if eff_hours is not None else DIAG_DEFAULT_LAST
+    raw_last = default_last if last is None else int(last)
+    last_n = max(1, min(DIAG_MAX_LAST, raw_last))
 
     status_obj: dict[str, Any] = {}
     records: list[dict[str, Any]] = []
-    if rt_dir.is_dir():
-        status_obj = probe_daemon_status(rt_dir, timeout_sec=1.5, history=last_n)
-        raw_recs = status_obj.get("recent_results")
-        if isinstance(raw_recs, list):
-            records = [r for r in raw_recs if isinstance(r, dict)]
-    daemon_online = bool(status_obj.get("ok"))
-    daemon_state = str(status_obj.get("state") or ("idle" if daemon_online else "stopped"))
-    status_snapshot = _read_optional_status_snapshot(rt_dir) if (not daemon_online and rt_dir.is_dir()) else {}
+    window_scan_truncated = False
+    if eff_hours is not None:
+        mem_records: list[dict[str, Any]] = []
+        if rt_dir.is_dir():
+            status_obj = probe_daemon_status(
+                rt_dir, timeout_sec=1.5, history=DIAG_HOURS_ONLINE_IPC_LIMIT
+            )
+            raw_recs = status_obj.get("recent_results")
+            if isinstance(raw_recs, list):
+                mem_records = [r for r in raw_recs if isinstance(r, dict)]
+        daemon_online = bool(status_obj.get("ok"))
+        daemon_state = str(status_obj.get("state") or ("idle" if daemon_online else "stopped"))
+        status_snapshot = (
+            _read_optional_status_snapshot(rt_dir) if (not daemon_online and rt_dir.is_dir()) else {}
+        )
+        disk_records = read_diag_history(rt_dir, limit=DIAG_HOURS_SCAN_LIMIT) if rt_dir.is_dir() else []
+        window_scan_truncated = len(disk_records) >= DIAG_HOURS_SCAN_LIMIT
+        if daemon_online and mem_records:
+            candidates = merge_recent_results(
+                mem_records,
+                disk_records,
+                limit=DIAG_HOURS_SCAN_LIMIT + len(mem_records),
+            )
+        else:
+            candidates = disk_records
+        filtered = _filter_records_by_hours(candidates, hours=eff_hours, now_ts=time.time())
+        records = filtered[-last_n:]
+    else:
+        if rt_dir.is_dir():
+            status_obj = probe_daemon_status(rt_dir, timeout_sec=1.5, history=last_n)
+            raw_recs = status_obj.get("recent_results")
+            if isinstance(raw_recs, list):
+                records = [r for r in raw_recs if isinstance(r, dict)]
+        daemon_online = bool(status_obj.get("ok"))
+        daemon_state = str(status_obj.get("state") or ("idle" if daemon_online else "stopped"))
+        status_snapshot = (
+            _read_optional_status_snapshot(rt_dir) if (not daemon_online and rt_dir.is_dir()) else {}
+        )
+        if not records and rt_dir.is_dir():
+            records = read_diag_history(rt_dir, limit=last_n)
 
-    if not records and rt_dir.is_dir():
-        records = read_diag_history(rt_dir, limit=last_n)
-
-    drift = describe_daemon_drift(status_obj) if daemon_online else None
+    if daemon_online:
+        cfg_arg_for_sig = config_arg or (cfg.config_path if cfg.config_path else None)
+        drift = describe_daemon_drift(
+            status_obj,
+            current_config_sig=compute_config_signature(cfg_arg_for_sig, env),
+            current_config_path=resolve_config_source_path(cfg_arg_for_sig, env),
+        )
+    else:
+        drift = None
     if isinstance(status_obj.get("pipeline"), Mapping):
         pipeline = status_obj.get("pipeline")
     else:
@@ -824,6 +921,12 @@ def collect_live_diagnostics(
         "build_id": str(status_obj.get("build_id") or status_snapshot.get("build_id") or ""),
         "code_drift": bool(drift and drift["drifted"]),
         "drift_reason": str(drift["reason"]) if (drift and drift["drifted"]) else "",
+        "config_drift": bool(drift and drift.get("config_drift")),
+        "config_drift_reason": (
+            str(drift.get("config_drift_reason") or "")
+            if (drift and drift.get("config_drift"))
+            else ""
+        ),
         "seq_id": status_obj.get("seq_id", 0),
         "pending_count": status_obj.get("pending_count", 0),
         "shim_ok": status_obj.get("shim_ok"),
@@ -857,6 +960,10 @@ def collect_live_diagnostics(
         "recent_results": annotated_records,
         "daemon_log_tail": log_tail,
     }
+    if eff_hours is not None:
+        payload["requested_hours"] = eff_hours
+        payload["window_scan_limit"] = DIAG_HOURS_SCAN_LIMIT
+        payload["window_scan_truncated"] = window_scan_truncated
     return _redact_obj(payload, redact_fn)
 
 
@@ -900,6 +1007,16 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
         lines.append(
             f"- Version/Code Drift: `{d_info.get('drift_reason') or 'mismatch'}` — run `agent-voice-input restart`"
         )
+    if d_info.get("config_drift"):
+        cfg_rsn = str(
+            d_info.get("config_drift_reason") or "config.toml/.env changed since daemon start"
+        ).strip()
+        restart_cmd = (
+            "agent-voice-input restart --config <path>"
+            if "config source differs" in cfg_rsn
+            else "agent-voice-input restart"
+        )
+        lines.append(f"- Config Drift: `{cfg_rsn}` — run `{restart_cmd}`")
     pipeline_summary = str((payload.get("pipeline") or {}).get("summary") or "").strip()
     if pipeline_summary:
         lines.append(f"- Pipeline: {pipeline_summary}")
@@ -1055,11 +1172,32 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
         else:
             lines.append("- Legacy `codex-home/logs_2.sqlite`: present (unreadable or empty schema)")
 
+    raw_hours = payload.get("requested_hours")
+    has_window = (
+        isinstance(raw_hours, (int, float))
+        and not isinstance(raw_hours, bool)
+        and math.isfinite(raw_hours)
+        and raw_hours > 0.0
+    )
+    hours_lbl = f"{float(raw_hours):g}h" if has_window else ""
     lines.append("")
-    lines.append(f"## Recent Utterances (last `{len(annotated_records)}` of requested `{last_n}`)")
+    if has_window:
+        lines.append(
+            f"## Recent Utterances (last `{len(annotated_records)}` of requested `{last_n}`, window=`{hours_lbl}`)"
+        )
+    else:
+        lines.append(f"## Recent Utterances (last `{len(annotated_records)}` of requested `{last_n}`)")
+    if has_window and payload.get("window_scan_truncated"):
+        scan_lim = _safe_nonneg_int(payload.get("window_scan_limit")) or DIAG_HOURS_SCAN_LIMIT
+        lines.append(
+            f"_Note: time-window scan reached the bounded limit of `{scan_lim}` recent `diag.jsonl` records; older entries within `{hours_lbl}` may be omitted._"
+        )
     lines.append("")
     if not annotated_records:
-        lines.append("_No utterance diagnostics recorded yet._")
+        if has_window:
+            lines.append(f"_No utterance diagnostics recorded in the last `{hours_lbl}`._")
+        else:
+            lines.append("_No utterance diagnostics recorded yet._")
     else:
         lines.append(
             "| Seq | Time | Session | Audio(s) | Sync | ASR | Init | Refine | Deliv | Total(ms) | Ctx(ch/chr) | In / Cached (Hit%) | Rsn | Flags |"
@@ -1119,7 +1257,9 @@ def run_diagnose_command(
     *,
     runtime_dir: str = "",
     window_title: str = "",
-    last: int = 10,
+    last: int | None = None,
+    hours: float | None = None,
+    config_arg: str | Path | None = None,
     as_json: bool = False,
 ) -> int:
     """Execute read-only live diagnostics and print Markdown or JSON to stdout."""
@@ -1130,6 +1270,8 @@ def run_diagnose_command(
         runtime_dir=rt_path,
         window_title=window_title,
         last=last,
+        hours=hours,
+        config_arg=config_arg,
     )
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

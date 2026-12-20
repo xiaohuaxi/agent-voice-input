@@ -13,6 +13,7 @@ if str(_SRC_ROOT) not in sys.path:
 
 from agent_voice_input.config import load_config  # noqa: E402
 from agent_voice_input.diagnose import (  # noqa: E402
+    argparse_positive_hours,
     diagnose_record_flags as _diagnose_record_flags,
     mask_session_key as _mask_session_key,
     probe_optional_legacy_codex_sqlite as _probe_optional_legacy_codex_sqlite,
@@ -32,7 +33,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", help="Optional path to config.toml")
     ap.add_argument("--runtime-dir", default="", help="Override runtime_dir path")
     ap.add_argument("--window-title", default="", help="Optional window title hint for session matching check")
-    ap.add_argument("--last", type=int, default=10, help="Number of recent utterances to inspect (default: 10)")
+    ap.add_argument(
+        "--last",
+        type=int,
+        default=None,
+        help="Number of recent utterances to inspect (default: 10, or 100 with --hours)",
+    )
+    ap.add_argument(
+        "--hours",
+        type=argparse_positive_hours,
+        default=None,
+        help="Only include utterances from the last N hours (positive finite number; bounded to latest 500 diag records)",
+    )
     ap.add_argument("--json", action="store_true", help="Emit machine-readable redacted JSON instead of Markdown")
     args = ap.parse_args(argv)
     cfg, env = load_config(config_path=args.config or None)
@@ -42,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         runtime_dir=args.runtime_dir,
         window_title=args.window_title,
         last=args.last,
+        hours=args.hours,
+        config_arg=args.config or None,
         as_json=bool(args.json),
     )
 

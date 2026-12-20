@@ -177,7 +177,7 @@ agent-voice-input hotkey setup|status|remove                         # 管理 Li
 agent-voice-input start | restart [--force] | stop                   # 启停或重启后台守护进程
 agent-voice-input status [--history N] [--json]                      # 查看状态、管线与热词摘要
 agent-voice-input doctor [--ping [--no-infer]] [--remote] [--json]   # 检查音频、桥接、凭据与探活
-agent-voice-input diagnose [--last N] [--json]                       # 延迟 p50、缓存命中与脱敏日志
+agent-voice-input diagnose [--last N] [--hours H] [--json]           # 延迟 p50、缓存命中与脱敏日志
 agent-voice-input retry --list                                       # 暂存录音（默认写剪贴板；--paste / retry 1 --dry-run）
 agent-voice-input hotwords list|check|add|remove|path                # 管理 personal.txt 热词与别名
 agent-voice-input once --duration 4 --dry-run                        # 单次录音测试（不粘贴上屏）

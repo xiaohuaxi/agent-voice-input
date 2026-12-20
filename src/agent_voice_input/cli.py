@@ -403,8 +403,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument(
         "--last",
         type=int,
-        default=10,
-        help="Number of recent utterances to inspect (default: 10)",
+        default=None,
+        help="Number of recent utterances to inspect (default: 10, or 100 with --hours)",
+    )
+    p_diag.add_argument(
+        "--hours",
+        type=_parse_diagnose_hours,
+        default=None,
+        help="Only include utterances from the last N hours (positive finite number; bounded to latest 500 diag records)",
     )
     p_diag.add_argument(
         "--json",
@@ -730,6 +736,12 @@ def _recover_parsed_text_args(args: argparse.Namespace) -> None:
             setattr(args, attr, _recover_utf8_surrogates(val))
 
 
+def _parse_diagnose_hours(raw: str) -> float:
+    from .diagnose import argparse_positive_hours
+
+    return argparse_positive_hours(raw)
+
+
 def _nonneg_int_metric(val: Any) -> int:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
         return max(0, int(round(val)))
@@ -807,6 +819,42 @@ def _format_last_result_brief(rec: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _append_status_failed_audio(lines: list[str], resp: Mapping[str, Any]) -> None:
+    failed_cnt = _nonneg_int_metric(resp.get("failed_audio_count"))
+    if failed_cnt > 0:
+        from .cli_common import _kv_line
+
+        lines.append(
+            _kv_line(
+                "Failed",
+                f"{failed_cnt} recoverable recording(s) (run 'agent-voice-input retry -l')",
+            )
+        )
+
+
+def _append_status_history(
+    lines: list[str],
+    resp: Mapping[str, Any],
+    *,
+    show_history: bool,
+) -> None:
+    if not show_history:
+        return
+    recs = resp.get("recent_results")
+    if not isinstance(recs, list):
+        return
+    from .cli_common import _KV_LABEL_WIDTH, _kv_line
+
+    if not recs:
+        lines.append(_kv_line("History", "0 recent records"))
+        return
+    lines.append(_kv_line("History", f"{len(recs)} record(s) (latest {len(recs)}):"))
+    pad = " " * _KV_LABEL_WIDTH
+    for rec in recs:
+        if isinstance(rec, Mapping):
+            lines.append(f"{pad}{_format_last_result_brief(rec)}")
+
+
 def _format_status_human(
     resp: Mapping[str, Any],
     *,
@@ -820,7 +868,6 @@ def _format_status_human(
 ) -> list[str]:
     """Render ``status`` response as aligned human-readable rows (never emits spoken prose)."""
     from .cli_common import (
-        _KV_LABEL_WIDTH,
         _format_codex_cli_upgrade_tip,
         _format_pipeline_rows,
         _kv_line,
@@ -957,22 +1004,13 @@ def _format_status_human(
         elif cfg is not None:
             lines.append(_kv_line("Archive", format_archive_summary(cfg.archive)))
 
+        _append_status_failed_audio(lines, resp)
+
         last_res = resp.get("last_result")
         if isinstance(last_res, Mapping) and last_res:
             lines.append(_kv_line("Last", _format_last_result_brief(last_res)))
 
-        if show_history and isinstance(recs := resp.get("recent_results"), list):
-            if not recs:
-                lines.append(_kv_line("History", "0 recent records"))
-            else:
-                shown = recs[-5:]
-                lines.append(
-                    _kv_line("History", f"{len(recs)} record(s) (latest {len(shown)}):")
-                )
-                pad = " " * _KV_LABEL_WIDTH
-                for rec in shown:
-                    if isinstance(rec, Mapping):
-                        lines.append(f"{pad}{_format_last_result_brief(rec)}")
+        _append_status_history(lines, resp, show_history=show_history)
 
         if codex_tip := _format_codex_cli_upgrade_tip(pipe, cfg=cfg, env=env):
             lines.append(_kv_line("Tip", codex_tip))
@@ -1029,16 +1067,8 @@ def _format_status_human(
     elif cfg is not None:
         lines.append(_kv_line("Archive", format_archive_summary(cfg.archive)))
 
-    if show_history and isinstance(recs := resp.get("recent_results"), list):
-        if not recs:
-            lines.append(_kv_line("History", "0 recent records"))
-        else:
-            shown = recs[-5:]
-            lines.append(_kv_line("History", f"{len(recs)} record(s) (latest {len(shown)}):"))
-            pad = " " * _KV_LABEL_WIDTH
-            for rec in shown:
-                if isinstance(rec, Mapping):
-                    lines.append(f"{pad}{_format_last_result_brief(rec)}")
+    _append_status_failed_audio(lines, resp)
+    _append_status_history(lines, resp, show_history=show_history)
     return lines
 
 
@@ -1328,6 +1358,7 @@ def main(argv: list[str] | None = None) -> int:
                 env = dict(os.environ)
             return _cmd_stop(env)
         if args.subcmd == "status":
+            from .audio_proc import list_failed_audios
             from .cli_common import (
                 _format_cli_config_flag,
                 _is_macbook_laptop,
@@ -1363,6 +1394,7 @@ def main(argv: list[str] | None = None) -> int:
             raw_hist = getattr(args, "history", None)
             hist_limit = max(0, min(500, int(raw_hist))) if raw_hist is not None else None
             resp = probe_daemon_status(rt_dir_st, timeout_sec=8.0, history=hist_limit)
+            resp["failed_audio_count"] = len(list_failed_audios(rt_dir_st))
             if resp.get("ok"):
                 from .config import compute_config_signature, resolve_config_source_path
 
@@ -1625,7 +1657,9 @@ def main(argv: list[str] | None = None) -> int:
                 env,
                 runtime_dir=str(getattr(args, "runtime_dir", "") or ""),
                 window_title=str(getattr(args, "window_title", "") or ""),
-                last=int(getattr(args, "last", 10)),
+                last=getattr(args, "last", None),
+                hours=getattr(args, "hours", None),
+                config_arg=getattr(args, "config", None),
                 as_json=bool(getattr(args, "as_json", False)),
             )
         if args.subcmd == "key-test":
