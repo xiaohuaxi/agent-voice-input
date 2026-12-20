@@ -2521,15 +2521,45 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 self.assertEqual([a.action for a in cl_err], ["error", "error"])
                 self.assertIn("absolute path", cl_err[0].detail)
 
-        # 3. session-hook.ps1 starts async output reads BEFORE bounded async stdin write under shared budget
-        #    and does NOT mutate shared console [Console]::InputEncoding
+        # 3. session-hook.ps1 starts async output reads BEFORE bounded async stdin write under shared budget,
+        #    sets BOM-less UTF-8 InputEncoding for chcp 65001, and closes BaseStream directly (never StreamWriter)
         hook_text = (REPO_ROOT / "integrations" / "powershell" / "session-hook.ps1").read_text(encoding="ascii")
         self.assertTrue(hook_text.startswith(integrate_mod.WINDOWS_SESSION_HOOK_MANAGED_HEADER))
         self.assertLess(hook_text.index("ReadToEndAsync()"), hook_text.index("WriteAsync("))
         self.assertIn("Stopwatch", hook_text)
         self.assertIn("$budgetMs = 4000", hook_text)
-        self.assertNotIn("[Console]::InputEncoding", hook_text)
+        self.assertIn("try { [Console]::InputEncoding = $utf8NoBom } catch {}", hook_text)
+        self.assertLess(hook_text.index("[Console]::InputEncoding = $utf8NoBom"), hook_text.index("$proc.Start()"))
+        self.assertIn("$baseIn = $proc.StandardInput.BaseStream", hook_text)
+        self.assertIn("$baseIn.Close()", hook_text)
+        self.assertNotIn("$proc.StandardInput.Close()", hook_text)
         self.assertEqual(hook_text, integrate_mod.WINDOWS_SESSION_HOOK_SCRIPT)
+
+        # 4. Receiver-side defense in depth: run_session_hook strips leading UTF-8 BOM (\xef\xbb\xbf / \ufeff)
+        #    both from raw stdin bytes and from stdin_text without silently swallowing JSONDecodeError
+        seen_claude: list[dict[str, object]] = []
+        seen_agy: list[dict[str, object]] = []
+        raw_claude_bom = b"\xef\xbb\xbf" + json.dumps(
+            {"session_id": "a1b2c3d4-1111-2222-3333-444444444444", "cwd": r"C:\项目\语音"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        str_agy_bom = "\ufeff" + json.dumps(
+            {"conversationId": "b1b2c3d4-1111-2222-3333-444444444444", "workspacePaths": [r"C:\项目\语音"]},
+            ensure_ascii=False,
+        )
+        fake_stdin = SimpleNamespace(buffer=io.BytesIO(raw_claude_bom))
+        with (
+            mock.patch.object(session_title, "update_claude_session", side_effect=lambda d, **kw: seen_claude.append(dict(d)) or True),
+            mock.patch.object(session_title, "update_agy_session", side_effect=lambda d, **kw: seen_agy.append(dict(d)) or True),
+            mock.patch.object(session_title.sys, "stdin", fake_stdin),
+        ):
+            self.assertEqual(session_title.run_session_hook("claude", quiet_stdout=True), 0)
+            self.assertEqual(session_title.run_session_hook("agy", stdin_text=str_agy_bom, quiet_stdout=True), 0)
+        self.assertEqual(len(seen_claude), 1)
+        self.assertEqual(seen_claude[0]["session_id"], "a1b2c3d4-1111-2222-3333-444444444444")
+        self.assertEqual(seen_claude[0]["cwd"], r"C:\项目\语音")
+        self.assertEqual(len(seen_agy), 1)
+        self.assertEqual(seen_agy[0]["conversationId"], "b1b2c3d4-1111-2222-3333-444444444444")
 
 
 class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):

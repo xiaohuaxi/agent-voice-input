@@ -44,6 +44,7 @@ function Resolve-AviExecutable {
 try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $OutputEncoding = $utf8NoBom
+    try { [Console]::InputEncoding = $utf8NoBom } catch {}
 
     $stdinBytes = [byte[]]@()
     try {
@@ -94,18 +95,23 @@ try {
             $budgetMs = 4000
             $outTask = $proc.StandardOutput.ReadToEndAsync()
             $errTask = $proc.StandardError.ReadToEndAsync()
+            $baseIn = $null
             try {
+                $baseIn = $proc.StandardInput.BaseStream
                 if ($stdinBytes.Length -gt 0) {
-                    $writeTask = $proc.StandardInput.BaseStream.WriteAsync($stdinBytes, 0, $stdinBytes.Length)
+                    $writeTask = $baseIn.WriteAsync($stdinBytes, 0, $stdinBytes.Length)
                     $remWrite = [Math]::Max(1, $budgetMs - [int]$sw.ElapsedMilliseconds)
                     if ($writeTask.Wait($remWrite)) {
-                        try { $proc.StandardInput.BaseStream.Flush() } catch {}
+                        try { $baseIn.Flush() } catch {}
                     } else {
                         try { $proc.Kill() } catch {}
                     }
                 }
-            } catch {}
-            try { $proc.StandardInput.Close() } catch {}
+            } catch {} finally {
+                if ($null -ne $baseIn) {
+                    try { $baseIn.Close() } catch {}
+                }
+            }
             $remExit = [Math]::Max(0, $budgetMs - [int]$sw.ElapsedMilliseconds)
             if ($remExit -le 0 -or (-not $proc.WaitForExit($remExit))) {
                 try { $proc.Kill() } catch {}

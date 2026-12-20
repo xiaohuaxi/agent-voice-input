@@ -726,6 +726,7 @@ def run_session_hook(
                 raw = sys.stdin.read()
         else:
             raw = stdin_text
+        raw = raw.lstrip("\ufeff")
         data = json.loads(raw) if raw.strip() else {}
         if isinstance(data, dict):
             if mode in ("agy", "gemini"):

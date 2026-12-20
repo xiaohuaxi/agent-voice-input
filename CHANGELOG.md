@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Tightened per-job and per-step `ci.yml`/`publish.yml` workflow contract assertions in `tests/test_runtime_v010_2.py` and SemVer regex error matching in `tests/test_check_package.py`.
 
 ### Fixed
-- **Prevented Windows PowerShell 5.1 hook hangs on headless redirected stdin**: Added `-InputFormat None` to managed Windows `powershell.exe` hook commands in `integrate.py` (`_build_windows_hook_command`) while keeping regex compatibility so existing managed hooks without `-InputFormat None` continue to upgrade and uninstall cleanly.
+- **Prevented Windows PowerShell 5.1 hook hangs on headless redirected stdin & `chcp 65001` UTF-8 BOM injection**: Added `-InputFormat None` to managed Windows `powershell.exe` hook commands in `integrate.py` (`_build_windows_hook_command`, keeping regex compatibility for upgrading/uninstalling legacy managed hooks), configured BOM-less UTF-8 `[Console]::InputEncoding` and direct `StandardInput.BaseStream` write/close in `integrations/powershell/session-hook.ps1` / `WINDOWS_SESSION_HOOK_SCRIPT` so `chcp 65001` no longer injects a UTF-8 BOM preamble into child stdin, and stripped leading `\ufeff` BOM in `session_title.run_session_hook()` as receiver-side defense in depth.
 
 ## [0.27.3] - 2026-12-20
 
