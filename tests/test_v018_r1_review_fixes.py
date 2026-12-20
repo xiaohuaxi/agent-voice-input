@@ -597,10 +597,23 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 out.append(ln)
             return "\n".join(out)
 
-        pub_block = _job_block("publish")
-        rel_block = _job_block("github-release")
-        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_block)
-        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", rel_block)
+        pub_block = " ".join(_job_block("publish").split())
+        post_block = " ".join(_job_block("post-publish-verify").split())
+        rel_block = " ".join(_job_block("github-release").split())
+        self.assertIn(
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !cancelled() && !failure() && needs.verify.result == 'success'",
+            pub_block,
+        )
+        self.assertIn(
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !cancelled() && !failure() && needs.publish.result == 'success'",
+            post_block,
+        )
+        self.assertIn(
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !cancelled() && !failure() && needs.publish.result == 'success'",
+            rel_block,
+        )
+        for blk in (pub_block, post_block, rel_block):
+            self.assertNotIn("always()", blk)
 
     def test_p1_1_startup_preflight_enforces_wall_clock_cap_single_shared_and_dual(self) -> None:
         release_evt = threading.Event()

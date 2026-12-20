@@ -1,7 +1,9 @@
 """Cross-platform offline unit tests for native Windows M2-B terminal routing, hooks, and PowerShell integration.
 
-Zero-skip on POSIX and Windows: uses synthetic stat/API mocks instead of OS symlinks so
-native Windows CI runs every test without Developer Mode privileges.
+Mock-based test classes run with zero skips on both POSIX and Windows (using synthetic stat/API
+mocks instead of OS symlinks so native Windows CI runs without Developer Mode privileges).
+``TestNativeWindowsRealTerminalHooksAndWin32`` executes real PowerShell/Win32 checks on native
+Windows only and is skipped on POSIX.
 """
 from __future__ import annotations
 
@@ -2906,7 +2908,7 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
                 f"fl = file_lock.acquire({str(lock_path)!r}, blocking=False)\n"
                 "try:\n"
                 f"    pathlib.Path({str(ready_flag)!r}).write_text('1', encoding='ascii')\n"
-                "    dl = time.monotonic() + 20.0\n"
+                "    dl = time.monotonic() + 60.0\n"
                 f"    stop = pathlib.Path({str(stop_flag)!r})\n"
                 "    while not stop.exists() and time.monotonic() < dl:\n"
                 "        time.sleep(0.02)\n"
@@ -2929,11 +2931,11 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
                 self.assertTrue(ready_flag.exists(), "lock-holder child did not acquire lock in time")
                 self.assertEqual(_os_compat._probe_windows_file_lock_held(lock_path), "held")
 
-                single_cmd = _os_compat.read_windows_process_cmdline(my_pid, timeout_sec=10.0)
+                single_cmd = _os_compat.read_windows_process_cmdline(my_pid, timeout_sec=30.0)
                 self.assertTrue(single_cmd, "single CIM query returned empty cmdline")
                 self.assertIn("python", single_cmd[0].lower())
 
-                batch_cmds = _os_compat.read_windows_process_cmdlines([my_pid, child.pid], timeout_sec=10.0)
+                batch_cmds = _os_compat.read_windows_process_cmdlines([my_pid, child.pid], timeout_sec=30.0)
                 self.assertIn(my_pid, batch_cmds)
                 self.assertIn(child.pid, batch_cmds)
                 self.assertIn("python", batch_cmds[child.pid][0].lower())

@@ -9,7 +9,7 @@ from pathlib import Path
 _SECRET = "sk-smoke-secret-value-9876543210abcdef"
 _RAW_DRAFT = f"raw draft smoke {_SECRET}"
 _REFINED_TEXT = f"Refined smoke output {_SECRET}."
-_PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_STRIP_KEYS = frozenset(("PYTHONPATH", "PYTHONOPTIMIZE", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENAI_BASE_URL", "OPENAI_API_BASE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))
 
 
 def _chmod_tree(root: Path, *, writable: bool) -> None:
@@ -78,18 +78,18 @@ def smoke_wheel(whl_path: Path, *, venv_dir: Path | None = None) -> None:
         venv_py = eff_venv / ("Scripts/python.exe" if is_win else "bin/python")
         venv_cli = eff_venv / ("Scripts/agent-voice-input.exe" if is_win else "bin/agent-voice-input")
 
-        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONOPTIMIZE", *_PROXY_KEYS) and not k.upper().startswith("AGENT_VOICE_INPUT_")}
-        home_dir, cache_dir, rt_dir = work / "home", work / "cache", work / "run"
+        env = {k: v for k, v in os.environ.items() if k.upper() not in _STRIP_KEYS and not k.upper().startswith(("AGENT_VOICE_INPUT_", "PIP_", "API_KEY_", "APP_ID_")) and not k.upper().endswith(("_API_KEY", "_APP_ID"))}
+        home_dir, cfg_dir, cache_dir, rt_dir = work / "home", work / "config", work / "cache", work / "run"
         avi_home = work / ("avi_home" if is_win else "中文家目录")
-        for d in (home_dir, cache_dir, rt_dir):
+        for d in (home_dir, cfg_dir, cache_dir, rt_dir):
             d.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
             rt_dir.chmod(0o700)
-        env.update({"HOME": str(home_dir), "AGENT_VOICE_INPUT_HOME": str(avi_home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir), "XDG_CACHE_HOME": str(cache_dir), "XDG_RUNTIME_DIR": str(rt_dir), "OPENAI_API_KEY": _SECRET, "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"})
+        env.update({"HOME": str(home_dir), "AGENT_VOICE_INPUT_HOME": str(avi_home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir), "XDG_CONFIG_HOME": str(cfg_dir), "XDG_CACHE_HOME": str(cache_dir), "XDG_RUNTIME_DIR": str(rt_dir), "PIP_DISABLE_PIP_VERSION_CHECK": "1", "OPENAI_API_KEY": _SECRET, "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"})
         if is_win:
             env.update({"USERPROFILE": str(home_dir), "LOCALAPPDATA": str(cache_dir)})
 
-        _run([str(venv_py), "-m", "pip", "install", "--no-deps", "--force-reinstall", str(whl_path)], cwd=work, env=env)
+        _run([str(venv_py), "-m", "pip", "install", "--no-index", "--no-deps", "--force-reinstall", str(whl_path)], cwd=work, env=env)
         info = json.loads(_run([str(venv_py), "-c", "import agent_voice_input as a, json, pathlib; print(json.dumps({'pkg': str(pathlib.Path(a.__file__).resolve().parent), 'ver': a.__version__}))"], cwd=work, env=env).stdout)
         pkg_dir, pkg_ver = Path(info["pkg"]).resolve(), str(info["ver"])
         assert eff_venv in pkg_dir.parents, f"package not installed in venv: {pkg_dir}"

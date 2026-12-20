@@ -813,6 +813,10 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 out.append(ln)
             return "\n".join(out)
 
+        ci_header = ci_txt.split("\njobs:\n", 1)[0]
+        self.assertIn("permissions:\n  contents: read", ci_header)
+        self.assertNotIn("contents: write", ci_header)
+        self.assertNotIn("id-token: write", ci_header)
         self.assertIn("workflow_call:", ci_txt)
         self.assertIn("reusable_call:", ci_txt)
         self.assertNotIn("github.event_name != 'workflow_call'", ci_txt)
@@ -920,15 +924,33 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
         self.assertIn("run_external_installers: false", pub_verify)
         self.assertIn("upload_dist_artifact: true", pub_verify)
         self.assertIn("check_release_tag:", pub_verify)
-        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_publish)
+        def _norm_ws(s: str) -> str:
+            return " ".join(s.split())
+
+        pub_publish_norm = _norm_ws(pub_publish)
+        pub_post_verify_norm = _norm_ws(pub_post_verify)
+        pub_release_norm = _norm_ws(pub_release)
+        self.assertIn(
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !cancelled() && !failure() && needs.verify.result == 'success'",
+            pub_publish_norm,
+        )
+        self.assertNotIn("always()", pub_publish_norm)
         self.assertIn("needs: publish", pub_post_verify)
-        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_post_verify)
+        self.assertIn(
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !cancelled() && !failure() && needs.publish.result == 'success'",
+            pub_post_verify_norm,
+        )
+        self.assertNotIn("always()", pub_post_verify_norm)
         self.assertIn("continue-on-error: true", pub_post_verify)
         self.assertIn("https://pypi.org/pypi/agent-voice-input/", pub_post_verify)
         self.assertIn("sha256", pub_post_verify)
         self.assertIn("needs: publish", pub_release)
         self.assertNotIn("post-publish-verify", pub_release)
-        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_release)
+        self.assertIn(
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !cancelled() && !failure() && needs.publish.result == 'success'",
+            pub_release_norm,
+        )
+        self.assertNotIn("always()", pub_release_norm)
         self.assertIn("scripts/check_package.py", pub_release)
         self.assertNotIn("runs-on: macos-latest", pub_txt)
         self.assertIn("agent_voice_input/mac_shim/BridgeMain.swift", pkg_check_txt)
