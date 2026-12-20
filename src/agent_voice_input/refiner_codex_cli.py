@@ -2906,7 +2906,7 @@ class CodexCliRefiner(BaseRefiner):
         def _is_aborted() -> bool:
             return self._closed or (eff_cancelled is not None and eff_cancelled())
 
-        def _lock_wait_fallback(kind: str) -> RefinerResult:
+        def _lock_wait_fallback(kind: str, *, lock_wait_ms: int = 0) -> RefinerResult:
             if kind == "cancelled":
                 c_kind = _cancel_fallback_kind(cancel_token, is_cancelled) or "cancelled"
                 return _fallback_result(
@@ -2919,6 +2919,7 @@ class CodexCliRefiner(BaseRefiner):
                     context_chars=ctx_chars,
                     context_chunks=ctx_chunks,
                     used_prior_session=False,
+                    lock_wait_ms=lock_wait_ms,
                 )
             return _fallback_result(
                 clean_draft,
@@ -2931,6 +2932,7 @@ class CodexCliRefiner(BaseRefiner):
                 context_chars=ctx_chars,
                 context_chunks=ctx_chunks,
                 used_prior_session=False,
+                lock_wait_ms=lock_wait_ms,
             )
 
         worker_lock_acquired = False
@@ -2943,16 +2945,19 @@ class CodexCliRefiner(BaseRefiner):
         graceful_cancel_box: list[bool] = [False]
 
         try:
-            if lock_err := acquire_lock_until(
+            t_lock0 = self.clock_fn()
+            lock_err = acquire_lock_until(
                 self._worker_lock, overall_deadline, self.clock_fn, _is_aborted
-            ):
-                return _lock_wait_fallback(lock_err)
+            )
+            lock_wait_ms = _ms(t_lock0, self.clock_fn)
+            if lock_err:
+                return _lock_wait_fallback(lock_err, lock_wait_ms=lock_wait_ms)
             worker_lock_acquired = True
 
             with self._state_lock:
                 self._cancel_idle_timer_locked()
                 if self._closed:
-                    return _lock_wait_fallback("cancelled")
+                    return _lock_wait_fallback("cancelled", lock_wait_ms=lock_wait_ms)
                 self._worker_busy = True
                 worker_busy_marked = True
 
@@ -3123,7 +3128,13 @@ class CodexCliRefiner(BaseRefiner):
                 inline_hotwords_recent_utterances=grounding_recent,
             )
             if not res.used_fallback:
-                res = replace(res, used_prior_session=effective_used_prior_box[0])
+                res = replace(
+                    res,
+                    used_prior_session=effective_used_prior_box[0],
+                    lock_wait_ms=lock_wait_ms,
+                )
+            elif lock_wait_ms > 0:
+                res = replace(res, lock_wait_ms=lock_wait_ms)
             is_cancelled_now = (
                 self._closed
                 or (eff_cancelled is not None and eff_cancelled())

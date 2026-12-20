@@ -59,6 +59,7 @@ from .http_transport import (
     HttpResponse,
     HttpTransport,
     classify_transport_error,
+    classify_transport_reason,
     make_urllib_http_transport,
     urllib_http_transport,
 )
@@ -68,6 +69,138 @@ from .llm_common import (
     strip_lenticular_artifacts,
 )
 from .prompts import strip_vocabulary_hints_echo
+
+MAX_ASR_RETRY_REASONS: int = 8
+_ASR_RETRY_REASON_MAX_LEN: int = 40
+_ASR_RETRY_REASON_NON_SAFE_RE = re.compile(r"[^a-z0-9_]+")
+_ASR_RETRY_REASON_VALID_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+
+
+def sanitize_asr_retry_reason(
+    raw: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    cfg: Config | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    """Normalize a retry-reason label to a strict ``[a-z0-9_]{1,40}`` redacted tag."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s or "://" in s or len(s) > 64:
+        return ""
+    if redact_secrets(s, env, cfg=cfg, extra_secrets=extra_secrets) != s:
+        return ""
+    cleaned = _ASR_RETRY_REASON_NON_SAFE_RE.sub("_", s.lower()).strip("_")
+    cleaned = cleaned[:_ASR_RETRY_REASON_MAX_LEN].rstrip("_")
+    return cleaned if _ASR_RETRY_REASON_VALID_RE.fullmatch(cleaned) else ""
+
+
+def cap_asr_retry_reasons(
+    reasons: Sequence[Any] | None,
+    *,
+    limit: int = MAX_ASR_RETRY_REASONS,
+) -> tuple[str, ...]:
+    """Return up to ``limit`` validated short retry-reason tags in order."""
+    if not reasons or limit <= 0:
+        return ()
+    out: list[str] = []
+    for item in reasons:
+        if len(out) >= limit:
+            break
+        tag = sanitize_asr_retry_reason(item)
+        if tag:
+            out.append(tag)
+    return tuple(out)
+
+
+def _extract_safe_json_error_token(
+    raw: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    cfg: Config | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    if isinstance(raw, bool) or raw is None:
+        return ""
+    if isinstance(raw, int):
+        s = str(raw)
+        return s if (1 <= len(s) <= 12 and s.isdigit()) else ""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s or len(s) > 48 or "://" in s:
+        return ""
+    if redact_secrets(s, env, cfg=cfg, extra_secrets=extra_secrets) != s:
+        return ""
+    tok = _ASR_RETRY_REASON_NON_SAFE_RE.sub("_", s.lower()).strip("_")
+    if not tok or tok == "error" or len(tok) > 24:
+        return ""
+    return tok
+
+
+def _classify_http_retry_reason(
+    status: int,
+    data: Mapping[str, Any] | None = None,
+    *,
+    non_json: bool = False,
+    api_code: str = "",
+    env: Mapping[str, str] | None = None,
+    cfg: Config | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    """Return a short, prose-free, secret-safe retry-reason tag for an HTTP/JSON failure."""
+    st = int(status)
+    if st != 200:
+        return f"http_{st}" if st > 0 else "http_error"
+    if non_json:
+        return "http_200_non_json"
+    candidates: list[Any] = [api_code] if api_code else []
+    if isinstance(data, Mapping):
+        raw_err = data.get("error")
+        choices = data.get("choices")
+        c0 = (
+            choices[0]
+            if isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+            else {}
+        )
+        if not raw_err and isinstance(c0.get("error"), Mapping):
+            raw_err = c0.get("error")
+        if isinstance(raw_err, Mapping):
+            meta = raw_err.get("metadata")
+            candidates.extend(
+                (
+                    raw_err.get("code"),
+                    raw_err.get("status"),
+                    raw_err.get("type"),
+                    meta.get("error_type") if isinstance(meta, Mapping) else None,
+                )
+            )
+        if str(c0.get("finish_reason") or "").strip().lower() == "error":
+            candidates.append("finish_error")
+    for cand in candidates:
+        tok = _extract_safe_json_error_token(
+            cand, env=env, cfg=cfg, extra_secrets=extra_secrets
+        )
+        if tok:
+            return f"json_error_{tok}"
+    return "json_error"
+
+
+def _format_asr_retry_reason(err: AsrError) -> str:
+    """Extract a safe bounded retry-reason tag from ``AsrError`` without reading free-form message text."""
+    tag = sanitize_asr_retry_reason(getattr(err, "retry_reason", ""))
+    if tag:
+        return tag
+    rkind = sanitize_asr_retry_reason(getattr(err, "retry_kind", ""))
+    return f"retry_{rkind}" if rkind else "retry_unknown"
+
+
+def append_asr_retry_reason(reasons: list[str], err: AsrError) -> None:
+    """Append a bounded redacted retry reason for ``err`` up to ``MAX_ASR_RETRY_REASONS``."""
+    if len(reasons) >= MAX_ASR_RETRY_REASONS:
+        return
+    reasons.append(_format_asr_retry_reason(err))
 
 
 class AsrError(RuntimeError):
@@ -84,6 +217,8 @@ class AsrError(RuntimeError):
         retry_after_sec: float | None = None,
         is_concurrency_limit: bool = False,
         retries_used: int = 0,
+        retry_reason: str = "",
+        retry_reasons: Sequence[str] = (),
         rate_limit_noted: bool = False,
         request_sent: bool = True,
     ) -> None:
@@ -93,6 +228,10 @@ class AsrError(RuntimeError):
         self.retry_after_sec = retry_after_sec
         self.is_concurrency_limit = is_concurrency_limit
         self.retries_used = max(0, int(retries_used))
+        self.retry_reason = sanitize_asr_retry_reason(
+            retry_reason, env=env, cfg=cfg, extra_secrets=extra_secrets
+        )
+        self.retry_reasons = cap_asr_retry_reasons(retry_reasons)
         self.rate_limit_noted = bool(rate_limit_noted)
         self.request_sent = bool(request_sent)
         self.__cause__ = None
@@ -686,6 +825,8 @@ class BaseAsrProvider:
         retry_after_sec: float | None = None,
         is_concurrency_limit: bool = False,
         retries_used: int = 0,
+        retry_reason: str = "",
+        retry_reasons: Sequence[str] = (),
         rate_limit_noted: bool = False,
         request_sent: bool = True,
     ) -> AsrError:
@@ -699,6 +840,8 @@ class BaseAsrProvider:
             retry_after_sec=retry_after_sec,
             is_concurrency_limit=is_concurrency_limit,
             retries_used=retries_used,
+            retry_reason=retry_reason,
+            retry_reasons=retry_reasons,
             rate_limit_noted=rate_limit_noted,
             request_sent=request_sent,
         )
@@ -724,12 +867,23 @@ class BaseAsrProvider:
             api_code=api_code,
             api_msg=api_msg,
         )
+        secrets = [*self.creds.all_secret_values(), *extra_secrets]
+        rreason = _classify_http_retry_reason(
+            resp.status,
+            data,
+            non_json=non_json,
+            api_code=api_code,
+            env=self.env,
+            cfg=self.cfg,
+            extra_secrets=secrets,
+        )
         return self._fail(
             msg,
             extra_secrets=extra_secrets,
             retry_kind=rkind,
             retry_after_sec=rafter,
             is_concurrency_limit=is_conc,
+            retry_reason=rreason,
             rate_limit_noted=bool(getattr(resp, "rate_limit_noted", False)),
         )
 
@@ -852,8 +1006,13 @@ class BaseAsrProvider:
                     request_sent=sent,
                 ) from None
             rkind = classify_transport_error(exc) if sent else "never"
+            rreason = classify_transport_reason(exc) if sent else ""
             raise self._fail(
-                str(exc), extra_secrets=extra_secrets, retry_kind=rkind, request_sent=sent
+                str(exc),
+                extra_secrets=extra_secrets,
+                retry_kind=rkind,
+                retry_reason=rreason,
+                request_sent=sent,
             ) from None
 
         if eff_cancelled is not None and eff_cancelled():
@@ -867,6 +1026,7 @@ class BaseAsrProvider:
                 f"ASR HTTP response exceeded timeout budget ({budget_sec:.2f}s)",
                 extra_secrets=extra_secrets,
                 retry_kind="transient",
+                retry_reason="budget_timeout",
             )
         return resp
 
@@ -933,14 +1093,17 @@ class BaseAsrProvider:
         budget_sec: float | None = None,
         cancel_token: CancelToken | None = None,
         prior_retries_used: int = 0,
+        retry_reasons_out: list[str] | None = None,
     ) -> tuple[str, int, bool]:
         """Run ``attempt_fn(rem_sec)`` with bounded retries; returns ``(text, retries_used, cancelled)``."""
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
         prior = max(0, int(prior_retries_used))
         max_retries = max(0, int(self.cfg.asr.max_retries))
         eff_budget = float(self.cfg.asr.timeout_sec) if budget_sec is None else float(budget_sec)
+        reasons = retry_reasons_out if retry_reasons_out is not None else []
         retries_used = 0
         retry_pending = False
+        pending_err: AsrError | None = None
         while True:
             if eff_cancelled is not None and eff_cancelled():
                 return "", retries_used, True
@@ -954,14 +1117,20 @@ class BaseAsrProvider:
                 out = attempt_fn(rem)
                 if retry_pending:
                     retries_used += 1
+                    if pending_err is not None:
+                        append_asr_retry_reason(reasons, pending_err)
                     retry_pending = False
+                    pending_err = None
                 if eff_cancelled is not None and eff_cancelled():
                     return "", retries_used, True
                 return out, retries_used, False
             except AsrError as err:
                 if retry_pending and err.request_sent:
                     retries_used += 1
+                    if pending_err is not None:
+                        append_asr_retry_reason(reasons, pending_err)
                 retry_pending = False
+                pending_err = None
                 if eff_cancelled is not None and eff_cancelled():
                     return "", retries_used, True
                 if not err.request_sent or not self._maybe_backoff_before_retry(
@@ -976,8 +1145,10 @@ class BaseAsrProvider:
                     if eff_cancelled is not None and eff_cancelled():
                         return "", retries_used, True
                     err.retries_used = prior + retries_used
+                    err.retry_reasons = cap_asr_retry_reasons(reasons)
                     raise
                 retry_pending = True
+                pending_err = err
 
     def transcribe(
         self,

@@ -229,11 +229,13 @@ class DashScopeAsrProvider(BaseAsrProvider):
         t0 = self.clock_fn()
         deadline = t0 + eff_timeout
         route_fn = self._call_native_route if use_native else self._call_compat_route
+        retry_reasons: list[str] = []
         raw_text, retries_used, cancelled = self._execute_with_retry(
             deadline=deadline,
             pacer_key=pacer_key,
             is_cancelled=eff_cancelled,
             cancel_token=cancel_token,
+            retry_reasons_out=retry_reasons,
             attempt_fn=lambda rem: route_fn(
                 url,
                 headers,
@@ -261,6 +263,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
                         extra_secrets=(cred.value,),
                         retry_kind="transient",
                         retries_used=retries_used,
+                        retry_reasons=retry_reasons,
                     )
                 rescue_raw, rescue_retries, rescue_cancelled = self._execute_with_retry(
                     deadline=deadline,
@@ -268,6 +271,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
                     is_cancelled=eff_cancelled,
                     cancel_token=cancel_token,
                     prior_retries_used=retries_used,
+                    retry_reasons_out=retry_reasons,
                     attempt_fn=lambda rem: route_fn(
                         url,
                         headers,
@@ -299,6 +303,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
             is_single_hop_refined=False,
             retries=retries_used,
             recitation_rescued=recitation_rescued,
+            retry_reasons=tuple(retry_reasons),
         )
 
     def _call_compat_route(
@@ -726,6 +731,7 @@ class GeminiAudioProvider(BaseAsrProvider):
                     out_chunks.append(p["text"])
             return "".join(out_chunks)
 
+        retry_reasons: list[str] = []
         raw_out, retries_used, cancelled = self._execute_with_retry(
             deadline=deadline,
             pacer_key=pacer_key,
@@ -733,6 +739,7 @@ class GeminiAudioProvider(BaseAsrProvider):
             attempt_fn=_attempt,
             budget_sec=eff_timeout,
             cancel_token=cancel_token,
+            retry_reasons_out=retry_reasons,
         )
         latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
         in_tok, cached_tok, out_tok, rsn_tok = usage_box[0] if not cancelled else _EMPTY_USAGE
@@ -759,6 +766,7 @@ class GeminiAudioProvider(BaseAsrProvider):
             context_chars=ctx_chars,
             context_chunks=ctx_chunks,
             audio_tokens=audio_tok_box[0] if not cancelled else None,
+            retry_reasons=tuple(retry_reasons),
         )
 
 
@@ -1050,12 +1058,14 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             raw_text = data.get("text")
             return str(raw_text) if isinstance(raw_text, str) else ""
 
+        retry_reasons: list[str] = []
         raw_out, retries_used, cancelled = self._execute_with_retry(
             deadline=deadline,
             pacer_key=pacer_key,
             is_cancelled=eff_cancelled,
             attempt_fn=_attempt,
             cancel_token=cancel_token,
+            retry_reasons_out=retry_reasons,
         )
         latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
         text = "" if cancelled else strip_lenticular_artifacts(raw_out).strip()
@@ -1067,6 +1077,7 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             latency_ms=latency_ms,
             is_single_hop_refined=False,
             retries=retries_used,
+            retry_reasons=tuple(retry_reasons),
         )
 
 
@@ -1282,12 +1293,14 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
             meta_box[0] = (req_id, dur_ms)
             return raw_text
 
+        retry_reasons: list[str] = []
         raw_out, retries_used, cancelled = self._execute_with_retry(
             deadline=deadline,
             pacer_key=pacer_key,
             is_cancelled=eff_cancelled,
             attempt_fn=_attempt,
             cancel_token=cancel_token,
+            retry_reasons_out=retry_reasons,
         )
         latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
         text = "" if cancelled else strip_lenticular_artifacts(raw_out).strip()
@@ -1301,6 +1314,7 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
             retries=retries_used,
             request_id=req_id,
             duration_ms=dur_ms,
+            retry_reasons=tuple(retry_reasons),
         )
 
 
@@ -1561,6 +1575,7 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             audio_tok_box[0] = _extract_audio_tokens(data)
             return extract_chat_message_text(data)
 
+        retry_reasons: list[str] = []
         raw_out, retries_used, cancelled = self._execute_with_retry(
             deadline=deadline,
             pacer_key=pacer_key,
@@ -1568,6 +1583,7 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             attempt_fn=_attempt,
             budget_sec=eff_timeout,
             cancel_token=cancel_token,
+            retry_reasons_out=retry_reasons,
         )
         latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
         out_text = (
@@ -1595,6 +1611,7 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             context_chars=ctx_chars,
             context_chunks=ctx_chunks,
             audio_tokens=audio_tok_box[0] if not cancelled else None,
+            retry_reasons=tuple(retry_reasons),
         )
 
 

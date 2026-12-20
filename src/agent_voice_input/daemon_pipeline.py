@@ -26,7 +26,7 @@ from .app_scope import (
     is_terminal_window,
     normalize_app_token,
 )
-from .asr_base import AsrError, BaseAsrProvider
+from .asr_base import AsrError, BaseAsrProvider, cap_asr_retry_reasons
 from .asr_providers import (
     ChatAudioAsrProvider,
     GeminiAudioProvider,
@@ -194,6 +194,7 @@ class PipelineResult:
     asr_chunk_secs: tuple[float, ...] = ()
     asr_missed_chunks: int = 0
     asr_retries: int = 0
+    asr_retry_reasons: tuple[str, ...] = ()
     saved_audio: str = ""
     gate_ms: int = 0
     sync_ms: int = 0
@@ -393,12 +394,20 @@ def build_pipeline_summary(
     )
     if eff_asr_retries > 0:
         summary["asr_retries"] = eff_asr_retries
+    eff_asr_retry_reasons = cap_asr_retry_reasons(
+        (res.asr.retry_reasons if res.asr and res.asr.retry_reasons else ())
+        or (res.asr_retry_reasons or ())
+    )
+    if eff_asr_retry_reasons:
+        summary["asr_retry_reasons"] = list(eff_asr_retry_reasons)
     if res.asr and res.asr.recitation_rescued:
         summary["recitation_rescued"] = True
     if res.asr and res.asr.duration_ms is not None:
         summary["asr_duration_ms"] = res.asr.duration_ms
     if res.asr and res.asr.request_id:
         summary["asr_request_id"] = clean_str(res.asr.request_id)
+    if res.refined and res.refined.lock_wait_ms > 0:
+        summary["refiner_lock_wait_ms"] = int(res.refined.lock_wait_ms)
     if res.refined and res.refined.retries > 0:
         summary["refiner_retries"] = res.refined.retries
     if res.refined and res.refined.warning:
@@ -755,14 +764,18 @@ def _transcribe_wav_chunks(
             raise
         except Exception as single_exc:
             single_retries = max(0, int(getattr(single_exc, "retries_used", 0) or 0))
+            single_reasons = cap_asr_retry_reasons(getattr(single_exc, "retry_reasons", ()))
             if state_out is not None:
                 state_out.asr_chunks = 1
                 state_out.asr_chunk_secs = ()
                 state_out.asr_retries = single_retries
+                state_out.asr_retry_reasons = single_reasons
             try:
                 setattr(single_exc, "_asr_chunks", 1)
                 setattr(single_exc, "_asr_chunk_secs", ())
                 setattr(single_exc, "_asr_retries", single_retries)
+                if single_reasons:
+                    setattr(single_exc, "_asr_retry_reasons", single_reasons)
             except Exception:
                 pass
             raise
@@ -775,6 +788,7 @@ def _transcribe_wav_chunks(
     t0 = time.monotonic()
     results: list[AsrResult | None] = [None] * len(infos)
     chunk_retries: list[int] = [0] * len(infos)
+    chunk_retry_reasons: list[tuple[str, ...]] = [()] * len(infos)
     first_exc_lock = threading.Lock()
     first_exc: list[BaseException] = []
 
@@ -803,10 +817,13 @@ def _transcribe_wav_chunks(
                     cancel_token=batch_tok,
                 )
                 r_used = max(0, int(getattr(res, "retries", 0) or 0))
-                if r_used > 0:
+                r_reasons = cap_asr_retry_reasons(getattr(res, "retry_reasons", ()))
+                if r_used > 0 or r_reasons:
                     with first_exc_lock:
                         if r_used > chunk_retries[idx]:
                             chunk_retries[idx] = r_used
+                        if r_reasons:
+                            chunk_retry_reasons[idx] = r_reasons
                 return res
             except OperationCancelled as cancel_exc:
                 r_used = max(0, int(getattr(cancel_exc, "retries_used", 0) or 0))
@@ -817,17 +834,22 @@ def _transcribe_wav_chunks(
                 return None
             except Exception as exc:
                 r_used = max(0, int(getattr(exc, "retries_used", 0) or 0))
+                r_reasons = cap_asr_retry_reasons(getattr(exc, "retry_reasons", ()))
                 is_cancel_asr_err = isinstance(exc, AsrError) and "cancelled" in str(exc).lower()
                 if is_cancel_asr_err and (_outer_cancelled() or batch_tok.is_cancelled()):
-                    if r_used > 0:
+                    if r_used > 0 or r_reasons:
                         with first_exc_lock:
                             if r_used > chunk_retries[idx]:
                                 chunk_retries[idx] = r_used
+                            if r_reasons:
+                                chunk_retry_reasons[idx] = r_reasons
                     return None
                 should_cancel = False
                 with first_exc_lock:
                     if r_used > chunk_retries[idx]:
                         chunk_retries[idx] = r_used
+                    if r_reasons:
+                        chunk_retry_reasons[idx] = r_reasons
                     if not first_exc:
                         first_exc.append(exc)
                         should_cancel = True
@@ -892,10 +914,15 @@ def _transcribe_wav_chunks(
                 all_done = not pending
                 with first_exc_lock:
                     total_fail_retries = sum(chunk_retries)
+                    merged_fail_reasons = cap_asr_retry_reasons(
+                        [tag for group in chunk_retry_reasons for tag in group]
+                    )
                 try:
                     setattr(err, "_asr_chunks", len(infos))
                     setattr(err, "_asr_chunk_secs", chunk_secs)
                     setattr(err, "_asr_retries", total_fail_retries)
+                    if merged_fail_reasons:
+                        setattr(err, "_asr_retry_reasons", merged_fail_reasons)
                 except Exception:
                     pass
                 raise err
@@ -908,10 +935,15 @@ def _transcribe_wav_chunks(
         finally:
             with first_exc_lock:
                 total_chunk_retries = sum(chunk_retries)
+                merged_chunk_reasons = cap_asr_retry_reasons(
+                    [tag for group in chunk_retry_reasons for tag in group]
+                )
             if state_out is not None:
                 state_out.asr_chunks = len(infos)
                 state_out.asr_chunk_secs = chunk_secs
                 state_out.asr_retries = max(int(state_out.asr_retries or 0), total_chunk_retries)
+                if merged_chunk_reasons:
+                    state_out.asr_retry_reasons = merged_chunk_reasons
             pool.shutdown(wait=all_done, cancel_futures=True)
 
     try:
@@ -955,6 +987,9 @@ def _transcribe_wav_chunks(
     model = first.model if first else ""
     single_hop = bool(non_null) and all(r.is_single_hop_refined for r in non_null)
     total_retries = sum(r.retries for r in non_null)
+    merged_retry_reasons = cap_asr_retry_reasons(
+        [tag for r in non_null for tag in r.retry_reasons]
+    )
     return (
         AsrResult(
             text=merged_text,
@@ -974,6 +1009,7 @@ def _transcribe_wav_chunks(
             request_id=",".join(r.request_id for r in non_null if r.request_id),
             duration_ms=_sum_opt([r.duration_ms for r in non_null]),
             recitation_rescued=any(r.recitation_rescued for r in non_null),
+            retry_reasons=merged_retry_reasons,
         ),
         len(infos),
         chunk_secs,
@@ -1114,6 +1150,7 @@ class _Stage1State:
     asr_chunk_secs: tuple[float, ...] = ()
     asr_missed_chunks: int = 0
     asr_retries: int = 0
+    asr_retry_reasons: tuple[str, ...] = ()
     skipped_reason: str = ""
     ctx_fallback: str = ""
     codex_promoted_sid: str = ""
@@ -1334,6 +1371,10 @@ def _make_pipeline_result(
         asr_retries=max(
             int(st.asr_retries or 0),
             int(st.asr_res.retries) if st.asr_res else 0,
+        ),
+        asr_retry_reasons=cap_asr_retry_reasons(
+            (st.asr_res.retry_reasons if st.asr_res and st.asr_res.retry_reasons else ())
+            or st.asr_retry_reasons
         ),
         saved_audio=saved_audio,
         gate_ms=st.gate_ms,
@@ -2317,6 +2358,7 @@ def _execute_stage1(
     st.asr_chunk_secs = chunk_secs
     st.asr_missed_chunks = max(0, int(getattr(asr_res, "missed_chunks", 0) or 0))
     st.asr_retries = max(0, int(getattr(asr_res, "retries", 0) or 0))
+    st.asr_retry_reasons = cap_asr_retry_reasons(getattr(asr_res, "retry_reasons", ()))
     _checkpoint()
     if not asr_res.text.strip():
         st.skipped_reason = "empty_asr"
@@ -3096,6 +3138,14 @@ def run_pipeline_once(
                 )
                 if eff_retries_err > 0:
                     setattr(exc, "_asr_retries", eff_retries_err)
+                eff_reasons_err = cap_asr_retry_reasons(
+                    (st.asr_res.retry_reasons if st.asr_res and st.asr_res.retry_reasons else ())
+                    or st.asr_retry_reasons
+                    or getattr(exc, "_asr_retry_reasons", ())
+                    or getattr(exc, "retry_reasons", ())
+                )
+                if eff_reasons_err:
+                    setattr(exc, "_asr_retry_reasons", eff_reasons_err)
                 if in_delivery:
                     setattr(exc, "_skipped_reason", "delivery_error")
                     setattr(exc, "_paste_reason", "delivery_error")

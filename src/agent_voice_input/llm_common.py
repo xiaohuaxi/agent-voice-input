@@ -39,6 +39,7 @@ class AsrResult:
     request_id: str = ""
     duration_ms: int | None = None
     recitation_rescued: bool = False
+    retry_reasons: tuple[str, ...] = ()
 
 
 @dataclass

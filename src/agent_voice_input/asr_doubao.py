@@ -18,6 +18,8 @@ from .asr_base import (
     AsrError,
     BaseAsrProvider,
     _coerce_context,
+    append_asr_retry_reason,
+    cap_asr_retry_reasons,
 )
 from .audio_proc import pack_pcm16_mono_wav
 from .cancel import (
@@ -269,6 +271,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
         deadline = t0 + eff_timeout
         slot_errors: list[str] = []
         retries_box = [0]
+        retry_reasons_box: list[str] = []
 
         try:
             for mode, rid in candidates:
@@ -285,6 +288,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                             budget_sec=eff_timeout,
                             pacer_key=pacer_key,
                             retries_box=retries_box,
+                            retry_reasons_box=retry_reasons_box,
                             is_cancelled=eff_cancelled,
                             cancel_token=cancel_token,
                         )
@@ -300,6 +304,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                             budget_sec=eff_timeout,
                             pacer_key=pacer_key,
                             retries_box=retries_box,
+                            retry_reasons_box=retry_reasons_box,
                             is_cancelled=eff_cancelled,
                             cancel_token=cancel_token,
                         )
@@ -315,6 +320,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                         latency_ms=latency_ms,
                         is_single_hop_refined=False,
                         retries=retries_box[0],
+                        retry_reasons=cap_asr_retry_reasons(retry_reasons_box),
                     )
                 except _DoubaoSlotUnavailableError as slot_exc:
                     with _DOUBAO_SLOT_LOCK:
@@ -334,6 +340,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
             "Doubao ASR: no granted/allowed resource slot available: " + "; ".join(slot_errors),
             extra_secrets=secrets,
             retries_used=retries_box[0],
+            retry_reasons=retry_reasons_box,
         )
 
     def probe_ping(self, *, timeout_sec: float = 30.0) -> tuple[str, int, str]:
@@ -479,12 +486,15 @@ class DoubaoAsrProvider(BaseAsrProvider):
         budget_sec: float | None = None,
         pacer_key: str = "",
         retries_box: list[int] | None = None,
+        retry_reasons_box: list[str] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
     ) -> str:
         max_retries = max(0, int(self.cfg.asr.max_retries))
         rbox = retries_box if retries_box is not None else [0]
+        reasons = retry_reasons_box if retry_reasons_box is not None else []
         retry_pending = False
+        pending_err: AsrError | None = None
         while True:
             self._checkpoint_cancel(cancel_token, is_cancelled)
             try:
@@ -514,7 +524,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
                 )
                 if retry_pending:
                     rbox[0] += 1
+                    if pending_err is not None:
+                        append_asr_retry_reason(reasons, pending_err)
                     retry_pending = False
+                    pending_err = None
                 non_json = False
                 try:
                     data = resp.json()
@@ -557,7 +570,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
             except AsrError as err:
                 if retry_pending and err.request_sent:
                     rbox[0] += 1
+                    if pending_err is not None:
+                        append_asr_retry_reason(reasons, pending_err)
                 retry_pending = False
+                pending_err = None
                 self._checkpoint_cancel(cancel_token, is_cancelled)
                 if not err.request_sent or not self._maybe_backoff_before_retry(
                     err,
@@ -570,8 +586,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
                 ):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
                     err.retries_used = rbox[0]
+                    err.retry_reasons = cap_asr_retry_reasons(reasons)
                     raise
                 retry_pending = True
+                pending_err = err
 
     def _run_submit_and_query(
         self,
@@ -586,15 +604,18 @@ class DoubaoAsrProvider(BaseAsrProvider):
         budget_sec: float | None = None,
         pacer_key: str = "",
         retries_box: list[int] | None = None,
+        retry_reasons_box: list[str] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
     ) -> str:
         max_retries = max(0, int(self.cfg.asr.max_retries))
         rbox = retries_box if retries_box is not None else [0]
+        reasons = retry_reasons_box if retry_reasons_box is not None else []
         common_headers: dict[str, str] = {}
 
         # Phase 1: submit task (retries on rate_limit / transient errors)
         retry_pending = False
+        pending_err: AsrError | None = None
         while True:
             self._checkpoint_cancel(cancel_token, is_cancelled)
             try:
@@ -624,7 +645,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
                 )
                 if retry_pending:
                     rbox[0] += 1
+                    if pending_err is not None:
+                        append_asr_retry_reason(reasons, pending_err)
                     retry_pending = False
+                    pending_err = None
                 sub_non_json = False
                 try:
                     submit_data = submit_resp.json()
@@ -664,7 +688,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
             except AsrError as err:
                 if retry_pending and err.request_sent:
                     rbox[0] += 1
+                    if pending_err is not None:
+                        append_asr_retry_reason(reasons, pending_err)
                 retry_pending = False
+                pending_err = None
                 self._checkpoint_cancel(cancel_token, is_cancelled)
                 if not err.request_sent or not self._maybe_backoff_before_retry(
                     err,
@@ -677,8 +704,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
                 ):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
                     err.retries_used = rbox[0]
+                    err.retry_reasons = cap_asr_retry_reasons(reasons)
                     raise
                 retry_pending = True
+                pending_err = err
 
         # Phase 2: poll /query reusing the exact same X-Api-Request-Id under unified deadline
         query_body = b"{}"
@@ -686,6 +715,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
         poll_t0 = self.clock_fn()
         need_poll_sleep = True
         retry_pending = False
+        pending_err = None
 
         while True:
             self._checkpoint_cancel(cancel_token, is_cancelled)
@@ -723,7 +753,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
                 )
                 if retry_pending:
                     rbox[0] += 1
+                    if pending_err is not None:
+                        append_asr_retry_reason(reasons, pending_err)
                     retry_pending = False
+                    pending_err = None
                 q_non_json = False
                 try:
                     q_data = q_resp.json()
@@ -769,7 +802,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
             except AsrError as err:
                 if retry_pending and err.request_sent:
                     rbox[0] += 1
+                    if pending_err is not None:
+                        append_asr_retry_reason(reasons, pending_err)
                 retry_pending = False
+                pending_err = None
                 self._checkpoint_cancel(cancel_token, is_cancelled)
                 if not err.request_sent or not self._maybe_backoff_before_retry(
                     err,
@@ -782,7 +818,9 @@ class DoubaoAsrProvider(BaseAsrProvider):
                 ):
                     self._checkpoint_cancel(cancel_token, is_cancelled)
                     err.retries_used = rbox[0]
+                    err.retry_reasons = cap_asr_retry_reasons(reasons)
                     raise
                 retry_pending = True
+                pending_err = err
                 need_poll_sleep = False
 

@@ -108,6 +108,7 @@ class RefinerResult:
     thought_chars: int = 0
     draft_backfilled: bool = False
     inline_hotwords: InlineHotwordParseResult | None = None
+    lock_wait_ms: int = 0
 
 
 class _RefinerAttemptError(RuntimeError):
@@ -356,6 +357,7 @@ def _fallback_result(
     context_chars: int = 0,
     context_chunks: int = 0,
     used_prior_session: bool = False,
+    lock_wait_ms: int = 0,
 ) -> RefinerResult:
     return RefinerResult(
         strip_lenticular_artifacts(clean_draft).strip(),
@@ -369,6 +371,7 @@ def _fallback_result(
         context_chars=context_chars,
         context_chunks=context_chunks,
         used_prior_session=used_prior_session,
+        lock_wait_ms=max(0, int(lock_wait_ms)),
     )
 
 

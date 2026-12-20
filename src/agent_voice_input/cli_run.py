@@ -280,6 +280,13 @@ def _run_wav_or_live(
             )
             if asr_retries_err > 0:
                 err_rec["asr_retries"] = asr_retries_err
+            from .asr_base import cap_asr_retry_reasons
+
+            asr_reasons_err = cap_asr_retry_reasons(
+                getattr(exc, "_asr_retry_reasons", ()) or getattr(exc, "retry_reasons", ())
+            )
+            if asr_reasons_err:
+                err_rec["asr_retry_reasons"] = list(asr_reasons_err)
             if saved_p:
                 err_rec["saved_audio"] = redact_secrets(
                     saved_p, env, cfg=cfg, extra_secrets=creds_err.all_secret_values()

@@ -1993,7 +1993,7 @@ class AgyRefiner(BaseRefiner):
         def _is_aborted() -> bool:
             return self._closed or (eff_cancelled is not None and eff_cancelled())
 
-        def _lock_wait_fallback(kind: str, label: str) -> RefinerResult:
+        def _lock_wait_fallback(kind: str, label: str, *, lock_wait_ms: int = 0) -> RefinerResult:
             if kind == "cancelled":
                 c_kind = _cancel_fallback_kind(cancel_token, is_cancelled) or "cancelled"
                 return _fallback_result(
@@ -2006,6 +2006,7 @@ class AgyRefiner(BaseRefiner):
                     context_chars=ctx_chars,
                     context_chunks=ctx_chunks,
                     used_prior_session=False,
+                    lock_wait_ms=lock_wait_ms,
                 )
             return _fallback_result(
                 clean_draft,
@@ -2018,13 +2019,18 @@ class AgyRefiner(BaseRefiner):
                 context_chars=ctx_chars,
                 context_chunks=ctx_chunks,
                 used_prior_session=False,
+                lock_wait_ms=lock_wait_ms,
             )
 
+        lock_wait_ms = 0
         if thread_state is not None:
-            if lock_err := _agy_acquire_lock_until(
+            t_slock0 = self.clock_fn()
+            lock_err = _agy_acquire_lock_until(
                 thread_state.lock, overall_deadline, self.clock_fn, _is_aborted
-            ):
-                return _lock_wait_fallback(lock_err, "session lock")
+            )
+            lock_wait_ms += _ms(t_slock0, self.clock_fn)
+            if lock_err:
+                return _lock_wait_fallback(lock_err, "session lock", lock_wait_ms=lock_wait_ms)
 
         worker_lock_acquired = False
         worker_busy_marked = False
@@ -2036,16 +2042,19 @@ class AgyRefiner(BaseRefiner):
         effective_recent_box: list[tuple[RecentUtterance, ...]] = [grounding_recent]
         thought_stats_box: list[int] = [0, 0]
         try:
-            if lock_err := _agy_acquire_lock_until(
+            t_wlock0 = self.clock_fn()
+            lock_err = _agy_acquire_lock_until(
                 self._worker_lock, overall_deadline, self.clock_fn, _is_aborted
-            ):
-                return _lock_wait_fallback(lock_err, "worker lock")
+            )
+            lock_wait_ms += _ms(t_wlock0, self.clock_fn)
+            if lock_err:
+                return _lock_wait_fallback(lock_err, "worker lock", lock_wait_ms=lock_wait_ms)
             worker_lock_acquired = True
 
             with self._state_lock:
                 self._cancel_idle_timer_locked()
                 if self._closed:
-                    return _lock_wait_fallback("cancelled", "worker lock")
+                    return _lock_wait_fallback("cancelled", "worker lock", lock_wait_ms=lock_wait_ms)
                 self._worker_busy = True
                 worker_busy_marked = True
 
@@ -2346,7 +2355,13 @@ class AgyRefiner(BaseRefiner):
                 inline_hotwords_recent_fn=lambda: effective_recent_box[0],
             )
             if not res.used_fallback:
-                res = replace(res, used_prior_session=effective_used_prior_box[0])
+                res = replace(
+                    res,
+                    used_prior_session=effective_used_prior_box[0],
+                    lock_wait_ms=lock_wait_ms,
+                )
+            elif lock_wait_ms > 0:
+                res = replace(res, lock_wait_ms=lock_wait_ms)
             succeeded = (
                 not res.used_fallback
                 and not self._closed

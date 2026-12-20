@@ -52,11 +52,13 @@ class HttpTransportError(RuntimeError):
         retry_kind: str = "never",
         status_code: int | None = None,
         body_too_large: bool = False,
+        reason: str = "",
     ) -> None:
         super().__init__(message)
         self.retry_kind = retry_kind
         self.status_code = status_code
         self.body_too_large = bool(body_too_large)
+        self.reason = str(reason or "").strip()
 
 
 @dataclass(frozen=True)
@@ -2401,6 +2403,63 @@ def classify_transport_error(exc: BaseException) -> str:
     return "never"
 
 
+def classify_transport_reason(exc: BaseException) -> str:
+    """Map a transport exception to a bounded, prose-free, redacted diagnostic tag."""
+    if isinstance(exc, HttpTransportError) and exc.reason:
+        return exc.reason
+    inner: BaseException = exc
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        inner = exc.reason
+
+    if isinstance(inner, (TimeoutError, socket.timeout)):
+        return "transport_timeout"
+    if isinstance(inner, ssl.SSLEOFError):
+        return "transport_eof"
+    if isinstance(inner, ssl.SSLError):
+        reason_up = f"{getattr(inner, 'reason', '') or ''} {inner}".upper()
+        if "TIMED OUT" in reason_up or "TIMEOUT" in reason_up:
+            return "transport_timeout"
+        if "EOF" in reason_up:
+            return "transport_eof"
+        if "RESET" in reason_up or "BROKEN PIPE" in reason_up:
+            return "transport_reset"
+        return "transport_ssl"
+    if isinstance(
+        inner,
+        (http.client.RemoteDisconnected, http.client.IncompleteRead, http.client.BadStatusLine),
+    ):
+        return "transport_eof"
+    if isinstance(inner, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+        return "transport_reset"
+    if isinstance(inner, ConnectionRefusedError):
+        return "transport_refused"
+    if isinstance(inner, socket.gaierror):
+        return "transport_dns"
+    if isinstance(inner, http.client.HTTPException):
+        return "transport_http"
+    if isinstance(inner, OSError):
+        err_no = getattr(inner, "errno", None)
+        if err_no == getattr(errno, "ETIMEDOUT", None) or "timed out" in str(inner).lower():
+            return "transport_timeout"
+        if err_no in (
+            getattr(errno, "ECONNRESET", None),
+            getattr(errno, "ECONNABORTED", None),
+            getattr(errno, "EPIPE", None),
+        ):
+            return "transport_reset"
+        if err_no == getattr(errno, "ECONNREFUSED", None):
+            return "transport_refused"
+        if err_no in (
+            getattr(errno, "ENETUNREACH", None),
+            getattr(errno, "EHOSTUNREACH", None),
+            getattr(errno, "ENETDOWN", None),
+            getattr(errno, "EHOSTDOWN", None),
+        ):
+            return "transport_unreachable"
+        return "transport_os_error"
+    return "transport_error"
+
+
 def urllib_http_transport(
     req: HttpRequest, *, env: Mapping[str, str] | None = None
 ) -> HttpResponse:
@@ -2485,13 +2544,16 @@ def urllib_http_transport(
                 status_code=(st_code if req.preserve_success_on_cancel and st_code == 200 else None),
             ) from None
         rkind = classify_transport_error(exc)
+        treason = classify_transport_reason(exc)
         safe_msg = _redact_proxy_error_text(
             f"HTTP transport error for {req.url}: {exc}",
             raw_proxy_url,
             proxy_route,
             caller_proxy_auth=caller_proxy_auth,
         )
-        raise HttpTransportError(safe_msg, retry_kind=rkind, status_code=st_code) from None
+        raise HttpTransportError(
+            safe_msg, retry_kind=rkind, status_code=st_code, reason=treason
+        ) from None
 
 
 def make_urllib_http_transport(env: Mapping[str, str] | None = None) -> HttpTransport:
