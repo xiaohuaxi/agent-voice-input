@@ -4137,7 +4137,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
             td_path = Path(td)
             fake_bin, cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
             env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
-            cfg = Config(refiner=RefinerConfig(provider="codex-cli", timeout_sec=0.35, max_retries=0))
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", timeout_sec=10.0, max_retries=0))
             ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
             try:
                 # Establish ready=True baseline
@@ -4178,7 +4178,8 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
 
                 # 3. Ordinary turn timeout (slow_uninterruptible)
                 cfg_path.write_text(json.dumps({"turn_behavior": "slow_uninterruptible"}), encoding="utf-8")
-                r_tmo = ref.refine("turn tmo", session_key="s-tmo")
+                with mock.patch.object(cfg.refiner, "timeout_sec", 0.35):
+                    r_tmo = ref.refine("turn tmo", session_key="s-tmo")
                 self.assertEqual(r_tmo.used_fallback, "asr_draft")
                 self.assertTrue(
                     "did not finish within" in r_tmo.warning or "timed out" in r_tmo.warning,
