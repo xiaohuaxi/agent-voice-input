@@ -1390,18 +1390,6 @@ def _list_tty_processes_detailed(
     )
 
 
-def _list_tty_processes(
-    norm_tty: str,
-    proc_root: Path | None = None,
-    window_pid: int = 0,
-) -> tuple[set[int], list[tuple[int, str]], bool]:
-    """Return ``(live_pids, interactive_agents, has_mux)`` on ``norm_tty`` via bounded ``ps``."""
-    live_pids, agents, has_mux, _starts, _argvs, _rows = _list_tty_processes_detailed(
-        norm_tty, proc_root, window_pid=window_pid
-    )
-    return live_pids, agents, has_mux
-
-
 def _extract_claude_fd_matches(
     fd_targets: Sequence[str],
     cl_proj_dir: Path | None,

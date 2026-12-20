@@ -3836,10 +3836,6 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 )
                 with (
                     mock.patch(
-                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
-                        return_value=(set(), [], False, {}, {}, []),
-                    ),
-                    mock.patch(
                         "agent_voice_input.session_ctx._list_tty_processes_detailed",
                         return_value=(set(), [], False, {}, {}, []),
                     ),
@@ -4390,10 +4386,6 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 )
                 tracker.remote_manager = _SpyRemoteMgr()  # type: ignore[assignment]
                 with (
-                    mock.patch(
-                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
-                        return_value=(set(), [], False, {}, {}, []),
-                    ),
                     mock.patch(
                         "agent_voice_input.session_ctx._list_tty_processes_detailed",
                         return_value=(set(), [], False, {}, {}, []),

@@ -181,7 +181,6 @@ from .workspace_ctx import (
     _dedupe_hotwords_ci,
     _effective_is_wsl,
     _expand_home_prefix,
-    _file_stems_for_hotwords,
     _resolve_safe_local_dir,
     extract_turn_hotwords,
     get_builtin_agent_hotwords,
@@ -4017,10 +4016,6 @@ class SessionTracker:
             deadline=deadline,
             cancel_token=cancel_token,
         )
-
-    def _fallback_workspace_stems(self, cwd: str) -> list[str]:
-        files = self._get_repo_files(cwd) or self._get_shallow_files(cwd)
-        return _file_stems_for_hotwords(files) if files else []
 
     def active_session_cwds(self) -> list[str]:
         with self._lock:

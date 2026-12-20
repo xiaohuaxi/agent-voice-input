@@ -637,21 +637,6 @@ def _format_start_hotkey_row(
     return ("Hotkey", f"tap {hotkey} to start/stop")
 
 
-def _format_start_readiness_row(
-    cfg: Config,
-    *,
-    asr_ready: bool,
-    hotkey_ready: bool = True,
-    warming_up: bool = False,
-) -> tuple[str, str] | None:
-    if not asr_ready:
-        return (
-            "Warning",
-            "no Stage 1 ASR key configured; run 'agent-voice-input doctor' before dictating",
-        )
-    return _format_start_hotkey_row(cfg, hotkey_ready=hotkey_ready, warming_up=warming_up)
-
-
 def _build_daemon_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     src_root = Path(__file__).resolve().parents[1]
     child_env = _sanitize_daemon_tmux_env(os.environ if base_env is None else base_env)

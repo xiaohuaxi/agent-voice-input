@@ -1373,33 +1373,6 @@ def _resolve_by_window_tty_detailed(
     return None, False, None
 
 
-def _resolve_by_window_tty(
-    norm_tty: str,
-    *,
-    norm_cwd: str,
-    window_pid: int = 0,
-    window_title: str,
-    runtime_dirs: Sequence[Path],
-    home: Path,
-    proc_root: Path | None,
-    claimed_claude_sids: Mapping[str, int] | None = None,
-    allow_agy_global_lock_fallback: bool = True,
-) -> tuple[SessionMatch | None, bool]:
-    """Resolve active session bound to ``norm_tty``; return ``(match, stop_fallback)``."""
-    hit, stop_fb, _ev = _resolve_by_window_tty_detailed(
-        norm_tty,
-        norm_cwd=norm_cwd,
-        window_pid=window_pid,
-        window_title=window_title,
-        runtime_dirs=runtime_dirs,
-        home=home,
-        proc_root=proc_root,
-        claimed_claude_sids=claimed_claude_sids,
-        allow_agy_global_lock_fallback=allow_agy_global_lock_fallback,
-    )
-    return hit, stop_fb
-
-
 def _scan_nonproc_fallback_sessions(
     home: Path,
     runtime_dirs: Sequence[Path],

@@ -1275,7 +1275,6 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         for target, val in (
-            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
@@ -3157,7 +3156,6 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         for target, val in (
-            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
@@ -4475,7 +4473,6 @@ class TestR1ColdReviewFixes(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         for target, val in (
-            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
@@ -5359,7 +5356,6 @@ class TestR2ColdReviewFixes(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         for target, val in (
-            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
@@ -6091,7 +6087,6 @@ class TestR3ColdReviewFixes(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         for target, val in (
-            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
@@ -6633,7 +6628,6 @@ class TestR4ColdReviewFixes(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         for target, val in (
-            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),

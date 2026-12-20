@@ -330,10 +330,6 @@ class DeferredPasteController:
             self._log_disarmed(expired_seq, "expired")
         return False
 
-    @staticmethod
-    def _matches_target(probe: DeferredProbeResult | None, slot: _DeferredSlot) -> bool:
-        return DeferredPasteController._probe_failure_reason(probe, slot, check_target=True) is None
-
     def _probe_slot(self, slot: _DeferredSlot) -> DeferredProbeResult | None:
         want_title = slot.origin_win.hwnd if (slot.mode == "same_window_away" and slot.away_title) else 0
         return self._safe_probe(

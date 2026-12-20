@@ -782,10 +782,6 @@ class VoiceInputDaemon:
         st = inspect_chatgpt_oauth_status(self._refiner_env)
         return st, self._oauth_snapshot_from_status(st)
 
-    def _snapshot_oauth_state(self) -> tuple[str, str, str, bool, bool, bool]:
-        _, snap = self._inspect_oauth_state()
-        return snap
-
     def _sync_codex_cli_pipeline_status(self, refiner: BaseRefiner) -> None:
         """Bidirectionally sync ``active_pipeline['refiner']`` and ``summary`` from ``CodexCliRefiner.runtime_status()``."""
         runtime_status_fn = getattr(refiner, "runtime_status", None)

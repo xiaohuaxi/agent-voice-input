@@ -1201,15 +1201,6 @@ class _NoDnsProxyHandler(urllib.request.ProxyHandler):
         return self.parent.open(req, timeout=req.timeout)
 
 
-_INITIAL_PROXIES = urllib.request.getproxies()
-_SAFE_OPENER = urllib.request.build_opener(
-    _NoDnsProxyHandler(_INITIAL_PROXIES),
-    _SplitTimeoutHTTPHandler(),
-    _SplitTimeoutHTTPSHandler(),
-    _SameOriginSafeRedirectHandler(),
-)
-_DEFAULT_SAFE_OPENER = _SAFE_OPENER
-
 _OriginKey = tuple[str, str, int, str]
 _MAX_REDIRECTS = 5
 _SLEEP_WALL_DRIFT_SEC: float = 15.0

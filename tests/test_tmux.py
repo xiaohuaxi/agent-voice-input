@@ -148,7 +148,6 @@ class TmuxMockUnitTests(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         for target, val in (
-            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
             ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
@@ -3063,10 +3062,6 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
         #    with allow_unscoped_fallback=False (both plain title and stale tmux title tag).
         with (
             tempfile.TemporaryDirectory(prefix="avi-p2-tmux-iso-") as td,
-            mock.patch(
-                "agent_voice_input.session_discovery._list_tty_processes_detailed",
-                return_value=(set(), [], False, {}, {}, []),
-            ),
             mock.patch(
                 "agent_voice_input.session_ctx._list_tty_processes_detailed",
                 return_value=(set(), [], False, {}, {}, []),

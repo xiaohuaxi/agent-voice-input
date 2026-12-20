@@ -1567,10 +1567,6 @@ class TestCaptureLaneB1(unittest.TestCase):
                 with (
                     mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
                     mock.patch(
-                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
-                        return_value=(set(), [], False, {}, {}, []),
-                    ),
-                    mock.patch(
                         "agent_voice_input.session_ctx._list_tty_processes_detailed",
                         return_value=(set(), [], False, {}, {}, []),
                     ),
@@ -1646,10 +1642,6 @@ class TestCaptureLaneB1(unittest.TestCase):
             try:
                 with (
                     mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
-                    mock.patch(
-                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
-                        return_value=(set(), [], False, {}, {}, []),
-                    ),
                     mock.patch(
                         "agent_voice_input.session_ctx._list_tty_processes_detailed",
                         return_value=(set(), [], False, {}, {}, []),
@@ -1909,10 +1901,6 @@ class TestCaptureLaneB1(unittest.TestCase):
                     mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
                     mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_ps_rows),
                     mock.patch(
-                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
-                        return_value=(set(), [], False, {}, {}, []),
-                    ),
-                    mock.patch(
                         "agent_voice_input.session_ctx._list_tty_processes_detailed",
                         return_value=(set(), [], False, {}, {}, []),
                     ),
@@ -1965,10 +1953,6 @@ class TestCaptureLaneB1(unittest.TestCase):
             try:
                 with (
                     mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
-                    mock.patch(
-                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
-                        return_value=(set(), [], False, {}, {}, []),
-                    ),
                     mock.patch(
                         "agent_voice_input.session_ctx._list_tty_processes_detailed",
                         return_value=(set(), [], False, {}, {}, []),
@@ -2066,10 +2050,6 @@ class TestCaptureLaneB1(unittest.TestCase):
                 with (
                     mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
                     mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_ps_rows),
-                    mock.patch(
-                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
-                        return_value=(set(), [], False, {}, {}, []),
-                    ),
                     mock.patch(
                         "agent_voice_input.session_ctx._list_tty_processes_detailed",
                         return_value=(set(), [], False, {}, {}, []),

@@ -62,9 +62,6 @@ def _render_init_config_toml(
     )
 
 
-_INIT_CONFIG_TOML = _render_init_config_toml()
-
-
 _INIT_ENV_TEMPLATE = """\
 # agent-voice-input API credentials (chmod 600)
 # For cloud ASR, uncomment and fill in 1 Stage 1 speech recognition key below
