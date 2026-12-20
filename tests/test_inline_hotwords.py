@@ -1619,10 +1619,145 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
             self.assertFalse(res.applied)
             self.assertFalse(res.changed)
             self.assertEqual(res.skipped_reasons, (LOCK_BUSY_SKIPPED_REASON,))
+            self.assertEqual(res.reason_codes, ("lock_busy",))
             self.assertEqual(res.toast_text, LOCK_BUSY_TOAST)
             self.assertIsNotNone(res.error)
             self.assertLess(elapsed, 2.0)
             self.assertEqual(personal.read_text(encoding="utf-8"), "ExistingTerm\n")
+
+    def test_recent_utterance_buffer_clear_scope_isolation_and_empty_noop(self) -> None:
+        buf = RecentUtteranceBuffer(maxlen=2, ttl_sec=180.0)
+        buf.record("旧错句A", "旧错句A", mode="agent", scope_key="session:s1", now=10.0)
+        buf.record("旧错句B", "旧错句B", mode="agent", scope_key="session:s2", now=11.0)
+        buf.record("旧错句G", "旧错句G", mode="general", scope_key="app:wechat|hwnd:1|title:Chat", now=12.0)
+
+        # Empty/whitespace scope_key is a safe no-op
+        buf.clear_scope("")
+        buf.clear_scope("   ")
+        self.assertEqual(len(buf.query(mode="agent", scope_key="session:s1", now=15.0)), 1)
+        self.assertEqual(len(buf.query(mode="agent", scope_key="session:s2", now=15.0)), 1)
+
+        # Clearing session:s1 removes only session:s1, leaving session:s2 and general intact
+        buf.clear_scope("session:s1")
+        self.assertEqual(buf.query(mode="agent", scope_key="session:s1", now=15.0), ())
+        self.assertEqual(len(buf.query(mode="agent", scope_key="session:s2", now=15.0)), 1)
+        self.assertEqual(len(buf.query(mode="general", scope_key="app:wechat|hwnd:1|title:Chat", now=15.0)), 1)
+
+        # Clearing general scope clears only that scope
+        buf.clear_scope("app:wechat|hwnd:1|title:Chat")
+        self.assertEqual(
+            buf.query(mode="general", scope_key="app:wechat|hwnd:1|title:Chat", now=15.0),
+            (),
+        )
+        self.assertEqual(len(buf.query(mode="agent", scope_key="session:s2", now=15.0)), 1)
+
+    def test_inline_add_alias_blocks_two_char_ascii_allows_two_char_cjk_and_remove_alias(self) -> None:
+        # 1. Online parse rejects 2-char pure-ASCII add_alias (ai/go/an) with short_ascii_alias
+        for term, bad_alias in (("OpenAI", "ai"), ("Golang", "go"), ("Anthropic", "an")):
+            raw = (
+                f'<avi_hotword_ops>{{"v":1,"ops":[{{"op":"add_alias","term":"{term}","alias":"{bad_alias}"}}]}}'
+                "</avi_hotword_ops>"
+            )
+            parsed = strip_and_parse_inline_hotwords(
+                raw,
+                draft=f"总是把 {bad_alias} 听错成 {term}，加进词库",
+            )
+            self.assertEqual(parsed.kind, "normal", (term, bad_alias))
+            self.assertEqual(parsed.ops, (), (term, bad_alias))
+            self.assertEqual(parsed.reason_codes, ("short_ascii_alias",))
+            self.assertTrue(any("short_ascii_alias" in r for r in parsed.rejected_reasons))
+
+        # 2. Online parse still allows 2-char Chinese alias (e.g. 千问)
+        parsed_cjk = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":[{"op":"add_alias","term":"Qwen","alias":"千问"}]}</avi_hotword_ops>',
+            draft="总是把千问听错，映射到 Qwen 加进热词库",
+        )
+        self.assertEqual(parsed_cjk.kind, "pure_command")
+        self.assertEqual(parsed_cjk.ops, (InlineHotwordOp("add_alias", "Qwen", "千问"),))
+        self.assertEqual(parsed_cjk.reason_codes, ())
+
+        # 3. Direct apply_inline_hotword_ops also blocks 2-char ASCII add_alias while allowing
+        #    2-char Chinese add_alias and remove_alias for a pre-existing 2-char ASCII alias
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            app_dir = home / ".agent-voice-input"
+            (app_dir / "hotwords").mkdir(parents=True)
+            env = {"HOME": str(home), "AGENT_VOICE_INPUT_HOME": str(app_dir)}
+            personal = app_dir / "hotwords" / "personal.txt"
+            personal.write_text("LegacyTerm <- go\n", encoding="utf-8")
+
+            res_ascii = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("add_alias", "OpenAI", "ai")],
+                env=env,
+            )
+            self.assertFalse(res_ascii.changed)
+            self.assertEqual(res_ascii.reason_codes, ("short_ascii_alias",))
+            self.assertIn("short_ascii_alias", res_ascii.skipped_reasons[0])
+            self.assertNotIn("OpenAI", personal.read_text(encoding="utf-8"))
+
+            res_cjk = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("add_alias", "Qwen", "千问")],
+                env=env,
+            )
+            self.assertTrue(res_cjk.changed)
+            self.assertEqual(res_cjk.reason_codes, ())
+            self.assertIn("Qwen <- 千问", personal.read_text(encoding="utf-8"))
+
+            # Removing a legacy 2-char ASCII alias via inline command remains allowed
+            parsed_rm = strip_and_parse_inline_hotwords(
+                '<avi_hotword_ops>{"v":1,"ops":[{"op":"remove_alias","term":"LegacyTerm","alias":"go"}]}</avi_hotword_ops>',
+                draft="把 LegacyTerm 的别名 go 从词库删掉",
+            )
+            self.assertEqual(parsed_rm.kind, "pure_command")
+            res_rm = apply_inline_hotword_ops(app_dir, parsed_rm.ops, env=env)
+            self.assertTrue(res_rm.changed)
+            self.assertNotIn("<- go", personal.read_text(encoding="utf-8"))
+            self.assertTrue(hw.check_hotwords_file(personal, env=env).ok)
+
+    def test_inline_hotwords_system_addendum_covers_add_term_default_and_recent_grounding(self) -> None:
+        self.assertIn("Default to add_term", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
+        self.assertIn("do NOT create an add_alias for a one-off mishearing", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
+        self.assertIn("Emit add_alias ONLY", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
+        self.assertIn("already listed in <vocabulary_hints>", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
+        self.assertIn("prefer the actual misheard word from <recent_dictation> draft/final", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
+
+    def test_cap_inline_hotword_reasons_whitelist_dedupe_and_limit(self) -> None:
+        self.assertEqual(ihw.cap_inline_hotword_reasons(None), ())
+        self.assertEqual(ihw.cap_inline_hotword_reasons(["ungrounded"], limit=0), ())
+        mixed = [
+            "ungrounded",
+            "SecretTerm",
+            "qdrant",
+            123,
+            "ungrounded",
+            "short_ascii_alias",
+            "invalid_alias",
+            "suppressed",
+            "duplicate",
+            "conflict",
+            "protected",
+            "max_aliases",
+            "secret_blocked",
+            "invalid_op",
+        ]
+        capped = ihw.cap_inline_hotword_reasons(mixed)
+        self.assertEqual(
+            capped,
+            (
+                "ungrounded",
+                "short_ascii_alias",
+                "invalid_alias",
+                "suppressed",
+                "duplicate",
+                "conflict",
+                "protected",
+                "max_aliases",
+            ),
+        )
+        for code in ihw.INLINE_HOTWORD_REASON_CODES:
+            self.assertRegex(code, ihw.INLINE_HOTWORD_REASON_RE)
 
 
 if __name__ == "__main__":

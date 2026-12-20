@@ -82,13 +82,18 @@ class TestHotwords350BudgetAndPreambleV019(unittest.TestCase):
     def test_stage2_preamble_aligned_with_prompts_rule6_alias_exception(self) -> None:
         self.assertIn("豆包 stays 豆包", STAGE2_VOCABULARY_HINTS_PREAMBLE)
         self.assertIn("unless explicitly listed under 'ASR has misheard as:'", STAGE2_VOCABULARY_HINTS_PREAMBLE)
+        self.assertIn("are known examples, not exhaustive", STAGE2_VOCABULARY_HINTS_PREAMBLE)
+        self.assertIn("other close-sounding mishearings", STAGE2_VOCABULARY_HINTS_PREAMBLE)
         self.assertNotIn("<", STAGE2_VOCABULARY_HINTS_PREAMBLE)
         self.assertNotIn(">", STAGE2_VOCABULARY_HINTS_PREAMBLE)
         self.assertIn("Keep correctly recognized Chinese proper nouns in Chinese (e.g., 豆包, 千问)", DICTATION_GOAL_AND_RULES)
         self.assertIn("explicit spoken-alias mapping in <vocabulary_hints>", DICTATION_GOAL_AND_RULES)
+        self.assertIn("Qwen (ASR has misheard as: 千问)", DICTATION_GOAL_AND_RULES)
+        self.assertNotIn("Qwen <- 千问", DICTATION_GOAL_AND_RULES)
         self.assertIn("takes priority over keeping the Chinese word", REFINER_GENERAL_SYSTEM_PROMPT)
         rendered = format_stage2_vocabulary_hints([HotwordEntry("Doubao", ("豆包误听",))])
         self.assertIn("unless explicitly listed under 'ASR has misheard as:'", rendered)
+        self.assertIn("are known examples, not exhaustive", rendered)
 
 
 class TestHotwordsAddTopAndRemoveInPlaceCoreV019(unittest.TestCase):

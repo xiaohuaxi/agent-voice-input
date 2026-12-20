@@ -422,6 +422,11 @@ def validate_hotword_alias(raw: str) -> str:
     return alias
 
 
+def is_short_ascii_hotword_alias(alias: str) -> bool:
+    """Return True for 2-character pure-ASCII aliases that carry high false-replacement risk."""
+    return len(alias) == 2 and alias.isascii()
+
+
 def validate_hotword_aliases(
     term: str,
     aliases: Sequence[str],
@@ -465,7 +470,7 @@ def validate_hotword_aliases(
     for alias in clean:
         # Deliberate boundary: 2-character non-ASCII aliases (e.g. CJK "千问"/"黑盒"/"私信") are normal
         # phonetic mishearings; warn only on 2-character pure-ASCII aliases (e.g. "ai"/"go") with high collision risk.
-        if len(alias) == 2 and alias.isascii():
+        if is_short_ascii_hotword_alias(alias):
             warnings.append(
                 f"2-character mishearing alias {alias!r} for {term_clean!r} may risk colliding with common words; "
                 "keep only if you observe repeated ASR mishearings"

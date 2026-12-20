@@ -34,9 +34,11 @@ SINGLE_HOP_HOTWORDS_MAX_ITEMS: int = STAGE2_HOTWORDS_MAX_ITEMS
 SINGLE_HOP_HOTWORDS_MAX_CHARS: int = STAGE2_HOTWORDS_MAX_CHARS
 STAGE2_VOCABULARY_HINTS_PREAMBLE: str = (
     "Speaker's personal names/terms. Use ONLY to fix a draft word that sounds like an entry "
-    "AND clearly means it in context; otherwise ignore. Never insert unspoken terms, never "
-    "translate a correctly recognized native word (豆包 stays 豆包, unless explicitly listed "
-    "under 'ASR has misheard as:'), never mention this list."
+    "AND clearly means it in context; otherwise ignore. Entries under 'ASR has misheard as:' "
+    "are known examples, not exhaustive—still map other close-sounding mishearings to the "
+    "listed canonical term when context clearly refers to it. Never insert unspoken terms, "
+    "never translate a correctly recognized native word (豆包 stays 豆包, unless explicitly "
+    "listed under 'ASR has misheard as:'), never mention this list."
 )
 
 _OPENAI_KEYWORD_FORBIDDEN_RE = _XML_BRACKET_RE

@@ -518,6 +518,23 @@ class TestDiagnoseStartupFields(unittest.TestCase):
                 "inline_hotwords_ops": "not-an-int",
                 "inline_hotwords_changed": "yes",
                 "inline_hotwords_error": 1,
+                "inline_hotword_reasons": [
+                    "ungrounded",
+                    "short_ascii_alias",
+                    "ungrounded",
+                    "SecretTerm",
+                    "qdrant",
+                    "bad reason!",
+                    123,
+                    "protected",
+                    "suppressed",
+                    "duplicate",
+                    "conflict",
+                    "max_aliases",
+                    "secret_blocked",
+                    "invalid_op",
+                    "write_error",
+                ],
             },
             lambda s: s,
         )
@@ -525,6 +542,29 @@ class TestDiagnoseStartupFields(unittest.TestCase):
         self.assertNotIn("inline_hotwords_ops", san_bad)
         self.assertNotIn("inline_hotwords_changed", san_bad)
         self.assertNotIn("inline_hotwords_error", san_bad)
+        # Strict allowlist: deduped, capped at 8, drops non-whitelisted / term text / non-strings
+        self.assertEqual(
+            san_bad["inline_hotword_reasons"],
+            [
+                "ungrounded",
+                "short_ascii_alias",
+                "protected",
+                "suppressed",
+                "duplicate",
+                "conflict",
+                "max_aliases",
+                "secret_blocked",
+            ],
+        )
+        # Empty/all-invalid inline_hotword_reasons is omitted sparsely
+        san_empty = _sanitize_diag_record(
+            {
+                "delivery_status": "inline_command",
+                "inline_hotword_reasons": ["SecretTerm", "not_a_valid_code"],
+            },
+            lambda s: s,
+        )
+        self.assertNotIn("inline_hotword_reasons", san_empty)
 
     def test_diag_and_transcripts_producer_consumer_roundtrip(self) -> None:
         from agent_voice_input.audio_proc import AudioGateResult, append_transcript_record

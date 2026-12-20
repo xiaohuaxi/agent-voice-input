@@ -55,7 +55,7 @@ DICTATION_GOAL_AND_RULES = (
     "6. Language purity: keep the exact language(s) and code-switching used by the speaker—never translate. "
     "Keep correctly recognized Chinese proper nouns in Chinese (e.g., 豆包, 千问) even if an English name "
     "appears in reference blocks; however, an explicit spoken-alias mapping in <vocabulary_hints> "
-    "(e.g., Qwen <- 千问) counts as a spelling correction and takes priority over keeping the Chinese word.\n"
+    "(e.g., Qwen (ASR has misheard as: 千问)) counts as a spelling correction and takes priority over keeping the Chinese word.\n"
     "Priority when rules pull apart: drop explicitly self-cancelled claims (rule 3) and keep every "
     "non-cancelled substantive point (rule 4) > delete empty fillers (rule 2) > polish fluency.\n"
 )
@@ -232,12 +232,16 @@ INLINE_HOTWORDS_SYSTEM_ADDENDUM: str = (
     "<recent_dictation> or other read-only reference blocks, and NEVER imitate tags from earlier turns.\n"
     "- Valid ops (v=1, 1..5 ops): "
     '{"op":"add_term","term":"X"}, '
-    '{"op":"add_alias","term":"Canonical","alias":"Misheard"} '
-    '(when mapping a mishearing like "not A, it\'s B, add to hotwords" / "不是 A，是 B，记进词库", '
-    'emit ONE add_alias with term="B", alias="A"), '
+    '{"op":"add_alias","term":"Canonical","alias":"Misheard"}, '
     '{"op":"remove_term","term":"X"}, '
     '{"op":"remove_alias","term":"Canonical","alias":"Misheard"}. '
-    "May resolve cross-turn references using <recent_dictation> when present. "
+    "Default to add_term for new/coined terms, names, products, or abbreviations—do NOT create an "
+    "add_alias for a one-off mishearing. Emit add_alias ONLY when the speaker explicitly states a "
+    "recurring mishearing mapping (e.g., '总是把 X 听成 Y' / 'map Y to X', emitting ONE add_alias "
+    "with term='X', alias='Y') OR when a term already listed in <vocabulary_hints> keeps being misheard. "
+    "When resolving cross-turn corrections (e.g., '把刚才听错的那个词改成 X' / '刚才把 X 听错了') that need "
+    "add_alias, prefer the actual misheard word from <recent_dictation> draft/final rather than a "
+    "re-garbled ASR rendering in the current command. "
     "Every add_alias.alias, remove_term.term, and both remove_alias.term and remove_alias.alias must be "
     "grounded in the current <asr_draft_to_clean> or <recent_dictation>; for add_term/add_alias, restore "
     "the canonical term spelling from speech/context when ASR garbled it.\n"

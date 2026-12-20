@@ -169,7 +169,7 @@ class TestHudAndPromptsScenarios(unittest.TestCase):
             prompts_mod.SINGLE_HOP_GENERAL_SYSTEM_PROMPT,
         ):
             self.assertIn("豆包", full_prompt)
-            self.assertIn("Qwen <- 千问", full_prompt)
+            self.assertIn("Qwen (ASR has misheard as: 千问)", full_prompt)
 
         # Fast paths
         self.assertEqual(prompts_mod.strip_vocabulary_hints_echo(""), "")

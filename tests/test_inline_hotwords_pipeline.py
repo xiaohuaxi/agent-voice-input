@@ -965,14 +965,20 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 entries_by_term = {e.term: e.aliases for e in table.entries}
                 self.assertIn("SecretTermAlpha", entries_by_term)
                 self.assertIn("卡夫卡", entries_by_term["SecretTermAlpha"])
-                # Pure command MUST NOT write general_history, archive, failed/, or recent_utterances
+                # Pure command MUST NOT write general_history, failed/, or recent_utterances;
+                # with [archive] explicitly enabled it archives under the exact 16-field contract (final="").
+                daemon.wait_pending_archives(timeout_sec=3.0)
                 self.assertEqual(daemon._recent_utterances.query(mode="general", scope_key=wechat_scope), ())
                 self.assertEqual(
                     daemon.general_history.snapshot(process=win.process, bundle_id=win.bundle_id), ()
                 )
-                self.assertFalse(
-                    any((app_dir / "transcripts").glob("*.jsonl")) if (app_dir / "transcripts").exists() else False
-                )
+                tr_files = list((app_dir / "transcripts").glob("*.jsonl")) if (app_dir / "transcripts").exists() else []
+                self.assertEqual(len(tr_files), 1)
+                tr_rows = [json.loads(ln) for ln in tr_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(tr_rows), 1)
+                self.assertEqual(len(tr_rows[0]), 16)
+                self.assertEqual(tr_rows[0]["draft"], drafts[0])
+                self.assertEqual(tr_rows[0]["final"], "")
                 self.assertFalse(any((rt_dir / "failed").glob("*.wav")) if (rt_dir / "failed").exists() else False)
                 # Toast emitted via layer="toast", clear_main=False, duration_ms=6000
                 toasts_1 = [c for c in plat.hud_calls if c.get("layer") == "toast"]
@@ -1011,10 +1017,10 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 self.assertIn("帮我发个消息说明天开会。", gh_text)
                 self.assertNotIn("avi_hotword_ops", gh_text)
                 self.assertNotIn("MixedTermBeta", gh_text)
-                # recent_utterances recorded turn 2 (normal) and turn 4 (mixed)
+                # recent_utterances cleared stale turn 2 on MixedTermBeta write, then recorded clean turn 4 ONLY
                 rec_buf = daemon._recent_utterances.query(mode="general", scope_key=wechat_scope)
-                self.assertEqual(len(rec_buf), 2)
-                self.assertEqual(rec_buf[-1].final, "帮我发个消息说明天开会。")
+                self.assertEqual(len(rec_buf), 1)
+                self.assertEqual(rec_buf[0].final, "帮我发个消息说明天开会。")
                 toasts_4 = [c for c in plat.hud_calls if c.get("layer") == "toast"]
                 self.assertEqual(len(toasts_4), 3)
                 self.assertEqual(toasts_4[-1].get("duration_ms"), 6000)
@@ -1040,14 +1046,19 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 diag_rows = [json.loads(line) for line in diag_raw.splitlines() if line.strip()]
                 self.assertGreaterEqual(len(diag_rows), 5)
 
-                # Safe enums & counts ARE present
+                # Safe enums & counts ARE present; inline_hotword_reasons is sparse and whitelisted
                 self.assertEqual(diag_rows[0]["inline_hotwords_kind"], "pure_command")
                 self.assertEqual(diag_rows[0]["inline_hotwords_ops"], 1)
                 self.assertEqual(diag_rows[0]["inline_hotwords_changed"], 1)
                 self.assertEqual(diag_rows[0]["paste_reason"], "inline_command")
+                self.assertNotIn("inline_hotword_reasons", diag_rows[0])
+                self.assertEqual(diag_rows[1].get("inline_hotword_reasons"), ["invalid_json"])
+                self.assertEqual(diag_rows[2].get("inline_hotword_reasons"), ["protected"])
                 self.assertEqual(diag_rows[3]["inline_hotwords_kind"], "mixed")
                 self.assertEqual(diag_rows[3]["inline_hotwords_changed"], 1)
+                self.assertNotIn("inline_hotword_reasons", diag_rows[3])
                 self.assertTrue(diag_rows[4].get("inline_hotwords_error"))
+                self.assertEqual(diag_rows[4].get("inline_hotword_reasons"), ["write_error"])
 
                 # ZERO hotword terms, aliases, raw drafts, or toast copy leak anywhere
                 combined_audit = "\n".join(
@@ -2562,6 +2573,405 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                     self.assertEqual(st_cx.thread_id if st_cx else "", "")
             finally:
                 ref_cx.close()
+
+    def test_recent_buffer_clear_scope_on_pure_mixed_and_preserve_on_noop(self) -> None:
+        """Hotword writes clear same-scope RecentUtteranceBuffer (pure & mixed) without touching other scopes or noops."""
+        from agent_voice_input.inline_hotwords import RecentUtteranceBuffer
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            (app_dir / "hotwords").mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            personal = app_dir / "hotwords" / "personal.txt"
+            personal.write_text("ExistingTerm\n", encoding="utf-8")
+
+            win_a = ForegroundWindow(hwnd=1, process="WeChat", bundle_id="com.tencent.xinWeChat", title="RoomA")
+            win_b = ForegroundWindow(hwnd=2, process="Slack", bundle_id="com.tinyspeck.slackmacgap", title="RoomB")
+            scope_a = f"app:{normalize_app_bucket_id(process=win_a.process, bundle_id=win_a.bundle_id)}|hwnd:{win_a.hwnd}|title:{win_a.title}"
+            scope_b = f"app:{normalize_app_bucket_id(process=win_b.process, bundle_id=win_b.bundle_id)}|hwnd:{win_b.hwnd}|title:{win_b.title}"
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            wav = _make_voiced_wav()
+
+            # --- Part 1: VoiceInputDaemon (finalize_commit_slot_outcome) ---
+            plat = _ScriptedPlatform(win_a)
+            daemon_drafts = [
+                "房间A旧错句卡夫卡",
+                "房间B保留句",
+                # Turn 3 (RoomA): noop add existing term -> MUST NOT clear RoomA buffer
+                "把 ExistingTerm 加进词库",
+                # Turn 4 (RoomA): pure_command adds NewPureTerm -> MUST clear RoomA, leave RoomB intact
+                "把 NewPureTerm 加进词库",
+                # Turn 5 (RoomA): seed another stale draft
+                "房间A第二条旧错句",
+                # Turn 6 (RoomA): mixed adds NewMixedTerm -> MUST clear stale turn 5 BEFORE recording clean turn 6
+                "发给同事说方案定了，顺便把 NewMixedTerm 加进词库",
+            ]
+            daemon_outs = [
+                "房间A旧错句卡夫卡。",
+                "房间B保留句。",
+                _ops_tag({"op": "add_term", "term": "ExistingTerm"}),
+                _ops_tag({"op": "add_term", "term": "NewPureTerm"}),
+                "房间A第二条旧错句。",
+                "发给同事说方案定了。\n" + _ops_tag({"op": "add_term", "term": "NewMixedTerm"}),
+            ]
+            d_idx = {"n": 0}
+
+            def _d_resp(_b: dict[str, Any]) -> str:
+                txt = daemon_outs[d_idx["n"]]
+                d_idx["n"] += 1
+                return txt
+
+            ref = self._make_responses_refiner(cfg, env, _d_resp)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=_SeqAsr(daemon_drafts),
+                refiner=ref,
+                runtime_dir=rt_dir,
+            )
+            try:
+                _run_daemon_turn(daemon, wav, seq_id=1, win=win_a)
+                _run_daemon_turn(daemon, wav, seq_id=2, win=win_b)
+                self.assertEqual(len(daemon._recent_utterances.query(mode="general", scope_key=scope_a)), 1)
+                self.assertEqual(len(daemon._recent_utterances.query(mode="general", scope_key=scope_b)), 1)
+
+                # Turn 3 noop: RoomA buffer MUST be preserved
+                _run_daemon_turn(daemon, wav, seq_id=3, win=win_a)
+                self.assertEqual(len(daemon._recent_utterances.query(mode="general", scope_key=scope_a)), 1)
+                self.assertEqual((daemon.last_result or {}).get("inline_hotword_reasons"), ["duplicate"])
+
+                # Turn 4 pure_command write: RoomA cleared, RoomB untouched
+                _run_daemon_turn(daemon, wav, seq_id=4, win=win_a)
+                self.assertEqual(daemon._recent_utterances.query(mode="general", scope_key=scope_a), ())
+                self.assertEqual(len(daemon._recent_utterances.query(mode="general", scope_key=scope_b)), 1)
+
+                # Turn 5 normal + Turn 6 mixed write: stale turn 5 gone, ONLY clean turn 6 remains
+                _run_daemon_turn(daemon, wav, seq_id=5, win=win_a)
+                self.assertEqual(len(daemon._recent_utterances.query(mode="general", scope_key=scope_a)), 1)
+                _run_daemon_turn(daemon, wav, seq_id=6, win=win_a)
+                rec_a = daemon._recent_utterances.query(mode="general", scope_key=scope_a)
+                self.assertEqual(len(rec_a), 1)
+                self.assertEqual(rec_a[0].final, "发给同事说方案定了。")
+            finally:
+                daemon.stop()
+                ref.close()
+
+            # --- Part 2: run_pipeline_once symmetry ---
+            buf = RecentUtteranceBuffer()
+            buf.record("单次旧句", "单次旧句", mode="general", scope_key=scope_a)
+            buf.record("其他桶", "其他桶", mode="general", scope_key=scope_b)
+            once_outs = [
+                _ops_tag({"op": "add_term", "term": "ExistingTerm"}),  # noop
+                _ops_tag({"op": "add_term", "term": "OncePureTerm"}),  # pure write -> clears scope_a
+                "单次干净正文。\n" + _ops_tag({"op": "add_term", "term": "OnceMixedTerm"}),  # mixed write
+            ]
+            o_idx = {"n": 0}
+
+            def _o_resp(_b: dict[str, Any]) -> str:
+                txt = once_outs[o_idx["n"]]
+                o_idx["n"] += 1
+                return txt
+
+            ref_once = self._make_responses_refiner(cfg, env, _o_resp)
+            try:
+                # Noop does NOT clear scope_a
+                run_pipeline_once(
+                    wav,
+                    cfg=cfg,
+                    asr_provider=_SeqAsr(["把 ExistingTerm 加进词库"]),
+                    refiner=ref_once,
+                    platform=plat,
+                    origin_window=win_a,
+                    deliver_fn=lambda _t, _w: PasteOutcome(True, True, "ok", "WeChat", True),
+                    env=env,
+                    mode="general",
+                    audio_source="live",
+                    runtime_dir=rt_dir,
+                    recent_utterances=buf,
+                )
+                self.assertEqual(len(buf.query(mode="general", scope_key=scope_a)), 1)
+
+                # Pure write clears scope_a, keeps scope_b
+                run_pipeline_once(
+                    wav,
+                    cfg=cfg,
+                    asr_provider=_SeqAsr(["把 OncePureTerm 加进词库"]),
+                    refiner=ref_once,
+                    platform=plat,
+                    origin_window=win_a,
+                    deliver_fn=lambda _t, _w: PasteOutcome(True, True, "ok", "WeChat", True),
+                    env=env,
+                    mode="general",
+                    audio_source="live",
+                    runtime_dir=rt_dir,
+                    recent_utterances=buf,
+                )
+                self.assertEqual(buf.query(mode="general", scope_key=scope_a), ())
+                self.assertEqual(len(buf.query(mode="general", scope_key=scope_b)), 1)
+
+                # Re-seed scope_a then mixed write: clears old, records clean new
+                buf.record("单次旧错句2", "单次旧错句2", mode="general", scope_key=scope_a)
+                run_pipeline_once(
+                    wav,
+                    cfg=cfg,
+                    asr_provider=_SeqAsr(["单次干净正文，把 OnceMixedTerm 加进词库"]),
+                    refiner=ref_once,
+                    platform=plat,
+                    origin_window=win_a,
+                    deliver_fn=lambda _t, _w: PasteOutcome(True, True, "ok", "WeChat", True),
+                    env=env,
+                    mode="general",
+                    audio_source="live",
+                    runtime_dir=rt_dir,
+                    recent_utterances=buf,
+                )
+                rec_once = buf.query(mode="general", scope_key=scope_a)
+                self.assertEqual(len(rec_once), 1)
+                self.assertEqual(rec_once[0].final, "单次干净正文。")
+            finally:
+                ref_once.close()
+
+    def test_pure_command_archive_gates_and_non_inline_empty_final_blocked(self) -> None:
+        """pure_command archives under 16-field contract iff [archive] enabled; non-inline empty final stays blocked."""
+        from agent_voice_input.daemon_pipeline import PipelineResult, _maybe_spawn_utterance_archive
+        from agent_voice_input.audio_proc import AudioGateResult
+
+        expected_16_keys = [
+            "id",
+            "ts",
+            "mode",
+            "agent",
+            "agent_session_id",
+            "duration_sec",
+            "asr_provider",
+            "asr_model",
+            "refiner_provider",
+            "refiner_model",
+            "refiner_fallback",
+            "draft",
+            "final",
+            "audio_file",
+            "version",
+            "build_id",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            app_dir.mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            win = ForegroundWindow(hwnd=3, process="WeChat", bundle_id="com.tencent.xinWeChat", title="ArchChat")
+            plat = _ScriptedPlatform(win)
+            wav = _make_voiced_wav()
+
+            # 1. [archive] disabled -> pure_command writes nothing to transcripts/ or audio/
+            cfg_off = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+                archive=ArchiveConfig(save_transcripts=False, save_audio=False),
+            )
+            ref_off = self._make_responses_refiner(
+                cfg_off, env, lambda _b: _ops_tag({"op": "add_term", "term": "NoArchTerm"})
+            )
+            try:
+                res_off = run_pipeline_once(
+                    wav,
+                    cfg=cfg_off,
+                    asr_provider=_SeqAsr(["把 NoArchTerm 加进热词库"]),
+                    refiner=ref_off,
+                    platform=plat,
+                    origin_window=win,
+                    env=env,
+                    mode="general",
+                    audio_source="live",
+                    runtime_dir=rt_dir,
+                )
+            finally:
+                ref_off.close()
+            self.assertTrue(res_off.ok)
+            self.assertEqual(res_off.final_text, "")
+            self.assertFalse((app_dir / "transcripts").exists())
+
+            # 2. [archive] enabled -> run_pipeline_once pure_command writes exact 16-field JSONL with final=""
+            cfg_on = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+                archive=ArchiveConfig(save_transcripts=True, save_audio=False),
+            )
+            ref_on = self._make_responses_refiner(
+                cfg_on, env, lambda _b: _ops_tag({"op": "add_term", "term": "ArchOnceTerm"})
+            )
+            try:
+                res_on = run_pipeline_once(
+                    wav,
+                    cfg=cfg_on,
+                    asr_provider=_SeqAsr(["把 ArchOnceTerm 加进热词库"]),
+                    refiner=ref_on,
+                    platform=plat,
+                    origin_window=win,
+                    env=env,
+                    mode="general",
+                    audio_source="live",
+                    runtime_dir=rt_dir,
+                )
+            finally:
+                ref_on.close()
+            self.assertTrue(res_on.ok)
+            tr_files = list((app_dir / "transcripts").glob("*.jsonl"))
+            self.assertEqual(len(tr_files), 1)
+            rows = [json.loads(ln) for ln in tr_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(list(rows[0].keys()), expected_16_keys)
+            self.assertEqual(rows[0]["draft"], "把 ArchOnceTerm 加进热词库")
+            self.assertEqual(rows[0]["final"], "")
+            self.assertIsNone(rows[0]["audio_file"])
+
+            # 3. selftest_wav pure_command MUST NOT archive even when [archive] is enabled
+            ref_st = self._make_responses_refiner(
+                cfg_on, env, lambda _b: _ops_tag({"op": "add_term", "term": "SelftestNoArch"})
+            )
+            try:
+                run_pipeline_once(
+                    wav,
+                    cfg=cfg_on,
+                    asr_provider=_SeqAsr(["把 SelftestNoArch 加进热词库"]),
+                    refiner=ref_st,
+                    platform=plat,
+                    origin_window=win,
+                    env=env,
+                    mode="general",
+                    audio_source="selftest_wav",
+                    runtime_dir=rt_dir,
+                )
+            finally:
+                ref_st.close()
+            rows_after_st = [
+                json.loads(ln) for ln in tr_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()
+            ]
+            self.assertEqual(len(rows_after_st), 1)
+
+            # 4. Non-inline empty final_text MUST still be rejected by _maybe_spawn_utterance_archive
+            st_empty = _Stage1State(
+                t_total0=0.0,
+                win=win,
+                eff_mode="general",
+                gate=AudioGateResult(
+                    passed=True,
+                    reason="ok",
+                    wav_bytes=wav,
+                    duration_sec=1.0,
+                    voiced_sec=0.8,
+                    rms_dbfs=-20.0,
+                    gain_db=0.0,
+                ),
+                asr_res=AsrResult(text="空终稿测试", provider="fake", model="m", latency_ms=5),
+            )
+            res_non_inline_empty = PipelineResult(
+                ok=True,
+                seq_id=9,
+                final_text="",
+                asr=st_empty.asr_res,
+                refined=RefinerResult(text="", provider="openai", model="gpt-test", latency_ms=5),
+                gate=st_empty.gate,
+                mode="general",
+            )
+            th_blocked = _maybe_spawn_utterance_archive(
+                cfg=cfg_on,
+                env=env,
+                raw_wav=wav,
+                st=st_empty,
+                res=res_non_inline_empty,
+                audio_source="live",
+                archive_sink=None,
+            )
+            self.assertIsNone(th_blocked)
+
+    def test_diag_inline_hotword_reasons_sparse_and_privacy_safe(self) -> None:
+        """build_pipeline_summary + _sanitize_diag_record emit sparse whitelisted codes with zero term leaks."""
+        from agent_voice_input.daemon_pipeline import PipelineResult
+        from agent_voice_input.diagnose import _sanitize_diag_record
+        from agent_voice_input.inline_hotwords import InlineHotwordApplyResult
+
+        asr = AsrResult(text="把 SecretCanon 的别名 ai 加进词库", provider="fake", model="m", latency_ms=10)
+        # 1. Clean pure_command with zero reasons -> inline_hotword_reasons omitted sparsely
+        res_clean = PipelineResult(
+            ok=True,
+            seq_id=1,
+            final_text="",
+            asr=asr,
+            refined=RefinerResult(
+                text="",
+                provider="openai",
+                model="gpt-test",
+                latency_ms=15,
+                inline_hotwords=InlineHotwordParseResult(
+                    kind="pure_command",
+                    clean_body="",
+                    ops=(InlineHotwordOp("add_term", "SecretCanon"),),
+                    had_sentinel=True,
+                    reason_codes=(),
+                ),
+            ),
+            inline_hotwords_apply=InlineHotwordApplyResult(
+                applied=True,
+                changed=True,
+                dry_run=False,
+                added_terms=("SecretCanon",),
+                reason_codes=(),
+            ),
+        )
+        sum_clean = build_pipeline_summary(1, res_clean)
+        self.assertNotIn("inline_hotword_reasons", sum_clean)
+
+        # 2. Parse + Apply reasons merged, deduplicated, whitelisted, zero term/alias text
+        res_reasons = PipelineResult(
+            ok=True,
+            seq_id=2,
+            final_text="",
+            asr=asr,
+            refined=RefinerResult(
+                text="",
+                provider="openai",
+                model="gpt-test",
+                latency_ms=15,
+                inline_hotwords=InlineHotwordParseResult(
+                    kind="pure_command",
+                    clean_body="",
+                    ops=(InlineHotwordOp("add_term", "SecretCanon"),),
+                    had_sentinel=True,
+                    rejected_reasons=("op[1]: short_ascii_alias", "op[2]: ungrounded alias 'LeakAlias'"),
+                    reason_codes=("short_ascii_alias", "ungrounded"),
+                ),
+            ),
+            inline_hotwords_apply=InlineHotwordApplyResult(
+                applied=False,
+                changed=False,
+                dry_run=False,
+                skipped_reasons=("suppressed_term:SecretCanon", "conflict_with_alias:SecretCanon"),
+                reason_codes=("suppressed", "conflict", "ungrounded"),
+            ),
+        )
+        sum_reasons = build_pipeline_summary(2, res_reasons)
+        self.assertEqual(
+            sum_reasons["inline_hotword_reasons"],
+            ["short_ascii_alias", "ungrounded", "suppressed", "conflict"],
+        )
+        san = _sanitize_diag_record(sum_reasons, lambda s: s)
+        self.assertEqual(
+            san["inline_hotword_reasons"],
+            ["short_ascii_alias", "ungrounded", "suppressed", "conflict"],
+        )
+        serialized = json.dumps(san, ensure_ascii=False)
+        for secret_text in ("SecretCanon", "LeakAlias", "把 SecretCanon"):
+            self.assertNotIn(secret_text, serialized)
 
 
 if __name__ == "__main__":

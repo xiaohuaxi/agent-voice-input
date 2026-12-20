@@ -117,7 +117,7 @@ class TestBundle4PromptsContract(unittest.TestCase):
             # 2. Chinese proper nouns stay Chinese unless explicitly mapped as alias in <vocabulary_hints>
             self.assertIn("豆包", prompt)
             self.assertIn("千问", prompt)
-            self.assertIn("Qwen <- 千问", prompt)
+            self.assertIn("Qwen (ASR has misheard as: 千问)", prompt)
             self.assertIn("counts as a spelling correction and takes priority over keeping the Chinese word", prompt)
 
         # Duplicate sentence removed from GENERAL_MODE_GUIDANCE

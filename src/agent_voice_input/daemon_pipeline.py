@@ -90,6 +90,7 @@ from .inline_hotwords import (
     SECRET_REJECTED_TOAST,
     _contains_secret,
     apply_inline_hotword_ops,
+    cap_inline_hotword_reasons,
 )
 from .llm_common import AsrResult
 from .platform_common import (
@@ -455,6 +456,18 @@ def build_pipeline_summary(
             summary["inline_hotwords_changed"] = bool(res.inline_hotwords_apply.changed)
             if res.inline_hotwords_apply.error:
                 summary["inline_hotwords_error"] = True
+        eff_hw_reasons = cap_inline_hotword_reasons(
+            (
+                *(inline_hw.reason_codes or ()),
+                *(
+                    res.inline_hotwords_apply.reason_codes
+                    if res.inline_hotwords_apply is not None
+                    else ()
+                ),
+            )
+        )
+        if eff_hw_reasons:
+            summary["inline_hotword_reasons"] = list(eff_hw_reasons)
     return summary
 
 
@@ -1566,9 +1579,12 @@ def _maybe_spawn_utterance_archive(
     want_transcripts = bool(cfg.archive.save_transcripts)
     if not (want_audio or want_transcripts):
         return None
-    if not res.ok or not res.final_text.strip() or res.asr is None:
+    if not res.ok or res.asr is None:
         return None
     if res.asr_missed_chunks > 0 or st.asr_missed_chunks > 0:
+        return None
+    is_inline_command = _derive_delivery_status(res, dry_run=False) == "inline_command"
+    if not res.final_text.strip() and not is_inline_command:
         return None
     try:
         rec_ts = st.record_ts if st.record_ts > 0.0 else time.time()
@@ -2494,6 +2510,7 @@ def _apply_inline_hotwords_outcome(
             skipped_reasons=(SECRET_REJECTED_REASON,),
             toast_text=SECRET_REJECTED_TOAST,
             error=None,
+            reason_codes=("secret_blocked",),
         )
     if parse_res.kind not in ("pure_command", "mixed"):
         return None
@@ -2506,6 +2523,7 @@ def _apply_inline_hotwords_outcome(
                 dry_run=dry_run,
                 toast_text="热词指令未生效",
                 error=err_msg,
+                reason_codes=cap_inline_hotword_reasons(parse_res.reason_codes),
             )
         return None
     try:
@@ -2517,6 +2535,7 @@ def _apply_inline_hotwords_outcome(
                 dry_run=dry_run,
                 toast_text="热词更新失败",
                 error="cannot resolve app home directory",
+                reason_codes=("write_error",),
             )
         apply_res = apply_inline_hotword_ops(
             app_dir,
@@ -2532,6 +2551,7 @@ def _apply_inline_hotwords_outcome(
             dry_run=dry_run,
             toast_text="热词更新失败",
             error=str(exc),
+            reason_codes=("write_error",),
         )
     if parse_res.kind == "pure_command" and not apply_res.toast_text:
         return replace(apply_res, toast_text="热词指令未生效")
@@ -2959,7 +2979,14 @@ def run_pipeline_once(
                     redact_fn=eff_redact_str,
                 )
                 st.inline_hotwords_apply = apply_res
-                return _make_pipeline_result(
+                if (
+                    recent_utterances is not None
+                    and apply_res is not None
+                    and apply_res.changed
+                ):
+                    if clear_scope := _resolve_recent_utterance_scope_key(st):
+                        recent_utterances.clear_scope(clear_scope)
+                res_cmd = _make_pipeline_result(
                     seq_id,
                     audio_source,
                     st,
@@ -2972,6 +2999,24 @@ def run_pipeline_once(
                     saved_audio="",
                     inline_hotwords_apply=apply_res,
                 )
+                _maybe_spawn_utterance_archive(
+                    cfg=cfg,
+                    env=eff_env,
+                    raw_wav=raw_wav,
+                    st=st,
+                    res=res_cmd,
+                    audio_source=audio_source,
+                    archive_sink=eff_sink,
+                    creds=eff_creds,
+                    stop_evt=once_archive_stop_evt,
+                    transcode_timeout_sec=(
+                        ONCE_ARCHIVE_TRANSCODE_BUDGET_SEC if archive_sink is None else None
+                    ),
+                    shutdown_grace_sec=(0.0 if archive_sink is None else None),
+                    version=__version__,
+                    build_id=build_id,
+                )
+                return res_cmd
             cand_text = (ref_res.text.strip() if ref_res else "") or st.asr_res.text.strip()
 
             deliver_ms = 0
@@ -3038,6 +3083,13 @@ def run_pipeline_once(
                 else None
             )
             st.inline_hotwords_apply = apply_res
+            if (
+                recent_utterances is not None
+                and apply_res is not None
+                and apply_res.changed
+            ):
+                if clear_scope := _resolve_recent_utterance_scope_key(st):
+                    recent_utterances.clear_scope(clear_scope)
             delivery_failed = paste_out is not None and not paste_out.pasted and not paste_out.clipboard
             saved_p = _stash_failed() if (delivery_failed or st.asr_missed_chunks > 0) else ""
             eff_skip = (
@@ -3800,6 +3852,15 @@ def finalize_commit_slot_outcome(
             redact_fn=eff_redact_text,
         )
         st.inline_hotwords_apply = apply_res
+        if (
+            recent_utterances is not None
+            and apply_res is not None
+            and apply_res.changed
+        ):
+            if clear_scope := _resolve_recent_utterance_scope_key(
+                st, history_gen=recent_utterances_gen
+            ):
+                recent_utterances.clear_scope(clear_scope)
         res_cmd = _make_pipeline_result(
             task.seq_id,
             task.audio_source,
@@ -3813,6 +3874,11 @@ def finalize_commit_slot_outcome(
             saved_audio="",
             inline_hotwords_apply=apply_res,
         )
+        if on_archive_ready is not None:
+            try:
+                on_archive_ready(res_cmd)
+            except Exception:
+                pass
         return summarize_fn(res_cmd), "", 0, ""
 
     final_text = (ref_res.text.strip() if ref_res else "") or st.asr_res.text.strip()
@@ -3869,6 +3935,15 @@ def finalize_commit_slot_outcome(
         else None
     )
     st.inline_hotwords_apply = apply_res
+    if (
+        recent_utterances is not None
+        and apply_res is not None
+        and apply_res.changed
+    ):
+        if clear_scope := _resolve_recent_utterance_scope_key(
+            st, history_gen=recent_utterances_gen
+        ):
+            recent_utterances.clear_scope(clear_scope)
 
     delivery_failed = paste_out is not None and not paste_out.pasted and not paste_out.clipboard
     saved_p = stash_fn() if (delivery_failed or st.asr_missed_chunks > 0) else ""

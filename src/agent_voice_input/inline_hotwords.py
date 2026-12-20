@@ -44,6 +44,67 @@ LOCK_BUSY_SKIPPED_REASON: str = "lock_busy"
 LOCK_BUSY_TOAST: str = "热词库正忙，已跳过本次写入"
 INLINE_HOTWORDS_LOCK_TIMEOUT_SEC: float = 2.5
 
+INLINE_HOTWORD_REASON_RE: re.Pattern[str] = re.compile(r"^[a-z0-9_]{1,40}$")
+INLINE_HOTWORD_REASONS_MAX_ITEMS: int = 8
+INLINE_HOTWORD_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "protocol_literal_in_draft",
+        "forged_boundary_tag",
+        "non_trailing_sentinel",
+        "multiple_sentinels",
+        "unclosed_sentinel",
+        "malformed_sentinel",
+        "invalid_json",
+        "invalid_payload",
+        "unsupported_version",
+        "invalid_ops_list",
+        "secret_blocked",
+        "invalid_op",
+        "invalid_term",
+        "invalid_alias",
+        "short_ascii_alias",
+        "self_alias",
+        "ungrounded",
+        "suppress_unreadable",
+        "suppressed",
+        "conflict",
+        "entry_limit",
+        "max_aliases",
+        "protected",
+        "duplicate",
+        "not_found",
+        "lock_busy",
+        "write_error",
+    }
+)
+
+
+def cap_inline_hotword_reasons(
+    reasons: Sequence[Any] | None,
+    *,
+    limit: int = INLINE_HOTWORD_REASONS_MAX_ITEMS,
+) -> tuple[str, ...]:
+    """Return up to ``limit`` whitelisted, deduplicated inline-hotword reason codes in order."""
+    if not reasons or limit <= 0:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in reasons:
+        if len(out) >= limit:
+            break
+        if not isinstance(item, str):
+            continue
+        tag = item.strip()
+        if (
+            tag
+            and tag not in seen
+            and tag in INLINE_HOTWORD_REASON_CODES
+            and INLINE_HOTWORD_REASON_RE.fullmatch(tag)
+        ):
+            seen.add(tag)
+            out.append(tag)
+    return tuple(out)
+
 DEFAULT_RECENT_UTTERANCE_MAXLEN: int = 2
 DEFAULT_RECENT_UTTERANCE_TTL_SEC: float = 180.0
 MAX_RECENT_UTTERANCE_FIELD_CHARS: int = 180
@@ -373,6 +434,15 @@ class RecentUtteranceBuffer:
             bucket = self._prune_bucket_locked(key, ts)
             return tuple(bucket) if bucket else ()
 
+    def clear_scope(self, scope_key: str) -> None:
+        """Thread-safely drop all buffered utterances matching ``scope_key``."""
+        norm_scope = (scope_key or "").strip()
+        if not norm_scope:
+            return
+        with self._lock:
+            for existing_key in [k for k in self._buckets if k[1] == norm_scope]:
+                self._buckets.pop(existing_key, None)
+
     def clear(self) -> None:
         with self._lock:
             self._buckets.clear()
@@ -461,6 +531,7 @@ class InlineHotwordParseResult:
     had_sentinel: bool = False
     rejected_reasons: tuple[str, ...] = ()
     parse_error: str | None = None
+    reason_codes: tuple[str, ...] = ()
 
 
 def _contains_secret(text: str, redact_fn: Callable[[str], str]) -> bool:
@@ -561,13 +632,14 @@ def _validate_and_fold_ops(
     draft: str,
     recent_utterances: Sequence[RecentUtterance],
     redact_fn: Callable[[str], str] | None = None,
-) -> tuple[tuple[InlineHotwordOp, ...], tuple[str, ...]]:
+) -> tuple[tuple[InlineHotwordOp, ...], tuple[str, ...], tuple[str, ...]]:
     eff_redact = redact_fn if redact_fn is not None else redact_secrets
     if _contains_secret(draft, eff_redact) or _raw_ops_contain_secret(raw_ops, eff_redact):
-        return (), (SECRET_REJECTED_REASON,)
+        return (), (SECRET_REJECTED_REASON,), ("secret_blocked",)
 
     validated: list[InlineHotwordOp] = []
     rejected: list[str] = []
+    reason_codes: list[str] = []
 
     # Deliberate design exception: ``add_term.term`` and ``add_alias.term`` are intentionally
     # NOT required to appear verbatim in ``asr_draft`` because Stage 1 ASR frequently garbles
@@ -578,45 +650,58 @@ def _validate_and_fold_ops(
     for idx, item in enumerate(raw_ops):
         if not isinstance(item, Mapping):
             rejected.append(f"op[{idx}]: expected object")
+            reason_codes.append("invalid_op")
             continue
         op_raw = item.get("op")
         op = op_raw.strip().lower() if isinstance(op_raw, str) else ""
         if op not in VALID_INLINE_HOTWORD_OPS:
             rejected.append(f"op[{idx}]: invalid op {op_raw!r}")
+            reason_codes.append("invalid_op")
             continue
         raw_term = item.get("term")
         if not isinstance(raw_term, str) or not raw_term.strip():
             rejected.append(f"op[{idx}]: missing term")
+            reason_codes.append("invalid_term")
             continue
         try:
             term = hw.validate_hotword_term(raw_term)
         except ValueError as exc:
             rejected.append(f"op[{idx}]: invalid term ({exc})")
+            reason_codes.append("invalid_term")
             continue
 
         if op in ("add_alias", "remove_alias"):
             raw_alias = item.get("alias")
             if not isinstance(raw_alias, str) or not raw_alias.strip():
                 rejected.append(f"op[{idx}]: missing alias")
+                reason_codes.append("invalid_alias")
                 continue
             try:
                 alias = hw.validate_hotword_alias(raw_alias)
             except ValueError as exc:
                 rejected.append(f"op[{idx}]: invalid alias ({exc})")
+                reason_codes.append("invalid_alias")
                 continue
             if alias.lower() == term.lower():
                 rejected.append(f"op[{idx}]: self-referential alias {alias!r}")
+                reason_codes.append("self_alias")
+                continue
+            if op == "add_alias" and hw.is_short_ascii_hotword_alias(alias):
+                rejected.append(f"op[{idx}]: short_ascii_alias")
+                reason_codes.append("short_ascii_alias")
                 continue
             if op == "add_alias" and not _is_text_grounded(
                 alias, draft=draft, recent_utterances=recent_utterances
             ):
                 rejected.append(f"op[{idx}]: ungrounded alias {alias!r}")
+                reason_codes.append("ungrounded")
                 continue
             if op == "remove_alias" and not (
                 _is_text_grounded(term, draft=draft, recent_utterances=recent_utterances)
                 and _is_text_grounded(alias, draft=draft, recent_utterances=recent_utterances)
             ):
                 rejected.append(f"op[{idx}]: ungrounded remove_alias")
+                reason_codes.append("ungrounded")
                 continue
             validated.append(InlineHotwordOp(op=op, term=term, alias=alias))
         else:
@@ -624,6 +709,7 @@ def _validate_and_fold_ops(
                 term, draft=draft, recent_utterances=recent_utterances
             ):
                 rejected.append(f"op[{idx}]: ungrounded remove_term")
+                reason_codes.append("ungrounded")
                 continue
             validated.append(InlineHotwordOp(op=op, term=term))
 
@@ -639,7 +725,7 @@ def _validate_and_fold_ops(
             seen.add(key)
             deduped.append(op_obj)
 
-    return tuple(deduped), tuple(rejected)
+    return tuple(deduped), tuple(rejected), cap_inline_hotword_reasons(reason_codes)
 
 
 def _has_substantive_body(text: str) -> bool:
@@ -702,6 +788,7 @@ def strip_and_parse_inline_hotwords(
             had_sentinel=has_marker,
             rejected_reasons=(),
             parse_error=("draft contains protocol tag literal" if has_marker else None),
+            reason_codes=(("protocol_literal_in_draft",) if has_marker else ()),
         )
 
     open_markers = list(_HOTWORD_OPS_OPEN_MARKER_RE.finditer(text))
@@ -714,12 +801,14 @@ def strip_and_parse_inline_hotwords(
             had_sentinel=False,
             rejected_reasons=(),
             parse_error=None,
+            reason_codes=(),
         )
 
     def _reject(
         body: str,
         parse_error: str | None,
         rejected_reasons: tuple[str, ...] = (),
+        reason_codes: tuple[str, ...] = (),
     ) -> InlineHotwordParseResult:
         # Anti-swallow: an anomalous or rejected sentinel must never replace user speech with
         # stray punctuation or protocol fragments; keep only substantive business prose.
@@ -731,6 +820,7 @@ def strip_and_parse_inline_hotwords(
             had_sentinel=True,
             rejected_reasons=rejected_reasons,
             parse_error=parse_error,
+            reason_codes=cap_inline_hotword_reasons(reason_codes),
         )
 
     # Strict authorization FIRST: require exact single <avi_hotword_ops> + single
@@ -756,20 +846,28 @@ def strip_and_parse_inline_hotwords(
         try:
             payload = json.loads(raw_payload)
         except ValueError as exc:
-            return _reject(clean_body, f"invalid json: {exc}")
+            return _reject(clean_body, f"invalid json: {exc}", reason_codes=("invalid_json",))
 
         if not isinstance(payload, Mapping):
-            return _reject(clean_body, "payload must be a JSON object")
+            return _reject(clean_body, "payload must be a JSON object", reason_codes=("invalid_payload",))
 
         version = payload.get("v")
         if isinstance(version, bool) or version != 1:
-            return _reject(clean_body, f"unsupported protocol version: {version!r}")
+            return _reject(
+                clean_body,
+                f"unsupported protocol version: {version!r}",
+                reason_codes=("unsupported_version",),
+            )
 
         raw_ops = payload.get("ops")
         if not isinstance(raw_ops, list) or not (1 <= len(raw_ops) <= MAX_INLINE_HOTWORD_OPS):
-            return _reject(clean_body, f"ops must be a list of 1..{MAX_INLINE_HOTWORD_OPS} items")
+            return _reject(
+                clean_body,
+                f"ops must be a list of 1..{MAX_INLINE_HOTWORD_OPS} items",
+                reason_codes=("invalid_ops_list",),
+            )
 
-        valid_ops, rejected_reasons = _validate_and_fold_ops(
+        valid_ops, rejected_reasons, reason_codes = _validate_and_fold_ops(
             raw_ops,
             draft=draft,
             recent_utterances=recent_utterances,
@@ -779,7 +877,12 @@ def strip_and_parse_inline_hotwords(
         # Only classify as pure_command when >= 1 valid op survived validation/grounding/redaction
         # AND no business body remains; zero valid ops always fall back to "normal" (never swallow).
         if not valid_ops:
-            return _reject(clean_body, None, rejected_reasons=rejected_reasons)
+            return _reject(
+                clean_body,
+                None,
+                rejected_reasons=rejected_reasons,
+                reason_codes=reason_codes,
+            )
         kind = "pure_command" if not clean_body else "mixed"
 
         return InlineHotwordParseResult(
@@ -789,6 +892,7 @@ def strip_and_parse_inline_hotwords(
             had_sentinel=True,
             rejected_reasons=rejected_reasons,
             parse_error=None,
+            reason_codes=reason_codes,
         )
 
     # Fallback path (strict authorization did not match): leniently strip protocol blocks/tags
@@ -797,18 +901,38 @@ def strip_and_parse_inline_hotwords(
     fallback_body = "" if had_unclosed else _finalize_stripped_body(stripped, draft_low=draft_low)
 
     if "</asr_draft_to_clean" in draft_low:
-        return _reject(fallback_body, "draft contains forged boundary tag")
+        return _reject(
+            fallback_body,
+            "draft contains forged boundary tag",
+            reason_codes=("forged_boundary_tag",),
+        )
     if has_strict_single_pair:
-        return _reject(fallback_body, "sentinel must appear at end of output")
+        return _reject(
+            fallback_body,
+            "sentinel must appear at end of output",
+            reason_codes=("non_trailing_sentinel",),
+        )
     if (
         len(open_markers) > 1
         and len(strict_open) == len(open_markers)
         and len(close_markers) == len(open_markers)
     ):
-        return _reject(fallback_body, "multiple sentinel blocks")
+        return _reject(
+            fallback_body,
+            "multiple sentinel blocks",
+            reason_codes=("multiple_sentinels",),
+        )
     if len(open_markers) == 1 and not close_markers:
-        return _reject(fallback_body, "unclosed sentinel tag")
-    return _reject(fallback_body, "malformed sentinel tag")
+        return _reject(
+            fallback_body,
+            "unclosed sentinel tag",
+            reason_codes=("unclosed_sentinel",),
+        )
+    return _reject(
+        fallback_body,
+        "malformed sentinel tag",
+        reason_codes=("malformed_sentinel",),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -829,6 +953,7 @@ class InlineHotwordApplyResult:
     skipped_reasons: tuple[str, ...] = ()
     toast_text: str = ""
     error: str | None = None
+    reason_codes: tuple[str, ...] = ()
 
 
 def _line_has_keep_comment(raw_line: str) -> bool:
@@ -941,6 +1066,7 @@ class _OpsApplyOutcome:
     suppressed_items: tuple[str, ...]
     suppress_error_items: tuple[str, ...]
     other_skipped_items: tuple[str, ...]
+    reason_codes: tuple[str, ...] = ()
 
     @property
     def has_mutation(self) -> bool:
@@ -1017,6 +1143,7 @@ def _apply_ops_in_memory(
     removed_aliases: list[tuple[str, str]] = []
     noop_items: list[str] = []
     skipped_reasons: list[str] = []
+    reason_codes: list[str] = []
     protected_items: list[str] = []
     suppressed_items: list[str] = []
     suppress_error_items: list[str] = []
@@ -1032,12 +1159,14 @@ def _apply_ops_in_memory(
         op_name = (op_item.op or "").strip().lower()
         if op_name not in VALID_INLINE_HOTWORD_OPS:
             skipped_reasons.append(f"invalid_op:{op_item.op}")
+            reason_codes.append("invalid_op")
             other_skipped_items.append(op_item.term or op_item.op)
             continue
         try:
             term = hw.validate_hotword_term(op_item.term)
         except ValueError:
             skipped_reasons.append(f"invalid_term:{op_item.term}")
+            reason_codes.append("invalid_term")
             other_skipped_items.append(op_item.term or "?")
             continue
         term_low = term.lower()
@@ -1046,23 +1175,28 @@ def _apply_ops_in_memory(
         if op_name == "add_term":
             if suppress_unreliable:
                 skipped_reasons.append(f"suppress_unreadable:{term}")
+                reason_codes.append("suppress_unreadable")
                 suppress_error_items.append(term)
                 continue
             if suppress_table.is_whole_suppressed(term):
                 skipped_reasons.append(f"suppressed_term:{term}")
+                reason_codes.append("suppressed")
                 suppressed_items.append(term)
                 continue
             owners = cur_alias_owners.get(term_low)
             if owners and any(o.lower() != term_low for o in owners):
                 skipped_reasons.append(f"conflict_with_alias:{term}")
+                reason_codes.append("conflict")
                 other_skipped_items.append(term)
                 continue
             existing = existing_entries.get(term_low)
             if existing is not None:
                 noop_items.append(existing.term)
+                reason_codes.append("duplicate")
                 continue
             if len(existing_entries) + 1 > hw.HOTWORDS_MAX_ENTRIES:
                 skipped_reasons.append(f"entry_limit:{term}")
+                reason_codes.append("entry_limit")
                 other_skipped_items.append(term)
                 continue
             _insert_line_at_tier_top(
@@ -1081,37 +1215,50 @@ def _apply_ops_in_memory(
                 alias = hw.validate_hotword_alias(op_item.alias)
             except ValueError:
                 skipped_reasons.append(f"invalid_alias:{op_item.alias}")
+                reason_codes.append("invalid_alias")
                 other_skipped_items.append(f"{term} <- {op_item.alias}")
                 continue
             al_low = alias.lower()
             if al_low == term_low:
                 skipped_reasons.append(f"self_alias:{term}")
+                reason_codes.append("self_alias")
                 other_skipped_items.append(term)
+                continue
+            if hw.is_short_ascii_hotword_alias(alias):
+                skipped_reasons.append(f"short_ascii_alias:{term}")
+                reason_codes.append("short_ascii_alias")
+                other_skipped_items.append(f"{term} <- {alias}")
                 continue
             if suppress_unreliable:
                 skipped_reasons.append(f"suppress_unreadable:{term}")
+                reason_codes.append("suppress_unreadable")
                 suppress_error_items.append(f"{term} <- {alias}")
                 continue
             if suppress_table.is_whole_suppressed(term):
                 skipped_reasons.append(f"suppressed_term:{term}")
+                reason_codes.append("suppressed")
                 suppressed_items.append(term)
                 continue
             if suppress_table.is_alias_suppressed(term, alias):
                 skipped_reasons.append(f"suppressed_alias:{term}<-{alias}")
+                reason_codes.append("suppressed")
                 suppressed_items.append(f"{term} <- {alias}")
                 continue
             term_owners = cur_alias_owners.get(term_low)
             if term_owners and any(o.lower() != term_low for o in term_owners):
                 skipped_reasons.append(f"conflict_with_alias:{term}")
+                reason_codes.append("conflict")
                 other_skipped_items.append(term)
                 continue
             if al_low in existing_entries and al_low != term_low:
                 skipped_reasons.append(f"conflict_with_canonical:{alias}")
+                reason_codes.append("conflict")
                 other_skipped_items.append(f"{term} <- {alias}")
                 continue
             al_owners = cur_alias_owners.get(al_low)
             if al_owners and any(o.lower() != term_low for o in al_owners):
                 skipped_reasons.append(f"conflict_with_other_alias:{alias}")
+                reason_codes.append("conflict")
                 other_skipped_items.append(f"{term} <- {alias}")
                 continue
 
@@ -1120,9 +1267,11 @@ def _apply_ops_in_memory(
                 existing_raw_al_lows = hwe._collect_raw_aliases_for_term(lines, term_low)
                 if al_low in existing_raw_al_lows:
                     noop_items.append(f"{existing.term} <- {alias}")
+                    reason_codes.append("duplicate")
                     continue
                 if len(existing_raw_al_lows) + 1 > hw.MAX_HOTWORD_ALIASES:
                     skipped_reasons.append(f"max_aliases:{existing.term}")
+                    reason_codes.append("max_aliases")
                     other_skipped_items.append(existing.term)
                     continue
                 lines = hwe._update_entry_lines_flat(
@@ -1134,6 +1283,7 @@ def _apply_ops_in_memory(
 
             if len(existing_entries) + 1 > hw.HOTWORDS_MAX_ENTRIES:
                 skipped_reasons.append(f"entry_limit:{term}")
+                reason_codes.append("entry_limit")
                 other_skipped_items.append(term)
                 continue
             _insert_line_at_tier_top(
@@ -1151,9 +1301,11 @@ def _apply_ops_in_memory(
             existing = existing_entries.get(term_low)
             if existing is None:
                 noop_items.append(term)
+                reason_codes.append("not_found")
                 continue
             if _is_term_protected(lines, term_low, existing):
                 skipped_reasons.append(f"protected:{existing.term}")
+                reason_codes.append("protected")
                 protected_items.append(existing.term)
                 continue
             kept_lines: list[str] = []
@@ -1172,6 +1324,7 @@ def _apply_ops_in_memory(
             alias = hw.validate_hotword_alias(op_item.alias)
         except ValueError:
             skipped_reasons.append(f"invalid_alias:{op_item.alias}")
+            reason_codes.append("invalid_alias")
             other_skipped_items.append(f"{term} <- {op_item.alias}")
             continue
         al_low = alias.lower()
@@ -1206,6 +1359,7 @@ def _apply_ops_in_memory(
             _refresh_state()
         else:
             noop_items.append(f"{found_canon or term} <- {alias}")
+            reason_codes.append("not_found")
 
     return _OpsApplyOutcome(
         lines=lines,
@@ -1219,6 +1373,7 @@ def _apply_ops_in_memory(
         suppressed_items=tuple(suppressed_items),
         suppress_error_items=tuple(suppress_error_items),
         other_skipped_items=tuple(other_skipped_items),
+        reason_codes=cap_inline_hotword_reasons(reason_codes),
     )
 
 
@@ -1286,6 +1441,7 @@ def apply_inline_hotword_ops(
                 skipped_reasons=(SECRET_REJECTED_REASON,),
                 toast_text=SECRET_REJECTED_TOAST,
                 error=None,
+                reason_codes=("secret_blocked",),
             )
 
     base_dir = Path(app_dir)
@@ -1340,6 +1496,7 @@ def apply_inline_hotword_ops(
             skipped_reasons=outcome.skipped_reasons,
             toast_text=toast,
             error=None,
+            reason_codes=outcome.reason_codes,
         )
     except hwe.LockBusyError:
         return InlineHotwordApplyResult(
@@ -1349,6 +1506,7 @@ def apply_inline_hotword_ops(
             skipped_reasons=(LOCK_BUSY_SKIPPED_REASON,),
             toast_text=LOCK_BUSY_TOAST,
             error="hotwords edit lock busy",
+            reason_codes=("lock_busy",),
         )
     except (ConfigError, OSError) as exc:
         return InlineHotwordApplyResult(
@@ -1357,4 +1515,5 @@ def apply_inline_hotword_ops(
             dry_run=dry_run,
             toast_text="热词更新失败",
             error=str(exc),
+            reason_codes=("write_error",),
         )

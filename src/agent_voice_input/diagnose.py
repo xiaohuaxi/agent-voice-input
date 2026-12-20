@@ -38,6 +38,11 @@ from .control_ipc import (
     probe_daemon_status,
     read_diag_history,
 )
+from .inline_hotwords import (
+    INLINE_HOTWORD_REASONS_MAX_ITEMS,
+    INLINE_HOTWORD_REASON_CODES,
+    INLINE_HOTWORD_REASON_RE,
+)
 from .session_ctx import SessionTracker
 from .session_model import format_turns_text
 from .workspace_ctx import (
@@ -352,6 +357,26 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
                 clean_reasons.append(tag)
         if clean_reasons:
             clean["asr_retry_reasons"] = clean_reasons
+    if "inline_hotword_reasons" in rec and isinstance(rec["inline_hotword_reasons"], (list, tuple)):
+        clean_hw_reasons: list[str] = []
+        seen_hw_reasons: set[str] = set()
+        for raw_reason in rec["inline_hotword_reasons"]:
+            if len(clean_hw_reasons) >= INLINE_HOTWORD_REASONS_MAX_ITEMS:
+                break
+            if not isinstance(raw_reason, str):
+                continue
+            tag = raw_reason.strip()
+            if (
+                tag
+                and tag not in seen_hw_reasons
+                and tag in INLINE_HOTWORD_REASON_CODES
+                and INLINE_HOTWORD_REASON_RE.fullmatch(tag)
+                and redact_fn(tag) == tag
+            ):
+                seen_hw_reasons.add(tag)
+                clean_hw_reasons.append(tag)
+        if clean_hw_reasons:
+            clean["inline_hotword_reasons"] = clean_hw_reasons
     return clean
 
 
