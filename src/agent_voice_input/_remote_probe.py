@@ -27,6 +27,7 @@ import urllib.parse
 
 PROBE_FRAME_MAGIC = b"__AVI_GZ__\x00"
 PROBE_PROTOCOL_VERSION = 2
+REGISTRY_CLIS: tuple[str, ...] = ("codex", "claude", "agy")
 VALID_PRIOR_SCAN_STATUSES: frozenset[str] = frozenset(
     {"not_requested", "complete", "scan_incomplete", "transient_error", "skipped"}
 )
@@ -2687,10 +2688,9 @@ def _probe_remote_tmux_active_pane(
 
 
 def _ordered_clis(preferred: str | None) -> tuple[str, ...]:
-    all_clis = ("codex", "claude", "agy")
-    if preferred in all_clis:
-        return (preferred, *[c for c in all_clis if c != preferred])
-    return all_clis
+    if preferred in REGISTRY_CLIS:
+        return (preferred, *[c for c in REGISTRY_CLIS if c != preferred])
+    return REGISTRY_CLIS
 
 
 def _scan_remote_registry_token(

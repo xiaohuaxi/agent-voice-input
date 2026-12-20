@@ -16,6 +16,7 @@ from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
 
 from ._remote_probe import (
     PROC_START_TOLERANCE_SEC,
+    REGISTRY_CLIS,
     _HEX_PREFIX_RE,
     _classify_interactive_cli,
     _classify_proc_cli,
@@ -449,7 +450,7 @@ def write_session_registry_entry(
 ) -> Path:
     """Atomically write ``${runtime_dir}/sessions/<cli>-<sid[:8]>.json`` (0700 dirs, 0600 file)."""
     cli_low = cli.strip().lower()
-    if cli_low not in ("codex", "claude", "agy"):
+    if cli_low not in REGISTRY_CLIS:
         raise ValueError(f"unsupported cli for session registry: {cli!r}")
     sid_low = session_id.strip().lower()
     if not _REG_SID_RE.match(sid_low):
@@ -838,7 +839,7 @@ def _lookup_in_registry_detailed(
     distinct_sessions: set[tuple[str, str]] = set()
     for dir_idx, sdir in _iter_trusted_sessions_dirs(runtime_dirs):
         for cli_rank, cli in enumerate(clis):
-            if cli not in ("codex", "claude", "agy"):
+            if cli not in REGISTRY_CLIS:
                 continue
             for reg_file in _iter_matching_registry_files(sdir, cli, prefix):
                 rec = _read_trusted_local_registry_json(reg_file)
@@ -997,7 +998,7 @@ def _collect_stale_registry_ttys(
     ttys: set[str] = set()
     for _dir_idx, sdir in _iter_trusted_sessions_dirs(runtime_dirs):
         for cli in clis:
-            if cli not in ("codex", "claude", "agy"):
+            if cli not in REGISTRY_CLIS:
                 continue
             for reg_file in _iter_matching_registry_files(sdir, cli, prefix):
                 rec = _read_trusted_local_registry_json(reg_file)
@@ -1073,7 +1074,7 @@ def _collect_tmux_bound_session_keys(runtime_dirs: Sequence[Path]) -> set[str]:
             continue
         cli = str(rec.get("cli") or "").strip().lower()
         sid = str(rec.get("session_id") or "").strip().lower()
-        if cli in ("codex", "claude", "agy") and sid:
+        if cli in REGISTRY_CLIS and sid:
             bound.add(f"{cli}:{sid}")
     return bound
 
@@ -1235,7 +1236,7 @@ def _lookup_tty_in_registry(
         reg_tty = normalize_tty_path(str(rec.get("tty") or ""))
         reg_pid = _extract_record_pid(rec)
         cli = str(rec.get("cli") or "").strip().lower()
-        if cli not in ("codex", "claude", "agy"):
+        if cli not in REGISTRY_CLIS:
             continue
 
         if reg_pid > 0 and reg_pid in live_pids:
@@ -1390,7 +1391,7 @@ def _scan_nonproc_fallback_sessions(
 
     for dir_idx, _, rec in _iter_trusted_registry_records(runtime_dirs):
         cli = str(rec.get("cli") or "").strip().lower()
-        if cli not in ("codex", "claude", "agy"):
+        if cli not in REGISTRY_CLIS:
             continue
         validated, _ = _validate_registry_record(
             rec,

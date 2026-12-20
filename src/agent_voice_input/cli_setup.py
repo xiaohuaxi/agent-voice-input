@@ -386,7 +386,9 @@ def _parse_integrate_cli_targets(raw_cli: list[str] | None) -> str | list[str]:
             if tok:
                 tokens.append(tok)
     if not tokens:
-        raise ValueError("--cli must specify 'all' or one or more of: claude, codex, agy")
+        from .integrate import ALL_CLIS
+
+        raise ValueError(f"--cli must specify 'all' or one or more of: {', '.join(ALL_CLIS)}")
     return "all" if tokens == ["all"] else tokens
 
 

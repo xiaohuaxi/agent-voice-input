@@ -2533,6 +2533,12 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertEqual(cli_mod.main(["integrate", "--cli", "unknown"]), 2)
             self.assertIn("unsupported CLI target", err_bad.getvalue())
 
+            # Empty --cli token list returns exit code 2 and lists all integrate targets (incl. powershell)
+            err_empty = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr", err_empty):
+                self.assertEqual(cli_mod.main(["integrate", "--cli", ","]), 2)
+            self.assertIn("claude, codex, agy, powershell", err_empty.getvalue())
+
             # Corrupt config triggers error action -> non-zero exit code 1
             (home / ".claude" / "settings.json").write_text("{broken-json", encoding="utf-8")
             out_err = io.StringIO()

@@ -454,6 +454,47 @@ def _payload_cwd(payload: Mapping[str, Any]) -> str:
     ).strip()
 
 
+def _publish_terminal_session(
+    *,
+    cli: str,
+    sid: str,
+    cwd: str,
+    transcript_path: str,
+    tty_path: str,
+    agent_pid: int,
+    pid_created_at: int,
+    runtime_dir: Path,
+    home: Path,
+    env: Mapping[str, str],
+    proc_root: Path,
+    explicit_env: bool,
+) -> bool:
+    host_sfx = _resolve_ssh_host_tag(env, explicit_env=explicit_env, proc_root=proc_root)
+    title = f"{cli} · {_short_cwd(cwd, str(home))} [#{sid[:8]}]{host_sfx}"
+    tmux_sock, tmux_pane = _resolve_and_sync_tmux_pane(
+        env,
+        tty_path=tty_path,
+        title=title,
+        proc_root=proc_root,
+        explicit_env=explicit_env,
+    )
+    if transcript_path:
+        _sreg.write_session_registry_entry(
+            runtime_dir,
+            cli=cli,
+            session_id=sid,
+            jsonl_path=transcript_path,
+            cwd=cwd,
+            tmux_pane=tmux_pane,
+            tmux_socket=tmux_sock,
+            tty=tty_path,
+            agent_pid=agent_pid,
+            pid_created_at=pid_created_at,
+        )
+    write_osc2(tty_path, title)
+    return True
+
+
 def update_agy_session(
     payload: Mapping[str, Any],
     *,
@@ -579,29 +620,20 @@ def update_agy_session(
                 cwd = cwd or _sdisc._query_pid_cwd_nonproc(agy_pid)
                 agent_pid = agy_pid
                 tty_path = anc_tty or tty0
-    host_sfx = _resolve_ssh_host_tag(eff_env, explicit_env=(env is not None), proc_root=proc_root)
-    title = f"agy · {_short_cwd(cwd, str(eff_home))} [#{cid[:8]}]{host_sfx}"
-    tmux_sock, tmux_pane = _resolve_and_sync_tmux_pane(
-        eff_env,
+    return _publish_terminal_session(
+        cli="agy",
+        sid=cid,
+        cwd=cwd,
+        transcript_path=tp_str,
         tty_path=tty_path,
-        title=title,
+        agent_pid=agent_pid,
+        pid_created_at=pid_created_at,
+        runtime_dir=rt,
+        home=eff_home,
+        env=eff_env,
         proc_root=proc_root,
         explicit_env=(env is not None),
     )
-    _sreg.write_session_registry_entry(
-        rt,
-        cli="agy",
-        session_id=cid,
-        jsonl_path=tp_str,
-        cwd=cwd,
-        tmux_pane=tmux_pane,
-        tmux_socket=tmux_sock,
-        tty=tty_path,
-        agent_pid=agent_pid,
-        pid_created_at=pid_created_at,
-    )
-    write_osc2(tty_path, title)
-    return True
 
 
 def update_claude_session(
@@ -681,30 +713,20 @@ def update_claude_session(
                             if encs
                             else ""
                         )
-    host_sfx = _resolve_ssh_host_tag(eff_env, explicit_env=(env is not None), proc_root=proc_root)
-    title = f"claude · {_short_cwd(cwd, str(eff_home))} [#{sid[:8]}]{host_sfx}"
-    tmux_sock, tmux_pane = _resolve_and_sync_tmux_pane(
-        eff_env,
+    return _publish_terminal_session(
+        cli="claude",
+        sid=sid,
+        cwd=cwd,
+        transcript_path=tp,
         tty_path=tty_path,
-        title=title,
+        agent_pid=agent_pid,
+        pid_created_at=pid_created_at,
+        runtime_dir=rt,
+        home=eff_home,
+        env=eff_env,
         proc_root=proc_root,
         explicit_env=(env is not None),
     )
-    if tp:
-        _sreg.write_session_registry_entry(
-            rt,
-            cli="claude",
-            session_id=sid,
-            jsonl_path=tp,
-            cwd=cwd,
-            tmux_pane=tmux_pane,
-            tmux_socket=tmux_sock,
-            tty=tty_path,
-            agent_pid=agent_pid,
-            pid_created_at=pid_created_at,
-        )
-    write_osc2(tty_path, title)
-    return True
 
 
 def run_session_hook(
