@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.6] - 2026-12-21
+
+### Added
+- **Human-readable diagnostic presentation in `diagnose` and `status`**: Surfaced allowlist-redacted `asr_retry_reasons`, `refiner_lock_wait_ms`, `queue_wait_ms`, and `inline_hotword_reasons` in `diagnose` and `status` outputs with a `>= 500 ms` slow-wait anomaly threshold (`slow_lock_wait` / `slow_queue_wait`).
+
+### Changed
+- **Pipeline decision deduplication**: Consolidated inline-hotword and recent-utterance buffer decision logic across both commit paths in `daemon_pipeline.py` into 3 shared pure helpers with equivalent behavior.
+- **Codebase hygiene and native Windows CI expansion**: Removed 10 verified zero-reference private dead symbols across runtime modules and expanded the native Windows CI matrix (`scripts/run_windows_ci_tests.py`) from 39 to 42 modules.
+
+### Fixed
+- **Strict Gemini `promptFeedback.blockReason` allowlist and multiline history sanitization**: Restricted Gemini `promptFeedback.blockReason` diagnostic reporting to a strict enum allowlist and unified multiline sanitization across `diagnose` and `status` history reads.
+
 ## [0.27.5] - 2026-12-21
 
 ### Added
@@ -576,7 +588,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.5...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.6...HEAD
+[0.27.6]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.5...v0.27.6
 [0.27.5]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.4...v0.27.5
 [0.27.4]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.3...v0.27.4
 [0.27.3]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.2...v0.27.3

@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.27.5`（2026-12-21；在 `v0.27.4` 基础上补齐 `diag.jsonl` / `diagnose` / `status --history --json` 严格白名单脱敏的 `asr_retry_reasons` 与 `refiner_lock_wait_ms` 诊断可观测性、内联热词指令 4 项根治（作用域缓冲防反向投毒、新术语与跨轮纠错防二次听偏、在线拦截 2 字符纯 ASCII 别名、二阶段 `ASR has misheard as:` 非穷举提示及 `pure_command` 16 字段归档与脱敏诊断），以及全仓 27 项测试时序/超时隐患治理与 `docs/verification.md` 防 flaky 约定；此前 `v0.27.0`–`v0.27.4` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.27.6`（2026-12-21；在 `v0.27.5` 基础上补齐 `diagnose` / `status` 人类可读诊断呈现（`asr_retry_reasons`、`refiner_lock_wait_ms`、`queue_wait_ms`、`inline_hotword_reasons` 与 `>= 500 ms` 慢等异常阈值）、Gemini `promptFeedback.blockReason` 严格枚举白名单及历史多行脱敏收敛、`daemon_pipeline.py` 双提交路径共享 3 个纯决策 helper 等价减法、清理 10 个零引用私有死符号及扩充原生 Windows CI 至 42 模块；此前 `v0.27.0`–`v0.27.5` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 

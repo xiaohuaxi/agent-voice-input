@@ -629,7 +629,7 @@ class TestDiagnoseStartupFields(unittest.TestCase):
                 ts_iso="2026-12-20T08:00:00+00:00",
                 env=env,
                 cfg=Config(),
-                version="0.27.5",
+                version="0.27.6",
                 build_id="deadbeef",
             )
             tr_path = append_transcript_record(tr_dir, rec, now_ts=1797753600.0)
@@ -1006,7 +1006,7 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
         # Direct format_live_diagnostics_markdown with forged summary reason keys & legacy retries without reasons
         hand_md = format_live_diagnostics_markdown(
             {
-                "version": "0.27.5",
+                "version": "0.27.6",
                 "diag_elapsed_ms": 2,
                 "requested_last": 1,
                 "daemon": {
@@ -1355,7 +1355,7 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
         # Direct format_live_diagnostics_markdown with unsanitized legacy payload (incl. LF & CRLF multiline)
         direct_md = format_live_diagnostics_markdown(
             {
-                "version": "0.27.5",
+                "version": "0.27.6",
                 "diag_elapsed_ms": 1,
                 "requested_last": 4,
                 "daemon": {
