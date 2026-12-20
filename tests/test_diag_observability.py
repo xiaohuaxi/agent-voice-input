@@ -1379,6 +1379,7 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
             env = {
                 "AGENT_VOICE_INPUT_HOME": str(home),
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "AGENT_VOICE_INPUT_CONFIG": "",
             }
             with (
                 mock.patch.dict("os.environ", env, clear=False),
