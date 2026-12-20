@@ -267,11 +267,15 @@ class _SameOriginSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             _close_quietly(fp)
             raise TimeoutError("HTTP redirect exceeded total request deadline")
 
-        urlparts = urllib.parse.urlparse(newurl)
+        try:
+            urlparts = urllib.parse.urlparse(newurl)
+        except ValueError:
+            _close_quietly(fp)
+            raise urllib.error.URLError("Redirection to malformed URL is not allowed") from None
         if urlparts.scheme.lower() not in ("http", "https", ""):
             _close_quietly(fp)
             raise urllib.error.URLError(
-                f"{msg} - Redirection to scheme '{urlparts.scheme}' is not allowed"
+                f"Redirection to scheme '{urlparts.scheme}' is not allowed"
             )
         if not urlparts.path and urlparts.netloc:
             parts_list = list(urlparts)
@@ -2181,7 +2185,10 @@ def _execute_keepalive(
         if (wall_deadline - time.monotonic()) <= 0:
             raise TimeoutError("HTTP redirect exceeded total request deadline")
 
-        loc_parts = urllib.parse.urlparse(raw_loc)
+        try:
+            loc_parts = urllib.parse.urlparse(raw_loc)
+        except ValueError:
+            raise urllib.error.URLError("Redirection to malformed URL is not allowed") from None
         if loc_parts.scheme.lower() not in ("http", "https", ""):
             raise urllib.error.URLError(
                 f"Redirection to scheme '{loc_parts.scheme}' is not allowed"
@@ -2297,6 +2304,10 @@ def classify_transport_error(exc: BaseException) -> str:
     if isinstance(rk, str) and rk in ("rate_limit", "transient", "never"):
         return rk
 
+    inner = _unwrap_url_error_reason(exc)
+    if isinstance(inner, _SANITIZED_HTTP_PROTOCOL_ERRORS):
+        return "transient"
+
     outer_msg = str(exc).lower()
     if any(
         frag in outer_msg
@@ -2313,8 +2324,6 @@ def classify_transport_error(exc: BaseException) -> str:
         )
     ):
         return "never"
-
-    inner = _unwrap_url_error_reason(exc)
 
     if isinstance(inner, ssl.SSLCertVerificationError) or isinstance(
         exc, ssl.SSLCertVerificationError
@@ -2363,9 +2372,7 @@ def classify_transport_error(exc: BaseException) -> str:
     if isinstance(
         inner,
         (
-            http.client.RemoteDisconnected,
             http.client.IncompleteRead,
-            http.client.BadStatusLine,
             http.client.CannotSendRequest,
             http.client.ResponseNotReady,
         ),

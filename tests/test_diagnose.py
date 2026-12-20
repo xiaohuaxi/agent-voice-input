@@ -1802,7 +1802,8 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
                 "recent_results": [],
             }
 
-            # 1. Online + changed config.toml -> config_drift=True + Config Drift markdown line
+            # 1. Online + explicit --config custom.toml modified -> config_drift=True, config_explicit=True,
+            #    Markdown preserves --config <path> without leaking the actual path
             buf_j = io.StringIO()
             buf_m = io.StringIO()
             with (
@@ -1817,12 +1818,73 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
             self.assertEqual(rc_m, 0)
             data_drift = json.loads(buf_j.getvalue())
             self.assertIs(data_drift["daemon"]["config_drift"], True)
+            self.assertIs(data_drift["daemon"]["config_explicit"], True)
             self.assertEqual(
                 data_drift["daemon"]["config_drift_reason"],
                 "config.toml/.env changed since daemon start",
             )
+            self.assertNotIn(str(cfg_file), json.dumps(data_drift))
             md_drift = buf_m.getvalue()
-            self.assertIn("- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart`", md_drift)
+            self.assertIn(
+                "- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart --config <path>`",
+                md_drift,
+            )
+            self.assertNotIn(str(cfg_file), md_drift)
+
+            # 1b. Online + default config.toml modified (no --config / AGENT_VOICE_INPUT_CONFIG) ->
+            #     config_explicit=False, Markdown suggests plain `agent-voice-input restart`
+            default_cfg_file = home / "config.toml"
+            default_cfg_file.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            default_orig_sig = compute_config_signature(None, env)
+            default_orig_path = resolve_config_source_path(None, env)
+            default_cfg_file.write_text(
+                '[refiner]\nprovider = "off"\n[audio]\ntail_drain_sec = 0.25\n', encoding="utf-8"
+            )
+            online_default_drift = {
+                **online_base,
+                "config_sig": default_orig_sig,
+                "config_path": default_orig_path,
+            }
+            buf_def_j = io.StringIO()
+            buf_def_m = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch(
+                    "agent_voice_input.diagnose.probe_daemon_status",
+                    side_effect=lambda *a, **k: dict(online_default_drift),
+                ),
+            ):
+                with redirect_stdout(buf_def_j):
+                    rc_def_j = cli_mod.main(["diagnose", "--json"])
+                with redirect_stdout(buf_def_m):
+                    rc_def_m = cli_mod.main(["diagnose"])
+            self.assertEqual(rc_def_j, 0)
+            self.assertEqual(rc_def_m, 0)
+            data_def_drift = json.loads(buf_def_j.getvalue())
+            self.assertIs(data_def_drift["daemon"]["config_drift"], True)
+            self.assertIs(data_def_drift["daemon"]["config_explicit"], False)
+            self.assertIn(
+                "- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart`",
+                buf_def_m.getvalue(),
+            )
+            self.assertNotIn("--config <path>", buf_def_m.getvalue())
+
+            # 1c. Online + AGENT_VOICE_INPUT_CONFIG pointing to custom.toml modified ->
+            #     config_explicit=True, Markdown preserves --config <path>
+            env_with_cfg = {**env, "AGENT_VOICE_INPUT_CONFIG": str(cfg_file)}
+            buf_env_m = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env_with_cfg, clear=True),
+                mock.patch("agent_voice_input.diagnose.probe_daemon_status", return_value=dict(online_base)),
+                redirect_stdout(buf_env_m),
+            ):
+                rc_env_m = cli_mod.main(["diagnose"])
+            self.assertEqual(rc_env_m, 0)
+            self.assertIn(
+                "- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart --config <path>`",
+                buf_env_m.getvalue(),
+            )
+            self.assertNotIn(str(cfg_file), buf_env_m.getvalue())
 
             # 2. Online + different config source path -> config source differs + --config <path> hint without leaking path
             other_cfg = root / "other_secret_dir" / "other.toml"
@@ -1895,6 +1957,51 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
             )
             self.assertIn("ONLINE", legacy_md)
             self.assertNotIn("Config Drift", legacy_md)
+
+            # 6b. Hand-crafted dirty config_drift_reason containing a private path is replaced by safe fallback
+            dirty_payload_base = {
+                "version": "0.27.6",
+                "diag_elapsed_ms": 1,
+                "requested_last": 10,
+                "daemon": {
+                    "online": True,
+                    "state": "idle",
+                    "pid": 1,
+                    "pending_count": 0,
+                    "shim_ok": True,
+                    "config_drift": True,
+                    "config_drift_reason": "config source differs: /Users/alice/private/custom.toml",
+                    "asr_provider": "dashscope",
+                    "asr_model": "m",
+                    "refiner_provider": "off",
+                    "refiner_model": "",
+                    "refiner_effort": "",
+                },
+                "pipeline": {},
+                "summary": {"total": 0, "ok_count": 0, "failed_or_skipped": 0, "fallback_count": 0},
+                "session_match": {"matched": False},
+                "storage": {"diag_kb": 0.0, "failed_audio_count": 0, "newest_failed_at": ""},
+                "recent_results": [],
+                "daemon_log_tail": "",
+            }
+            dirty_md = format_live_diagnostics_markdown(dirty_payload_base)
+            self.assertIn(
+                "- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart`",
+                dirty_md,
+            )
+            self.assertNotIn("/Users/alice/private", dirty_md)
+            self.assertNotIn("custom.toml", dirty_md)
+
+            dirty_payload_explicit = {
+                **dirty_payload_base,
+                "daemon": {**dirty_payload_base["daemon"], "config_explicit": True},
+            }
+            dirty_md_explicit = format_live_diagnostics_markdown(dirty_payload_explicit)
+            self.assertIn(
+                "- Config Drift: `config.toml/.env changed since daemon start` — run `agent-voice-input restart --config <path>`",
+                dirty_md_explicit,
+            )
+            self.assertNotIn("/Users/alice/private", dirty_md_explicit)
 
             # 7. Broken config still exits with ConfigError (code 2), unchanged from existing diagnose behavior
             bad_cfg = root / "broken.toml"

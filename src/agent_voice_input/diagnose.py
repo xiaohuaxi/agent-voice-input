@@ -29,6 +29,7 @@ from .cancel import deadline_after
 from .config import (
     Config,
     compute_config_signature,
+    default_config_file_candidates,
     get_runtime_dir,
     redact_secrets,
     resolve_config_source_path,
@@ -87,6 +88,14 @@ _VALID_DELIVERY_STATUS_ENUMS: frozenset[str] = frozenset(
 )
 _VALID_INLINE_HOTWORDS_KIND_ENUMS: frozenset[str] = frozenset(
     {"", "pure_command", "mixed", "normal"}
+)
+_CONFIG_DRIFT_REASON_CHANGED: str = "config.toml/.env changed since daemon start"
+_CONFIG_DRIFT_REASON_DIFFERS: str = "config source differs from running daemon"
+_VALID_CONFIG_DRIFT_REASONS: frozenset[str] = frozenset(
+    {
+        _CONFIG_DRIFT_REASON_CHANGED,
+        _CONFIG_DRIFT_REASON_DIFFERS,
+    }
 )
 _DELIVER_STALL_MS: int = 600
 _SLOW_LOCK_WAIT_MS: int = 500
@@ -816,12 +825,33 @@ def collect_live_diagnostics(
         if not records and rt_dir.is_dir():
             records = read_diag_history(rt_dir, limit=last_n)
 
+    explicit_cfg_arg = str(config_arg).strip() if config_arg is not None else ""
+    explicit_cfg_env = str(env.get("AGENT_VOICE_INPUT_CONFIG") or "").strip()
+    cfg_arg_for_sig = explicit_cfg_arg or (cfg.config_path if cfg.config_path else None)
+    cur_cfg_path = resolve_config_source_path(cfg_arg_for_sig, env)
+    default_cfg_cands = default_config_file_candidates(env)
+    default_cfg_path = (
+        resolve_config_source_path(default_cfg_cands[0], env)
+        if default_cfg_cands
+        else ""
+    )
+    config_explicit = bool(
+        explicit_cfg_arg
+        or (
+            bool(explicit_cfg_env)
+            and (not default_cfg_path or cur_cfg_path != default_cfg_path)
+        )
+        or (
+            bool(cfg.config_path)
+            and bool(cur_cfg_path)
+            and (not default_cfg_path or cur_cfg_path != default_cfg_path)
+        )
+    )
     if daemon_online:
-        cfg_arg_for_sig = config_arg or (cfg.config_path if cfg.config_path else None)
         drift = describe_daemon_drift(
             status_obj,
             current_config_sig=compute_config_signature(cfg_arg_for_sig, env),
-            current_config_path=resolve_config_source_path(cfg_arg_for_sig, env),
+            current_config_path=cur_cfg_path,
         )
     else:
         drift = None
@@ -927,6 +957,7 @@ def collect_live_diagnostics(
             if (drift and drift.get("config_drift"))
             else ""
         ),
+        "config_explicit": config_explicit,
         "seq_id": status_obj.get("seq_id", 0),
         "pending_count": status_obj.get("pending_count", 0),
         "shim_ok": status_obj.get("shim_ok"),
@@ -1008,12 +1039,15 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
             f"- Version/Code Drift: `{d_info.get('drift_reason') or 'mismatch'}` — run `agent-voice-input restart`"
         )
     if d_info.get("config_drift"):
-        cfg_rsn = str(
-            d_info.get("config_drift_reason") or "config.toml/.env changed since daemon start"
-        ).strip()
+        raw_cfg_rsn = str(d_info.get("config_drift_reason") or "").strip()
+        cfg_rsn = (
+            raw_cfg_rsn
+            if raw_cfg_rsn in _VALID_CONFIG_DRIFT_REASONS
+            else _CONFIG_DRIFT_REASON_CHANGED
+        )
         restart_cmd = (
             "agent-voice-input restart --config <path>"
-            if "config source differs" in cfg_rsn
+            if (d_info.get("config_explicit") is True or cfg_rsn == _CONFIG_DRIFT_REASON_DIFFERS)
             else "agent-voice-input restart"
         )
         lines.append(f"- Config Drift: `{cfg_rsn}` — run `{restart_cmd}`")
