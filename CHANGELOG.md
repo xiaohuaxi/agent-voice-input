@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.7] - 2026-12-21
+
+### Added
+- **CLI diagnostics and status visibility (`failed_audio_count`, full `status --history [N]`, `diagnose` `config_drift`, and `--hours <H>`)**:
+  - Surfaced `failed_audio_count` in both human-readable and JSON `status` outputs (hiding filenames/paths and degrading safely on symlinked directories) and removed the 5-record display cap in `status --history [N]` so all requested entries render.
+  - Added `config_drift` / `config_drift_reason` / `config_explicit` detection to `diagnose` with unified safe restart guidance (`agent-voice-input restart` vs. `restart --config <path>` without leaking private paths) and added `--hours <H>` time-window filtering (combining bounded online IPC history with local `diag.jsonl` scanning while validating positive finite bounds).
+
+### Changed
+- **HTTP transport cleanup and multi-agent routing consolidation**: Removed 3 unused `urllib` handler classes from `http_transport.py`, and consolidated registry CLI allowlists (`REGISTRY_CLIS` / `ALL_CLIS`) and post-verification terminal session publishing (`_publish_terminal_session()`) across `session_registry.py`, `session_title.py`, `cli_setup.py`, and `_remote_probe.py`.
+
+### Fixed
+- **Sanitized malformed HTTP protocol errors across direct and proxy paths**: Added `sanitize_transport_exception_text` in `http_transport.py` (unwrapping `URLError.reason`, prioritizing `RemoteDisconnected` over `BadStatusLine`, mapping `RemoteDisconnected`, `BadStatusLine`, `UnknownProtocol`, and `UnknownTransferEncoding` to fixed safe descriptions, and sanitizing non-HTTP redirect scheme rejections) across `urllib_http_transport`, `refiner_responses.py`, and `refiner_core.py` so raw upstream response lines or redirect targets never leak into `diag.jsonl` or `diagnose` while preserving retry and cancellation classification.
+
 ## [0.27.6] - 2026-12-21
 
 ### Added
@@ -588,7 +601,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.6...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.7...HEAD
+[0.27.7]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.6...v0.27.7
 [0.27.6]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.5...v0.27.6
 [0.27.5]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.4...v0.27.5
 [0.27.4]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.3...v0.27.4

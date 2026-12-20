@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.27.6`（2026-12-21；在 `v0.27.5` 基础上补齐 `diagnose` / `status` 人类可读诊断呈现（`asr_retry_reasons`、`refiner_lock_wait_ms`、`queue_wait_ms`、`inline_hotword_reasons` 与 `>= 500 ms` 慢等异常阈值）、Gemini `promptFeedback.blockReason` 严格枚举白名单及历史多行脱敏收敛、`daemon_pipeline.py` 双提交路径共享 3 个纯决策 helper 等价减法、清理 10 个零引用私有死符号及扩充原生 Windows CI 至 42 模块；此前 `v0.27.0`–`v0.27.5` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.27.7`（2026-12-21；在 `v0.27.6` 基础上补齐 HTTP 传输层畸形协议异常脱敏与清理 3 个零引用 `urllib` handler、`status` 展示 `failed_audio_count` 与完整 `status --history [N]`、`diagnose` 增加 `config_drift` 漂移状态行（统一安全重启提示）与 `--hours <H>` 时间窗过滤，以及多 Agent 注册表 `REGISTRY_CLIS` / `ALL_CLIS` 与 `_publish_terminal_session()` 轻量共性整合；此前 `v0.27.0`–`v0.27.6` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
@@ -374,7 +374,10 @@
   - **统一单次/常驻提交业务判断、精修请求准备与 Windows 单代录音状态**：触发条件——下次新增提交期用户副作用（如新持久化通道）、新增精修渠道/上下文块，或再次改动 Windows WASAPI 采集状态机时：① `run_pipeline_once` 与 `finalize_commit_slot_outcome` 共用的纯提交业务决策（`_inline_after_delivery` / `_changed_inline_scope` / `_is_recent_candidate`）已抽离收敛，保留常驻 FIFO/HUD 与单次各自执行外壳（主干已收口）；② 在 `refiner_core.py` 收敛 5 路精修器重复的 `PreparedRefinerTurn` 轮次请求准备；③ 将 `WinShimPlatformBase` 分散在多处异常分支清理的 `_winmm_*` / `_rec_writer` / 待处理事件收敛为单代录音会话对象；④ OpenRouter / 单跳全部 3 处 MP3 预压缩入口（`encode_wav_to_mp3_bytes`：`GeminiAudioProvider`、`AudioTranscriptionsAsrProvider`、`ChatAudioAsrProvider`）已纳入 `_os_compat.spawn_process_tree` + `CancelToken.on_cancel` 可取消进程树超时预算并透传 `self.env`（主干已收口 · `f2384b2`）。
   - **本地 CLI JSON-RPC 精修器公共 Worker 基类抽取与超长函数拆瘦**：触发条件——启动 `refiner.provider = "claude"` 第 3 条本地 CLI 渠道前，或下次重构 `codex-cli` / `agy` 协议层时，先抽取 `_LocalCliWorkerBase` 复用进程树、`StdinPipeWriter`、stdout/stderr 读线程、队列、60m idle 定时器与 LRU 线程表，并将 `CodexCliRefiner._run_app_server_session`（830L）和 `AgyRefiner._run_acp_session`（525L）按握手/会话/流式轮次/取消收尾清晰分段。
   - **扩大原生 Windows CI 覆盖面与测试按域归档纪律（精选跨平台矩阵与逐模块零执行门禁已落地）**：已将 `scripts/run_windows_ci_tests.py` 升级为逐模块加载执行 + `discovered > 0` 且 `executed > 0` 非零实际执行硬门禁（任一模块静默全跳返回退出码 `2`、含 `setUpClass`/`setUpModule` 整块全跳与 `subTest` 去重防护，配套离线单测验证），精选矩阵以 `scripts/run_windows_ci_tests.py` 的 `WINDOWS_CI_TEST_MODULES` 为准（覆盖 M1–M3 原生能力及 `test_config_and_audio`、`test_hotwords*`、`test_general_history*`、`test_architecture_contracts`、`test_chatgpt_oauth_integration`、`test_long_running_resilience`、`test_initial_silence_alert`、`test_diagnose`、`test_diag_observability`、`test_app_scope_and_global_delivery`、`test_deferred_paste`、`test_capture_lane_b1`、`test_cli_restart_guard` 等跨平台模块，仅对依赖 POSIX 原语的个别方法或子断言做精确 Windows 隔离且零削弱 POSIX 断言）；同步延续测试按域归档纪律——后续新特性与缺陷回归一律按领域模块命名或归入对应域测试文件，不再新增 `test_v0XX_batchN_*` / `test_mN_*` 批次命名碎片文件（既有历史文件仅在触及对应模块大改时顺手按域归并）。
-- **HTTP 传输层畸形协议异常固定分类收敛（主干已收口）**：已在 `http_transport.py` 新增 `sanitize_transport_exception_text`（先解包 `URLError.reason` 并严格保持 `RemoteDisconnected` 优先于 `BadStatusLine`，将 `RemoteDisconnected`、`BadStatusLine`、`UnknownProtocol`、`UnknownTransferEncoding` 映射为固定安全描述，其余异常继续经 `_redact_proxy_error_text` 脱敏且完整保留重试与取消分类语义），同步收口 `urllib_http_transport`、直连与代理 `refiner_responses.py`、`refiner_core.py` 及非 HTTP 重定向 `scheme` 拒绝提示，避免上游原始响应行或非 HTTP 重定向路径进入 `diag.jsonl` 与 `diagnose`。
+- **HTTP 传输层畸形协议异常固定分类收敛（已于 `v0.27.7` 正式发布）**：已在 `http_transport.py` 新增 `sanitize_transport_exception_text`（先解包 `URLError.reason` 并严格保持 `RemoteDisconnected` 优先于 `BadStatusLine`，将 `RemoteDisconnected`、`BadStatusLine`、`UnknownProtocol`、`UnknownTransferEncoding` 映射为固定安全描述，其余异常继续经 `_redact_proxy_error_text` 脱敏且完整保留重试与取消分类语义），同步收口 `urllib_http_transport`、直连与代理 `refiner_responses.py`、`refiner_core.py` 及非 HTTP 重定向 `scheme` 拒绝提示，避免上游原始响应行或非 HTTP 重定向路径进入 `diag.jsonl` 与 `diagnose`，并清理 3 个零引用 `urllib` handler。
+- **既有技术债观察（条件触发 · 按需择机收口）**：
+  - `http_transport._SameOriginSafeRedirectHandler` 仅剩单测引用，后续触及 `http_transport.py` 时可择机评估清理；
+  - `session_ctx.py` 既有 Darwin/Linux 显式标题 `ps` 超时处理与 `stale_hint_fallthrough` 语义边界，留待后续大路由重构时统一梳理。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 
@@ -387,6 +390,8 @@
 
 #### 远期可选扩展赛道（按实际需求演进）
 
-- **更多生态工具上下文接入**：在保持零第三方依赖与只读明文解析边界的前提下，按需跟进新兴主流 CLI / 桌面 Agent 的会话日志结构与标题协议。
+- **更多生态工具上下文接入**：在保持零第三方依赖与只读明文解析边界的前提下，按需跟进新兴主流 CLI / 桌面 Agent 的会话日志结构与标题协议（`v0.27.7` 已先行整合多 Agent `REGISTRY_CLIS` / `ALL_CLIS` 与 `_publish_terminal_session()` 公共路由基座）：
+  - **OpenCode（已暂停强合 · 待改走插件钩子路径）**：无钩子标题/进程启发式路由在 `session_ctx.py` 中复杂度失衡，已暂停直接合入主干；后续优先评估基于 OpenCode 原生插件钩子的精确路由，并复用已验证的只读 SQLite 读取核心；
+  - **Cursor / DeepSeek Harness（前期调研已记录待办条件）**：Cursor 待实装环境获取真实 transcript 样本后再推进评估；DeepSeek Harness 待官方提供稳定 TUI/会话标识与 `zstd` 零依赖读取方案后再推进。
 - **配置热加载（F2 · 已裁剪 / 列为 Non-goal）**：`personal.txt` 与 OAuth 凭据已支持轻量热加载、`restart` 已有录音与在途避让；全量配置热加载会破坏跨线程 `Config` 不可变假设且带来多模块状态重置与并发切换复杂度，明确裁剪不予实施。
 - **ChatGPT OAuth 无浏览器 / Device Code Flow 跨机登录认证调研（远期 · 低优先级）**：面向 SSH、无头 Linux 与 CI 远端验收等本机无图形浏览器场景，调研在官方 OpenAI OAuth 协议支持范围内提供 Device Code Flow 或跨设备授权流（打印登录链接与设备码，在其他设备完成授权后回填凭据，继续严守独立 `0600` `<app_home>/auth/chatgpt.json` 存储与绝不读取 `~/.codex/auth.json` 红线）。
