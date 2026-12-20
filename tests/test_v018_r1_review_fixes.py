@@ -599,8 +599,8 @@ class TestV018R1ReviewFixes(unittest.TestCase):
 
         pub_block = _job_block("publish")
         rel_block = _job_block("github-release")
-        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", pub_block)
-        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", rel_block)
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_block)
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", rel_block)
 
     def test_p1_1_startup_preflight_enforces_wall_clock_cap_single_shared_and_dual(self) -> None:
         release_evt = threading.Event()

@@ -14,6 +14,28 @@ on:
         type: boolean
         required: false
         default: false
+  workflow_call:
+    inputs:
+      reusable_call:
+        description: "Internal marker set automatically when invoked via workflow_call"
+        type: boolean
+        required: false
+        default: true
+      run_external_installers:
+        description: "Run external-network install.sh jobs (astral.sh / Docker Hub)"
+        type: boolean
+        required: false
+        default: true
+      upload_dist_artifact:
+        description: "Upload built sdist & wheel artifact for cross-platform smoke and publish"
+        type: boolean
+        required: false
+        default: true
+      check_release_tag:
+        description: "Optional vX.Y.Z tag for strict check_package.py release-tag verification"
+        type: string
+        required: false
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -41,6 +63,7 @@ jobs:
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REUSABLE_CALL: ${{ inputs.reusable_call == true && 'true' || 'false' }}
           PUSH_BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           INCLUDE_MACOS_26: ${{ inputs.include_macos_26 == true && 'true' || 'false' }}
@@ -49,7 +72,9 @@ jobs:
           docs_only="false"
           changed_files=""
 
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ]; then
+          if [ "$REUSABLE_CALL" = "true" ]; then
+            docs_only="false"
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ]; then
             git fetch --no-tags --depth=50 origin "$PR_BASE" 2>/dev/null || true
             if git merge-base "$PR_BASE" HEAD >/dev/null 2>&1; then
               changed_files="$(git diff --name-only "$PR_BASE"...HEAD)"
@@ -93,7 +118,7 @@ jobs:
             test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-15","python-version":"3.12"}]}'
           fi
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INCLUDE_MACOS_26" = "true" ]; then
+          if [ "$REUSABLE_CALL" != "true" ] && [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INCLUDE_MACOS_26" = "true" ]; then
             install_native_os='["ubuntu-22.04","ubuntu-24.04","macos-26"]'
           else
             install_native_os='["ubuntu-22.04","ubuntu-24.04"]'
@@ -110,7 +135,7 @@ jobs:
 
   test:
     name: Unit tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    needs: changes
+    needs: [changes, package-check]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -311,8 +336,15 @@ jobs:
           done
           echo "Minimal PATH smoke passed"
 
+      - name: Download built distributions for wheel smoke (Linux & macOS)
+        if: matrix.python-version == '3.12' && (!inputs.reusable_call || inputs.upload_dist_artifact)
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
       - name: Out-of-tree wheel install smoke test (Linux & macOS)
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && (!inputs.reusable_call || inputs.upload_dist_artifact)
         run: |
           set -euo pipefail
           SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP}/avi-wheel-smoke-XXXXXX")"
@@ -325,35 +357,10 @@ jobs:
           }
           trap cleanup EXIT
 
-          python -m pip install --upgrade pip build
-          python -m build --wheel --outdir "$SMOKE_DIR/dist"
-
-          python -m venv "$SMOKE_DIR/venv"
-          VENV_PY="$SMOKE_DIR/venv/bin/python"
-          VENV_CLI="$SMOKE_DIR/venv/bin/agent-voice-input"
-
-          (
-            cd "$SMOKE_DIR"
-            unset PYTHONPATH
-            "$VENV_PY" -m pip install --no-deps "$SMOKE_DIR/dist"/*.whl
-
-            export HOME="$SMOKE_DIR/home"
-            export AGENT_VOICE_INPUT_HOME="$SMOKE_DIR/中文家目录"
-            export XDG_CACHE_HOME="$SMOKE_DIR/cache"
-            export XDG_RUNTIME_DIR="$SMOKE_DIR/run"
-            mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
-            chmod 700 "$XDG_RUNTIME_DIR"
-
-            "$VENV_CLI" --help >/dev/null
-            "$VENV_CLI" --version
-            "$VENV_CLI" init
-            "$VENV_CLI" hotwords path --json | "$VENV_PY" -c 'import json,sys; d=json.load(sys.stdin); assert d["path"].endswith("personal.txt"), d'
-            "$VENV_CLI" hotwords add Codex --pin
-            "$VENV_CLI" hotwords list --json | "$VENV_PY" -c 'import json,sys; d=json.load(sys.stdin); assert "Codex" in d["terms"] and any(e["term"] == "Codex" and e["pinned"] for e in d["entries"]), d'
-            "$VENV_CLI" diagnose --json | "$VENV_PY" -c 'import json,sys; d=json.load(sys.stdin); assert d.get("version") and "daemon" in d, d'
-          )
+          python scripts/smoke_wheel.py --dist-dir dist --venv-dir "$SMOKE_DIR/venv"
 
           if [ "$(uname -s)" = "Darwin" ]; then
+            VENV_PY="$SMOKE_DIR/venv/bin/python"
             PKG_DIR="$(cd "$SMOKE_DIR" && unset PYTHONPATH && "$VENV_PY" -c 'import agent_voice_input, pathlib; print(pathlib.Path(agent_voice_input.__file__).resolve().parent)')"
             chmod -R a-w "$PKG_DIR"
             (
@@ -363,6 +370,8 @@ jobs:
               export AGENT_VOICE_INPUT_HOME="$SMOKE_DIR/中文家目录"
               export XDG_CACHE_HOME="$SMOKE_DIR/cache"
               export XDG_RUNTIME_DIR="$SMOKE_DIR/run"
+              mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+              chmod 700 "$XDG_RUNTIME_DIR"
               "$VENV_PY" - "$PKG_DIR" <<'PY'
           import json, os, pathlib, subprocess, sys, threading, time
           from agent_voice_input.platform_macos import compile_mac_shim, run_mac_shim_self_check
@@ -385,7 +394,7 @@ jobs:
           st2 = bin2.stat()
           assert (st1.st_ino, st1.st_mtime_ns) == (st2.st_ino, st2.st_mtime_ns), "expected cache hit without recompile"
 
-          # Headless bridge smoke on the cached binary compiled from read-only site-packages
+          # Headless bridge smoke + lightweight RPCs on cached binary from read-only site-packages
           proc = subprocess.Popen(
               [str(bin2), "--mode", "bridge"],
               stdin=subprocess.PIPE,
@@ -414,12 +423,24 @@ jobs:
                               return obj
                   time.sleep(0.02)
               raise AssertionError(f"bridge timeout; lines={lines!r}")
+          def _rpc(payload):
+              proc.stdin.write(json.dumps(payload) + "\n")
+              proc.stdin.flush()
+              sid = payload["seq_id"]
+              return _wait(lambda m: m.get("type") == "reply" and m.get("seq_id") == sid)
           try:
               _wait(lambda m: m.get("event") == "ready")
-              proc.stdin.write(json.dumps({"cmd": "ping", "seq_id": 1}) + "\n")
-              proc.stdin.flush()
-              rep = _wait(lambda m: m.get("type") == "reply" and m.get("seq_id") == 1)
-              assert rep.get("ok") is True and rep.get("reply") == "ping", rep
+              rep1 = _rpc({"cmd": "ping", "seq_id": 1})
+              assert rep1.get("ok") is True and rep1.get("reply") == "ping", rep1
+              rep2 = _rpc({"cmd": "fg_window", "seq_id": 2})
+              assert rep2.get("ok") is True and rep2.get("reply") == "fg_window"
+              assert isinstance(rep2.get("hwnd"), int) and isinstance(rep2.get("process"), str) and isinstance(rep2.get("title"), str)
+              rep3 = _rpc({"cmd": "key_state", "immediate": True, "seq_id": 3})
+              assert rep3.get("ok") is True and rep3.get("reply") == "key_state" and isinstance(rep3.get("hotkey_held"), bool), rep3
+              rep4 = _rpc({"cmd": "hud", "state": "hide", "seq_id": 4})
+              assert rep4.get("ok") is True and rep4.get("reply") == "hud", rep4
+              rep5 = _rpc({"cmd": "__smoke_unknown__", "seq_id": 5})
+              assert rep5.get("ok") is False and rep5.get("reply") == "__smoke_unknown__" and "unknown_cmd" in str(rep5.get("error") or ""), rep5
               proc.stdin.close()
               rc = proc.wait(timeout=6.0)
               assert rc == 0, f"bridge rc={rc} stderr={proc.stderr.read()!r}"
@@ -434,7 +455,7 @@ jobs:
                           pipe.close()
                       except Exception:
                           pass
-          print("macOS read-only site-packages compile cache + bridge smoke passed")
+          print("macOS read-only site-packages compile cache + bridge RPC smoke passed")
           PY
             )
           fi
@@ -449,7 +470,7 @@ jobs:
           fi
 
       - name: Dry-run and isolated minimal-PATH cold-start install via install.sh (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (!inputs.reusable_call || inputs.run_external_installers)
         run: |
           set -euo pipefail
           EXPECTED_VER="$(awk -F'"' '/^\[project\]/{in_p=1;next} /^\[/{in_p=0} in_p && /^version[[:space:]]*=/{print $2; exit}' pyproject.toml)"
@@ -595,7 +616,19 @@ jobs:
         run: |
           set -euo pipefail
           /usr/bin/python3 --version
-          /usr/bin/python3 -W error::ResourceWarning -m unittest discover -s tests/integration_linux -v
+          /usr/bin/python3 -W error::ResourceWarning - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.discover("tests/integration_linux")
+          discovered = suite.countTestCases()
+          res = unittest.TextTestRunner(verbosity=2).run(suite)
+          executed = max(0, res.testsRun - len(res.skipped))
+          print(f"linux-desktop-integration: discovered={discovered} ran={res.testsRun} executed={executed} skipped={len(res.skipped)}")
+          if not res.wasSuccessful():
+              sys.exit(1)
+          if discovered <= 0 or executed <= 0 or len(res.skipped) > 0:
+              print("error: linux-desktop-integration executed 0 tests or had unexpected skips", file=sys.stderr)
+              sys.exit(2)
+          PY
 
   windows-tests:
     name: Native Windows unit tests, shim self-check & package check (windows-latest, Python 3.12)
@@ -799,9 +832,9 @@ jobs:
           exit 0
 
   win-shim:
-    name: Windows shim wheel self-check, Win32ClipStore & large JSONL pipe (windows-latest)
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    name: Windows shim wheel smoke, Win32ClipStore, stdio & production TCP bridge (windows-latest)
+    needs: [changes, package-check]
+    if: needs.changes.outputs.docs_only != 'true' && (!inputs.reusable_call || inputs.upload_dist_artifact)
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -813,25 +846,25 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build wheel and install into out-of-tree venv (Windows)
+      - name: Download built distributions for Windows smoke
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Run shared wheel smoke and locate installed win_shim (Windows)
         shell: powershell
         run: |
           $smokeDir = Join-Path $env:RUNNER_TEMP "avi-win-smoke"
-          $wheelOut = Join-Path $smokeDir "dist"
           $venvDir = Join-Path $smokeDir "venv"
-          New-Item -ItemType Directory -Force -Path $wheelOut | Out-Null
-          python -m pip install --upgrade pip build
-          python -m build --wheel --outdir $wheelOut
-          $whls = @(Get-ChildItem -Path $wheelOut -Filter "*.whl")
-          if ($whls.Count -ne 1) { throw "Expected 1 wheel, got $($whls.Count)" }
-          python -m venv $venvDir
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          python scripts/smoke_wheel.py --dist-dir dist --venv-dir $venvDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $venvPy = Join-Path $venvDir "Scripts\python.exe"
           $prevPyPath = $env:PYTHONPATH
           Push-Location $smokeDir
           try {
             Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
-            & $venvPy -m pip install --no-deps $whls[0].FullName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $installedShim = @'
           import importlib.metadata as m, pathlib, sys
           dist = m.distribution("agent-voice-input")
@@ -848,15 +881,17 @@ jobs:
             $shimPath = ($installedShim | Select-Object -Last 1).Trim()
             Write-Host "Installed wheel win_shim.ps1: $shimPath"
             "AVI_INSTALLED_WIN_SHIM=$shimPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "AVI_SMOKE_VENV_PY=$venvPy" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           } finally {
             Pop-Location
             if ($null -ne $prevPyPath) { $env:PYTHONPATH = $prevPyPath }
           }
 
-      - name: Verify installed win_shim 7-bit ASCII, real Win32ClipStore self-check, and 4 MiB JSONL bridge pipe
+      - name: Verify installed win_shim ASCII, Win32ClipStore, stdio RPC & production WindowsPlatform TCP bridge
         shell: powershell
         run: |
           $shimPath = $env:AVI_INSTALLED_WIN_SHIM
+          $venvPy = $env:AVI_SMOKE_VENV_PY
           if ([string]::IsNullOrWhiteSpace($shimPath) -or -not (Test-Path -LiteralPath $shimPath)) {
             throw "Installed win_shim.ps1 not found: $shimPath"
           }
@@ -865,8 +900,7 @@ jobs:
           if ($csFiles.Count -eq 0) {
             throw "Installed win_shim/*.cs not found under: $winShimDir"
           }
-          $allShimFiles = @($shimPath) + $csFiles
-          foreach ($sf in $allShimFiles) {
+          foreach ($sf in (@($shimPath) + $csFiles)) {
             $rawBytes = [System.IO.File]::ReadAllBytes($sf)
             if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
               throw "UTF-8 BOM found in installed $sf"
@@ -891,28 +925,17 @@ jobs:
               [
                   json.dumps({"cmd": "ping", "seq_id": 1}),
                   json.dumps({"cmd": "ping", "seq_id": 2, "echo_b64": payload_b64}),
+                  json.dumps({"cmd": "fg_window", "seq_id": 3}),
+                  json.dumps({"cmd": "key_state", "seq_id": 4}),
+                  json.dumps({"cmd": "hud", "state": "hide", "seq_id": 5}),
+                  json.dumps({"cmd": "__smoke_unknown__", "seq_id": 6}),
                   json.dumps({"cmd": "quit"}),
               ]
           ) + "\n"
 
           proc = subprocess.Popen(
-              [
-                  "powershell.exe",
-                  "-NoProfile",
-                  "-NonInteractive",
-                  "-Sta",
-                  "-ExecutionPolicy",
-                  "Bypass",
-                  "-File",
-                  shim_path,
-                  "-Mode",
-                  "bridge",
-              ],
-              stdin=subprocess.PIPE,
-              stdout=subprocess.PIPE,
-              stderr=subprocess.PIPE,
-              text=True,
-              encoding="utf-8",
+              ["powershell.exe", "-NoProfile", "-NonInteractive", "-Sta", "-ExecutionPolicy", "Bypass", "-File", shim_path, "-Mode", "bridge"],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
           )
           t0 = time.monotonic()
           wd_fired = [False]
@@ -937,70 +960,98 @@ jobs:
           msgs = [json.loads(ln) for ln in stdout_txt.splitlines() if ln.strip()]
           assert any(m.get("event") == "ready" for m in msgs), f"missing ready event in {len(msgs)} messages"
           replies = {m.get("seq_id"): m for m in msgs if m.get("type") == "reply"}
-
-          rep1 = replies.get(1)
-          assert rep1 and rep1.get("ok") is True and rep1.get("reply") == "ping", rep1
-
-          rep2 = replies.get(2)
-          assert rep2 and rep2.get("ok") is True and rep2.get("reply") == "ping", rep2
+          assert replies[1].get("ok") is True and replies[1].get("reply") == "ping", replies[1]
+          rep2 = replies[2]
+          assert rep2.get("ok") is True and rep2.get("reply") == "ping"
           got_b64 = rep2.get("echo_b64")
-          assert isinstance(got_b64, str) and len(got_b64) == len(payload_b64)
-          got_sha = hashlib.sha256(got_b64.encode("ascii")).hexdigest()
-          assert got_sha == want_sha and got_b64 == payload_b64, "4 MiB Base64 mismatch"
-          print(f"4 MiB Base64 JSONL round-trip verified via communicate(timeout=30) in {dt_ms:.1f} ms (sha256={got_sha[:16]}...)")
+          assert isinstance(got_b64, str) and hashlib.sha256(got_b64.encode("ascii")).hexdigest() == want_sha
+          assert replies[3].get("ok") is True and replies[3].get("reply") == "fg_window"
+          assert isinstance(replies[3].get("hwnd"), int) and isinstance(replies[3].get("process"), str) and isinstance(replies[3].get("title"), str)
+          assert replies[4].get("ok") is True and replies[4].get("reply") == "key_state" and isinstance(replies[4].get("hotkey_held"), bool)
+          assert replies[5].get("ok") is True and replies[5].get("reply") == "hud"
+          assert replies[6].get("ok") is False and replies[6].get("reply") == "__smoke_unknown__" and "unknown_cmd" in str(replies[6].get("error") or "")
+          print(f"stdio 4 MiB JSONL + lightweight RPCs verified in {dt_ms:.1f} ms")
+          '@
+          $tcpProdPy = @'
+          import base64, hashlib, os, pathlib, sys, time
+          from agent_voice_input._shim_transport import ReverseTcpShimTransport
+          from agent_voice_input.config import Config
+          from agent_voice_input.platform_windows import WindowsPlatform
+
+          venv_root = pathlib.Path(sys.argv[1]).resolve()
+          cache_dir = pathlib.Path(sys.argv[2]).resolve()
+          iso_env = dict(os.environ)
+          iso_env["AGENT_VOICE_INPUT_WIN_CACHE_DIR"] = str(cache_dir)
+
+          plat = WindowsPlatform(Config(), env=iso_env)
+          try:
+              cmd = plat._build_shim_cmd()
+              assert "-CacheDir" in cmd and str(cache_dir) in cmd, cmd
+              shim_arg = cmd[cmd.index("-File") + 1]
+              assert venv_root in pathlib.Path(shim_arg).resolve().parents, shim_arg
+              assert plat._ensure_shim(deadline=time.monotonic() + 60.0), f"WindowsPlatform TCP ensure failed: {plat.last_shim_error}"
+              proc = plat._shim
+              assert proc is not None and proc.poll() is None
+              assert plat._shim_writer is not None and isinstance(plat._shim_writer._transport, ReverseTcpShimTransport)
+              assert len(plat._shim_jobs) == 1, f"expected Win32 Job Object binding, got {len(plat._shim_jobs)}"
+
+              payload_b64 = base64.b64encode(os.urandom(3 * 1024 * 1024)).decode("ascii")
+              want_sha = hashlib.sha256(payload_b64.encode("ascii")).hexdigest()
+              rep_ping = plat._shim_rpc({"cmd": "ping", "echo_b64": payload_b64}, timeout_sec=30.0)
+              assert rep_ping and rep_ping.get("ok") is True and hashlib.sha256(rep_ping["echo_b64"].encode("ascii")).hexdigest() == want_sha
+
+              rep_fg = plat._shim_rpc({"cmd": "fg_window"}, timeout_sec=5.0)
+              assert rep_fg and rep_fg.get("ok") is True and rep_fg.get("reply") == "fg_window"
+              assert isinstance(rep_fg.get("hwnd"), int) and isinstance(rep_fg.get("process"), str) and isinstance(rep_fg.get("title"), str)
+
+              rep_ks = plat._shim_rpc({"cmd": "key_state"}, timeout_sec=5.0)
+              assert rep_ks and rep_ks.get("ok") is True and rep_ks.get("reply") == "key_state" and isinstance(rep_ks.get("hotkey_held"), bool)
+
+              rep_hud = plat._shim_rpc({"cmd": "hud", "state": "hide"}, timeout_sec=5.0)
+              assert rep_hud and rep_hud.get("ok") is True and rep_hud.get("reply") == "hud"
+
+              try:
+                  plat._shim_rpc({"cmd": "__smoke_unknown__"}, timeout_sec=5.0)
+                  raise AssertionError("expected RuntimeError for unknown_cmd")
+              except RuntimeError as exc:
+                  assert "unknown_cmd:__smoke_unknown__" in str(exc), str(exc)
+
+              rep_after = plat._shim_rpc({"cmd": "ping"}, timeout_sec=5.0)
+              assert rep_after and rep_after.get("ok") is True and rep_after.get("reply") == "ping"
+          finally:
+              proc_ref = plat._shim
+              plat.close()
+          assert proc_ref is not None and proc_ref.returncode == 0, f"expected clean win_shim exit rc=0 after WindowsPlatform.close(), got {None if proc_ref is None else proc_ref.returncode}"
+          assert len(plat._shim_jobs) == 0, "Win32 Job Object handle leaked after close()"
+          print("WindowsPlatform production TCP bridge (64-hex auth, Job Object, 4 MiB echo, lightweight RPCs, clean exit rc=0) verified")
           '@
           $roCachePy = @'
           import json, pathlib, subprocess, sys
 
           shim_path, ro_dir = sys.argv[1], sys.argv[2]
           proc = subprocess.run(
-              [
-                  "powershell.exe",
-                  "-NoProfile",
-                  "-NonInteractive",
-                  "-Sta",
-                  "-ExecutionPolicy",
-                  "Bypass",
-                  "-File",
-                  shim_path,
-                  "-Mode",
-                  "self-check",
-                  "-CacheDir",
-                  ro_dir,
-              ],
-              stdin=subprocess.DEVNULL,
-              capture_output=True,
-              text=True,
-              encoding="utf-8",
-              timeout=30,
+              ["powershell.exe", "-NoProfile", "-NonInteractive", "-Sta", "-ExecutionPolicy", "Bypass", "-File", shim_path, "-Mode", "self-check", "-CacheDir", ro_dir],
+              stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=30,
           )
           assert proc.returncode == 0, f"ro-cache self-check failed rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
           assert ("CS0016" in proc.stderr or "CS1567" in proc.stderr), f"expected CS0016/CS1567 fallback warning in stderr, got: {proc.stderr!r}"
           lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
           payload = json.loads(lines[-1])
           assert payload.get("ok") is True and payload.get("mode") == "self-check" and payload.get("cache_hit") is False, payload
-          leftovers = list(pathlib.Path(ro_dir).iterdir())
-          assert not leftovers, f"unexpected files in read-only cache dir: {leftovers}"
+          assert not list(pathlib.Path(ro_dir).iterdir()), "unexpected files in read-only cache dir"
           print(f"Read-only cache CS0016 fallback verified: {lines[-1]}")
           '@
           try {
             $env:LOCALAPPDATA = $isoAppData
             $out1 = & powershell.exe -NoProfile -NonInteractive -Sta -ExecutionPolicy Bypass -File $shimPath -Mode self-check -RealClipboard
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Write-Host "Cold run: $out1"
             $p1 = ($out1 | Select-Object -Last 1) | ConvertFrom-Json
-            if (-not $p1.ok -or $p1.mode -ne "self-check" -or $p1.cache_hit -or -not $p1.real_clipboard_ok) {
-              throw "Unexpected cold self-check output: $out1"
-            }
+            if (-not $p1.ok -or $p1.mode -ne "self-check" -or $p1.cache_hit -or -not $p1.real_clipboard_ok) { throw "Unexpected cold self-check output: $out1" }
             $out2 = & powershell.exe -NoProfile -NonInteractive -Sta -ExecutionPolicy Bypass -File $shimPath -Mode self-check -RealClipboard
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Write-Host "Warm run: $out2"
             $p2 = ($out2 | Select-Object -Last 1) | ConvertFrom-Json
-            if (-not $p2.ok -or $p2.mode -ne "self-check" -or -not $p2.cache_hit -or -not $p2.real_clipboard_ok) {
-              throw "Unexpected cached self-check output: $out2"
-            }
+            if (-not $p2.ok -or $p2.mode -ne "self-check" -or -not $p2.cache_hit -or -not $p2.real_clipboard_ok) { throw "Unexpected cached self-check output: $out2" }
 
-            # Read-only cache directory must trigger CS0016 fallback to uncached Add-Type
             $roCacheDir = Join-Path $isoAppData "ro-cache"
             New-Item -ItemType Directory -Force -Path $roCacheDir | Out-Null
             try {
@@ -1013,14 +1064,32 @@ jobs:
               Remove-Item -Recurse -Force -Path $roCacheDir -ErrorAction SilentlyContinue
             }
 
-            # Real powershell.exe bridge 4 MiB Base64 JSONL round-trip integrity & latency check
             $pipePy | python - $shimPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # Production WindowsPlatform TCP bridge smoke from installed wheel venv
+            $smokeDir = Join-Path $env:RUNNER_TEMP "avi-win-smoke"
+            $venvDir = Join-Path $smokeDir "venv"
+            $tcpCacheDir = Join-Path $isoAppData "agent-voice-input\cache"
+            $prevPyPath2 = $env:PYTHONPATH
+            Push-Location $smokeDir
+            try {
+              Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+              $tcpProdPy | & $venvPy - $venvDir $tcpCacheDir
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Pop-Location
+              if ($null -ne $prevPyPath2) { $env:PYTHONPATH = $prevPyPath2 }
+            }
           } finally {
             $env:LOCALAPPDATA = $prevLocalAppData
             Remove-Item -Recurse -Force -Path $isoAppData -ErrorAction SilentlyContinue
-            Remove-Item -Recurse -Force -Path (Join-Path $env:RUNNER_TEMP "avi-win-smoke") -ErrorAction SilentlyContinue
           }
+
+      - name: Clean up Windows wheel smoke venv
+        if: always()
+        shell: powershell
+        run: Remove-Item -Recurse -Force -Path (Join-Path $env:RUNNER_TEMP "avi-win-smoke") -ErrorAction SilentlyContinue
 
   package-check:
     name: Build and verify sdist & wheel
@@ -1041,14 +1110,28 @@ jobs:
           python -m build
 
       - name: Verify packaged wheel, sdist contents, and PyPI metadata
+        env:
+          CHECK_RELEASE_TAG: ${{ inputs.check_release_tag || '' }}
         run: |
-          python scripts/check_package.py
+          if [ -n "$CHECK_RELEASE_TAG" ]; then
+            python scripts/check_package.py --check-release-tag "$CHECK_RELEASE_TAG"
+          else
+            python scripts/check_package.py
+          fi
           python -m twine check dist/*
+
+      - name: Upload built distributions
+        if: "!inputs.reusable_call || inputs.upload_dist_artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
 
   install-sh-native:
     name: install.sh native smoke (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && (!inputs.reusable_call || inputs.run_external_installers)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -1133,7 +1216,7 @@ jobs:
   install-sh-containers:
     name: install.sh bare-distro smoke (${{ matrix.distro }})
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && (!inputs.reusable_call || inputs.run_external_installers)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:

@@ -3250,6 +3250,35 @@ sys.exit(p.returncode)
                 release2.set()
                 tracker2.close()
 
+    def test_prior_scan_status_ssot_wire_roundtrip_and_unknown_degradation(self) -> None:
+        base_payload = {
+            "ok": True,
+            "v": _remote_probe.PROBE_PROTOCOL_VERSION,
+            "cli": "claude",
+            "session_id": "11111111-2222-4333-8444-555555555555",
+            "cwd": "/srv/repo",
+            "turns": [["user", "hello"]],
+        }
+        self.assertEqual(
+            _remote_probe.VALID_PRIOR_SCAN_STATUSES,
+            frozenset({"not_requested", "complete", "scan_incomplete", "transient_error", "skipped"}),
+        )
+        for status in sorted(_remote_probe.VALID_PRIOR_SCAN_STATUSES):
+            decoded = decode_probe_stdout(
+                _remote_probe.pack_probe_stdout({**base_payload, "prior_scan_status": status})
+            )
+            self.assertIsNotNone(decoded, status)
+            assert decoded is not None
+            self.assertEqual(decoded["prior_scan_status"], status)
+        for raw_val in ("unknown_future_status", "", None):
+            payload = dict(base_payload)
+            if raw_val is not None:
+                payload["prior_scan_status"] = raw_val
+            decoded = decode_probe_stdout(_remote_probe.pack_probe_stdout(payload))
+            self.assertIsNotNone(decoded, raw_val)
+            assert decoded is not None
+            self.assertEqual(decoded["prior_scan_status"], "not_requested")
+
 
 if __name__ == "__main__":
     unittest.main()

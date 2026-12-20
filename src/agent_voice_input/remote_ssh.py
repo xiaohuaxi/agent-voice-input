@@ -421,7 +421,7 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
     raw_scan_st = str(data.get("prior_scan_status") or "not_requested").strip().lower()
     prior_scan_status = (
         raw_scan_st
-        if raw_scan_st in ("not_requested", "complete", "scan_incomplete", "transient_error", "skipped")
+        if raw_scan_st in _remote_probe.VALID_PRIOR_SCAN_STATUSES
         else "not_requested"
     )
     raw_files_inc = data.get("files_included")

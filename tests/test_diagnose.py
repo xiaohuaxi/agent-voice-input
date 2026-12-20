@@ -526,6 +526,81 @@ class TestDiagnoseStartupFields(unittest.TestCase):
         self.assertNotIn("inline_hotwords_changed", san_bad)
         self.assertNotIn("inline_hotwords_error", san_bad)
 
+    def test_diag_and_transcripts_producer_consumer_roundtrip(self) -> None:
+        from agent_voice_input.audio_proc import AudioGateResult, append_transcript_record
+        from agent_voice_input.control_ipc import append_diag_record
+        from agent_voice_input.daemon_pipeline import _build_transcript_archive_record
+        from agent_voice_input.diagnose import collect_live_diagnostics
+        from agent_voice_input.llm_common import AsrResult
+        from agent_voice_input.refiner_core import RefinerResult
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            tr_dir = root / "avi" / "transcripts"
+            env = {
+                "HOME": str(root),
+                "AGENT_VOICE_INPUT_HOME": str(root / "avi"),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            res = PipelineResult(
+                ok=True,
+                seq_id=7,
+                mode="agent",
+                gate=AudioGateResult(
+                    passed=True,
+                    reason="ok",
+                    wav_bytes=b"",
+                    duration_sec=1.2,
+                    voiced_sec=1.0,
+                    rms_dbfs=-20.0,
+                    gain_db=0.0,
+                ),
+                asr=AsrResult(text="raw draft text", provider="openai", model="gpt-transcribe", latency_ms=120),
+                refined=RefinerResult(
+                    text="Refined output text.",
+                    provider="openai",
+                    model="gpt-4o-mini",
+                    latency_ms=80,
+                    input_tokens=100,
+                    cached_input_tokens=80,
+                ),
+                final_text="Refined output text.",
+                paste=PasteOutcome(pasted=True, clipboard=True, reason="ok", fg_process="Ghostty"),
+                total_ms=210,
+                utterance_id="20261220_080000_000_abcd",
+                record_ts_iso="2026-12-20T08:00:00+00:00",
+            )
+            summary = build_pipeline_summary(7, res, dry_run=False)
+            append_diag_record(rt, summary)
+            diag = collect_live_diagnostics(Config(), env=env, runtime_dir=rt, last=5)
+            recent = diag["recent_results"]
+            self.assertEqual(len(recent), 1)
+            self.assertEqual(recent[0]["seq_id"], 7)
+            self.assertEqual(recent[0]["refiner_provider"], "openai")
+            self.assertEqual(recent[0]["cache_hit_pct"], 80.0)
+            self.assertNotIn("raw draft text", json.dumps(diag))
+            self.assertNotIn("Refined output text.", json.dumps(diag))
+
+            rec = _build_transcript_archive_record(
+                res,
+                utterance_id="20261220_080000_000_abcd",
+                ts_iso="2026-12-20T08:00:00+00:00",
+                env=env,
+                cfg=Config(),
+                version="0.27.3",
+                build_id="deadbeef",
+            )
+            tr_path = append_transcript_record(tr_dir, rec, now_ts=1797753600.0)
+            self.assertIsNotNone(tr_path)
+            assert tr_path is not None
+            rows = [json.loads(ln) for ln in tr_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(len(rows[0]), 16)
+            self.assertEqual(rows[0]["final"], "Refined output text.")
+            self.assertEqual(rows[0]["refiner_provider"], "openai")
+
 
 if __name__ == "__main__":
     unittest.main()

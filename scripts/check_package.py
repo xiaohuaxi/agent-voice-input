@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from email.parser import HeaderParser
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -119,6 +120,8 @@ _FORBIDDEN_FILENAMES = frozenset({".DS_Store", ".env"})
 _FORBIDDEN_SUFFIXES = (
     ".pyc",
     ".pyo",
+    ".jsonl",
+    ".log",
     ".wav",
     ".mp3",
     ".db",
@@ -232,6 +235,9 @@ def extract_changelog_section(changelog_path: Path, version: str) -> str:
     return m.group(1).strip() + "\n"
 
 
+_RELEASE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+
 def check_release_tag(
     repo_root: Path,
     tag: str,
@@ -240,9 +246,9 @@ def check_release_tag(
 ) -> tuple[str, str]:
     """Strictly verify ``vX.Y.Z`` tag against pyproject.toml, __init__.py, and CHANGELOG.md."""
     clean_tag = tag.strip()
-    if not clean_tag.startswith("v") or len(clean_tag) < 2 or any(ch.isspace() for ch in clean_tag):
+    if not _RELEASE_TAG_RE.match(clean_tag):
         raise PackageCheckError(
-            f"release tag must start with 'v' followed by version without spaces, got {tag!r}"
+            f"release tag must match strict SemVer 'vX.Y.Z' (no leading zeros or suffix), got {tag!r}"
         )
     tag_ver = clean_tag[1:]
     pyproject_ver = parse_pyproject_version(repo_root / "pyproject.toml")
@@ -336,14 +342,41 @@ def _find_forbidden_entries(
 
 
 def _parse_metadata_version(metadata_text: str, label: str) -> str:
-    for line in metadata_text.splitlines():
-        if not line.strip():
-            break
-        if line.lower().startswith("version:"):
-            val = line.split(":", 1)[1].strip()
-            if val:
-                return val
-    raise PackageCheckError(f"missing Version header in {label}")
+    msg = HeaderParser().parsestr(metadata_text)
+    versions = [v.strip() for v in (msg.get_all("Version") or []) if v.strip()]
+    if len(versions) == 1:
+        return versions[0]
+    raise PackageCheckError(f"missing or duplicate Version header in {label}: {versions!r}")
+
+
+def _validate_wheel_metadata(
+    metadata_text: str,
+    label: str,
+    *,
+    expected_version: str | None = None,
+) -> str:
+    msg = HeaderParser().parsestr(metadata_text)
+    names = [v.strip() for v in (msg.get_all("Name") or []) if v.strip()]
+    if len(names) != 1 or names[0].lower().replace("_", "-") != "agent-voice-input":
+        raise PackageCheckError(
+            f"invalid, missing, or duplicate Name header in {label}: {names!r}"
+        )
+    req_py = [v.strip() for v in (msg.get_all("Requires-Python") or []) if v.strip()]
+    if len(req_py) != 1 or "".join(req_py[0].split()) != ">=3.10":
+        raise PackageCheckError(
+            f"invalid, missing, or duplicate Requires-Python (>=3.10) in {label}: {req_py!r}"
+        )
+    req_dist = msg.get_all("Requires-Dist") or []
+    if req_dist:
+        raise PackageCheckError(
+            f"unexpected third-party Requires-Dist in {label}: {[v.strip() for v in req_dist]!r}"
+        )
+    wheel_version = _parse_metadata_version(metadata_text, label)
+    if expected_version is not None and wheel_version != expected_version:
+        raise PackageCheckError(
+            f"wheel METADATA version {wheel_version!r} != expected {expected_version!r}"
+        )
+    return wheel_version
 
 
 def verify_distributions(
@@ -436,14 +469,11 @@ def verify_distributions(
         metas = [n for n in names if n.endswith(".dist-info/METADATA")]
         if not metas:
             raise PackageCheckError(f"missing .dist-info/METADATA in wheel {whl_path.name}")
-        wheel_version = _parse_metadata_version(
+        wheel_version = _validate_wheel_metadata(
             zf.read(metas[0]).decode("utf-8", errors="replace"),
             f"{whl_path.name}:{metas[0]}",
+            expected_version=expected_version,
         )
-        if expected_version is not None and wheel_version != expected_version:
-            raise PackageCheckError(
-                f"wheel METADATA version {wheel_version!r} != expected {expected_version!r}"
-            )
         for rel in ("agent_voice_input/win_shim.ps1", *(f"agent_voice_input/{r}" for r in win_shim_files)):
             validate_ascii_bytes(zf.read(rel), f"{whl_path.name}:{rel}")
 

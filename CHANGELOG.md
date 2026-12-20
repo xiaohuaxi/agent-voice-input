@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Unified CI/release pipeline, three-platform installed-wheel smoke, native Windows production TCP bridge check, and packaging/enum gates (Test Infrastructure Phase 1)**:
+  - Enabled `workflow_call` on `.github/workflows/ci.yml` (`reusable_call`, `run_external_installers`, `upload_dist_artifact`, `check_release_tag`; unconditionally disabling `docs_only` on reusable calls) and refactored `.github/workflows/publish.yml` to reuse `ci.yml` with `run_external_installers: false` so every release verifies the full deterministic multi-OS matrix and publishes the exact single `sdist`/`.whl` artifact built in `package-check` to PyPI and GitHub Release (keeping OIDC `id-token: write` scoped strictly to `publish`, and restricting `publish`/`github-release` to pushed `v*` tags so manual `workflow_dispatch` is always a safe dry-run even on a tag).
+  - Added pure-stdlib `scripts/smoke_wheel.py` shared by Linux, macOS, and Windows CI jobs to install the exact built `.whl` into an out-of-tree venv (with read-only `site-packages` on POSIX), import every `agent_voice_input` module, verify CLI fast paths, and run an offline 16 kHz PCM WAV two-stage loopback (`once --file --dry-run --title`) asserting active Stage 2 refinement and secret/text redaction across `diag.jsonl`, `transcripts/*.jsonl`, and `diagnose --json`.
+  - Extended Windows CI `win-shim` verification with a live `WindowsPlatform` production TCP bridge round-trip (`win_shim.ps1 -Mode bridge -Transport tcp`, 64-hex auth, Win32 Job Object binding, 4 MiB Base64 echo, clean teardown) and added lightweight RPC round-trips (`fg_window`, `key_state`, `hud(hide)`, unknown `cmd` by `seq_id`) across both macOS `mac_shim` and Windows `win_shim` bridges.
+  - Closed false-green and packaging metadata gaps: enforced `discovered > 0 && executed > 0 && skipped == 0` in `linux-desktop-integration`, validated wheel `METADATA` (`Name`, `Requires-Python: >=3.10`, zero third-party `Requires-Dist`) and banned `.jsonl`/`.log` artifacts in `scripts/check_package.py`, replaced the hardcoded Windows CI module count in `tests/test_check_package.py` with a `tests/test_windows_*.py` coverage guard, and exported `VALID_PRIOR_SCAN_STATUSES` from `_remote_probe.py` as the single source of truth for `remote_ssh.py`.
+
 ## [0.27.3] - 2026-12-20
 
 ### Changed

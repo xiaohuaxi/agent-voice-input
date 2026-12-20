@@ -27,6 +27,9 @@ import urllib.parse
 
 PROBE_FRAME_MAGIC = b"__AVI_GZ__\x00"
 PROBE_PROTOCOL_VERSION = 2
+VALID_PRIOR_SCAN_STATUSES: frozenset[str] = frozenset(
+    {"not_requested", "complete", "scan_incomplete", "transient_error", "skipped"}
+)
 MAX_LINE_BYTES = 16 * 1024 * 1024
 DEFAULT_REFINER_CONTEXT_MAX_CHARS = 200000
 DEFAULT_REFINER_CHUNK_CHARS = DEFAULT_REFINER_CONTEXT_MAX_CHARS // 4

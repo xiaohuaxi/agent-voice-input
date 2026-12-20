@@ -99,6 +99,7 @@ def _build_fake_dists(
     version: str = "0.18.0",
     wheel_version: str | None = None,
     sdist_version: str | None = None,
+    wheel_metadata: str | None = None,
     extra_wheel_files: dict[str, bytes] | None = None,
     extra_sdist_files: dict[str, bytes] | None = None,
     omit_wheel_files: set[str] | None = None,
@@ -121,7 +122,17 @@ def _build_fake_dists(
                 continue
             zf.writestr(arc, p.read_bytes())
         dist_info = f"agent_voice_input-{w_ver}.dist-info"
-        zf.writestr(f"{dist_info}/METADATA", f"Metadata-Version: 2.1\nName: agent-voice-input\nVersion: {w_ver}\n")
+        meta_text = (
+            wheel_metadata
+            if wheel_metadata is not None
+            else (
+                "Metadata-Version: 2.1\n"
+                "Name: agent-voice-input\n"
+                f"Version: {w_ver}\n"
+                "Requires-Python: >=3.10\n"
+            )
+        )
+        zf.writestr(f"{dist_info}/METADATA", meta_text)
         zf.writestr(
             f"{dist_info}/entry_points.txt",
             "[console_scripts]\nagent-voice-input = agent_voice_input._entry:main\n",
@@ -186,9 +197,10 @@ class CheckPackageTests(unittest.TestCase):
             repo = Path(td)
             _create_minimal_repo(repo, pyproject_ver="0.18.0", init_ver="0.18.0")
 
-            # Missing leading 'v'
-            with self.assertRaises(check_package.PackageCheckError):
-                check_package.check_release_tag(repo, "0.18.0")
+            # Missing leading 'v' and non-strict SemVer tags (2-part, leading zero, prerelease suffix)
+            for bad_tag in ("0.18.0", "v0.18", "v0.018.0", "v0.18.0rc1", "v0.18.0-beta.1"):
+                with self.subTest(bad_tag=bad_tag), self.assertRaises(check_package.PackageCheckError):
+                    check_package.check_release_tag(repo, bad_tag)
 
             # Tag does not match pyproject.toml / __init__.py
             with self.assertRaises(check_package.PackageCheckError):
@@ -425,6 +437,68 @@ class CheckPackageTests(unittest.TestCase):
             with self.assertRaises(check_package.PackageCheckError):
                 check_package.verify_distributions(repo, dist, expected_version="0.18.0")
 
+        # Reject invalid wheel METADATA (wrong Name, missing/wrong Requires-Python, third-party Requires-Dist)
+        for label, bad_meta, needle in (
+            (
+                "wrong-name",
+                "Metadata-Version: 2.1\nName: wrong-pkg\nVersion: 0.18.0\nRequires-Python: >=3.10\n",
+                "Name",
+            ),
+            (
+                "missing-requires-python",
+                "Metadata-Version: 2.1\nName: agent-voice-input\nVersion: 0.18.0\n",
+                "Requires-Python",
+            ),
+            (
+                "wrong-requires-python",
+                "Metadata-Version: 2.1\nName: agent-voice-input\nVersion: 0.18.0\nRequires-Python: >=3.12\n",
+                "Requires-Python",
+            ),
+            (
+                "third-party-dep",
+                "Metadata-Version: 2.1\nName: agent-voice-input\nVersion: 0.18.0\nRequires-Python: >=3.10\nRequires-Dist: requests>=2.0\n",
+                "Requires-Dist",
+            ),
+            (
+                "folded-third-party-dep",
+                "Metadata-Version: 2.1\nName: agent-voice-input\nVersion: 0.18.0\nRequires-Python: >=3.10\nRequires-Dist:\n requests>=2.0\n",
+                "Requires-Dist",
+            ),
+            (
+                "duplicate-name",
+                "Metadata-Version: 2.1\nName: agent-voice-input\nName: other-pkg\nVersion: 0.18.0\nRequires-Python: >=3.10\n",
+                "Name",
+            ),
+        ):
+            with self.subTest(meta_case=label), tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                dist = Path(td) / "dist"
+                _create_minimal_repo(repo)
+                _build_fake_dists(repo, dist, wheel_metadata=bad_meta)
+                with self.assertRaises(check_package.PackageCheckError) as ctx:
+                    check_package.verify_distributions(repo, dist, expected_version="0.18.0")
+                self.assertIn(needle, str(ctx.exception))
+
+        # Reject .jsonl and .log runtime artifacts in wheel or sdist
+        for bad_rel in ("agent_voice_input/diag.jsonl", "agent_voice_input/daemon.log"):
+            with self.subTest(wheel_junk=bad_rel), tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                dist = Path(td) / "dist"
+                _create_minimal_repo(repo)
+                _build_fake_dists(repo, dist, extra_wheel_files={bad_rel: b"leak\n"})
+                with self.assertRaises(check_package.PackageCheckError) as ctx:
+                    check_package.verify_distributions(repo, dist, expected_version="0.18.0")
+                self.assertIn(bad_rel, str(ctx.exception))
+        for bad_rel in ("diag.jsonl", "daemon.log"):
+            with self.subTest(sdist_junk=bad_rel), tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                dist = Path(td) / "dist"
+                _create_minimal_repo(repo)
+                _build_fake_dists(repo, dist, extra_sdist_files={bad_rel: b"leak\n"})
+                with self.assertRaises(check_package.PackageCheckError) as ctx:
+                    check_package.verify_distributions(repo, dist, expected_version="0.18.0")
+                self.assertIn(bad_rel, str(ctx.exception))
+
     def test_run_twine_check_invocation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dist = Path(td)
@@ -470,12 +544,22 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
 
         runner_mod = self._load_runner_module()
         mods = runner_mod.WINDOWS_CI_TEST_MODULES
-        self.assertEqual(len(mods), 38)
+        self.assertGreater(len(mods), 0)
         self.assertEqual(len(set(mods)), len(mods))
         for m in mods:
             self.assertTrue(m.startswith("tests."), m)
             mod_file = _REPO_ROOT / "tests" / f"{m.split('.', 1)[1]}.py"
             self.assertTrue(mod_file.is_file(), f"missing Windows CI test module file: {mod_file}")
+        win_test_mods = {
+            f"tests.{p.stem}"
+            for p in sorted((_REPO_ROOT / "tests").glob("test_windows_*.py"))
+            if p.is_file()
+        }
+        self.assertTrue(win_test_mods, "expected at least one tests/test_windows_*.py module")
+        self.assertTrue(
+            win_test_mods.issubset(set(mods)),
+            f"tests/test_windows_*.py missing from WINDOWS_CI_TEST_MODULES: {sorted(win_test_mods - set(mods))}",
+        )
 
         class _OkCase(unittest.TestCase):
             def test_pass(self) -> None:

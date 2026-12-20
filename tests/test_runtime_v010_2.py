@@ -802,17 +802,52 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
         ci_txt = (_REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         pub_txt = (_REPO_ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
         pkg_check_txt = (_REPO_ROOT / "scripts" / "check_package.py").read_text(encoding="utf-8")
+
+        def _extract_job_block(wf_text: str, job_name: str) -> str:
+            wf_lines = wf_text.splitlines()
+            start = next(i for i, ln in enumerate(wf_lines) if ln == f"  {job_name}:")
+            out = [wf_lines[start]]
+            for ln in wf_lines[start + 1 :]:
+                if ln.startswith("  ") and not ln.startswith("    ") and ln.strip().endswith(":"):
+                    break
+                out.append(ln)
+            return "\n".join(out)
+
+        self.assertIn("workflow_call:", ci_txt)
+        self.assertIn("reusable_call:", ci_txt)
+        self.assertIn("!inputs.reusable_call || inputs.run_external_installers", ci_txt)
+        self.assertIn("!inputs.reusable_call || inputs.upload_dist_artifact", ci_txt)
+        self.assertNotIn("github.event_name != 'workflow_call'", ci_txt)
+        self.assertNotIn("github.event_name == 'workflow_call'", ci_txt)
+        self.assertNotIn("inputs.upload_dist_artifact != false", ci_txt)
+        ci_dispatch_block = ci_txt.split("workflow_dispatch:", 1)[1].split("workflow_call:", 1)[0]
+        self.assertNotIn("reusable_call:", ci_dispatch_block)
         self.assertIn("win-shim:", ci_txt)
         self.assertIn("windows-latest", ci_txt)
         self.assertIn("-Mode self-check", ci_txt)
         self.assertIn("macos-15", ci_txt)
-        self.assertIn("windows-latest", pub_txt)
-        self.assertIn("runs-on: macos-15", pub_txt)
+        self.assertNotIn("runs-on: macos-latest", ci_txt)
+        self.assertIn("scripts/smoke_wheel.py", ci_txt)
+        self.assertIn("scripts/check_package.py", ci_txt)
+        self.assertIn("twine check", ci_txt)
+
+        pub_header = pub_txt.split("\njobs:\n", 1)[0]
+        pub_verify = _extract_job_block(pub_txt, "verify")
+        pub_publish = _extract_job_block(pub_txt, "publish")
+        pub_release = _extract_job_block(pub_txt, "github-release")
+        self.assertNotIn("id-token: write", pub_header)
+        self.assertNotIn("id-token: write", pub_verify)
+        self.assertNotIn("id-token: write", pub_release)
+        self.assertIn("id-token: write", pub_publish)
+        self.assertIn("uses: ./.github/workflows/ci.yml", pub_verify)
+        self.assertIn("reusable_call: true", pub_verify)
+        self.assertIn("run_external_installers: false", pub_verify)
+        self.assertIn("upload_dist_artifact: true", pub_verify)
+        self.assertIn("check_release_tag:", pub_verify)
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_publish)
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", pub_release)
+        self.assertIn("scripts/check_package.py", pub_release)
         self.assertNotIn("runs-on: macos-latest", pub_txt)
-        self.assertIn("-Mode self-check", pub_txt)
-        for wf_name, wf_txt in (("ci.yml", ci_txt), ("publish.yml", pub_txt)):
-            self.assertIn("scripts/check_package.py", wf_txt, wf_name)
-            self.assertIn("twine check", wf_txt, wf_name)
         self.assertIn("agent_voice_input/mac_shim/BridgeMain.swift", pkg_check_txt)
         self.assertIn("agent_voice_input/win_shim/NativeBridge.cs", pkg_check_txt)
         self.assertIn("agent_voice_input/_remote_probe.py", pkg_check_txt)
