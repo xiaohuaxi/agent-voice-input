@@ -642,5 +642,521 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             self.assertEqual(rows[0]["refiner_provider"], "openai")
 
 
+class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
+    def test_diagnose_record_flags_surface_retries_wait_and_inline_reasons_for_ok_failed_and_cancelled(
+        self,
+    ) -> None:
+        from agent_voice_input.diagnose import diagnose_record_flags
+
+        # 1. Delivered-ok utterance with retries (> len(reasons)), lock wait, queue wait, and secret_blocked
+        eight_reasons = [
+            "http_502",
+            "http_502",
+            "http_503",
+            "http_503",
+            "http_504",
+            "transport_eof",
+            "transport_reset",
+            "http_429",
+        ]
+        flags_ok = diagnose_record_flags(
+            {
+                "ok": True,
+                "mode": "general",
+                "asr_ms": 500,
+                "refine_ms": 1800,
+                "asr_retries": 10,
+                "asr_retry_reasons": eight_reasons,
+                "refiner_lock_wait_ms": 1420,
+                "queue_wait_ms": 800,
+                "inline_hotwords_kind": "mixed",
+                "inline_hotwords_ops": 0,
+                "inline_hotwords_changed": False,
+                "inline_hotword_reasons": ["secret_blocked"],
+            },
+            is_first_for_session=True,
+        )
+        self.assertIn(
+            "ASR_RETRY(10:http_502,http_502,http_503,http_503,http_504,transport_eof,transport_reset,http_429,+2)",
+            flags_ok,
+        )
+        self.assertIn("LOCK_WAIT(1420ms)", flags_ok)
+        self.assertIn("QUEUE_WAIT(800ms)", flags_ok)
+        self.assertIn("INLINE_HW_REJECT(secret_blocked)", flags_ok)
+
+        # 2. Failed utterance preserves ASR retry reasons and queue wait (early return must not swallow clues)
+        flags_fail = diagnose_record_flags(
+            {
+                "ok": False,
+                "skipped_reason": "asr_error",
+                "asr_retries": 2,
+                "asr_retry_reasons": ["http_502", "transport_eof"],
+                "queue_wait_ms": 450,
+            },
+            is_first_for_session=True,
+        )
+        self.assertEqual(
+            flags_fail,
+            ["SKIP(asr_error)", "ASR_RETRY(2:http_502,transport_eof)", "QUEUE_WAIT(450ms)"],
+        )
+
+        # 3. Cancelled utterance during refiner lock wait preserves lock_wait_ms, queue_wait_ms, and retry clues
+        flags_cancel = diagnose_record_flags(
+            {
+                "ok": False,
+                "skipped_reason": "cancelled",
+                "asr_retries": 1,
+                "asr_retry_reasons": ["http_503"],
+                "refiner_lock_wait_ms": 620,
+                "queue_wait_ms": 120,
+            },
+            is_first_for_session=True,
+        )
+        self.assertEqual(
+            flags_cancel,
+            ["SKIP(cancelled)", "ASR_RETRY(1:http_503)", "LOCK_WAIT(620ms)", "QUEUE_WAIT(120ms)"],
+        )
+
+        # 4. Legacy asr_retries without reasons & synthetic reasons without asr_retries
+        self.assertEqual(
+            diagnose_record_flags({"ok": True, "mode": "general", "asr_retries": 3}, is_first_for_session=True),
+            ["ASR_RETRY(3)"],
+        )
+        self.assertEqual(
+            diagnose_record_flags(
+                {"ok": True, "mode": "general", "asr_retry_reasons": ["http_502"]},
+                is_first_for_session=True,
+            ),
+            ["ASR_RETRY(1:http_502)"],
+        )
+
+        # 5. Inline hotwords write_error deduplication vs mixed rejection + write_error
+        self.assertEqual(
+            diagnose_record_flags(
+                {
+                    "ok": True,
+                    "mode": "general",
+                    "delivery_status": "inline_command",
+                    "inline_hotwords_kind": "pure_command",
+                    "inline_hotwords_ops": 1,
+                    "inline_hotwords_changed": False,
+                    "inline_hotwords_error": True,
+                    "inline_hotword_reasons": ["write_error"],
+                },
+                is_first_for_session=True,
+            ),
+            ["INLINE_HW_ERROR"],
+        )
+        self.assertEqual(
+            diagnose_record_flags(
+                {
+                    "ok": True,
+                    "mode": "general",
+                    "inline_hotwords_kind": "mixed",
+                    "inline_hotwords_ops": 1,
+                    "inline_hotwords_changed": False,
+                    "inline_hotwords_error": True,
+                    "inline_hotword_reasons": ["ungrounded", "write_error"],
+                },
+                is_first_for_session=True,
+            ),
+            ["INLINE_HW_ERROR", "INLINE_HW_REJECT(ungrounded)"],
+        )
+
+        # 6. Normal pure_command / mixed with no rejections or write errors keeps ZERO anomaly flags
+        for kind in ("pure_command", "mixed"):
+            self.assertEqual(
+                diagnose_record_flags(
+                    {
+                        "ok": True,
+                        "mode": "general",
+                        "delivery_status": "inline_command" if kind == "pure_command" else "pasted",
+                        "inline_hotwords_kind": kind,
+                        "inline_hotwords_ops": 1,
+                        "inline_hotwords_changed": True,
+                        "inline_hotwords_error": False,
+                    },
+                    is_first_for_session=True,
+                ),
+                [],
+            )
+
+        # 7. Forged / non-allowlisted strings, non-list scalars, booleans, and NaN/Inf are filtered safely
+        flags_untrusted = diagnose_record_flags(
+            {
+                "ok": True,
+                "mode": "general",
+                "asr_retries": True,
+                "asr_retry_reasons": ["SecretTerm", "https://evil.example/x", "json_error_free_text", "http_502", 123],
+                "refiner_lock_wait_ms": float("nan"),
+                "queue_wait_ms": "999",
+                "inline_hotword_reasons": ["PrivateAlias", "bad reason!", "secret_blocked"],
+            },
+            is_first_for_session=True,
+        )
+        self.assertEqual(flags_untrusted, ["ASR_RETRY(1:http_502)", "INLINE_HW_REJECT(secret_blocked)"])
+        self.assertEqual(
+            diagnose_record_flags(
+                {
+                    "ok": True,
+                    "mode": "general",
+                    "asr_retry_reasons": "http_502",
+                    "inline_hotword_reasons": "secret_blocked",
+                    "refiner_lock_wait_ms": True,
+                    "queue_wait_ms": float("inf"),
+                },
+                is_first_for_session=True,
+            ),
+            [],
+        )
+
+    def test_collect_summarize_and_markdown_human_presentation_and_privacy(self) -> None:
+        from agent_voice_input.control_ipc import append_diag_record
+        from agent_voice_input.diagnose import (
+            collect_live_diagnostics,
+            format_live_diagnostics_markdown,
+        )
+
+        eight_reasons = [
+            "http_502",
+            "http_502",
+            "http_503",
+            "http_503",
+            "http_504",
+            "transport_eof",
+            "transport_reset",
+            "http_429",
+        ]
+        with tempfile.TemporaryDirectory(prefix="avi-diag-p1-") as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            env = {
+                "HOME": str(root / "home"),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            # 1) Ok record with 10 retries (8 reasons), lock_wait_ms included in refine_ms, and queue_wait_ms
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700003000.0,
+                    "seq_id": 1,
+                    "ok": True,
+                    "mode": "general",
+                    "asr_ms": 900,
+                    "refine_ms": 1800,
+                    "refiner_lock_wait_ms": 1420,
+                    "queue_wait_ms": 800,
+                    "total_ms": 2800,
+                    "asr_retries": 10,
+                    "asr_retry_reasons": [*eight_reasons, "SecretRetryLeak"],
+                    "draft": "PRIVATE_DRAFT_SHOULD_NOT_LEAK",
+                },
+            )
+            # 2) Cancelled record during refiner lock wait with 1 retry and queue wait
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700003010.0,
+                    "seq_id": 2,
+                    "ok": False,
+                    "mode": "general",
+                    "skipped_reason": "cancelled",
+                    "asr_ms": 300,
+                    "refine_ms": 140,
+                    "refiner_lock_wait_ms": 140,
+                    "queue_wait_ms": 200,
+                    "total_ms": 450,
+                    "asr_retries": 1,
+                    "asr_retry_reasons": ["http_503"],
+                },
+            )
+            # 3) Normal pure_command (must keep zero anomaly flags, informational badge only)
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700003020.0,
+                    "seq_id": 3,
+                    "ok": True,
+                    "mode": "general",
+                    "delivery_status": "inline_command",
+                    "paste_reason": "inline_command",
+                    "pasted": False,
+                    "clipboard": False,
+                    "asr_ms": 250,
+                    "refine_ms": 350,
+                    "total_ms": 620,
+                    "inline_hotwords_kind": "pure_command",
+                    "inline_hotwords_ops": 1,
+                    "inline_hotwords_changed": True,
+                    "inline_hotwords_error": False,
+                },
+            )
+            # 4) Mixed utterance with secret_blocked + write_error + forged reason
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700003030.0,
+                    "seq_id": 4,
+                    "ok": True,
+                    "mode": "general",
+                    "delivery_status": "pasted",
+                    "asr_ms": 280,
+                    "refine_ms": 320,
+                    "total_ms": 650,
+                    "inline_hotwords_kind": "mixed",
+                    "inline_hotwords_ops": 1,
+                    "inline_hotwords_changed": False,
+                    "inline_hotwords_error": True,
+                    "inline_hotword_reasons": ["secret_blocked", "write_error", "ForgedHotwordTerm"],
+                },
+            )
+
+            payload = collect_live_diagnostics(Config(), env, runtime_dir=rt, last=10)
+            stats = payload["summary"]
+            self.assertEqual(stats["asr_retry_records"], 2)
+            self.assertEqual(stats["asr_retries_total"], 11)
+            self.assertEqual(stats["asr_retry_reason_counts"]["http_503"], 3)
+            self.assertEqual(stats["asr_retry_reason_counts"]["http_502"], 2)
+            self.assertEqual(stats["refiner_lock_wait_records"], 2)
+            self.assertEqual(stats["refiner_lock_wait_ms_max"], 1420)
+            self.assertEqual(stats["refiner_lock_wait_ms_p50"], 780.0)
+            self.assertEqual(stats["queue_wait_records"], 2)
+            self.assertEqual(stats["queue_wait_ms_max"], 800)
+            self.assertEqual(stats["inline_hotwords_records"], 2)
+            self.assertEqual(stats["inline_hotwords_ops_total"], 2)
+            self.assertEqual(stats["inline_hotwords_changed_count"], 1)
+            self.assertEqual(stats["inline_hotwords_error_count"], 1)
+            self.assertEqual(stats["inline_hotword_reason_counts"], {"secret_blocked": 1, "write_error": 1})
+
+            # Normal pure_command keeps empty diag_flags
+            self.assertEqual(payload["recent_results"][2]["diag_flags"], [])
+            # Cancelled record keeps retry + lock_wait + queue_wait flags
+            self.assertEqual(
+                payload["recent_results"][1]["diag_flags"],
+                ["SKIP(cancelled)", "ASR_RETRY(1:http_503)", "LOCK_WAIT(140ms)", "QUEUE_WAIT(200ms)"],
+            )
+
+            md = format_live_diagnostics_markdown(payload)
+            # Preserves 14-column header
+            self.assertIn(
+                "| Seq | Time | Session | Audio(s) | Sync | ASR | Init | Refine | Deliv | Total(ms) | Ctx(ch/chr) | In / Cached (Hit%) | Rsn | Flags |",
+                md,
+            )
+            # Summary bullets clearly surface retries, lock_wait (included in refine_ms), queue_wait, and inline hotwords
+            self.assertIn("- ASR Retries: `11` total across `2` utterance(s)", md)
+            self.assertIn("`+2 untagged/capped`", md)
+            self.assertIn("- Wait Breakdown:", md)
+            self.assertIn("included in `Refine`/`refine_ms`", md)
+            self.assertIn("max=`1420ms`", md)
+            self.assertIn("enqueue-to-worker wait", md)
+            self.assertIn("max=`800ms`", md)
+            self.assertIn(
+                "- Inline Hotwords: `2` utterance(s), parsed_ops=`2`, changed=`1`, errors=`1`, reasons=(`secret_blocked=1`, `write_error=1`)",
+                md,
+            )
+            # Table cells show incl. lock wait and informational hw badge
+            self.assertIn("| 1800 (incl. lock 1420) |", md)
+            self.assertIn("| 140 (incl. lock 140) |", md)
+            self.assertIn("| OK [hw:pure_command ops=1 changed] |", md)
+            self.assertIn(
+                "| INLINE_HW_ERROR, INLINE_HW_REJECT(secret_blocked) [hw:mixed ops=1 unchanged] |",
+                md,
+            )
+            # Zero privacy leakage & no telemetry wording
+            serialized = json.dumps(payload, ensure_ascii=False)
+            for forbidden in ("SecretRetryLeak", "PRIVATE_DRAFT_SHOULD_NOT_LEAK", "ForgedHotwordTerm"):
+                self.assertNotIn(forbidden, serialized)
+                self.assertNotIn(forbidden, md)
+            self.assertNotIn("telemetry", md.lower())
+            self.assertNotIn("遥测", md)
+
+        # Direct format_live_diagnostics_markdown with forged summary reason keys & legacy retries without reasons
+        hand_md = format_live_diagnostics_markdown(
+            {
+                "version": "0.27.5",
+                "diag_elapsed_ms": 2,
+                "requested_last": 1,
+                "daemon": {
+                    "online": False,
+                    "state": "stopped",
+                    "pid": None,
+                    "pending_count": 0,
+                    "shim_ok": None,
+                    "asr_provider": "openrouter",
+                    "asr_model": "stt",
+                    "refiner_provider": "off",
+                    "refiner_model": "",
+                    "refiner_effort": "",
+                },
+                "pipeline": {},
+                "summary": {
+                    "total": 1,
+                    "ok_count": 1,
+                    "failed_or_skipped": 0,
+                    "fallback_count": 0,
+                    "asr_retry_records": 1,
+                    "asr_retries_total": 2,
+                    "asr_retry_reason_counts": {"EvilFreeText": 5, "https://leak.test": 2},
+                    "inline_hotwords_records": 1,
+                    "inline_hotwords_ops_total": 0,
+                    "inline_hotwords_changed_count": 0,
+                    "inline_hotword_reason_counts": {"SecretTerm": 3, "ungrounded": 1},
+                },
+                "session_match": {"matched": False},
+                "storage": {"diag_kb": 0.1, "failed_audio_count": 0, "newest_failed_at": ""},
+                "recent_results": [{"seq_id": 1, "session_tag": "none", "diag_flags": ["ASR_RETRY(2)"]}],
+                "daemon_log_tail": "",
+            }
+        )
+        self.assertIn("- ASR Retries: `2` total across `1` utterance(s)", hand_md)
+        self.assertIn("reasons=(`ungrounded=1`)", hand_md)
+        self.assertNotIn("EvilFreeText", hand_md)
+        self.assertNotIn("https://leak.test", hand_md)
+        self.assertNotIn("SecretTerm", hand_md)
+
+    def test_cli_status_and_history_brief_surface_and_filter_new_diag_fields(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.control_ipc import append_diag_record
+
+        # 1. Compact single-line brief for ok record with all 4 signals
+        brief_ok = cli_mod._format_last_result_brief(
+            {
+                "seq_id": 12,
+                "ok": True,
+                "delivery_status": "pasted",
+                "total_ms": 2400,
+                "queue_wait_ms": 800,
+                "refiner_lock_wait_ms": 1420,
+                "asr_retries": 1,
+                "asr_retry_reasons": ["http_502"],
+                "inline_hotword_reasons": ["secret_blocked"],
+            }
+        )
+        self.assertEqual(
+            brief_ok,
+            "#12 ok pasted 2400ms queue=800ms lock=1420ms asr_retries=1(http_502) hw_reasons=secret_blocked",
+        )
+
+        # 2. Retry count always trusts asr_retries (> len(asr_retry_reasons)); legacy retries without reasons; hw_error fallback
+        eight_reasons = [
+            "http_502",
+            "http_502",
+            "http_503",
+            "http_503",
+            "http_504",
+            "transport_eof",
+            "transport_reset",
+            "http_429",
+        ]
+        brief_many = cli_mod._format_last_result_brief(
+            {
+                "seq_id": 13,
+                "ok": True,
+                "delivery_status": "pasted",
+                "total_ms": 3100,
+                "asr_retries": 10,
+                "asr_retry_reasons": eight_reasons,
+                "inline_hotwords_error": True,
+            }
+        )
+        self.assertIn(
+            "asr_retries=10(http_502,http_502,http_503,http_503,http_504,transport_eof,transport_reset,http_429,+2)",
+            brief_many,
+        )
+        self.assertIn("hw_error", brief_many)
+
+        brief_legacy = cli_mod._format_last_result_brief(
+            {
+                "seq_id": 14,
+                "ok": False,
+                "skipped_reason": "cancelled",
+                "total_ms": 140,
+                "queue_wait_ms": 250,
+                "refiner_lock_wait_ms": 140,
+                "asr_retries": 2,
+            }
+        )
+        self.assertEqual(brief_legacy, "#14 cancelled 140ms queue=250ms lock=140ms asr_retries=2")
+
+        # 3. Forged / untrusted strings, wrong types, and non-list scalars are strictly stripped
+        brief_forged = cli_mod._format_last_result_brief(
+            {
+                "seq_id": 15,
+                "ok": True,
+                "delivery_status": "pasted",
+                "total_ms": 300,
+                "queue_wait_ms": True,
+                "refiner_lock_wait_ms": float("nan"),
+                "asr_retries": False,
+                "asr_retry_reasons": ["SecretTerm", "https://evil.example", "http_503", 99],
+                "inline_hotword_reasons": ["PrivateAlias", "bad code!", "ungrounded"],
+            }
+        )
+        self.assertEqual(brief_forged, "#15 ok pasted 300ms asr_retries=1(http_503) hw_reasons=ungrounded")
+        for forbidden in ("SecretTerm", "https://evil.example", "PrivateAlias", "bad code!"):
+            self.assertNotIn(forbidden, brief_forged)
+
+        brief_scalar = cli_mod._format_last_result_brief(
+            {
+                "seq_id": 16,
+                "ok": True,
+                "delivery_status": "pasted",
+                "total_ms": 200,
+                "asr_retry_reasons": "http_502",
+                "inline_hotword_reasons": "secret_blocked",
+            }
+        )
+        self.assertEqual(brief_scalar, "#16 ok pasted 200ms")
+
+        # 4. End-to-end human `status --history 5` (offline) surfaces new fields & strips forged strings
+        with tempfile.TemporaryDirectory(prefix="avi-status-p1-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            home = Path(td) / "home"
+            home.mkdir(mode=0o700)
+            append_diag_record(
+                rt,
+                {
+                    "id": "u-p1-hist-1",
+                    "seq_id": 21,
+                    "ok": False,
+                    "skipped_reason": "cancelled",
+                    "total_ms": 500,
+                    "queue_wait_ms": 300,
+                    "refiner_lock_wait_ms": 480,
+                    "asr_retries": 1,
+                    "asr_retry_reasons": ["http_502", "ForgedRetryText"],
+                    "inline_hotword_reasons": ["secret_blocked", "ForgedHwText"],
+                },
+            )
+            buf = io.StringIO()
+            env = {
+                "AGENT_VOICE_INPUT_HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "AGENT_VOICE_INPUT_CONFIG": "",
+            }
+            with (
+                mock.patch.dict("os.environ", env, clear=False),
+                mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status",
+                    return_value={"ok": False, "state": "stopped"},
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = cli_mod.main(["status", "--history", "5"])
+            self.assertEqual(rc, 1)
+            out = buf.getvalue()
+            self.assertIn(
+                "#21 cancelled 500ms queue=300ms lock=480ms asr_retries=1(http_502) hw_reasons=secret_blocked",
+                out,
+            )
+            self.assertNotIn("ForgedRetryText", out)
+            self.assertNotIn("ForgedHwText", out)
+
+
 if __name__ == "__main__":
     unittest.main()

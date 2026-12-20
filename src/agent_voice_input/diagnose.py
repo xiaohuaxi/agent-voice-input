@@ -22,7 +22,7 @@ from typing import Any
 import urllib.parse
 
 from . import __version__
-from .asr_base import MAX_ASR_RETRY_REASONS, sanitize_asr_retry_reason
+from .asr_base import MAX_ASR_RETRY_REASONS, cap_asr_retry_reasons, sanitize_asr_retry_reason
 from .audio_proc import list_failed_audios
 from .cancel import deadline_after
 from .config import (
@@ -43,6 +43,7 @@ from .inline_hotwords import (
     INLINE_HOTWORD_REASONS_MAX_ITEMS,
     INLINE_HOTWORD_REASON_CODES,
     INLINE_HOTWORD_REASON_RE,
+    cap_inline_hotword_reasons,
 )
 from .session_ctx import SessionTracker
 from .session_model import format_turns_text
@@ -103,21 +104,85 @@ def _is_record_delivered_ok(rec: Mapping[str, Any]) -> bool:
     return True
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return max(0, int(round(val)))
+    return 0
+
+
+def _extract_asr_retry_reasons(rec: Mapping[str, Any]) -> tuple[str, ...]:
+    raw = rec.get("asr_retry_reasons")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return cap_asr_retry_reasons(raw)
+
+
+def _extract_inline_hotword_reasons(rec: Mapping[str, Any]) -> tuple[str, ...]:
+    raw = rec.get("inline_hotword_reasons")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return cap_inline_hotword_reasons(raw)
+
+
+def _format_inline_hotwords_info(rec: Mapping[str, Any]) -> str:
+    """Return a concise, allowlisted informational badge for inline-hotword utterances (never free text)."""
+    kind = str(rec.get("inline_hotwords_kind") or "").strip()
+    if kind not in ("pure_command", "mixed"):
+        return ""
+    bits = [f"hw:{kind}"]
+    raw_ops = rec.get("inline_hotwords_ops")
+    if isinstance(raw_ops, int) and not isinstance(raw_ops, bool) and raw_ops >= 0:
+        bits.append(f"ops={raw_ops}")
+    changed = rec.get("inline_hotwords_changed")
+    if isinstance(changed, bool):
+        bits.append("changed" if changed else "unchanged")
+    return f"[{' '.join(bits)}]"
+
+
+def _append_common_diag_flags(flags: list[str], rec: Mapping[str, Any]) -> None:
+    """Append diagnostic clues that apply to both delivered-ok and failed/cancelled records."""
+    if rec.get("recitation_rescued") is True:
+        flags.append("RECITATION_RESCUED")
+    asr_retries = _safe_nonneg_int(rec.get("asr_retries"))
+    retry_reasons = _extract_asr_retry_reasons(rec)
+    eff_retries = asr_retries if asr_retries > 0 else len(retry_reasons)
+    if eff_retries > 0:
+        if retry_reasons:
+            reason_csv = ",".join(retry_reasons)
+            if eff_retries > len(retry_reasons):
+                reason_csv = f"{reason_csv},+{eff_retries - len(retry_reasons)}"
+            flags.append(f"ASR_RETRY({eff_retries}:{reason_csv})")
+        else:
+            flags.append(f"ASR_RETRY({eff_retries})")
+    lock_wait_ms = _safe_nonneg_int(rec.get("refiner_lock_wait_ms"))
+    if lock_wait_ms > 0:
+        flags.append(f"LOCK_WAIT({lock_wait_ms}ms)")
+    queue_wait_ms = _safe_nonneg_int(rec.get("queue_wait_ms"))
+    if queue_wait_ms > 0:
+        flags.append(f"QUEUE_WAIT({queue_wait_ms}ms)")
+    hw_error = rec.get("inline_hotwords_error") is True
+    hw_reasons = _extract_inline_hotword_reasons(rec)
+    if hw_error:
+        flags.append("INLINE_HW_ERROR")
+        hw_reject_reasons = tuple(r for r in hw_reasons if r != "write_error")
+    else:
+        hw_reject_reasons = hw_reasons
+    if hw_reject_reasons:
+        flags.append(f"INLINE_HW_REJECT({','.join(hw_reject_reasons)})")
+
+
 def diagnose_record_flags(rec: Mapping[str, Any], *, is_first_for_session: bool) -> list[str]:
     """Return diagnostic warning/anomaly flags for a single local diagnostic record."""
     flags: list[str] = []
-    recitation_rescued = rec.get("recitation_rescued") is True
     if not _is_record_delivered_ok(rec):
         reason = str(rec.get("skipped_reason") or rec.get("paste_reason") or "error")
         flags.append(f"SKIP({reason})")
-        if recitation_rescued:
-            flags.append("RECITATION_RESCUED")
+        _append_common_diag_flags(flags, rec)
         return flags
     missed_chunks = int(rec.get("asr_missed_chunks") or 0)
     if missed_chunks > 0:
         flags.append(f"PARTIAL_ASR({missed_chunks})")
-    if recitation_rescued:
-        flags.append("RECITATION_RESCUED")
+    _append_common_diag_flags(flags, rec)
     fb = str(rec.get("refiner_fallback") or "").strip()
     is_passthrough_sh = fb == "single_hop_passthrough" and int(rec.get("refine_ms") or 0) == 0
     is_single_hop_asr = bool(rec.get("is_single_hop_refined")) or is_passthrough_sh
@@ -522,6 +587,51 @@ def summarize_diag_records(records: Sequence[Mapping[str, Any]]) -> dict[str, An
         if str(r.get("refiner_fallback") or "").strip() not in ("", "single_hop_passthrough")
     )
     recitation_rescued_count = sum(1 for r in records if r.get("recitation_rescued") is True)
+    asr_retry_records = 0
+    asr_retries_total = 0
+    asr_retry_reason_counts: dict[str, int] = {}
+    lock_wait_vals: list[int] = []
+    queue_wait_vals: list[int] = []
+    inline_hw_records = 0
+    inline_hw_ops_total = 0
+    inline_hw_changed_count = 0
+    inline_hw_error_count = 0
+    inline_hw_reason_counts: dict[str, int] = {}
+    for r in records:
+        r_retries = _safe_nonneg_int(r.get("asr_retries"))
+        r_retry_reasons = _extract_asr_retry_reasons(r)
+        eff_r_retries = r_retries if r_retries > 0 else len(r_retry_reasons)
+        if eff_r_retries > 0:
+            asr_retry_records += 1
+            asr_retries_total += eff_r_retries
+        for tag in r_retry_reasons:
+            asr_retry_reason_counts[tag] = asr_retry_reason_counts.get(tag, 0) + 1
+        lw = _safe_nonneg_int(r.get("refiner_lock_wait_ms"))
+        if lw > 0:
+            lock_wait_vals.append(lw)
+        qw = _safe_nonneg_int(r.get("queue_wait_ms"))
+        if qw > 0:
+            queue_wait_vals.append(qw)
+        hw_kind = str(r.get("inline_hotwords_kind") or "").strip()
+        hw_ops = _safe_nonneg_int(r.get("inline_hotwords_ops"))
+        hw_changed = r.get("inline_hotwords_changed") is True
+        hw_error = r.get("inline_hotwords_error") is True
+        hw_reasons = _extract_inline_hotword_reasons(r)
+        if (
+            hw_kind in ("pure_command", "mixed")
+            or hw_ops > 0
+            or hw_changed
+            or hw_error
+            or hw_reasons
+        ):
+            inline_hw_records += 1
+            inline_hw_ops_total += hw_ops
+            if hw_changed:
+                inline_hw_changed_count += 1
+            if hw_error:
+                inline_hw_error_count += 1
+            for tag in hw_reasons:
+                inline_hw_reason_counts[tag] = inline_hw_reason_counts.get(tag, 0) + 1
     flag_counts: dict[str, int] = {}
     for r in records:
         for fl in r.get("diag_flags") or ():
@@ -543,6 +653,19 @@ def summarize_diag_records(records: Sequence[Mapping[str, Any]]) -> dict[str, An
         "agent_cache_samples": len(agent_hit_rates),
         "general_cache_hit_pct_avg": avg_fn(general_hit_rates),
         "general_cache_samples": len(general_hit_rates),
+        "asr_retry_records": asr_retry_records,
+        "asr_retries_total": asr_retries_total,
+        "asr_retry_reason_counts": asr_retry_reason_counts,
+        "refiner_lock_wait_records": len(lock_wait_vals),
+        "refiner_lock_wait_ms_p50": r1(_percentile(lock_wait_vals, 50)),
+        "refiner_lock_wait_ms_max": max(lock_wait_vals) if lock_wait_vals else 0,
+        "queue_wait_records": len(queue_wait_vals),
+        "queue_wait_ms_max": max(queue_wait_vals) if queue_wait_vals else 0,
+        "inline_hotwords_records": inline_hw_records,
+        "inline_hotwords_ops_total": inline_hw_ops_total,
+        "inline_hotwords_changed_count": inline_hw_changed_count,
+        "inline_hotwords_error_count": inline_hw_error_count,
+        "inline_hotword_reason_counts": inline_hw_reason_counts,
         "flag_counts": flag_counts,
     }
 
@@ -811,6 +934,94 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
             f"p50 total=`{f_ms(stats.get('total_ms_p50'))}` (ASR=`{f_ms(stats.get('asr_ms_p50'))}`, "
             f"Refine=`{f_ms(stats.get('refine_ms_p50'))}`), {cache_part}"
         )
+        asr_retry_total = _safe_nonneg_int(stats.get("asr_retries_total"))
+        asr_retry_recs = _safe_nonneg_int(stats.get("asr_retry_records"))
+        raw_retry_counts = stats.get("asr_retry_reason_counts")
+        retry_counts: dict[str, int] = {}
+        if isinstance(raw_retry_counts, Mapping):
+            for k, v in raw_retry_counts.items():
+                tag = sanitize_asr_retry_reason(k)
+                cnt = _safe_nonneg_int(v)
+                if tag and cnt > 0:
+                    retry_counts[tag] = retry_counts.get(tag, 0) + cnt
+        if asr_retry_total > 0 or retry_counts:
+            eff_total = asr_retry_total if asr_retry_total > 0 else sum(retry_counts.values())
+            rec_part = f" across `{asr_retry_recs}` utterance(s)" if asr_retry_recs > 0 else ""
+            if retry_counts:
+                rsn_items = [
+                    f"`{k}={v}`"
+                    for k, v in sorted(retry_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                ]
+                captured = sum(retry_counts.values())
+                if eff_total > captured:
+                    rsn_items.append(f"`+{eff_total - captured} untagged/capped`")
+                rsn_part = f" ({', '.join(rsn_items)})"
+            else:
+                rsn_part = ""
+            lines.append(f"- ASR Retries: `{eff_total}` total{rec_part}{rsn_part}")
+
+        lock_wait_recs = _safe_nonneg_int(stats.get("refiner_lock_wait_records"))
+        lock_wait_max = _safe_nonneg_int(stats.get("refiner_lock_wait_ms_max"))
+        lock_wait_p50 = stats.get("refiner_lock_wait_ms_p50")
+        queue_wait_recs = _safe_nonneg_int(stats.get("queue_wait_records"))
+        queue_wait_max = _safe_nonneg_int(stats.get("queue_wait_ms_max"))
+        wait_parts: list[str] = []
+        if lock_wait_recs > 0 or lock_wait_max > 0:
+            lw_bits = []
+            if lock_wait_recs > 0:
+                lw_bits.append(f"`{lock_wait_recs}` utterance(s)")
+            if (
+                isinstance(lock_wait_p50, (int, float))
+                and not isinstance(lock_wait_p50, bool)
+                and math.isfinite(lock_wait_p50)
+            ):
+                lw_bits.append(f"p50=`{lock_wait_p50}ms`")
+            lw_bits.append(f"max=`{lock_wait_max}ms`")
+            wait_parts.append(
+                f"refiner lock_wait ({', '.join(lw_bits)}; included in `Refine`/`refine_ms`)"
+            )
+        if queue_wait_recs > 0 or queue_wait_max > 0:
+            qw_bits = []
+            if queue_wait_recs > 0:
+                qw_bits.append(f"`{queue_wait_recs}` utterance(s)")
+            qw_bits.append(f"max=`{queue_wait_max}ms`")
+            wait_parts.append(
+                f"enqueue queue_wait ({', '.join(qw_bits)}; enqueue-to-worker wait)"
+            )
+        if wait_parts:
+            lines.append(f"- Wait Breakdown: {'; '.join(wait_parts)}")
+
+        hw_recs = _safe_nonneg_int(stats.get("inline_hotwords_records"))
+        hw_ops_total = _safe_nonneg_int(stats.get("inline_hotwords_ops_total"))
+        hw_changed = _safe_nonneg_int(stats.get("inline_hotwords_changed_count"))
+        hw_errors = _safe_nonneg_int(stats.get("inline_hotwords_error_count"))
+        raw_hw_counts = stats.get("inline_hotword_reason_counts")
+        hw_counts: dict[str, int] = {}
+        if isinstance(raw_hw_counts, Mapping):
+            for k, v in raw_hw_counts.items():
+                if (
+                    isinstance(k, str)
+                    and k in INLINE_HOTWORD_REASON_CODES
+                    and INLINE_HOTWORD_REASON_RE.fullmatch(k)
+                ):
+                    cnt = _safe_nonneg_int(v)
+                    if cnt > 0:
+                        hw_counts[k] = hw_counts.get(k, 0) + cnt
+        if hw_recs > 0 or hw_ops_total > 0 or hw_changed > 0 or hw_errors > 0 or hw_counts:
+            hw_bits = [
+                f"`{hw_recs}` utterance(s)",
+                f"parsed_ops=`{hw_ops_total}`",
+                f"changed=`{hw_changed}`",
+            ]
+            if hw_errors > 0:
+                hw_bits.append(f"errors=`{hw_errors}`")
+            if hw_counts:
+                rsn_items = [
+                    f"`{k}={v}`"
+                    for k, v in sorted(hw_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                ]
+                hw_bits.append(f"reasons=({', '.join(rsn_items)})")
+            lines.append(f"- Inline Hotwords: {', '.join(hw_bits)}")
 
     if sess_meta.get("matched"):
         lines.append(
@@ -861,6 +1072,8 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
             else:
                 tok_col = "-"
             flags_str = ", ".join(rec.get("diag_flags") or []) or "OK"
+            if hw_info := _format_inline_hotwords_info(rec):
+                flags_str += f" {hw_info}"
             if warn := str(rec.get("refiner_warning") or rec.get("error") or "").strip():
                 flags_str += f" `{warn[:48]}`"
             raw_sec = float(rec.get("raw_audio_sec") or 0.0)
@@ -871,11 +1084,18 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
                 if trimmed_sec > 0.0
                 else f"{voiced_sec:.1f}/{raw_sec:.1f}"
             )
+            refine_ms_val = int(rec.get("refine_ms") or 0)
+            lock_wait_val = _safe_nonneg_int(rec.get("refiner_lock_wait_ms"))
+            refine_col = (
+                f"{refine_ms_val} (incl. lock {lock_wait_val})"
+                if lock_wait_val > 0
+                else f"{refine_ms_val}"
+            )
             lines.append(
                 f"| {rec.get('seq_id', '-')} | {_fmt_time_short(rec.get('ts'))} | `{rec.get('session_tag')}` | "
                 f"{audio_col} | "
                 f"{int(rec.get('sync_ms') or 0)} | {int(rec.get('asr_ms') or 0)} | "
-                f"{int(rec.get('refine_init_ms') or 0)} | {int(rec.get('refine_ms') or 0)} | "
+                f"{int(rec.get('refine_init_ms') or 0)} | {refine_col} | "
                 f"{int(rec.get('deliver_ms') or 0)} | {int(rec.get('total_ms') or 0)} | "
                 f"{int(rec.get('ctx_chunks') or 0)}/{int(rec.get('ctx_chars') or 0)} | "
                 f"{tok_col} | {_fmt_opt_int(rec.get('reasoning_tokens'))} | {flags_str} |"

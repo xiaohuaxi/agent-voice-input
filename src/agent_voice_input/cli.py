@@ -1,7 +1,7 @@
 """CLI entrypoint for agent-voice-input (init, auth, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, hotwords, doctor, diagnose, key-test, install-service, uninstall-service, service-status, session-hook)."""
 from __future__ import annotations
 
-import argparse, json, locale, os, shlex, socket, sys
+import argparse, json, locale, math, os, shlex, socket, sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -730,10 +730,18 @@ def _recover_parsed_text_args(args: argparse.Namespace) -> None:
             setattr(args, attr, _recover_utf8_surrogates(val))
 
 
+def _nonneg_int_metric(val: Any) -> int:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return max(0, int(round(val)))
+    return 0
+
+
 def _format_last_result_brief(rec: Mapping[str, Any]) -> str:
     """Render a strictly text-free, single-line numeric/status summary for a local diagnostic record."""
     from .cli_common import _format_safe_refiner_warning
     from .daemon_pipeline import sanitize_model_display
+    from .inline_hotwords import cap_inline_hotword_reasons
+    from .llm_common import cap_asr_retry_reasons
 
     seq = rec.get("seq_id")
     prefix = f"#{seq}" if seq is not None else "#-"
@@ -752,7 +760,7 @@ def _format_last_result_brief(rec: Mapping[str, Any]) -> str:
     if deliv:
         parts.append(deliv)
     tot_ms = rec.get("total_ms")
-    if isinstance(tot_ms, (int, float)) and not isinstance(tot_ms, bool):
+    if isinstance(tot_ms, (int, float)) and not isinstance(tot_ms, bool) and math.isfinite(tot_ms):
         parts.append(f"{int(round(tot_ms))}ms")
     fb = str(rec.get("refiner_fallback") or "").strip()
     raw_warn = str(rec.get("refiner_warning") or "").strip()
@@ -764,6 +772,38 @@ def _format_last_result_brief(rec: Mapping[str, Any]) -> str:
             parts.append(f"model={safe_mod}")
         if safe_rsn := _format_safe_refiner_warning(raw_warn):
             parts.append(f"reason={safe_rsn}")
+    q_wait = _nonneg_int_metric(rec.get("queue_wait_ms"))
+    if q_wait > 0:
+        parts.append(f"queue={q_wait}ms")
+    lock_wait = _nonneg_int_metric(rec.get("refiner_lock_wait_ms"))
+    if lock_wait > 0:
+        parts.append(f"lock={lock_wait}ms")
+    raw_retry_reasons = rec.get("asr_retry_reasons")
+    retry_reasons = (
+        cap_asr_retry_reasons(raw_retry_reasons)
+        if isinstance(raw_retry_reasons, (list, tuple))
+        else ()
+    )
+    asr_retries = _nonneg_int_metric(rec.get("asr_retries"))
+    eff_retries = asr_retries if asr_retries > 0 else len(retry_reasons)
+    if eff_retries > 0:
+        if retry_reasons:
+            rsn_csv = ",".join(retry_reasons)
+            if eff_retries > len(retry_reasons):
+                rsn_csv = f"{rsn_csv},+{eff_retries - len(retry_reasons)}"
+            parts.append(f"asr_retries={eff_retries}({rsn_csv})")
+        else:
+            parts.append(f"asr_retries={eff_retries}")
+    raw_hw_reasons = rec.get("inline_hotword_reasons")
+    hw_reasons = (
+        cap_inline_hotword_reasons(raw_hw_reasons)
+        if isinstance(raw_hw_reasons, (list, tuple))
+        else ()
+    )
+    if hw_reasons:
+        parts.append(f"hw_reasons={','.join(hw_reasons)}")
+    elif rec.get("inline_hotwords_error") is True:
+        parts.append("hw_error")
     return " ".join(parts)
 
 
