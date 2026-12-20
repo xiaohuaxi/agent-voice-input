@@ -1845,7 +1845,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 os.close(r_fd)
 
     def test_control_sock_status_stays_fast_during_slow_start_and_stop(self) -> None:
-        """2) control.sock offloads slow rec_start/rec_stop/toggle so status responds within tens of ms."""
+        """2) control.sock offloads slow rec_start/rec_stop/toggle so status returns promptly without waiting on capture."""
         from agent_voice_input.daemon import send_control_command
 
         with tempfile.TemporaryDirectory() as td:
@@ -1919,7 +1919,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 t_start.start()
                 self.assertTrue(start_entered.wait(timeout=2.0))
 
-                # While rec_start is blocked in start_recording(), status MUST return in < 150ms!
+                # While rec_start is blocked in start_recording() (6s gate), status MUST return promptly (< 1.5s CI bound)!
                 t0 = time.monotonic()
                 st_during_start = send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
                 st_dt1 = time.monotonic() - t0

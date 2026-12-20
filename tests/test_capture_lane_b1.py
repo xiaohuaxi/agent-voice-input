@@ -62,6 +62,7 @@ class _FakeB1Platform:
         self._last_stop_recorder_lost = False
         self._recorder_lost_cb: Any = None
         self._start_hook: Any = None
+        self._stop_hook: Any = None
         self._fg_hook: Any = None
         self._event_worker: threading.Thread | None = None
 
@@ -85,6 +86,8 @@ class _FakeB1Platform:
     def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         del drain
         self.stop_calls += 1
+        if self._stop_hook is not None:
+            self._stop_hook()
         self.is_recording = False
         return self.wav_bytes, "fake-mic"
 
@@ -329,8 +332,19 @@ class TestCaptureLaneB1(unittest.TestCase):
     def test_recorder_lost_callback_nonblocking_and_no_legacy_forwarder_threads(self) -> None:
         """Device disconnect callback is non-blocking onto capture_lane with zero deadlock and no legacy forwarder threads."""
         with tempfile.TemporaryDirectory(prefix="avi-b1-disc-") as td:
-            # 1. Verify VoiceInputDaemon._on_recorder_lost_async is non-blocking even while capture_lane is busy.
+            # 1. Verify VoiceInputDaemon._on_recorder_lost_async returns BEFORE gated stop_recording() completes.
             plat = _FakeB1Platform()
+            stop_entered = threading.Event()
+            release_stop = threading.Event()
+            stop_done = threading.Event()
+            stop_released_explicitly = [False]
+
+            def _gated_stop() -> None:
+                stop_entered.set()
+                stop_released_explicitly[0] = release_stop.wait(timeout=6.0)
+                stop_done.set()
+
+            plat._stop_hook = _gated_stop
             d = self._make_daemon(Path(td), plat)
             try:
                 r1 = d.handle_trigger("toggle", silent_hud=True)
@@ -341,9 +355,20 @@ class TestCaptureLaneB1(unittest.TestCase):
                 d._on_recorder_lost_async(seq_id=seq1)
                 elapsed = time.monotonic() - t0
                 self.assertLess(elapsed, 1.5)
+                self.assertFalse(
+                    stop_done.is_set(),
+                    "_on_recorder_lost_async must return before capture_lane finishes stop_recording()",
+                )
+                self.assertTrue(
+                    stop_entered.wait(timeout=3.0),
+                    "capture_lane did not invoke stop_recording() for recorder_lost",
+                )
+                self.assertFalse(stop_done.is_set())
+                release_stop.set()
+                self.assertTrue(stop_done.wait(timeout=3.0))
 
                 # capture_lane drains recorder_lost and stops the live recording cleanly.
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
                     with d._lock:
                         if not d._recording_active and d._capture_phase == "idle":
@@ -352,8 +377,10 @@ class TestCaptureLaneB1(unittest.TestCase):
                 with d._lock:
                     self.assertFalse(d._recording_active)
                     self.assertEqual(d._capture_phase, "idle")
+                self.assertTrue(stop_released_explicitly[0])
                 self.assertEqual(plat.stop_calls, 1)
             finally:
+                release_stop.set()
                 d.close()
 
             # 2. Verify MacOSPlatform._on_shim_internal_event does NOT spawn avi-mac-rec-disconnect thread.

@@ -3026,11 +3026,12 @@ sys.exit(p.returncode)
                 # Case 5: cancel_remote_prefetch() MUST NOT acquire/wait on SessionTracker._lock
                 lock_held = threading.Event()
                 release_lock = threading.Event()
+                released_explicitly = [False]
 
                 def _hold_tracker_lock() -> None:
                     with tracker._lock:
                         lock_held.set()
-                        release_lock.wait(timeout=3.0)
+                        released_explicitly[0] = release_lock.wait(timeout=10.0)
 
                 holder = threading.Thread(target=_hold_tracker_lock, daemon=True)
                 holder.start()
@@ -3050,9 +3051,15 @@ sys.exit(p.returncode)
                         "cancel_remote_prefetch must not block on SessionTracker._lock",
                     )
                     canceller.join(timeout=3.0)
+                    self.assertFalse(canceller.is_alive())
                 finally:
                     release_lock.set()
                     holder.join(timeout=3.0)
+                self.assertFalse(holder.is_alive())
+                self.assertTrue(
+                    released_explicitly[0],
+                    "lock holder timed out naturally instead of being released by release_lock.set()",
+                )
             finally:
                 tracker.close()
 

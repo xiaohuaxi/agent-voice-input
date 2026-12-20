@@ -627,7 +627,7 @@ class _LoopbackHttpProxyServer:
         self.truncate_connect_headers = truncate_connect_headers
         self.drop_second_req_after_read = drop_second_req_after_read
         self._stop = threading.Event()
-        self.connect_hang_entered = threading.Event()
+        self._connect_hang_events: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
         self._active_socks: set[socket.socket] = set()
         self._threads: list[threading.Thread] = []
@@ -648,6 +648,10 @@ class _LoopbackHttpProxyServer:
     def _track(self, sock: socket.socket) -> None:
         with self._lock:
             self._active_socks.add(sock)
+
+    def connect_hang_event(self, target: str) -> threading.Event:
+        with self._lock:
+            return self._connect_hang_events.setdefault(target, threading.Event())
 
     def _untrack_and_close(self, sock: socket.socket | None) -> None:
         if sock is None:
@@ -724,7 +728,7 @@ class _LoopbackHttpProxyServer:
                         )
                         self.connect_requests.append((target, dict(hdrs)))
                     if self.hang_connect:
-                        self.connect_hang_entered.set()
+                        self.connect_hang_event(target).set()
                         self._stop.wait(timeout=5.0)
                         break
                     if self.truncate_connect_headers:
@@ -1423,7 +1427,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 with self.assertRaises(HttpTransportError) as cm_to:
                     urllib_http_transport(
                         HttpRequest(
-                            "https://api.example.invalid/v1/test",
+                            "https://phase1-timeout.example.invalid/v1/test",
                             "POST",
                             {},
                             b"{}",
@@ -1437,10 +1441,11 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 self.assertEqual(evict_all_keepalive_connections(), 0)
 
                 tok = CancelToken()
-                proxy_hang.connect_hang_entered.clear()
+                hang_ev_can = proxy_hang.connect_hang_event("phase2-cancel.example.invalid:443")
+                stop_wait_can = threading.Event()
 
                 def _cancel_on_hang() -> None:
-                    if proxy_hang.connect_hang_entered.wait(timeout=3.0):
+                    if hang_ev_can.wait(timeout=3.0) and not stop_wait_can.is_set():
                         tok.cancel("user_cancelled")
 
                 th_can = threading.Thread(target=_cancel_on_hang, daemon=True)
@@ -1450,7 +1455,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                     with self.assertRaises(HttpTransportError) as cm_can:
                         urllib_http_transport(
                             HttpRequest(
-                                "https://api.example.invalid/v1/test",
+                                "https://phase2-cancel.example.invalid/v1/test",
                                 "POST",
                                 {},
                                 b"{}",
@@ -1459,8 +1464,10 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                                 cancel_token=tok,
                             )
                         )
+                    self.assertTrue(hang_ev_can.is_set())
                 finally:
-                    proxy_hang.connect_hang_entered.set()
+                    stop_wait_can.set()
+                    hang_ev_can.set()
                     th_can.join(timeout=3.0)
                 self.assertLess(time.monotonic() - t1, 1.5)
                 self.assertEqual(cm_can.exception.retry_kind, "never")
@@ -1470,10 +1477,11 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 # Simulate Windows WinSock2 select()-poll abort & deadline path even on POSIX hosts
                 with mock.patch("agent_voice_input.http_transport._USE_SELECT_ABORT_POLL", True):
                     tok_win = CancelToken()
-                    proxy_hang.connect_hang_entered.clear()
+                    hang_ev_win = proxy_hang.connect_hang_event("phase3-win-cancel.example.invalid:443")
+                    stop_wait_win = threading.Event()
 
                     def _cancel_on_hang_win() -> None:
-                        if proxy_hang.connect_hang_entered.wait(timeout=3.0):
+                        if hang_ev_win.wait(timeout=3.0) and not stop_wait_win.is_set():
                             tok_win.cancel("user_cancelled")
 
                     th_win = threading.Thread(target=_cancel_on_hang_win, daemon=True)
@@ -1483,7 +1491,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                         with self.assertRaises(HttpTransportError) as cm_win:
                             urllib_http_transport(
                                 HttpRequest(
-                                    "https://api.example.invalid/v1/test",
+                                    "https://phase3-win-cancel.example.invalid/v1/test",
                                     "POST",
                                     {},
                                     b"{}",
@@ -1492,8 +1500,10 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                                     cancel_token=tok_win,
                                 )
                             )
+                        self.assertTrue(hang_ev_win.is_set())
                     finally:
-                        proxy_hang.connect_hang_entered.set()
+                        stop_wait_win.set()
+                        hang_ev_win.set()
                         th_win.join(timeout=3.0)
                     self.assertLess(time.monotonic() - t_win, 1.5)
                     self.assertEqual(cm_win.exception.retry_kind, "never")
@@ -1502,7 +1512,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                     with self.assertRaises(HttpTransportError) as cm_win_to:
                         urllib_http_transport(
                             HttpRequest(
-                                "https://api.example.invalid/v1/test",
+                                "https://phase4-win-timeout.example.invalid/v1/test",
                                 "POST",
                                 {},
                                 b"{}",

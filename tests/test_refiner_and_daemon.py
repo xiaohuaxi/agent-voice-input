@@ -2485,7 +2485,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 d_sum.close()
 
         # Multi-chunk sibling abort: chunk 0 enters 4.0s backoff, chunk 1 fails with HTTP 401 ->
-        # chunk 0 aborts backoff within <0.4s and _transcribe_wav_chunks raises chunk 1's 401 error!
+        # chunk 0 aborts backoff promptly (<2.0s CI bound vs 4.0s Retry-After) and _transcribe_wav_chunks raises chunk 1's 401 error!
         from agent_voice_input.asr_providers import create_asr_provider
         from agent_voice_input.cancel import CancelToken
 
@@ -8594,7 +8594,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         reset_rate_limit_pacers()
         voiced = _voiced_wav()
 
-        # 1. Stage 1 HTTP 503 retry backoff (5s via Retry-After) wakes in <500ms via CancelToken bound Event
+        # 1. Stage 1 HTTP 503 retry backoff (5s via Retry-After) wakes promptly (<1.5s CI bound) via CancelToken bound Event
         attempt_1_done = threading.Event()
 
         def tx_503(_req: HttpRequest) -> HttpResponse:
@@ -8653,7 +8653,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         self.assertLess((time.monotonic() - t_b0) * 1000.0, 1500.0)
         self.assertEqual(res_box[0].skipped_reason, "cancelled")  # type: ignore[union-attr]
 
-        # 2. Doubao /query polling (5s interval after first /query) wakes in <500ms on CancelToken and retry never re-stashes failed/
+        # 2. Doubao /query polling (5s interval after first /query) wakes promptly (<1.5s CI bound) on CancelToken and retry never re-stashes failed/
         query_entered = threading.Event()
         poll_waiting = threading.Event()
 
@@ -10174,7 +10174,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             plat_conc.close()
 
         # 2. Hung unready process is killed & reaped, enters exponential backoff (1->2->4->8s),
-        #    cooldown fast-fails HUD & falls back wsl_source='auto' to pulse in <150ms, then self-heals!
+        #    cooldown fast-fails HUD (<1.0s CI bound) & falls back wsl_source='auto' to pulse (<1.5s CI bound vs 8s cooldown), then self-heals!
         hung_then_healthy = (
             "import json, sys, time\n"
             "mode = sys.argv[1]\n"

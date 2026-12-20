@@ -1459,14 +1459,42 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertEqual(r1.used_fallback, "", f"r1 failed: warning={r1.warning!r}")
                 self.assertEqual(ref.evict_connections(), 1)
                 ref.cfg.refiner.timeout_sec = 1.2
+                acp_calls: list[tuple[str, float, float | None]] = []
+                orig_run_acp = ref._run_acp_session
+
+                def _spy_run_acp(*args: Any, **kwargs: Any) -> Any:
+                    acp_calls.append(
+                        (
+                            str(kwargs.get("conversation_id") or ""),
+                            float(kwargs["timeout_sec"]),
+                            kwargs.get("deadline"),
+                        )
+                    )
+                    return orig_run_acp(*args, **kwargs)
+
                 t0 = time.monotonic()
                 try:
-                    r2 = ref.refine("fallback timeout", session_key="sess-dl", fallback_context="ctx")
+                    with patch.object(ref, "_run_acp_session", side_effect=_spy_run_acp):
+                        r2 = ref.refine("fallback timeout", session_key="sess-dl", fallback_context="ctx")
                 finally:
                     ref.cfg.refiner.timeout_sec = 10.0
                 elapsed = time.monotonic() - t0
                 self.assertEqual(r2.used_fallback, "asr_draft")
                 self.assertLess(elapsed, 3.5)
+                self.assertEqual(len(acp_calls), 2, f"expected resume + cold fallback calls, got {acp_calls!r}")
+                self.assertTrue(acp_calls[0][0], "first call must attempt session/resume")
+                self.assertEqual(acp_calls[1][0], "", "second call must fall back to cold session/new")
+                self.assertIsNotNone(acp_calls[0][2])
+                self.assertEqual(
+                    acp_calls[0][2],
+                    acp_calls[1][2],
+                    "resume and cold fallback must share the same absolute deadline",
+                )
+                self.assertLess(
+                    acp_calls[1][1],
+                    acp_calls[0][1],
+                    "cold fallback must receive remaining budget after resume delay rather than a fresh 1.2s budget",
+                )
             finally:
                 ref.close()
 
@@ -1598,15 +1626,23 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertEqual(r1.used_fallback, "")
                 cid1 = ref._threads[("sess-ttl", "agent")].conversation_id
                 self.assertTrue(cid1)
+                spawns1 = [e for e in _read_jsonl(log_file) if e.get("event") == "spawn"]
+                self.assertEqual(len(spawns1), 1)
                 with ref._state_lock:
                     self.assertIsNotNone(ref._worker)
                     assert ref._worker is not None
+                    self.assertTrue(ref._worker.is_alive())
                     pid1 = ref._worker.proc.pid
+                    self.assertEqual(pid1, int(spawns1[0]["pid"]))
+                    # Verify production path auto-armed _idle_timer before tightening TTL for reap verification.
+                    self.assertIsNotNone(ref._idle_timer)
+                    assert ref._idle_timer is not None
+                    self.assertTrue(ref._idle_timer.is_alive())
                     ref._idle_ttl_sec = 0.15
                     self.assertTrue(ref._arm_idle_timer_locked())
 
                 # Wait for idle reaper timer to reap the worker
-                dl = time.monotonic() + 3.0
+                dl = time.monotonic() + 5.0
                 while time.monotonic() < dl and (ref._worker is not None or len(ref._active_procs) > 0):
                     time.sleep(0.02)
                 self.assertIsNone(ref._worker)

@@ -1582,14 +1582,22 @@ class TestCodexCliThreadReuseAndLifecycle(unittest.TestCase):
                 ref.refine("t3", session_key="k1")
                 self.assertEqual(list(ref._threads.keys()), [("k1", "agent")])
 
-                # Tighten idle TTL strictly for the reap phase so slow CI scheduling cannot reap worker #1 early
+                # Verify production path kept worker #2 alive and armed _idle_timer automatically before
+                # tightening idle_ttl_sec strictly for the reap phase.
                 spawn_pids = [int(e["pid"]) for e in _read_log(log_path) if e["event"] == "spawn"]
                 self.assertEqual(len(spawn_pids), 2)
                 with ref._state_lock:
+                    self.assertIsNotNone(ref._worker)
+                    assert ref._worker is not None
+                    self.assertTrue(ref._worker.is_alive())
+                    self.assertEqual(ref._worker.proc.pid, spawn_pids[-1])
+                    self.assertIsNotNone(ref._idle_timer)
+                    assert ref._idle_timer is not None
+                    self.assertTrue(ref._idle_timer.is_alive())
                     ref._idle_ttl_sec = 0.2
                     self.assertTrue(ref._arm_idle_timer_locked())
                 try:
-                    deadline = time.monotonic() + 3.0
+                    deadline = time.monotonic() + 5.0
                     while time.monotonic() < deadline and is_process_group_alive(spawn_pids[-1]):
                         time.sleep(0.02)
                     self.assertFalse(is_process_group_alive(spawn_pids[-1]))
@@ -1830,28 +1838,10 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                     runtime_dir=td_path / "rt",
                 )
                 try:
-                    import agent_voice_input.refiner_codex_cli as _codex_mod
-
-                    tok = CancelToken()
-                    turn_started = threading.Event()
-                    orig_unwrap = _codex_mod._codex_unwrap_rpc
-
-                    def _spy_unwrap(resp: object, method: str) -> object:
-                        out = orig_unwrap(resp, method)  # type: ignore[arg-type]
-                        if method == "turn/start":
-                            turn_started.set()
-                        return out
-
-                    def _cancel_soon() -> None:
-                        if turn_started.wait(timeout=5.0):
-                            tok.cancel("user_cancel")
-
-                    th = threading.Thread(target=_cancel_soon, daemon=True)
-                    th.start()
-                    with mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap):
-                        res = ref.refine("grace malformed", session_key="s-grace-bad", cancel_token=tok)
-                    th.join(timeout=3.0)
-                    self.assertTrue(turn_started.is_set())
+                    res, entered_loop = self._refine_and_cancel_in_turn_loop(
+                        ref, "grace malformed", session_key="s-grace-bad", cancel_reason="user_cancel"
+                    )
+                    self.assertTrue(entered_loop)
                     self.assertEqual(res.used_fallback, "user_cancel")
                     events = _read_log(log_path)
                     self.assertTrue(any(e.get("method") == "turn/interrupt" for e in events))
@@ -1873,28 +1863,10 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 runtime_dir=td_path / "rt",
             )
             try:
-                import agent_voice_input.refiner_codex_cli as _codex_mod
-
-                tok = CancelToken()
-                turn_started = threading.Event()
-                orig_unwrap = _codex_mod._codex_unwrap_rpc
-
-                def _spy_unwrap_other(resp: object, method: str) -> object:
-                    out = orig_unwrap(resp, method)  # type: ignore[arg-type]
-                    if method == "turn/start":
-                        turn_started.set()
-                    return out
-
-                def _cancel_other() -> None:
-                    if turn_started.wait(timeout=5.0):
-                        tok.cancel("user_cancel")
-
-                th = threading.Thread(target=_cancel_other, daemon=True)
-                th.start()
-                with mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap_other):
-                    res = ref.refine("grace other thread", session_key="s-grace-other", cancel_token=tok)
-                th.join(timeout=3.0)
-                self.assertTrue(turn_started.is_set())
+                res, entered_loop = self._refine_and_cancel_in_turn_loop(
+                    ref, "grace other thread", session_key="s-grace-other", cancel_reason="user_cancel"
+                )
+                self.assertTrue(entered_loop)
                 self.assertEqual(res.used_fallback, "user_cancel")
                 cfg_path.write_text(json.dumps({"turn_behavior": "ok"}), encoding="utf-8")
                 res_next = ref.refine("follow up", session_key="s-grace-other")
@@ -1904,6 +1876,78 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 self.assertEqual(sum(1 for e in events if e["event"] == "spawn"), 1)
             finally:
                 ref.close()
+
+    def _refine_and_cancel_in_turn_loop(
+        self,
+        target_ref: CodexCliRefiner,
+        draft: str,
+        *,
+        session_key: str,
+        cancel_reason: str,
+        sent_methods: list[str] | None = None,
+    ) -> tuple[RefinerResult, bool]:
+        import agent_voice_input.refiner_codex_cli as _codex_mod
+
+        tok = CancelToken()
+        turn_loop_entered = threading.Event()
+        done_ev = threading.Event()
+        orig_unwrap = _codex_mod._codex_unwrap_rpc
+        orig_write = _CodexCliWorker._write_json_line
+        wrapped_get_state: list[tuple[object, object]] = []
+
+        def _spy_unwrap(resp: object, method: str) -> object:
+            out = orig_unwrap(resp, method)  # type: ignore[arg-type]
+            if method == "turn/start":
+                w = target_ref._worker
+                if w is not None and not wrapped_get_state:
+                    orig_get = w.events.get
+
+                    def _spy_events_get(*args: object, **kwargs: object) -> object:
+                        # Fires at turn event loop entry, strictly AFTER active_turn_id is assigned.
+                        w.events.get = orig_get
+                        turn_loop_entered.set()
+                        return orig_get(*args, **kwargs)  # type: ignore[arg-type]
+
+                    w.events.get = _spy_events_get  # type: ignore[method-assign]
+                    wrapped_get_state.append((w, orig_get))
+            return out
+
+        def _spy_write(
+            worker_self: _CodexCliWorker,
+            payload: object,
+            *args: object,
+            **kwargs: object,
+        ) -> bool:
+            if sent_methods is not None and isinstance(payload, dict):
+                m = payload.get("method")
+                if isinstance(m, str):
+                    sent_methods.append(m)
+            return orig_write(worker_self, payload, *args, **kwargs)  # type: ignore[arg-type]
+
+        def _cancel_soon() -> None:
+            dl = time.monotonic() + 5.0
+            while not done_ev.is_set():
+                if turn_loop_entered.wait(timeout=0.05):
+                    tok.cancel(cancel_reason)
+                    return
+                if time.monotonic() >= dl:
+                    return
+
+        th = threading.Thread(target=_cancel_soon, daemon=True)
+        th.start()
+        try:
+            with (
+                mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap),
+                mock.patch.object(_CodexCliWorker, "_write_json_line", _spy_write),
+            ):
+                out_res = target_ref.refine(draft, session_key=session_key, cancel_token=tok)
+        finally:
+            done_ev.set()
+            for w_obj, orig_get_fn in wrapped_get_state:
+                w_obj.events.get = orig_get_fn  # type: ignore[attr-defined]
+            th.join(timeout=3.0)
+        self.assertFalse(th.is_alive())
+        return out_res, turn_loop_entered.is_set()
 
     def test_cancel_graceful_interrupt_keeps_worker_and_timeout_escalates_killpg(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1919,28 +1963,10 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 runtime_dir=td_path / "rt",
             )
             try:
-                import agent_voice_input.refiner_codex_cli as _codex_mod
-
-                tok = CancelToken()
-                turn_started = threading.Event()
-                orig_unwrap = _codex_mod._codex_unwrap_rpc
-
-                def _spy_unwrap_int(resp: object, method: str) -> object:
-                    out = orig_unwrap(resp, method)  # type: ignore[arg-type]
-                    if method == "turn/start":
-                        turn_started.set()
-                    return out
-
-                def _cancel_soon() -> None:
-                    if turn_started.wait(timeout=5.0):
-                        tok.cancel("user_cancel")
-
-                th = threading.Thread(target=_cancel_soon, daemon=True)
-                th.start()
-                with mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap_int):
-                    r_cancel = ref.refine("slow draft", session_key="s-int", cancel_token=tok)
-                th.join(timeout=3.0)
-                self.assertTrue(turn_started.is_set())
+                r_cancel, entered_loop = self._refine_and_cancel_in_turn_loop(
+                    ref, "slow draft", session_key="s-int", cancel_reason="user_cancel"
+                )
+                self.assertTrue(entered_loop)
                 self.assertEqual(r_cancel.used_fallback, "user_cancel")
 
                 # Worker survived! Switch to normal behavior and verify same PID reused.
@@ -1955,7 +1981,7 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
             finally:
                 ref.close()
 
-            # 2. Uninterruptible turn -> 500ms grace expires -> killpg destroys process group!
+            # 2. Uninterruptible turn -> sends turn/interrupt, 500ms grace expires -> killpg destroys process group!
             cfg_path.write_text(json.dumps({"turn_behavior": "slow_uninterruptible"}), encoding="utf-8")
             log_path.unlink(missing_ok=True)
             (td_path / "fake_codex_state.json").unlink(missing_ok=True)
@@ -1965,29 +1991,21 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 runtime_dir=td_path / "rt",
             )
             try:
-                import agent_voice_input.refiner_codex_cli as _codex_mod
-
-                tok2 = CancelToken()
-                turn2_started = threading.Event()
-                orig_unwrap2 = _codex_mod._codex_unwrap_rpc
-
-                def _spy_unwrap_kill(resp: object, method: str) -> object:
-                    out = orig_unwrap2(resp, method)  # type: ignore[arg-type]
-                    if method == "turn/start":
-                        turn2_started.set()
-                    return out
-
-                def _cancel_soon2() -> None:
-                    if turn2_started.wait(timeout=5.0):
-                        tok2.cancel("cancelled")
-
-                th2 = threading.Thread(target=_cancel_soon2, daemon=True)
-                th2.start()
-                with mock.patch.object(_codex_mod, "_codex_unwrap_rpc", side_effect=_spy_unwrap_kill):
-                    r_kill = ref2.refine("stuck draft", session_key="s-kill", cancel_token=tok2)
-                th2.join(timeout=3.0)
-                self.assertTrue(turn2_started.is_set())
+                sent_methods: list[str] = []
+                r_kill, entered_loop2 = self._refine_and_cancel_in_turn_loop(
+                    ref2,
+                    "stuck draft",
+                    session_key="s-kill",
+                    cancel_reason="cancelled",
+                    sent_methods=sent_methods,
+                )
+                self.assertTrue(entered_loop2)
                 self.assertEqual(r_kill.used_fallback, "cancelled")
+                self.assertIn(
+                    "turn/interrupt",
+                    sent_methods,
+                    "uninterruptible cancel must attempt graceful turn/interrupt before escalating to killpg",
+                )
                 ev2 = _read_log(log_path)
                 killed_pid = int(ev2[0]["pid"])  # type: ignore[arg-type]
                 self.assertFalse(is_process_group_alive(killed_pid))
@@ -6179,7 +6197,9 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
             finally:
                 ref_sig.close()
 
-            # 2. Short request budget: natural-exit wait runs out before child exits -> stop() kills child -> no cache.
+            # 2. Short request budget: keep a generous cold-start budget, then tighten remaining budget
+            # strictly below the internal 0.6s natural-exit wait cap upon EOF so remaining-budget
+            # exhaustion is exercised deterministically without fragile wall-clock tuning.
             dir_short = td_path / "short"
             dir_short.mkdir()
             fake_short, _cfg_short, log_short = _make_fake_codex(
@@ -6191,11 +6211,87 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
             )
             env_short = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_short)}
             cfg_short = Config(
-                refiner=RefinerConfig(provider="codex-cli", max_retries=0, timeout_sec=1.5)
+                refiner=RefinerConfig(provider="codex-cli", max_retries=0, timeout_sec=5.0)
             )
-            ref_short = CodexCliRefiner(cfg_short, env=env_short, runtime_dir=td_path / "rt-short")
+            import agent_voice_input.refiner_codex_cli as _codex_mod
+
+            real_monotonic = time.monotonic
+            clock_offset = [0.0]
+
+            def _shifted_monotonic() -> float:
+                return real_monotonic() + clock_offset[0]
+
+            class _ShiftedTime:
+                def __init__(self) -> None:
+                    self.monotonic = _shifted_monotonic
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(time, name)
+
+            shifted_time = _ShiftedTime()
+            ref_short = CodexCliRefiner(
+                cfg_short,
+                env=env_short,
+                runtime_dir=td_path / "rt-short",
+                clock_fn=shifted_time.monotonic,
+            )
+            eff_dl_box = [0.0]
+            eof_shifted = [False]
+            in_natural_wait = [False]
+            natural_wait_timeouts: list[float] = []
+            orig_run_sess = ref_short._run_app_server_session
+            orig_spawn = ref_short._spawn_worker
+            orig_discard = ref_short._discard_worker
+
+            def _spy_run_sess(*args: object, **kwargs: object) -> object:
+                dl = kwargs.get("deadline")
+                if dl is not None:
+                    eff_dl_box[0] = float(dl)  # type: ignore[arg-type]
+                else:
+                    eff_dl_box[0] = shifted_time.monotonic() + float(kwargs["timeout_sec"])  # type: ignore[arg-type]
+                return orig_run_sess(*args, **kwargs)  # type: ignore[arg-type]
+
+            def _spy_spawn(*args: object, **kwargs: object) -> _CodexCliWorker:
+                w = orig_spawn(*args, **kwargs)  # type: ignore[arg-type]
+                orig_proc_wait = w.proc.wait
+
+                def _spy_proc_wait(timeout: float | None = None) -> int:
+                    if in_natural_wait[0] and timeout is not None:
+                        natural_wait_timeouts.append(float(timeout))
+                        return orig_proc_wait(timeout=timeout)
+                    try:
+                        return orig_proc_wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        if not eof_shifted[0] and timeout == 0.3:
+                            rem_now = eff_dl_box[0] - shifted_time.monotonic()
+                            if rem_now > 0.18:
+                                clock_offset[0] += rem_now - 0.18
+                            eof_shifted[0] = True
+                            in_natural_wait[0] = True
+                        raise
+
+                w.proc.wait = _spy_proc_wait  # type: ignore[method-assign]
+                return w
+
+            def _spy_discard(*args: object, **kwargs: object) -> None:
+                in_natural_wait[0] = False
+                orig_discard(*args, **kwargs)  # type: ignore[arg-type]
+
             try:
-                res_short = ref_short.refine("short budget draft", session_key="sess-short")
+                with (
+                    mock.patch.object(_codex_mod, "time", shifted_time),
+                    mock.patch.object(ref_short, "_run_app_server_session", side_effect=_spy_run_sess),
+                    mock.patch.object(ref_short, "_spawn_worker", side_effect=_spy_spawn),
+                    mock.patch.object(ref_short, "_discard_worker", side_effect=_spy_discard),
+                ):
+                    res_short = ref_short.refine("short budget draft", session_key="sess-short")
+                self.assertTrue(eof_shifted[0], "expected EOF initial wait to trigger short-budget shift")
+                self.assertTrue(natural_wait_timeouts, "expected natural-exit wait loop to execute")
+                self.assertLess(
+                    sum(natural_wait_timeouts),
+                    0.45,
+                    f"natural-exit wait should be bounded by remaining budget (<0.6s), got {natural_wait_timeouts!r}",
+                )
                 self.assertEqual(res_short.used_fallback, "asr_draft")
                 self.assertEqual(len([e for e in _read_log(log_short) if e["event"] == "spawn"]), 1)
                 self.assertEqual(ref_short._get_pruned_disabled_features(str(fake_short)), frozenset())

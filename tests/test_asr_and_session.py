@@ -5864,76 +5864,101 @@ class SessionCtxTests(unittest.TestCase):
         reset_rate_limit_pacers()
         key2 = "openrouter|openrouter.ai|serial429"
         now_real = time.monotonic()
-        _RATE_PACER.note_rate_limit(
-            key2,
-            now=now_real,
-            retry_after_sec=None,
-            is_concurrency=False,
-            min_interval_sec=0.01,
-            cooldown_sec=10.0,
-        )
-        # Override interval & next_allowed_at to keep unit test deterministic and instant
         second_acquiring = threading.Event()
-        with _RATE_PACER._lock:
-            _bucket2 = _RATE_PACER._buckets[key2]
-            _bucket2.min_interval_sec = 0.0
-            _bucket2.next_allowed_at = now_real
-            _orig_lock2 = _bucket2.inflight_lock
-            _acq_mu2 = threading.Lock()
-            _acq_cnt2 = [0]
-
-            class _SignalingLock2:
-                def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-                    with _acq_mu2:
-                        _acq_cnt2[0] += 1
-                        if _acq_cnt2[0] >= 2:
-                            second_acquiring.set()
-                    if timeout == -1:
-                        return _orig_lock2.acquire(blocking)
-                    return _orig_lock2.acquire(blocking, timeout)
-
-                def release(self) -> None:
-                    _orig_lock2.release()
-
-            _bucket2.inflight_lock = _SignalingLock2()  # type: ignore[assignment]
         entered_first = threading.Event()
         release_first = threading.Event()
         second_started = threading.Event()
+        second_entered = threading.Event()
         active_lock = threading.Lock()
         active_cnt = [0]
         peak_active = [0]
+        thread_errors: list[BaseException] = []
+        t1: threading.Thread | None = None
+        t2: threading.Thread | None = None
+        try:
+            _RATE_PACER.note_rate_limit(
+                key2,
+                now=now_real,
+                retry_after_sec=None,
+                is_concurrency=False,
+                min_interval_sec=0.01,
+                cooldown_sec=10.0,
+            )
+            # Override interval & next_allowed_at to keep unit test deterministic and instant
+            with _RATE_PACER._lock:
+                _bucket2 = _RATE_PACER._buckets[key2]
+                _bucket2.min_interval_sec = 0.0
+                _bucket2.next_allowed_at = now_real
+                _orig_lock2 = _bucket2.inflight_lock
+                _acq_mu2 = threading.Lock()
+                _acq_cnt2 = [0]
 
-        def _holder() -> None:
-            with _RATE_PACER.guard(key2, deadline=time.monotonic() + 5.0, clock_fn=time.monotonic, sleep_fn=lambda _s: None):
-                with active_lock:
-                    active_cnt[0] += 1
-                    peak_active[0] = max(peak_active[0], active_cnt[0])
-                entered_first.set()
-                release_first.wait(timeout=3.0)
-                with active_lock:
-                    active_cnt[0] -= 1
+                class _SignalingLock2:
+                    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                        with _acq_mu2:
+                            _acq_cnt2[0] += 1
+                            if _acq_cnt2[0] >= 2:
+                                second_acquiring.set()
+                        if timeout == -1:
+                            return _orig_lock2.acquire(blocking)
+                        return _orig_lock2.acquire(blocking, timeout)
 
-        def _waiter() -> None:
-            self.assertTrue(entered_first.wait(timeout=3.0))
-            second_started.set()
-            with _RATE_PACER.guard(key2, deadline=time.monotonic() + 5.0, clock_fn=time.monotonic, sleep_fn=lambda _s: None):
-                with active_lock:
-                    active_cnt[0] += 1
-                    peak_active[0] = max(peak_active[0], active_cnt[0])
-                    active_cnt[0] -= 1
+                    def release(self) -> None:
+                        _orig_lock2.release()
 
-        t1 = threading.Thread(target=_holder, daemon=True)
-        t2 = threading.Thread(target=_waiter, daemon=True)
-        t1.start()
-        t2.start()
-        self.assertTrue(second_started.wait(timeout=3.0))
-        self.assertTrue(second_acquiring.wait(timeout=3.0))
-        self.assertEqual(peak_active[0], 1)
-        release_first.set()
-        t1.join(timeout=3.0)
-        t2.join(timeout=3.0)
-        self.assertEqual(peak_active[0], 1)
-        reset_rate_limit_pacers()
+                _bucket2.inflight_lock = _SignalingLock2()  # type: ignore[assignment]
+
+            def _holder() -> None:
+                try:
+                    with _RATE_PACER.guard(key2, deadline=time.monotonic() + 10.0, clock_fn=time.monotonic, sleep_fn=lambda _s: None):
+                        with active_lock:
+                            active_cnt[0] += 1
+                            peak_active[0] = max(peak_active[0], active_cnt[0])
+                        entered_first.set()
+                        release_first.wait(timeout=10.0)
+                        with active_lock:
+                            active_cnt[0] -= 1
+                except BaseException as exc:
+                    thread_errors.append(exc)
+
+            def _waiter() -> None:
+                try:
+                    if not entered_first.wait(timeout=3.0):
+                        raise AssertionError("entered_first was not set in time")
+                    second_started.set()
+                    with _RATE_PACER.guard(key2, deadline=time.monotonic() + 10.0, clock_fn=time.monotonic, sleep_fn=lambda _s: None):
+                        with active_lock:
+                            active_cnt[0] += 1
+                            peak_active[0] = max(peak_active[0], active_cnt[0])
+                            second_entered.set()
+                            active_cnt[0] -= 1
+                except BaseException as exc:
+                    thread_errors.append(exc)
+
+            t1 = threading.Thread(target=_holder, daemon=True)
+            t2 = threading.Thread(target=_waiter, daemon=True)
+            t1.start()
+            t2.start()
+            self.assertTrue(second_started.wait(timeout=3.0))
+            self.assertTrue(second_acquiring.wait(timeout=3.0))
+            self.assertFalse(second_entered.is_set())
+            self.assertEqual(peak_active[0], 1)
+            release_first.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(thread_errors, [])
+            self.assertTrue(second_entered.is_set())
+            self.assertEqual(peak_active[0], 1)
+        finally:
+            release_first.set()
+            entered_first.set()
+            if t1 is not None:
+                t1.join(timeout=3.0)
+            if t2 is not None:
+                t2.join(timeout=3.0)
+            reset_rate_limit_pacers()
 
     def test_rate_limit_extended_retries_within_timeout_budget_and_zero_retry_guard(self) -> None:
         from agent_voice_input.cancel import CancelToken
@@ -6342,106 +6367,120 @@ class SessionCtxTests(unittest.TestCase):
         #    is only noted once (never double-widening min_interval_sec).
         reset_rate_limit_pacers()
         t_start = 500.0
-        _RATE_PACER.note_rate_limit(
-            pacer_key,
-            now=t_start,
-            retry_after_sec=None,
-            min_interval_sec=0.01,
-            cooldown_sec=30.0,
-        )
         t2_acquiring = threading.Event()
-        with _RATE_PACER._lock:
-            _bucket_ord = _RATE_PACER._buckets[pacer_key]
-            _bucket_ord.next_allowed_at = t_start
-            _bucket_ord.min_interval_sec = 0.01
-            _orig_ord_lock = _bucket_ord.inflight_lock
-            _ord_mu = threading.Lock()
-            _ord_cnt = [0]
-
-            class _SignalingOrdLock:
-                def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-                    with _ord_mu:
-                        _ord_cnt[0] += 1
-                        if _ord_cnt[0] >= 2:
-                            t2_acquiring.set()
-                    if timeout == -1:
-                        return _orig_ord_lock.acquire(blocking)
-                    return _orig_ord_lock.acquire(blocking, timeout)
-
-                def release(self) -> None:
-                    _orig_ord_lock.release()
-
-            _bucket_ord.inflight_lock = _SignalingOrdLock()  # type: ignore[assignment]
-
         t1_in_tx = threading.Event()
         release_t1 = threading.Event()
         t2_sleeps: list[float] = []
         t2_sent = [False]
         t2_clock = [t_start]
+        t1_err: list[BaseException] = []
         t2_err: list[BaseException] = []
-
-        def _tx_t1(_req: HttpRequest) -> HttpResponse:
-            t1_in_tx.set()
-            release_t1.wait(timeout=3.0)
-            return HttpResponse(429, {"Retry-After": "10"}, b'{"error":{"message":"rate limited"}}')
-
-        def _tx_t2(_req: HttpRequest) -> HttpResponse:
-            t2_sent[0] = True
-            return HttpResponse(200, {"content-type": "application/json"}, b'{"text":"t2 ok"}')
-
-        cfg_ord = Config()
-        cfg_ord.asr.provider = "openrouter"
-        cfg_ord.asr.timeout_sec = 20.0
-        cfg_ord.asr.max_retries = 0
-        prov_t1 = create_asr_provider(
-            cfg_ord,
-            resolve_credentials(cfg_ord, env),
-            env=env,
-            transport=_tx_t1,
-            clock_fn=lambda: t_start,
-            sleep_fn=lambda _s: None,
-        )
-        prov_t2 = create_asr_provider(
-            cfg_ord,
-            resolve_credentials(cfg_ord, env),
-            env=env,
-            transport=_tx_t2,
-            clock_fn=lambda: t2_clock[0],
-            sleep_fn=lambda s: (t2_sleeps.append(round(s, 3)), t2_clock.__setitem__(0, t2_clock[0] + s))[0],  # type: ignore[func-returns-value]
-        )
-
         t1_done = threading.Event()
+        th1: threading.Thread | None = None
+        th2: threading.Thread | None = None
+        try:
+            _RATE_PACER.note_rate_limit(
+                pacer_key,
+                now=t_start,
+                retry_after_sec=None,
+                min_interval_sec=0.01,
+                cooldown_sec=30.0,
+            )
+            with _RATE_PACER._lock:
+                _bucket_ord = _RATE_PACER._buckets[pacer_key]
+                _bucket_ord.next_allowed_at = t_start
+                _bucket_ord.min_interval_sec = 0.01
+                _orig_ord_lock = _bucket_ord.inflight_lock
+                _ord_mu = threading.Lock()
+                _ord_cnt = [0]
 
-        def _run_t1() -> None:
-            try:
-                prov_t1.transcribe(wav)
-            except AsrError:
-                pass
-            finally:
-                t1_done.set()
+                class _SignalingOrdLock:
+                    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                        with _ord_mu:
+                            _ord_cnt[0] += 1
+                            if _ord_cnt[0] >= 2:
+                                t2_acquiring.set()
+                        if timeout == -1:
+                            return _orig_ord_lock.acquire(blocking)
+                        return _orig_ord_lock.acquire(blocking, timeout)
 
-        def _run_t2() -> None:
-            try:
-                prov_t2.transcribe(wav)
-            except BaseException as exc:
-                t2_err.append(exc)
+                    def release(self) -> None:
+                        _orig_ord_lock.release()
 
-        th1 = threading.Thread(target=_run_t1, daemon=True)
-        th2 = threading.Thread(target=_run_t2, daemon=True)
-        th1.start()
-        self.assertTrue(t1_in_tx.wait(timeout=3.0))
-        th2.start()
-        # Wait until Thread 2 actually reaches inflight_lock.acquire() while Thread 1 holds inflight_lock
-        self.assertTrue(t2_acquiring.wait(timeout=3.0))
-        self.assertFalse(t2_sent[0])
-        release_t1.set()
-        th1.join(timeout=3.0)
-        th2.join(timeout=3.0)
-        self.assertTrue(t1_done.is_set())
-        self.assertEqual(t2_err, [])
-        self.assertTrue(t2_sent[0])
-        # Thread 2 observed Retry-After: 10 registered before Thread 1 released inflight_lock!
-        self.assertGreaterEqual(sum(t2_sleeps), 10.0)
+                _bucket_ord.inflight_lock = _SignalingOrdLock()  # type: ignore[assignment]
+
+            def _tx_t1(_req: HttpRequest) -> HttpResponse:
+                t1_in_tx.set()
+                release_t1.wait(timeout=10.0)
+                return HttpResponse(429, {"Retry-After": "10"}, b'{"error":{"message":"rate limited"}}')
+
+            def _tx_t2(_req: HttpRequest) -> HttpResponse:
+                t2_sent[0] = True
+                return HttpResponse(200, {"content-type": "application/json"}, b'{"text":"t2 ok"}')
+
+            cfg_ord = Config()
+            cfg_ord.asr.provider = "openrouter"
+            cfg_ord.asr.timeout_sec = 20.0
+            cfg_ord.asr.max_retries = 0
+            prov_t1 = create_asr_provider(
+                cfg_ord,
+                resolve_credentials(cfg_ord, env),
+                env=env,
+                transport=_tx_t1,
+                clock_fn=lambda: t_start,
+                sleep_fn=lambda _s: None,
+            )
+            prov_t2 = create_asr_provider(
+                cfg_ord,
+                resolve_credentials(cfg_ord, env),
+                env=env,
+                transport=_tx_t2,
+                clock_fn=lambda: t2_clock[0],
+                sleep_fn=lambda s: (t2_sleeps.append(round(s, 3)), t2_clock.__setitem__(0, t2_clock[0] + s))[0],  # type: ignore[func-returns-value]
+            )
+
+            def _run_t1() -> None:
+                try:
+                    prov_t1.transcribe(wav)
+                except AsrError:
+                    pass
+                except BaseException as exc:
+                    t1_err.append(exc)
+                finally:
+                    t1_done.set()
+
+            def _run_t2() -> None:
+                try:
+                    prov_t2.transcribe(wav)
+                except BaseException as exc:
+                    t2_err.append(exc)
+
+            th1 = threading.Thread(target=_run_t1, daemon=True)
+            th2 = threading.Thread(target=_run_t2, daemon=True)
+            th1.start()
+            self.assertTrue(t1_in_tx.wait(timeout=3.0))
+            th2.start()
+            # Wait until Thread 2 actually reaches inflight_lock.acquire() while Thread 1 holds inflight_lock
+            self.assertTrue(t2_acquiring.wait(timeout=3.0))
+            self.assertFalse(t2_sent[0])
+            release_t1.set()
+            th1.join(timeout=3.0)
+            th2.join(timeout=3.0)
+            self.assertFalse(th1.is_alive())
+            self.assertFalse(th2.is_alive())
+            self.assertTrue(t1_done.is_set())
+            self.assertEqual(t1_err, [])
+            self.assertEqual(t2_err, [])
+            self.assertTrue(t2_sent[0])
+            # Thread 2 observed Retry-After: 10 registered before Thread 1 released inflight_lock!
+            self.assertGreaterEqual(sum(t2_sleeps), 10.0)
+        finally:
+            release_t1.set()
+            if th1 is not None:
+                th1.join(timeout=3.0)
+            if th2 is not None:
+                th2.join(timeout=3.0)
+            reset_rate_limit_pacers()
 
         # Single-registration check: fresh bucket with 1x 429 (Retry-After: 1.0) keeps min_interval_sec == 1.0 (not 1.5!)
         reset_rate_limit_pacers()
