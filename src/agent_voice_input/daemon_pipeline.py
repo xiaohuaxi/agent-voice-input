@@ -2500,6 +2500,47 @@ def _resolve_recent_utterance_scope_key(st: _Stage1State, *, history_gen: int = 
     return "|".join(parts)
 
 
+def _inline_after_delivery(
+    inline_hw: InlineHotwordParseResult | None,
+    missed_chunks: int,
+) -> InlineHotwordParseResult | None:
+    """Return parse result eligible for post-delivery inline hotword handling, else None."""
+    if missed_chunks != 0 or inline_hw is None:
+        return None
+    if inline_hw.kind == "mixed" or SECRET_REJECTED_REASON in inline_hw.rejected_reasons:
+        return inline_hw
+    return None
+
+
+def _changed_inline_scope(
+    st: _Stage1State,
+    apply_res: InlineHotwordApplyResult | None,
+    *,
+    history_gen: int = 0,
+) -> str:
+    """Return recent-utterance scope to clear when inline hotword ops actually changed disk state."""
+    if apply_res is None or not apply_res.changed:
+        return ""
+    return _resolve_recent_utterance_scope_key(st, history_gen=history_gen)
+
+
+def _is_recent_candidate(res: PipelineResult) -> bool:
+    """Shared eligibility gate for recording a completed body ``PipelineResult`` into recent buffer.
+
+    Caller MUST invoke only on completed body results (never pure_command or cancelled results)
+    and keep buffer presence, config flag, dry-run/no-paste, and daemon generation gates outside.
+    """
+    return bool(
+        res.ok
+        and (res.mode != "general" or (res.paste is not None and bool(res.paste.pasted)))
+        and res.asr_missed_chunks == 0
+        and res.audio_source not in ("selftest_wav", "probe_route")
+        and res.refined is not None
+        and not res.refined.used_fallback
+        and res.final_text.strip()
+    )
+
+
 def _apply_inline_hotwords_outcome(
     parse_res: InlineHotwordParseResult | None,
     *,
@@ -2959,12 +3000,7 @@ def run_pipeline_once(
                 s, eff_env, cfg=cfg, extra_secrets=eff_creds.all_secret_values()
             )
             inline_hw = ref_res.inline_hotwords if ref_res is not None else None
-            is_pure_inline_cmd = bool(inline_hw is not None and inline_hw.kind == "pure_command")
-            is_mixed_inline_cmd = bool(inline_hw is not None and inline_hw.kind == "mixed")
-            has_secret_reject = bool(
-                inline_hw is not None and SECRET_REJECTED_REASON in inline_hw.rejected_reasons
-            )
-            if is_pure_inline_cmd:
+            if _is_pure_inline_hotword_command(ref_res):
                 if cancel_token is not None and not cancel_token.try_commit():
                     raise OperationCancelled(cancel_token.reason or "cancelled")
                 if st.asr_missed_chunks > 0:
@@ -2974,14 +3010,9 @@ def run_pipeline_once(
                         seq_id,
                         audio_source,
                         st,
-                        ok=False,
-                        final_text="",
                         skipped_reason="partial_asr",
                         refined=ref_res,
-                        paste=None,
-                        deliver_ms=0,
                         saved_audio=saved_p,
-                        inline_hotwords_apply=None,
                     )
                 apply_res = _apply_inline_hotwords_outcome(
                     inline_hw,
@@ -2993,22 +3024,15 @@ def run_pipeline_once(
                 st.inline_hotwords_apply = apply_res
                 if (
                     recent_utterances is not None
-                    and apply_res is not None
-                    and apply_res.changed
+                    and (clear_scope := _changed_inline_scope(st, apply_res))
                 ):
-                    if clear_scope := _resolve_recent_utterance_scope_key(st):
-                        recent_utterances.clear_scope(clear_scope)
+                    recent_utterances.clear_scope(clear_scope)
                 res_cmd = _make_pipeline_result(
                     seq_id,
                     audio_source,
                     st,
                     ok=True,
-                    final_text="",
-                    skipped_reason="",
                     refined=ref_res,
-                    paste=None,
-                    deliver_ms=0,
-                    saved_audio="",
                     inline_hotwords_apply=apply_res,
                 )
                 _maybe_spawn_utterance_archive(
@@ -3083,25 +3107,19 @@ def run_pipeline_once(
                 raise OperationCancelled(_cancel_reason() or "cancelled")
             if cancel_token is not None:
                 cancel_token.try_commit()
-            apply_res = (
-                _apply_inline_hotwords_outcome(
-                    inline_hw,
-                    env=eff_env,
-                    dry_run=inline_hw_dry_run,
-                    draft=st.asr_res.text,
-                    redact_fn=eff_redact_str,
-                )
-                if (st.asr_missed_chunks == 0 and (is_mixed_inline_cmd or has_secret_reject))
-                else None
+            apply_res = _apply_inline_hotwords_outcome(
+                _inline_after_delivery(inline_hw, st.asr_missed_chunks),
+                env=eff_env,
+                dry_run=inline_hw_dry_run,
+                draft=st.asr_res.text,
+                redact_fn=eff_redact_str,
             )
             st.inline_hotwords_apply = apply_res
             if (
                 recent_utterances is not None
-                and apply_res is not None
-                and apply_res.changed
+                and (clear_scope := _changed_inline_scope(st, apply_res))
             ):
-                if clear_scope := _resolve_recent_utterance_scope_key(st):
-                    recent_utterances.clear_scope(clear_scope)
+                recent_utterances.clear_scope(clear_scope)
             delivery_failed = paste_out is not None and not paste_out.pasted and not paste_out.clipboard
             saved_p = _stash_failed() if (delivery_failed or st.asr_missed_chunks > 0) else ""
             eff_skip = (
@@ -3130,13 +3148,7 @@ def run_pipeline_once(
                 recent_utterances is not None
                 and cfg.hotwords.inline_commands
                 and not dry_run
-                and not delivery_failed
-                and (st.eff_mode != "general" or (paste_out is not None and bool(paste_out.pasted)))
-                and st.asr_missed_chunks == 0
-                and audio_source not in ("selftest_wav", "probe_route")
-                and ref_res is not None
-                and not ref_res.used_fallback
-                and cand_text.strip()
+                and _is_recent_candidate(res_done)
             ):
                 if rec_scope := _resolve_recent_utterance_scope_key(st):
                     recent_utterances.record(
@@ -3831,12 +3843,7 @@ def finalize_commit_slot_outcome(
         redact_text_fn if redact_text_fn is not None else (lambda s: redact_secrets(s, env))
     )
     inline_hw = ref_res.inline_hotwords if ref_res is not None else None
-    is_pure_inline_cmd = bool(inline_hw is not None and inline_hw.kind == "pure_command")
-    is_mixed_inline_cmd = bool(inline_hw is not None and inline_hw.kind == "mixed")
-    has_secret_reject = bool(
-        inline_hw is not None and SECRET_REJECTED_REASON in inline_hw.rejected_reasons
-    )
-    if is_pure_inline_cmd:
+    if _is_pure_inline_hotword_command(ref_res):
         if not task.cancel_token.try_commit():
             return _cancelled_outcome()
         if st.asr_missed_chunks > 0:
@@ -3847,14 +3854,9 @@ def finalize_commit_slot_outcome(
                 task.seq_id,
                 task.audio_source,
                 st,
-                ok=False,
-                final_text="",
                 skipped_reason="partial_asr",
                 refined=ref_res,
-                paste=None,
-                deliver_ms=0,
                 saved_audio=saved_p,
-                inline_hotwords_apply=None,
             )
             return summarize_fn(res_cmd_partial), hud_st, 0, ""
         apply_res = _apply_inline_hotwords_outcome(
@@ -3867,24 +3869,19 @@ def finalize_commit_slot_outcome(
         st.inline_hotwords_apply = apply_res
         if (
             recent_utterances is not None
-            and apply_res is not None
-            and apply_res.changed
+            and (
+                clear_scope := _changed_inline_scope(
+                    st, apply_res, history_gen=recent_utterances_gen
+                )
+            )
         ):
-            if clear_scope := _resolve_recent_utterance_scope_key(
-                st, history_gen=recent_utterances_gen
-            ):
-                recent_utterances.clear_scope(clear_scope)
+            recent_utterances.clear_scope(clear_scope)
         res_cmd = _make_pipeline_result(
             task.seq_id,
             task.audio_source,
             st,
             ok=True,
-            final_text="",
-            skipped_reason="",
             refined=ref_res,
-            paste=None,
-            deliver_ms=0,
-            saved_audio="",
             inline_hotwords_apply=apply_res,
         )
         if on_archive_ready is not None:
@@ -3920,7 +3917,6 @@ def finalize_commit_slot_outcome(
                 task.seq_id,
                 task.audio_source,
                 st,
-                ok=False,
                 final_text=final_text,
                 skipped_reason="delivery_error",
                 refined=ref_res,
@@ -3936,27 +3932,23 @@ def finalize_commit_slot_outcome(
             return _cancelled_outcome()
         task.cancel_token.try_commit()
 
-    apply_res = (
-        _apply_inline_hotwords_outcome(
-            inline_hw,
-            env=env,
-            dry_run=bool(task.no_paste or task.audio_source in ("selftest_wav", "probe_route")),
-            draft=st.asr_res.text,
-            redact_fn=eff_redact_text,
-        )
-        if (st.asr_missed_chunks == 0 and (is_mixed_inline_cmd or has_secret_reject))
-        else None
+    apply_res = _apply_inline_hotwords_outcome(
+        _inline_after_delivery(inline_hw, st.asr_missed_chunks),
+        env=env,
+        dry_run=bool(task.no_paste or task.audio_source in ("selftest_wav", "probe_route")),
+        draft=st.asr_res.text,
+        redact_fn=eff_redact_text,
     )
     st.inline_hotwords_apply = apply_res
     if (
         recent_utterances is not None
-        and apply_res is not None
-        and apply_res.changed
+        and (
+            clear_scope := _changed_inline_scope(
+                st, apply_res, history_gen=recent_utterances_gen
+            )
+        )
     ):
-        if clear_scope := _resolve_recent_utterance_scope_key(
-            st, history_gen=recent_utterances_gen
-        ):
-            recent_utterances.clear_scope(clear_scope)
+        recent_utterances.clear_scope(clear_scope)
 
     delivery_failed = paste_out is not None and not paste_out.pasted and not paste_out.clipboard
     saved_p = stash_fn() if (delivery_failed or st.asr_missed_chunks > 0) else ""
@@ -4003,13 +3995,7 @@ def finalize_commit_slot_outcome(
         recent_utterances is not None
         and inline_commands_enabled
         and not task.no_paste
-        and not delivery_failed
-        and (st.eff_mode != "general" or (paste_out is not None and bool(paste_out.pasted)))
-        and st.asr_missed_chunks == 0
-        and task.audio_source not in ("selftest_wav", "probe_route")
-        and ref_res is not None
-        and not ref_res.used_fallback
-        and final_text.strip()
+        and _is_recent_candidate(res_ok)
         and (can_record_recent_fn is None or can_record_recent_fn())
     ):
         if rec_scope := _resolve_recent_utterance_scope_key(st, history_gen=recent_utterances_gen):
