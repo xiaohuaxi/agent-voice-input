@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.3] - 2026-12-20
+
 ### Changed
 - **Improved post-failure visibility across displays and Linux notification centers (ROADMAP #16 Layer 1)**:
   - Unified default HUD auto-hide duration to `5000 ms` across Python (`hud.py`), macOS (`mac_shim/HudLayout.swift`), and Windows/WSL2 (`win_shim/HudPill.cs`) for the exact 5 retryable failure states (`error_retry`, `asr_empty_retry`, `paste_failed_retry`, `partial_asr`, `partial_asr_copied`), while keeping non-retryable failure states (`*_unsaved`, `error`, `asr_empty`, `paste_failed`) and `refiner_fallback` unchanged.
@@ -541,7 +543,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.2...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.3...HEAD
+[0.27.3]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.2...v0.27.3
 [0.27.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.1...v0.27.2
 [0.27.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.4...v0.27.0
