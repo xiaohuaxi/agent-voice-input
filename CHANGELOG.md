@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.4] - 2026-12-20
+
 ### Changed
 - **Extended inline hotword toast duration to `6.0s`**: Increased the fixed HUD toast display duration for voice-managed inline hotword updates (`daemon.py`) from `3200 ms` (`3.2s`) to `6000 ms` (`6.0s`) without adding a configuration option.
+- **Restored clean v1-style bilingual README visuals**: Updated English and Chinese hero and architecture diagrams (`docs/assets/{hero,architecture}-{en,zh}.png`) back to clean conceptual visuals.
 - **Unified CI/release pipeline, three-platform installed-wheel smoke, native Windows production TCP bridge check, and packaging/enum gates (Test Infrastructure Phase 1)**:
   - Enabled `workflow_call` on `.github/workflows/ci.yml` (`reusable_call`, `run_external_installers`, `upload_dist_artifact`, `check_release_tag`; unconditionally disabling `docs_only` on reusable calls) and refactored `.github/workflows/publish.yml` to reuse `ci.yml` with `run_external_installers: false` so every release verifies the full deterministic multi-OS matrix and publishes the exact single `sdist`/`.whl` artifact built in `package-check` to PyPI and GitHub Release (keeping OIDC `id-token: write` scoped strictly to `publish`, and restricting `publish`/`github-release` to pushed `v*` tags so manual `workflow_dispatch` is always a safe dry-run even on a tag).
   - Added pure-stdlib `scripts/smoke_wheel.py` shared by Linux, macOS, and Windows CI jobs to install the exact built `.whl` into an out-of-tree venv (with read-only `site-packages` on POSIX), import every `agent_voice_input` module, verify CLI fast paths, and run an offline 16 kHz PCM WAV two-stage loopback (`once --file --dry-run --title`) asserting active Stage 2 refinement and secret/text redaction across `diag.jsonl`, `transcripts/*.jsonl`, and `diagnose --json`.
@@ -23,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Tightened per-job and per-step `ci.yml`/`publish.yml` workflow contract assertions in `tests/test_runtime_v010_2.py` and SemVer regex error matching in `tests/test_check_package.py`.
 
 ### Fixed
+- **Fixed daemon `idle` state publication race (`_recompute_state_locked`)**: Reordered `_recompute_state_locked()` and `_commit_cv.notify_all()` across `_sync_hud`, recorder-lost, capture-error, and pipeline commit paths in `daemon.py` so `last_result` and `_last_main_hud` are always published before `self.state` transitions to `"idle"`, and synchronized `_wait_idle` under `_commit_cv` in `tests/test_v0181_fixes.py`.
 - **Prevented Windows PowerShell 5.1 hook hangs on headless redirected stdin & `chcp 65001` UTF-8 BOM injection**: Added `-InputFormat None` to managed Windows `powershell.exe` hook commands in `integrate.py` (`_build_windows_hook_command`, keeping regex compatibility for upgrading/uninstalling legacy managed hooks), configured BOM-less UTF-8 `[Console]::InputEncoding` and direct `StandardInput.BaseStream` write/close in `integrations/powershell/session-hook.ps1` / `WINDOWS_SESSION_HOOK_SCRIPT` so `chcp 65001` no longer injects a UTF-8 BOM preamble into child stdin, and stripped leading `\ufeff` BOM in `session_title.run_session_hook()` as receiver-side defense in depth.
 
 ## [0.27.3] - 2026-12-20
@@ -561,7 +565,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.3...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.4...HEAD
+[0.27.4]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.3...v0.27.4
 [0.27.3]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.2...v0.27.3
 [0.27.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.1...v0.27.2
 [0.27.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.0...v0.27.1
