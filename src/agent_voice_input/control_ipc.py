@@ -564,33 +564,43 @@ def append_diag_record(
         pass
 
 
-def _sanitize_diag_record_reasons(rec: dict[str, Any]) -> dict[str, Any]:
-    """Enforce allowlist filtering on retry/inline-hotword reason tags when reading diag records."""
-    if "asr_retry_reasons" in rec:
-        raw = rec.get("asr_retry_reasons")
+_GEMINI_BLOCKED_TEXT_FIELDS: tuple[str, ...] = ("error", "refiner_warning", "audio_error")
+
+
+def _sanitize_diag_record_reasons(rec: Mapping[str, Any]) -> dict[str, Any]:
+    """Enforce allowlist filtering on retry/inline-hotword reasons and legacy Gemini blockReason text."""
+    out = dict(rec)
+    if "asr_retry_reasons" in out:
+        raw = out.get("asr_retry_reasons")
         if isinstance(raw, (list, tuple)):
             from .llm_common import cap_asr_retry_reasons
 
             clean = list(cap_asr_retry_reasons(raw))
             if clean:
-                rec["asr_retry_reasons"] = clean
+                out["asr_retry_reasons"] = clean
             else:
-                rec.pop("asr_retry_reasons", None)
+                out.pop("asr_retry_reasons", None)
         else:
-            rec.pop("asr_retry_reasons", None)
-    if "inline_hotword_reasons" in rec:
-        raw_hw = rec.get("inline_hotword_reasons")
+            out.pop("asr_retry_reasons", None)
+    if "inline_hotword_reasons" in out:
+        raw_hw = out.get("inline_hotword_reasons")
         if isinstance(raw_hw, (list, tuple)):
             from .inline_hotwords import cap_inline_hotword_reasons
 
             clean_hw = list(cap_inline_hotword_reasons(raw_hw))
             if clean_hw:
-                rec["inline_hotword_reasons"] = clean_hw
+                out["inline_hotword_reasons"] = clean_hw
             else:
-                rec.pop("inline_hotword_reasons", None)
+                out.pop("inline_hotword_reasons", None)
         else:
-            rec.pop("inline_hotword_reasons", None)
-    return rec
+            out.pop("inline_hotword_reasons", None)
+    for field_name in _GEMINI_BLOCKED_TEXT_FIELDS:
+        raw_text = out.get(field_name)
+        if isinstance(raw_text, str) and "Gemini generateContent blocked (" in raw_text:
+            from .llm_common import sanitize_gemini_blocked_text
+
+            out[field_name] = sanitize_gemini_blocked_text(raw_text)
+    return out
 
 
 def read_diag_history(

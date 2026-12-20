@@ -45,7 +45,7 @@ from .inline_hotwords import (
     INLINE_HOTWORD_REASON_RE,
     cap_inline_hotword_reasons,
 )
-from .llm_common import sanitize_gemini_block_reason
+from .llm_common import sanitize_gemini_blocked_text
 from .session_ctx import SessionTracker
 from .session_model import format_turns_text
 from .workspace_ctx import (
@@ -332,20 +332,6 @@ _ASR_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _DIAG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _DIAG_VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]{1,32}$")
 _DIAG_BUILD_ID_RE = re.compile(r"^[0-9a-f]{12}$")
-_GEMINI_BLOCKED_TEXT_RE = re.compile(r"(Gemini generateContent blocked \()([^\r\n]*)")
-
-
-def _sanitize_gemini_blocked_text(text: str) -> str:
-    """Clamp legacy free-text ``Gemini generateContent blocked (...)`` reasons to the enum allowlist."""
-    if "Gemini generateContent blocked (" not in text:
-        return text
-
-    def _repl(match: re.Match[str]) -> str:
-        prefix, tail = match.group(1), match.group(2)
-        inner = tail[:-1] if tail.endswith(")") else tail
-        return f"{prefix}{sanitize_gemini_block_reason(inner)})"
-
-    return _GEMINI_BLOCKED_TEXT_RE.sub(_repl, text)
 
 
 def _sanitize_diag_matched_by(raw: Any) -> str:
@@ -421,7 +407,7 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
                     continue
                 clean[k] = ",".join(parts)
             else:
-                clean[k] = _sanitize_gemini_blocked_text(
+                clean[k] = sanitize_gemini_blocked_text(
                     _clean_single_line(rec[k], redact_fn, max_chars=200)
                 )
     if "asr_chunk_secs" in rec and isinstance(rec["asr_chunk_secs"], list):
@@ -1093,7 +1079,7 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
             flags_str = ", ".join(rec.get("diag_flags") or []) or "OK"
             if hw_info := _format_inline_hotwords_info(rec):
                 flags_str += f" {hw_info}"
-            if warn := _sanitize_gemini_blocked_text(
+            if warn := sanitize_gemini_blocked_text(
                 str(rec.get("refiner_warning") or rec.get("error") or "").strip()
             ):
                 flags_str += f" `{warn[:48]}`"

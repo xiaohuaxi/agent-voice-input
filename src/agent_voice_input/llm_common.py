@@ -48,6 +48,23 @@ def sanitize_gemini_block_reason(raw: Any) -> str:
     return token if token in _GEMINI_BLOCK_REASONS else "UNKNOWN"
 
 
+_GEMINI_BLOCKED_TEXT_RE = re.compile(r"(Gemini generateContent blocked \()(.*)", re.DOTALL)
+
+
+def sanitize_gemini_blocked_text(text: str) -> str:
+    """Clamp legacy free-text ``Gemini generateContent blocked (...)`` reasons to the enum allowlist."""
+    if "Gemini generateContent blocked (" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        tail = match.group(2).rstrip()
+        inner = tail[:-1] if tail.endswith(")") else tail
+        return f"{prefix}{sanitize_gemini_block_reason(inner)})"
+
+    return _GEMINI_BLOCKED_TEXT_RE.sub(_repl, text)
+
+
 @dataclass(frozen=True)
 class AsrResult:
     text: str

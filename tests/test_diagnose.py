@@ -1189,17 +1189,28 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
             self.assertNotIn("ForgedHwText", out)
 
     def test_gemini_block_reason_allowlist_and_diagnose_privacy(self) -> None:
+        from agent_voice_input import cli as cli_mod
         from agent_voice_input.asr_base import AsrError
         from agent_voice_input.asr_providers import create_asr_provider
         from agent_voice_input.config import RefinerConfig, resolve_credentials
-        from agent_voice_input.control_ipc import append_diag_record
+        from agent_voice_input.control_ipc import (
+            append_diag_record,
+            build_daemon_status_response,
+            merge_recent_results,
+            read_diag_history,
+        )
         from agent_voice_input.diagnose import (
             collect_live_diagnostics,
             format_live_diagnostics_markdown,
         )
         from agent_voice_input.http_transport import HttpResponse
-        from agent_voice_input.llm_common import sanitize_gemini_block_reason
+        from agent_voice_input.llm_common import (
+            sanitize_gemini_block_reason,
+            sanitize_gemini_blocked_text,
+        )
         from agent_voice_input.refiner import GeminiRefiner, probe_api_key_refiner_inference
+        from contextlib import redirect_stdout
+        import io
 
         # 1. Direct sanitizer allowlist checks (standard enums pass; free text & non-str -> UNKNOWN)
         self.assertEqual(sanitize_gemini_block_reason("SAFETY"), "SAFETY")
@@ -1211,6 +1222,29 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
         self.assertEqual(sanitize_gemini_block_reason(""), "UNKNOWN")
         self.assertEqual(sanitize_gemini_block_reason(None), "UNKNOWN")
         self.assertEqual(sanitize_gemini_block_reason(42), "UNKNOWN")
+
+        # Shared text sanitizer handles normal strings, enums, and LF/CRLF multiline payloads
+        self.assertEqual(sanitize_gemini_blocked_text("plain error"), "plain error")
+        self.assertEqual(
+            sanitize_gemini_blocked_text("Gemini generateContent blocked (SAFETY)"),
+            "Gemini generateContent blocked (SAFETY)",
+        )
+        self.assertEqual(
+            sanitize_gemini_blocked_text("Gemini generateContent blocked (X\nSample)"),
+            "Gemini generateContent blocked (UNKNOWN)",
+        )
+        self.assertEqual(
+            sanitize_gemini_blocked_text("Gemini generateContent blocked (X\r\nSample)"),
+            "Gemini generateContent blocked (UNKNOWN)",
+        )
+        self.assertEqual(
+            sanitize_gemini_blocked_text("Gemini generateContent blocked (X\nSample"),
+            "Gemini generateContent blocked (UNKNOWN)",
+        )
+        self.assertEqual(
+            sanitize_gemini_blocked_text("Gemini generateContent blocked (SAFETY)\nSample"),
+            "Gemini generateContent blocked (UNKNOWN)",
+        )
 
         env = {"GEMINI_API_KEY": "test-gem-key-123456"}
         wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
@@ -1318,12 +1352,12 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
             self.assertNotIn("trailing", serialized)
             self.assertNotIn("trailing", md)
 
-        # Direct format_live_diagnostics_markdown with unsanitized legacy payload also clamps free text
+        # Direct format_live_diagnostics_markdown with unsanitized legacy payload (incl. LF & CRLF multiline)
         direct_md = format_live_diagnostics_markdown(
             {
                 "version": "0.27.5",
                 "diag_elapsed_ms": 1,
-                "requested_last": 2,
+                "requested_last": 4,
                 "daemon": {
                     "online": False,
                     "state": "stopped",
@@ -1337,7 +1371,7 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
                     "refiner_effort": "",
                 },
                 "pipeline": {},
-                "summary": {"total": 2, "ok_count": 0, "failed_or_skipped": 2, "fallback_count": 0},
+                "summary": {"total": 4, "ok_count": 0, "failed_or_skipped": 4, "fallback_count": 0},
                 "session_match": {"matched": False},
                 "storage": {"diag_kb": 0.1, "failed_audio_count": 0, "newest_failed_at": ""},
                 "recent_results": [
@@ -1351,15 +1385,188 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
                         "seq_id": 2,
                         "session_tag": "none",
                         "diag_flags": ["SKIP(error)"],
+                        "error": "Gemini generateContent blocked (X\nSampleLF)",
+                    },
+                    {
+                        "seq_id": 3,
+                        "session_tag": "none",
+                        "diag_flags": ["SKIP(error)"],
+                        "refiner_warning": "Gemini generateContent blocked (X\r\nSampleCRLF)",
+                    },
+                    {
+                        "seq_id": 4,
+                        "session_tag": "none",
+                        "diag_flags": ["SKIP(error)"],
                         "error": "Gemini generateContent blocked (SAFETY)",
                     },
                 ],
                 "daemon_log_tail": "",
             }
         )
-        self.assertIn("Gemini generateContent blocked (UNKNOWN)", direct_md)
+        self.assertEqual(direct_md.count("Gemini generateContent blocked (UNKNOWN)"), 3)
         self.assertIn("Gemini generateContent blocked (SAFETY)", direct_md)
-        self.assertNotIn("SampleName", direct_md)
+        for leaked in ("SampleName", "SampleLF", "SampleCRLF"):
+            self.assertNotIn(leaked, direct_md)
+
+        # 5. H1-R1: Online build_daemon_status_response, merge/read helpers, and online/offline status --history --json
+        with tempfile.TemporaryDirectory(prefix="avi-status-h1r1-") as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            append_diag_record(
+                rt,
+                {
+                    "id": "u-h1r1-1",
+                    "ts": 1700005000.0,
+                    "seq_id": 1,
+                    "ok": False,
+                    "skipped_reason": "error",
+                    "error": "Gemini generateContent blocked (SampleName)",
+                },
+            )
+            append_diag_record(
+                rt,
+                {
+                    "id": "u-h1r1-2",
+                    "ts": 1700005010.0,
+                    "seq_id": 2,
+                    "ok": True,
+                    "refiner_warning": "Gemini generateContent blocked (X\r\nSampleWarn)",
+                    "audio_error": "Gemini generateContent blocked (SampleAudio)",
+                },
+            )
+            append_diag_record(
+                rt,
+                {
+                    "id": "u-h1r1-3",
+                    "ts": 1700005020.0,
+                    "seq_id": 3,
+                    "ok": False,
+                    "skipped_reason": "error",
+                    "error": "Gemini generateContent blocked (SAFETY)",
+                },
+            )
+
+            disk_hist = read_diag_history(rt, limit=5)
+            self.assertEqual(len(disk_hist), 3)
+            self.assertEqual(disk_hist[0]["error"], "Gemini generateContent blocked (UNKNOWN)")
+            self.assertEqual(disk_hist[1]["refiner_warning"], "Gemini generateContent blocked (UNKNOWN)")
+            self.assertEqual(disk_hist[1]["audio_error"], "Gemini generateContent blocked (UNKNOWN)")
+            self.assertEqual(disk_hist[2]["error"], "Gemini generateContent blocked (SAFETY)")
+
+            orig_last = {
+                "id": "u-h1r1-mem-last",
+                "ts": 1700005030.0,
+                "seq_id": 4,
+                "ok": False,
+                "skipped_reason": "error",
+                "error": "Gemini generateContent blocked (SampleMemLast)",
+                "refiner_warning": "Gemini generateContent blocked (X\nSampleMemWarn)",
+                "audio_error": "Gemini generateContent blocked (SampleMemAudio)",
+            }
+            orig_mem = [dict(orig_last)]
+            merged = merge_recent_results(orig_mem, disk_hist, limit=5)
+            self.assertEqual(merged[-1]["error"], "Gemini generateContent blocked (UNKNOWN)")
+            self.assertEqual(merged[-1]["refiner_warning"], "Gemini generateContent blocked (UNKNOWN)")
+            self.assertEqual(merged[-1]["audio_error"], "Gemini generateContent blocked (UNKNOWN)")
+            # Original caller dicts must remain unmutated
+            self.assertEqual(orig_mem[0]["error"], "Gemini generateContent blocked (SampleMemLast)")
+
+            online_resp = build_daemon_status_response(
+                runtime_dir=rt,
+                req={"cmd": "status", "history": 5},
+                build_id="deadbeefcafe",
+                state="idle",
+                seq_id=4,
+                pending_count=0,
+                active_pipeline={
+                    "asr": {"provider": "gemini", "model": "gemini-2.5-flash", "ready": True},
+                    "refiner": {"provider": "gemini", "model": "gemini-2.5-flash", "ready": True},
+                },
+                resolved_refiner_provider="gemini",
+                shim_ok=True,
+                shim_error="",
+                last_result=orig_last,
+                remote_hosts=None,
+                mem_recent_results=orig_mem,
+            )
+            self.assertEqual(orig_last["error"], "Gemini generateContent blocked (SampleMemLast)")
+            self.assertEqual(online_resp["last_result"]["error"], "Gemini generateContent blocked (UNKNOWN)")
+            self.assertEqual(
+                online_resp["last_result"]["refiner_warning"],
+                "Gemini generateContent blocked (UNKNOWN)",
+            )
+            self.assertEqual(
+                online_resp["last_result"]["audio_error"],
+                "Gemini generateContent blocked (UNKNOWN)",
+            )
+            online_blob = json.dumps(online_resp, ensure_ascii=False)
+            self.assertIn("Gemini generateContent blocked (SAFETY)", online_blob)
+            for leaked in (
+                "SampleName",
+                "SampleWarn",
+                "SampleAudio",
+                "SampleMemLast",
+                "SampleMemWarn",
+                "SampleMemAudio",
+            ):
+                self.assertNotIn(leaked, online_blob)
+
+            status_env = {
+                "AGENT_VOICE_INPUT_HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "AGENT_VOICE_INPUT_CONFIG": "",
+            }
+            # Online CLI `status --history 5 --json`
+            buf_online = io.StringIO()
+            with (
+                mock.patch.dict("os.environ", status_env, clear=False),
+                mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status",
+                    return_value=online_resp,
+                ),
+                redirect_stdout(buf_online),
+            ):
+                rc_on = cli_mod.main(["status", "--history", "5", "--json"])
+            self.assertEqual(rc_on, 0)
+            on_json_text = buf_online.getvalue()
+            on_parsed = json.loads(on_json_text)
+            self.assertEqual(on_parsed["last_result"]["error"], "Gemini generateContent blocked (UNKNOWN)")
+            self.assertEqual(len(on_parsed["recent_results"]), 4)
+            for leaked in ("SampleName", "SampleWarn", "SampleAudio", "SampleMemLast"):
+                self.assertNotIn(leaked, on_json_text)
+
+            # Offline CLI `status --history 5 --json`
+            buf_offline = io.StringIO()
+            with (
+                mock.patch.dict("os.environ", status_env, clear=False),
+                mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status",
+                    return_value={"ok": False, "state": "stopped"},
+                ),
+                redirect_stdout(buf_offline),
+            ):
+                rc_off = cli_mod.main(["status", "--history", "5", "--json"])
+            self.assertEqual(rc_off, 1)
+            off_json_text = buf_offline.getvalue()
+            off_parsed = json.loads(off_json_text)
+            self.assertEqual(off_parsed["last_result"]["error"], "Gemini generateContent blocked (SAFETY)")
+            self.assertEqual(
+                off_parsed["recent_results"][0]["error"],
+                "Gemini generateContent blocked (UNKNOWN)",
+            )
+            self.assertEqual(
+                off_parsed["recent_results"][1]["refiner_warning"],
+                "Gemini generateContent blocked (UNKNOWN)",
+            )
+            self.assertEqual(
+                off_parsed["recent_results"][1]["audio_error"],
+                "Gemini generateContent blocked (UNKNOWN)",
+            )
+            for leaked in ("SampleName", "SampleWarn", "SampleAudio"):
+                self.assertNotIn(leaked, off_json_text)
 
 
 if __name__ == "__main__":
