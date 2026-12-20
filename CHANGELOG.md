@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Closed real-machine terminal diagnostic blind spots: added native Windows PowerShell 5.1/7+ real hook execution (`voice-prompt.ps1`, `session-hook.ps1`), real Win32 `ctypes`/CIM + Python↔PowerShell title-parsing differential tests in `tests/test_windows_m2b_terminal_integrate.py`; added real loopback `sshd` + dual-pane `tmux` (`-f /dev/null`) + `remote-title-hook.sh` (active and non-active `$TMUX_PANE`) cross-pane isolation E2E in `tests/test_remote_ssh_loopback_e2e.py`; added `integrations/remote/remote-title-hook.sh` and `integrations/claude/voice-title.sh` to `ci.yml` `shellcheck` and compiled all 4 built-in system-dictionary AppleScripts via `osacompile` in `tests/test_macos_platform.py`.
   - Tightened per-job and per-step `ci.yml`/`publish.yml` workflow contract assertions in `tests/test_runtime_v010_2.py` and SemVer regex error matching in `tests/test_check_package.py`.
 
+### Fixed
+- **Prevented Windows PowerShell 5.1 hook hangs on headless redirected stdin**: Added `-InputFormat None` to managed Windows `powershell.exe` hook commands in `integrate.py` (`_build_windows_hook_command`) while keeping regex compatibility so existing managed hooks without `-InputFormat None` continue to upgrade and uninstall cleanly.
+
 ## [0.27.3] - 2026-12-20
 
 ### Changed

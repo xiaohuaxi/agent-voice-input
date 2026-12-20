@@ -1325,6 +1325,7 @@ class TestWindowsPowerShellAndIntegrate(unittest.TestCase):
                 # P0-3 & P0-4: zero `$` in command string, invokes managed -File script, no `-m agent_voice_input`
                 self.assertNotIn("$", cl_cmd)
                 self.assertNotIn("sh -c", cl_cmd)
+                self.assertIn("-InputFormat None", cl_cmd)
                 self.assertIn("-File", cl_cmd)
                 self.assertIn("session-hook.ps1", cl_cmd)
                 self.assertIn("-Mode claude", cl_cmd)
@@ -1333,9 +1334,38 @@ class TestWindowsPowerShellAndIntegrate(unittest.TestCase):
                 ag_cmd = agy_cfg[integrate_mod.AGY_NAMESPACE_KEY]["SessionStart"][0]["command"]
                 self.assertNotIn("$", ag_cmd)
                 self.assertNotIn("sh -c", ag_cmd)
+                self.assertIn("-InputFormat None", ag_cmd)
                 self.assertIn("-File", ag_cmd)
                 self.assertIn("session-hook.ps1", ag_cmd)
                 self.assertIn("-Mode agy", ag_cmd)
+
+                # Legacy Windows managed hook commands without `-InputFormat None` remain recognized,
+                # upgraded in-place on install, and cleanly removed on uninstall.
+                old_cl_cmd = cl_cmd.replace(" -InputFormat None", "")
+                old_ag_cmd = ag_cmd.replace(" -InputFormat None", "")
+                self.assertNotEqual(old_cl_cmd, cl_cmd)
+                self.assertTrue(
+                    integrate_mod._is_managed_windows_hook_file_cmd(old_cl_cmd, managed_script_path=managed_script)
+                )
+                self.assertTrue(
+                    integrate_mod._is_managed_windows_hook_file_cmd(old_ag_cmd, managed_script_path=managed_script)
+                )
+                self.assertTrue(
+                    integrate_mod._should_upgrade_managed_cmd(
+                        old_cl_cmd,
+                        integrate_mod._LEGACY_CLAUDE_HOOK_COMMANDS,
+                        cl_cmd,
+                        managed_script_path=managed_script,
+                    )
+                )
+                self.assertTrue(
+                    integrate_mod._should_upgrade_managed_cmd(
+                        old_ag_cmd,
+                        integrate_mod._LEGACY_AGY_HOOK_COMMANDS,
+                        ag_cmd,
+                        managed_script_path=managed_script,
+                    )
+                )
 
                 # Clean uninstall removes managed Windows hooks AND cleans up unused session-hook.ps1
                 un = {
@@ -2823,11 +2853,23 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
             venv_scripts = venv_dir / "Scripts"
             self.assertTrue((venv_scripts / "python.exe").is_file())
 
-            sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+            override_keys = {"PATH", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"}
+            base_win_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.upper().startswith("AGENT_VOICE_INPUT_") and k.upper() not in override_keys
+            }
             for ps_exe in self._available_powershell_exes():
+                # Windows PowerShell 5.1 needs `-InputFormat None` (matching production integrate.py)
+                # to avoid hanging on redirected stdin in headless Session 0 runners; pwsh 7+ rejects it.
+                ps_base_cmd = [ps_exe, "-NoProfile", "-NonInteractive"]
+                if Path(ps_exe).name.lower() == "powershell.exe":
+                    ps_base_cmd.extend(["-InputFormat", "None"])
+                ps_base_cmd.extend(["-ExecutionPolicy", "Bypass", "-File", str(hook_script)])
+
                 # 1. Missing both agent-voice-input.exe and python.exe -> silent degrade + exact agy 0x7B 0x7D 0x0A
                 missing_env = {
-                    "SystemRoot": sys_root,
+                    **base_win_env,
                     "PATH": str(empty_dir),
                     "LOCALAPPDATA": str(empty_dir),
                     "USERPROFILE": str(empty_dir),
@@ -2837,7 +2879,7 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
                 for mode, want_out in (("agy", b"{}\n"), ("claude", b"")):
                     with self.subTest(case="missing_exe", ps_exe=ps_exe, mode=mode):
                         cp = subprocess.run(
-                            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(hook_script), "-Mode", mode],
+                            [*ps_base_cmd, "-Mode", mode],
                             input=utf8_payload,
                             capture_output=True,
                             env=missing_env,
@@ -2855,7 +2897,7 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
                         fb_env["PATH"] = str(venv_scripts)
                         fb_env["AVI_HOOK_DUMP_FILE"] = str(dump_file)
                         cp = subprocess.run(
-                            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(hook_script), "-Mode", mode],
+                            [*ps_base_cmd, "-Mode", mode],
                             input=utf8_payload,
                             capture_output=True,
                             env=fb_env,

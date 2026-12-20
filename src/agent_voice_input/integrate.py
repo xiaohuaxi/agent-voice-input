@@ -215,13 +215,13 @@ WINDOWS_SESSION_HOOK_SCRIPT = "\n".join(
     ]
 )
 _WINDOWS_HOOK_FILE_CMD_RE = re.compile(
-    r'^powershell(?:\.exe)?\s+-NoProfile\s+-NonInteractive\s+-ExecutionPolicy\s+Bypass\s+'
+    r'^powershell(?:\.exe)?\s+-NoProfile\s+-NonInteractive(?:\s+-InputFormat\s+None)?\s+-ExecutionPolicy\s+Bypass\s+'
     r'-File\s+"(?P<path>[^"\r\n$;|`&<>()]+)"\s+'
     r'-Mode\s+(?:claude|agy|auto)$',
     re.IGNORECASE,
 )
 _MANAGED_WINDOWS_HOOK_FILE_RE = re.compile(
-    r'^powershell(?:\.exe)?\s+-NoProfile\s+-NonInteractive\s+-ExecutionPolicy\s+Bypass\s+'
+    r'^powershell(?:\.exe)?\s+-NoProfile\s+-NonInteractive(?:\s+-InputFormat\s+None)?\s+-ExecutionPolicy\s+Bypass\s+'
     r'-File\s+"[^"\r\n$;|`&<>()]*[/\\]\.?agent-voice-input[/\\]hooks[/\\]session-hook\.ps1"\s+'
     r'-Mode\s+(?:claude|agy|auto)$',
     re.IGNORECASE,
@@ -432,7 +432,7 @@ def _build_windows_hook_command(script_path: Path, mode: str) -> tuple[str | Non
     if any(ch in norm_path for ch in ('"', "$", "`", "\r", "\n", ";", "|", "&", "<", ">", "(", ")")):
         return None, f"unsafe characters in Windows hook script path: {script_path}"
     cmd = (
-        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass "
+        "powershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass "
         f'-File "{norm_path}" -Mode {mode}'
     )
     return cmd, ""
