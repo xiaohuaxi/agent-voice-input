@@ -4500,7 +4500,7 @@ class VoiceInputDaemon:
                     (
                         _inline_hotwords_toast_hud_state(apply_res),
                         apply_res.toast_text,
-                        3200,
+                        6000,
                         "toast",
                         False,
                         None,

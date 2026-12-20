@@ -974,11 +974,12 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                     any((app_dir / "transcripts").glob("*.jsonl")) if (app_dir / "transcripts").exists() else False
                 )
                 self.assertFalse(any((rt_dir / "failed").glob("*.wav")) if (rt_dir / "failed").exists() else False)
-                # Toast emitted via layer="toast", clear_main=False
+                # Toast emitted via layer="toast", clear_main=False, duration_ms=6000
                 toasts_1 = [c for c in plat.hud_calls if c.get("layer") == "toast"]
                 self.assertEqual(len(toasts_1), 1)
                 self.assertFalse(toasts_1[0].get("clear_main", True))
                 self.assertEqual(toasts_1[0]["state"], "done")
+                self.assertEqual(toasts_1[0].get("duration_ms"), 6000)
                 self.assertIn("SecretTermAlpha", toasts_1[0]["text"])
 
                 # Turn 2: malformed JSON with empty body -> anti-swallow backfills asr_draft instead of swallowing!
@@ -995,6 +996,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 self.assertIn("PinnedSecretTerm", personal.read_text(encoding="utf-8"))
                 toasts_3 = [c for c in plat.hud_calls if c.get("layer") == "toast"]
                 self.assertEqual(len(toasts_3), 2)
+                self.assertEqual(toasts_3[-1].get("duration_ms"), 6000)
                 self.assertIn("已保护", toasts_3[-1]["text"])
 
                 # Turn 4: mixed utterance -> pastes clean body ONLY, writes general_history & personal.txt, emits toast
@@ -1015,6 +1017,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 self.assertEqual(rec_buf[-1].final, "帮我发个消息说明天开会。")
                 toasts_4 = [c for c in plat.hud_calls if c.get("layer") == "toast"]
                 self.assertEqual(len(toasts_4), 3)
+                self.assertEqual(toasts_4[-1].get("duration_ms"), 6000)
                 self.assertIn("MixedTermBeta", toasts_4[-1]["text"])
 
                 # Turn 5: write OSError during pure_command -> never crashes, never pastes, error toast
@@ -1027,6 +1030,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 toasts_5 = [c for c in plat.hud_calls if c.get("layer") == "toast"]
                 self.assertEqual(len(toasts_5), 4)
                 self.assertEqual(toasts_5[-1]["state"], "error")
+                self.assertEqual(toasts_5[-1].get("duration_ms"), 6000)
                 self.assertIn("热词更新失败", toasts_5[-1]["text"])
 
                 # Strict Privacy / Redaction audit on diag.jsonl, status, and last_result
@@ -1780,6 +1784,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 toasts = [c for c in plat.hud_calls if c.get("layer") == "toast"]
                 self.assertEqual(len(toasts), 2)
                 for t in toasts:
+                    self.assertEqual(t.get("duration_ms"), 6000)
                     self.assertEqual(t["text"], SECRET_REJECTED_TOAST)
                     self.assertNotIn(syn_sk, t["text"])
             finally:
