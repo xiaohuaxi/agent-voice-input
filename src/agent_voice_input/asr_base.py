@@ -64,142 +64,21 @@ from .http_transport import (
     urllib_http_transport,
 )
 from .llm_common import (
+    MAX_ASR_RETRY_REASONS,
     AsrContext,
     AsrResult,
+    _ASR_RETRY_REASON_MAX_LEN,
+    _HTTP_STATUS_RETRY_REASON_RE,
+    _KNOWN_JSON_ERROR_NUMERIC_CODES,
+    _KNOWN_JSON_ERROR_TOKENS,
+    _VALID_ASR_RETRY_REASONS,
+    cap_asr_retry_reasons,
+    sanitize_asr_retry_reason,
     strip_lenticular_artifacts,
 )
 from .prompts import strip_vocabulary_hints_echo
 
-MAX_ASR_RETRY_REASONS: int = 8
-_ASR_RETRY_REASON_MAX_LEN: int = 40
 _ASR_RETRY_REASON_NON_SAFE_RE = re.compile(r"[^a-z0-9_]+")
-_HTTP_STATUS_RETRY_REASON_RE = re.compile(r"^http_[45]\d{2}$")
-
-_KNOWN_JSON_ERROR_TOKENS: frozenset[str] = frozenset(
-    {
-        "bad_gateway",
-        "concurrency_limit",
-        "concurrency_limit_exceeded",
-        "deadline_exceeded",
-        "finish_error",
-        "finish_reason_error",
-        "gateway_timeout",
-        "internal",
-        "internal_error",
-        "internalerror",
-        "modelunavailable",
-        "overloaded",
-        "overloaded_error",
-        "provider_overloaded",
-        "provider_unavailable",
-        "rate_limit",
-        "rate_limit_error",
-        "rate_limit_exceeded",
-        "ratelimit",
-        "request_timeout",
-        "resource_exhausted",
-        "server",
-        "server_error",
-        "server_overloaded",
-        "service_unavailable",
-        "serviceunavailable",
-        "temporarily_unavailable",
-        "throttling",
-        "throttling_ratequota",
-        "timeout",
-        "too_many_requests",
-        "unavailable",
-        "upstream_error",
-    }
-)
-_KNOWN_JSON_ERROR_NUMERIC_CODES: frozenset[str] = frozenset(
-    {
-        "408",
-        "425",
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
-        "520",
-        "521",
-        "522",
-        "523",
-        "524",
-        "525",
-        "526",
-        "527",
-        "528",
-        "529",
-        # Doubao AUC transient server error codes
-        "55000000",
-        "55000031",
-    }
-)
-_VALID_ASR_RETRY_REASONS: frozenset[str] = frozenset(
-    {
-        # Transport layer (http_transport.classify_transport_reason)
-        "transport_timeout",
-        "transport_eof",
-        "transport_reset",
-        "transport_ssl",
-        "transport_refused",
-        "transport_dns",
-        "transport_http",
-        "transport_unreachable",
-        "transport_os_error",
-        "transport_error",
-        # Budget, generic HTTP/JSON, and fallback retry-kind labels
-        "budget_timeout",
-        "http_error",
-        "http_200_non_json",
-        "json_error",
-        "retry_rate_limit",
-        "retry_transient",
-        "retry_never",
-        "retry_unknown",
-        *(f"json_error_{tok}" for tok in _KNOWN_JSON_ERROR_TOKENS),
-        *(f"json_error_{code}" for code in _KNOWN_JSON_ERROR_NUMERIC_CODES),
-    }
-)
-
-
-def sanitize_asr_retry_reason(
-    raw: Any,
-    *,
-    env: Mapping[str, str] | None = None,
-    cfg: Config | None = None,
-    extra_secrets: Sequence[str] = (),
-) -> str:
-    """Validate a retry-reason label against the strict semantic allowlist."""
-    if not isinstance(raw, str):
-        return ""
-    s = raw.strip().lower()
-    if not s or "://" in s or len(s) > _ASR_RETRY_REASON_MAX_LEN:
-        return ""
-    if s not in _VALID_ASR_RETRY_REASONS and not _HTTP_STATUS_RETRY_REASON_RE.fullmatch(s):
-        return ""
-    if redact_secrets(s, env, cfg=cfg, extra_secrets=extra_secrets) != s:
-        return ""
-    return s
-
-
-def cap_asr_retry_reasons(
-    reasons: Sequence[Any] | None,
-    *,
-    limit: int = MAX_ASR_RETRY_REASONS,
-) -> tuple[str, ...]:
-    """Return up to ``limit`` validated short retry-reason tags in order."""
-    if not reasons or limit <= 0:
-        return ()
-    out: list[str] = []
-    for item in reasons:
-        if len(out) >= limit:
-            break
-        tag = sanitize_asr_retry_reason(item)
-        if tag:
-            out.append(tag)
-    return tuple(out)
 
 
 def _extract_safe_json_error_token(
@@ -221,8 +100,10 @@ def _extract_safe_json_error_token(
         return ""
     if redact_secrets(s, env, cfg=cfg, extra_secrets=extra_secrets) != s:
         return ""
+    if s in _KNOWN_JSON_ERROR_NUMERIC_CODES:
+        return s
     tok = _ASR_RETRY_REASON_NON_SAFE_RE.sub("_", s.lower()).strip("_")
-    if tok in _KNOWN_JSON_ERROR_TOKENS or tok in _KNOWN_JSON_ERROR_NUMERIC_CODES:
+    if tok in _KNOWN_JSON_ERROR_TOKENS:
         return tok
     return ""
 

@@ -564,6 +564,35 @@ def append_diag_record(
         pass
 
 
+def _sanitize_diag_record_reasons(rec: dict[str, Any]) -> dict[str, Any]:
+    """Enforce allowlist filtering on retry/inline-hotword reason tags when reading diag records."""
+    if "asr_retry_reasons" in rec:
+        raw = rec.get("asr_retry_reasons")
+        if isinstance(raw, (list, tuple)):
+            from .llm_common import cap_asr_retry_reasons
+
+            clean = list(cap_asr_retry_reasons(raw))
+            if clean:
+                rec["asr_retry_reasons"] = clean
+            else:
+                rec.pop("asr_retry_reasons", None)
+        else:
+            rec.pop("asr_retry_reasons", None)
+    if "inline_hotword_reasons" in rec:
+        raw_hw = rec.get("inline_hotword_reasons")
+        if isinstance(raw_hw, (list, tuple)):
+            from .inline_hotwords import cap_inline_hotword_reasons
+
+            clean_hw = list(cap_inline_hotword_reasons(raw_hw))
+            if clean_hw:
+                rec["inline_hotword_reasons"] = clean_hw
+            else:
+                rec.pop("inline_hotword_reasons", None)
+        else:
+            rec.pop("inline_hotword_reasons", None)
+    return rec
+
+
 def read_diag_history(
     runtime_dir: Path,
     limit: int = 10,
@@ -620,7 +649,7 @@ def read_diag_history(
                     except ValueError:
                         continue
                     if isinstance(obj, dict):
-                        collected_rev.append(obj)
+                        collected_rev.append(_sanitize_diag_record_reasons(obj))
                         if len(collected_rev) >= eff_limit:
                             break
                 cursor = start
@@ -652,13 +681,13 @@ def merge_recent_results(
         return None
 
     for rec in disk_items:
-        d = dict(rec)
+        d = _sanitize_diag_record_reasons(dict(rec))
         key = _dedupe_key(d)
         if key is not None:
             seen.add(key)
         merged.append(d)
     for rec in mem_items:
-        d = dict(rec)
+        d = _sanitize_diag_record_reasons(dict(rec))
         key = _dedupe_key(d)
         if key is not None and key in seen:
             continue
@@ -951,7 +980,7 @@ def build_daemon_status_response(
         "refiner_provider": resolved_refiner_provider,
         "pipeline": copy.deepcopy(dict(active_pipeline)),
         "shim_ok": shim_ok,
-        "last_result": dict(last_result),
+        "last_result": _sanitize_diag_record_reasons(dict(last_result)),
     }
     if config_sig:
         resp["config_sig"] = config_sig

@@ -1,8 +1,10 @@
 """Offline unit tests for redacted ASR retry_reasons and refiner lock_wait_ms diagnostics."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import errno
 import http.client
+import io
 import json
 from pathlib import Path
 import socket
@@ -39,7 +41,12 @@ from agent_voice_input.config import (  # noqa: E402
     ProviderCredentials,
     RefinerConfig,
 )
-from agent_voice_input.control_ipc import append_diag_record, read_diag_history  # noqa: E402
+from agent_voice_input.cli import main as cli_main  # noqa: E402
+from agent_voice_input.control_ipc import (  # noqa: E402
+    append_diag_record,
+    build_daemon_status_response,
+    read_diag_history,
+)
 from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa: E402
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
     PipelineResult,
@@ -464,8 +471,86 @@ class TestAsrRetryReasonsObservability(unittest.TestCase):
             "qdrant",
             "http_200",
             "http_999",
+            "http_5\uff10\uff13",
+            "http_4\u0664\u0664",
         ):
             self.assertEqual(sanitize_asr_retry_reason(rejected), "", f"should reject {rejected!r}")
+
+    def test_numeric_error_code_exact_match_and_ascii_http_tag_only(self) -> None:
+        # Signed or text-suffixed numeric codes must not normalize into json_error_503
+        # and mask a real allowlisted type such as rate_limit_error.
+        self.assertEqual(
+            _classify_http_retry_reason(
+                200,
+                {"error": {"code": "-503", "type": "rate_limit_error"}},
+            ),
+            "json_error_rate_limit_error",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": "-503"}}),
+            "json_error",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": -503}}),
+            "json_error",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": "503\u9519\u8bef"}}),
+            "json_error",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": "\u5185\u90e8\u9519\u8bef503"}}),
+            "json_error",
+        )
+        # Stripped exact ASCII numeric code and dotted service token normalization remain supported.
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": " 503 "}}),
+            "json_error_503",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": "Throttling.RateQuota"}}),
+            "json_error_throttling_ratequota",
+        )
+        # Unicode decimal digits must be rejected in HTTP status retry tags.
+        self.assertEqual(sanitize_asr_retry_reason("http_5\uff10\uff13"), "")
+        self.assertEqual(sanitize_asr_retry_reason("http_4\u0664\u0664"), "")
+        self.assertEqual(sanitize_asr_retry_reason("http_502", extra_secrets=("http_502",)), "")
+        self.assertEqual(
+            cap_asr_retry_reasons(["http_5\uff10\uff13", "http_4\u0664\u0664", "http_503"]),
+            ("http_503",),
+        )
+
+        # End-to-end OpenRouter retry with code="-503" and type="rate_limit_error" records rate_limit_error.
+        clock = _FakeClock(70.0)
+        calls = {"n": 0}
+
+        def _tx_neg_code(_req: HttpRequest) -> HttpResponse:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps(
+                        {"error": {"code": "-503", "type": "rate_limit_error", "message": "slow down"}}
+                    ).encode("utf-8"),
+                )
+            return HttpResponse(status=200, headers={}, body=b'{"text": "ok"}')
+
+        cfg = Config(asr=AsrConfig(provider="openrouter", max_retries=2, timeout_sec=30.0))
+        creds = ProviderCredentials(openrouter=CredentialItem("sk-or-test-key", "OPENROUTER_API_KEY"))
+        prov = OpenRouterASRProvider(
+            cfg,
+            creds,
+            env={"OPENROUTER_API_KEY": "sk-or-test-key"},
+            transport=_tx_neg_code,
+            clock_fn=clock,
+            sleep_fn=clock.advance,
+            rand_fn=lambda: 0.0,
+        )
+        with mock.patch("agent_voice_input.asr_providers._prepare_openrouter_stt_audio", return_value=(b"RIFF", "wav")):
+            res = prov.transcribe(_make_speech_wav())
+        self.assertEqual(res.retries, 1)
+        self.assertEqual(res.retry_reasons, ("json_error_rate_limit_error",))
 
     def test_no_retry_omits_asr_retry_reasons_and_cap_enforces_limit(self) -> None:
         res_clean = AsrResult(text="hello", provider="openrouter", model="m", latency_ms=100)
@@ -1168,11 +1253,147 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
                     "json_error_meet_alice_at_noon",
                     "json_error_demo_invalid_x",
                     "json_error_123456",
+                    "http_5\uff10\uff13",
+                    "http_4\u0664\u0664",
                 ],
             },
             lambda s: s,
         )
         self.assertNotIn("asr_retry_reasons", clean_empty)
+
+    def test_diag_history_and_status_history_json_sanitize_legacy_dynamic_reasons(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-status-hist-san-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(parents=True, exist_ok=True)
+            home = Path(td) / "home"
+            home.mkdir(parents=True, exist_ok=True)
+            append_diag_record(
+                rt,
+                {
+                    "id": "u-legacy-mixed",
+                    "seq_id": 1,
+                    "ok": True,
+                    "asr_retry_reasons": [
+                        "json_error_meet_alice_at_noon",
+                        "http_5\uff10\uff13",
+                        "http_503",
+                    ],
+                    "inline_hotword_reasons": [
+                        "secret_blocked",
+                        "legacy_free_text_leak",
+                        "secret_blocked",
+                    ],
+                },
+            )
+            append_diag_record(
+                rt,
+                {
+                    "id": "u-legacy-all-bad",
+                    "seq_id": 2,
+                    "ok": True,
+                    "asr_retry_reasons": ["json_error_meet_alice_at_noon", "http_4\u0664\u0664"],
+                    "inline_hotword_reasons": ["not_in_allowlist"],
+                },
+            )
+            append_diag_record(
+                rt,
+                {
+                    "id": "u-legacy-non-list",
+                    "seq_id": 3,
+                    "ok": True,
+                    "asr_retry_reasons": "json_error_meet_alice_at_noon",
+                    "inline_hotword_reasons": "bad_scalar",
+                },
+            )
+
+            # 1) read_diag_history sanitizes legacy dynamic tags and drops empty/non-list fields.
+            rows = read_diag_history(rt, limit=10)
+            self.assertEqual([r["id"] for r in rows], ["u-legacy-mixed", "u-legacy-all-bad", "u-legacy-non-list"])
+            self.assertEqual(rows[0]["asr_retry_reasons"], ["http_503"])
+            self.assertEqual(rows[0]["inline_hotword_reasons"], ["secret_blocked"])
+            self.assertNotIn("asr_retry_reasons", rows[1])
+            self.assertNotIn("inline_hotword_reasons", rows[1])
+            self.assertNotIn("asr_retry_reasons", rows[2])
+            self.assertNotIn("inline_hotword_reasons", rows[2])
+
+            # 2) Online build_daemon_status_response sanitizes disk history, fallback last_result,
+            #    explicit last_result, and in-memory recent_results consistently.
+            pipeline_snap = {"asr": {"provider": "openrouter"}, "refiner": {"provider": "none"}}
+            resp_fallback = build_daemon_status_response(
+                runtime_dir=rt,
+                req={"cmd": "status", "history": 5},
+                build_id="deadbeef1234",
+                state="idle",
+                seq_id=3,
+                pending_count=0,
+                active_pipeline=pipeline_snap,
+                resolved_refiner_provider="none",
+                shim_ok=True,
+                shim_error="",
+                last_result={},
+                remote_hosts=None,
+                mem_recent_results=[],
+            )
+            self.assertEqual(resp_fallback["recent_results"][0]["asr_retry_reasons"], ["http_503"])
+            self.assertEqual(resp_fallback["recent_results"][0]["inline_hotword_reasons"], ["secret_blocked"])
+            self.assertNotIn("asr_retry_reasons", resp_fallback["recent_results"][1])
+            self.assertNotIn("asr_retry_reasons", resp_fallback["last_result"])
+            self.assertNotIn("inline_hotword_reasons", resp_fallback["last_result"])
+
+            resp_explicit = build_daemon_status_response(
+                runtime_dir=rt,
+                req={"cmd": "status", "history": 5},
+                build_id="deadbeef1234",
+                state="idle",
+                seq_id=4,
+                pending_count=0,
+                active_pipeline=pipeline_snap,
+                resolved_refiner_provider="none",
+                shim_ok=True,
+                shim_error="",
+                last_result={
+                    "id": "u-mem-4",
+                    "seq_id": 4,
+                    "ok": True,
+                    "asr_retry_reasons": ["json_error_meet_alice_at_noon", "http_502"],
+                    "inline_hotword_reasons": ["ungrounded", "free_text"],
+                },
+                remote_hosts=None,
+                mem_recent_results=[
+                    {
+                        "id": "u-mem-4",
+                        "seq_id": 4,
+                        "ok": True,
+                        "asr_retry_reasons": ["json_error_meet_alice_at_noon", "http_502"],
+                        "inline_hotword_reasons": ["ungrounded", "free_text"],
+                    }
+                ],
+            )
+            self.assertEqual(resp_explicit["last_result"]["asr_retry_reasons"], ["http_502"])
+            self.assertEqual(resp_explicit["last_result"]["inline_hotword_reasons"], ["ungrounded"])
+            self.assertEqual(resp_explicit["recent_results"][-1]["asr_retry_reasons"], ["http_502"])
+            self.assertEqual(resp_explicit["recent_results"][-1]["inline_hotword_reasons"], ["ungrounded"])
+
+            # 3) Offline CLI `status --history 5 --json` matches diagnose allowlist semantics.
+            buf = io.StringIO()
+            env = {
+                "AGENT_VOICE_INPUT_HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            with (
+                mock.patch.dict("os.environ", env, clear=False),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                redirect_stdout(buf),
+            ):
+                rc = cli_main(["status", "--history", "5", "--json"])
+            self.assertEqual(rc, 1)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["recent_results"][0]["asr_retry_reasons"], ["http_503"])
+            self.assertEqual(payload["recent_results"][0]["inline_hotword_reasons"], ["secret_blocked"])
+            self.assertNotIn("asr_retry_reasons", payload["recent_results"][1])
+            self.assertNotIn("asr_retry_reasons", payload["last_result"])
+            self.assertNotIn("json_error_meet_alice_at_noon", buf.getvalue())
+            self.assertNotIn("legacy_free_text_leak", buf.getvalue())
 
 
 if __name__ == "__main__":
