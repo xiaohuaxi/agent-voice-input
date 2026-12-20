@@ -1635,8 +1635,12 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
 
     def _wait_idle(self, daemon: VoiceInputDaemon, timeout: float = 3.0) -> None:
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and daemon.state != "idle":
-            time.sleep(0.01)
+        with daemon._commit_cv:
+            while not (daemon.state == "idle" and not daemon._pipeline_tasks):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                daemon._commit_cv.wait(timeout=min(0.05, rem))
 
     def test_pre_stop_hud_normal_failure_cancel_autostop_silence_and_silent_mode(self) -> None:
         # 1. Normal stop: hud:recognizing fires BEFORE stop_rec_begin; beep:stop fires AFTER stop_rec_end
