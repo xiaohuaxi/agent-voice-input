@@ -684,23 +684,23 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
         self.assertIn("QUEUE_WAIT(800ms)", flags_ok)
         self.assertIn("INLINE_HW_REJECT(secret_blocked)", flags_ok)
 
-        # 2. Failed utterance preserves ASR retry reasons and queue wait (early return must not swallow clues)
+        # 2. Failed utterance preserves ASR retry reasons and significant queue wait (early return must not swallow clues)
         flags_fail = diagnose_record_flags(
             {
                 "ok": False,
                 "skipped_reason": "asr_error",
                 "asr_retries": 2,
                 "asr_retry_reasons": ["http_502", "transport_eof"],
-                "queue_wait_ms": 450,
+                "queue_wait_ms": 650,
             },
             is_first_for_session=True,
         )
         self.assertEqual(
             flags_fail,
-            ["SKIP(asr_error)", "ASR_RETRY(2:http_502,transport_eof)", "QUEUE_WAIT(450ms)"],
+            ["SKIP(asr_error)", "ASR_RETRY(2:http_502,transport_eof)", "QUEUE_WAIT(650ms)"],
         )
 
-        # 3. Cancelled utterance during refiner lock wait preserves lock_wait_ms, queue_wait_ms, and retry clues
+        # 3. Cancelled utterance during significant refiner lock/queue wait preserves clues
         flags_cancel = diagnose_record_flags(
             {
                 "ok": False,
@@ -708,13 +708,13 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
                 "asr_retries": 1,
                 "asr_retry_reasons": ["http_503"],
                 "refiner_lock_wait_ms": 620,
-                "queue_wait_ms": 120,
+                "queue_wait_ms": 520,
             },
             is_first_for_session=True,
         )
         self.assertEqual(
             flags_cancel,
-            ["SKIP(cancelled)", "ASR_RETRY(1:http_503)", "LOCK_WAIT(620ms)", "QUEUE_WAIT(120ms)"],
+            ["SKIP(cancelled)", "ASR_RETRY(1:http_503)", "LOCK_WAIT(620ms)", "QUEUE_WAIT(520ms)"],
         )
 
         # 4. Legacy asr_retries without reasons & synthetic reasons without asr_retries
@@ -763,23 +763,49 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
             ["INLINE_HW_ERROR", "INLINE_HW_REJECT(ungrounded)"],
         )
 
-        # 6. Normal pure_command / mixed with no rejections or write errors keeps ZERO anomaly flags
+        # 6. Normal pure_command / mixed with no rejections or write errors keeps ZERO anomaly flags,
+        #    even with ordinary thread-scheduling queue_wait_ms / refiner_lock_wait_ms (< 500ms).
+        from agent_voice_input.diagnose import _SLOW_LOCK_WAIT_MS, _SLOW_QUEUE_WAIT_MS
+
+        self.assertEqual(_SLOW_LOCK_WAIT_MS, 500)
+        self.assertEqual(_SLOW_QUEUE_WAIT_MS, 500)
         for kind in ("pure_command", "mixed"):
-            self.assertEqual(
-                diagnose_record_flags(
-                    {
-                        "ok": True,
-                        "mode": "general",
-                        "delivery_status": "inline_command" if kind == "pure_command" else "pasted",
-                        "inline_hotwords_kind": kind,
-                        "inline_hotwords_ops": 1,
-                        "inline_hotwords_changed": True,
-                        "inline_hotwords_error": False,
-                    },
-                    is_first_for_session=True,
-                ),
-                [],
-            )
+            for q_ms, l_ms in ((0, 0), (1, 0), (55, 20), (499, 499)):
+                self.assertEqual(
+                    diagnose_record_flags(
+                        {
+                            "ok": True,
+                            "mode": "general",
+                            "delivery_status": "inline_command" if kind == "pure_command" else "pasted",
+                            "inline_hotwords_kind": kind,
+                            "inline_hotwords_ops": 1,
+                            "inline_hotwords_changed": True,
+                            "inline_hotwords_error": False,
+                            "queue_wait_ms": q_ms,
+                            "refiner_lock_wait_ms": l_ms,
+                        },
+                        is_first_for_session=True,
+                    ),
+                    [],
+                )
+        # Significant wait (>= 500ms) reliably triggers LOCK_WAIT / QUEUE_WAIT flags
+        self.assertEqual(
+            diagnose_record_flags(
+                {
+                    "ok": True,
+                    "mode": "general",
+                    "delivery_status": "inline_command",
+                    "inline_hotwords_kind": "pure_command",
+                    "inline_hotwords_ops": 1,
+                    "inline_hotwords_changed": True,
+                    "inline_hotwords_error": False,
+                    "queue_wait_ms": 500,
+                    "refiner_lock_wait_ms": 500,
+                },
+                is_first_for_session=True,
+            ),
+            ["LOCK_WAIT(500ms)", "QUEUE_WAIT(500ms)"],
+        )
 
         # 7. Forged / non-allowlisted strings, non-list scalars, booleans, and NaN/Inf are filtered safely
         flags_untrusted = diagnose_record_flags(
@@ -854,7 +880,7 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
                     "draft": "PRIVATE_DRAFT_SHOULD_NOT_LEAK",
                 },
             )
-            # 2) Cancelled record during refiner lock wait with 1 retry and queue wait
+            # 2) Cancelled record during significant refiner lock/queue wait with 1 retry
             append_diag_record(
                 rt,
                 {
@@ -864,15 +890,15 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
                     "mode": "general",
                     "skipped_reason": "cancelled",
                     "asr_ms": 300,
-                    "refine_ms": 140,
-                    "refiner_lock_wait_ms": 140,
-                    "queue_wait_ms": 200,
-                    "total_ms": 450,
+                    "refine_ms": 620,
+                    "refiner_lock_wait_ms": 620,
+                    "queue_wait_ms": 520,
+                    "total_ms": 950,
                     "asr_retries": 1,
                     "asr_retry_reasons": ["http_503"],
                 },
             )
-            # 3) Normal pure_command (must keep zero anomaly flags, informational badge only)
+            # 3) Normal pure_command with typical scheduling wait (must keep zero anomaly flags, informational badge & numeric stats preserved)
             append_diag_record(
                 rt,
                 {
@@ -886,6 +912,8 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
                     "clipboard": False,
                     "asr_ms": 250,
                     "refine_ms": 350,
+                    "refiner_lock_wait_ms": 20,
+                    "queue_wait_ms": 55,
                     "total_ms": 620,
                     "inline_hotwords_kind": "pure_command",
                     "inline_hotwords_ops": 1,
@@ -919,23 +947,25 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
             self.assertEqual(stats["asr_retries_total"], 11)
             self.assertEqual(stats["asr_retry_reason_counts"]["http_503"], 3)
             self.assertEqual(stats["asr_retry_reason_counts"]["http_502"], 2)
-            self.assertEqual(stats["refiner_lock_wait_records"], 2)
+            self.assertEqual(stats["refiner_lock_wait_records"], 3)
             self.assertEqual(stats["refiner_lock_wait_ms_max"], 1420)
-            self.assertEqual(stats["refiner_lock_wait_ms_p50"], 780.0)
-            self.assertEqual(stats["queue_wait_records"], 2)
+            self.assertEqual(stats["refiner_lock_wait_ms_p50"], 620.0)
+            self.assertEqual(stats["queue_wait_records"], 3)
             self.assertEqual(stats["queue_wait_ms_max"], 800)
+            self.assertEqual(stats["flag_counts"].get("LOCK_WAIT"), 2)
+            self.assertEqual(stats["flag_counts"].get("QUEUE_WAIT"), 2)
             self.assertEqual(stats["inline_hotwords_records"], 2)
             self.assertEqual(stats["inline_hotwords_ops_total"], 2)
             self.assertEqual(stats["inline_hotwords_changed_count"], 1)
             self.assertEqual(stats["inline_hotwords_error_count"], 1)
             self.assertEqual(stats["inline_hotword_reason_counts"], {"secret_blocked": 1, "write_error": 1})
 
-            # Normal pure_command keeps empty diag_flags
+            # Normal pure_command with ordinary scheduling waits keeps empty diag_flags
             self.assertEqual(payload["recent_results"][2]["diag_flags"], [])
-            # Cancelled record keeps retry + lock_wait + queue_wait flags
+            # Cancelled record with real slow waits keeps retry + lock_wait + queue_wait flags
             self.assertEqual(
                 payload["recent_results"][1]["diag_flags"],
-                ["SKIP(cancelled)", "ASR_RETRY(1:http_503)", "LOCK_WAIT(140ms)", "QUEUE_WAIT(200ms)"],
+                ["SKIP(cancelled)", "ASR_RETRY(1:http_503)", "LOCK_WAIT(620ms)", "QUEUE_WAIT(520ms)"],
             )
 
             md = format_live_diagnostics_markdown(payload)
@@ -956,9 +986,10 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
                 "- Inline Hotwords: `2` utterance(s), parsed_ops=`2`, changed=`1`, errors=`1`, reasons=(`secret_blocked=1`, `write_error=1`)",
                 md,
             )
-            # Table cells show incl. lock wait and informational hw badge
+            # Table cells show incl. lock wait (including sub-threshold wait) and informational hw badge
             self.assertIn("| 1800 (incl. lock 1420) |", md)
-            self.assertIn("| 140 (incl. lock 140) |", md)
+            self.assertIn("| 620 (incl. lock 620) |", md)
+            self.assertIn("| 350 (incl. lock 20) |", md)
             self.assertIn("| OK [hw:pure_command ops=1 changed] |", md)
             self.assertIn(
                 "| INLINE_HW_ERROR, INLINE_HW_REJECT(secret_blocked) [hw:mixed ops=1 unchanged] |",
@@ -1156,6 +1187,179 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
             )
             self.assertNotIn("ForgedRetryText", out)
             self.assertNotIn("ForgedHwText", out)
+
+    def test_gemini_block_reason_allowlist_and_diagnose_privacy(self) -> None:
+        from agent_voice_input.asr_base import AsrError
+        from agent_voice_input.asr_providers import create_asr_provider
+        from agent_voice_input.config import RefinerConfig, resolve_credentials
+        from agent_voice_input.control_ipc import append_diag_record
+        from agent_voice_input.diagnose import (
+            collect_live_diagnostics,
+            format_live_diagnostics_markdown,
+        )
+        from agent_voice_input.http_transport import HttpResponse
+        from agent_voice_input.llm_common import sanitize_gemini_block_reason
+        from agent_voice_input.refiner import GeminiRefiner, probe_api_key_refiner_inference
+
+        # 1. Direct sanitizer allowlist checks (standard enums pass; free text & non-str -> UNKNOWN)
+        self.assertEqual(sanitize_gemini_block_reason("SAFETY"), "SAFETY")
+        self.assertEqual(sanitize_gemini_block_reason(" safety "), "SAFETY")
+        self.assertEqual(sanitize_gemini_block_reason("PROHIBITED_CONTENT"), "PROHIBITED_CONTENT")
+        self.assertEqual(sanitize_gemini_block_reason("MODEL_ARMOR"), "MODEL_ARMOR")
+        self.assertEqual(sanitize_gemini_block_reason("NO_CANDIDATES"), "NO_CANDIDATES")
+        self.assertEqual(sanitize_gemini_block_reason("SampleName"), "UNKNOWN")
+        self.assertEqual(sanitize_gemini_block_reason(""), "UNKNOWN")
+        self.assertEqual(sanitize_gemini_block_reason(None), "UNKNOWN")
+        self.assertEqual(sanitize_gemini_block_reason(42), "UNKNOWN")
+
+        env = {"GEMINI_API_KEY": "test-gem-key-123456"}
+        wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+
+        # 2. Gemini ASR clamps free-text promptFeedback.blockReason to UNKNOWN while preserving SAFETY
+        cfg_asr = Config()
+        cfg_asr.asr.provider = "gemini"
+        for raw_reason, expected in (("SampleName", "UNKNOWN"), ("SAFETY", "SAFETY")):
+            body = json.dumps({"promptFeedback": {"blockReason": raw_reason}}).encode("utf-8")
+            prov = create_asr_provider(
+                cfg_asr,
+                resolve_credentials(cfg_asr, env),
+                env=env,
+                transport=lambda _r, _b=body: HttpResponse(200, {"content-type": "application/json"}, _b),
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaises(AsrError) as cm:
+                prov.transcribe(wav_bytes)
+            err_msg = str(cm.exception)
+            self.assertIn(f"Gemini generateContent blocked ({expected})", err_msg)
+            if expected == "UNKNOWN":
+                self.assertNotIn("SampleName", err_msg)
+
+        # 3. Gemini Refiner & live probe clamp free-text blockReason to UNKNOWN while preserving SAFETY
+        cfg_ref = Config(refiner=RefinerConfig(provider="gemini", max_retries=0))
+        creds_ref = resolve_credentials(cfg_ref, env)
+        for raw_reason, expected in (("SampleName", "UNKNOWN"), ("SAFETY", "SAFETY")):
+            body = json.dumps({"promptFeedback": {"blockReason": raw_reason}}).encode("utf-8")
+            ref_res = GeminiRefiner(
+                cfg_ref,
+                creds_ref,
+                env=env,
+                transport=lambda _r, _b=body: HttpResponse(200, {"content-type": "application/json"}, _b),
+                sleep_fn=lambda _s: None,
+            ).refine("原始口述内容")
+            self.assertEqual(ref_res.used_fallback, "asr_draft")
+            self.assertIn(f"Gemini generateContent blocked ({expected})", ref_res.warning)
+            if expected == "UNKNOWN":
+                self.assertNotIn("SampleName", ref_res.warning)
+
+            st_probe, _ms, msg_probe = probe_api_key_refiner_inference(
+                provider="gemini",
+                cfg=cfg_ref,
+                creds=creds_ref,
+                env=env,
+                base_url="",
+                api_key=env["GEMINI_API_KEY"],
+                target_model="gemini-2.5-flash",
+                transport=lambda _r, _b=body: HttpResponse(200, {"content-type": "application/json"}, _b),
+            )
+            self.assertEqual(st_probe, "FAIL")
+            self.assertIn(f"Gemini generateContent blocked ({expected})", msg_probe)
+            if expected == "UNKNOWN":
+                self.assertNotIn("SampleName", msg_probe)
+
+        # 4. Legacy diag.jsonl records & direct Markdown rendering clamp dirty blockReason text
+        with tempfile.TemporaryDirectory(prefix="avi-diag-h1-") as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            diag_env = {
+                "HOME": str(root / "home"),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700004000.0,
+                    "seq_id": 1,
+                    "ok": False,
+                    "skipped_reason": "error",
+                    "error": "Gemini generateContent blocked (SampleName)",
+                },
+            )
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700004010.0,
+                    "seq_id": 2,
+                    "ok": True,
+                    "mode": "general",
+                    "refiner_fallback": "asr_draft",
+                    "refiner_warning": "Gemini generateContent blocked (SampleName) trailing",
+                },
+            )
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700004020.0,
+                    "seq_id": 3,
+                    "ok": False,
+                    "skipped_reason": "error",
+                    "error": "Gemini generateContent blocked (SAFETY)",
+                },
+            )
+            payload = collect_live_diagnostics(Config(), diag_env, runtime_dir=rt, last=10)
+            md = format_live_diagnostics_markdown(payload)
+            serialized = json.dumps(payload, ensure_ascii=False)
+            self.assertIn("Gemini generateContent blocked (UNKNOWN)", serialized)
+            self.assertIn("Gemini generateContent blocked (UNKNOWN)", md)
+            self.assertIn("Gemini generateContent blocked (SAFETY)", md)
+            self.assertNotIn("SampleName", serialized)
+            self.assertNotIn("SampleName", md)
+            self.assertNotIn("trailing", serialized)
+            self.assertNotIn("trailing", md)
+
+        # Direct format_live_diagnostics_markdown with unsanitized legacy payload also clamps free text
+        direct_md = format_live_diagnostics_markdown(
+            {
+                "version": "0.27.5",
+                "diag_elapsed_ms": 1,
+                "requested_last": 2,
+                "daemon": {
+                    "online": False,
+                    "state": "stopped",
+                    "pid": None,
+                    "pending_count": 0,
+                    "shim_ok": None,
+                    "asr_provider": "gemini",
+                    "asr_model": "gemini-2.5-flash",
+                    "refiner_provider": "off",
+                    "refiner_model": "",
+                    "refiner_effort": "",
+                },
+                "pipeline": {},
+                "summary": {"total": 2, "ok_count": 0, "failed_or_skipped": 2, "fallback_count": 0},
+                "session_match": {"matched": False},
+                "storage": {"diag_kb": 0.1, "failed_audio_count": 0, "newest_failed_at": ""},
+                "recent_results": [
+                    {
+                        "seq_id": 1,
+                        "session_tag": "none",
+                        "diag_flags": ["SKIP(error)"],
+                        "error": "Gemini generateContent blocked (SampleName)",
+                    },
+                    {
+                        "seq_id": 2,
+                        "session_tag": "none",
+                        "diag_flags": ["SKIP(error)"],
+                        "error": "Gemini generateContent blocked (SAFETY)",
+                    },
+                ],
+                "daemon_log_tail": "",
+            }
+        )
+        self.assertIn("Gemini generateContent blocked (UNKNOWN)", direct_md)
+        self.assertIn("Gemini generateContent blocked (SAFETY)", direct_md)
+        self.assertNotIn("SampleName", direct_md)
 
 
 if __name__ == "__main__":

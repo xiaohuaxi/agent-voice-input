@@ -52,6 +52,7 @@ from .llm_common import (
     extract_chat_message_text,
     extract_openai_compat_error,
     openrouter_cache_breakpoints,
+    sanitize_gemini_block_reason,
 )
 from .refiner_agy import AgyRefiner
 from .refiner_codex_cli import CodexCliRefiner
@@ -216,7 +217,11 @@ class GeminiRefiner(_HttpTransportRefiner):
                     is_concurrency_limit=is_conc,
                 )
             if isinstance(pf := data.get("promptFeedback"), Mapping) and pf.get("blockReason"):
-                raise _RefinerAttemptError(f"Gemini generateContent blocked ({pf.get('blockReason')})", retry_kind="never")
+                block_reason = sanitize_gemini_block_reason(pf.get("blockReason"))
+                raise _RefinerAttemptError(
+                    f"Gemini generateContent blocked ({block_reason})",
+                    retry_kind="never",
+                )
             cands = data.get("candidates")
             cand0 = cands[0] if isinstance(cands, list) and cands and isinstance(cands[0], dict) else {}
             fin = str(cand0.get("finishReason") or "").strip().upper()
@@ -579,7 +584,8 @@ def probe_api_key_refiner_inference(
                     )
                 return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected status'})"
             if isinstance(pf := data.get("promptFeedback"), Mapping) and pf.get("blockReason"):
-                return "FAIL", ms, f"FAIL ({ms}ms: Gemini generateContent blocked ({pf.get('blockReason')}))"
+                block_reason = sanitize_gemini_block_reason(pf.get("blockReason"))
+                return "FAIL", ms, f"FAIL ({ms}ms: Gemini generateContent blocked ({block_reason}))"
             cands = data.get("candidates")
             cand0 = cands[0] if isinstance(cands, list) and cands and isinstance(cands[0], Mapping) else {}
             fin = str(cand0.get("finishReason") or "").strip().upper()

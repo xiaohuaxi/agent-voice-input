@@ -98,6 +98,7 @@ from .llm_common import (
     extract_chat_message_text,
     extract_openai_compat_error,
     openrouter_cache_breakpoints,
+    sanitize_gemini_block_reason,
     strip_lenticular_artifacts,
 )
 from .prompts import (
@@ -699,7 +700,7 @@ class GeminiAudioProvider(BaseAsrProvider):
             if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
                 pf = data.get("promptFeedback")
                 if isinstance(pf, dict) and pf.get("blockReason"):
-                    block_reason = str(pf.get("blockReason") or "blocked").strip()
+                    block_reason = sanitize_gemini_block_reason(pf.get("blockReason"))
                     raise self._fail(
                         f"Gemini generateContent blocked ({block_reason})",
                         extra_secrets=(cred.value,),

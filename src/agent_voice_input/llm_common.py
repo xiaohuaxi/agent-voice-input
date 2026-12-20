@@ -21,6 +21,32 @@ _GEMINI_BLOCKED_FINISH_REASONS = frozenset(
     {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"}
 )
 
+_GEMINI_BLOCK_REASONS: frozenset[str] = frozenset(
+    {
+        "SAFETY",
+        "OTHER",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "IMAGE_SAFETY",
+        "BLOCK_REASON_UNSPECIFIED",
+        "RECITATION",
+        "MALFORMED_FUNCTION_CALL",
+        "LANGUAGE",
+        "MODEL_ARMOR",
+        "JAILBREAK",
+        "NO_CANDIDATES",
+    }
+)
+
+
+def sanitize_gemini_block_reason(raw: Any) -> str:
+    """Return a known uppercase Gemini block reason enum, or ``'UNKNOWN'`` for any free text."""
+    if not isinstance(raw, str):
+        return "UNKNOWN"
+    token = raw.strip().upper()
+    return token if token in _GEMINI_BLOCK_REASONS else "UNKNOWN"
+
 
 @dataclass(frozen=True)
 class AsrResult:
