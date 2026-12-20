@@ -334,6 +334,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     retries_box[0],
                     int(getattr(cancel_exc, "retries_used", 0) or 0),
                 )
+            if retry_reasons_box:
+                cancel_exc.retry_reasons = cap_asr_retry_reasons(
+                    [*getattr(cancel_exc, "retry_reasons", ()), *retry_reasons_box]
+                )
             raise
 
         raise self._fail(

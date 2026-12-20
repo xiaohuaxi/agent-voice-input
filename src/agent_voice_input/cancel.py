@@ -12,9 +12,16 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 class OperationCancelled(BaseException):
     """Cooperative cancellation signal (BaseException to bypass broad ``except Exception``)."""
 
-    def __init__(self, reason: str = "", *, retries_used: int = 0) -> None:
+    def __init__(
+        self,
+        reason: str = "",
+        *,
+        retries_used: int = 0,
+        retry_reasons: Sequence[str] = (),
+    ) -> None:
         self.reason: str = reason
         self.retries_used: int = max(0, int(retries_used))
+        self.retry_reasons: tuple[str, ...] = tuple(retry_reasons)
         super().__init__(reason)
 
 

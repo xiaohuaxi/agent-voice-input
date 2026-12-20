@@ -22,6 +22,7 @@ from typing import Any
 import urllib.parse
 
 from . import __version__
+from .asr_base import MAX_ASR_RETRY_REASONS, sanitize_asr_retry_reason
 from .audio_proc import list_failed_audios
 from .cancel import deadline_after
 from .config import (
@@ -260,8 +261,6 @@ _DIAG_TEXT_FIELDS: frozenset[str] = frozenset(
     }
 )
 _ASR_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
-_ASR_RETRY_REASON_RE = re.compile(r"^[a-z0-9_]{1,40}$")
-_ASR_RETRY_REASONS_MAX_ITEMS: int = 8
 _DIAG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _DIAG_VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]{1,32}$")
 _DIAG_BUILD_ID_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -348,12 +347,10 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
     if "asr_retry_reasons" in rec and isinstance(rec["asr_retry_reasons"], (list, tuple)):
         clean_reasons: list[str] = []
         for raw_reason in rec["asr_retry_reasons"]:
-            if len(clean_reasons) >= _ASR_RETRY_REASONS_MAX_ITEMS:
+            if len(clean_reasons) >= MAX_ASR_RETRY_REASONS:
                 break
-            if not isinstance(raw_reason, str):
-                continue
-            tag = raw_reason.strip()
-            if tag and _ASR_RETRY_REASON_RE.fullmatch(tag) and redact_fn(tag) == tag:
+            tag = sanitize_asr_retry_reason(raw_reason)
+            if tag and redact_fn(tag) == tag:
                 clean_reasons.append(tag)
         if clean_reasons:
             clean["asr_retry_reasons"] = clean_reasons

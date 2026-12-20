@@ -4326,6 +4326,7 @@ class VoiceInputDaemon:
                 task.audio_source,
                 eff_st,
                 skipped_reason="cancelled",
+                refined=eff_st.ref_res,
                 saved_audio=saved_p,
             )
             summary = self._build_summary(

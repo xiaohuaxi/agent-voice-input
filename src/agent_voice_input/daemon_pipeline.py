@@ -772,8 +772,12 @@ def _transcribe_wav_chunks(
             )
         except OperationCancelled as single_cancel:
             single_retries = max(0, int(getattr(single_cancel, "retries_used", 0) or 0))
-            if state_out is not None and single_retries > 0:
-                state_out.asr_retries = max(int(state_out.asr_retries or 0), single_retries)
+            single_reasons = cap_asr_retry_reasons(getattr(single_cancel, "retry_reasons", ()))
+            if state_out is not None:
+                if single_retries > 0:
+                    state_out.asr_retries = max(int(state_out.asr_retries or 0), single_retries)
+                if single_reasons:
+                    state_out.asr_retry_reasons = single_reasons
             raise
         except Exception as single_exc:
             single_retries = max(0, int(getattr(single_exc, "retries_used", 0) or 0))
@@ -840,10 +844,13 @@ def _transcribe_wav_chunks(
                 return res
             except OperationCancelled as cancel_exc:
                 r_used = max(0, int(getattr(cancel_exc, "retries_used", 0) or 0))
-                if r_used > 0:
+                r_reasons = cap_asr_retry_reasons(getattr(cancel_exc, "retry_reasons", ()))
+                if r_used > 0 or r_reasons:
                     with first_exc_lock:
                         if r_used > chunk_retries[idx]:
                             chunk_retries[idx] = r_used
+                        if r_reasons:
+                            chunk_retry_reasons[idx] = r_reasons
                 return None
             except Exception as exc:
                 r_used = max(0, int(getattr(exc, "retries_used", 0) or 0))
@@ -964,11 +971,16 @@ def _transcribe_wav_chunks(
     except OperationCancelled as cancel_exc:
         with first_exc_lock:
             total_cancel_retries = sum(chunk_retries)
+            merged_cancel_reasons = cap_asr_retry_reasons(
+                [tag for group in chunk_retry_reasons for tag in group]
+            )
         if total_cancel_retries > 0:
             cancel_exc.retries_used = max(
                 total_cancel_retries,
                 int(getattr(cancel_exc, "retries_used", 0) or 0),
             )
+        if merged_cancel_reasons:
+            cancel_exc.retry_reasons = merged_cancel_reasons
         raise
 
     def _sum_opt(vals: Sequence[int | None]) -> int | None:
@@ -3748,6 +3760,7 @@ def finalize_commit_slot_outcome(
             task.audio_source,
             st,
             skipped_reason="cancelled",
+            refined=(stage2_ref_res if stage2_ref_res is not None else st.ref_res),
             saved_audio=saved_p,
         )
         return summarize_fn(res_c), "", 0, ""

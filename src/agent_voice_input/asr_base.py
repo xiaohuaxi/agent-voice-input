@@ -73,7 +73,95 @@ from .prompts import strip_vocabulary_hints_echo
 MAX_ASR_RETRY_REASONS: int = 8
 _ASR_RETRY_REASON_MAX_LEN: int = 40
 _ASR_RETRY_REASON_NON_SAFE_RE = re.compile(r"[^a-z0-9_]+")
-_ASR_RETRY_REASON_VALID_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+_HTTP_STATUS_RETRY_REASON_RE = re.compile(r"^http_[45]\d{2}$")
+
+_KNOWN_JSON_ERROR_TOKENS: frozenset[str] = frozenset(
+    {
+        "bad_gateway",
+        "concurrency_limit",
+        "concurrency_limit_exceeded",
+        "deadline_exceeded",
+        "finish_error",
+        "finish_reason_error",
+        "gateway_timeout",
+        "internal",
+        "internal_error",
+        "internalerror",
+        "modelunavailable",
+        "overloaded",
+        "overloaded_error",
+        "provider_overloaded",
+        "provider_unavailable",
+        "rate_limit",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "ratelimit",
+        "request_timeout",
+        "resource_exhausted",
+        "server",
+        "server_error",
+        "server_overloaded",
+        "service_unavailable",
+        "serviceunavailable",
+        "temporarily_unavailable",
+        "throttling",
+        "throttling_ratequota",
+        "timeout",
+        "too_many_requests",
+        "unavailable",
+        "upstream_error",
+    }
+)
+_KNOWN_JSON_ERROR_NUMERIC_CODES: frozenset[str] = frozenset(
+    {
+        "408",
+        "425",
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "520",
+        "521",
+        "522",
+        "523",
+        "524",
+        "525",
+        "526",
+        "527",
+        "528",
+        "529",
+        # Doubao AUC transient server error codes
+        "55000000",
+        "55000031",
+    }
+)
+_VALID_ASR_RETRY_REASONS: frozenset[str] = frozenset(
+    {
+        # Transport layer (http_transport.classify_transport_reason)
+        "transport_timeout",
+        "transport_eof",
+        "transport_reset",
+        "transport_ssl",
+        "transport_refused",
+        "transport_dns",
+        "transport_http",
+        "transport_unreachable",
+        "transport_os_error",
+        "transport_error",
+        # Budget, generic HTTP/JSON, and fallback retry-kind labels
+        "budget_timeout",
+        "http_error",
+        "http_200_non_json",
+        "json_error",
+        "retry_rate_limit",
+        "retry_transient",
+        "retry_never",
+        "retry_unknown",
+        *(f"json_error_{tok}" for tok in _KNOWN_JSON_ERROR_TOKENS),
+        *(f"json_error_{code}" for code in _KNOWN_JSON_ERROR_NUMERIC_CODES),
+    }
+)
 
 
 def sanitize_asr_retry_reason(
@@ -83,17 +171,17 @@ def sanitize_asr_retry_reason(
     cfg: Config | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> str:
-    """Normalize a retry-reason label to a strict ``[a-z0-9_]{1,40}`` redacted tag."""
+    """Validate a retry-reason label against the strict semantic allowlist."""
     if not isinstance(raw, str):
         return ""
-    s = raw.strip()
-    if not s or "://" in s or len(s) > 64:
+    s = raw.strip().lower()
+    if not s or "://" in s or len(s) > _ASR_RETRY_REASON_MAX_LEN:
+        return ""
+    if s not in _VALID_ASR_RETRY_REASONS and not _HTTP_STATUS_RETRY_REASON_RE.fullmatch(s):
         return ""
     if redact_secrets(s, env, cfg=cfg, extra_secrets=extra_secrets) != s:
         return ""
-    cleaned = _ASR_RETRY_REASON_NON_SAFE_RE.sub("_", s.lower()).strip("_")
-    cleaned = cleaned[:_ASR_RETRY_REASON_MAX_LEN].rstrip("_")
-    return cleaned if _ASR_RETRY_REASON_VALID_RE.fullmatch(cleaned) else ""
+    return s
 
 
 def cap_asr_retry_reasons(
@@ -125,7 +213,7 @@ def _extract_safe_json_error_token(
         return ""
     if isinstance(raw, int):
         s = str(raw)
-        return s if (1 <= len(s) <= 12 and s.isdigit()) else ""
+        return s if s in _KNOWN_JSON_ERROR_NUMERIC_CODES else ""
     if not isinstance(raw, str):
         return ""
     s = raw.strip()
@@ -134,9 +222,9 @@ def _extract_safe_json_error_token(
     if redact_secrets(s, env, cfg=cfg, extra_secrets=extra_secrets) != s:
         return ""
     tok = _ASR_RETRY_REASON_NON_SAFE_RE.sub("_", s.lower()).strip("_")
-    if not tok or tok == "error" or len(tok) > 24:
-        return ""
-    return tok
+    if tok in _KNOWN_JSON_ERROR_TOKENS or tok in _KNOWN_JSON_ERROR_NUMERIC_CODES:
+        return tok
+    return ""
 
 
 def _classify_http_retry_reason(
@@ -152,7 +240,7 @@ def _classify_http_retry_reason(
     """Return a short, prose-free, secret-safe retry-reason tag for an HTTP/JSON failure."""
     st = int(status)
     if st != 200:
-        return f"http_{st}" if st > 0 else "http_error"
+        return f"http_{st}" if 400 <= st <= 599 else "http_error"
     if non_json:
         return "http_200_non_json"
     candidates: list[Any] = [api_code] if api_code else []
@@ -176,6 +264,8 @@ def _classify_http_retry_reason(
                     meta.get("error_type") if isinstance(meta, Mapping) else None,
                 )
             )
+        if data.get("code") is not None:
+            candidates.append(data.get("code"))
         if str(c0.get("finish_reason") or "").strip().lower() == "error":
             candidates.append("finish_error")
     for cand in candidates:
@@ -192,8 +282,10 @@ def _format_asr_retry_reason(err: AsrError) -> str:
     tag = sanitize_asr_retry_reason(getattr(err, "retry_reason", ""))
     if tag:
         return tag
-    rkind = sanitize_asr_retry_reason(getattr(err, "retry_kind", ""))
-    return f"retry_{rkind}" if rkind else "retry_unknown"
+    rkind = str(getattr(err, "retry_kind", "") or "").strip().lower()
+    if rkind in ("rate_limit", "transient", "never"):
+        return f"retry_{rkind}"
+    return "retry_unknown"
 
 
 def append_asr_retry_reason(reasons: list[str], err: AsrError) -> None:

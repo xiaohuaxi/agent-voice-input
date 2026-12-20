@@ -953,6 +953,10 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             )
             wav = _make_voiced_wav()
             wechat_scope = f"app:{normalize_app_bucket_id(process=win.process, bundle_id=win.bundle_id)}|hwnd:{win.hwnd}|title:{win.title}"
+            # Isolate real ffmpeg subprocess transcoding to keep this contract test deterministic
+            # while still exercising both save_audio=True (WAV fallback) and save_transcripts=True.
+            ffmpeg_patch = patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value=None)
+            ffmpeg_patch.start()
             try:
                 # Turn 1: pure command success
                 _run_daemon_turn(daemon, wav, seq_id=1, win=win)
@@ -967,7 +971,8 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 self.assertIn("卡夫卡", entries_by_term["SecretTermAlpha"])
                 # Pure command MUST NOT write general_history, failed/, or recent_utterances;
                 # with [archive] explicitly enabled it archives under the exact 16-field contract (final="").
-                daemon.wait_pending_archives(timeout_sec=3.0)
+                daemon.wait_pending_archives(timeout_sec=5.0)
+                self.assertEqual(daemon._archive_threads, set())
                 self.assertEqual(daemon._recent_utterances.query(mode="general", scope_key=wechat_scope), ())
                 self.assertEqual(
                     daemon.general_history.snapshot(process=win.process, bundle_id=win.bundle_id), ()
@@ -1082,8 +1087,12 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 ):
                     self.assertNotIn(forbidden, combined_audit, f"privacy leak of {forbidden!r}")
             finally:
-                daemon.stop()
-                ref.close()
+                try:
+                    daemon.wait_pending_archives(timeout_sec=5.0)
+                    daemon.stop()
+                    ref.close()
+                finally:
+                    ffmpeg_patch.stop()
 
     def test_cross_turn_anaphora_recent_buffer_scope_isolation_and_secret_skip(self) -> None:
         with tempfile.TemporaryDirectory() as td:

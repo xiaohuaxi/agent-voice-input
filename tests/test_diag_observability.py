@@ -24,12 +24,14 @@ import agent_voice_input.refiner_codex_cli as codex_mod  # noqa: E402
 from agent_voice_input.asr_base import (  # noqa: E402
     AsrError,
     MAX_ASR_RETRY_REASONS,
+    _classify_http_retry_reason,
     cap_asr_retry_reasons,
     sanitize_asr_retry_reason,
 )
 from agent_voice_input.asr_doubao import DoubaoAsrProvider  # noqa: E402
 from agent_voice_input.asr_providers import OpenRouterASRProvider  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
+from agent_voice_input.cancel import CancelToken, OperationCancelled  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     AsrConfig,
     Config,
@@ -38,11 +40,13 @@ from agent_voice_input.config import (  # noqa: E402
     RefinerConfig,
 )
 from agent_voice_input.control_ipc import append_diag_record, read_diag_history  # noqa: E402
+from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa: E402
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
     PipelineResult,
     _Stage1State,
     _transcribe_wav_chunks,
     build_pipeline_summary,
+    finalize_commit_slot_outcome,
 )
 from agent_voice_input.diagnose import (  # noqa: E402
     _DIAG_NUMERIC_FIELDS,
@@ -57,9 +61,10 @@ from agent_voice_input.http_transport import (  # noqa: E402
     urllib_http_transport,
 )
 from agent_voice_input.llm_common import AsrResult  # noqa: E402
+from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner_agy import AgyRefiner  # noqa: E402
 from agent_voice_input.refiner_codex_cli import CodexCliRefiner  # noqa: E402
-from agent_voice_input.refiner_core import RefinerResult  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 
 
 def _make_speech_wav(duration_sec: float = 0.6, *, sample_rate: int = 16000) -> bytes:
@@ -321,6 +326,147 @@ class TestAsrRetryReasonsObservability(unittest.TestCase):
             self.assertNotIn("http://", tag)
             self.assertNotIn("https://", tag)
 
+    def test_json_error_strict_semantic_allowlist_blocks_free_text_domains_and_unknown_numbers(self) -> None:
+        # Direct classification checks: free-form dictation, schemeless host/path, hotwords,
+        # and unknown numeric codes must collapse to fixed "json_error" (or fall through to a
+        # known allowlisted service enum), never leaking dynamic suffixes.
+        self.assertEqual(
+            _classify_http_retry_reason(
+                200,
+                {"error": {"code": "Meet Alice at noon", "type": "server_error"}},
+            ),
+            "json_error_server_error",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(
+                200,
+                {"error": {"code": "Meet Alice at noon", "type": "demo.invalid/x"}},
+            ),
+            "json_error",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": "qdrant"}}),
+            "json_error",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": 98765432}}),
+            "json_error",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": "123456"}}),
+            "json_error",
+        )
+        # Known service enums and known numeric HTTP/Doubao codes pass cleanly.
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": "rate_limit_exceeded"}}),
+            "json_error_rate_limit_exceeded",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"type": "service_unavailable"}}),
+            "json_error_service_unavailable",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, {"error": {"code": 429}}),
+            "json_error_429",
+        )
+        self.assertEqual(
+            _classify_http_retry_reason(200, None, api_code="55000031"),
+            "json_error_55000031",
+        )
+        self.assertEqual(_classify_http_retry_reason(302), "http_error")
+
+        # End-to-end OpenRouter retry (both retry-then-success and final failure) never emits
+        # free-text / schemeless-domain suffixes.
+        clock = _FakeClock(60.0)
+        calls = {"n": 0}
+
+        def _tx_success(_req: HttpRequest) -> HttpResponse:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps(
+                        {"error": {"code": "Meet Alice at noon", "type": "server_error"}}
+                    ).encode("utf-8"),
+                )
+            if calls["n"] == 2:
+                return HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps(
+                        {"error": {"code": "demo.invalid/x", "type": "timeout"}}
+                    ).encode("utf-8"),
+                )
+            if calls["n"] == 3:
+                return HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps(
+                        {"error": {"code": 987654, "type": "unknown"}, "choices": [{"finish_reason": "error"}]}
+                    ).encode("utf-8"),
+                )
+            return HttpResponse(status=200, headers={}, body=b'{"text": "ok"}')
+
+        cfg = Config(asr=AsrConfig(provider="openrouter", max_retries=4, timeout_sec=30.0))
+        creds = ProviderCredentials(openrouter=CredentialItem("sk-or-test-key", "OPENROUTER_API_KEY"))
+        prov = OpenRouterASRProvider(
+            cfg,
+            creds,
+            env={"OPENROUTER_API_KEY": "sk-or-test-key"},
+            transport=_tx_success,
+            clock_fn=clock,
+            sleep_fn=clock.advance,
+            rand_fn=lambda: 0.0,
+        )
+        with mock.patch("agent_voice_input.asr_providers._prepare_openrouter_stt_audio", return_value=(b"RIFF", "wav")):
+            res = prov.transcribe(_make_speech_wav())
+        self.assertEqual(res.retries, 3)
+        self.assertEqual(
+            res.retry_reasons,
+            ("json_error_server_error", "json_error_timeout", "json_error_finish_error"),
+        )
+
+        # Final failure after retries also keeps only allowlisted tags.
+        def _tx_always_fail(_req: HttpRequest) -> HttpResponse:
+            return HttpResponse(
+                status=200,
+                headers={},
+                body=json.dumps(
+                    {"error": {"code": "Meet Alice at noon", "type": "server_error"}}
+                ).encode("utf-8"),
+            )
+
+        prov_fail = OpenRouterASRProvider(
+            Config(asr=AsrConfig(provider="openrouter", max_retries=2, timeout_sec=30.0)),
+            creds,
+            env={"OPENROUTER_API_KEY": "sk-or-test-key"},
+            transport=_tx_always_fail,
+            clock_fn=clock,
+            sleep_fn=clock.advance,
+            rand_fn=lambda: 0.0,
+        )
+        with mock.patch("agent_voice_input.asr_providers._prepare_openrouter_stt_audio", return_value=(b"RIFF", "wav")):
+            with self.assertRaises(AsrError) as cm_fail:
+                prov_fail.transcribe(_make_speech_wav())
+        self.assertEqual(cm_fail.exception.retries_used, 2)
+        self.assertEqual(
+            cm_fail.exception.retry_reasons,
+            ("json_error_server_error", "json_error_server_error"),
+        )
+
+        # Shared sanitizer rejects unallowlisted dynamic tags directly.
+        for rejected in (
+            "json_error_meet_alice_at_noon",
+            "json_error_demo_invalid_x",
+            "json_error_987654",
+            "json_error_qdrant",
+            "qdrant",
+            "http_200",
+            "http_999",
+        ):
+            self.assertEqual(sanitize_asr_retry_reason(rejected), "", f"should reject {rejected!r}")
+
     def test_no_retry_omits_asr_retry_reasons_and_cap_enforces_limit(self) -> None:
         res_clean = AsrResult(text="hello", provider="openrouter", model="m", latency_ms=100)
         self.assertEqual(res_clean.retry_reasons, ())
@@ -367,6 +513,79 @@ class TestAsrRetryReasonsObservability(unittest.TestCase):
         self.assertEqual(res.text, "豆包识别成功")
         self.assertEqual(res.retries, 1)
         self.assertEqual(res.retry_reasons, ("http_503",))
+
+        # Final failure after repeated 503 preserves all retry reasons.
+        prov_fail = DoubaoAsrProvider(
+            cfg,
+            creds,
+            env={},
+            transport=lambda _req: HttpResponse(status=503, headers={}, body=b"unavailable"),
+            clock_fn=clock,
+            sleep_fn=clock.advance,
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(AsrError) as cm_fail:
+            prov_fail.transcribe(_make_speech_wav())
+        self.assertEqual(cm_fail.exception.retries_used, 2)
+        self.assertEqual(cm_fail.exception.retry_reasons, ("http_503", "http_503"))
+
+        # Cancel during 2nd request after 503 preserves both retries_used and retry_reasons.
+        tok = CancelToken()
+        cancel_calls = {"n": 0}
+
+        def _tx_cancel_on_retry(_req: HttpRequest) -> HttpResponse:
+            cancel_calls["n"] += 1
+            if cancel_calls["n"] == 1:
+                return HttpResponse(status=503, headers={}, body=b"unavailable")
+            tok.cancel("cancelled")
+            raise ConnectionResetError(errno.ECONNRESET, "aborted on cancel")
+
+        prov_cancel = DoubaoAsrProvider(
+            cfg,
+            creds,
+            env={},
+            transport=_tx_cancel_on_retry,
+            clock_fn=clock,
+            sleep_fn=clock.advance,
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(OperationCancelled) as cm_cancel:
+            prov_cancel.transcribe(_make_speech_wav(), cancel_token=tok)
+        self.assertEqual(cm_cancel.exception.retries_used, 1)
+        self.assertEqual(cm_cancel.exception.retry_reasons, ("http_503",))
+
+        # Single-chunk _transcribe_wav_chunks propagates cancelled retry_reasons to state_out.
+        st_single = _Stage1State(t_total0=0.0)
+        tok_s = CancelToken()
+        cancel_calls_s = {"n": 0}
+
+        def _tx_cancel_single(_req: HttpRequest) -> HttpResponse:
+            cancel_calls_s["n"] += 1
+            if cancel_calls_s["n"] == 1:
+                return HttpResponse(status=503, headers={}, body=b"unavailable")
+            tok_s.cancel("cancelled")
+            raise ConnectionResetError(errno.ECONNRESET, "aborted on cancel")
+
+        prov_single_c = DoubaoAsrProvider(
+            cfg,
+            creds,
+            env={},
+            transport=_tx_cancel_single,
+            clock_fn=clock,
+            sleep_fn=clock.advance,
+            rand_fn=lambda: 0.0,
+        )
+        with self.assertRaises(OperationCancelled):
+            _transcribe_wav_chunks(
+                _make_speech_wav(),
+                eff_asr=prov_single_c,
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                cancel_token=tok_s,
+                state_out=st_single,
+            )
+        self.assertEqual(st_single.asr_retries, 1)
+        self.assertEqual(st_single.asr_retry_reasons, ("http_503",))
 
     def test_multi_chunk_aggregates_retry_reasons_in_order_and_caps_at_8(self) -> None:
         wav_two = _make_two_chunk_wav()
@@ -478,6 +697,108 @@ class TestAsrRetryReasonsObservability(unittest.TestCase):
         self.assertEqual(st.asr_retry_reasons, ("http_502", "transport_eof"))
         self.assertEqual(getattr(cm.exception, "_asr_retry_reasons", ()), ("http_502", "transport_eof"))
 
+    def test_multi_chunk_cancel_preserves_and_aggregates_retry_reasons(self) -> None:
+        wav_two = _make_two_chunk_wav()
+
+        # Case 1: Sibling chunk fails (1 retry) while chunk 0 is cancelled after retrying (1 retry).
+        # Both chunks' retry_reasons must be aggregated in chunk order without dropping cancelled chunk.
+        chunk0_started = threading.Event()
+
+        class _SiblingCancelStubAsr:
+            provider_name = "doubao"
+            single_hop = False
+            max_chunk_sec = None
+
+            def transcribe(
+                self,
+                wav_bytes: bytes,
+                context: object = None,
+                *,
+                is_cancelled: object = None,
+                cancel_token: CancelToken | None = None,
+            ) -> AsrResult:
+                del context, is_cancelled
+                idx = 0 if len(wav_bytes) < 55000 else 1
+                if idx == 0:
+                    chunk0_started.set()
+                    ev = threading.Event()
+                    assert cancel_token is not None
+                    cancel_token.bind_event(ev)
+                    try:
+                        ev.wait(timeout=3.0)
+                    finally:
+                        cancel_token.unbind_event(ev)
+                    raise OperationCancelled(
+                        "sibling_failed", retries_used=1, retry_reasons=("http_503",)
+                    )
+                chunk0_started.wait(timeout=3.0)
+                raise AsrError(
+                    "HTTP 502 (server_error)",
+                    retry_kind="transient",
+                    retries_used=1,
+                    retry_reason="http_502",
+                    retry_reasons=("http_502",),
+                )
+
+        st_sib = _Stage1State(t_total0=0.0)
+        with self.assertRaises(AsrError) as cm_sib:
+            _transcribe_wav_chunks(
+                wav_two,
+                eff_asr=_SiblingCancelStubAsr(),  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=2.0,
+                state_out=st_sib,
+            )
+        self.assertEqual(st_sib.asr_retries, 2)
+        self.assertEqual(st_sib.asr_retry_reasons, ("http_503", "http_502"))
+        self.assertEqual(getattr(cm_sib.exception, "_asr_retries", 0), 2)
+        self.assertEqual(getattr(cm_sib.exception, "_asr_retry_reasons", ()), ("http_503", "http_502"))
+
+        # Case 2: Outer user cancel while both chunks already retried -> OperationCancelled carries merged reasons.
+        tok = CancelToken()
+        both_ready = threading.Barrier(2, timeout=3.0)
+
+        class _OuterCancelStubAsr:
+            provider_name = "doubao"
+            single_hop = False
+            max_chunk_sec = None
+
+            def transcribe(
+                self,
+                wav_bytes: bytes,
+                context: object = None,
+                *,
+                is_cancelled: object = None,
+                cancel_token: CancelToken | None = None,
+            ) -> AsrResult:
+                del context, is_cancelled, cancel_token
+                idx = 0 if len(wav_bytes) < 55000 else 1
+                both_ready.wait()
+                if idx == 1:
+                    tok.cancel("cancelled")
+                raise OperationCancelled(
+                    "cancelled",
+                    retries_used=1,
+                    retry_reasons=("http_503",) if idx == 0 else ("transport_eof",),
+                )
+
+        st_outer = _Stage1State(t_total0=0.0)
+        with self.assertRaises(OperationCancelled) as cm_outer:
+            _transcribe_wav_chunks(
+                wav_two,
+                eff_asr=_OuterCancelStubAsr(),  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=2.0,
+                cancel_token=tok,
+                state_out=st_outer,
+            )
+        self.assertEqual(cm_outer.exception.retries_used, 2)
+        self.assertEqual(cm_outer.exception.retry_reasons, ("http_503", "transport_eof"))
+        self.assertEqual(st_outer.asr_retries, 2)
+        self.assertEqual(st_outer.asr_retry_reasons, ("http_503", "transport_eof"))
+
 
 class TestRefinerLockWaitMsObservability(unittest.TestCase):
     def test_codex_cli_records_lock_wait_ms_and_preserves_refine_ms_semantics(self) -> None:
@@ -513,8 +834,10 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
                 return ("精修完成", "tid-1", 1, "gpt-6.1-terra", "low", (100, 80, 12, 0), 100, 15, "plus")
 
             ref._worker_lock.acquire()
+            lock_held_by_main = True
             out_box: list[RefinerResult] = []
             err_box: list[BaseException] = []
+            th: threading.Thread | None = None
 
             def _run_refine() -> None:
                 try:
@@ -528,18 +851,28 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
                     mock.patch.object(codex_mod, "acquire_lock_until", side_effect=_controlled_acquire),
                     mock.patch.object(ref, "_run_app_server_session", side_effect=_fake_session),
                 ):
-                    th = threading.Thread(target=_run_refine)
-                    th.start()
-                    self.assertTrue(wait_entered.wait(timeout=5.0), "refine did not reach lock wait")
-                    # Simulate 350ms waiting for a previous long utterance holding _worker_lock.
-                    clock.advance(0.350)
-                    ref._worker_lock.release()
-                    release_lock.set()
-                    th.join(timeout=5.0)
-                    self.assertFalse(th.is_alive(), "refine thread did not finish")
+                    try:
+                        th = threading.Thread(target=_run_refine)
+                        th.start()
+                        self.assertTrue(wait_entered.wait(timeout=5.0), "refine did not reach lock wait")
+                        # Simulate 350ms waiting for a previous long utterance holding _worker_lock.
+                        clock.advance(0.350)
+                        ref._worker_lock.release()
+                        lock_held_by_main = False
+                        release_lock.set()
+                        th.join(timeout=5.0)
+                        self.assertFalse(th.is_alive(), "refine thread did not finish")
+                    finally:
+                        if lock_held_by_main:
+                            ref._worker_lock.release()
+                            lock_held_by_main = False
+                        release_lock.set()
+                        if th is not None and th.is_alive():
+                            th.join(timeout=3.0)
             finally:
-                if ref._worker_lock.locked():
+                if lock_held_by_main:
                     ref._worker_lock.release()
+                    lock_held_by_main = False
                 ref.close()
 
             self.assertEqual(err_box, [])
@@ -653,6 +986,136 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
             self.assertEqual(res.lock_wait_ms, 250)
             self.assertEqual(res.latency_ms, 340)
 
+    def test_daemon_cancel_during_refiner_lock_wait_preserves_lock_wait_ms(self) -> None:
+        class _MiniPlatform:
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(hwnd=1, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+
+            def is_allowed_terminal(self, _win: ForegroundWindow) -> bool:
+                return False
+
+            def deliver_text(self, *_args: object, **_kwargs: object) -> PasteOutcome:
+                return PasteOutcome(pasted=False, clipboard=False, reason="cancelled")
+
+            def show_hud(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+            def beep(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+            def close(self, **_kwargs: object) -> None:
+                return None
+
+        class _StubAsr:
+            provider_name = "openrouter"
+            single_hop = False
+            max_chunk_sec = None
+
+            def transcribe(self, *_args: object, **_kwargs: object) -> AsrResult:
+                return AsrResult(text="测试锁等待取消", provider="openrouter", model="stt", latency_ms=25)
+
+        class _CancelLockWaitRefiner(BaseRefiner):
+            provider_name = "codex-cli"
+
+            def refine(self, draft: object, **_kwargs: object) -> RefinerResult:
+                tok = _kwargs.get("cancel_token")
+                if isinstance(tok, CancelToken):
+                    tok.cancel("cancelled")
+                return RefinerResult(
+                    text="",
+                    provider="codex-cli",
+                    model="gpt-6.1-terra",
+                    latency_ms=140,
+                    used_fallback="cancelled",
+                    lock_wait_ms=140,
+                )
+
+        with tempfile.TemporaryDirectory(prefix="avi-daemon-cancel-lw-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(parents=True, exist_ok=True)
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli"))
+            env = {
+                "AGENT_VOICE_INPUT_HOME": str(Path(td) / "home"),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            ref = _CancelLockWaitRefiner()
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=_MiniPlatform(),
+                asr_provider=_StubAsr(),
+                refiner=ref,
+                runtime_dir=rt,
+            )
+            try:
+                task = _QueuedUtterance(
+                    seq_id=1,
+                    raw_wav=_make_speech_wav(),
+                    origin_win=ForegroundWindow(hwnd=1, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat"),
+                    audio_source="live",
+                )
+                with daemon._commit_cv:
+                    daemon._pipeline_tasks.append(task)
+                daemon.run_utterance(task)
+                last = daemon.last_result or {}
+                self.assertFalse(last.get("ok"))
+                self.assertEqual(last.get("skipped_reason"), "cancelled")
+                self.assertEqual(last.get("refiner_lock_wait_ms"), 140)
+                self.assertEqual(last.get("refine_ms"), 140)
+                self.assertEqual(last.get("refiner_provider"), "codex-cli")
+                self.assertFalse(last.get("pasted"))
+
+                diag_rows = read_diag_history(rt, limit=5)
+                self.assertEqual(len(diag_rows), 1)
+                self.assertEqual(diag_rows[0]["skipped_reason"], "cancelled")
+                self.assertEqual(diag_rows[0]["refiner_lock_wait_ms"], 140)
+                self.assertEqual(diag_rows[0]["refine_ms"], 140)
+
+                # Also verify finalize_commit_slot_outcome directly preserves ref_res lock_wait_ms on cancel.
+                st2 = _Stage1State(
+                    t_total0=0.0,
+                    asr_res=AsrResult(text="草稿", provider="openrouter", model="stt", latency_ms=20),
+                    ref_res=RefinerResult(
+                        text="",
+                        provider="agy",
+                        model="gemini-3-flash",
+                        latency_ms=180,
+                        used_fallback="cancelled",
+                        lock_wait_ms=180,
+                    ),
+                )
+                task2 = _QueuedUtterance(
+                    seq_id=2,
+                    raw_wav=_make_speech_wav(),
+                    origin_win=ForegroundWindow(),
+                    audio_source="live",
+                )
+                task2.cancel_token.cancel("cancelled")
+                outcome = finalize_commit_slot_outcome(
+                    task=task2,
+                    st=st2,
+                    slot_exc=None,
+                    stage2_ref_res=st2.ref_res,
+                    stop_evt=threading.Event(),
+                    platform=_MiniPlatform(),
+                    tracker=daemon.tracker,
+                    env=env,
+                    asr_provider=_StubAsr(),
+                    refiner=ref,
+                    redact_fn=lambda e: str(e),
+                    summarize_fn=lambda r: build_pipeline_summary(2, r),
+                    stash_fn=lambda: "",
+                    deliver_fn=lambda *_a: PasteOutcome(pasted=False, clipboard=False, reason="cancelled"),
+                )
+                self.assertIsNotNone(outcome)
+                assert outcome is not None
+                self.assertEqual(outcome[0]["skipped_reason"], "cancelled")
+                self.assertEqual(outcome[0]["refiner_lock_wait_ms"], 180)
+                self.assertEqual(outcome[0]["refine_ms"], 180)
+            finally:
+                daemon.stop()
+                ref.close()
+
     def test_diagnose_sanitize_filters_invalid_asr_retry_reasons(self) -> None:
         secret = "sk_secret_token_999"
         raw = {
@@ -663,6 +1126,10 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
                 "http_502",
                 "https://openrouter.ai/api/v1",
                 secret,
+                "json_error_meet_alice_at_noon",
+                "json_error_demo_invalid_x",
+                "json_error_987654",
+                "qdrant",
                 "bad space tag",
                 "x" * 50,
                 123,
@@ -692,6 +1159,20 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
                 "http_504",
             ],
         )
+        # All-invalid retry reasons are dropped sparsely.
+        clean_empty = _sanitize_diag_record(
+            {
+                "seq_id": 10,
+                "ok": True,
+                "asr_retry_reasons": [
+                    "json_error_meet_alice_at_noon",
+                    "json_error_demo_invalid_x",
+                    "json_error_123456",
+                ],
+            },
+            lambda s: s,
+        )
+        self.assertNotIn("asr_retry_reasons", clean_empty)
 
 
 if __name__ == "__main__":
