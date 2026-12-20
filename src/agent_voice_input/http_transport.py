@@ -1150,57 +1150,6 @@ class _SplitTimeoutHTTPSConnection(_SplitTimeoutConnMixin, http.client.HTTPSConn
             raise
 
 
-class _SplitTimeoutHTTPHandler(urllib.request.HTTPHandler):
-    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        conn_t = getattr(req, "_voice_connect_timeout", DEFAULT_CONNECT_TIMEOUT_SEC)
-        io_dl = getattr(req, "_voice_deadline", None)
-        ctok = getattr(req, "_voice_cancel_token", None)
-        return self.do_open(
-            lambda host, **kw: _SplitTimeoutHTTPConnection(
-                host, connect_timeout=conn_t, io_deadline=io_dl, cancel_token=ctok, **kw
-            ),
-            req,
-        )
-
-
-class _SplitTimeoutHTTPSHandler(urllib.request.HTTPSHandler):
-    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        conn_t = getattr(req, "_voice_connect_timeout", DEFAULT_CONNECT_TIMEOUT_SEC)
-        io_dl = getattr(req, "_voice_deadline", None)
-        ctok = getattr(req, "_voice_cancel_token", None)
-        return self.do_open(
-            lambda host, **kw: _SplitTimeoutHTTPSConnection(
-                host, connect_timeout=conn_t, io_deadline=io_dl, cancel_token=ctok, **kw
-            ),
-            req,
-            context=self._context,
-        )
-
-
-class _NoDnsProxyHandler(urllib.request.ProxyHandler):
-    """ProxyHandler routing by pre-decided request proxy without calling blocking proxy_bypass()."""
-
-    def proxy_open(self, req: urllib.request.Request, proxy: str, type: str) -> Any:
-        _ = type
-        orig_type = req.type
-        parsed_p = urllib.parse.urlsplit(proxy if "://" in proxy else f"{orig_type}://{proxy}")
-        proxy_type = (parsed_p.scheme or orig_type).lower()
-        hostport = parsed_p.netloc or parsed_p.path
-        if not hostport:
-            return None
-        if parsed_p.username is not None:
-            user = urllib.parse.unquote(parsed_p.username)
-            pw = urllib.parse.unquote(parsed_p.password or "")
-            creds = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
-            req.add_header("Proxy-authorization", f"Basic {creds}")
-        if "@" in hostport:
-            hostport = hostport.rsplit("@", 1)[1]
-        req.set_proxy(urllib.parse.unquote(hostport), proxy_type)
-        if orig_type == proxy_type or orig_type == "https":
-            return None
-        return self.parent.open(req, timeout=req.timeout)
-
-
 _OriginKey = tuple[str, str, int, str]
 _MAX_REDIRECTS = 5
 _SLEEP_WALL_DRIFT_SEC: float = 15.0

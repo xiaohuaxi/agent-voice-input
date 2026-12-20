@@ -382,7 +382,7 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
                 )
             self.assertEqual(resp.status, 200)
 
-            # Real proxied request through _NoDnsProxyHandler (never calls blocking proxy_bypass / gethostbyname)
+            # Real proxied request through keep-alive proxy route (never calls blocking proxy_bypass / gethostbyname)
             proxied_paths.clear()
             with (
                 mock.patch.dict(os.environ, {"no_proxy": "", "NO_PROXY": ""}, clear=False),
