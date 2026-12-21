@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.10] - 2026-12-21
+
+### Added
+- **Unified cross-platform terminal and desktop focus-drift guards with full matrix verification**:
+  - Unified terminal title drift detection across macOS, Linux X11, and Windows/WSL2 via shared `is_terminal_title_drifted()` and `normalize_terminal_title_for_drift()` in `platform_common.py`, with native Swift parity in `mac_shim/WindowProbe.swift` / `BridgeMain.swift` (off-main `windowQueryQueue` `expect_session_token` / `expect_title` verification on `paste_cmd_v`) and Windows PowerShell parity in `win_shim.ps1`.
+  - Extended Windows/WSL2 mutually exclusive terminal guards (`expect_session_token`, `expect_shell_title`, `expect_title`) to dedicated multi-tab SSH clients alongside exact `expect_desktop_title` guards for verified non-terminal desktop AI windows, and added Claude Desktop cloud `/chat/<id>` and canonical local Code/Cowork route drift checks in `platform_macos.py`.
+  - Added `tests/test_delivery_focus_drift_matrix.py` (registered in `scripts/run_windows_ci_tests.py`, expanding the native Windows CI matrix to 44 modules), macOS `mac_shim --self-check` `paste_guard_checks`, Linux X11 same-XID tab-switch E2E coverage, and Windows PowerShell title-guard tests.
+
+### Changed
+- **Codebase hygiene and project guideline updates**:
+  - Removed unused `_SameOriginDeadlineRedirectHandler` dead code from `http_transport.py`.
+  - Codified CLI agent extension, read-only SQLite storage, core zero-dependency, and documentation boundaries in `AGENTS.md`, and updated CI verification coverage notes in `docs/verification.md` and `ROADMAP.md`.
+
+### Fixed
+- **Fixed Win32 `Process` handle disposal and pre-delivery cancellation ordering**:
+  - Wrapped `Process.GetProcessById(pid)` in a `using` block in `win_shim/NativeBridge.cs` to avoid leaking native Win32 process handles during foreground window inspection.
+  - Reordered `deliver_fn` cancellation checks in `daemon_pipeline.py` so `cancel_token.try_commit()` runs after same-window verification rather than before, ensuring cancellations arriving during pre-delivery verification abort cleanly before paste execution.
+
 ## [0.27.9] - 2026-12-21
 
 ### Fixed
