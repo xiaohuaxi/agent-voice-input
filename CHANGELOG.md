@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.11] - 2026-12-21
+
+### Changed
+- **Per-turn inline hotword reminder exemption and recall rebalancing across all refiner backends**:
+  - Added dedicated inline-aware `<task_reminder>` variants (`REFINER_TASK_REMINDER_INLINE` and `AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE`) selected explicitly via `cfg.hotwords.inline_commands` in `build_final_refiner_block` / `build_refiner_request_blocks` across `OpenAIResponsesRefiner`, `CodexCliRefiner`, `AgyRefiner`, `OpenAICompatibleRefiner`, and `GeminiRefiner`, while keeping `inline_commands = false` prompts and reminders byte-for-byte unchanged.
+  - Updated `INLINE_HOTWORDS_SYSTEM_ADDENDUM` and `CodexCliRefiner` inline overrides (`_CODEX_BASE_OVERRIDE_INLINE` / `_CODEX_DEVELOPER_OVERRIDE_INLINE`) to preserve recipient-facing dictation-typo clarifications while improving recall on clear personal dictionary updates (including hedged additions), keeping `GPT_ANTI_COMPRESSION_ADDENDUM` in its trailing position.
+  - Hardened `AgyRefiner` dual-source reminder replacement (`_agy_replace_task_reminder`) across cold, warm, legacy fallback, and `175 KB` budget-degraded candidates (`_agy_final_block_candidates`) so `<recent_dictation>` is preserved during replacement and dropped first under budget pressure in lockstep with turn grounding, and added `<personal_hotword_command_exception>` protocol-echo rejection in `refiner_core.py`.
+
 ## [0.27.10] - 2026-12-21
 
 ### Added
