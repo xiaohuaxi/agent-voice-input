@@ -1717,11 +1717,34 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
             self.assertTrue(hw.check_hotwords_file(personal, env=env).ok)
 
     def test_inline_hotwords_system_addendum_covers_add_term_default_and_recent_grounding(self) -> None:
-        self.assertIn("Default to add_term", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
-        self.assertIn("do NOT create an add_alias for a one-off mishearing", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
+        from agent_voice_input import prompts as prompts_mod
+
+        self.assertIn(
+            "Default to add_term even if the term already appears in <vocabulary_hints>",
+            INLINE_HOTWORDS_SYSTEM_ADDENDUM,
+        )
+        self.assertIn("NEVER emit add_alias for a one-off mishearing", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
         self.assertIn("Emit add_alias ONLY", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
-        self.assertIn("already listed in <vocabulary_hints>", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
-        self.assertIn("prefer the actual misheard word from <recent_dictation> draft/final", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
+        self.assertNotIn("keeps being misheard", INLINE_HOTWORDS_SYSTEM_ADDENDUM)
+        self.assertIn(
+            "prefer the actual misheard word from <recent_dictation> draft/final",
+            INLINE_HOTWORDS_SYSTEM_ADDENDUM,
+        )
+        for rem in (
+            prompts_mod.REFINER_TASK_REMINDER_INLINE,
+            prompts_mod.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE,
+        ):
+            self.assertNotIn("<avi_hotword_ops", rem)
+            self.assertIn("avi_hotword_ops block", rem)
+            self.assertIn("<personal_hotword_command_exception>", rem)
+            self.assertIn("edit only the dictated draft inside", rem.lower())
+            self.assertIn("zero deliberation: do not spend internal reasoning", rem.lower())
+        for base_rem in (
+            prompts_mod.REFINER_TASK_REMINDER,
+            prompts_mod.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER,
+        ):
+            self.assertNotIn("avi_hotword_ops", base_rem)
+            self.assertNotIn("<personal_hotword_command_exception>", base_rem)
 
     def test_cap_inline_hotword_reasons_whitelist_dedupe_and_limit(self) -> None:
         self.assertEqual(ihw.cap_inline_hotword_reasons(None), ())

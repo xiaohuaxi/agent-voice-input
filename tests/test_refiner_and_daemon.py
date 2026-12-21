@@ -5642,7 +5642,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 daemon.close()
 
     def test_custom_multiline_refiner_prompt_across_codex_gemini_and_openai_compat(self) -> None:
-        from agent_voice_input.prompts import REFINER_SYSTEM_PROMPT, REFINER_TASK_REMINDER
+        from agent_voice_input.prompts import REFINER_SYSTEM_PROMPT, REFINER_TASK_REMINDER_INLINE
         from agent_voice_input.refiner_core import resolve_refiner_prompt
 
         from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE, EXTRA_INSTRUCTIONS_HEADER
@@ -5738,7 +5738,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertIn("no tools available", p_b0["instructions"].lower())
             self.assertIn("- Updated instruction v2", p_b2["instructions"])
             self.assertTrue(p_b2["instructions"].startswith(REFINER_SYSTEM_PROMPT))
-            self.assertIn(REFINER_TASK_REMINDER, p_b0["input"][-1]["content"][0]["text"])
+            self.assertIn(REFINER_TASK_REMINDER_INLINE, p_b0["input"][-1]["content"][0]["text"])
 
             # 2. OpenAICompatibleRefiner & GeminiRefiner receive built-in prompt + extra_instructions + reminder
             oai_seen: list[HttpRequest] = []
@@ -5765,7 +5765,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertEqual(oai_ref.refine("测试问题？").text, "oai ok")
             oai_payload = json.loads(oai_seen[0].body.decode("utf-8"))
             self.assertEqual(oai_payload["messages"][0], {"role": "system", "content": expected_prompt})
-            self.assertIn(REFINER_TASK_REMINDER, oai_payload["messages"][1]["content"])
+            self.assertIn(REFINER_TASK_REMINDER_INLINE, oai_payload["messages"][1]["content"])
 
             gem_seen: list[HttpRequest] = []
             cfg_gem = Config(refiner=RefinerConfig(provider="gemini", extra_instructions=extra_items))
@@ -5786,7 +5786,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertEqual(gem_ref.refine("测试 Gemini 问题？").text, "gem ok")
             gem_payload = json.loads(gem_seen[0].body.decode("utf-8"))
             self.assertEqual(gem_payload["systemInstruction"], {"parts": [{"text": expected_prompt}]})
-            self.assertIn(REFINER_TASK_REMINDER, gem_payload["contents"][0]["parts"][0]["text"])
+            self.assertIn(REFINER_TASK_REMINDER_INLINE, gem_payload["contents"][0]["parts"][0]["text"])
 
     def test_stateless_responses_cookies_idle_reconnect_api_routing_and_codex_30m_refresh(self) -> None:
         # 1. Config effective_api(), official openai default responses vs custom base_url chat-completions,

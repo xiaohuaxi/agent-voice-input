@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -62,7 +63,10 @@ from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # 
 from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner  # noqa: E402
 from agent_voice_input.refiner_agy import (  # noqa: E402
     AgyRefiner,
+    _AGY_AGENT_MD_CONTENT,
     _AGY_MAX_PROMPT_BYTES,
+    _AGY_PROMPT_PREFIX,
+    _agy_final_block_candidates,
     _agy_fit_full_prompt,
     _agy_replace_task_reminder,
 )
@@ -75,13 +79,17 @@ from agent_voice_input.refiner_codex_cli import (  # noqa: E402
 )
 from agent_voice_input.refiner_core import (  # noqa: E402
     RefinerResult,
+    _is_protocol_block_echo,
     build_final_refiner_block,
+    build_refiner_request_blocks,
     format_personal_dictation_chunk,
     resolve_refiner_prompt,
 )
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.session_model import SessionMatch, SessionSnapshot  # noqa: E402
+from tests.test_agy_refiner import _make_fake_agy, _read_jsonl  # noqa: E402
+from tests.test_windows_m3_local_cli_refiners import _python_child_base_env  # noqa: E402
 
 
 def _make_voiced_wav(duration_sec: float = 0.6, freq: float = 440.0, amp: float = 0.25) -> bytes:
@@ -232,8 +240,31 @@ class TestPromptAndChannelInjection(unittest.TestCase):
         self.assertEqual(prompts.append_inline_hotwords_addendum(base, enabled=False), base)
         with_add = prompts.append_inline_hotwords_addendum(base, enabled=True)
         self.assertEqual(with_add, f"{base}{prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM}")
-        # Idempotent if already present
+        # Idempotent if full addendum block is already present (with or without leading blank lines)
         self.assertEqual(prompts.append_inline_hotwords_addendum(with_add, enabled=True), with_add)
+        stripped_block = f"{base}\n{prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM.strip()}"
+        self.assertEqual(prompts.append_inline_hotwords_addendum(stripped_block, enabled=True), stripped_block)
+
+        # Mere mention of the protocol tag name in base prompt or user extra_instructions MUST NOT skip the full block
+        mention_base = f"{base}\nRespect the rules in <personal_hotword_command_exception>."
+        self.assertEqual(
+            prompts.append_inline_hotwords_addendum(mention_base, enabled=True),
+            f"{mention_base}{prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM}",
+        )
+        extra_mention = ("Respect the rules in <personal_hotword_command_exception>",)
+        cfg_extra_on = Config(
+            refiner=RefinerConfig(extra_instructions=extra_mention),
+            hotwords=HotwordsConfig(inline_commands=True),
+        )
+        cfg_extra_off = Config(
+            refiner=RefinerConfig(extra_instructions=extra_mention),
+            hotwords=HotwordsConfig(inline_commands=False),
+        )
+        for mode in ("agent", "general"):
+            p_extra_off = resolve_refiner_prompt(cfg_extra_off, mode=mode)
+            p_extra_on = resolve_refiner_prompt(cfg_extra_on, mode=mode)
+            self.assertNotEqual(p_extra_on, p_extra_off)
+            self.assertEqual(p_extra_on, f"{p_extra_off}{prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM}")
 
         cfg_on = Config(hotwords=HotwordsConfig(inline_commands=True))
         cfg_off = Config(hotwords=HotwordsConfig(inline_commands=False))
@@ -785,7 +816,9 @@ class TestPromptAndChannelInjection(unittest.TestCase):
             sys_p = resolve_refiner_prompt(cfg, mode="general", has_personal_history=True)
             recent_suffix, _ = build_inline_hotwords_turn_suffix(recent_utterances=recent)
             draft_1 = "把刚才那个词加进词库"
-            fin_1 = build_final_refiner_block(draft_1, inline_hotwords_suffix=recent_suffix)
+            fin_1 = build_final_refiner_block(
+                draft_1, inline_hotwords_suffix=recent_suffix, inline_commands=True
+            )
             # Size static personal_dictation_log so full prompt with recent > 175KB, without recent <= 175KB
             sample_wrapped = format_personal_dictation_chunk("X")
             wrap_overhead = len(sample_wrapped.encode("utf-8")) - 1
@@ -867,6 +900,510 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                     self.assertEqual(st_cut.conversation_id if st_cut else "", "")
             finally:
                 ref.close()
+
+    def test_r3_anti_last_five_channel_inline_vs_disabled_parity_echo_and_anti_comp_order(self) -> None:
+        # 1. Fixed SHA-256 baseline locks, angle-bracket prohibition on inline reminders, & echo guard
+        def _sha256(s: str) -> str:
+            return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+        self.assertEqual(
+            _sha256(_AGY_AGENT_MD_CONTENT),
+            "0b7bf18b869cf11363a5f20d8ef4134c0055030eb77ab56fdc3436e1cf6aabf9",
+        )
+        self.assertEqual(
+            _sha256(prompts.REFINER_SYSTEM_PROMPT),
+            "b2ba0ebfbe9e955825307daea13803c8309a6ecc75c8159a097cf56b6039f9d8",
+        )
+        self.assertEqual(
+            _sha256(prompts.REFINER_GENERAL_SYSTEM_PROMPT),
+            "a7d14f172d88d1a4c775abe8853012d9feebea75b7daeb0f048aeb08b85039df",
+        )
+        self.assertEqual(
+            _sha256(prompts.REFINER_TASK_REMINDER),
+            "ac0404b993444d8ffc275e615bf275d38be32675b193d8d1d72d6675e30e84a9",
+        )
+        self.assertEqual(
+            _sha256(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER),
+            "40221681d220a739add0f728ef265f1a95a506f6a4e3b1d0b14303560920f6aa",
+        )
+        self.assertEqual(
+            _sha256(_CODEX_BASE_OVERRIDE),
+            "496104eb2cbde68a710c95dbf71309879c0fabc39d92b56665cf6496d4dadc94",
+        )
+        self.assertEqual(
+            _sha256(_CODEX_DEVELOPER_OVERRIDE),
+            "9743e207b639c35e38d746e2a4f3111f4007495c44cfe18d13c9fa8fb43a6903",
+        )
+        for rem in (
+            prompts.REFINER_TASK_REMINDER_INLINE,
+            prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE,
+        ):
+            self.assertNotIn("<avi_hotword_ops", rem)
+            self.assertIn("avi_hotword_ops block", rem)
+            self.assertTrue(_is_protocol_block_echo(rem, "普通口述"))
+        self.assertNotIn("avi_hotword_ops", _AGY_AGENT_MD_CONTENT)
+        self.assertNotIn("<personal_hotword_command_exception>", _AGY_AGENT_MD_CONTENT)
+
+        self.assertTrue(
+            _is_protocol_block_echo(
+                "回显 <personal_hotword_command_exception> 片段",
+                "普通口述",
+                check_inline_ops=True,
+            )
+        )
+        self.assertTrue(
+            _is_protocol_block_echo(
+                "闭合 </personal_hotword_command_exception> 片段",
+                "普通口述",
+                check_inline_ops=False,
+            )
+        )
+        self.assertFalse(
+            _is_protocol_block_echo(
+                "说明 <personal_hotword_command_exception> 的用途",
+                "说明 <personal_hotword_command_exception> 的用途",
+                check_inline_ops=True,
+            )
+        )
+
+        # 2. Explicit inline_commands flag drives reminder selection (NEVER inferred from inline_hotwords_suffix)
+        recent_suffix = '\n<recent_dictation read_only="true">\n#1 draft: 旧草稿\n</recent_dictation>'
+        cfg_any = Config(hotwords=HotwordsConfig(inline_commands=True))
+        for mode in ("agent", "general"):
+            _, fin_on_no_suffix = build_refiner_request_blocks(
+                cfg_any, "测试草稿", mode=mode, inline_hotwords_suffix="", inline_commands=True
+            )
+            _, fin_off_with_suffix = build_refiner_request_blocks(
+                cfg_any,
+                "测试草稿",
+                mode=mode,
+                inline_hotwords_suffix=recent_suffix,
+                inline_commands=False,
+            )
+            self.assertTrue(fin_on_no_suffix.endswith(prompts.REFINER_TASK_REMINDER_INLINE))
+            self.assertNotIn(prompts.REFINER_TASK_REMINDER, fin_on_no_suffix)
+            self.assertIn(prompts.REFINER_TASK_REMINDER, fin_off_with_suffix)
+            self.assertNotIn(prompts.REFINER_TASK_REMINDER_INLINE, fin_off_with_suffix)
+
+        # 3. AGY dual-source _agy_replace_task_reminder & _agy_final_block_candidates degradation preservation
+        fin_inline_bare = build_final_refiner_block(
+            "a" * 420,
+            git_context="M src/app.py",
+            recalled_vocabulary="Tailwind, Nuxt UI",
+            inline_commands=True,
+        )
+        fin_inline_recent = build_final_refiner_block(
+            "a" * 420,
+            git_context="M src/app.py",
+            recalled_vocabulary="Tailwind, Nuxt UI",
+            inline_hotwords_suffix=recent_suffix,
+            inline_commands=True,
+        )
+        self.assertEqual(
+            _agy_replace_task_reminder(fin_inline_bare, prompts.REFINER_TASK_REMINDER_INLINE),
+            fin_inline_bare,
+        )
+        self.assertEqual(
+            _agy_replace_task_reminder(fin_inline_recent, prompts.REFINER_TASK_REMINDER_INLINE),
+            fin_inline_recent,
+        )
+        upgraded_bare = _agy_replace_task_reminder(
+            fin_inline_bare, prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE
+        )
+        self.assertTrue(upgraded_bare.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE))
+        self.assertNotIn(prompts.REFINER_TASK_REMINDER_INLINE, upgraded_bare)
+        upgraded_recent = _agy_replace_task_reminder(
+            fin_inline_recent, prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE
+        )
+        self.assertIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE, upgraded_recent)
+        self.assertTrue(upgraded_recent.endswith(recent_suffix))
+        downgraded_bare = _agy_replace_task_reminder(fin_inline_bare, prompts.REFINER_TASK_REMINDER)
+        self.assertTrue(downgraded_bare.endswith(prompts.REFINER_TASK_REMINDER))
+        for target_rem in (
+            prompts.REFINER_TASK_REMINDER_INLINE,
+            prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE,
+        ):
+            cands = _agy_final_block_candidates(
+                fin_inline_recent,
+                "a" * 420,
+                recalled_vocabulary="Tailwind, Nuxt UI",
+                task_reminder=target_rem,
+                inline_hotwords_suffix=recent_suffix,
+            )
+            self.assertEqual(len(cands), 4)
+            self.assertIn(target_rem, cands[0])
+            self.assertTrue(cands[0].endswith(recent_suffix))
+            for deg_cand in cands[1:]:
+                self.assertTrue(deg_cand.endswith(target_rem))
+                self.assertNotIn(prompts.REFINER_TASK_REMINDER, deg_cand)
+
+        # 4. All 5 Stage 2 channels: inline_commands=False exact static-baseline parity vs inline_commands=True
+        #    + GPT_ANTI_COMPRESSION_ADDENDUM stays AFTER INLINE_HOTWORDS_SYSTEM_ADDENDUM on GPT channels.
+        expected_sys_agent_off = f"{prompts.REFINER_SYSTEM_PROMPT.strip()}{prompts.CODEX_NO_TOOLS_NOTE}"
+        expected_sys_agent_on = f"{expected_sys_agent_off}{prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM}"
+        expected_sys_general_off = (
+            f"{prompts.REFINER_GENERAL_SYSTEM_PROMPT.strip()}{prompts.CODEX_NO_TOOLS_NOTE}"
+        )
+        expected_sys_general_on = f"{expected_sys_general_off}{prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM}"
+        expected_final_off = (
+            f"<asr_draft_to_clean>\n普通测试句\n</asr_draft_to_clean>\n{prompts.REFINER_TASK_REMINDER}"
+        )
+        expected_final_on = (
+            f"<asr_draft_to_clean>\n普通测试句\n</asr_draft_to_clean>\n{prompts.REFINER_TASK_REMINDER_INLINE}"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            env = _env_for_home(td_path)
+            long_draft = "长独白测试内容" * 60  # 420 chars (triggers AGY Gate B)
+
+            # 4a. OpenAIResponsesRefiner
+            resp_bodies: list[dict[str, Any]] = []
+            for inline_flag in (False, True):
+                cfg_r = Config(
+                    refiner=RefinerConfig(provider="openai", api="responses"),
+                    hotwords=HotwordsConfig(inline_commands=inline_flag),
+                )
+                r = OpenAIResponsesRefiner(
+                    cfg_r,
+                    env=env,
+                    transport=lambda req: (
+                        resp_bodies.append(json.loads(req.body.decode("utf-8"))) or _sse_resp("精修结果")
+                    ),
+                )
+                try:
+                    self.assertEqual(r.refine("普通测试句", mode="agent").text, "精修结果")
+                finally:
+                    r.close()
+            resp_off, resp_on = resp_bodies
+            self.assertEqual(
+                resp_off["instructions"],
+                f"{expected_sys_agent_off}{prompts.GPT_ANTI_COMPRESSION_ADDENDUM}",
+            )
+            self.assertEqual(resp_off["input"][-1]["content"][0]["text"], expected_final_off)
+            self.assertEqual(
+                resp_on["instructions"],
+                f"{expected_sys_agent_on}{prompts.GPT_ANTI_COMPRESSION_ADDENDUM}",
+            )
+            self.assertEqual(resp_on["input"][-1]["content"][0]["text"], expected_final_on)
+            self.assertLess(
+                resp_on["instructions"].index("<personal_hotword_command_exception>"),
+                resp_on["instructions"].index("Long-monologue fidelity"),
+            )
+
+            # 4b. OpenAICompatibleRefiner (Chat Completions / OpenRouter / DeepSeek / etc.)
+            chat_bodies: list[dict[str, Any]] = []
+            for inline_flag in (False, True):
+                cfg_c = Config(
+                    refiner=RefinerConfig(
+                        provider="openai-compatible", base_url="http://127.0.0.1:8080/v1", model="local"
+                    ),
+                    hotwords=HotwordsConfig(inline_commands=inline_flag),
+                )
+                r_c = OpenAICompatibleRefiner(
+                    cfg_c,
+                    env={},
+                    transport=lambda req: (
+                        chat_bodies.append(json.loads(req.body.decode("utf-8")))
+                        or _json_resp({"choices": [{"message": {"content": "精修结果"}}]})
+                    ),
+                )
+                try:
+                    self.assertEqual(r_c.refine("普通测试句", mode="agent").text, "精修结果")
+                finally:
+                    r_c.close()
+            chat_off, chat_on = chat_bodies
+            self.assertEqual(chat_off["messages"][0]["content"], expected_sys_agent_off)
+            self.assertEqual(chat_off["messages"][1]["content"], expected_final_off)
+            self.assertEqual(chat_on["messages"][0]["content"], expected_sys_agent_on)
+            self.assertEqual(chat_on["messages"][1]["content"], expected_final_on)
+
+            # 4c. GeminiRefiner
+            gem_bodies: list[dict[str, Any]] = []
+            for inline_flag in (False, True):
+                cfg_g = Config(
+                    refiner=RefinerConfig(provider="gemini"),
+                    hotwords=HotwordsConfig(inline_commands=inline_flag),
+                )
+                r_g = GeminiRefiner(
+                    cfg_g,
+                    resolve_credentials(cfg_g, env),
+                    env=env,
+                    transport=lambda req: (
+                        gem_bodies.append(json.loads(req.body.decode("utf-8")))
+                        or _json_resp({"candidates": [{"content": {"parts": [{"text": "精修结果"}]}}]})
+                    ),
+                )
+                try:
+                    self.assertEqual(r_g.refine("普通测试句", mode="agent").text, "精修结果")
+                finally:
+                    r_g.close()
+            gem_off, gem_on = gem_bodies
+            self.assertEqual(gem_off["systemInstruction"]["parts"][0]["text"], expected_sys_agent_off)
+            self.assertEqual(gem_off["contents"][0]["parts"][-1]["text"], expected_final_off)
+            self.assertEqual(gem_on["systemInstruction"]["parts"][0]["text"], expected_sys_agent_on)
+            self.assertEqual(gem_on["contents"][0]["parts"][-1]["text"], expected_final_on)
+
+            # 4d. CodexCliRefiner
+            codex_calls: list[dict[str, Any]] = []
+
+            def _cap_codex(
+                self_ref: CodexCliRefiner, **kw: Any
+            ) -> tuple[str, str, int, str, str, tuple[int | None, int | None, int | None, int | None], int | None, int, str]:
+                _ = self_ref
+                built = kw["turn_text_builder"](1, "gpt-6.1-terra", "low")
+                rec = dict(kw)
+                rec["turn_text"] = built[2]
+                codex_calls.append(rec)
+                return ("精修结果", "thr-r3", 1, "gpt-6.1-terra", "low", (100, 0, 10, 0), 100, 1, "plus")
+
+            for inline_flag in (False, True):
+                cfg_x = Config(
+                    refiner=RefinerConfig(provider="codex-cli"),
+                    hotwords=HotwordsConfig(inline_commands=inline_flag),
+                )
+                r_x = CodexCliRefiner(cfg_x, env=env, runtime_dir=td_path / f"rt_codex_{inline_flag}")
+                try:
+                    with (
+                        patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=("fake-codex", "")),
+                        patch.object(CodexCliRefiner, "_run_app_server_session", new=_cap_codex),
+                    ):
+                        self.assertEqual(r_x.refine("普通测试句", mode="agent").text, "精修结果")
+                finally:
+                    r_x.close()
+            cx_off, cx_on = codex_calls
+            self.assertEqual(cx_off["developer_instructions"], _CODEX_DEVELOPER_OVERRIDE)
+            self.assertEqual(
+                cx_off["base_instructions"],
+                f"{expected_sys_agent_off}{prompts.GPT_ANTI_COMPRESSION_ADDENDUM}{_CODEX_BASE_OVERRIDE}",
+            )
+            self.assertEqual(cx_off["turn_text"], expected_final_off)
+            self.assertEqual(cx_on["developer_instructions"], _CODEX_DEVELOPER_OVERRIDE_INLINE)
+            self.assertEqual(
+                cx_on["base_instructions"],
+                f"{expected_sys_agent_on}{prompts.GPT_ANTI_COMPRESSION_ADDENDUM}{_CODEX_BASE_OVERRIDE_INLINE}",
+            )
+            self.assertIn(
+                "requests a personal dictionary update under the criteria in <personal_hotword_command_exception>",
+                _CODEX_BASE_OVERRIDE_INLINE,
+            )
+            self.assertIn(
+                "requests a personal dictionary update under the criteria in <personal_hotword_command_exception>",
+                _CODEX_DEVELOPER_OVERRIDE_INLINE,
+            )
+            self.assertEqual(cx_on["turn_text"], expected_final_on)
+            self.assertLess(
+                cx_on["base_instructions"].index("<personal_hotword_command_exception>"),
+                cx_on["base_instructions"].index("Long-monologue fidelity"),
+            )
+            self.assertLess(
+                cx_on["base_instructions"].index("Long-monologue fidelity"),
+                cx_on["base_instructions"].index("CRITICAL OVERRIDE"),
+            )
+
+            # 4e. AgyRefiner real mock ACP lifecycle across native (systemPrompt.append=True) &
+            #     legacy fallback (systemPrompt.append=False) x inline_commands=(False, True)
+            for sys_append_cap in (True, False):
+                for inline_flag in (False, True):
+                    case_dir = td_path / f"agy_acp_cap{int(sys_append_cap)}_inline{int(inline_flag)}"
+                    case_dir.mkdir()
+                    rt_agy = case_dir / "runtime"
+                    fake_agy = _make_fake_agy(case_dir)
+                    log_file = case_dir / "agy.jsonl"
+                    state_file = case_dir / "agy_state.json"
+                    agy_env = _python_child_base_env(
+                        {
+                            "HOME": str(case_dir),
+                            "USERPROFILE": str(case_dir),
+                            "AGY_BIN": str(fake_agy),
+                            "AGY_TEST_LOG": str(log_file),
+                            "AGY_TEST_STATE": str(state_file),
+                            "AGY_TEST_SCENARIO": "normal",
+                        }
+                    )
+                    if sys_append_cap:
+                        agy_env["AGY_TEST_SYS_PROMPT_APPEND"] = "1"
+                    argv_stub = [sys.executable, "-I", "-X", "utf8", str(fake_agy)]
+                    cfg_a = Config(
+                        refiner=RefinerConfig(provider="agy", include_git_status=False),
+                        hotwords=HotwordsConfig(inline_commands=inline_flag),
+                    )
+                    with (
+                        patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                        patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=(str(fake_agy), None)),
+                    ):
+                        r_a = AgyRefiner(cfg_a, env=agy_env, runtime_dir=rt_agy)
+                        try:
+                            # Turn 1: cold short agent
+                            self.assertEqual(r_a.refine("短句", session_key="s-agy", mode="agent").used_fallback, "")
+                            # Turn 2: warm long agent (Gate B only when sys_append_cap=True)
+                            self.assertEqual(r_a.refine(long_draft, session_key="s-agy", mode="agent").used_fallback, "")
+                            # Turn 3: cold long agent (Gate B cold_task_reminder inside _run_acp_session)
+                            self.assertEqual(
+                                r_a.refine(long_draft, session_key="s-agy-cold", mode="agent").used_fallback, ""
+                            )
+                            # Turn 4: stateless general long (never Gate B)
+                            self.assertEqual(r_a.refine(long_draft, mode="general").used_fallback, "")
+                        finally:
+                            r_a.close()
+
+                    rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    new_calls = [e["params"] for e in rpcs if e["method"] == "session/new"]
+                    prompt_calls = [
+                        e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"
+                    ]
+                    self.assertEqual(len(new_calls), 3)
+                    self.assertEqual(len(prompt_calls), 4)
+
+                    exp_agent_sys = expected_sys_agent_on if inline_flag else expected_sys_agent_off
+                    exp_gen_sys = expected_sys_general_on if inline_flag else expected_sys_general_off
+                    exp_std_rem = (
+                        prompts.REFINER_TASK_REMINDER_INLINE if inline_flag else prompts.REFINER_TASK_REMINDER
+                    )
+                    exp_fid_rem = (
+                        prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE
+                        if inline_flag
+                        else prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER
+                    )
+                    exp_short_blk = f"<asr_draft_to_clean>\n短句\n</asr_draft_to_clean>\n{exp_std_rem}"
+                    exp_long_std_blk = f"<asr_draft_to_clean>\n{long_draft}\n</asr_draft_to_clean>\n{exp_std_rem}"
+                    exp_long_fid_blk = f"<asr_draft_to_clean>\n{long_draft}\n</asr_draft_to_clean>\n{exp_fid_rem}"
+
+                    p_cold_s, p_warm_l, p_cold_l, p_gen_l = prompt_calls
+                    if sys_append_cap:
+                        self.assertEqual(
+                            new_calls[0]["_meta"]["antigravity"]["systemPrompt"]["append"], exp_agent_sys
+                        )
+                        self.assertEqual(
+                            new_calls[1]["_meta"]["antigravity"]["systemPrompt"]["append"], exp_agent_sys
+                        )
+                        self.assertEqual(
+                            new_calls[2]["_meta"]["antigravity"]["systemPrompt"]["append"], exp_gen_sys
+                        )
+                        self.assertEqual(p_cold_s, f"{_AGY_PROMPT_PREFIX}{exp_short_blk}")
+                        self.assertEqual(p_warm_l, f"{_AGY_PROMPT_PREFIX}{exp_long_fid_blk}")
+                        self.assertEqual(p_cold_l, f"{_AGY_PROMPT_PREFIX}{exp_long_fid_blk}")
+                        self.assertEqual(p_gen_l, f"{_AGY_PROMPT_PREFIX}{exp_long_std_blk}")
+                    else:
+                        for nc in new_calls:
+                            self.assertNotIn("_meta", nc)
+                        self.assertEqual(p_cold_s, f"{_AGY_PROMPT_PREFIX}{exp_agent_sys}\n\n{exp_short_blk}")
+                        self.assertEqual(p_warm_l, f"{_AGY_PROMPT_PREFIX}{exp_long_std_blk}")
+                        self.assertEqual(p_cold_l, f"{_AGY_PROMPT_PREFIX}{exp_agent_sys}\n\n{exp_long_std_blk}")
+                        self.assertEqual(p_gen_l, f"{_AGY_PROMPT_PREFIX}{exp_gen_sys}\n\n{exp_long_std_blk}")
+
+    def test_raw_inline_protocol_anchor_echo_intercepted_before_parse_and_clean(self) -> None:
+        # M1 regression 1: <personal_hotword_command_exception> inside <vocabulary_hints> accompanied by
+        # valid <avi_hotword_ops> MUST be intercepted on raw out_txt with zero ops retained (even when
+        # _clean_model_out would otherwise strip <vocabulary_hints>).
+        with tempfile.TemporaryDirectory() as td:
+            env = _env_for_home(Path(td))
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=2),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            mixed_vocab_echo = (
+                '正文\n<vocabulary_hints read_only="true"><personal_hotword_command_exception></vocabulary_hints>\n'
+                + _ops_tag({"op": "add_term", "term": "KestrelDB"})
+            )
+            truncated_addendum_echo = prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM.split("</avi_hotword_ops>")[0]
+            uppercase_close_echo = "正文 </PERSONAL_HOTWORD_COMMAND_EXCEPTION>"
+            literal_draft = "请保留 <personal_hotword_command_exception> 示例"
+            responses = [
+                mixed_vocab_echo,
+                truncated_addendum_echo,
+                uppercase_close_echo,
+                literal_draft,
+            ]
+            req_count = {"n": 0}
+
+            def _tx(_req: HttpRequest) -> HttpResponse:
+                out = responses[req_count["n"]]
+                req_count["n"] += 1
+                return _sse_resp(out)
+
+            ref = OpenAIResponsesRefiner(cfg, env=env, transport=_tx)
+            try:
+                r_vocab = ref.refine("正常口述", mode="agent", vocabulary_hints="KestrelDB")
+                self.assertEqual(r_vocab.used_fallback, "asr_draft")
+                self.assertEqual(r_vocab.text, "正常口述")
+                self.assertFalse(r_vocab.draft_backfilled)
+                self.assertIsNone(r_vocab.inline_hotwords)
+                self.assertEqual(r_vocab.retries, 0)
+                self.assertEqual(req_count["n"], 1)
+
+                r_trunc = ref.refine("正常口述", mode="agent", vocabulary_hints="KestrelDB")
+                self.assertEqual(r_trunc.used_fallback, "asr_draft")
+                self.assertEqual(r_trunc.text, "正常口述")
+                self.assertFalse(r_trunc.draft_backfilled)
+                self.assertIsNone(r_trunc.inline_hotwords)
+                self.assertEqual(r_trunc.retries, 0)
+                self.assertEqual(req_count["n"], 2)
+
+                r_upper = ref.refine("正常口述", mode="agent")
+                self.assertEqual(r_upper.used_fallback, "asr_draft")
+                self.assertEqual(r_upper.text, "正常口述")
+                self.assertFalse(r_upper.draft_backfilled)
+                self.assertIsNone(r_upper.inline_hotwords)
+                self.assertEqual(req_count["n"], 3)
+
+                # Literal exemption: draft itself mentions the anchor -> allowed through normally
+                r_lit = ref.refine(literal_draft, mode="agent")
+                self.assertEqual(r_lit.used_fallback, "")
+                self.assertEqual(r_lit.text, literal_draft)
+                self.assertFalse(r_lit.draft_backfilled)
+                self.assertIsNone(r_lit.inline_hotwords)
+                self.assertEqual(req_count["n"], 4)
+            finally:
+                ref.close()
+
+        # M1 regression 2 (stateful AgyRefiner): truncated INLINE_HOTWORDS_SYSTEM_ADDENDUM echo
+        # MUST fail closed (used_fallback="asr_draft", draft_backfilled=False) and NEVER commit
+        # the polluted CID for reuse on the next turn.
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            env = _env_for_home(Path(td))
+            truncated_addendum = prompts.INLINE_HOTWORDS_SYSTEM_ADDENDUM.split("</avi_hotword_ops>")[0]
+            agy_outputs = [truncated_addendum, "下一轮干净输出"]
+            acp_calls: list[dict[str, Any]] = []
+
+            def _fake_acp(
+                self_ref: AgyRefiner, **kw: Any
+            ) -> tuple[str, str, str, tuple[int | None, int | None, int | None, int | None], int]:
+                _ = self_ref
+                acp_calls.append(dict(kw))
+                if kw.get("sys_prompt_appended_out") is not None:
+                    kw["sys_prompt_appended_out"][0] = True
+                idx = len(acp_calls) - 1
+                return agy_outputs[idx], f"cid-trunc-{idx + 1}", "gemini-helium", (100, 0, 10, 0), 0
+
+            cfg_agy = Config(
+                refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            ref_agy = AgyRefiner(cfg_agy, env=env, runtime_dir=rt)
+            try:
+                with (
+                    patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=("fake-agy", "")),
+                    patch.object(AgyRefiner, "_run_acp_session", new=_fake_acp),
+                ):
+                    r1 = ref_agy.refine("第一轮口述", session_key="agy-trunc-sess", mode="agent")
+                    self.assertEqual(r1.used_fallback, "asr_draft")
+                    self.assertEqual(r1.text, "第一轮口述")
+                    self.assertFalse(r1.draft_backfilled)
+                    self.assertIsNone(r1.inline_hotwords)
+                    self.assertEqual(r1.retries, 0)
+                    st = ref_agy._threads.get(("agy-trunc-sess", "agent"))
+                    self.assertEqual(st.conversation_id if st else "", "")
+
+                    r2 = ref_agy.refine("第二轮口述", session_key="agy-trunc-sess", mode="agent")
+                    self.assertEqual(r2.used_fallback, "")
+                    self.assertEqual(r2.text, "下一轮干净输出")
+                    # Turn 2 MUST start cold (empty conversation_id), NEVER resuming polluted cid-trunc-1
+                    self.assertEqual(acp_calls[1].get("conversation_id", ""), "")
+            finally:
+                ref_agy.close()
 
 
 class TestDaemonAndCliEndToEnd(unittest.TestCase):

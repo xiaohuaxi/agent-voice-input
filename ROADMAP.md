@@ -381,6 +381,7 @@
   - **高价值卫生清理（Wave 3 · 主干已收口）**：将剩余重定向断言迁至活路径 `urllib_http_transport` / `_execute_keepalive` 后删除零生产引用死类 `http_transport._SameOriginSafeRedirectHandler`；`win_shim/NativeBridge.cs` `Process.GetProcessById(pid)` 补齐 C# 5 块级 `using` 释放；`daemon_pipeline.py` 自定义 `deliver_fn` 路径将 `cancel_token.try_commit()` 移至 `same_window_verifier` 之后、`deliver_fn` 之前并补齐事件同步取消竞态单测。
 - **既有技术债观察（条件触发 · 按需择机收口）**：
   - `session_ctx.py` 既有 Darwin/Linux 显式标题 `ps` 超时处理与 `stale_hint_fallthrough` 语义边界，留待后续大路由重构时统一梳理。
+  - `refiner_agy.py` 提交会话线程水位（`succeeded` 判定）前缺少 `and not res.draft_backfilled` 校验（对照 `CodexCliRefiner` 已有保护），遇到截断或异常回填时可能继续复用已污染热线程，待后续 `refiner_agy.py` 专项收口。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

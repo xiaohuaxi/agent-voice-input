@@ -859,8 +859,8 @@ class TestHotwordsTailRecallIntegration(unittest.TestCase):
                 big_tail = "Additional context terms (read-only): " + ", ".join(
                     f"DynamicTerm{i:03d}" for i in range(40)
                 )
-                rec_only_3 = build_final_refiner_block(draft3, recalled_vocabulary=rec3)
-                draft_only_3 = build_final_refiner_block(draft3)
+                rec_only_3 = build_final_refiner_block(draft3, recalled_vocabulary=rec3, inline_commands=True)
+                draft_only_3 = build_final_refiner_block(draft3, inline_commands=True)
                 limit_keep_rec = len(f"{_AGY_PROMPT_PREFIX}{rec_only_3}".encode("utf-8")) + 5
                 with patch("agent_voice_input.refiner_agy._AGY_MAX_PROMPT_BYTES", limit_keep_rec):
                     r3 = ref.refine(
@@ -894,7 +894,7 @@ class TestHotwordsTailRecallIntegration(unittest.TestCase):
                 sys_full = resolve_refiner_prompt(ref.cfg, mode="agent")
                 tight_cold = (
                     len(
-                        f"{_AGY_PROMPT_PREFIX}{sys_full}\n\n{build_final_refiner_block('极长测试', recalled_vocabulary='FastAPI')}".encode(
+                        f"{_AGY_PROMPT_PREFIX}{sys_full}\n\n{build_final_refiner_block('极长测试', recalled_vocabulary='FastAPI', inline_commands=True)}".encode(
                             "utf-8"
                         )
                     )

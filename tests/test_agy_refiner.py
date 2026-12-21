@@ -3070,7 +3070,11 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertEqual(r1.used_fallback, "")
                 # Choose a draft whose hot_min fits under patched limit while sys_prompt + final overflows
                 medium_draft = "d" * 2000
-                hot_min_len = len(f"{_AGY_PROMPT_PREFIX}{build_final_refiner_block(medium_draft)}".encode("utf-8"))
+                hot_min_len = len(
+                    f"{_AGY_PROMPT_PREFIX}{build_final_refiner_block(medium_draft, inline_commands=True)}".encode(
+                        "utf-8"
+                    )
+                )
                 tight_hot_only_limit = hot_min_len + 100  # much smaller than sys_prompt (~4KB+) + final
                 with patch("agent_voice_input.refiner_agy._AGY_MAX_PROMPT_BYTES", tight_hot_only_limit):
                     # Live worker already holds cid -> hot turn succeeds without building cold prompt!
@@ -3631,10 +3635,12 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertTrue(p_txt.startswith(_AGY_PROMPT_PREFIX))
                 self.assertNotIn(prompts.REFINER_SYSTEM_PROMPT, p_txt)
                 if idx in (1, 3, 4, 5):
-                    self.assertTrue(p_txt.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
+                    self.assertTrue(p_txt.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE))
+                    self.assertNotIn(prompts.REFINER_TASK_REMINDER_INLINE, p_txt)
                     self.assertNotIn(prompts.REFINER_TASK_REMINDER, p_txt)
                 else:
-                    self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
+                    self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER_INLINE))
+                    self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE, p_txt)
                     self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
 
     def test_agy_legacy_fallback_and_general_mode_system_prompt_append(self) -> None:
@@ -3708,7 +3714,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, prompt_calls[3])
             for p_txt in prompt_calls:
                 self.assertTrue(p_txt.startswith(_AGY_PROMPT_PREFIX))
-                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
+                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER_INLINE))
+                self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE, p_txt)
                 self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
             legacy_stateless_prompt = prompt_calls[2]
             legacy_gh_cold_prompt = prompt_calls[3]
@@ -3812,7 +3819,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertTrue(p_txt.startswith(_AGY_PROMPT_PREFIX))
                 self.assertNotIn(prompts.REFINER_GENERAL_SYSTEM_PROMPT, p_txt)
                 self.assertNotIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, p_txt)
-                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
+                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER_INLINE))
+                self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE, p_txt)
                 self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
 
     def test_agy_fidelity_reminder_preserved_through_warm_and_cold_budget_degradation(self) -> None:
@@ -3880,7 +3888,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertLessEqual(len(p_deg.encode("utf-8")), _AGY_MAX_PROMPT_BYTES)
                 self.assertNotIn('<workspace_git_status read_only="true">', p_deg)
                 self.assertIn('<vocabulary_hints read_only="true">', p_deg)
-                self.assertTrue(p_deg.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
+                self.assertTrue(p_deg.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE))
+                self.assertNotIn(prompts.REFINER_TASK_REMINDER_INLINE, p_deg)
                 self.assertNotIn(prompts.REFINER_TASK_REMINDER, p_deg)
             self.assertNotIn(prompts.REFINER_SYSTEM_PROMPT, p_cold_deg)
 
@@ -3964,16 +3973,16 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     if next_cap == "0":
                         self.assertNotIn("_meta", new_calls[1]["params"])
                         self.assertIn(prompts.REFINER_SYSTEM_PROMPT, p2)
-                        self.assertTrue(p2.endswith(prompts.REFINER_TASK_REMINDER))
-                        self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p2)
+                        self.assertTrue(p2.endswith(prompts.REFINER_TASK_REMINDER_INLINE))
+                        self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE, p2)
                     else:
                         sp_meta = (
                             new_calls[1]["params"].get("_meta", {}).get("antigravity", {}).get("systemPrompt", {})
                         )
                         self.assertIn(prompts.REFINER_SYSTEM_PROMPT, sp_meta.get("append", ""))
                         self.assertNotIn(prompts.REFINER_SYSTEM_PROMPT, p2)
-                        self.assertTrue(p2.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
-                        self.assertNotIn(prompts.REFINER_TASK_REMINDER, p2)
+                        self.assertTrue(p2.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE))
+                        self.assertNotIn(prompts.REFINER_TASK_REMINDER_INLINE, p2)
 
     def test_agy_general_history_system_prompt_append_capability_switch_and_extra_instructions(self) -> None:
         from agent_voice_input.config import GeneralHistoryConfig
@@ -4065,8 +4074,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                         self.assertIn("</personal_dictation_log>", p_txt)
 
                     self.assertTrue(p2.startswith(_AGY_PROMPT_PREFIX))
-                    self.assertTrue(p2.endswith(prompts.REFINER_TASK_REMINDER))
-                    self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p2)
+                    self.assertTrue(p2.endswith(prompts.REFINER_TASK_REMINDER_INLINE))
+                    self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE, p2)
                     rebuilt_p2_by_cap[(use_prewarm, next_cap)] = p2
                     if next_cap == "0":
                         self.assertNotIn("_meta", new_calls[1]["params"])
@@ -4153,8 +4162,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertIn('<personal_dictation_log read_only="true">', prompt_calls[1])
             self.assertIn(large_gh[0], prompt_calls[1])
             self.assertIn("</personal_dictation_log>", prompt_calls[1])
-            self.assertTrue(prompt_calls[1].endswith(prompts.REFINER_TASK_REMINDER))
-            self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, prompt_calls[1])
+            self.assertTrue(prompt_calls[1].endswith(prompts.REFINER_TASK_REMINDER_INLINE))
+            self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE, prompt_calls[1])
 
     def test_agy_general_history_scope_app_system_prompt_append(self) -> None:
         from agent_voice_input.config import GeneralHistoryConfig
@@ -4209,8 +4218,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 for entry in expected_entries:
                     self.assertIn(entry, p_txt)
                 self.assertIn("</personal_dictation_log>", p_txt)
-                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
-                self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
+                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER_INLINE))
+                self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE, p_txt)
 
     def test_agy_default_model_lightweight_fallback_selection_and_fail_closed(self) -> None:
         # Step 0: exact match on default path returns requested model unchanged (even if boron/lithium exist)

@@ -77,6 +77,7 @@ from .prompts import (
     REFINER_GENERAL_SYSTEM_PROMPT,
     REFINER_SYSTEM_PROMPT,
     REFINER_TASK_REMINDER,
+    REFINER_TASK_REMINDER_INLINE,
     append_extra_instructions,
     append_inline_hotwords_addendum,
     strip_vocabulary_hints_echo,
@@ -221,6 +222,22 @@ _PROTOCOL_WHOLE_BLOCK_RE = re.compile(
 )
 
 
+_INLINE_HOTWORD_PROTOCOL_ECHO_ANCHORS: tuple[str, ...] = (
+    "<personal_hotword_command_exception>",
+    "</personal_hotword_command_exception>",
+)
+
+
+def _has_inline_hotword_protocol_echo_anchor(out_txt: str, clean_draft: str) -> bool:
+    """Return True when output echoes an inline-hotword protocol anchor absent from the draft."""
+    out_low = out_txt.lower()
+    draft_low = clean_draft.lower()
+    return any(
+        anchor in out_low and anchor not in draft_low
+        for anchor in _INLINE_HOTWORD_PROTOCOL_ECHO_ANCHORS
+    )
+
+
 def _is_protocol_block_echo(
     out_txt: str,
     clean_draft: str,
@@ -252,6 +269,8 @@ def _is_protocol_block_echo(
     if _RECENT_DICTATION_OPEN_RE.search(out_txt) and "<recent_dictation" not in draft_low:
         return True
     if _RECENT_DICTATION_CLOSE_RE.search(out_txt) and "</recent_dictation" not in draft_low:
+        return True
+    if _has_inline_hotword_protocol_echo_anchor(out_txt, clean_draft):
         return True
     for marker in _PROTOCOL_HEADER_MARKERS:
         if marker in out_low and marker not in draft_low:
@@ -526,6 +545,7 @@ def build_final_refiner_block(
     tail_vocabulary: str = "",
     recalled_vocabulary: str = "",
     inline_hotwords_suffix: str = "",
+    inline_commands: bool = False,
 ) -> str:
     parts: list[str] = []
     ws_body = "\n\n".join(
@@ -536,7 +556,7 @@ def build_final_refiner_block(
     if recalled_blk := format_recalled_vocabulary_block(recalled_vocabulary):
         parts.append(recalled_blk)
     parts.append(f"<asr_draft_to_clean>\n{draft_text.strip()}\n</asr_draft_to_clean>")
-    parts.append(REFINER_TASK_REMINDER)
+    parts.append(REFINER_TASK_REMINDER_INLINE if inline_commands else REFINER_TASK_REMINDER)
     out = "\n".join(parts)
     if inline_hotwords_suffix:
         out = f"{out}{inline_hotwords_suffix}"
@@ -682,6 +702,7 @@ def build_refiner_request_blocks(
     recalled_vocabulary: str = "",
     general_history: Sequence[str] = (),
     inline_hotwords_suffix: str = "",
+    inline_commands: bool = False,
 ) -> tuple[list[str], str]:
     vocab_blk = vocabulary_hints.strip()
     if mode == "general":
@@ -695,6 +716,7 @@ def build_refiner_request_blocks(
             git_context="",
             recalled_vocabulary=recalled_vocabulary,
             inline_hotwords_suffix=inline_hotwords_suffix,
+            inline_commands=inline_commands,
         )
     context_blocks, git_ctx = build_refiner_context_chunks(
         cfg,
@@ -712,6 +734,7 @@ def build_refiner_request_blocks(
         tail_vocabulary=tail_vocabulary,
         recalled_vocabulary=recalled_vocabulary,
         inline_hotwords_suffix=inline_hotwords_suffix,
+        inline_commands=inline_commands,
     )
 
 
@@ -975,6 +998,8 @@ def _run_refiner_retry_loop(
                     thought_stats_fn() if thought_stats_fn is not None else (0, 0)
                 )
                 inline_res: InlineHotwordParseResult | None
+                if _has_inline_hotword_protocol_echo_anchor(out_txt, clean_draft):
+                    raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
                 if not cfg.hotwords.inline_commands:
                     if _is_protocol_block_echo(
                         out_txt,

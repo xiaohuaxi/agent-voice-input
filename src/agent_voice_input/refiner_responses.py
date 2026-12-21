@@ -1417,6 +1417,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             recalled_vocabulary=recalled_vocabulary,
             general_history=general_history,
             inline_hotwords_suffix=inline_suffix,
+            inline_commands=inline_enabled,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)

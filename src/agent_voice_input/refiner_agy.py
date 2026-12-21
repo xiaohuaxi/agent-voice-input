@@ -39,7 +39,12 @@ from .config import (
 from .http_retry import make_rate_pacer_key
 from .inline_hotwords import RecentUtterance
 from .llm_common import AsrResult, _EMPTY_USAGE, _TokenUsageTuple, _opt_int
-from .prompts import AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, REFINER_TASK_REMINDER
+from .prompts import (
+    AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER,
+    AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE,
+    REFINER_TASK_REMINDER,
+    REFINER_TASK_REMINDER_INLINE,
+)
 from .refiner_core import (
     BaseRefiner,
     NoopRefiner,
@@ -171,15 +176,29 @@ def _agy_should_use_fidelity_reminder(eff_mode: str, clean_draft: str, ctx_chars
     )
 
 
+_AGY_BASE_TASK_REMINDERS: tuple[str, str] = (
+    REFINER_TASK_REMINDER,
+    REFINER_TASK_REMINDER_INLINE,
+)
+
+
 def _agy_replace_task_reminder(block: str, task_reminder: str) -> str:
-    if task_reminder == REFINER_TASK_REMINDER:
-        return block
-    if block.endswith(REFINER_TASK_REMINDER):
-        return block[: -len(REFINER_TASK_REMINDER)] + task_reminder
-    marker = f"\n{REFINER_TASK_REMINDER}\n"
-    idx = block.rfind(marker)
-    if idx >= 0:
-        return block[: idx + 1] + task_reminder + block[idx + 1 + len(REFINER_TASK_REMINDER) :]
+    for src_reminder in _AGY_BASE_TASK_REMINDERS:
+        if block.endswith(src_reminder):
+            if src_reminder == task_reminder:
+                return block
+            return block[: -len(src_reminder)] + task_reminder
+    best_idx = -1
+    best_src = ""
+    for src_reminder in _AGY_BASE_TASK_REMINDERS:
+        idx = block.rfind(f"\n{src_reminder}\n")
+        if idx > best_idx:
+            best_idx = idx
+            best_src = src_reminder
+    if best_idx >= 0:
+        if best_src == task_reminder:
+            return block
+        return block[: best_idx + 1] + task_reminder + block[best_idx + 1 + len(best_src) :]
     return block
 
 
@@ -1921,6 +1940,7 @@ class AgyRefiner(BaseRefiner):
             recalled_vocabulary=recalled_vocabulary,
             general_history=general_history,
             inline_hotwords_suffix=inline_suffix,
+            inline_commands=inline_enabled,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         has_input_vocab = bool(context_blocks and _is_vocab_hints_block(context_blocks[0]))
@@ -1952,6 +1972,14 @@ class AgyRefiner(BaseRefiner):
             inline_hotwords_enabled=inline_enabled,
         )
         want_fidelity_reminder = _agy_should_use_fidelity_reminder(eff_mode, clean_draft, ctx_chars)
+        standard_reminder = (
+            REFINER_TASK_REMINDER_INLINE if inline_enabled else REFINER_TASK_REMINDER
+        )
+        fidelity_reminder = (
+            AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE
+            if inline_enabled
+            else AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER
+        )
         prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
         model_explicit = self.cfg.refiner.has_explicit_model("agy")
         effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
@@ -2152,6 +2180,7 @@ class AgyRefiner(BaseRefiner):
                         clean_draft,
                         max_bytes=_AGY_MAX_PROMPT_BYTES,
                         recalled_vocabulary=recalled_vocabulary,
+                        task_reminder=standard_reminder,
                         inline_hotwords_suffix=inline_suffix,
                         static_trimmed_out=static_trimmed_box,
                     )
@@ -2193,7 +2222,7 @@ class AgyRefiner(BaseRefiner):
                         on_prompt_dispatch=_clear_thread_state,
                         system_prompt_append=sys_prompt,
                         cold_task_reminder=(
-                            AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER if want_fidelity_reminder else ""
+                            fidelity_reminder if want_fidelity_reminder else ""
                         ),
                         sys_prompt_appended_out=sys_appended_box,
                         resolved_model_out=resolved_model_box,
@@ -2218,9 +2247,9 @@ class AgyRefiner(BaseRefiner):
                     turn_sys_prompt_appended = False
                     if resume_cid:
                         warm_reminder = (
-                            AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER
+                            fidelity_reminder
                             if (want_fidelity_reminder and prev_sys_prompt_appended)
-                            else REFINER_TASK_REMINDER
+                            else standard_reminder
                         )
                         hot_candidates = _agy_final_block_candidates(
                             final_block,
