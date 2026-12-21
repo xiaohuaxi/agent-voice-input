@@ -19,6 +19,7 @@ from .cli_common import (
     _display_env_file_path,
     _format_agy_opt_in_tip,
     _format_cli_config_flag,
+    _format_codex_cli_fast_tip,
     _format_codex_cli_upgrade_tip,
     _format_pipeline_rows,
     _format_safe_refiner_warning,
@@ -845,6 +846,8 @@ def _cmd_start(
             print(_kv_line("Archive", format_archive_summary(cfg.archive)))
         if codex_tip := _format_codex_cli_upgrade_tip(shown_pipe, cfg=cfg, env=env):
             print(_kv_line("Tip", codex_tip))
+        if fast_tip := _format_codex_cli_fast_tip(shown_pipe, cfg=cfg, env=env):
+            print(_kv_line("Tip", fast_tip))
         if agy_tip := _format_agy_opt_in_tip(shown_pipe, cfg=cfg, env=env):
             print(_kv_line("Tip", agy_tip))
         cfg_flag = _format_cli_config_flag(getattr(args, "config", None), env)
@@ -1200,21 +1203,26 @@ def _cmd_start(
                     print(_kv_line("Tip", codex_tip))
                 if agy_tip := _format_agy_opt_in_tip(pipe_info, cfg=cfg, env=env):
                     print(_kv_line("Tip", agy_tip))
+                preflight_rows: list[tuple[str, str]] = []
                 if cfg is not None and creds is not None and pipe_info is not None:
                     try:
                         from .cli_ping import STARTUP_PREFLIGHT_TIMEOUT_SEC, _run_startup_preflight_ping
 
-                        for lbl, val in _run_startup_preflight_ping(
+                        preflight_rows = _run_startup_preflight_ping(
                             cfg=cfg,
                             creds=creds,
                             env=env,
                             pipe_info=pipe_info,
                             transport=ping_transport,
                             timeout_sec=STARTUP_PREFLIGHT_TIMEOUT_SEC,
-                        ):
+                        )
+                        for lbl, val in preflight_rows:
                             print(_kv_line(lbl, val))
                     except Exception:
                         pass
+                if fast_tip := _format_codex_cli_fast_tip(pipe_info, cfg=cfg, env=env):
+                    if not any(lbl == "Tip" and val == fast_tip for lbl, val in preflight_rows):
+                        print(_kv_line("Tip", fast_tip))
                 return 0
         except Exception:
             time.sleep(0.15)

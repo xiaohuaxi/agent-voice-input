@@ -178,10 +178,10 @@ effort = ""
 # useG1Credits / GEMINI_API_KEY) cannot be verified offline without spawning a resident `agy acp` subprocess.
 # Built-in default models:
 # - chatgpt           -> "gpt-6.1-terra" (official OpenAI OAuth -> https://api.openai.com/v1/responses; default effort = "low";
-#                        never enables Fast mode; base_url, api_key_env, and api = "chat-completions" are disallowed)
+#                        fast = false by default; base_url, api_key_env, and api = "chat-completions" are disallowed)
 # - codex-cli         -> "gpt-6.1-terra" (local official `codex app-server`, ChatGPT subscription only; default effort = "low";
-#                        falls back to "gpt-6-luna" when unlisted unless model is explicit; never passes Fast mode;
-#                        base_url, api_key_env, and non-"auto" api are disallowed)
+#                        falls back to "gpt-6-luna" when unlisted unless model is explicit; fast = false by default and
+#                        never edits ~/.codex/config.toml; base_url, api_key_env, and non-"auto" api are disallowed)
 # - agy               -> "gemini-helium" (explicit-only local `agy acp` zero-tool text refiner; default effort = "low";
 #                        model = "" enables lightweight Gemini fallback when unavailable; explicit model fails closed)
 # - deepseek          -> "deepseek-flash"
@@ -238,6 +238,13 @@ extra_instructions = []
 # Request timeout in seconds & same-provider transient retry attempts (0 disables retry)
 # timeout_sec = 90.0
 # max_retries = 2
+
+# Opt-in turn-scoped Fast mode (default false; user-controlled only):
+# - Only supported by "codex-cli" (sends serviceTierForTurn = "priority" per turn; never edits ~/.codex/config.toml),
+#   "chatgpt" OAuth, and official OpenAI "/v1/responses" (sends service_tier = "priority"); also accepted under
+#   provider = "auto" (takes effect only when resolved to one of those supported channels).
+# - Typically ~1.5x-2x faster at ~2x quota / priority-tier pricing. Keep false unless explicitly desired.
+# fast = false
 
 # Run Stage 2 refinement even when Stage 1 already performed single-hop multimodal refinement
 # force_on_single_hop = false

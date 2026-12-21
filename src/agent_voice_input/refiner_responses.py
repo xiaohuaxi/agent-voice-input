@@ -557,9 +557,10 @@ class OpenAIResponsesRefiner(BaseRefiner):
     ``https://api.openai.com/v1/responses`` with standard ``User-Agent`` and compliant
     ``session-id`` sticky routing).
 
-    REDLINE: Never sends ``previous_response_id`` (`store=false`, `stream=true`) and strictly
-    forbids ``service_tier="fast"`` or any Fast-mode flag, as well as any
-    ``chatgpt.com/backend-api/*`` URL.
+    REDLINE: Never sends ``previous_response_id`` (`store=false`, `stream=true`), never sends
+    ``service_tier`` by default (only attaches ``service_tier="priority"`` on official
+    ``https://api.openai.com/v1/responses`` when the user explicitly sets ``fast=True``), and
+    unconditionally blocks any ``chatgpt.com/backend-api/*`` URL.
     """
 
     provider_name = "openai"
@@ -573,6 +574,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         provider_name: str | None = None,
         auth_dir: Path | str | None = None,
         oauth_http_request_fn: Any = None,
+        fast: bool | None = None,
         env: Mapping[str, str] | None = None,
         transport: HttpTransport | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -583,6 +585,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         self.cfg = cfg
         self.env: Mapping[str, str] = os.environ if env is None else dict(env)
         self.creds = creds or resolve_credentials(cfg, self.env)
+        self.fast: bool = bool(cfg.refiner.fast) if fast is None else bool(fast)
         self.transport = transport
         self.clock_fn, self.sleep_fn, self.rand_fn = clock_fn, sleep_fn, rand_fn
         self._auth_dir: Path | None = Path(auth_dir) if auth_dir is not None else None
@@ -1028,6 +1031,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         final_block: str,
         session_uuid: str,
         url: str = "",
+        fast: bool | None = None,
     ) -> dict[str, Any]:
         # Keep role="developer" for leading context blocks so OpenAI /v1/responses
         # with store=false synchronously indexes prefix cache entries across turns.
@@ -1050,8 +1054,14 @@ class OpenAIResponsesRefiner(BaseRefiner):
         }
         # Only send prompt_cache_key to official https://api.openai.com/v1/responses so
         # local session identifiers are never leaked to custom third-party gateways.
-        if session_uuid and _is_strict_official_openai_responses_url(url):
+        is_official_responses = _is_strict_official_openai_responses_url(url)
+        if session_uuid and is_official_responses:
             payload["prompt_cache_key"] = session_uuid
+        # Opt-in Fast mode (default False): only attach service_tier="priority" for
+        # official OpenAI /v1/responses requests (chatgpt OAuth or official openai API).
+        use_fast = self.fast if fast is None else bool(fast)
+        if use_fast and self.provider_name in ("chatgpt", "openai") and is_official_responses:
+            payload["service_tier"] = "priority"
         eff = (effort or "").strip().lower()
         if self.provider_name == "openrouter":
             or_eff = _resolve_openrouter_reasoning_effort(model, eff or "none")
@@ -1637,6 +1647,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 final_block="Reply OK",
                 session_uuid="",
                 url=auth_target.url,
+                fast=False,
             )
             body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 

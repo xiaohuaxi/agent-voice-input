@@ -178,7 +178,7 @@ from .platform_macos import MacOSPlatform
 from .platform_windows import WindowsPlatform
 from .platform_wsl import WslPlatform, is_wsl
 from .refiner import PipelineSnapshot, create_refiner, resolve_pipeline_snapshot
-from .refiner_codex_cli import _CODEX_CLI_STATES, CodexRuntimeStatus
+from .refiner_codex_cli import _CODEX_CLI_STATES, CodexRuntimeStatus, _codex_normalize_plan_type
 from .refiner_core import BaseRefiner, RefinerResult, make_oauth_http_request_fn
 from .session_ctx import SessionTracker
 from .session_model import SessionSnapshot
@@ -633,6 +633,7 @@ class VoiceInputDaemon:
         # (_oauth_keepalive_lock is acquired sequentially and never nested with _lock)
         self._hud_lock = threading.Lock()
         self._lock = threading.Lock()
+        self._attach_codex_cli_status_listener(self.refiner)
         self._stage1_active: bool = False
         self._stop_evt = threading.Event()
         self._shutdown_urgent_evt = threading.Event()
@@ -782,6 +783,11 @@ class VoiceInputDaemon:
         st = inspect_chatgpt_oauth_status(self._refiner_env)
         return st, self._oauth_snapshot_from_status(st)
 
+    def _attach_codex_cli_status_listener(self, refiner: BaseRefiner | None) -> None:
+        setter = getattr(refiner, "set_runtime_status_listener", None)
+        if callable(setter):
+            setter(lambda _st, r=refiner: self._sync_codex_cli_pipeline_status(r))
+
     def _sync_codex_cli_pipeline_status(self, refiner: BaseRefiner) -> None:
         """Bidirectionally sync ``active_pipeline['refiner']`` and ``summary`` from ``CodexCliRefiner.runtime_status()``."""
         runtime_status_fn = getattr(refiner, "runtime_status", None)
@@ -805,6 +811,8 @@ class VoiceInputDaemon:
             cur_cat = str(ref_info.get("status_category") or "").strip().lower()
             cur_model = str(ref_info.get("model") or "").strip()
             cur_reason = str(ref_info.get("reason") or "")
+            cur_plan_type = _codex_normalize_plan_type(ref_info.get("plan_type"))
+            cur_fast = ref_info.get("fast")
 
             new_ready = bool(rt.ready)
             new_state = (
@@ -814,6 +822,14 @@ class VoiceInputDaemon:
             )
             new_cat = "" if new_ready else (rt.status_category or "").strip().lower()
             new_model = (rt.model or "").strip() or cur_model
+            rt_plan_type = _codex_normalize_plan_type(rt.plan_type)
+            if rt_plan_type:
+                new_plan_type = rt_plan_type
+            elif new_ready or new_cat == "usage_limit":
+                new_plan_type = cur_plan_type
+            else:
+                new_plan_type = ""
+            new_fast = bool(self.cfg.refiner.fast)
             if new_ready:
                 if not cur_ready or cur_state != "chatgpt" or cur_cat:
                     new_reason = "codex-cli ready (verified via app-server handshake)"
@@ -829,6 +845,8 @@ class VoiceInputDaemon:
                 and cur_cat == new_cat
                 and new_model == cur_model
                 and cur_reason == new_reason
+                and cur_plan_type == new_plan_type
+                and cur_fast is new_fast
             ):
                 return
 
@@ -839,6 +857,11 @@ class VoiceInputDaemon:
             if new_model:
                 updated_ref["model"] = new_model
             updated_ref["reason"] = new_reason
+            if new_plan_type:
+                updated_ref["plan_type"] = new_plan_type
+            else:
+                updated_ref.pop("plan_type", None)
+            updated_ref["fast"] = new_fast
             asr_info = self.active_pipeline.get("asr")
             new_pipeline = {**self.active_pipeline, "refiner": updated_ref}
             if isinstance(asr_info, Mapping):
@@ -1003,6 +1026,11 @@ class VoiceInputDaemon:
             "api": "",
             "base_url": "",
             "effort": "",
+            "fast": bool(
+                self.cfg.refiner.fast
+                and not ref_bypassed
+                and self.cfg.refiner.supports_fast(provider)
+            ),
             "ready": False,
             "bypassed": ref_bypassed,
             "reason": reason,
@@ -1358,6 +1386,8 @@ class VoiceInputDaemon:
                             self._retiring_refiners[id(old_refiner)] = old_refiner
                         else:
                             close_now = old_refiner
+            if swapped:
+                self._attach_codex_cli_status_listener(new_refiner)
             if close_now is not None:
                 self._safe_close_refiner_obj(close_now)
             if clear_disk_history:
@@ -4936,6 +4966,10 @@ class VoiceInputDaemon:
             shim_err = self._redact_str(raw_shim_err) if raw_shim_err else ""
             raw_hist = req.get("history")
             want_hist = raw_hist is not None and not isinstance(raw_hist, bool)
+            with self._lock:
+                cur_ref_for_sync = self.refiner
+            if cur_ref_for_sync is not None:
+                self._sync_codex_cli_pipeline_status(cur_ref_for_sync)
             with self._lock:
                 st_cur = self.state
                 seq_cur = self.seq_id

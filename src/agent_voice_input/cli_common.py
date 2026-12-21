@@ -59,6 +59,39 @@ def _format_codex_cli_upgrade_tip(
     )
 
 
+CODEX_FAST_TIP_PLAN_TYPES: frozenset[str] = frozenset({"prolite", "pro", "promax"})
+
+
+def _format_codex_cli_fast_tip(
+    pipe: Mapping[str, Any] | None,
+    *,
+    cfg: Config | None = None,
+    env: Mapping[str, str] | None = None,
+    plan_type: str = "",
+) -> str | None:
+    """Return a concise opt-in Fast-mode tip for high-tier Pro ChatGPT plans on ``codex-cli``."""
+    if not isinstance(pipe, Mapping):
+        return None
+    ref_info = pipe.get("refiner")
+    if not isinstance(ref_info, Mapping):
+        return None
+    if bool(ref_info.get("bypassed")):
+        return None
+    resolved = str(ref_info.get("provider") or "").strip().lower()
+    if resolved != "codex-cli" or ref_info.get("ready") is not True:
+        return None
+    if bool(ref_info.get("fast")) or (cfg is not None and bool(cfg.refiner.fast)):
+        return None
+    eff_plan = (plan_type or str(ref_info.get("plan_type") or "")).strip().lower()
+    if eff_plan not in CODEX_FAST_TIP_PLAN_TYPES:
+        return None
+    cfg_path = _display_config_file_path(cfg, env) if cfg is not None else "config.toml"
+    return (
+        f"ChatGPT {eff_plan} plan detected: set fast = true under [refiner] in {cfg_path} "
+        "to enable turn-scoped Fast refinement (~1.5x-2x faster, ~2x quota; never edits ~/.codex/config.toml)."
+    )
+
+
 def _format_agy_opt_in_tip(
     pipe: Mapping[str, Any] | None,
     *,
@@ -702,6 +735,15 @@ def _format_pipeline_rows(
                         r_notes.append(r_item.source_env)
             if include_effort and (r_eff := str(ref.get("effort") or "").strip()):
                 r_notes.append(f"effort={r_eff}")
+            if ref.get("ready") is not False:
+                ref_fast_flag = ref.get("fast")
+                is_fast = (
+                    bool(ref_fast_flag)
+                    if ref_fast_flag is not None
+                    else bool(cfg is not None and cfg.refiner.fast and cfg.refiner.supports_fast(r_prov))
+                )
+                if is_fast:
+                    r_notes.append("fast")
             r_note = ", ".join(r_notes)
             r_txt = f"{r_base} ({r_note})" if r_note else r_base
         if r_txt:

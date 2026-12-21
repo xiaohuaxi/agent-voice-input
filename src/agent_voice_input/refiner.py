@@ -814,7 +814,12 @@ def create_refiner(
     if prov == "chatgpt":
         auth_dir = resolve_oauth_auth_dir(env)
         return OpenAIResponsesRefiner(
-            cfg, eff_creds, provider_name="chatgpt", auth_dir=auth_dir, **common_kw
+            cfg,
+            eff_creds,
+            provider_name="chatgpt",
+            auth_dir=auth_dir,
+            fast=bool(cfg.refiner.fast),
+            **common_kw,
         )
     if prov in ("agy", "codex-cli"):
         _config_mod.validate_local_cli_refiner_config(
@@ -836,6 +841,7 @@ def create_refiner(
             eff_creds,
             env=env,
             runtime_dir=runtime_dir,
+            fast=bool(cfg.refiner.fast),
             clock_fn=clock_fn,
             sleep_fn=sleep_fn,
             rand_fn=rand_fn,
@@ -843,5 +849,11 @@ def create_refiner(
     if eff_api == "gemini":
         return GeminiRefiner(cfg, eff_creds, **common_kw)
     if eff_api == "responses":
-        return OpenAIResponsesRefiner(cfg, eff_creds, provider_name=prov, **common_kw)
+        return OpenAIResponsesRefiner(
+            cfg,
+            eff_creds,
+            provider_name=prov,
+            fast=bool(cfg.refiner.fast),
+            **common_kw,
+        )
     return OpenAICompatibleRefiner(cfg, eff_creds, provider_name=prov, **common_kw)

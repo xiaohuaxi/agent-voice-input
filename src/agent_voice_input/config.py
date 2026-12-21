@@ -733,6 +733,7 @@ class RefinerConfig:
     timeout_sec: float = 90.0
     max_retries: int = 2
     force_on_single_hop: bool = False
+    fast: bool = False
     general_history: GeneralHistoryConfig = field(default_factory=GeneralHistoryConfig)
     _model_explicit: bool = field(default=False, init=False, repr=False, compare=False)
     _effort_explicit: bool = field(default=False, init=False, repr=False, compare=False)
@@ -855,6 +856,22 @@ class RefinerConfig:
         if req_api == "auto":
             return "chat-completions"
         return req_api
+
+    def supports_fast(self, resolved_provider: str | None = None) -> bool:
+        """Return True when the effective provider/protocol supports turn-scoped Fast mode."""
+        raw_p = (resolved_provider or self.provider).strip().lower()
+        if raw_p in ("", "none", "false", "0", "disabled"):
+            prov = "off"
+        else:
+            prov = REFINER_PROVIDER_ALIASES.get(raw_p, raw_p)
+        req_api = (self.api or "auto").strip().lower()
+        if prov == "codex-cli":
+            return not self.base_url.strip() and req_api == "auto"
+        if prov == "chatgpt":
+            return not self.base_url.strip() and req_api != "chat-completions"
+        if prov == "openai":
+            return is_openai_official_url(self.base_url) and self.effective_api("openai") == "responses"
+        return False
 
 
 @dataclass
@@ -2124,6 +2141,12 @@ def _apply_refiner_section(cfg: Config, ref: Any) -> None:
             cfg.refiner.max_retries = _as_int(v, "refiner.max_retries")
         elif k == "force_on_single_hop":
             cfg.refiner.force_on_single_hop = _as_bool(v, "refiner.force_on_single_hop")
+        elif k == "fast":
+            if not isinstance(v, bool):
+                raise ConfigError(
+                    f"refiner.fast: expected boolean (true/false), got {v!r}"
+                )
+            cfg.refiner.fast = v
         elif k == "general_history":
             _apply_general_history_section(cfg.refiner.general_history, v)
         else:
@@ -2789,6 +2812,10 @@ def _validate_refiner_config(cfg: Config, *, env: Mapping[str, str] | None = Non
         raise ConfigError(
             f"refiner.include_git_status: invalid boolean value {cfg.refiner.include_git_status!r}"
         )
+    if not isinstance(cfg.refiner.fast, bool):
+        raise ConfigError(
+            f"refiner.fast: invalid boolean value {cfg.refiner.fast!r}"
+        )
     if (
         isinstance(cfg.refiner.context_max_chars, bool)
         or not isinstance(cfg.refiner.context_max_chars, int)
@@ -2861,6 +2888,35 @@ def _validate_refiner_config(cfg: Config, *, env: Mapping[str, str] | None = Non
             resolved_ref = select_refiner_provider(cfg, creds_ref, env)
             if resolved_ref != "off":
                 cfg.refiner.effective_api(resolved_ref)
+    if cfg.refiner.fast:
+        if cfg.refiner.provider == "auto":
+            if cfg.refiner.api.strip().lower() == "chat-completions":
+                raise ConfigError(
+                    "refiner.fast=true is incompatible with refiner.api='chat-completions' "
+                    "(only supported for 'codex-cli', 'chatgpt', and official OpenAI '/v1/responses')"
+                )
+            auto_fast_prov = _infer_provider_from_explicit_refiner_hints(cfg.refiner)
+            if auto_fast_prov is not None and not cfg.refiner.supports_fast(auto_fast_prov):
+                raise ConfigError(
+                    f"refiner.fast=true is not supported for provider {auto_fast_prov!r} "
+                    "with the configured refiner.base_url / refiner.api "
+                    "(supported: 'codex-cli', 'chatgpt', and official OpenAI '/v1/responses')"
+                )
+        elif not cfg.refiner.supports_fast(cfg.refiner.provider):
+            if cfg.refiner.provider == "openai" and not is_openai_official_url(cfg.refiner.base_url):
+                raise ConfigError(
+                    "refiner.fast=true is only supported on official https://api.openai.com/v1/responses "
+                    "(custom refiner.base_url is not allowed with fast=true)"
+                )
+            if cfg.refiner.provider == "openai":
+                raise ConfigError(
+                    "refiner.fast=true requires refiner.api='responses' (or 'auto') for provider 'openai'; "
+                    "incompatible with 'chat-completions'"
+                )
+            raise ConfigError(
+                f"refiner.fast=true is not supported for provider {cfg.refiner.provider!r} "
+                "(supported providers: 'codex-cli', 'chatgpt', official OpenAI '/v1/responses', or 'auto')"
+            )
     if (
         isinstance(cfg.refiner.session_max_turns, bool)
         or not isinstance(cfg.refiner.session_max_turns, int)
@@ -3957,6 +4013,11 @@ def explain_pipeline_selection(
         "api": eff_ref_api,
         "base_url": sanitize_base_url(eff_ref_url),
         "effort": eff_ref_effort,
+        "fast": bool(
+            cfg.refiner.fast
+            and not ref_bypassed
+            and cfg.refiner.supports_fast(resolved_ref)
+        ),
         "ready": ref_ready,
         "bypassed": ref_bypassed,
         "reason": ref_reason,

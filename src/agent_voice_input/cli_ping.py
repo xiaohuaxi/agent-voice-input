@@ -1,7 +1,7 @@
 """CLI online endpoint probing and startup preflight ping helpers."""
 from __future__ import annotations
 
-import dataclasses, json, threading, time, urllib.parse
+import dataclasses, json, re, threading, time, urllib.parse
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -9,6 +9,7 @@ from .cli_common import (
     _display_config_file_path,
     _display_env_file_path,
     _format_auth_login_cmd,
+    _format_codex_cli_fast_tip,
 )
 
 if TYPE_CHECKING:
@@ -20,6 +21,8 @@ DOCTOR_PING_TIMEOUT_SEC: float = 30.0
 
 
 STARTUP_PREFLIGHT_TIMEOUT_SEC: float = 8.0
+
+_CODEX_PLAN_TYPE_MSG_RE = re.compile(r"\bChatGPT plan=([A-Za-z0-9_-]{1,32})\b")
 
 
 def _build_ping_http_spec(
@@ -875,6 +878,12 @@ def _run_startup_preflight_ping(
     rows: list[tuple[str, str]] = []
     for st_name, prov, st, ms, raw_msg in results:
         if st != "FAIL":
+            if st == "OK" and st_name == "refiner" and prov == "codex-cli":
+                if m_plan := _CODEX_PLAN_TYPE_MSG_RE.search(raw_msg):
+                    if fast_tip := _format_codex_cli_fast_tip(
+                        pipe_info, cfg=cfg, env=env, plan_type=m_plan.group(1)
+                    ):
+                        rows.append(("Tip", fast_tip))
             continue
         clean_msg = redact_secrets(raw_msg, env, cfg=cfg, extra_secrets=all_secrets)
         low = clean_msg.lower()
