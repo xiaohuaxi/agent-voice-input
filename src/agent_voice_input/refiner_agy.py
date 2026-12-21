@@ -1863,7 +1863,9 @@ class AgyRefiner(BaseRefiner):
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
         recent_utterances: Sequence[RecentUtterance] = (),
+        allow_fast: bool = True,
     ) -> RefinerResult:
+        _ = allow_fast
         requested_model = self.cfg.refiner.effective_model("agy")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
         requested_effort = self.cfg.refiner.effective_effort("agy")

@@ -117,7 +117,9 @@ class GeminiRefiner(_HttpTransportRefiner):
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
         recent_utterances: Sequence[RecentUtterance] = (),
+        allow_fast: bool = True,
     ) -> RefinerResult:
+        _ = allow_fast
         model = self.cfg.refiner.effective_model("gemini")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
         gen_cfg = build_gemini_generation_config(
@@ -295,7 +297,9 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
         recent_utterances: Sequence[RecentUtterance] = (),
+        allow_fast: bool = True,
     ) -> RefinerResult:
+        _ = allow_fast
         model = self.cfg.refiner.effective_model(self.provider_name)
         if self.provider_name == "openai-compatible":
             if not self.cfg.refiner.base_url.strip():
@@ -818,7 +822,7 @@ def create_refiner(
             eff_creds,
             provider_name="chatgpt",
             auth_dir=auth_dir,
-            fast=bool(cfg.refiner.fast),
+            fast=(cfg.refiner.fast is True),
             **common_kw,
         )
     if prov in ("agy", "codex-cli"):
@@ -841,7 +845,7 @@ def create_refiner(
             eff_creds,
             env=env,
             runtime_dir=runtime_dir,
-            fast=bool(cfg.refiner.fast),
+            fast=(cfg.refiner.fast is True),
             clock_fn=clock_fn,
             sleep_fn=sleep_fn,
             rand_fn=rand_fn,
@@ -853,7 +857,7 @@ def create_refiner(
             cfg,
             eff_creds,
             provider_name=prov,
-            fast=bool(cfg.refiner.fast),
+            fast=(cfg.refiner.fast is True),
             **common_kw,
         )
     return OpenAICompatibleRefiner(cfg, eff_creds, provider_name=prov, **common_kw)

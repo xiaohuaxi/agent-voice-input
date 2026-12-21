@@ -1414,6 +1414,7 @@ class CodexCliRefiner(BaseRefiner):
     """Stage 2 text refiner backed by local ``codex app-server`` (ChatGPT subscription, zero tools)."""
 
     provider_name = "codex-cli"
+    _supports_allow_fast = True
 
     def __init__(
         self,
@@ -1434,7 +1435,7 @@ class CodexCliRefiner(BaseRefiner):
         self.env: Mapping[str, str] = os.environ if env is None else env
         self.creds = creds or resolve_credentials(cfg, self.env)
         self._runtime_dir = runtime_dir
-        self.fast: bool = bool(cfg.refiner.fast) if fast is None else bool(fast)
+        self.fast: bool = (cfg.refiner.fast is True) if fast is None else (fast is True)
         self.clock_fn, self.sleep_fn, self.rand_fn = clock_fn, sleep_fn, rand_fn
         self._idle_ttl_sec = max(0.0, float(idle_ttl_sec))
         self._max_threads_per_worker = max(1, int(max_threads_per_worker))
@@ -1541,7 +1542,7 @@ class CodexCliRefiner(BaseRefiner):
                 snap = replace(
                     cur,
                     model=norm_model or cur.model,
-                    plan_type=norm_plan or cur.plan_type,
+                    plan_type=norm_plan,
                 )
             else:
                 snap = CodexRuntimeStatus(
@@ -2452,7 +2453,7 @@ class CodexCliRefiner(BaseRefiner):
                 "effort": resolved_effort,
                 "summary": "none",
             }
-            if fast:
+            if fast is True:
                 turn_params["serviceTierForTurn"] = "priority"
             turn_res = _codex_unwrap_rpc(
                 _rpc_call(
@@ -2854,7 +2855,9 @@ class CodexCliRefiner(BaseRefiner):
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
         recent_utterances: Sequence[RecentUtterance] = (),
+        allow_fast: bool = True,
     ) -> RefinerResult:
+        effective_fast = self.fast is True and allow_fast is True
         requested_model = self.cfg.refiner.effective_model("codex-cli")
         model_explicit = self.cfg.refiner.has_explicit_model("codex-cli")
         try:
@@ -3176,7 +3179,7 @@ class CodexCliRefiner(BaseRefiner):
                         thought_stats_out=thought_stats_box,
                         on_prompt_dispatch=_clear_thread_state,
                         graceful_cancel_out=graceful_cancel_box,
-                        fast=self.fast,
+                        fast=effective_fast,
                     )
                     _clear_thread_state()
                     resolved_plan_box[0] = plan_type

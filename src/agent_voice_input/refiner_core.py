@@ -728,12 +728,7 @@ _is_forbidden_chatgpt_backend_api_url = is_forbidden_chatgpt_backend_api_url
 
 def _is_strict_official_openai_responses_url(url: str) -> bool:
     """Return True only for exact official ``https://api.openai.com[:443]/v1/responses`` (no userinfo/query/fragment)."""
-    raw = (url or "").strip()
-    if not raw or not is_openai_official_url(raw):
-        return False
-    parsed = urllib.parse.urlsplit(raw)
-    path = (parsed.path or "").rstrip("/")
-    return path == "/v1/responses"
+    return is_openai_official_url(url, allow_empty=False, require_responses_path=True)
 
 
 def make_oauth_http_request_fn(
@@ -1177,6 +1172,7 @@ class BaseRefiner:
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
         recent_utterances: Sequence[RecentUtterance] = (),
+        allow_fast: bool = True,
     ) -> RefinerResult:
         raise NotImplementedError
 
@@ -1312,8 +1308,9 @@ class NoopRefiner(BaseRefiner):
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
         recent_utterances: Sequence[RecentUtterance] = (),
+        allow_fast: bool = True,
     ) -> RefinerResult:
-        _ = recent_utterances
+        _ = (recent_utterances, allow_fast)
         draft, single_hop = _unpack(asr_input)
         if single_hop and isinstance(asr_input, AsrResult):
             return RefinerResult(

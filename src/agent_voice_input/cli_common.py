@@ -80,7 +80,7 @@ def _format_codex_cli_fast_tip(
     resolved = str(ref_info.get("provider") or "").strip().lower()
     if resolved != "codex-cli" or ref_info.get("ready") is not True:
         return None
-    if bool(ref_info.get("fast")) or (cfg is not None and bool(cfg.refiner.fast)):
+    if (ref_info.get("fast") is True) or (cfg is not None and cfg.refiner.fast is True):
         return None
     eff_plan = (plan_type or str(ref_info.get("plan_type") or "")).strip().lower()
     if eff_plan not in CODEX_FAST_TIP_PLAN_TYPES:
@@ -738,9 +738,9 @@ def _format_pipeline_rows(
             if ref.get("ready") is not False:
                 ref_fast_flag = ref.get("fast")
                 is_fast = (
-                    bool(ref_fast_flag)
+                    (ref_fast_flag is True)
                     if ref_fast_flag is not None
-                    else bool(cfg is not None and cfg.refiner.fast and cfg.refiner.supports_fast(r_prov))
+                    else bool(cfg is not None and cfg.refiner.fast is True and cfg.refiner.supports_fast(r_prov))
                 )
                 if is_fast:
                     r_notes.append("fast")

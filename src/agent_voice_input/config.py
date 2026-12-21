@@ -733,8 +733,8 @@ class RefinerConfig:
     timeout_sec: float = 90.0
     max_retries: int = 2
     force_on_single_hop: bool = False
-    fast: bool = False
     general_history: GeneralHistoryConfig = field(default_factory=GeneralHistoryConfig)
+    fast: bool = False
     _model_explicit: bool = field(default=False, init=False, repr=False, compare=False)
     _effort_explicit: bool = field(default=False, init=False, repr=False, compare=False)
     _configured_as_codex: bool = field(default=False, init=False, repr=False, compare=False)
@@ -2277,29 +2277,30 @@ def _normalize_ascii_hostname(raw_host: str) -> str:
         return h.lower().rstrip(".")
 
 
-def is_openai_official_url(base_url: str) -> bool:
-    """Return True only when ``base_url`` is empty or strictly targets official ``https://api.openai.com[:443]/v1``."""
-    b = (base_url or "").strip()
+_OPENAI_OFFICIAL_URL_RE = re.compile(
+    r"^(?i:https)://(?i:api\.openai\.com)\.?(?::443)?(?P<path>/v1(?:/responses)?)/?\Z"
+)
+
+
+def is_openai_official_url(
+    base_url: str,
+    *,
+    allow_empty: bool = True,
+    require_responses_path: bool = False,
+) -> bool:
+    """Return True only when ``base_url`` strictly targets official ``https://api.openai.com[:443]/v1[/responses]``."""
+    raw = base_url if isinstance(base_url, str) else ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw) or not raw.isascii():
+        return False
+    b = raw.strip(" ")
     if not b:
-        return True
-    try:
-        parsed = urllib.parse.urlsplit(b)
-        port = parsed.port
-    except ValueError:
+        return allow_empty
+    m = _OPENAI_OFFICIAL_URL_RE.match(b)
+    if m is None:
         return False
-    if (parsed.scheme or "").lower() != "https":
-        return False
-    if parsed.username is not None or parsed.password is not None:
-        return False
-    if parsed.query or parsed.fragment:
-        return False
-    host = _normalize_ascii_hostname(parsed.hostname or "")
-    if host != "api.openai.com":
-        return False
-    if port is not None and port != 443:
-        return False
-    path = (parsed.path or "").rstrip("/")
-    return path in ("/v1", "/v1/responses")
+    if require_responses_path:
+        return m.group("path") == "/v1/responses"
+    return True
 
 
 def is_forbidden_chatgpt_backend_api_url(url: str) -> bool:
@@ -4014,7 +4015,7 @@ def explain_pipeline_selection(
         "base_url": sanitize_base_url(eff_ref_url),
         "effort": eff_ref_effort,
         "fast": bool(
-            cfg.refiner.fast
+            cfg.refiner.fast is True
             and not ref_bypassed
             and cfg.refiner.supports_fast(resolved_ref)
         ),

@@ -2668,6 +2668,8 @@ def _build_refine_kwargs(
     oauth_pinned_profile: str = "",
     oauth_expected_account_sub: str = "",
     supports_oauth_account_pin: bool = False,
+    allow_fast: bool = True,
+    supports_allow_fast: bool = False,
 ) -> dict[str, Any]:
     """Build canonical Stage 2 ``refiner.refine`` kwargs shared by daemon and single-shot pipeline."""
     real_skey = _snap_state_key(st.snap)
@@ -2727,6 +2729,8 @@ def _build_refine_kwargs(
             refine_kw["pinned_profile"] = oauth_pinned_profile
         if oauth_expected_account_sub:
             refine_kw["expected_account_sub"] = oauth_expected_account_sub
+    if not allow_fast and supports_allow_fast:
+        refine_kw["allow_fast"] = False
     return refine_kw
 
 
@@ -2746,6 +2750,7 @@ def _execute_stage2_refine(
     inline_commands_enabled: bool = False,
     oauth_pinned_profile: str = "",
     oauth_expected_account_sub: str = "",
+    allow_fast: bool = True,
 ) -> RefinerResult:
     """Run Stage 2 refinement with unified parameter wiring and ``OperationCancelled`` unwinding."""
     _raise_if_cancelled(
@@ -2806,6 +2811,8 @@ def _execute_stage2_refine(
         oauth_pinned_profile=oauth_pinned_profile,
         oauth_expected_account_sub=oauth_expected_account_sub,
         supports_oauth_account_pin=bool(getattr(refiner, "_supports_oauth_account_pin", False)),
+        allow_fast=allow_fast,
+        supports_allow_fast=bool(getattr(refiner, "_supports_allow_fast", False)),
     )
     ref_res = refiner.refine(st.asr_res, **refine_kw)
     st.ref_res = ref_res
@@ -2850,6 +2857,7 @@ def run_pipeline_once(
     build_id: str | None = None,
     resolved_refiner_provider: str | None = None,
     recent_utterances: RecentUtteranceBuffer | None = None,
+    allow_fast: bool = True,
 ) -> PipelineResult:
     eff_env = os.environ if env is None else env
     eff_creds = creds or resolve_credentials(cfg, eff_env)
@@ -2995,6 +3003,7 @@ def run_pipeline_once(
                 will_run_stage2=will_refine,
                 recent_utterances=(None if inline_hw_dry_run else recent_utterances),
                 inline_commands_enabled=bool(cfg.hotwords.inline_commands),
+                allow_fast=(allow_fast is True and not is_probe_or_selftest),
             )
             eff_redact_str = lambda s: redact_secrets(
                 s, eff_env, cfg=cfg, extra_secrets=eff_creds.all_secret_values()
@@ -4111,6 +4120,7 @@ def run_selftest_wav_request(
             mode=str(req.get("mode") or "auto"),
             known_cwds_override=known_cwds_snap,
             isolate_refiner_session=True,
+            allow_fast=False,
         )
         summary = build_summary_fn(cur_seq, res, not deliver)
         if not no_diag and not stop_evt.is_set():

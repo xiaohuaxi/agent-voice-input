@@ -17,7 +17,7 @@
 
 ## 主流二阶段精修（Refiner）模型梯队
 
-- **第一梯队（推荐 · 精修质量首选）**：**`chatgpt`** *（兼容别名 `codex`；经官方 Sign in with ChatGPT OAuth `agent-voice-input auth login` 授权，默认 `gpt-6.1-terra`、`effort = "low"`，绝不开 Fast）*、**`codex-cli`** *（默认 `gpt-6.1-terra`、`effort = "low"`；本机官方 Codex CLI 已登录 ChatGPT 订阅时免额外登录开箱即用）*、**`agy`**（显式配置复用本机 AGY CLI，默认 `gemini-helium`）、**`openrouter`**（默认 `google/gemini-3.8-flash`，默认 `effort = "low"`）、**`openai`**（默认 `gpt-6.1-terra`，默认 `effort = "low"`）与 **`gemini`**（默认 `gemini-3.7-flash`）。这一梯队在口语中途改口消解、中英技术术语还原与长上下文理解上明显强于轻量国产精修模型，追求落字质量时优先选用。
+- **第一梯队（推荐 · 精修质量首选）**：**`chatgpt`** *（兼容别名 `codex`；经官方 Sign in with ChatGPT OAuth `agent-voice-input auth login` 授权，默认 `gpt-6.1-terra`、`effort = "low"`，默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传）*、**`codex-cli`** *（默认 `gpt-6.1-terra`、`effort = "low"`；本机官方 Codex CLI 已登录 ChatGPT 订阅时免额外登录开箱即用）*、**`agy`**（显式配置复用本机 AGY CLI，默认 `gemini-helium`）、**`openrouter`**（默认 `google/gemini-3.8-flash`，默认 `effort = "low"`）、**`openai`**（默认 `gpt-6.1-terra`，默认 `effort = "low"`）与 **`gemini`**（默认 `gemini-3.7-flash`）。这一梯队在口语中途改口消解、中英技术术语还原与长上下文理解上明显强于轻量国产精修模型，追求落字质量时优先选用。
 - **第二梯队（经济 / 单 Key 省心备选）**：**`deepseek`**（`deepseek-flash`）、**`dashscope`**（`qwen3.8-flash`）与 **`volcengine`**（`doubao-seed-2-0-mini-260428`）。延迟低、单价极省、国内一把 Key 开箱即用，在复杂口语纠偏与上下文推理上略逊于第一梯队。
 
 ## 场景化推荐组合
@@ -43,8 +43,8 @@
 
 | `provider` | 可用阶段 | 状态 | 内置默认 `asr.model` | 内置默认 `refiner.model` | 凭据来源 / 环境变量 |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| **`chatgpt`** *（别名 `codex`）* | `refiner` | `✅` | — | `gpt-6.1-terra` *（默认 `effort = "low"`；锁定官方 `https://api.openai.com/v1/responses`，禁配 `base_url`、`api_key_env` 与 `chat-completions`）* | 官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`，`0600` 存于 `<app_home>/auth/chatgpt.json`；绝不读取 `~/.codex/auth.json`，绝不开 Fast） |
-| **`codex-cli`** | `refiner` | `✅` | — | `gpt-6.1-terra` *（目录缺失时仅默认回退 `gpt-6-luna`；默认 `effort = "low"`；禁配 `base_url`、`api_key_env` 与非 `"auto"` `api`）* | 本机官方 `codex` CLI（`>= 0.177.3`，经 `codex app-server`，仅限 ChatGPT 订阅；绝不读取 `~/.codex/auth.json`；动态屏蔽 MCP 与工具；不主动传 Fast） |
+| **`chatgpt`** *（别名 `codex`）* | `refiner` | `✅` | — | `gpt-6.1-terra` *（默认 `effort = "low"`；锁定官方 `https://api.openai.com/v1/responses`，禁配 `base_url`、`api_key_env` 与 `chat-completions`）* | 官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`，`0600` 存于 `<app_home>/auth/chatgpt.json`；绝不读取 `~/.codex/auth.json`；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传） |
+| **`codex-cli`** | `refiner` | `✅` | — | `gpt-6.1-terra` *（目录缺失时仅默认回退 `gpt-6-luna`；默认 `effort = "low"`；禁配 `base_url`、`api_key_env` 与非 `"auto"` `api`）* | 本机官方 `codex` CLI（`>= 0.177.3`，经 `codex app-server`，仅限 ChatGPT 订阅；绝不读取 `~/.codex/auth.json`；动态屏蔽 MCP 与工具；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传且绝不修改 `~/.codex/config.toml`） |
 | **`agy`** | `refiner` | `✅` | — | `gemini-helium` *（默认 `effort = "low"`；需显式启用，不参与 `auto`）* | 复用本机已登录的 `agy` CLI *（零工具 `agy acp` stdio JSON-RPC + 增量续接前缀缓存）* |
 | **`deepseek`** | `asr`, `refiner` | `✅` | `deepseek-asr` *（官方 `POST /v1/tools/asr`；仅支持 `asr.api = "auto"`；21 语种自动识别，无热词/语言参数）* | `deepseek-flash` | `DEEPSEEK_API_KEY` *（兼容 `API_KEY_DEEPSEEK`；一把 Key 零配置跑通两段式）* |
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *（或单跳 `qwen3.8-omni-flash`）* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *（兼容 `ALI_API_KEY`）* |
@@ -63,7 +63,7 @@
 - **`asr.provider = "auto"`**（默认）：当显式 `asr.model` 明确归属某个已配置凭据的渠道（且未显式设置 `base_url` / `api_key_env`）时优先选该渠道，否则按 `openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow` 顺序选用首个已配置凭据的渠道。
 - **`refiner.provider = "auto"`**（默认，账单安全选路）：
   1. **显式配置优先**：若用户显式设置了 `refiner.base_url` 或 `refiner.api_key_env`，仍遵循既有“显式配置优先”规则推断并选用对应端点/密钥渠道。
-  2. 未显式配置 `base_url` / `api_key_env` 时，纯离线检查本机官方 ChatGPT OAuth 状态（`<app_home>/auth/chatgpt.json`，**绝不**读取 `~/.codex/auth.json`）。若处于已登录态（`connected`），零子进程首位优先选用 `chatgpt`（绝不开 Fast）。
+  2. 未显式配置 `base_url` / `api_key_env` 时，纯离线检查本机官方 ChatGPT OAuth 状态（`<app_home>/auth/chatgpt.json`，**绝不**读取 `~/.codex/auth.json`）。若处于已登录态（`connected`），零子进程首位优先选用 `chatgpt`（默认不发 Fast，仅用户手动开启 `[refiner] fast = true` 时按单轮透传）。
   3. 当官方 ChatGPT OAuth 未配置或已干净登出（`logged_out`）且 `refiner.api == "auto"` 时，轻量探测一次 `codex login status`：若确认为 ChatGPT 订阅登录，则自动选用 `codex-cli`（经本机官方 `codex app-server`）；若未安装、明确未登录或以 API Key 登录，则顺延下一步。
   4. 顺延选用已配置的付费 API Key 渠道（`openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`），均无可用凭据时干净降级为 `"off"`。
   5. **fail-closed 账单保护**：未显式配置 `base_url` / `api_key_env` 时，ChatGPT OAuth 任何已登录、待重登（`reauth_required`）、缺少 scope、权限异常或文件损坏态均锁死 `chatgpt`，绝不静默切换去扣付费 API Key。同样地，`codex login status` 轻量探测超时或返回异常输出时也会 fail-closed 锁定 `codex-cli`（绝不回落付费 API）；真实口述时仍会通过独立的 `codex app-server` 握手（`account/read` / `config/read`，同样拒绝 API Key 与自定义 `openai_base_url`）尝试自动恢复并刷新运行态为就绪，仅在独立握手仍失败时才回退粘贴识别原稿。
@@ -73,7 +73,7 @@
 
 ## 官方 Sign in with ChatGPT（OpenAI OAuth）登录与管理
 
-ChatGPT 订阅用户可通过官方 OpenAI OAuth 授权复用订阅额度，直连公开官方端点 `https://api.openai.com/v1/responses` 完成二阶段精修（规范渠道名 `chatgpt`，兼容别名 `codex`；默认 `gpt-6.1-terra`、`effort = "low"`，绝不开 Fast）：
+ChatGPT 订阅用户可通过官方 OpenAI OAuth 授权复用订阅额度，直连公开官方端点 `https://api.openai.com/v1/responses` 完成二阶段精修（规范渠道名 `chatgpt`，兼容别名 `codex`；默认 `gpt-6.1-terra`、`effort = "low"`，默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传）：
 
 ```bash
 agent-voice-input auth login [chatgpt|codex] [--profile NAME] [--new-account] [--no-browser] [--port PORT] [--timeout SEC]

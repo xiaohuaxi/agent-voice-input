@@ -226,12 +226,14 @@ class _UnavailableRefiner(BaseRefiner):
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
         recent_utterances: Sequence[Any] = (),
+        allow_fast: bool = True,
     ) -> RefinerResult:
         _ = (
             session_key,
             tracker,
             fallback_context,
             recent_utterances,
+            allow_fast,
             is_cancelled,
             cancel_token,
             mode,
@@ -822,14 +824,8 @@ class VoiceInputDaemon:
             )
             new_cat = "" if new_ready else (rt.status_category or "").strip().lower()
             new_model = (rt.model or "").strip() or cur_model
-            rt_plan_type = _codex_normalize_plan_type(rt.plan_type)
-            if rt_plan_type:
-                new_plan_type = rt_plan_type
-            elif new_ready or new_cat == "usage_limit":
-                new_plan_type = cur_plan_type
-            else:
-                new_plan_type = ""
-            new_fast = bool(self.cfg.refiner.fast)
+            new_plan_type = _codex_normalize_plan_type(rt.plan_type)
+            new_fast = self.cfg.refiner.fast is True
             if new_ready:
                 if not cur_ready or cur_state != "chatgpt" or cur_cat:
                     new_reason = "codex-cli ready (verified via app-server handshake)"
@@ -1027,7 +1023,7 @@ class VoiceInputDaemon:
             "base_url": "",
             "effort": "",
             "fast": bool(
-                self.cfg.refiner.fast
+                self.cfg.refiner.fast is True
                 and not ref_bypassed
                 and self.cfg.refiner.supports_fast(provider)
             ),

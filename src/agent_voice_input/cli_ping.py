@@ -22,7 +22,7 @@ DOCTOR_PING_TIMEOUT_SEC: float = 30.0
 
 STARTUP_PREFLIGHT_TIMEOUT_SEC: float = 8.0
 
-_CODEX_PLAN_TYPE_MSG_RE = re.compile(r"\bChatGPT plan=([A-Za-z0-9_-]{1,32})\b")
+_CODEX_PLAN_TYPE_MSG_RE = re.compile(r"\bChatGPT plan=([A-Za-z0-9_-]{1,32})(?=[;\s]|$)")
 
 
 def _build_ping_http_spec(

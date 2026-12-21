@@ -565,6 +565,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
 
     provider_name = "openai"
     _supports_oauth_account_pin = True
+    _supports_allow_fast = True
 
     def __init__(
         self,
@@ -585,7 +586,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         self.cfg = cfg
         self.env: Mapping[str, str] = os.environ if env is None else dict(env)
         self.creds = creds or resolve_credentials(cfg, self.env)
-        self.fast: bool = bool(cfg.refiner.fast) if fast is None else bool(fast)
+        self.fast: bool = (cfg.refiner.fast is True) if fast is None else (fast is True)
         self.transport = transport
         self.clock_fn, self.sleep_fn, self.rand_fn = clock_fn, sleep_fn, rand_fn
         self._auth_dir: Path | None = Path(auth_dir) if auth_dir is not None else None
@@ -1059,7 +1060,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             payload["prompt_cache_key"] = session_uuid
         # Opt-in Fast mode (default False): only attach service_tier="priority" for
         # official OpenAI /v1/responses requests (chatgpt OAuth or official openai API).
-        use_fast = self.fast if fast is None else bool(fast)
+        use_fast = (self.fast is True) if fast is None else (fast is True)
         if use_fast and self.provider_name in ("chatgpt", "openai") and is_official_responses:
             payload["service_tier"] = "priority"
         eff = (effort or "").strip().lower()
@@ -1369,8 +1370,10 @@ class OpenAIResponsesRefiner(BaseRefiner):
         recent_utterances: Sequence[RecentUtterance] = (),
         pinned_profile: str | None = None,
         expected_account_sub: str | None = None,
+        allow_fast: bool = True,
     ) -> RefinerResult:
         _ = general_history_eviction_epoch
+        effective_fast = self.fast is True and allow_fast is True
         model = self._select_request_model()
         if self.provider_name == "openai-compatible":
             if not self.cfg.refiner.base_url.strip():
@@ -1503,6 +1506,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 final_block=final_block,
                 session_uuid=sess_uuid,
                 url=target.url,
+                fast=effective_fast,
             )
             return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 

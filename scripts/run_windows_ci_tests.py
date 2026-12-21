@@ -60,6 +60,7 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_general_history_persistence",
     "tests.test_wave1_bundle3_asr_audio",
     "tests.test_wave1_bundle4_refiner_cache",
+    "tests.test_refiner_fast_optin",
     "tests.test_hud_language",
     "tests.test_diagnose",
     "tests.test_diag_observability",

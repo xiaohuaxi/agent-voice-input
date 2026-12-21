@@ -18,9 +18,9 @@ context_blocks[0]      (optional, agent & general, byte-constant across turns)
   <vocabulary_hints read_only="true">  <= 350 items / 3,000 chars (personal.txt)
 context_blocks[1]      (optional, agent cold-start, <= min(40_000, max_chars//2))
   <prior_session_reference read_only="true" scope="same_workspace_previous_session">
-context_blocks[m..k-1] (agent: forward-anchored 50K blocks; OR general opt-in: 10K blocks, 40K cap)
+context_blocks[m..k-1] (agent: forward-anchored 50K blocks; OR general default-on: 10K blocks, 40K cap)
   <session_reference_log read_only="true">   (agent sealed + active trailing block)
-  <personal_dictation_log read_only="true">  (general opt-in sealed + active trailing block)
+  <personal_dictation_log read_only="true">  (general default-on sealed + active trailing block)
 ------------------------------------------------------------------------------
 final_block            (per-turn dynamic tail)
   1. [optional agent] <workspace_git_status read_only="true">
