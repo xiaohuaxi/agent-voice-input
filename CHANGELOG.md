@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.9] - 2026-12-21
+
+### Fixed
+- **Prevented cross-tab mis-paste in multi-tab WSL2 and native Windows terminals without `[#token]` fingerprints**:
+  - Added `normalize_terminal_title_for_drift()` in `platform_common.py` and matching `Get-NormalizedTerminalTitle()` in `win_shim.ps1` to pass mutually exclusive `expect_title` checks when a terminal window lacks an explicit `[#token]` fingerprint and is not a bare Windows shell title.
+  - Stripped transient TUI spinner animations and elevation prefixes while preserving tab and `tmux` indices (such as `[1/2]` and `0:0.1`), enforcing pre-clipboard and pre-paste double-checks that abort cross-tab paste and fall back cleanly to persistent clipboard write, alongside native PowerShell tests covering paste rollback and preservation of newly copied user clipboard content.
+
 ## [0.27.8] - 2026-12-21
 
 ### Added
@@ -611,7 +618,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.8...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.9...HEAD
+[0.27.9]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.8...v0.27.9
 [0.27.8]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.7...v0.27.8
 [0.27.7]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.6...v0.27.7
 [0.27.6]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.5...v0.27.6

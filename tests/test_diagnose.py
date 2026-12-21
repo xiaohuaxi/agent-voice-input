@@ -629,7 +629,7 @@ class TestDiagnoseStartupFields(unittest.TestCase):
                 ts_iso="2026-12-20T08:00:00+00:00",
                 env=env,
                 cfg=Config(),
-                version="0.27.8",
+                version="0.27.9",
                 build_id="deadbeef",
             )
             tr_path = append_transcript_record(tr_dir, rec, now_ts=1797753600.0)
@@ -1006,7 +1006,7 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
         # Direct format_live_diagnostics_markdown with forged summary reason keys & legacy retries without reasons
         hand_md = format_live_diagnostics_markdown(
             {
-                "version": "0.27.8",
+                "version": "0.27.9",
                 "diag_elapsed_ms": 2,
                 "requested_last": 1,
                 "daemon": {
@@ -1355,7 +1355,7 @@ class TestDiagnoseAndStatusHumanPresentation(unittest.TestCase):
         # Direct format_live_diagnostics_markdown with unsanitized legacy payload (incl. LF & CRLF multiline)
         direct_md = format_live_diagnostics_markdown(
             {
-                "version": "0.27.8",
+                "version": "0.27.9",
                 "diag_elapsed_ms": 1,
                 "requested_last": 4,
                 "daemon": {
@@ -1592,7 +1592,7 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
             # 1. No failed/ dir -> count 0, no Failed line, and failed/ must NOT be created
             for online, expected_rc in ((False, 1), (True, 0)):
                 fake_resp = (
-                    {"ok": True, "pid": 1234, "state": "idle", "version": "0.27.8", "pending_count": 0}
+                    {"ok": True, "pid": 1234, "state": "idle", "version": "0.27.9", "pending_count": 0}
                     if online
                     else {"ok": False, "state": "stopped"}
                 )
@@ -1628,7 +1628,7 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
 
             for online, expected_rc in ((True, 0), (False, 1)):
                 fake_resp = (
-                    {"ok": True, "pid": 2345, "state": "idle", "version": "0.27.8", "pending_count": 0}
+                    {"ok": True, "pid": 2345, "state": "idle", "version": "0.27.9", "pending_count": 0}
                     if online
                     else {"ok": False, "state": "stopped"}
                 )
@@ -1699,7 +1699,7 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
 
             def _fake_online_probe(_rt, *, timeout_sec=8.0, history=None):
                 del timeout_sec
-                out = {"ok": True, "pid": 5678, "state": "idle", "version": "0.27.8", "pending_count": 0}
+                out = {"ok": True, "pid": 5678, "state": "idle", "version": "0.27.9", "pending_count": 0}
                 if history is not None:
                     out["recent_results"] = recs_12[-history:] if history > 0 else []
                     out["last_result"] = recs_12[-1]
@@ -1794,7 +1794,7 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
                 "ok": True,
                 "pid": 7777,
                 "state": "idle",
-                "version": "0.27.8",
+                "version": "0.27.9",
                 "pending_count": 0,
                 "shim_ok": True,
                 "config_sig": orig_sig,
@@ -1932,7 +1932,7 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
             # 6. Backward compatibility: hand-crafted legacy payload without config_drift keys renders cleanly
             legacy_md = format_live_diagnostics_markdown(
                 {
-                    "version": "0.27.8",
+                    "version": "0.27.9",
                     "diag_elapsed_ms": 1,
                     "requested_last": 10,
                     "daemon": {
@@ -1960,7 +1960,7 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
 
             # 6b. Hand-crafted dirty config_drift_reason containing a private path is replaced by safe fallback
             dirty_payload_base = {
-                "version": "0.27.8",
+                "version": "0.27.9",
                 "diag_elapsed_ms": 1,
                 "requested_last": 10,
                 "daemon": {
@@ -2119,7 +2119,7 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
                     "ok": True,
                     "pid": 8888,
                     "state": "idle",
-                    "version": "0.27.8",
+                    "version": "0.27.9",
                     "pending_count": 0,
                     "shim_ok": True,
                     "recent_results": [live_dup, live_mem_only],
