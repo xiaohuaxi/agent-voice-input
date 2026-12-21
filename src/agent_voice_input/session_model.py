@@ -135,15 +135,6 @@ def _infer_structured_cli_prefix(title: str) -> str | None:
     return "agy" if w == "antigravity" else w
 
 
-def normalize_explicit_windows_shell_title(window_title: str) -> str:
-    """Return normalized explicit Windows shell prompt title for same-window tab-switch guards, or ``''``."""
-    if not is_explicit_windows_shell_title(window_title):
-        return ""
-    body = strip_window_title_prefixes(window_title)
-    body = re.sub(r"\s+", " ", body).strip().replace("\\", "/")
-    return body.lower()
-
-
 def parse_window_title_hint(window_title: str) -> TitleHint | None:
     """Extract O(1) session tag or Codex UUID from foreground terminal window title."""
     if not window_title or not window_title.strip():
@@ -181,6 +172,8 @@ def parse_window_title_hint(window_title: str) -> TitleHint | None:
             structured_cli_prefix=bool(structured_cli),
         )
 
+    # Bare UUIDs adjacent to path separators (/ or \) are excluded by _FULL_UUID_RE
+    # so directory segments like `/mnt/<uuid>` or `C:\work\<uuid>` fall back to title comparison.
     uuid_matches = list(_FULL_UUID_RE.finditer(clean_title))
     if uuid_matches:
         tok = uuid_matches[-1].group(1).lower()

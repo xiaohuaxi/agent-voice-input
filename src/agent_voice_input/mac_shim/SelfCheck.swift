@@ -1870,6 +1870,7 @@ func runSelfCheck() -> Int32 {
         }
 
         let hudLayoutCases = try runHudLayoutSelfCheck()
+        let pasteGuardChecks = try runPasteGuardSelfCheck()
 
         #if arch(arm64)
         let archName = "arm64"
@@ -1878,10 +1879,422 @@ func runSelfCheck() -> Int32 {
         #else
         let archName = "unknown"
         #endif
-        writeJsonLine(["ok": true, "mode": "self-check", "arch": archName, "rcontrol_vk": String(format: "0x%02X", rctrl.primaryKeyCode), "rcontrol_mask": String(format: "0x%04X", rctrl.deviceMask), "ui_culture": hostUiCulture(), "ax_trusted": AXIsProcessTrusted(), "listen_event_access": CGPreflightListenEventAccess(), "hud_layout_cases": hudLayoutCases, "hotkey_fsm_checks": hotkeyFsmChecks, "audio_status": audioSt])
+        writeJsonLine(["ok": true, "mode": "self-check", "arch": archName, "rcontrol_vk": String(format: "0x%02X", rctrl.primaryKeyCode), "rcontrol_mask": String(format: "0x%04X", rctrl.deviceMask), "ui_culture": hostUiCulture(), "ax_trusted": AXIsProcessTrusted(), "listen_event_access": CGPreflightListenEventAccess(), "hud_layout_cases": hudLayoutCases, "hotkey_fsm_checks": hotkeyFsmChecks, "paste_guard_checks": pasteGuardChecks, "audio_status": audioSt])
         return 0
     } catch {
         fputs("self-check error: \(error.localizedDescription)\n", stderr)
         return 1
     }
+}
+
+private func runPasteGuardSelfCheck() throws -> Int {
+    var checks = 0
+    func assertPG(_ cond: Bool, _ msg: String) throws {
+        if !cond {
+            throw NSError(domain: "SelfCheck", code: 30, userInfo: [NSLocalizedDescriptionKey: "paste guard self-check failed: \(msg)"])
+        }
+        checks += 1
+    }
+
+    // 1. Swift <-> Python equivalence matrix for normalizeTerminalTitleForDrift
+    let normCases: [(String, String)] = [
+        ("", ""),
+        ("   ", ""),
+        ("  \u{280b} \u{25d1} \u{2734}  ", ""),
+        ("Administrator:", ""),
+        ("Administrator: \u{280b}", ""),
+        ("\u{7ba1}\u{7406}\u{5458}: \u{25cf}", ""),
+        ("\u{280b} agent-voice-input", "agent-voice-input"),
+        ("\u{2819} agent-voice-input", "agent-voice-input"),
+        ("\u{25d0}   build   task  ", "build task"),
+        ("\u{2733} Claude Code", "Claude Code"),
+        ("\u{00b7} Claude Code", "Claude Code"),
+        ("foo * bar", "foo * bar"),
+        ("* foo * bar", "foo * bar"),
+        ("repo \u{280b} build", "repo build"),
+        ("[1/2] \u{280b} zsh", "[1/2] zsh"),
+        ("[1/2] \u{2819} zsh", "[1/2] zsh"),
+        ("[2/2] zsh", "[2/2] zsh"),
+        ("Administrator: [1/2] \u{280b} zsh", "[1/2] zsh"),
+        ("[1/2] Administrator: \u{280b} repo", "[1/2] repo"),
+        ("0:0.0 \"bash\"", "0:0.0 \"bash\""),
+        ("0:0.1 \"bash\"", "0:0.1 \"bash\""),
+        ("0:0.0 \u{280b} \"bash\"", "0:0.0 \"bash\""),
+        ("[1/2] 0:0.1 \u{280b} zsh", "[1/2] 0:0.1 zsh"),
+        ("[1/2] \u{280b}", "[1/2]"),
+        ("1:2* \u{7ba1}\u{7406}\u{5458}: \u{25cf} repo", "1:2* repo"),
+    ]
+    for (raw, want) in normCases {
+        let got = normalizeTerminalTitleForDrift(raw)
+        try assertPG(got == want, "normalizeTerminalTitleForDrift(\(raw.debugDescription)) got \(got.debugDescription) want \(want.debugDescription)")
+    }
+    try assertPG(
+        normalizeTerminalTitleForDrift("[1/2] zsh") != normalizeTerminalTitleForDrift("[2/2] zsh"),
+        "distinct [1/2] vs [2/2] indices must not collide"
+    )
+    try assertPG(
+        normalizeTerminalTitleForDrift("0:0.0 bash") != normalizeTerminalTitleForDrift("0:0.1 bash"),
+        "distinct 0:0.0 vs 0:0.1 indices must not collide"
+    )
+
+    // 2. Swift <-> Python equivalence matrix for extractTitleSessionToken (3 formats, priority, last-match)
+    let tokenCases: [(String, String)] = [
+        ("", ""),
+        ("feat/codex-config", ""),
+        ("[1/2] zsh", ""),
+        ("short [#12345]", ""),
+        ("claude [claude:#DEADBEEF]", "deadbeef"),
+        ("codex [codex:12345678]", "12345678"),
+        ("agy [agy:#a1b2c3d4]", "a1b2c3d4"),
+        ("agy \u{00b7} ~/repo [#a1b2c3d4]", "a1b2c3d4"),
+        ("claude [\u{00a7}AbCdEf] [@devbox]", "abcdef"),
+        ("codex [#1a2b3c][@devbox]", "1a2b3c"),
+        ("codex 12345678-1111-2222-3333-444444444444", "12345678-1111-2222-3333-444444444444"),
+        ("old [#11112222] new [#33334444]", "33334444"),
+        ("old [claude:#11112222] new [codex:#33334444]", "33334444"),
+        ("11111111-1111-1111-1111-111111111111 22222222-2222-2222-2222-222222222222", "22222222-2222-2222-2222-222222222222"),
+        ("12345678-1111-2222-3333-444444444444 [#aabbccdd] [claude:#DEADBEEF]", "deadbeef"),
+        ("12345678-1111-2222-3333-444444444444 [#aabbccdd]", "aabbccdd"),
+        // M1: Bare UUIDs adjacent to POSIX/Windows path separators are excluded; standalone/explicit tags preserved
+        ("[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444", ""),
+        ("[2/2] root@box:/mnt/12345678-1111-4222-8333-444444444444", ""),
+        ("C:\\mnt\\12345678-1111-4222-8333-444444444444", ""),
+        ("dev@win:C:\\work\\12345678-1111-4222-8333-444444444444", ""),
+        ("~/12345678-1111-4222-8333-444444444444/sub", ""),
+        ("12345678-1111-4222-8333-444444444444/sub", ""),
+        ("12345678-1111-4222-8333-444444444444\\sub", ""),
+        ("codex 0196abcd-1111-4222-8333-444444444444", "0196abcd-1111-4222-8333-444444444444"),
+        ("0196abcd-1111-4222-8333-444444444444 - codex", "0196abcd-1111-4222-8333-444444444444"),
+        ("dev@box:/mnt/12345678-1111-4222-8333-444444444444 [codex:#a1b2c3d4]", "a1b2c3d4"),
+        ("dev@box:/mnt/12345678-1111-4222-8333-444444444444 [#a1b2c3d4]", "a1b2c3d4"),
+        // M2: Explicit Windows shell titles veto token extraction (parity with Python & PowerShell)
+        ("pwsh | C:/work/[#12345678]", ""),
+        ("pwsh \u{00b7} ~/work/[#12345678]", ""),
+        ("[1/2] Administrator: pwsh | C:/work/[#12345678]", ""),
+        ("\u{7ba1}\u{7406}\u{5458}: powershell | C:\\work\\[claude:#12345678]", ""),
+        ("cmd | C:/work/12345678-1234-1234-1234-1234567890ab", ""),
+        ("PS ~/work/12345678-1111-4222-8333-444444444444", ""),
+        ("PS ~/work/[#12345678]", ""),
+        ("PS C:\\work\\[#12345678]", ""),
+        ("PS \\\\server\\share\\[#12345678]", ""),
+        ("C:\\work\\[#12345678]", ""),
+        ("C:/work/[#12345678]", ""),
+    ]
+    for (raw, want) in tokenCases {
+        let got = extractTitleSessionToken(raw)
+        try assertPG(got == want, "extractTitleSessionToken(\(raw.debugDescription)) got \(got.debugDescription) want \(want.debugDescription)")
+    }
+
+    // 3. matchesPasteTitleExpectation matrix
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "claude \u{00b7} repo [#A1B2C3D4] running", expectSessionToken: "a1b2c3d4", expectTitle: ""), "token match ignores dynamic suffix & case")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "claude \u{00b7} repo [#deadbeef]", expectSessionToken: "a1b2c3d4", expectTitle: ""), "token mismatch rejected")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "", expectSessionToken: "a1b2c3d4", expectTitle: ""), "empty title fails closed under token expectation")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "[1/2] zsh", expectSessionToken: "a1b2c3d4", expectTitle: ""), "missing token fails closed under token expectation")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "[1/2] \u{2819} zsh", expectSessionToken: "", expectTitle: "[1/2] \u{280b} zsh"), "title match ignores spinner variation")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "[2/2] zsh", expectSessionToken: "", expectTitle: "[1/2] zsh"), "tab index change rejected")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "0:0.1 bash", expectSessionToken: "", expectTitle: "0:0.0 bash"), "tmux pane index change rejected")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "", expectSessionToken: "", expectTitle: "[1/2] zsh"), "empty title fails closed under title expectation")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "\u{280b} \u{25d0}", expectSessionToken: "", expectTitle: "[1/2] zsh"), "pure spinner fails closed under title expectation")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "[1/2] zsh [#a1b2c3d4]", expectSessionToken: "", expectTitle: "[1/2] zsh"), "newly appearing token fails closed under title-only expectation")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "[2/2] root@box:/mnt/12345678-1111-4222-8333-444444444444", expectSessionToken: "", expectTitle: "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444"), "path UUID does not bypass cross-tab title comparison")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "pwsh | C:/work/[#12345678]", expectSessionToken: "", expectTitle: "pwsh | C:/work/[#12345678]"), "explicit pwsh shell title with [#token] in path matches same expect_title")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "PS ~/work/12345678-1111-4222-8333-444444444444", expectSessionToken: "", expectTitle: "PS ~/work/12345678-1111-4222-8333-444444444444"), "explicit PS tilde shell title with UUID in path matches same expect_title")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "", expectSessionToken: "", expectTitle: ""), "no expectation allows empty title")
+
+    // 4. Isolated NSPasteboard + injected focus/AX/keystroke gate checks (zero real clipboard or CGEvent side effects)
+    let pgPb = NSPasteboard(name: NSPasteboard.Name("avi.selfcheck.pasteguard.\(ProcessInfo.processInfo.processIdentifier).\(monotonicMs())"))
+    let pgGuard = PasteboardGuard(pasteboard: pgPb, restoreDelayMs: 5000)
+    defer {
+        pgGuard.shutdown()
+        pgPb.releaseGlobally()
+    }
+
+    func hasTransientMarkers(_ pb: NSPasteboard) -> Bool {
+        guard let types = pb.types else { return false }
+        return types.contains(PasteboardGuard.transientType) || types.contains(PasteboardGuard.ownTransientMarker)
+    }
+
+    func runManagedCase(
+        label: String,
+        pasteText: String,
+        fallbackText: String,
+        expectation: PasteFocusExpectation,
+        focusProvider: @escaping () -> PasteFocusSnapshot,
+        probedTitle: String,
+        asyncProbe: Bool = true
+    ) throws -> (outcome: ManagedPasteOutcome, postCount: Int) {
+        pgGuard.cancelPendingRestore()
+        pgPb.clearContents()
+        try assertPG(pgPb.setString("prior_user_clip", forType: .string), "\(label): seed prior clip")
+        var postCount = 0
+        var capturedOutcome: ManagedPasteOutcome?
+        runManagedPastePipeline(
+            pasteText: pasteText,
+            fallbackText: fallbackText,
+            expectation: expectation,
+            deadlineMonoMs: monotonicMs() &+ 2500,
+            pasteboardGuard: pgGuard,
+            checkFocus: focusProvider,
+            isHotkeyOrModifierHeld: { false },
+            probeAxTitleAsync: { _, _, done in
+                if asyncProbe {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        DispatchQueue.main.async {
+                            done(probedTitle)
+                        }
+                    }
+                } else {
+                    done(probedTitle)
+                }
+            },
+            prepareCmdV: {
+                return { postCount += 1 }
+            },
+            completion: { out in
+                capturedOutcome = out
+            }
+        )
+        let waitLimit = Date().addingTimeInterval(2.5)
+        while capturedOutcome == nil && Date() < waitLimit {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+        }
+        guard let outcome = capturedOutcome else {
+            throw NSError(domain: "SelfCheck", code: 31, userInfo: [NSLocalizedDescriptionKey: "\(label): managed paste timed out"])
+        }
+        return (outcome, postCount)
+    }
+
+    func verifyRefused(
+        _ label: String,
+        outcome: ManagedPasteOutcome,
+        postCount: Int,
+        expectedFallback: String
+    ) throws {
+        try assertPG(outcome.ok && !outcome.posted && outcome.clipboard, "\(label): expected ok=true posted=false clipboard=true")
+        try assertPG(outcome.reason == "focus_changed", "\(label): expected reason=focus_changed got \(outcome.reason)")
+        try assertPG(postCount == 0, "\(label): refused paste must NOT post keystroke (got \(postCount))")
+        try assertPG(!hasTransientMarkers(pgPb), "\(label): refused paste must NOT write transient pasteboard markers")
+        let stored = pgPb.string(forType: .string) ?? ""
+        try assertPG(!stored.isEmpty && stored == expectedFallback, "\(label): refused paste must persist non-empty fallback text (got \(stored.debugDescription))")
+        try assertPG(outcome.clipSeq != nil && outcome.clipSeq == pgPb.changeCount, "\(label): refused paste must report exact owned clipSeq")
+        try assertPG(!pgGuard.restorePending, "\(label): refused paste must NOT arm restore timer")
+    }
+
+    // 4a) expect_hwnd mismatch
+    let hwndExp = PasteFocusExpectation(bundleId: "com.mitchellh.ghostty", process: "Ghostty", hwnd: 101)
+    let hwndRes = try runManagedCase(
+        label: "refuse_hwnd_mismatch",
+        pasteText: "voice_hwnd",
+        fallbackText: "fb_hwnd_fallback",
+        expectation: hwndExp,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: hwndExp, curName: "Ghostty", curBundleId: "com.mitchellh.ghostty", curPid: 500, curHwnd: 202)
+        },
+        probedTitle: "[1/2] zsh"
+    )
+    try verifyRefused("refuse_hwnd_mismatch", outcome: hwndRes.outcome, postCount: hwndRes.postCount, expectedFallback: "fb_hwnd_fallback")
+
+    // 4b) expect_title mismatch ([1/2] zsh -> [2/2] zsh)
+    let titleExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, title: "[1/2] \u{280b} zsh")
+    let titleMismatchRes = try runManagedCase(
+        label: "refuse_title_mismatch",
+        pasteText: "voice_title",
+        fallbackText: "fb_title_fallback",
+        expectation: titleExp,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: titleExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+        },
+        probedTitle: "[2/2] zsh"
+    )
+    try verifyRefused("refuse_title_mismatch", outcome: titleMismatchRes.outcome, postCount: titleMismatchRes.postCount, expectedFallback: "fb_title_fallback")
+
+    // 4c) expect_session_token mismatch
+    let tokExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, sessionToken: "a1b2c3d4")
+    let tokMismatchRes = try runManagedCase(
+        label: "refuse_token_mismatch",
+        pasteText: "voice_tok",
+        fallbackText: "fb_tok_fallback",
+        expectation: tokExp,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: tokExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+        },
+        probedTitle: "claude \u{00b7} other [#deadbeef]"
+    )
+    try verifyRefused("refuse_token_mismatch", outcome: tokMismatchRes.outcome, postCount: tokMismatchRes.postCount, expectedFallback: "fb_tok_fallback")
+
+    // 4d) Empty / timed-out AX title fail-closed (both title & token expectations)
+    let emptyTitleRes = try runManagedCase(
+        label: "refuse_empty_ax_title",
+        pasteText: "voice_empty",
+        fallbackText: "fb_empty_title_fallback",
+        expectation: titleExp,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: titleExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+        },
+        probedTitle: ""
+    )
+    try verifyRefused("refuse_empty_ax_title", outcome: emptyTitleRes.outcome, postCount: emptyTitleRes.postCount, expectedFallback: "fb_empty_title_fallback")
+
+    let emptyTokRes = try runManagedCase(
+        label: "refuse_empty_ax_token",
+        pasteText: "voice_empty_tok",
+        fallbackText: "fb_empty_tok_fallback",
+        expectation: tokExp,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: tokExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+        },
+        probedTitle: ""
+    )
+    try verifyRefused("refuse_empty_ax_token", outcome: emptyTokRes.outcome, postCount: emptyTokRes.postCount, expectedFallback: "fb_empty_tok_fallback")
+
+    // 4e) Focus hwnd shifted while AX probe was in flight
+    var focusCallIdx = 0
+    let midShiftRes = try runManagedCase(
+        label: "refuse_mid_probe_hwnd_shift",
+        pasteText: "voice_shift",
+        fallbackText: "fb_shift_fallback",
+        expectation: titleExp,
+        focusProvider: {
+            focusCallIdx += 1
+            let liveHwnd = (focusCallIdx == 1) ? 101 : 202
+            return evaluatePasteFocusMatch(expectation: titleExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: liveHwnd)
+        },
+        probedTitle: "[1/2] zsh"
+    )
+    try verifyRefused("refuse_mid_probe_hwnd_shift", outcome: midShiftRes.outcome, postCount: midShiftRes.postCount, expectedFallback: "fb_shift_fallback")
+
+    // 4f) Matching path: same session token + dynamic suffix -> posts keystroke, writes transient, arms restore
+    let tokMatchRes = try runManagedCase(
+        label: "allow_token_dynamic_suffix",
+        pasteText: "voice_tok_ok",
+        fallbackText: "fb_unused",
+        expectation: tokExp,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: tokExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+        },
+        probedTitle: "claude \u{00b7} repo [#A1B2C3D4] running tests"
+    )
+    try assertPG(tokMatchRes.outcome.ok && tokMatchRes.outcome.posted && tokMatchRes.outcome.clipboard && tokMatchRes.outcome.reason == "ok" && tokMatchRes.outcome.clipSeq == nil, "allow_token_dynamic_suffix: expected posted=true reason=ok")
+    try assertPG(tokMatchRes.postCount == 1, "allow_token_dynamic_suffix: expected 1 posted keystroke")
+    try assertPG(hasTransientMarkers(pgPb), "allow_token_dynamic_suffix: expected transient pasteboard markers")
+    try assertPG(pgPb.string(forType: .string) == "voice_tok_ok", "allow_token_dynamic_suffix: expected transient paste text")
+    try assertPG(pgGuard.restorePending, "allow_token_dynamic_suffix: expected pending restore armed")
+    try assertPG(pgGuard.flushPendingRestore() && pgPb.string(forType: .string) == "prior_user_clip", "allow_token_dynamic_suffix: flush restores prior_user_clip")
+
+    // 4g) Matching path: spinner-only variation on expect_title -> posts keystroke, writes transient, arms restore
+    let spinMatchRes = try runManagedCase(
+        label: "allow_spinner_variation",
+        pasteText: "voice_spin_ok",
+        fallbackText: "fb_unused",
+        expectation: titleExp,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: titleExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+        },
+        probedTitle: "[1/2] \u{2819} zsh"
+    )
+    try assertPG(spinMatchRes.outcome.ok && spinMatchRes.outcome.posted && spinMatchRes.outcome.clipboard && spinMatchRes.outcome.reason == "ok" && spinMatchRes.outcome.clipSeq == nil, "allow_spinner_variation: expected posted=true reason=ok")
+    try assertPG(spinMatchRes.postCount == 1, "allow_spinner_variation: expected 1 posted keystroke")
+    try assertPG(hasTransientMarkers(pgPb), "allow_spinner_variation: expected transient pasteboard markers")
+    try assertPG(pgPb.string(forType: .string) == "voice_spin_ok", "allow_spinner_variation: expected transient paste text")
+    try assertPG(pgGuard.restorePending, "allow_spinner_variation: expected pending restore armed")
+    try assertPG(pgGuard.flushPendingRestore() && pgPb.string(forType: .string) == "prior_user_clip", "allow_spinner_variation: flush restores prior_user_clip")
+
+    // 4h) M1 & M2 managed pipeline checks: cross-tab path UUID rejected; explicit Windows shell same title allowed
+    let pathUuidExp = PasteFocusExpectation(
+        bundleId: "org.alacritty",
+        process: "Alacritty",
+        hwnd: 101,
+        title: "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444"
+    )
+    let pathUuidDriftRes = try runManagedCase(
+        label: "refuse_path_uuid_cross_tab",
+        pasteText: "voice_path_uuid",
+        fallbackText: "fb_path_uuid_fallback",
+        expectation: pathUuidExp,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: pathUuidExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+        },
+        probedTitle: "[2/2] root@box:/mnt/12345678-1111-4222-8333-444444444444"
+    )
+    try verifyRefused("refuse_path_uuid_cross_tab", outcome: pathUuidDriftRes.outcome, postCount: pathUuidDriftRes.postCount, expectedFallback: "fb_path_uuid_fallback")
+
+    for (shellLbl, shellTitle) in [
+        ("allow_explicit_pwsh_title", "pwsh | C:/work/[#12345678]"),
+        ("allow_explicit_ps_tilde_uuid_title", "PS ~/work/12345678-1111-4222-8333-444444444444"),
+    ] {
+        let shellExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, title: shellTitle)
+        let shellRes = try runManagedCase(
+            label: shellLbl,
+            pasteText: "voice_shell_ok",
+            fallbackText: "fb_unused",
+            expectation: shellExp,
+            focusProvider: {
+                evaluatePasteFocusMatch(expectation: shellExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+            },
+            probedTitle: shellTitle
+        )
+        try assertPG(shellRes.outcome.ok && shellRes.outcome.posted && shellRes.outcome.clipboard && shellRes.outcome.reason == "ok" && shellRes.outcome.clipSeq == nil, "\(shellLbl): expected posted=true reason=ok")
+        try assertPG(shellRes.postCount == 1, "\(shellLbl): expected 1 posted keystroke")
+        try assertPG(pgGuard.flushPendingRestore() && pgPb.string(forType: .string) == "prior_user_clip", "\(shellLbl): flush restores prior_user_clip")
+    }
+
+    // 4i) m1: Production runManagedPastePipeline auto-restore timer closure (short 30ms delay, NO manual flushPendingRestore)
+    let autoPb = NSPasteboard(name: NSPasteboard.Name("avi.selfcheck.pasteguard.autorestore.\(ProcessInfo.processInfo.processIdentifier).\(monotonicMs())"))
+    let autoGuard = PasteboardGuard(pasteboard: autoPb, restoreDelayMs: 30)
+    defer {
+        autoGuard.shutdown()
+        autoPb.releaseGlobally()
+    }
+    autoPb.clearContents()
+    try assertPG(autoPb.setString("auto_restore_prior_clip", forType: .string), "auto_restore_timer: seed prior clip")
+    var autoPostCount = 0
+    var autoOutcome: ManagedPasteOutcome?
+    var sawTransientAtCompletion = false
+    var sawRestorePendingAtCompletion = false
+    var sawVoiceTextAtCompletion = false
+    runManagedPastePipeline(
+        pasteText: "voice_auto_restore_ok",
+        fallbackText: "fb_unused",
+        expectation: titleExp,
+        deadlineMonoMs: monotonicMs() &+ 2500,
+        pasteboardGuard: autoGuard,
+        checkFocus: {
+            evaluatePasteFocusMatch(expectation: titleExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
+        },
+        isHotkeyOrModifierHeld: { false },
+        probeAxTitleAsync: { _, _, done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.main.async {
+                    done("[1/2] \u{2819} zsh")
+                }
+            }
+        },
+        prepareCmdV: {
+            return { autoPostCount += 1 }
+        },
+        completion: { out in
+            sawTransientAtCompletion = hasTransientMarkers(autoPb)
+            sawRestorePendingAtCompletion = autoGuard.restorePending
+            sawVoiceTextAtCompletion = (autoPb.string(forType: .string) == "voice_auto_restore_ok")
+            autoOutcome = out
+        }
+    )
+    let autoDoneLimit = Date().addingTimeInterval(2.5)
+    while autoOutcome == nil && Date() < autoDoneLimit {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.005))
+    }
+    guard let autoOut = autoOutcome else {
+        throw NSError(domain: "SelfCheck", code: 32, userInfo: [NSLocalizedDescriptionKey: "auto_restore_timer: managed paste timed out"])
+    }
+    try assertPG(autoOut.ok && autoOut.posted && autoOut.clipboard && autoOut.reason == "ok" && autoOut.clipSeq == nil, "auto_restore_timer: expected posted=true reason=ok")
+    try assertPG(autoPostCount == 1, "auto_restore_timer: expected 1 posted keystroke")
+    try assertPG(sawTransientAtCompletion && sawVoiceTextAtCompletion && sawRestorePendingAtCompletion, "auto_restore_timer: expected transient text & armed restore at completion")
+    let autoRestoreLimit = Date().addingTimeInterval(1.5)
+    while (autoGuard.restorePending || autoPb.string(forType: .string) != "auto_restore_prior_clip") && Date() < autoRestoreLimit {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    try assertPG(!autoGuard.restorePending, "auto_restore_timer: restorePending must clear automatically without flushPendingRestore")
+    try assertPG(autoPb.string(forType: .string) == "auto_restore_prior_clip", "auto_restore_timer: original clipboard must be restored automatically by timer")
+
+    return checks
 }

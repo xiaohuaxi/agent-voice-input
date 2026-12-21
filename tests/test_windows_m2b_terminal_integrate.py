@@ -42,9 +42,11 @@ from agent_voice_input import session_registry  # noqa: E402
 from agent_voice_input import session_title  # noqa: E402
 from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock  # noqa: E402
 from agent_voice_input.config import ConfigError  # noqa: E402
+from agent_voice_input.platform_win_shim import (  # noqa: E402
+    normalize_explicit_windows_shell_title,
+)
 from agent_voice_input.session_model import (  # noqa: E402
     TitleHint,
-    normalize_explicit_windows_shell_title,
     parse_window_title_hint,
 )
 
@@ -1514,6 +1516,11 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
             r"(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
             fn_body,
         )
+        # M1: bare UUID branch excludes path separators (/ and \) consistently with Python & Swift
+        self.assertIn(
+            r"(?i)(?:^|[^0-9a-f/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[^0-9a-f/\\-])",
+            fn_body,
+        )
 
         def _eval_ps_token(title: str) -> str:
             body = title.strip()
@@ -1537,6 +1544,12 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
             r"C:\work\[#12345678]",
             "C:/work/[#12345678]",
             "[2/3] 管理员: C:/work/[#12345678]",
+            "PS ~/work/12345678-1111-4222-8333-444444444444",
+            "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444",
+            "[2/2] root@box:/mnt/12345678-1111-4222-8333-444444444444",
+            r"C:\mnt\12345678-1111-4222-8333-444444444444",
+            r"dev@win:C:\mnt\12345678-1111-4222-8333-444444444444",
+            "~/12345678-1111-4222-8333-444444444444/sub",
         ):
             self.assertEqual(_eval_ps_token(forged), "", msg=forged)
             self.assertIsNone(parse_window_title_hint(forged), msg=forged)
@@ -1544,6 +1557,14 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
         # Legitimate agent titles still extract token identically
         self.assertEqual(_eval_ps_token("claude · ~/repo [#12345678]"), "12345678")
         self.assertEqual(_eval_ps_token("agy · ~/repo [§abcdef] [@devbox]"), "abcdef")
+        self.assertEqual(
+            _eval_ps_token("codex 0196abcd-1111-4222-8333-444444444444"),
+            "0196abcd-1111-4222-8333-444444444444",
+        )
+        self.assertEqual(
+            _eval_ps_token("0196abcd-1111-4222-8333-444444444444 - codex"),
+            "0196abcd-1111-4222-8333-444444444444",
+        )
 
     def test_p0b_windows_mandatory_pid_created_at_and_no_forged_cmdline(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-m2b-p0b-") as td:
@@ -2568,11 +2589,24 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
     def test_win_shim_deliver_text_passes_expect_shell_title_for_explicit_shell_tabs(self) -> None:
         from agent_voice_input.config import Config
         from agent_voice_input.platform_common import ForegroundWindow
-        from agent_voice_input.platform_win_shim import WinShimPlatformBase
-        from agent_voice_input.session_model import normalize_explicit_windows_shell_title
+        from agent_voice_input.platform_win_shim import (
+            WinShimPlatformBase,
+            normalize_explicit_windows_shell_title,
+        )
 
         self.assertEqual(normalize_explicit_windows_shell_title("pwsh | C:/repoA"), "pwsh | c:/repoa")
-        self.assertEqual(normalize_explicit_windows_shell_title(r"[1/2] Administrator: PS C:\repoA"), "ps c:/repoa")
+        self.assertEqual(
+            normalize_explicit_windows_shell_title(r"[1/2] Administrator: PS C:\repoA"),
+            "[1/2] ps c:/repoa",
+        )
+        self.assertNotEqual(
+            normalize_explicit_windows_shell_title(r"[1/2] pwsh | C:\repoA"),
+            normalize_explicit_windows_shell_title(r"[2/2] pwsh | C:\repoA"),
+        )
+        self.assertNotEqual(
+            normalize_explicit_windows_shell_title(r"0:0.0 PS C:\repoA"),
+            normalize_explicit_windows_shell_title(r"0:0.1 PS C:\repoA"),
+        )
         self.assertEqual(normalize_explicit_windows_shell_title("claude · ~/repo [#12345678]"), "")
 
         captured_reqs: list[dict[str, object]] = []
@@ -3021,6 +3055,184 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         self.assertEqual(out_r2_chg.reason, "clipboard_changed")
         self.assertEqual(events, ["transient_written", "winMatch2_blocked", "rollback_aborted_clipboard_changed"])
         self.assertEqual(clip_state["text"], "user_fresh_copy")
+
+    def test_s1_unified_terminal_title_drift_truth_table(self) -> None:
+        from agent_voice_input import platform_common
+
+        self.assertEqual(
+            platform_common.normalize_title_for_drift("[1/2] Administrator: \u280b foo * bar"),
+            platform_common.normalize_terminal_title_for_drift("[1/2] Administrator: \u280b foo * bar"),
+        )
+        self.assertEqual(
+            platform_common.normalize_title_for_drift("[1/2] Administrator: \u280b foo * bar"),
+            "[1/2] foo * bar",
+        )
+        # Origin without valid identity -> False (never false-block untitled terminals)
+        for empty_orig in ("", "   ", "\u280b", "Administrator: \u280b"):
+            self.assertFalse(platform_common.is_terminal_title_drifted(empty_orig, "anything"))
+            self.assertFalse(platform_common.is_terminal_title_drifted(empty_orig, "", current_token="a1b2c3d4"))
+        # Token takes precedence over title text; loss/mismatch fails closed
+        self.assertFalse(
+            platform_common.is_terminal_title_drifted(
+                "claude · a [#a1b2c3d4]", "claude · b · running [#A1B2C3D4]",
+                origin_token="a1b2c3d4", current_token="A1B2C3D4",
+            )
+        )
+        self.assertTrue(
+            platform_common.is_terminal_title_drifted(
+                "claude · a [#a1b2c3d4]", "claude · a [#deadbeef]",
+                origin_token="a1b2c3d4", current_token="deadbeef",
+            )
+        )
+        self.assertTrue(
+            platform_common.is_terminal_title_drifted(
+                "claude · a [#a1b2c3d4]", "", origin_token="a1b2c3d4", current_token="",
+            )
+        )
+        # Normalized title without origin token: empty/spinner/token-appeared fails closed
+        self.assertFalse(platform_common.is_terminal_title_drifted("\u280b Claude Code", "\u2819 Claude Code"))
+        self.assertFalse(platform_common.is_terminal_title_drifted("[1/2] \u280b", "[1/2] \u2819"))
+        self.assertTrue(platform_common.is_terminal_title_drifted("[1/2] \u280b", "[2/2] \u280b"))
+        self.assertTrue(platform_common.is_terminal_title_drifted("\u280b Claude Code", ""))
+        self.assertTrue(platform_common.is_terminal_title_drifted("\u280b Claude Code", "\u2819"))
+        self.assertTrue(
+            platform_common.is_terminal_title_drifted(
+                "Claude Code", "Claude Code [#a1b2c3d4]", origin_token="", current_token="a1b2c3d4",
+            )
+        )
+
+    def test_w2_dedicated_ssh_clients_attach_title_guards_without_mutating_windows_terminals(self) -> None:
+        from agent_voice_input.app_scope import WINDOWS_TERMINALS
+        from agent_voice_input.config import Config
+        from agent_voice_input.platform_common import ForegroundWindow
+        from agent_voice_input.platform_win_shim import WinShimPlatformBase
+
+        captured_reqs: list[dict[str, object]] = []
+
+        class _StubShimPlatform(WinShimPlatformBase):
+            def _dispatch_paste_rpc(self, req: dict[str, object], **_kw: object) -> dict[str, object]:
+                captured_reqs.append(dict(req))
+                if req.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                return {"ok": True, "pasted": True, "clipboard": True, "reason": "ok", "fg_process": str(req.get("expect_process") or "")}
+
+        plat = _StubShimPlatform(Config())
+        for proc in (
+            "MobaXterm.exe",
+            "WindTerm.exe",
+            "SecureCRT.exe",
+            "Xshell.exe",
+            "Termius.exe",
+            "FinalShell.exe",
+            "electerm.exe",
+            "RoyalTS.exe",
+            "RoyalTS64.exe",
+        ):
+            self.assertNotIn(proc[:-4].lower(), WINDOWS_TERMINALS)
+            captured_reqs.clear()
+            out = plat.deliver_text(
+                "hello",
+                seq_id=10,
+                target_hwnd=77,
+                origin_window=ForegroundWindow(77, proc, "\u280b ubuntu@prod-a: ~/app"),
+            )
+            self.assertTrue(out.pasted, msg=proc)
+            req = captured_reqs[-1]
+            self.assertIs(req.get("expect_terminal"), False, msg=proc)
+            self.assertEqual(req.get("expect_title"), "ubuntu@prod-a: ~/app", msg=proc)
+            self.assertNotIn("expect_desktop_title", req, msg=proc)
+
+        # Tagged SSH tab uses expect_session_token; explicit shell tab uses expect_shell_title
+        captured_reqs.clear()
+        plat.deliver_text(
+            "hello",
+            seq_id=11,
+            target_hwnd=77,
+            origin_window=ForegroundWindow(77, "MobaXterm.exe", "claude \u00b7 ~/repo [#a1b2c3d4]"),
+        )
+        self.assertEqual(captured_reqs[-1].get("expect_session_token"), "a1b2c3d4")
+        self.assertNotIn("expect_title", captured_reqs[-1])
+
+    def test_w3_desktop_ai_expect_desktop_title_gating_and_ps1_recheck(self) -> None:
+        from agent_voice_input.config import Config
+        from agent_voice_input.platform_common import ForegroundWindow
+        from agent_voice_input.platform_win_shim import WinShimPlatformBase
+
+        captured_reqs: list[dict[str, object]] = []
+        fg_replies: list[ForegroundWindow] = []
+
+        class _StubDesktopShimPlatform(WinShimPlatformBase):
+            def _query_paste_foreground_window(self, *, deadline: float | None = None) -> ForegroundWindow:
+                del deadline
+                return fg_replies.pop(0)
+
+            def _dispatch_paste_rpc(self, req: dict[str, object], **_kw: object) -> dict[str, object]:
+                captured_reqs.append(dict(req))
+                if req.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                return {"ok": True, "pasted": True, "clipboard": True, "reason": "ok", "fg_process": "Claude.exe"}
+
+        plat = _StubDesktopShimPlatform(Config())
+        orig_claude = ForegroundWindow(90, "Claude.exe", "* Project Alpha - Claude")
+
+        # 1) Verified same desktop window/process with non-empty title -> sends exact expect_desktop_title
+        fg_replies[:] = [orig_claude, orig_claude]
+        captured_reqs.clear()
+        out_ok = plat.deliver_text(
+            "hello",
+            seq_id=1,
+            target_hwnd=90,
+            origin_window=orig_claude,
+            same_window_verifier=lambda _w: True,
+        )
+        self.assertTrue(out_ok.pasted)
+        req_ok = captured_reqs[-1]
+        self.assertEqual(req_ok.get("expect_desktop_title"), "* Project Alpha - Claude")
+        self.assertNotIn("expect_title", req_ok)
+        self.assertNotIn("expect_shell_title", req_ok)
+        self.assertNotIn("expect_session_token", req_ok)
+
+        # 2) No same_window_verifier (e.g. unpromoted "New chat") -> omits expect_desktop_title
+        captured_reqs.clear()
+        plat.deliver_text("hello", seq_id=2, target_hwnd=90, origin_window=orig_claude)
+        self.assertNotIn("expect_desktop_title", captured_reqs[-1])
+
+        # 3) Verifier returns True for switched-away window (daemon_pipeline cross-window passthrough) -> omits expect_desktop_title
+        other_win = ForegroundWindow(99, "notepad.exe", "Other Notes")
+        fg_replies[:] = [other_win, other_win]
+        captured_reqs.clear()
+        plat.deliver_text(
+            "hello",
+            seq_id=3,
+            target_hwnd=90,
+            origin_window=orig_claude,
+            same_window_verifier=lambda _w: True,
+        )
+        self.assertNotIn("expect_desktop_title", captured_reqs[-1])
+
+        # 4) Empty post_fg title -> omits expect_desktop_title
+        empty_claude = ForegroundWindow(90, "Claude.exe", "   ")
+        fg_replies[:] = [empty_claude, empty_claude]
+        captured_reqs.clear()
+        plat.deliver_text(
+            "hello",
+            seq_id=4,
+            target_hwnd=90,
+            origin_window=orig_claude,
+            same_window_verifier=lambda _w: True,
+        )
+        self.assertNotIn("expect_desktop_title", captured_reqs[-1])
+
+        # 5) Verify win_shim.ps1 wires $expectDesktopTitle into both $winMatch and $winMatch2 with exact trim check
+        ps1_text = (REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1").read_text(encoding="ascii")
+        paste_start = ps1_text.index('} elseif ($op -eq "paste") {')
+        paste_end = ps1_text.index('} elseif ($op -eq "rec_start") {', paste_start)
+        paste_body = ps1_text[paste_start:paste_end]
+        self.assertIn("$expectDesktopTitle = if ($null -ne $cmdObj.expect_desktop_title)", paste_body)
+        self.assertIn("$desktopTitleConflict = ($expectDesktopTitle -ne \"\") -and (([string]$t).Trim() -cne $expectDesktopTitle)", paste_body)
+        self.assertIn("-and (-not $desktopTitleConflict)", paste_body)
+        self.assertIn("$desktopTitleConflict2 = ($expectDesktopTitle -ne \"\") -and (([string]$t2).Trim() -cne $expectDesktopTitle)", paste_body)
+        self.assertIn("-and (-not $desktopTitleConflict2)", paste_body)
 
     def test_powershell_prompt_preserves_status_and_non_windows_rejects_powershell_cli(self) -> None:
         prompt_text = (REPO_ROOT / "integrations" / "powershell" / "voice-prompt.ps1").read_text(encoding="ascii")
@@ -3499,16 +3711,31 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
             "",
             "   ",
             "pwsh | C:/repoA",
+            r"[1/2] pwsh | C:\repoA",
+            r"[2/2] pwsh | C:\repoA",
             r"[1/2] Administrator: PS C:\repoA",
+            r"[1/2] " + "\u280b" + r" pwsh | C:\repoA",
+            r"0:0.0 PS C:\repoA",
+            r"0:0.1 PS C:\repoA",
             "管理员: cmd | D:\\work\\proj",
             "pwsh | C:/work/[#12345678]",
             r"C:\Users\dev",
+            "foo * bar",
+            "* foo * bar",
             "agy \u00b7 ~/repo [#a1b2c3d4]",
             "claude [\u00a7AbCdEf] [@devbox]",
             "codex [#1a2b3c][@devbox]",
             "claude [claude:#DEADBEEF]",
             "old [#11112222] new [#33334444]",
             "codex 12345678-1111-2222-3333-444444444444",
+            "0196abcd-1111-4222-8333-444444444444 - codex",
+            "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444",
+            "[2/2] root@box:/mnt/12345678-1111-4222-8333-444444444444",
+            r"C:\mnt\12345678-1111-4222-8333-444444444444",
+            r"dev@win:C:\mnt\12345678-1111-4222-8333-444444444444",
+            "~/12345678-1111-4222-8333-444444444444/sub",
+            "dev@box:/mnt/12345678-1111-4222-8333-444444444444 [codex:#a1b2c3d4]",
+            "PS ~/work/12345678-1111-4222-8333-444444444444",
             "feat/codex-config",
             "[2/3] \u25cf claude \u00b7 repo [#cafe1234]",
             "PS ~/work",
@@ -3587,6 +3814,14 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
                     py_norm,
                     f"Get-NormalizedTerminalTitle diverged for {title!r}: ps={row['norm_title']!r} py={py_norm!r}",
                 )
+            by_title = dict(zip(titles, ps_rows))
+            self.assertEqual(by_title[r"[1/2] pwsh | C:\repoA"]["shell"], "[1/2] pwsh | c:/repoa")
+            self.assertEqual(by_title[r"[2/2] pwsh | C:\repoA"]["shell"], "[2/2] pwsh | c:/repoa")
+            self.assertNotEqual(by_title[r"[1/2] pwsh | C:\repoA"]["shell"], by_title[r"[2/2] pwsh | C:\repoA"]["shell"])
+            self.assertEqual(by_title[r"0:0.0 PS C:\repoA"]["shell"], "0:0.0 ps c:/repoa")
+            self.assertEqual(by_title[r"0:0.1 PS C:\repoA"]["shell"], "0:0.1 ps c:/repoa")
+            self.assertNotEqual(by_title[r"0:0.0 PS C:\repoA"]["shell"], by_title[r"0:0.1 PS C:\repoA"]["shell"])
+            self.assertEqual(by_title["foo * bar"]["norm_title"], "foo * bar")
 
     def test_native_windows_win_shim_real_paste_recheck_and_rollback(self) -> None:
         """Execute the real win_shim.ps1 paste branch in PS 5.1 with injectable foreground & clipboard double."""
@@ -3950,6 +4185,65 @@ public static class VoiceWinShim {
                     "deadline_ms": 3800,
                 },
             },
+            {
+                "name": "desktop_title_exact_match_allowed",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 600, "proc": "Claude.exe", "title": "  Weekly Plan - Claude  "},
+                    {"hwnd": 600, "proc": "Claude.exe", "title": "Weekly Plan - Claude"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 7,
+                    "text": "desktop speech",
+                    "fallback_text": "prev\n\ndesktop speech",
+                    "target_hwnd": 600,
+                    "expect_terminal": False,
+                    "expect_process": "claude",
+                    "expect_desktop_title": "Weekly Plan - Claude",
+                    "paste_chord": "ctrl_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "desktop_title_winMatch1_spinner_exact_mismatch_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 600, "proc": "Claude.exe", "title": "\u280b Weekly Plan - Claude"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 8,
+                    "text": "desktop speech",
+                    "fallback_text": "prev\n\ndesktop speech",
+                    "target_hwnd": 600,
+                    "expect_terminal": False,
+                    "expect_process": "claude",
+                    "expect_desktop_title": "Weekly Plan - Claude",
+                    "paste_chord": "ctrl_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "desktop_title_winMatch2_chat_switch_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 600, "proc": "Claude.exe", "title": "Weekly Plan - Claude"},
+                    {"hwnd": 600, "proc": "Claude.exe", "title": "Other Chat - Claude"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 9,
+                    "text": "desktop race speech",
+                    "fallback_text": "prev\n\ndesktop race speech",
+                    "target_hwnd": 600,
+                    "expect_terminal": False,
+                    "expect_process": "claude",
+                    "expect_desktop_title": "Weekly Plan - Claude",
+                    "paste_chord": "ctrl_v",
+                    "deadline_ms": 3800,
+                },
+            },
         ]
 
         with tempfile.TemporaryDirectory(prefix="avi-win-real-paste-") as td:
@@ -4032,6 +4326,42 @@ public static class VoiceWinShim {
         self.assertFalse(r6["restore_pending"])
         self.assertEqual(r6["clip_text"], "prior_clip")
         self.assertEqual(r6["tones"], [])
+
+        # 7. expect_desktop_title exact match (ignoring outer whitespace only) -> pasted=true
+        r7 = rows["desktop_title_exact_match_allowed"]
+        self.assertEqual(r7["reply_count"], 1)
+        self.assertTrue(r7["reply"]["pasted"])
+        self.assertTrue(r7["reply"]["clipboard"])
+        self.assertEqual(r7["reply"]["reason"], "ok")
+        self.assertEqual(r7["send_paste_calls"], 1)
+        self.assertEqual(r7["arm_calls"], 1)
+        self.assertEqual(r7["transient_writes"], 1)
+        self.assertEqual(r7["persistent_writes"], 0)
+
+        # 8. expect_desktop_title does NOT strip terminal spinners (exact compare) -> blocked at $winMatch
+        r8 = rows["desktop_title_winMatch1_spinner_exact_mismatch_blocked"]
+        self.assertEqual(r8["reply_count"], 1)
+        self.assertFalse(r8["reply"]["pasted"])
+        self.assertTrue(r8["reply"]["clipboard"])
+        self.assertEqual(r8["reply"]["reason"], "focus_changed")
+        self.assertEqual(r8["transient_writes"], 0)
+        self.assertEqual(r8["persistent_writes"], 1)
+        self.assertEqual(r8["send_paste_calls"], 0)
+        self.assertEqual(r8["clip_text"], "prev\n\ndesktop speech")
+        self.assertEqual(r8["tones"], ["focus"])
+
+        # 9. expect_desktop_title drift at $winMatch2 -> downgrades owned transient to persistent fallback
+        r9 = rows["desktop_title_winMatch2_chat_switch_blocked"]
+        self.assertEqual(r9["reply_count"], 1)
+        self.assertFalse(r9["reply"]["pasted"])
+        self.assertTrue(r9["reply"]["clipboard"])
+        self.assertEqual(r9["reply"]["reason"], "focus_changed")
+        self.assertEqual(r9["transient_writes"], 1)
+        self.assertEqual(r9["persistent_writes"], 1)
+        self.assertEqual(r9["send_paste_calls"], 0)
+        self.assertFalse(r9["restore_pending"])
+        self.assertEqual(r9["clip_text"], "prev\n\ndesktop race speech")
+        self.assertEqual(r9["tones"], ["focus"])
 
 
 if __name__ == "__main__":

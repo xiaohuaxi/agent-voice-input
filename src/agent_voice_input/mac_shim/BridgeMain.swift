@@ -70,6 +70,191 @@ func buildPasteCmdVReplyPayload(
     return payload
 }
 
+func normalizeMacAppProcessName(_ raw: String) -> String {
+    let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return low.hasSuffix(".app") ? String(low.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines) : low
+}
+
+struct PasteFocusExpectation {
+    let bundleId: String
+    let process: String
+    let hwnd: Int
+    let sessionToken: String
+    let title: String
+
+    init(
+        bundleId: String = "",
+        process: String = "",
+        hwnd: Int = 0,
+        sessionToken: String = "",
+        title: String = ""
+    ) {
+        self.bundleId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.process = normalizeMacAppProcessName(process)
+        self.hwnd = hwnd
+        let tok = sessionToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.sessionToken = tok
+        self.title = tok.isEmpty ? normalizeTerminalTitleForDrift(title) : ""
+    }
+
+    var hasFocusExpectation: Bool { !bundleId.isEmpty || !process.isEmpty || hwnd > 0 }
+    var hasTitleExpectation: Bool { !sessionToken.isEmpty || !title.isEmpty }
+}
+
+struct PasteFocusSnapshot {
+    let matched: Bool
+    let fgName: String
+    let pid: Int
+    let hwnd: Int
+}
+
+struct ManagedPasteOutcome {
+    let posted: Bool
+    let clipboard: Bool
+    let reason: String
+    let fgName: String
+    let ok: Bool
+    let clipSeq: Int?
+}
+
+func evaluatePasteFocusMatch(
+    expectation: PasteFocusExpectation,
+    curName: String,
+    curBundleId: String,
+    curPid: Int,
+    curHwnd: Int
+) -> PasteFocusSnapshot {
+    if !expectation.hasFocusExpectation && !expectation.hasTitleExpectation {
+        return PasteFocusSnapshot(matched: true, fgName: "", pid: 0, hwnd: 0)
+    }
+    let curProc = normalizeMacAppProcessName(curName)
+    let curBundle = curBundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let appMismatch = (!expectation.bundleId.isEmpty && !curBundle.isEmpty && curBundle != expectation.bundleId)
+        || ((expectation.bundleId.isEmpty || curBundle.isEmpty) && !expectation.process.isEmpty && !curProc.isEmpty && curProc != expectation.process)
+        || (expectation.hasFocusExpectation && curBundle.isEmpty && curProc.isEmpty)
+    let hwndMismatch = (expectation.hwnd > 0 && curHwnd != expectation.hwnd)
+    return PasteFocusSnapshot(matched: !(appMismatch || hwndMismatch), fgName: curName, pid: curPid, hwnd: curHwnd)
+}
+
+func executeManagedPasteGate(
+    pasteText: String,
+    fallbackText: String,
+    expectation: PasteFocusExpectation,
+    deadlineMonoMs: UInt64,
+    preChangeCount: Int,
+    snap: PasteboardGuard.ClipSnap?,
+    probedTitle: String?,
+    probedPid: Int,
+    probedHwnd: Int,
+    pasteboardGuard: PasteboardGuard,
+    nowMs: () -> UInt64 = monotonicMs,
+    checkFocus: () -> PasteFocusSnapshot,
+    isHotkeyOrModifierHeld: () -> Bool,
+    prepareCmdV: () -> (() -> Void)?
+) -> ManagedPasteOutcome {
+    // (b) Single pre-write gate on main thread: deadline -> focus -> title -> modifier/hotkey held
+    if nowMs() >= deadlineMonoMs {
+        // Snapshot is read-only; pasteboard has NOT been written yet -> report paste_deadline_exceeded.
+        return ManagedPasteOutcome(posted: false, clipboard: false, reason: "paste_deadline_exceeded", fgName: "", ok: true, clipSeq: nil)
+    }
+    let focus = checkFocus()
+    if !focus.matched {
+        // (c) Focus drifted: cancel pending restore & persist fallback
+        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+        return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "focus_changed" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
+    }
+    if expectation.hasTitleExpectation {
+        let targetShifted = (focus.pid <= 0 || focus.pid != probedPid)
+            || (probedHwnd > 0 && focus.hwnd != probedHwnd)
+        if targetShifted || !matchesPasteTitleExpectation(
+            currentTitle: probedTitle ?? "",
+            expectSessionToken: expectation.sessionToken,
+            expectTitle: expectation.title
+        ) {
+            let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+            return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "focus_changed" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
+        }
+    }
+    if isHotkeyOrModifierHeld() {
+        // (c) Modifier/hotkey held: cancel pending restore & persist fallback
+        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+        return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "key_held" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
+    }
+    // (d) Same window & keys released: if clipboard changed during read, drop snapshot (no recapture, no refusal)
+    let effectiveSnap: PasteboardGuard.ClipSnap? = (pasteboardGuard.currentChangeCount == preChangeCount) ? snap : nil
+    guard let postCmdV = prepareCmdV() else {
+        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+        return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "cgevent_failed" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
+    }
+    // Atomic main-thread sequence (<1ms, zero async, zero focus re-check):
+    // cancel old timer -> write transient text -> record writtenChangeCount -> post Cmd+V -> arm 1200ms timer
+    guard pasteboardGuard.writeTransient(pasteText, snap: effectiveSnap) else {
+        return ManagedPasteOutcome(posted: false, clipboard: false, reason: "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: nil)
+    }
+    postCmdV()
+    pasteboardGuard.armPendingRestoreTimer()
+    return ManagedPasteOutcome(posted: true, clipboard: true, reason: "ok", fgName: focus.fgName, ok: true, clipSeq: nil)
+}
+
+func runManagedPastePipeline(
+    pasteText: String,
+    fallbackText: String,
+    expectation: PasteFocusExpectation,
+    deadlineMonoMs: UInt64,
+    pasteboardGuard: PasteboardGuard,
+    nowMs: @escaping () -> UInt64 = monotonicMs,
+    checkFocus: @escaping () -> PasteFocusSnapshot,
+    isHotkeyOrModifierHeld: @escaping () -> Bool,
+    probeAxTitleAsync: @escaping (_ pid: Int, _ budgetMs: UInt64, _ completion: @escaping (String) -> Void) -> Void,
+    prepareCmdV: @escaping () -> (() -> Void)?,
+    completion: @escaping (ManagedPasteOutcome) -> Void
+) {
+    // (a) One-shot snapshot via single-slot worker (nil on timeout/error/>10MiB; never retries or refuses)
+    pasteboardGuard.captureSnapshotAsync(deadlineMonoMs: deadlineMonoMs) { preChangeCount, snap in
+        let finishManagedPaste: (String?, Int, Int) -> Void = { probedTitle, probedPid, probedHwnd in
+            let outcome = executeManagedPasteGate(
+                pasteText: pasteText,
+                fallbackText: fallbackText,
+                expectation: expectation,
+                deadlineMonoMs: deadlineMonoMs,
+                preChangeCount: preChangeCount,
+                snap: snap,
+                probedTitle: probedTitle,
+                probedPid: probedPid,
+                probedHwnd: probedHwnd,
+                pasteboardGuard: pasteboardGuard,
+                nowMs: nowMs,
+                checkFocus: checkFocus,
+                isHotkeyOrModifierHeld: isHotkeyOrModifierHeld,
+                prepareCmdV: prepareCmdV
+            )
+            completion(outcome)
+        }
+
+        if !expectation.hasTitleExpectation {
+            finishManagedPaste(nil, 0, 0)
+            return
+        }
+        let curNow = nowMs()
+        if curNow >= deadlineMonoMs {
+            completion(ManagedPasteOutcome(posted: false, clipboard: false, reason: "paste_deadline_exceeded", fgName: "", ok: true, clipSeq: nil))
+            return
+        }
+        let preFocus = checkFocus()
+        if !preFocus.matched || preFocus.pid <= 0 {
+            let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+            completion(ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "focus_changed" : "clipboard_failed", fgName: preFocus.fgName, ok: true, clipSeq: clipSeq))
+            return
+        }
+        let axBudget = min(UInt64(50), deadlineMonoMs &- curNow)
+        let probePid = preFocus.pid
+        let probeHwnd = preFocus.hwnd
+        probeAxTitleAsync(probePid, axBudget) { curTitle in
+            finishManagedPaste(curTitle, probePid, probeHwnd)
+        }
+    }
+}
+
 @main
 struct MacShimMain {
     static func main() {
@@ -473,14 +658,18 @@ struct MacShimMain {
                             let reqDeadlineMs = (obj["deadline_ms"] as? Int) ?? ((obj["deadline_ms"] as? NSNumber)?.intValue ?? 0)
                             let effectiveBudgetMs: UInt64 = (reqDeadlineMs > 0) ? UInt64(min(reqDeadlineMs, 10_000)) : 2800
                             let pasteDeadlineMs: UInt64 = enqueuedMs &+ effectiveBudgetMs
-                            let normProc: (String) -> String = { raw in
-                                let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                                return low.hasSuffix(".app") ? String(low.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines) : low
-                            }
-                            let expBundle = ((obj["expect_bundle_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let expProc = normProc((obj["expect_process"] as? String) ?? "")
-                            let expHwnd = (obj["expect_hwnd"] as? Int) ?? ((obj["expect_hwnd"] as? NSNumber)?.intValue ?? 0)
-                            let hasFocusExpectation = (!expBundle.isEmpty || !expProc.isEmpty || expHwnd > 0)
+                            let pasteExpectation = PasteFocusExpectation(
+                                bundleId: (obj["expect_bundle_id"] as? String) ?? "",
+                                process: (obj["expect_process"] as? String) ?? "",
+                                hwnd: (obj["expect_hwnd"] as? Int) ?? ((obj["expect_hwnd"] as? NSNumber)?.intValue ?? 0),
+                                sessionToken: (obj["expect_session_token"] as? String) ?? "",
+                                title: (obj["expect_title"] as? String) ?? ""
+                            )
+                            let expHwnd = pasteExpectation.hwnd
+                            let expSessionToken = pasteExpectation.sessionToken
+                            let expTitle = pasteExpectation.title
+                            let hasTitleExpectation = pasteExpectation.hasTitleExpectation
+                            let hasFocusExpectation = pasteExpectation.hasFocusExpectation
 
                             let pasteJob: () -> Void = {
                                 var jobDone = false
@@ -503,21 +692,25 @@ struct MacShimMain {
                                     ))
                                     completeJob()
                                 }
-                                let checkFocus: () -> (matched: Bool, fgName: String) = {
-                                    if !hasFocusExpectation { return (true, "") }
+                                let checkFocus: () -> PasteFocusSnapshot = {
+                                    if !hasFocusExpectation && !hasTitleExpectation {
+                                        return PasteFocusSnapshot(matched: true, fgName: "", pid: 0, hwnd: 0)
+                                    }
                                     guard let curApp = NSWorkspace.shared.frontmostApplication else {
-                                        return (false, "")
+                                        return PasteFocusSnapshot(matched: false, fgName: "", pid: 0, hwnd: 0)
                                     }
                                     let curName = curApp.localizedName ?? curApp.bundleURL?.deletingPathExtension().lastPathComponent ?? ""
-                                    let curProc = normProc(curName)
-                                    let curBundle = (curApp.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                    let curBundle = curApp.bundleIdentifier ?? ""
                                     let curPid = Int(curApp.processIdentifier)
-                                    let curHwnd = (expHwnd > 0 && curPid > 0) ? queryFrontmostWindowNumber(pid: curPid) : 0
-                                    let appMismatch = (!expBundle.isEmpty && !curBundle.isEmpty && curBundle != expBundle)
-                                        || ((expBundle.isEmpty || curBundle.isEmpty) && !expProc.isEmpty && !curProc.isEmpty && curProc != expProc)
-                                        || (curBundle.isEmpty && curProc.isEmpty)
-                                    let hwndMismatch = (expHwnd > 0 && curHwnd != expHwnd)
-                                    return (!(appMismatch || hwndMismatch), curName)
+                                    let needHwnd = (expHwnd > 0 || hasTitleExpectation) && curPid > 0
+                                    let curHwnd = needHwnd ? queryFrontmostWindowNumber(pid: curPid) : 0
+                                    return evaluatePasteFocusMatch(
+                                        expectation: pasteExpectation,
+                                        curName: curName,
+                                        curBundleId: curBundle,
+                                        curPid: curPid,
+                                        curHwnd: curHwnd
+                                    )
                                 }
                                 let buildCmdVEvents: () -> [CGEvent]? = {
                                     guard let src = CGEventSource(stateID: .privateState) else { return nil }
@@ -570,67 +763,106 @@ struct MacShimMain {
                                 }
                                 // Legacy Cmd+V only mode (no managed clipboard text)
                                 guard let pasteTxt = pasteTextOpt else {
+                                    let finishLegacyPaste: (String?, Int, Int) -> Void = { probedTitle, probedPid, probedHwnd in
+                                        if monotonicMs() >= pasteDeadlineMs {
+                                            replyPaste(false, nil, "paste_deadline_exceeded", "", true, nil)
+                                            return
+                                        }
+                                        if isHotkeyOrModifierHeld() {
+                                            replyPaste(false, nil, "key_held", "", false, nil)
+                                            return
+                                        }
+                                        let focus = checkFocus()
+                                        if !focus.matched {
+                                            replyPaste(false, nil, "focus_changed", focus.fgName, true, nil)
+                                            return
+                                        }
+                                        if hasTitleExpectation {
+                                            let targetShifted = (focus.pid <= 0 || focus.pid != probedPid)
+                                                || (probedHwnd > 0 && focus.hwnd != probedHwnd)
+                                            if targetShifted || !matchesPasteTitleExpectation(
+                                                currentTitle: probedTitle ?? "",
+                                                expectSessionToken: expSessionToken,
+                                                expectTitle: expTitle
+                                            ) {
+                                                replyPaste(false, nil, "focus_changed", focus.fgName, true, nil)
+                                                return
+                                            }
+                                        }
+                                        guard let events = buildCmdVEvents() else {
+                                            replyPaste(false, nil, "cgevent_failed", focus.fgName, true, nil)
+                                            return
+                                        }
+                                        let postedOk = postEventsIfWithinDeadline(events: events, deadlineMonoMs: pasteDeadlineMs) { ev in
+                                            ev.post(tap: .cghidEventTap)
+                                        }
+                                        replyPaste(postedOk, nil, postedOk ? "ok" : "paste_deadline_exceeded", focus.fgName, true, nil)
+                                    }
+                                    if !hasTitleExpectation {
+                                        finishLegacyPaste(nil, 0, 0)
+                                        return
+                                    }
                                     if isHotkeyOrModifierHeld() {
                                         replyPaste(false, nil, "key_held", "", false, nil)
                                         return
                                     }
-                                    let focus = checkFocus()
-                                    if !focus.matched {
-                                        replyPaste(false, nil, "focus_changed", focus.fgName, true, nil)
+                                    let preFocus = checkFocus()
+                                    if !preFocus.matched || preFocus.pid <= 0 {
+                                        replyPaste(false, nil, "focus_changed", preFocus.fgName, true, nil)
                                         return
                                     }
-                                    guard let events = buildCmdVEvents() else {
-                                        replyPaste(false, nil, "cgevent_failed", focus.fgName, true, nil)
+                                    let nowMs = monotonicMs()
+                                    if nowMs >= pasteDeadlineMs {
+                                        replyPaste(false, nil, "paste_deadline_exceeded", "", true, nil)
                                         return
                                     }
-                                    let postedOk = postEventsIfWithinDeadline(events: events, deadlineMonoMs: pasteDeadlineMs) { ev in
-                                        ev.post(tap: .cghidEventTap)
+                                    let axBudget = min(UInt64(50), pasteDeadlineMs &- nowMs)
+                                    let probePid = preFocus.pid
+                                    let probeHwnd = preFocus.hwnd
+                                    windowQueryQueue.async {
+                                        let curTitle = queryWindowAxTitleFast(pid: probePid, budgetMs: axBudget)
+                                        DispatchQueue.main.async {
+                                            finishLegacyPaste(curTitle, probePid, probeHwnd)
+                                        }
                                     }
-                                    replyPaste(postedOk, nil, postedOk ? "ok" : "paste_deadline_exceeded", focus.fgName, true, nil)
                                     return
                                 }
 
-                                // Managed linear paste pipeline:
-                                // (a) One-shot snapshot via single-slot worker (nil on timeout/error/>10MiB; never retries or refuses)
-                                pasteboardGuard.captureSnapshotAsync(deadlineMonoMs: pasteDeadlineMs) { preChangeCount, snap in
-                                    // (b) Single pre-write gate on main thread: deadline -> focus -> modifier/hotkey held
-                                    if monotonicMs() >= pasteDeadlineMs {
-                                        // Snapshot is read-only; pasteboard has NOT been written yet -> report paste_deadline_exceeded.
-                                        replyPaste(false, false, "paste_deadline_exceeded", "", true, nil)
-                                        return
+                                runManagedPastePipeline(
+                                    pasteText: pasteTxt,
+                                    fallbackText: fbText,
+                                    expectation: pasteExpectation,
+                                    deadlineMonoMs: pasteDeadlineMs,
+                                    pasteboardGuard: pasteboardGuard,
+                                    checkFocus: checkFocus,
+                                    isHotkeyOrModifierHeld: isHotkeyOrModifierHeld,
+                                    probeAxTitleAsync: { probePid, axBudget, done in
+                                        windowQueryQueue.async {
+                                            let curTitle = queryWindowAxTitleFast(pid: probePid, budgetMs: axBudget)
+                                            DispatchQueue.main.async {
+                                                done(curTitle)
+                                            }
+                                        }
+                                    },
+                                    prepareCmdV: {
+                                        guard let events = buildCmdVEvents() else { return nil }
+                                        return {
+                                            for ev in events {
+                                                ev.post(tap: .cghidEventTap)
+                                            }
+                                        }
+                                    },
+                                    completion: { outcome in
+                                        replyPaste(
+                                            outcome.posted,
+                                            outcome.clipboard,
+                                            outcome.reason,
+                                            outcome.fgName,
+                                            outcome.ok,
+                                            outcome.clipSeq
+                                        )
                                     }
-                                    let focus = checkFocus()
-                                    if !focus.matched {
-                                        // (c) Focus drifted: cancel pending restore & persist fallback
-                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fbText)
-                                        replyPaste(false, clipOk, clipOk ? "focus_changed" : "clipboard_failed", focus.fgName, true, clipSeq)
-                                        return
-                                    }
-                                    if isHotkeyOrModifierHeld() {
-                                        // (c) Modifier/hotkey held: cancel pending restore & persist fallback
-                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fbText)
-                                        replyPaste(false, clipOk, clipOk ? "key_held" : "clipboard_failed", focus.fgName, true, clipSeq)
-                                        return
-                                    }
-                                    // (d) Same window & keys released: if clipboard changed during read, drop snapshot (no recapture, no refusal)
-                                    let effectiveSnap: PasteboardGuard.ClipSnap? = (pasteboardGuard.currentChangeCount == preChangeCount) ? snap : nil
-                                    guard let events = buildCmdVEvents() else {
-                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fbText)
-                                        replyPaste(false, clipOk, clipOk ? "cgevent_failed" : "clipboard_failed", focus.fgName, true, clipSeq)
-                                        return
-                                    }
-                                    // Atomic main-thread sequence (<1ms, zero async, zero focus re-check):
-                                    // cancel old timer -> write transient text -> record writtenChangeCount -> post Cmd+V -> arm 1200ms timer
-                                    guard pasteboardGuard.writeTransient(pasteTxt, snap: effectiveSnap) else {
-                                        replyPaste(false, false, "clipboard_failed", focus.fgName, true, nil)
-                                        return
-                                    }
-                                    for ev in events {
-                                        ev.post(tap: .cghidEventTap)
-                                    }
-                                    pasteboardGuard.armPendingRestoreTimer()
-                                    replyPaste(true, true, "ok", focus.fgName, true, nil)
-                                }
+                                )
                             }
                             pendingPasteJobs.append(pasteJob)
                             runNextPasteJob()

@@ -311,7 +311,7 @@ function Get-NormalizedWindowsShellTitle([string]$title) {
     if (-not [regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
         return ""
     }
-    return ([regex]::Replace($body, '\s+', ' ').Trim().Replace('\', '/')).ToLowerInvariant()
+    return (Get-NormalizedTerminalTitle $title).Replace('\', '/').ToLowerInvariant()
 }
 function Get-TitleSessionToken([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return "" }
@@ -332,7 +332,7 @@ function Get-TitleSessionToken([string]$title) {
     if ($m1.Count -gt 0) { return $m1[$m1.Count - 1].Groups[2].Value.ToLowerInvariant() }
     $m2 = [regex]::Matches($clean, '(?i)\[[#\u00a7]([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{6,36})\](?=$|[^0-9A-Za-z_])')
     if ($m2.Count -gt 0) { return $m2[$m2.Count - 1].Groups[1].Value.ToLowerInvariant() }
-    $m3 = [regex]::Matches($clean, '(?i)(?:^|[^0-9a-f-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[^0-9a-f-])')
+    $m3 = [regex]::Matches($clean, '(?i)(?:^|[^0-9a-f/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[^0-9a-f/\\-])')
     if ($m3.Count -gt 0) { return $m3[$m3.Count - 1].Groups[1].Value.ToLowerInvariant() }
     return ""
 }
@@ -399,8 +399,19 @@ if ($Mode -eq "self-check") {
         if ((Get-TitleSessionToken "PS C:\work\[#12345678]") -ne "") { throw "Get-TitleSessionToken PS drive veto failed" }
         if ((Get-TitleSessionToken "C:\work\[#12345678]") -ne "") { throw "Get-TitleSessionToken bare drive backslash veto failed" }
         if ((Get-TitleSessionToken "C:/work/[#12345678]") -ne "") { throw "Get-TitleSessionToken bare drive slash veto failed" }
+        if ((Get-TitleSessionToken "PS ~/work/12345678-1111-4222-8333-444444444444") -ne "") { throw "Get-TitleSessionToken PS tilde path UUID veto failed" }
+        if ((Get-TitleSessionToken "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444") -ne "") { throw "Get-TitleSessionToken POSIX path UUID excluded failed" }
+        if ((Get-TitleSessionToken "[2/2] root@box:/mnt/12345678-1111-4222-8333-444444444444") -ne "") { throw "Get-TitleSessionToken POSIX path UUID excluded tab2 failed" }
+        if ((Get-TitleSessionToken "dev@win:C:\mnt\12345678-1111-4222-8333-444444444444") -ne "") { throw "Get-TitleSessionToken Windows path UUID excluded failed" }
+        if ((Get-TitleSessionToken "C:\mnt\12345678-1111-4222-8333-444444444444") -ne "") { throw "Get-TitleSessionToken bare drive UUID excluded failed" }
+        if ((Get-TitleSessionToken "~/12345678-1111-4222-8333-444444444444/sub") -ne "") { throw "Get-TitleSessionToken tilde subdir UUID excluded failed" }
+        if ((Get-TitleSessionToken "codex 0196abcd-1111-4222-8333-444444444444") -ne "0196abcd-1111-4222-8333-444444444444") { throw "Get-TitleSessionToken standalone codex UUID failed" }
+        if ((Get-TitleSessionToken "0196abcd-1111-4222-8333-444444444444 - codex") -ne "0196abcd-1111-4222-8333-444444444444") { throw "Get-TitleSessionToken leading standalone codex UUID failed" }
+        if ((Get-TitleSessionToken "dev@box:/mnt/12345678-1111-4222-8333-444444444444 [codex:#a1b2c3d4]") -ne "a1b2c3d4") { throw "Get-TitleSessionToken explicit cli tag with path UUID failed" }
         if ((Get-NormalizedWindowsShellTitle "pwsh | C:/repoA") -ne "pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle pwsh failed" }
-        if ((Get-NormalizedWindowsShellTitle "[1/2] Administrator: pwsh | C:\repoA") -ne "pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle admin pwsh failed" }
+        if ((Get-NormalizedWindowsShellTitle "[1/2] Administrator: pwsh | C:\repoA") -ne "[1/2] pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle admin pwsh failed" }
+        if ((Get-NormalizedWindowsShellTitle "[1/2] pwsh | C:\repoA") -eq (Get-NormalizedWindowsShellTitle "[2/2] pwsh | C:\repoA")) { throw "Get-NormalizedWindowsShellTitle distinct tab indices collided" }
+        if ((Get-NormalizedWindowsShellTitle "0:0.0 PS C:\repoA") -eq (Get-NormalizedWindowsShellTitle "0:0.1 PS C:\repoA")) { throw "Get-NormalizedWindowsShellTitle distinct tmux pane indices collided" }
         if ((Get-NormalizedWindowsShellTitle "PS C:\repoA") -ne "ps c:/repoa") { throw "Get-NormalizedWindowsShellTitle PS drive failed" }
         if ((Get-NormalizedWindowsShellTitle "pwsh | C:/repoB") -eq (Get-NormalizedWindowsShellTitle "pwsh | C:/repoA")) { throw "Get-NormalizedWindowsShellTitle distinct dirs collided" }
         if ((Get-NormalizedWindowsShellTitle "claude [claude:#DEADBEEF]") -ne "") { throw "Get-NormalizedWindowsShellTitle cli title false positive" }
@@ -577,6 +588,7 @@ try {
                         $expectTok = if ($null -ne $cmdObj.expect_session_token) { ([string]$cmdObj.expect_session_token).Trim().ToLowerInvariant() } else { "" }
                         $expectShell = if ($null -ne $cmdObj.expect_shell_title) { ([string]$cmdObj.expect_shell_title).Trim().ToLowerInvariant() } else { "" }
                         $expectTitle = if ($null -ne $cmdObj.expect_title) { ([string]$cmdObj.expect_title).Trim() } else { "" }
+                        $expectDesktopTitle = if ($null -ne $cmdObj.expect_desktop_title) { ([string]$cmdObj.expect_desktop_title).Trim() } else { "" }
                         $pasteChord = if ($null -ne $cmdObj.paste_chord -and ([string]$cmdObj.paste_chord).Length -gt 0) { [string]$cmdObj.paste_chord } else { "ctrl_v" }
                         $thwnd = if ($null -ne $cmdObj.target_hwnd) { [long]$cmdObj.target_hwnd } else { 0L }
                         $h = 0L; $p = ""; $t = ""; [VoiceWinShim]::QueryForeground([ref]$h, [ref]$p, [ref]$t)
@@ -587,7 +599,8 @@ try {
                         $shellConflict = ($expectShell -ne "") -and ($curShell -ne $expectShell)
                         $curTitle = if ($expectTitle -ne "") { Get-NormalizedTerminalTitle $t } else { "" }
                         $titleConflict = ($expectTitle -ne "") -and ($curTitle -cne $expectTitle)
-                        $winMatch = (($thwnd -le 0) -or ($h -eq $thwnd)) -and (($expectProc -eq "") -or ($pNorm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $pNorm)) -and (-not $tokConflict) -and (-not $shellConflict) -and (-not $titleConflict)
+                        $desktopTitleConflict = ($expectDesktopTitle -ne "") -and (([string]$t).Trim() -cne $expectDesktopTitle)
+                        $winMatch = (($thwnd -le 0) -or ($h -eq $thwnd)) -and (($expectProc -eq "") -or ($pNorm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $pNorm)) -and (-not $tokConflict) -and (-not $shellConflict) -and (-not $titleConflict) -and (-not $desktopTitleConflict)
                         if ($winMatch -and (-not $forceClipOnly)) {
                             if ([VoiceWinShim]::IsAnyPasteBlockingKeyDown()) {
                                 $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs
@@ -606,7 +619,8 @@ try {
                                     $shellConflict2 = ($expectShell -ne "") -and ($curShell2 -ne $expectShell)
                                     $curTitle2 = if ($expectTitle -ne "") { Get-NormalizedTerminalTitle $t2 } else { "" }
                                     $titleConflict2 = ($expectTitle -ne "") -and ($curTitle2 -cne $expectTitle)
-                                    $winMatch2 = (($thwnd -le 0) -or ($h2 -eq $thwnd)) -and (($expectProc -eq "") -or ($p2Norm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $p2Norm)) -and (-not $tokConflict2) -and (-not $shellConflict2) -and (-not $titleConflict2)
+                                    $desktopTitleConflict2 = ($expectDesktopTitle -ne "") -and (([string]$t2).Trim() -cne $expectDesktopTitle)
+                                    $winMatch2 = (($thwnd -le 0) -or ($h2 -eq $thwnd)) -and (($expectProc -eq "") -or ($p2Norm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $p2Norm)) -and (-not $tokConflict2) -and (-not $shellConflict2) -and (-not $titleConflict2) -and (-not $desktopTitleConflict2)
                                     if (-not $winMatch2) {
                                         $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
                                         $clipOk = [bool]$clipRes.ok

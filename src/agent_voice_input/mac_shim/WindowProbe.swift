@@ -557,6 +557,138 @@ func queryWindowAxTitleFast(pid: Int, budgetMs: UInt64 = 50) -> String {
     return s.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+private let kTitleMultiWsRe = try! NSRegularExpression(pattern: "\\s+")
+private let kTermIndexPrefixRe = try! NSRegularExpression(
+    pattern: "^(\\[[0-9]+/[0-9]+\\]|[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?)(?:\\s+|$)"
+)
+private let kTermElevPrefixRe = try! NSRegularExpression(
+    pattern: "^(?:Administrator:(?:\\s+|$)|\\u7ba1\\u7406\\u5458:\\s*)",
+    options: [.caseInsensitive]
+)
+private let kTermSpinnerPrefixRe = try! NSRegularExpression(
+    pattern: "^[\\u2800-\\u28ff\\u25d0-\\u25d3\\u2733\\u2734\\u2722\\u2736\\u273b\\u273d\\u00b7\\u2022\\u25cf*\\s]+"
+)
+private let kTermSpinnerInlineRe = try! NSRegularExpression(
+    pattern: "[\\u2800-\\u28ff\\u25d0-\\u25d3\\u2733\\u2734\\u2722\\u2736\\u273b\\u273d]+\\s*"
+)
+private let kShellTabPrefixRe = try! NSRegularExpression(
+    pattern: "^(?:\\[[0-9]+/[0-9]+\\]\\s+|[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?\\s+|[\\u25cf\\u2022*]\\s+)+"
+)
+private let kShellElevPrefixRe = try! NSRegularExpression(
+    pattern: "^(?:Administrator:\\s+|\\u7ba1\\u7406\\u5458:\\s*)",
+    options: [.caseInsensitive]
+)
+private let kExplicitWinShellPromptRe = try! NSRegularExpression(
+    pattern: "^(?:(?:pwsh|powershell|cmd)\\s*[\\u00b7|]\\s*|PS\\s+(?:[A-Za-z]:[/\\\\]|~(?:[/\\\\]|$)|[/\\\\]{2})|[A-Za-z]:[/\\\\])",
+    options: [.caseInsensitive]
+)
+private let kHostTagStripRe = try! NSRegularExpression(pattern: "\\s*\\[@[^\\]]*\\]")
+private let kPrefixedTagRe = try! NSRegularExpression(
+    pattern: "\\[(?:agy|claude|codex):#?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8,36})\\]",
+    options: [.caseInsensitive]
+)
+private let kHashTagRe = try! NSRegularExpression(
+    pattern: "\\[[#\\u00a7]([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{6,36})\\](?=$|[^0-9A-Za-z_])"
+)
+private let kFullUuidRe = try! NSRegularExpression(
+    pattern: "(?:^|[^0-9a-fA-F/\\\\-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=$|[^0-9a-fA-F/\\\\-])"
+)
+
+func normalizeTerminalTitleForDrift(_ title: String) -> String {
+    var body = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    if body.isEmpty { return "" }
+    var preserved: [String] = []
+    while !body.isEmpty {
+        let ns = body as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        if let m = kTermIndexPrefixRe.firstMatch(in: body, range: full) {
+            preserved.append(ns.substring(with: m.range(at: 1)))
+            body = ns.substring(from: m.range.location + m.range.length)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            continue
+        }
+        let afterElev = kTermElevPrefixRe.stringByReplacingMatches(in: body, range: full, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if afterElev != body { body = afterElev; continue }
+        let afterSpin = kTermSpinnerPrefixRe.stringByReplacingMatches(in: body, range: full, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if afterSpin != body { body = afterSpin; continue }
+        break
+    }
+    body = kTermSpinnerInlineRe.stringByReplacingMatches(
+        in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: ""
+    )
+    body = kTitleMultiWsRe.stringByReplacingMatches(
+        in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: " "
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !preserved.isEmpty {
+        let pfx = preserved.joined(separator: " ")
+        return body.isEmpty ? pfx : "\(pfx) \(body)"
+    }
+    return body
+}
+
+func isExplicitWindowsShellTitle(_ title: String) -> Bool {
+    var body = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    while !body.isEmpty {
+        let afterTab = kShellTabPrefixRe.stringByReplacingMatches(
+            in: body,
+            range: NSRange(location: 0, length: (body as NSString).length),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterElev = kShellElevPrefixRe.stringByReplacingMatches(
+            in: afterTab,
+            range: NSRange(location: 0, length: (afterTab as NSString).length),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        if afterElev == body { break }
+        body = afterElev
+    }
+    if body.isEmpty { return false }
+    let full = NSRange(location: 0, length: (body as NSString).length)
+    return kExplicitWinShellPromptRe.firstMatch(in: body, range: full) != nil
+}
+
+func extractTitleSessionToken(_ title: String) -> String {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "" }
+    if isExplicitWindowsShellTitle(trimmed) { return "" }
+    let clean = trimmed.contains("[@")
+        ? kHostTagStripRe.stringByReplacingMatches(
+            in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length), withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        : trimmed
+    let ns = clean as NSString
+    let full = NSRange(location: 0, length: ns.length)
+    for re in [kPrefixedTagRe, kHashTagRe, kFullUuidRe] {
+        let matches = re.matches(in: clean, range: full)
+        if let last = matches.last, last.numberOfRanges > 1 {
+            return ns.substring(with: last.range(at: 1)).lowercased()
+        }
+    }
+    return ""
+}
+
+func matchesPasteTitleExpectation(
+    currentTitle: String,
+    expectSessionToken: String,
+    expectTitle: String
+) -> Bool {
+    let expTok = expectSessionToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !expTok.isEmpty {
+        let curTok = extractTitleSessionToken(currentTitle)
+        return !curTok.isEmpty && curTok == expTok
+    }
+    let expTitleNorm = normalizeTerminalTitleForDrift(expectTitle)
+    if !expTitleNorm.isEmpty {
+        let curTok = extractTitleSessionToken(currentTitle)
+        if !curTok.isEmpty { return false }
+        let curNorm = normalizeTerminalTitleForDrift(currentTitle)
+        return !curNorm.isEmpty && curNorm == expTitleNorm
+    }
+    return true
+}
+
 final class FrontmostWindowFrameCache {
     static let shared = FrontmostWindowFrameCache()
     private let lock = NSLock()

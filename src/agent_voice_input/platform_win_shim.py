@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping
 
 from .app_scope import (
     WINDOWS_TERMINALS,
+    is_dedicated_ssh_client_window,
     is_windows_terminal_process,
     normalize_app_token,
     resolve_windows_paste_chord,
@@ -49,7 +50,8 @@ from .platform_common import (
     silence_peak_threshold,
     stream_key_test_proc,
 )
-from .session_model import normalize_explicit_windows_shell_title, parse_window_title_hint
+from .remote_foreground import is_explicit_windows_shell_title
+from .session_model import parse_window_title_hint
 
 SHIM_SCRIPT = Path(__file__).resolve().with_name("win_shim.ps1")
 WIN_SHIM_DIR = Path(__file__).resolve().with_name("win_shim")
@@ -67,6 +69,13 @@ WIN_COLD_START_PROGRESS_MSG: str = (
     "[agent-voice-input] Initializing Windows helper "
     "(first run may compile C# shim and trigger Windows Defender; Ctrl+C to cancel)..."
 )
+
+
+def normalize_explicit_windows_shell_title(window_title: str) -> str:
+    """Return normalized explicit Windows shell prompt title preserving tab/tmux indices, or ``''``."""
+    if not is_explicit_windows_shell_title(window_title):
+        return ""
+    return normalize_terminal_title_for_drift(window_title).replace("\\", "/").lower()
 
 
 def list_win_shim_sources(
@@ -1258,7 +1267,12 @@ class WinShimPlatformBase(JsonlShimMixin):
         orig_session_tok = ""
         orig_shell_title = ""
         orig_norm_title = ""
-        if origin_window is not None and is_windows_terminal_process(origin_proc):
+        is_term_guard_window = origin_window is not None and (
+            is_windows_terminal_process(origin_proc)
+            or is_dedicated_ssh_client_window(origin_window, is_windows=True)
+        )
+        if is_term_guard_window:
+            assert origin_window is not None
             orig_hint = parse_window_title_hint(origin_window.title)
             if orig_hint is not None:
                 orig_session_tok = orig_hint.session_token
@@ -1364,7 +1378,9 @@ class WinShimPlatformBase(JsonlShimMixin):
             return PasteOutcome(False, False, "cancelled", "")
         # Post-release delivery work gets its own independent safety net, separate from key-release wait.
         work_deadline = deadline_after(WIN_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
+        expect_desktop_title = ""
         if same_window_verifier is not None:
+            post_fg: ForegroundWindow | None = None
             try:
                 fg_dl = min(
                     work_deadline,
@@ -1387,8 +1403,18 @@ class WinShimPlatformBase(JsonlShimMixin):
                     )
             except Exception:
                 verified = False
+                post_fg = None
             if not verified:
                 return _fallback_clipboard_via_shim(rpc_deadline=work_deadline)
+            if (
+                post_fg is not None
+                and known_origin
+                and not is_term_guard_window
+                and not (orig_session_tok or orig_shell_title or orig_norm_title)
+                and ((eff_hwnd <= 0) or (post_fg.hwnd == eff_hwnd))
+                and ((not origin_proc) or (normalize_app_token(post_fg.process) == origin_proc))
+            ):
+                expect_desktop_title = (post_fg.title or "").strip()
         if not _confirm_commit():
             return PasteOutcome(False, False, "cancelled", "")
         req: dict[str, Any] = {
@@ -1407,6 +1433,8 @@ class WinShimPlatformBase(JsonlShimMixin):
             req["expect_shell_title"] = orig_shell_title
         elif orig_norm_title:
             req["expect_title"] = orig_norm_title
+        elif expect_desktop_title:
+            req["expect_desktop_title"] = expect_desktop_title
         if fallback_clipboard_text is not None and fallback_clipboard_text != text:
             req["fallback_text"] = fallback_clipboard_text
         if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):

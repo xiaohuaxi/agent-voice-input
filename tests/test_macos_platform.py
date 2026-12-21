@@ -1660,17 +1660,31 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         paste_case_src = src[paste_case_start:paste_case_end]
         self.assertNotIn("focus3", paste_case_src)
         self.assertIn("writePersistentFallbackIfWithinDeadline(", paste_case_src)
+        self.assertIn("runManagedPastePipeline(", paste_case_src)
+        self.assertIn("ev.post(tap: .cghidEventTap)", paste_case_src)
         self.assertIn('"clipboard_only"', src)
         self.assertIn('"paste_deadline_exceeded"', src)
         self.assertIn("let clearedChangeCount = pb.clearContents()", src)
-        cap_call_idx = paste_case_src.index("pasteboardGuard.captureSnapshotAsync(")
-        focus_idx = paste_case_src.index("let focus = checkFocus()", cap_call_idx)
-        held_idx = paste_case_src.index("isHotkeyOrModifierHeld()", cap_call_idx)
-        write_idx = paste_case_src.index("pasteboardGuard.writeTransient(", cap_call_idx)
-        post_idx = paste_case_src.index("ev.post(tap: .cghidEventTap)", write_idx)
-        arm_timer_idx = paste_case_src.index("pasteboardGuard.armPendingRestoreTimer()", post_idx)
-        self.assertLess(cap_call_idx, focus_idx)
-        self.assertLess(focus_idx, held_idx)
+
+        pipe_start = src.index("func runManagedPastePipeline(")
+        pipe_end = src.index("@main", pipe_start)
+        pipe_src = src[pipe_start:pipe_end]
+        self.assertNotIn("focus3", pipe_src)
+        cap_call_idx = pipe_src.index("pasteboardGuard.captureSnapshotAsync(")
+        gate_call_idx = pipe_src.index("executeManagedPasteGate(", cap_call_idx)
+        self.assertLess(cap_call_idx, gate_call_idx)
+
+        gate_start = src.index("func executeManagedPasteGate(")
+        gate_src = src[gate_start:pipe_start]
+        self.assertNotIn("focus3", gate_src)
+        focus_idx = gate_src.index("let focus = checkFocus()")
+        title_idx = gate_src.index("matchesPasteTitleExpectation(", focus_idx)
+        held_idx = gate_src.index("isHotkeyOrModifierHeld()", title_idx)
+        write_idx = gate_src.index("pasteboardGuard.writeTransient(", held_idx)
+        post_idx = gate_src.index("postCmdV()", write_idx)
+        arm_timer_idx = gate_src.index("pasteboardGuard.armPendingRestoreTimer()", post_idx)
+        self.assertLess(focus_idx, title_idx)
+        self.assertLess(title_idx, held_idx)
         self.assertLess(held_idx, write_idx)
         self.assertLess(write_idx, post_idx)
         self.assertLess(post_idx, arm_timer_idx)
@@ -9849,6 +9863,335 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     if not hfp_gate.exists():
                         hfp_gate.write_text("go", encoding="utf-8")
                     ev_th.join(timeout=3.0)
+            finally:
+                plat.close()
+
+    def test_wave1b_macos_terminal_title_drift_truth_table_and_normalization(self) -> None:
+        """Wave 1B (M2/M4): macOS uses unified platform_common title cleaning and fail-closed empty-title truth table."""
+        from agent_voice_input.platform_common import normalize_terminal_title_for_drift
+        from agent_voice_input.platform_macos import _normalize_title_for_drift
+
+        self.assertIs(_normalize_title_for_drift, normalize_terminal_title_for_drift)
+        self.assertEqual(
+            _normalize_title_for_drift("[1/2] Administrator: \u280b foo * bar"),
+            "[1/2] foo * bar",
+        )
+        self.assertEqual(_normalize_title_for_drift("0:0.1 \u2819 work"), "0:0.1 work")
+
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(
+                Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "c_w1b_m2"
+            )
+            try:
+                def _ala(title: str, *, raw_ax: str | None = None) -> ForegroundWindow:
+                    return ForegroundWindow(
+                        hwnd=42,
+                        process="Alacritty",
+                        title=title,
+                        bundle_id="org.alacritty",
+                        pid=1234,
+                        ax_trusted=True,
+                        raw_ax_title=title if raw_ax is None else raw_ax,
+                    )
+
+                # Valid origin title -> empty / pure-spinner current MUST fail closed even with same positive hwnd
+                self.assertTrue(plat._is_focus_drifted(_ala("Tab A"), _ala("")))
+                self.assertTrue(plat._is_focus_drifted(_ala("Tab A"), _ala("   ")))
+                self.assertTrue(plat._is_focus_drifted(_ala("Tab A"), _ala("\u280b")))
+                self.assertTrue(plat._is_focus_drifted(_ala("[1/2] \u280b work"), _ala("[2/2] \u280b work")))
+                self.assertFalse(plat._is_focus_drifted(_ala("[1/2] \u280b work"), _ala("[1/2] \u2819 work")))
+
+                # Token-based truth table: matching token allows status change; losing/gaining token fails closed
+                self.assertFalse(plat._is_focus_drifted(_ala("\u280b work [#a1b2c3]"), _ala("\u2819 other [#A1B2C3]")))
+                self.assertTrue(plat._is_focus_drifted(_ala("work [#a1b2c3]"), _ala("work")))
+                self.assertTrue(plat._is_focus_drifted(_ala("work [#a1b2c3]"), _ala("")))
+                self.assertTrue(plat._is_focus_drifted(_ala("work"), _ala("work [#a1b2c3]")))
+
+                # Origin without valid identity (empty / whitespace / pure spinner / elevation-only) stays allowed
+                for untitled in ("", "   ", "\u280b", "Administrator: "):
+                    self.assertFalse(plat._is_focus_drifted(_ala(untitled), _ala("")))
+                    self.assertFalse(plat._is_focus_drifted(_ala(untitled), _ala("Tab B")))
+
+                # Secondary Ghostty fallback shares the exact same truth table
+                def _p2(title: str) -> ForegroundWindow:
+                    return ForegroundWindow(
+                        hwnd=202,
+                        process="Ghostty",
+                        title=title,
+                        bundle_id=GHOSTTY_BUNDLE_ID,
+                        pid=9002,
+                        ax_trusted=True,
+                        app_instances=2,
+                        ghostty_window_fallback=True,
+                        raw_ax_title=title,
+                    )
+
+                self.assertTrue(plat._is_focus_drifted(_p2("Tab A"), _p2("")))
+                self.assertTrue(plat._is_focus_drifted(_p2("Tab A"), _p2("\u280b")))
+                self.assertTrue(plat._is_focus_drifted(_p2("work [#deadbeef]"), _p2("work")))
+                self.assertFalse(plat._is_focus_drifted(_p2("\u280b work [#deadbeef]"), _p2("\u2819 next [#DEADBEEF]")))
+                self.assertFalse(plat._is_focus_drifted(_p2("\u280b"), _p2("Tab B")))
+            finally:
+                plat.close()
+
+    def test_wave1b_macos_claude_desktop_page_url_drift_guard(self) -> None:
+        """Wave 1B (M3): Claude Desktop same-hwnd cloud /chat/<id> and canonical local page_url drift guard."""
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(
+                Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "c_w1b_m3"
+            )
+            try:
+                def _claude(page_url: str, title: str = "Claude") -> ForegroundWindow:
+                    return ForegroundWindow(
+                        hwnd=707,
+                        process="Claude",
+                        title=title,
+                        bundle_id="com.anthropic.claudefordesktop",
+                        pid=5555,
+                        ax_trusted=True,
+                        page_url=page_url,
+                    )
+
+                # Cloud /chat/a -> /chat/b blocked; canonical same chat allowed (origin & trailing slash)
+                self.assertTrue(
+                    plat._is_focus_drifted(
+                        _claude("https://claude.ai/chat/aaa"),
+                        _claude("https://claude.ai/chat/bbb"),
+                    )
+                )
+                self.assertFalse(
+                    plat._is_focus_drifted(
+                        _claude("https://claude.ai/chat/aaa"),
+                        _claude("app://localhost/chat/AAA/"),
+                    )
+                )
+                # Concrete origin /chat/a -> empty, about:rejected, or /new fails closed
+                for bad_cur in ("", "about:rejected", "https://claude.ai/new", "https://evil.example/chat/aaa"):
+                    self.assertTrue(
+                        plat._is_focus_drifted(_claude("https://claude.ai/chat/aaa"), _claude(bad_cur)),
+                        f"expected drift for current page_url={bad_cur!r}",
+                    )
+
+                # Origin empty / about:rejected / non-session (/new, /, /settings) does not false-kill
+                for non_session_orig in (
+                    "",
+                    "about:rejected",
+                    "https://claude.ai/new",
+                    "https://claude.ai/",
+                    "https://claude.ai/settings",
+                ):
+                    self.assertFalse(
+                        plat._is_focus_drifted(_claude(non_session_orig), _claude("https://claude.ai/chat/bbb")),
+                        f"expected allow for origin page_url={non_session_orig!r}",
+                    )
+                    self.assertFalse(
+                        plat._is_focus_drifted(_claude(non_session_orig), _claude("about:rejected")),
+                    )
+
+                # Canonical local (kind, local_sid) equivalence: epitaxy/code, trailing slash, app:// vs https://
+                uid_a = "local_c9012345-0000-4000-8000-000000000000"
+                uid_b = "local_d9012345-0000-4000-8000-000000000000"
+                self.assertFalse(
+                    plat._is_focus_drifted(
+                        _claude(f"app://localhost/epitaxy/{uid_a}"),
+                        _claude(f"https://claude.ai/code/{uid_a}/"),
+                    )
+                )
+                self.assertTrue(
+                    plat._is_focus_drifted(
+                        _claude(f"app://localhost/code/{uid_a}"),
+                        _claude(f"app://localhost/code/{uid_b}"),
+                    )
+                )
+                self.assertTrue(
+                    plat._is_focus_drifted(
+                        _claude(f"app://localhost/cowork/{uid_a}"),
+                        _claude("https://claude.ai/chat/aaa"),
+                    )
+                )
+
+                # Non-Claude GUI same-hwnd early return remains unaffected
+                notes_a = ForegroundWindow(hwnd=808, process="Notes", title="Note A", bundle_id="com.apple.Notes", page_url="https://claude.ai/chat/aaa")
+                notes_b = ForegroundWindow(hwnd=808, process="Notes", title="Note B", bundle_id="com.apple.Notes", page_url="https://claude.ai/chat/bbb")
+                self.assertFalse(plat._is_focus_drifted(notes_a, notes_b))
+
+                # End-to-end deliver_text blocks Claude Desktop cloud /chat/a -> /chat/b even without same_window_verifier
+                copied: list[str] = []
+                plat.beep = lambda _k: None  # type: ignore[method-assign]
+                with (
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=_claude("https://claude.ai/chat/bbb")),
+                    mock.patch.object(plat, "_copy_to_clipboard", side_effect=lambda s: copied.append(s) or True),
+                    mock.patch.object(plat, "_post_cmd_v", side_effect=AssertionError("must not paste on cloud chat switch")),
+                ):
+                    out = plat.deliver_text("cloud msg", seq_id=71, origin_window=_claude("https://claude.ai/chat/aaa"))
+                self.assertFalse(out.pasted)
+                self.assertTrue(out.clipboard)
+                self.assertEqual(out.reason, "focus_changed")
+                self.assertEqual(copied, ["cloud msg"])
+            finally:
+                plat.close()
+
+    def test_wave1b_macos_paste_cmd_v_title_and_token_expectations(self) -> None:
+        """Wave 1B (M1): mutually exclusive expect_session_token/expect_title RPC contract, P2 raw_ax_title, and focus_changed fallback."""
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(
+                Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "c_w1b_m1"
+            )
+            try:
+                # 1) Terminal without surface_id/tty with token in raw_ax_title -> expect_session_token only (ignores tmux-appended .title)
+                ala_tok = ForegroundWindow(
+                    hwnd=301,
+                    process="Alacritty",
+                    title="work [#11111111] tmux [#22222222]",
+                    bundle_id="org.alacritty",
+                    raw_ax_title="\u280b work [#A1B2C3D4]",
+                )
+                req_tok: dict[str, Any] = {"cmd": "paste_cmd_v"}
+                plat._populate_paste_expectations(req_tok, origin_window=ala_tok, expected_fg=ala_tok)
+                self.assertEqual(req_tok.get("expect_session_token"), "a1b2c3d4")
+                self.assertNotIn("expect_title", req_tok)
+
+                # 2) Terminal without surface_id/tty without token -> normalized expect_title only
+                ala_plain = ForegroundWindow(
+                    hwnd=302,
+                    process="Alacritty",
+                    title="[1/2] \u280b repo-main",
+                    bundle_id="org.alacritty",
+                    raw_ax_title="[1/2] \u280b repo-main",
+                )
+                req_title: dict[str, Any] = {"cmd": "paste_cmd_v"}
+                plat._populate_paste_expectations(req_title, origin_window=ala_plain, expected_fg=ala_plain)
+                self.assertEqual(req_title.get("expect_title"), "[1/2] repo-main")
+                self.assertNotIn("expect_session_token", req_title)
+
+                # 3) Pure spinner or empty raw_ax_title -> neither title guard emitted
+                ala_spin = ForegroundWindow(
+                    hwnd=303,
+                    process="Alacritty",
+                    title="\u280b",
+                    bundle_id="org.alacritty",
+                    raw_ax_title="\u280b",
+                )
+                req_spin: dict[str, Any] = {"cmd": "paste_cmd_v"}
+                plat._populate_paste_expectations(req_spin, origin_window=ala_spin, expected_fg=ala_spin)
+                self.assertNotIn("expect_title", req_spin)
+                self.assertNotIn("expect_session_token", req_spin)
+
+                # 4) Non-terminal GUI and terminals with live surface_id/tty MUST NOT emit title guards
+                gui_win = ForegroundWindow(
+                    hwnd=304,
+                    process="Claude",
+                    title="Doc [#a1b2c3d4]",
+                    bundle_id="com.anthropic.claudefordesktop",
+                    raw_ax_title="Doc [#a1b2c3d4]",
+                )
+                term_tty = ForegroundWindow(
+                    hwnd=305,
+                    process="Terminal",
+                    title="work [#a1b2c3d4]",
+                    bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys003",
+                    raw_ax_title="work [#a1b2c3d4]",
+                )
+                ghostty_surf = ForegroundWindow(
+                    hwnd=306,
+                    process="Ghostty",
+                    title="work [#a1b2c3d4]",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    surface_id="surf-1",
+                    raw_ax_title="work [#a1b2c3d4]",
+                )
+                for skipped in (gui_win, term_tty, ghostty_surf):
+                    req_skip: dict[str, Any] = {"cmd": "paste_cmd_v"}
+                    plat._populate_paste_expectations(req_skip, origin_window=skipped, expected_fg=skipped)
+                    self.assertNotIn("expect_title", req_skip)
+                    self.assertNotIn("expect_session_token", req_skip)
+
+                # 5) Secondary Ghostty (ghostty_window_fallback=True): preserves raw_ax_title and emits title guard even if origin had single-tab tty
+                p2_probe = _FrontmostProbeResult(
+                    process="Ghostty",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    title="\u280b tab-p2",
+                    pid=9002,
+                    hwnd=202,
+                    from_shim=True,
+                    ax_trusted=True,
+                    app_instances=2,
+                    raw_ax_title="\u280b tab-p2",
+                )
+                with mock.patch.object(plat, "_query_frontmost_probe", return_value=p2_probe):
+                    p2_fg = plat._query_ghostty_fallback_delivery_window()
+                self.assertTrue(p2_fg.ghostty_window_fallback)
+                self.assertEqual(p2_fg.raw_ax_title, "\u280b tab-p2")
+
+                p2_orig_with_tty = plat._build_ghostty_secondary_window(
+                    hwnd=202,
+                    process="Ghostty",
+                    title="\u280b tab-p2",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    app_pid=9002,
+                    ax_trusted=True,
+                    app_instances=2,
+                    probe_ptys=False,
+                )
+                self.assertEqual(p2_orig_with_tty.raw_ax_title, "\u280b tab-p2")
+                p2_orig_single_tty = ForegroundWindow(
+                    hwnd=202,
+                    process="Ghostty",
+                    title="\u280b tab-p2",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    tty="/dev/ttys009",
+                    pid=9002,
+                    ax_trusted=True,
+                    app_instances=2,
+                    ghostty_window_fallback=True,
+                    raw_ax_title="\u280b tab-p2",
+                )
+                req_p2: dict[str, Any] = {"cmd": "paste_cmd_v"}
+                plat._populate_paste_expectations(req_p2, origin_window=p2_orig_single_tty, expected_fg=p2_fg)
+                self.assertEqual(req_p2.get("expect_title"), "tab-p2")
+                self.assertNotIn("expect_session_token", req_p2)
+
+                # 6) End-to-end shim paste_clip returns focus_changed on title mismatch -> persistent clipboard fallback
+                plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                plat._shim_caps = frozenset({"paste_clip"})
+                plat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+                beeps: list[str] = []
+                plat.beep = lambda kind: beeps.append(kind)  # type: ignore[method-assign]
+                seen_rpcs: list[dict[str, Any]] = []
+
+                def _fake_rpc(payload: dict[str, Any], *a: Any, **kw: Any) -> dict[str, Any]:
+                    del a, kw
+                    if payload.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    seen_rpcs.append(dict(payload))
+                    return {
+                        "ok": True,
+                        "posted": False,
+                        "clipboard": True,
+                        "reason": "focus_changed",
+                        "fg_process": "Alacritty",
+                        "clipboard_seq": 99,
+                    }
+
+                plat._shim_rpc = _fake_rpc  # type: ignore[method-assign]
+                with mock.patch.object(plat, "_query_paste_foreground_window", return_value=ala_plain):
+                    out = plat.deliver_text("hello tab", seq_id=72, origin_window=ala_plain)
+                self.assertFalse(out.pasted)
+                self.assertTrue(out.clipboard)
+                self.assertEqual(out.reason, "focus_changed")
+                self.assertEqual(beeps, ["focus"])
+                self.assertEqual(len(seen_rpcs), 1)
+                self.assertEqual(seen_rpcs[0].get("expect_title"), "[1/2] repo-main")
+                self.assertNotIn("expect_session_token", seen_rpcs[0])
+
+                # 7) Swift source contract check
+                swift_src = read_mac_shim_source()
+                self.assertIn("expect_session_token", swift_src)
+                self.assertIn("expect_title", swift_src)
+                self.assertIn("normalizeTerminalTitleForDrift", swift_src)
+                self.assertIn("extractTitleSessionToken", swift_src)
+                self.assertIn("matchesPasteTitleExpectation", swift_src)
             finally:
                 plat.close()
 

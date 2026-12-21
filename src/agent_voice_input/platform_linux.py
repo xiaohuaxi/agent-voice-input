@@ -90,8 +90,10 @@ from .platform_common import (
     invoke_recorder_lost_callback,
     invoke_same_window_verifier,
     invoke_silence_alert_callback,
+    is_terminal_title_drifted,
     make_once_commit_guard,
 )
+from .session_model import parse_window_title_hint
 
 LINUX_FG_PROBE_BUDGET_SEC: float = 1.0
 LINUX_DELIVER_BUDGET_SEC: float = 5.0
@@ -755,20 +757,16 @@ def _collect_linux_proc_tty_tree(
     return desc_ttys, desc_pids, truncated
 
 
-_X11_SPINNER_PREFIX_RE = re.compile(r"^[\s\u2800-\u28ff\u25d0-\u25d3\u2733\u2734*•·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+")
-
-
 def _x11_terminal_title_drifted(orig_title: str, cur_title: str) -> bool:
-    """Return True when both titles are non-empty and changed beyond TUI spinner animation."""
-    o = (orig_title or "").strip()
-    c = (cur_title or "").strip()
-    if not o or not c or o == c:
-        return False
-    o_norm = _X11_SPINNER_PREFIX_RE.sub("", o).strip()
-    c_norm = _X11_SPINNER_PREFIX_RE.sub("", c).strip()
-    if not o_norm or not c_norm or o_norm == c_norm:
-        return False
-    return True
+    """Return True when terminal title identity drifted beyond spinner animation (fail-closed on empty)."""
+    orig_hint = parse_window_title_hint(orig_title)
+    cur_hint = parse_window_title_hint(cur_title)
+    return is_terminal_title_drifted(
+        orig_title,
+        cur_title,
+        origin_token=orig_hint.session_token if orig_hint is not None else "",
+        current_token=cur_hint.session_token if cur_hint is not None else "",
+    )
 
 
 def _normalize_x11_wm_class(wm_class: str, wm_class_instance: str) -> str:

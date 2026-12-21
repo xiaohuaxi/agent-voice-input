@@ -86,8 +86,6 @@ def foreground_identity_matches(expected: ForegroundWindow, current: ForegroundW
     )
 
 
-_TITLE_SPINNER_PREFIX_RE = re.compile(r"^[\u2800-\u28ff✳✢✶✻✽·•\s]+")
-_TITLE_SPINNER_INLINE_RE = re.compile(r"[\u2800-\u28ff✳✢✶✻✽]+\s*")
 _TITLE_MULTI_WS_RE = re.compile(r"\s+")
 _TERMINAL_TITLE_INDEX_PREFIX_RE = re.compile(
     r"^(\[\d+/\d+\]|\d+:\d+(?:\.\d+)?\*?)(?:\s+|$)"
@@ -102,13 +100,6 @@ _TERMINAL_TITLE_SPINNER_PREFIX_RE = re.compile(
 _TERMINAL_TITLE_SPINNER_INLINE_RE = re.compile(
     r"[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*"
 )
-
-
-def normalize_title_for_drift(title: str) -> str:
-    """Strip transient CLI spinner glyphs and collapse whitespace for title-change heuristics."""
-    cleaned = _TITLE_SPINNER_PREFIX_RE.sub("", (title or "").strip())
-    cleaned = _TITLE_SPINNER_INLINE_RE.sub("", cleaned)
-    return _TITLE_MULTI_WS_RE.sub(" ", cleaned).strip()
 
 
 def normalize_terminal_title_for_drift(title: str) -> str:
@@ -142,6 +133,43 @@ def normalize_terminal_title_for_drift(title: str) -> str:
     if preserved_prefixes:
         return f"{' '.join(preserved_prefixes)} {body}" if body else " ".join(preserved_prefixes)
     return body
+
+
+def normalize_title_for_drift(title: str) -> str:
+    """Alias delegating to :func:`normalize_terminal_title_for_drift` (single cleaning truth)."""
+    return normalize_terminal_title_for_drift(title)
+
+
+def is_terminal_title_drifted(
+    origin_title: str,
+    current_title: str,
+    *,
+    origin_token: str = "",
+    current_token: str = "",
+) -> bool:
+    """Return True when terminal title identity drifted (unified fail-closed truth table).
+
+    Callers parse session tokens externally (avoiding ``platform_common`` <-> ``session_model``
+    cycles) and pass them via ``origin_token`` / ``current_token``:
+    - Origin has neither token nor normalized title -> ``False`` (allow untitled terminals).
+    - Origin has a session token -> require matching non-empty ``current_token`` (fail-closed).
+    - Origin has normalized title only -> fail-closed if ``current_token`` appears or
+      ``current_title`` normalizes to empty (empty / timeout / pure spinner); otherwise
+      compare normalized titles.
+    """
+    o_tok = (origin_token or "").strip().lower()
+    c_tok = (current_token or "").strip().lower()
+    if o_tok:
+        return (not c_tok) or (o_tok != c_tok)
+    o_norm = normalize_terminal_title_for_drift(origin_title)
+    if not o_norm:
+        return False
+    if c_tok:
+        return True
+    c_norm = normalize_terminal_title_for_drift(current_title)
+    if not c_norm:
+        return True
+    return o_norm != c_norm
 
 
 @dataclass(frozen=True)

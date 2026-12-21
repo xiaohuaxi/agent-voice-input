@@ -8,7 +8,7 @@ from typing import Callable
 
 from .app_scope import GHOSTTY_BUNDLE_ID, MACOS_TERMINAL_BUNDLE_IDS, MACOS_TERMINALS
 from .cancel import CancelToken
-from .platform_common import DeferredProbeResult, ForegroundWindow, normalize_title_for_drift
+from .platform_common import DeferredProbeResult, ForegroundWindow, normalize_terminal_title_for_drift
 
 
 def _deferred_target_label(origin_win: ForegroundWindow) -> str:
@@ -142,7 +142,7 @@ class DeferredPasteController:
         if probe.bundle_id.lower() != orig_bundle or probe.hwnd != slot.origin_win.hwnd:
             return "focus_changed"
         if slot.mode == "same_window_away" and slot.away_title:
-            cur_title = normalize_title_for_drift(probe.title)
+            cur_title = normalize_terminal_title_for_drift(probe.title)
             if not cur_title or cur_title == slot.away_title:
                 return "focus_changed"
         return None
@@ -261,11 +261,11 @@ class DeferredPasteController:
             current_app_instances=probe.app_instances,
         ):
             return False
-        orig_ax_title = normalize_title_for_drift(origin_win.raw_ax_title or "")
+        orig_ax_title = normalize_terminal_title_for_drift(origin_win.raw_ax_title or "")
         if probe.bundle_id.lower() != orig_bundle or probe.hwnd != origin_win.hwnd:
             mode, away_title = "away", ""
         else:
-            cur_title = normalize_title_for_drift(probe.title or "")
+            cur_title = normalize_terminal_title_for_drift(probe.title or "")
             if orig_ax_title and cur_title and cur_title != orig_ax_title:
                 mode, away_title = "same_window_away", cur_title
             else:
@@ -437,8 +437,8 @@ class DeferredPasteController:
                     if not same_win:
                         next_mode, next_away_title = "away", ""
                     else:
-                        cur_title = normalize_title_for_drift(reprobe.title or "")
-                        orig_ax_title = normalize_title_for_drift(slot.origin_win.raw_ax_title or "")
+                        cur_title = normalize_terminal_title_for_drift(reprobe.title or "")
+                        orig_ax_title = normalize_terminal_title_for_drift(slot.origin_win.raw_ax_title or "")
                         next_mode = "same_window_away"
                         if slot.wrong_target_count >= self.MAX_WRONG_TARGET_TITLE_RETRIES:
                             next_away_title, parked_reason = "", "retry_limit"
@@ -534,6 +534,6 @@ class DeferredPasteController:
                     if self._slot is slot and self._gen == slot.gen:
                         slot.mode, slot.away_title = "away", ""
             else:
-                cur_title = normalize_title_for_drift(probe.title)
+                cur_title = normalize_terminal_title_for_drift(probe.title)
                 if cur_away_title and cur_title and cur_title != cur_away_title:
                     self._consume_and_deliver(slot, probe)

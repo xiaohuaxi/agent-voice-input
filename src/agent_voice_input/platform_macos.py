@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, replace
-import hashlib, json, os, platform as py_platform, re, shutil, signal, stat, subprocess, sys, threading, time
+import hashlib, json, os, platform as py_platform, re, shutil, signal, stat, subprocess, sys, threading, time, urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -27,6 +27,7 @@ from .app_scope import (
     ITERM2_BUNDLE_ID,
     MACOS_TERMINAL_BUNDLE_IDS,
     MACOS_TERMINALS,
+    is_claude_desktop_window,
 )
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .config import (
@@ -60,8 +61,9 @@ from .platform_common import (
     invoke_recorder_recovered_callback,
     invoke_same_window_verifier,
     invoke_silence_alert_callback,
+    is_terminal_title_drifted,
     make_once_commit_guard,
-    normalize_title_for_drift,
+    normalize_terminal_title_for_drift,
 )
 from .session_ctx import SessionTracker
 from .session_discovery import (
@@ -71,6 +73,7 @@ from .session_discovery import (
 )
 from .session_model import TitleHint, parse_window_title_hint
 from .session_registry import _collect_registry_tmux_sockets
+from .workspace_claude import _parse_claude_desktop_page_url
 
 MAC_SHIM_DIR = Path(__file__).resolve().with_name("mac_shim")
 SHIM_SCHEMA_VERSION = 5
@@ -112,6 +115,7 @@ class _GhosttyFocusResult:
     kind: str  # "surface" | "secondary" | "mismatch" | "unavailable"
     info: tuple[str, str, str, str, int] | None = None
     recheck_title: str = ""
+    recheck_raw_ax_title: str = ""
     recheck_ax_trusted: bool | None = None
     recheck_app_instances: int = 0
 
@@ -928,11 +932,58 @@ def run_macos_key_test(
     return stream_key_test_proc(cmd, env=os.environ if env is None else env)
 
 
-_normalize_title_for_drift = normalize_title_for_drift
+_normalize_title_for_drift = normalize_terminal_title_for_drift
 
 
 def _normalize_tmux_title_for_drift(title: str) -> str:
     return _normalize_title_for_drift(_TERM_DIM_RE.sub("", title))
+
+
+_CLAUDE_DESKTOP_CLOUD_CHAT_RE = re.compile(r"^/chat/([^/\s]+)/?$", re.IGNORECASE)
+
+
+def _parse_claude_desktop_cloud_chat_id(page_url: str) -> str:
+    """Return canonical lowercase chat id for trusted Claude Desktop ``/chat/<id>`` URLs, or ``''``."""
+    raw = (page_url or "").strip()
+    if not raw or raw.lower() == "about:rejected":
+        return ""
+    if len(raw) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    netloc = (parts.netloc or "").lower()
+    if not ((scheme == "app" and netloc == "localhost") or (scheme == "https" and netloc == "claude.ai")):
+        return ""
+    m = _CLAUDE_DESKTOP_CLOUD_CHAT_RE.match(parts.path or "")
+    if not m:
+        return ""
+    chat_id = m.group(1).strip()
+    if not chat_id or chat_id.lower() == "new":
+        return ""
+    return chat_id.lower()
+
+
+def _is_claude_desktop_page_url_drifted(origin_url: str, current_url: str) -> bool:
+    """Guard same-window Claude Desktop route switches (cloud ``/chat/<id>`` and canonical local routes)."""
+    raw_orig = (origin_url or "").strip()
+    if not raw_orig or raw_orig.lower() == "about:rejected":
+        return False
+    orig_chat_id = _parse_claude_desktop_cloud_chat_id(raw_orig)
+    if orig_chat_id:
+        cur_chat_id = _parse_claude_desktop_cloud_chat_id(current_url)
+        return (not cur_chat_id) or (cur_chat_id != orig_chat_id)
+    orig_kind, orig_local_sid = _parse_claude_desktop_page_url(raw_orig)
+    if orig_kind in ("code", "cowork") and orig_local_sid:
+        cur_kind, cur_local_sid = _parse_claude_desktop_page_url(current_url)
+        return (
+            cur_kind != orig_kind
+            or not cur_local_sid
+            or cur_local_sid.lower() != orig_local_sid.lower()
+        )
+    return False
 
 
 def _outer_title_matches_hint(hint: ForegroundWindow | None, live_outer_title: str) -> bool:
@@ -1695,8 +1746,8 @@ class MacOSPlatform(JsonlShimMixin):
                     app_name = app_name or "Terminal"
                     bundle_id = bundle_id or APPLE_TERMINAL_BUNDLE_ID
                 raw_ax_title = str(r.get("ax_title") or "").strip()
-                if not raw_ax_title and "ax_title" not in r and (
-                    is_apple_terminal_app(app_name, bundle_id) or is_iterm2_app(app_name, bundle_id)
+                if not raw_ax_title and "ax_title" not in r and is_macos_terminal_window(app_name, bundle_id) and (
+                    not is_ghostty_app(app_name, bundle_id) or app_instances >= 2
                 ):
                     raw_ax_title = shim_title
                 return _FrontmostProbeResult(
@@ -1940,6 +1991,7 @@ class MacOSPlatform(JsonlShimMixin):
             return _GhosttyFocusResult(
                 "secondary",
                 recheck_title=recheck.title,
+                recheck_raw_ax_title=recheck.raw_ax_title or recheck.title,
                 recheck_ax_trusted=recheck.ax_trusted,
                 recheck_app_instances=max(app_instances, recheck.app_instances),
             )
@@ -2056,6 +2108,7 @@ class MacOSPlatform(JsonlShimMixin):
                     app_pid=app_pid,
                     ax_trusted=ax_trusted if ax_trusted is not None else focus.recheck_ax_trusted,
                     app_instances=eff_inst,
+                    raw_ax_title=raw_ax_title or focus.recheck_raw_ax_title or win_title or focus.recheck_title,
                     deadline=deadline,
                     probe_ptys=not lightweight_origin,
                 )
@@ -2111,6 +2164,7 @@ class MacOSPlatform(JsonlShimMixin):
         app_pid: int,
         ax_trusted: bool | None,
         app_instances: int,
+        raw_ax_title: str = "",
         deadline: float | None = None,
         probe_ptys: bool = True,
     ) -> ForegroundWindow:
@@ -2153,6 +2207,7 @@ class MacOSPlatform(JsonlShimMixin):
             tty_ambiguous=tty_ambiguous,
             app_instances=app_instances,
             ghostty_window_fallback=True,
+            raw_ax_title=(raw_ax_title or title).strip(),
         )
 
     def _append_tmux_pane_title(
@@ -2719,6 +2774,7 @@ class MacOSPlatform(JsonlShimMixin):
                         app_pid=window.pid,
                         ax_trusted=window.ax_trusted,
                         app_instances=window.app_instances,
+                        raw_ax_title=window.raw_ax_title or window.title,
                         deadline=fg_dl,
                         probe_ptys=True,
                     )
@@ -3531,17 +3587,15 @@ class MacOSPlatform(JsonlShimMixin):
                 cur_tty_fb = normalize_tty_path(current.tty)
                 if orig_tty_fb and cur_tty_fb and orig_tty_fb != cur_tty_fb:
                     return True
-                orig_title_fb = (origin.title or "").strip()
-                cur_title_fb = (current.title or "").strip()
-                if orig_title_fb and not cur_title_fb:
+                o_hint_fb = _extract_session_hint(origin.title)
+                c_hint_fb = _extract_session_hint(current.title)
+                if is_terminal_title_drifted(
+                    origin.title,
+                    current.title,
+                    origin_token=o_hint_fb.session_token if o_hint_fb is not None else "",
+                    current_token=c_hint_fb.session_token if c_hint_fb is not None else "",
+                ):
                     return True
-                if orig_title_fb and cur_title_fb:
-                    o_hint_fb = _extract_session_hint(orig_title_fb)
-                    c_hint_fb = _extract_session_hint(cur_title_fb)
-                    if o_hint_fb is not None and c_hint_fb is not None:
-                        return o_hint_fb.session_token != c_hint_fb.session_token
-                    if _normalize_title_for_drift(orig_title_fb) != _normalize_title_for_drift(cur_title_fb):
-                        return True
                 return False
         if (not origin.surface_id and not current.surface_id
                 and (_is_multi_instance_terminal_without_surface(origin)
@@ -3555,6 +3609,11 @@ class MacOSPlatform(JsonlShimMixin):
             and origin.hwnd > 0
             and current.hwnd > 0
         ):
+            if (
+                is_claude_desktop_window(origin)
+                and _is_claude_desktop_page_url_drifted(origin.page_url, current.page_url)
+            ):
+                return True
             return False
         if origin.tmux_pane:
             if not current.tmux_pane or origin.tmux_pane != current.tmux_pane:
@@ -3603,14 +3662,15 @@ class MacOSPlatform(JsonlShimMixin):
             and current.hwnd > 0
         ):
             return True
-        if (origin.process or origin.bundle_id) and origin.title and not current.title and current.hwnd <= 0 and not cur_tty:
-            return True
-        if (origin.process or origin.bundle_id) and origin.title and current.title:
+        if origin.process or origin.bundle_id:
             o_hint = _extract_session_hint(origin.title)
             c_hint = _extract_session_hint(current.title)
-            if o_hint is not None and c_hint is not None:
-                return o_hint.session_token != c_hint.session_token
-            if _normalize_title_for_drift(origin.title) != _normalize_title_for_drift(current.title):
+            if is_terminal_title_drifted(
+                origin.title,
+                current.title,
+                origin_token=o_hint.session_token if o_hint is not None else "",
+                current_token=c_hint.session_token if c_hint is not None else "",
+            ):
                 return True
         return False
 
@@ -3953,6 +4013,7 @@ class MacOSPlatform(JsonlShimMixin):
                 pid=probe.pid,
                 ax_trusted=probe.ax_trusted,
                 app_instances=probe.app_instances,
+                raw_ax_title=probe.raw_ax_title,
             )
         eff_name = probe.process or "Ghostty"
         eff_bundle = probe.bundle_id or GHOSTTY_BUNDLE_ID
@@ -3966,6 +4027,7 @@ class MacOSPlatform(JsonlShimMixin):
                 ax_trusted=probe.ax_trusted,
                 origin_drifted=True,
                 app_instances=probe.app_instances,
+                raw_ax_title=probe.raw_ax_title,
             )
         return ForegroundWindow(
             hwnd=probe.hwnd,
@@ -3979,6 +4041,7 @@ class MacOSPlatform(JsonlShimMixin):
             ax_trusted=probe.ax_trusted,
             app_instances=probe.app_instances,
             ghostty_window_fallback=True,
+            raw_ax_title=(probe.raw_ax_title or probe.title).strip(),
         )
 
     def _deliver_to_ghostty_surface(
@@ -4073,6 +4136,41 @@ class MacOSPlatform(JsonlShimMixin):
             req["expect_process"] = exp_proc
         if exp_hwnd > 0:
             req["expect_hwnd"] = exp_hwnd
+
+        target_win = (
+            origin_window
+            if (origin_window is not None and (origin_window.process or origin_window.bundle_id))
+            else expected_fg
+        )
+        if target_win is None or not self.is_allowed_terminal(target_win):
+            return
+        has_surface = bool(
+            (origin_window is not None and (origin_window.surface_id or "").strip())
+            or (expected_fg is not None and (expected_fg.surface_id or "").strip())
+        )
+        is_ghostty_fb = (
+            _is_ghostty_window_fallback(origin_window)
+            or _is_ghostty_window_fallback(expected_fg)
+        )
+        has_tty = (not is_ghostty_fb) and bool(
+            (origin_window is not None and normalize_tty_path(origin_window.tty))
+            or (expected_fg is not None and normalize_tty_path(expected_fg.tty))
+        )
+        if has_surface or has_tty:
+            return
+        raw_ax = (
+            (origin_window.raw_ax_title if origin_window is not None else "")
+            or (expected_fg.raw_ax_title if expected_fg is not None else "")
+        ).strip()
+        if not raw_ax:
+            return
+        ax_hint = parse_window_title_hint(raw_ax)
+        if ax_hint is not None and ax_hint.session_token:
+            req["expect_session_token"] = ax_hint.session_token.lower()
+            return
+        norm_ax = normalize_terminal_title_for_drift(raw_ax)
+        if norm_ax:
+            req["expect_title"] = norm_ax
 
     def _post_cmd_v(
         self,

@@ -738,8 +738,10 @@ import tkinter as tk
 title = sys.argv[1]
 out_path = sys.argv[2]
 ready_path = sys.argv[3]
+win_class = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else "Tk"
+clear_path = sys.argv[5] if len(sys.argv) > 5 else ""
 
-root = tk.Tk()
+root = tk.Tk(className=win_class)
 root.title(title)
 root.geometry("420x120+40+40")
 var = tk.StringVar()
@@ -759,18 +761,61 @@ def _flush_state(_evt=None):
         os.replace(tmp, out_path)
         last_written = val
 
+if win_class.lower() != "tk":
+    def _paste_from_clipboard(_evt=None):
+        try:
+            txt = root.clipboard_get()
+        except tk.TclError:
+            return "break"
+        entry.insert(tk.INSERT, txt)
+        _flush_state()
+        return "break"
+
+    entry.bind("<Control-Shift-V>", _paste_from_clipboard)
+    entry.bind("<Control-Shift-v>", _paste_from_clipboard)
+    entry.bind("<Control-V>", _paste_from_clipboard)
+
 var.trace_add("write", lambda *_: _flush_state())
 _flush_state()
 
 def _poll():
+    if clear_path and os.path.exists(clear_path):
+        try:
+            os.unlink(clear_path)
+        except OSError:
+            pass
+        var.set("")
     _flush_state()
     root.after(25, _poll)
 
-def _mark_ready():
-    entry.focus_force()
-    with open(ready_path, "w", encoding="utf-8") as fh:
-        fh.write(str(os.getpid()))
+ready_written = [False]
 
+def _mark_ready(_evt=None):
+    if ready_written[0]:
+        return
+    if not root.winfo_viewable():
+        try:
+            root.deiconify()
+            root.lift()
+            root.update_idletasks()
+        except tk.TclError:
+            pass
+        root.after(50, _mark_ready)
+        return
+    ready_written[0] = True
+    root.title(title)
+    root.update_idletasks()
+    entry.focus_force()
+    tmp = ready_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    os.replace(tmp, ready_path)
+
+def _on_map(evt=None):
+    if evt is not None and evt.widget is root:
+        root.after(20, _mark_ready)
+
+root.bind("<Map>", _on_map)
 root.after(60, _mark_ready)
 root.after(30, _poll)
 root.mainloop()
@@ -784,14 +829,20 @@ def _launch_tk_entry_window(
     *,
     tag: str,
     title: str,
+    win_class: str = "Tk",
+    clear_path: Path | None = None,
 ) -> tuple[subprocess.Popen[bytes], int, Path]:
     script_path = tmp_dir / f"tk_win_{tag}.py"
     script_path.write_text(_TK_ENTRY_HELPER_CODE, encoding="utf-8")
     out_path = tmp_dir / f"tk_win_{tag}.txt"
     ready_path = tmp_dir / f"tk_win_{tag}.ready"
 
+    argv = [sys.executable, str(script_path), title, str(out_path), str(ready_path), win_class]
+    if clear_path is not None:
+        argv.append(str(clear_path))
+
     proc = subprocess.Popen(
-        [sys.executable, str(script_path), title, str(out_path), str(ready_path)],
+        argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -812,19 +863,28 @@ def _launch_tk_entry_window(
     assert xdotool_bin, "xdotool binary not found"
 
     def _find_xid() -> int:
-        r = subprocess.run(
-            [xdotool_bin, "search", "--onlyvisible", "--name", f"^{title}$"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=x11_env,
-            timeout=2.0,
-            check=False,
-        )
-        if r.returncode != 0:
-            return 0
-        ids = [int(ln.strip()) for ln in (r.stdout or "").splitlines() if ln.strip().isdigit()]
-        return ids[-1] if ids else 0
+        if proc.poll() is not None:
+            err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace")
+            raise AssertionError(f"Tk window {tag} exited while searching XID rc={proc.returncode}: {err}")
+        for args in (
+            [xdotool_bin, "search", "--onlyvisible", "--name", f"^{re.escape(title)}$"],
+            [xdotool_bin, "search", "--onlyvisible", "--pid", str(proc.pid)],
+        ):
+            r = subprocess.run(
+                args,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=x11_env,
+                timeout=2.0,
+                check=False,
+            )
+            if r.returncode != 0:
+                continue
+            ids = [int(ln.strip()) for ln in (r.stdout or "").splitlines() if ln.strip().isdigit()]
+            if ids:
+                return ids[-1]
+        return 0
 
     xid = _wait_until(_find_xid, timeout=20.0, interval=0.05, desc=f"Tk window {tag} XID")
     return proc, int(xid), out_path
@@ -1566,6 +1626,190 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         )
         self.assertEqual(r_clip3.returncode, 0)
         self.assertEqual(r_clip3.stdout.decode("utf-8"), speech_xt)
+
+    def test_02b_x11_terminal_same_xid_title_drift_and_empty_fail_closed(self) -> None:
+        tmp_dir, base_env = self._new_isolated_dir("avi-itest-s2b-")
+        display = _start_xvfb(base_env, self.addCleanup)
+        x11_env = _start_openbox(display, base_env, self.addCleanup)
+
+        xclip_bin = shutil.which("xclip", path=x11_env["PATH"])
+        xprop_bin = shutil.which("xprop", path=x11_env["PATH"])
+        assert xclip_bin and xprop_bin
+
+        clear_path = tmp_dir / "tk_term_clear.flag"
+        _proc_t, xid_t, out_t_path = _launch_tk_entry_window(
+            tmp_dir,
+            x11_env,
+            self.addCleanup,
+            tag="alacritty_term",
+            title="AVI-Alacritty-Init",
+            win_class="Alacritty",
+            clear_path=clear_path,
+        )
+
+        plat = LinuxPlatform(Config(), env=x11_env)
+        self.addCleanup(plat.close)
+        self.assertEqual(plat.session.kind, "x11")
+
+        _activate_x11_window(xid_t, x11_env)
+        init_win = plat.get_foreground_window()
+        self.assertEqual(init_win.hwnd, xid_t)
+        self.assertTrue(
+            plat.is_allowed_terminal(init_win),
+            f"expected Alacritty Tk window to satisfy is_allowed_terminal, got {init_win}",
+        )
+
+        def _set_title(new_title: str) -> ForegroundWindow:
+            if new_title:
+                subprocess.run(
+                    [xprop_bin, "-id", str(xid_t), "-f", "_NET_WM_NAME", "8u", "-set", "_NET_WM_NAME", new_title],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=x11_env,
+                    timeout=3.0,
+                    check=True,
+                )
+                subprocess.run(
+                    [xprop_bin, "-id", str(xid_t), "-f", "WM_NAME", "8u", "-set", "WM_NAME", new_title],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=x11_env,
+                    timeout=3.0,
+                    check=True,
+                )
+            else:
+                subprocess.run(
+                    [xprop_bin, "-id", str(xid_t), "-remove", "_NET_WM_NAME"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=x11_env,
+                    timeout=3.0,
+                    check=False,
+                )
+                subprocess.run(
+                    [xprop_bin, "-id", str(xid_t), "-remove", "WM_NAME"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=x11_env,
+                    timeout=3.0,
+                    check=False,
+                )
+
+            def _title_ready() -> ForegroundWindow | None:
+                fg = plat.get_foreground_window()
+                if fg.hwnd == xid_t and fg.title == new_title:
+                    return fg
+                return None
+
+            return _wait_until(
+                _title_ready,
+                timeout=3.0,
+                interval=0.05,
+                desc=f"X11 hwnd=0x{xid_t:x} title updated to {new_title!r}",
+            )
+
+        def _clear_entry() -> None:
+            clear_path.write_text("1", encoding="ascii")
+            _wait_until(
+                lambda: (not clear_path.exists()) and out_t_path.is_file() and out_t_path.read_text(encoding="utf-8") == "",
+                timeout=3.0,
+                interval=0.05,
+                desc="Alacritty Tk entry cleared",
+            )
+
+        def _read_clip() -> str:
+            r = subprocess.run(
+                [xclip_bin, "-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=x11_env,
+                timeout=3.0,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 0, f"xclip read failed: {r.stderr!r}")
+            return r.stdout.decode("utf-8")
+
+        # 1. Same XID tab switch ([1/2] bash -> [2/2] bash) -> focus_changed, zero paste into Entry
+        _clear_entry()
+        _set_title("[1/2] bash")
+        win_tab1 = plat.get_foreground_window()
+        self.assertEqual(win_tab1.hwnd, xid_t)
+        self.assertEqual(win_tab1.title, "[1/2] bash")
+        _set_title("[2/2] bash")
+        res_tab = plat.deliver_text("tab_switch_refused_1", seq_id=101, origin_window=win_tab1)
+        self.assertFalse(res_tab.pasted)
+        self.assertTrue(res_tab.clipboard)
+        self.assertEqual(res_tab.reason, "focus_changed")
+        self.assertEqual(_read_clip(), "tab_switch_refused_1")
+        self.assertEqual(out_t_path.read_text(encoding="utf-8"), "")
+
+        # 2. Same XID spinner-only change ([1/2] ⠋ bash -> [1/2] ⠙ bash) -> allowed & pasted via Ctrl+Shift+V
+        _clear_entry()
+        win_spin = _set_title("[1/2] \u280b bash")
+        self.assertTrue(plat.is_allowed_terminal(win_spin))
+        _set_title("[1/2] \u2819 bash")
+        res_spin = plat.deliver_text("spinner_allowed_2", seq_id=102, origin_window=win_spin)
+        self.assertTrue(res_spin.pasted, f"expected spinner-only change to paste, got {res_spin}")
+        self.assertEqual(res_spin.reason, "ok")
+        _wait_until(
+            lambda: out_t_path.read_text(encoding="utf-8") == "spinner_allowed_2",
+            timeout=4.0,
+            interval=0.05,
+            desc="Alacritty Tk entry receiving spinner_allowed_2",
+        )
+
+        # 3. Same XID same [#token] with dynamic status suffix -> allowed & pasted via Ctrl+Shift+V
+        _clear_entry()
+        win_tok = _set_title("claude \u00b7 repo [#a1b2c3d4] thinking")
+        self.assertTrue(plat.is_allowed_terminal(win_tok))
+        _set_title("claude \u00b7 repo [#a1b2c3d4] done")
+        res_tok = plat.deliver_text("token_allowed_3", seq_id=103, origin_window=win_tok)
+        self.assertTrue(res_tok.pasted, f"expected same-token suffix change to paste, got {res_tok}")
+        self.assertEqual(res_tok.reason, "ok")
+        _wait_until(
+            lambda: out_t_path.read_text(encoding="utf-8") == "token_allowed_3",
+            timeout=4.0,
+            interval=0.05,
+            desc="Alacritty Tk entry receiving token_allowed_3",
+        )
+
+        # 4. Same XID title cleared (_NET_WM_NAME & WM_NAME removed) -> fail-closed focus_changed, zero paste
+        _clear_entry()
+        win_nonempty = _set_title("[1/2] bash")
+        self.assertEqual(win_nonempty.hwnd, xid_t)
+        self.assertEqual(win_nonempty.title, "[1/2] bash")
+        self.assertTrue(plat.is_allowed_terminal(win_nonempty))
+        cur_empty = _set_title("")
+        self.assertEqual(cur_empty.hwnd, xid_t)
+        self.assertEqual(cur_empty.title, "")
+        self.assertTrue(plat.is_allowed_terminal(cur_empty))
+        observed_title_queries: list[tuple[int, str]] = []
+        orig_query_title = plat._query_x11_window_title
+
+        def _spy_query_title(xid: int, **kw: Any) -> str:
+            val = orig_query_title(xid, **kw)
+            observed_title_queries.append((xid, val))
+            return val
+
+        plat._query_x11_window_title = _spy_query_title  # type: ignore[method-assign]
+        try:
+            res_empty = plat.deliver_text("empty_title_refused_4", seq_id=104, origin_window=win_nonempty)
+        finally:
+            plat._query_x11_window_title = orig_query_title  # type: ignore[method-assign]
+        self.assertFalse(res_empty.pasted)
+        self.assertTrue(res_empty.clipboard)
+        self.assertEqual(res_empty.reason, "focus_changed")
+        self.assertIn(
+            (xid_t, ""),
+            observed_title_queries,
+            "deliver_text must reach X11 title-drift check with empty title on same XID",
+        )
+        self.assertEqual(_read_clip(), "empty_title_refused_4")
+        self.assertEqual(out_t_path.read_text(encoding="utf-8"), "")
 
     # ------------------------------------------------------------------
     # Scenario 3: Real Wayland wl-copy / wl-paste no-hang + manual_paste

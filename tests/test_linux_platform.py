@@ -3857,9 +3857,10 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 plat.close()
 
     def test_p1_1_x11_terminal_same_xid_tab_title_drift_vs_spinner_vs_empty_title(self) -> None:
-        """[P1-1] Same-XID terminal tab change -> focus_changed; spinner & empty title -> auto-paste."""
+        """[P1-1 / L1 / L2] Same-XID terminal tab/empty drift -> focus_changed; spinner/token match & untitled origin -> auto-paste."""
         plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
         try:
+            self.assertFalse(hasattr(platform_linux, "_X11_SPINNER_PREFIX_RE"))
             self.assertTrue(
                 platform_linux._x11_terminal_title_drifted("[claude:repo-a] ~/a", "[claude:repo-b] ~/b")
             )
@@ -3867,7 +3868,25 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 platform_linux._x11_terminal_title_drifted("⠋ Claude Code", "⠙ Claude Code")
             )
             self.assertFalse(platform_linux._x11_terminal_title_drifted("", "anything"))
-            self.assertFalse(platform_linux._x11_terminal_title_drifted("anything", ""))
+            # L1 fail-closed: titled origin becoming empty/timeout must drift
+            self.assertTrue(platform_linux._x11_terminal_title_drifted("anything", ""))
+            # L2 token priority: same [#token] ignores status changes; mismatch/loss drifts
+            self.assertFalse(
+                platform_linux._x11_terminal_title_drifted(
+                    "claude · ~/a [#a1b2c3d4]", "claude · ~/a · thinking [#a1b2c3d4]"
+                )
+            )
+            self.assertTrue(
+                platform_linux._x11_terminal_title_drifted(
+                    "claude · ~/a [#a1b2c3d4]", "claude · ~/a [#deadbeef]"
+                )
+            )
+            self.assertTrue(
+                platform_linux._x11_terminal_title_drifted("claude · ~/a [#a1b2c3d4]", "claude · ~/a")
+            )
+            self.assertTrue(
+                platform_linux._x11_terminal_title_drifted("claude · ~/a", "claude · ~/a [#a1b2c3d4]")
+            )
 
             # 1) Tab A -> Tab B on same XID: refuses xdotool key, copies persistently as focus_changed.
             orig_win = ForegroundWindow(
@@ -3929,6 +3948,104 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
             ):
                 out_empty = plat.deliver_text("hello", seq_id=3, origin_window=orig_empty)
             self.assertTrue(out_empty.pasted)
+
+            # 4) L1 fail-closed: titled X11 terminal whose title becomes empty (or pure spinner) -> focus_changed!
+            for degraded_title in ("", "⠙"):
+                xdotool_calls.clear()
+                orig_titled = ForegroundWindow(
+                    hwnd=0x2A00010, process="gnome-terminal-server", title="⠋ Claude Code"
+                )
+                with (
+                    mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                    mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00010),
+                    mock.patch.object(plat, "_query_x11_window_title", return_value=degraded_title),
+                    mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                    mock.patch.object(plat, "_write_persistent_clipboard", return_value=True) as m_p,
+                    mock.patch.object(plat, "beep"),
+                    mock.patch(
+                        "agent_voice_input.platform_linux.subprocess.run",
+                        side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                    ),
+                ):
+                    out_deg = plat.deliver_text("hello", seq_id=4, origin_window=orig_titled)
+                self.assertFalse(out_deg.pasted, msg=repr(degraded_title))
+                self.assertTrue(out_deg.clipboard)
+                self.assertEqual(out_deg.reason, "focus_changed")
+                self.assertEqual(m_p.call_count, 1)
+                self.assertEqual(xdotool_calls, [])
+
+            # 5) L2 token priority: same [#token] with changed status text -> auto-paste succeeds!
+            xdotool_calls.clear()
+            orig_tok = ForegroundWindow(
+                hwnd=0x2A00010, process="gnome-terminal-server", title="claude · ~/repo [#a1b2c3d4]"
+            )
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00010),
+                mock.patch.object(
+                    plat, "_query_x11_window_title", return_value="claude · ~/repo · running [#a1b2c3d4]"
+                ),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                ),
+            ):
+                out_tok = plat.deliver_text("hello", seq_id=5, origin_window=orig_tok)
+            self.assertTrue(out_tok.pasted)
+
+            # 6) M1 regression: bare UUID inside POSIX/Windows path segments must NOT bypass cross-tab title check
+            path_uid = "12345678-1111-4222-8333-444444444444"
+            for orig_t, cur_t in (
+                (f"[1/2] dev@box:/mnt/{path_uid}", f"[2/2] root@box:/mnt/{path_uid}"),
+                (rf"[1/2] dev@win:C:\mnt\{path_uid}", rf"[2/2] root@win:C:\mnt\{path_uid}"),
+            ):
+                self.assertTrue(platform_linux._x11_terminal_title_drifted(orig_t, cur_t), msg=(orig_t, cur_t))
+                xdotool_calls.clear()
+                orig_path_win = ForegroundWindow(
+                    hwnd=0x2A00010, process="gnome-terminal-server", title=orig_t
+                )
+                with (
+                    mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                    mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00010),
+                    mock.patch.object(plat, "_query_x11_window_title", return_value=cur_t),
+                    mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                    mock.patch.object(plat, "_write_persistent_clipboard", return_value=True) as m_path_p,
+                    mock.patch.object(plat, "beep"),
+                    mock.patch(
+                        "agent_voice_input.platform_linux.subprocess.run",
+                        side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                    ),
+                ):
+                    out_path_drift = plat.deliver_text("hello", seq_id=6, origin_window=orig_path_win)
+                self.assertFalse(out_path_drift.pasted, msg=(orig_t, cur_t))
+                self.assertTrue(out_path_drift.clipboard)
+                self.assertEqual(out_path_drift.reason, "focus_changed")
+                self.assertEqual(m_path_p.call_count, 1)
+                self.assertEqual(xdotool_calls, [])
+
+            # 7) Standalone Codex thread-id (not adjacent to / or \) still allows dynamic status updates
+            xdotool_calls.clear()
+            codex_uid = "0196abcd-1111-4222-8333-444444444444"
+            orig_codex = ForegroundWindow(
+                hwnd=0x2A00010, process="gnome-terminal-server", title=f"codex {codex_uid} thinking"
+            )
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00010),
+                mock.patch.object(plat, "_query_x11_window_title", return_value=f"{codex_uid} - codex done"),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                ),
+            ):
+                out_codex = plat.deliver_text("hello", seq_id=7, origin_window=orig_codex)
+            self.assertTrue(out_codex.pasted)
         finally:
             plat.close()
 
@@ -4837,10 +4954,10 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 )
 
     def test_p2_r2_1_pure_spinner_title_animation_not_drifted(self) -> None:
-        """[P2-R2-1] Pure spinner changes (⠋ -> ⠙) must not trigger false focus_changed drift."""
+        """[P2-R2-1 / L1] Pure spinner origin allows animation; titled origin degrading to pure spinner fails closed."""
         self.assertFalse(platform_linux._x11_terminal_title_drifted("⠋", "⠙"))
         self.assertFalse(platform_linux._x11_terminal_title_drifted("⠋", "⠙ Claude"))
-        self.assertFalse(platform_linux._x11_terminal_title_drifted("⠋ Claude", "⠙"))
+        self.assertTrue(platform_linux._x11_terminal_title_drifted("⠋ Claude", "⠙"))
         self.assertFalse(platform_linux._x11_terminal_title_drifted("⠋ Claude", "⠙ Claude"))
         self.assertTrue(platform_linux._x11_terminal_title_drifted("⠋ Claude", "⠙ Codex"))
 

@@ -163,8 +163,10 @@ _PREFIXED_TAG_RE = re.compile(
 _HASH_TAG_RE = re.compile(
     r"\[[#§]([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{6,36})\](?=$|[^0-9A-Za-z_])"
 )
+# Exclude bare UUIDs immediately adjacent to path separators (/ or \) so directory
+# segments like `/mnt/<uuid>`, `C:\work\<uuid>`, or `~/<uuid>/sub` are not mistaken for Codex thread IDs.
 _FULL_UUID_RE = re.compile(
-    r"(?:^|[^0-9a-fA-F-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=$|[^0-9a-fA-F-])"
+    r"(?:^|[^0-9a-fA-F/\\-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=$|[^0-9a-fA-F/\\-])"
 )
 _WORD_CLI_RE = re.compile(
     r"(?:^|[\s\[\(\{·|:])(agy|antigravity|claude|codex)(?=$|[\s\]\)\}·|:])",
