@@ -2090,7 +2090,7 @@ def _apply_refiner_section(cfg: Config, ref: Any) -> None:
         ref.get("effort") is not None and str(ref.get("effort")).strip() != ""
     )
     has_explicit_ref_base_url = (
-        ref.get("base_url") is not None and str(ref.get("base_url")).strip() != ""
+        ref.get("base_url") is not None and str(ref.get("base_url")).strip(" ") != ""
     )
     has_explicit_ref_key_env = (
         ref.get("api_key_env") is not None and str(ref.get("api_key_env")).strip() != ""
@@ -2130,7 +2130,7 @@ def _apply_refiner_section(cfg: Config, ref: Any) -> None:
         elif k == "cold_start_fallback":
             cfg.refiner.cold_start_fallback = _as_str(v, "refiner.cold_start_fallback").strip().lower()
         elif k == "base_url":
-            cfg.refiner.base_url = _as_str(v, "refiner.base_url").strip()
+            cfg.refiner.base_url = _as_str(v, "refiner.base_url").strip(" ")
         elif k == "api_key_env":
             cfg.refiner.api_key_env = _as_str(v, "refiner.api_key_env").strip()
         elif k == "session_max_turns":
@@ -2901,6 +2901,11 @@ def _validate_refiner_config(cfg: Config, *, env: Mapping[str, str] | None = Non
                 raise ConfigError(
                     f"refiner.fast=true is not supported for provider {auto_fast_prov!r} "
                     "with the configured refiner.base_url / refiner.api "
+                    "(supported: 'codex-cli', 'chatgpt', and official OpenAI '/v1/responses')"
+                )
+            if auto_fast_prov is None and not is_openai_official_url(cfg.refiner.base_url):
+                raise ConfigError(
+                    "refiner.fast=true is not supported with an invalid refiner.base_url "
                     "(supported: 'codex-cli', 'chatgpt', and official OpenAI '/v1/responses')"
                 )
         elif not cfg.refiner.supports_fast(cfg.refiner.provider):

@@ -1564,6 +1564,36 @@ class CodexCliRefiner(BaseRefiner):
                 pass
         return True
 
+    def _update_runtime_plan_type(
+        self,
+        plan_type: str,
+        *,
+        expected_missing_seq: int | None = None,
+        notify_listener: bool = False,
+    ) -> bool:
+        """Refresh ``plan_type`` on an existing ready/usage-limit snapshot without altering ``ready`` or error state."""
+        norm_plan = _codex_normalize_plan_type(plan_type)
+        listener: Callable[[CodexRuntimeStatus], None] | None = None
+        snap: CodexRuntimeStatus | None = None
+        with self._state_lock:
+            if expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq:
+                return False
+            cur = self._runtime_status
+            if cur is None or (not cur.ready and cur.status_category != "usage_limit"):
+                return False
+            if cur.plan_type == norm_plan:
+                return False
+            snap = replace(cur, plan_type=norm_plan)
+            self._runtime_status = snap
+            if notify_listener:
+                listener = self._runtime_status_listener
+        if listener is not None and snap is not None:
+            try:
+                listener(snap)
+            except Exception:
+                pass
+        return True
+
     def _bump_prewarm_cooldown(self) -> None:
         with self._state_lock:
             self._prewarm_retry_after = max(
@@ -1768,6 +1798,7 @@ class CodexCliRefiner(BaseRefiner):
         on_prompt_dispatch: Callable[[], None] | None = None,
         graceful_cancel_out: list[bool] | None = None,
         fast: bool = False,
+        expected_missing_seq: int | None = None,
     ) -> tuple[str, str, int, str, str, _TokenUsageTuple, int | None, int, str]:
         """Run handshake and optional single turn on ``codex app-server``.
 
@@ -2119,6 +2150,12 @@ class CodexCliRefiner(BaseRefiner):
                 cursor = nxt
             worker.models = _codex_parse_model_catalog(all_items)
             worker.handshake_done = True
+            if use_reusable and not self._closed:
+                self._update_runtime_plan_type(
+                    worker.plan_type,
+                    expected_missing_seq=expected_missing_seq,
+                    notify_listener=True,
+                )
 
         def _bind_abort_hook(target_worker: _CodexCliWorker) -> None:
             nonlocal abort_hook_id
@@ -2673,6 +2710,7 @@ class CodexCliRefiner(BaseRefiner):
                 requested_effort=requested_effort,
                 effort_explicit=effort_explicit,
                 reuse_worker=True,
+                expected_missing_seq=missing_seq_at_start,
             )
             keep_worker = not self._closed and self._idle_ttl_sec > 0
             if not self._closed:
@@ -3180,6 +3218,7 @@ class CodexCliRefiner(BaseRefiner):
                         on_prompt_dispatch=_clear_thread_state,
                         graceful_cancel_out=graceful_cancel_box,
                         fast=effective_fast,
+                        expected_missing_seq=missing_seq_at_start,
                     )
                     _clear_thread_state()
                     resolved_plan_box[0] = plan_type

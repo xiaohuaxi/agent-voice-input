@@ -156,9 +156,12 @@ if argv and argv[0] == "app-server":
         elif method == "initialized":
             continue
         elif method == "account/read":
+            acct = {{"type": "chatgpt", "email": "hidden@example.test"}}
+            if "plan_type" in cfg and cfg["plan_type"] is not None:
+                acct["planType"] = cfg["plan_type"]
             emit({{"jsonrpc": "2.0", "id": rid, "result": {{
-                "account": {{"type": "chatgpt", "email": "hidden@example.test", "planType": cfg.get("plan_type", "plus")}},
-                "userId": "user-fast-test",
+                "account": acct,
+                "userId": cfg.get("user_id", "user-fast-test"),
             }}}})
         elif method == "config/read":
             emit({{"jsonrpc": "2.0", "id": rid, "result": {{"config": {{"model_provider": "openai"}}, "layers": []}}}})
@@ -177,6 +180,9 @@ if argv and argv[0] == "app-server":
         elif method == "thread/unsubscribe":
             emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
         elif method == "turn/start":
+            if cfg.get("turn_error"):
+                emit({{"jsonrpc": "2.0", "id": rid, "error": cfg["turn_error"]}})
+                continue
             turn_seq += 1
             tid = params.get("threadId", "thr-1")
             turn_id = f"turn-{{turn_seq}}"
@@ -452,6 +458,69 @@ class TestRefinerFastConfig(unittest.TestCase):
                     self.assertNotIn("prompt_cache_key", payload)
         finally:
             ref_oai_on.close()
+
+        # M2 (r2): real load_config() (TOML & JSON) preserves control chars / fullwidth spaces for strict rejection
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            control_or_fw_urls = (
+                "https://api.openai.com/v1\n",
+                "https://api.openai.com/v1\t",
+                "https://api.openai.com/v1\r",
+                "\thttps://api.openai.com/v1",
+                "\u3000https://api.openai.com/v1",
+                "https://api.openai.com/v1\u3000",
+                "\t",
+                "\u3000",
+            )
+            for prov in ("openai", "auto"):
+                # Plain ASCII spaces around official URL remain valid through load_config()
+                ok_toml = td_path / f"ok_{prov}.toml"
+                ok_toml.write_text(
+                    f'[refiner]\nprovider = "{prov}"\nbase_url = "  https://api.openai.com/v1  "\nfast = true\n',
+                    encoding="utf-8",
+                )
+                cfg_ok, _ = load_config(
+                    config_path=ok_toml,
+                    env={"HOME": str(td_path)},
+                    load_default_env_files=False,
+                )
+                self.assertEqual(cfg_ok.refiner.base_url, "https://api.openai.com/v1")
+                self.assertTrue(cfg_ok.refiner.fast)
+
+                for bad_url in control_or_fw_urls:
+                    with self.subTest(fmt="toml", provider=prov, bad_url=bad_url):
+                        toml_path = td_path / "bad_url.toml"
+                        toml_path.write_text(
+                            f'[refiner]\nprovider = "{prov}"\nbase_url = {json.dumps(bad_url, ensure_ascii=False)}\nfast = true\n',
+                            encoding="utf-8",
+                        )
+                        with self.assertRaises(ConfigError):
+                            load_config(
+                                config_path=toml_path,
+                                env={"HOME": str(td_path)},
+                                load_default_env_files=False,
+                            )
+                    with self.subTest(fmt="json", provider=prov, bad_url=bad_url):
+                        json_path = td_path / "bad_url.json"
+                        json_path.write_text(
+                            json.dumps(
+                                {
+                                    "refiner": {
+                                        "provider": prov,
+                                        "base_url": bad_url,
+                                        "fast": True,
+                                    }
+                                },
+                                ensure_ascii=False,
+                            ),
+                            encoding="utf-8",
+                        )
+                        with self.assertRaises(ConfigError):
+                            load_config(
+                                config_path=json_path,
+                                env={"HOME": str(td_path)},
+                                load_default_env_files=False,
+                            )
 
     def test_fast_provider_compatibility_allowlist_and_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -740,6 +809,122 @@ class TestCodexCliFastAndPlanType(unittest.TestCase):
                             model="gpt-6.1-terra", plan_type="prolite", expected_missing_seq=999
                         )
                     )
+                finally:
+                    daemon.close()
+
+    def test_refine_new_worker_handshake_updates_plan_type_before_503(self) -> None:
+        # m1 (r2): old worker was 'pro'; new worker handshakes as 'plus' or missing planType
+        # and then fails turn/start with transient 503 -> runtime_status and daemon must drop stale 'pro'
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            with _fake_codex_cli_env(
+                td_path,
+                plan_type="pro",
+                extra_env={"DASHSCOPE_API_KEY": "sk-asr-test-key"},
+            ) as (_fake_bin, cfg_json, _log_path, env):
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", fast=False, max_retries=0))
+                daemon = VoiceInputDaemon(
+                    cfg,
+                    env=env,
+                    runtime_dir=td_path / "rt-503",
+                    platform=_MinimalStubPlatform(),
+                    asr_provider=_MinimalStubAsr(),
+                )
+                try:
+                    assert isinstance(daemon.refiner, CodexCliRefiner)
+                    # 1. Establish initial 'pro' status on worker #1
+                    res_ok = daemon.refiner.refine("initial pro dictation", session_key="s-pro-1")
+                    self.assertEqual(res_ok.used_fallback, "")
+                    daemon._sync_codex_cli_pipeline_status(daemon.refiner)
+                    rt0 = daemon.refiner.runtime_status()
+                    assert rt0 is not None
+                    self.assertTrue(rt0.ready)
+                    self.assertEqual(rt0.plan_type, "pro")
+                    self.assertEqual(
+                        daemon.handle_control({"cmd": "status"})["pipeline"]["refiner"].get("plan_type"),
+                        "pro",
+                    )
+
+                    # 2. Evict worker; new worker handshakes as 'plus' then turn/start fails with 503
+                    self.assertEqual(daemon.refiner.evict_connections(), 1)
+                    cfg_json.write_text(
+                        json.dumps(
+                            {
+                                "plan_type": "plus",
+                                "reply_text": "Refined output.",
+                                "login_mode": "chatgpt",
+                                "turn_error": {"code": -32000, "message": "HTTP 503 Service Unavailable"},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    res_503_plus = daemon.refiner.refine("after downgrade to plus", session_key="s-503-plus")
+                    self.assertEqual(res_503_plus.used_fallback, "asr_draft")
+
+                    rt_plus = daemon.refiner.runtime_status()
+                    assert rt_plus is not None
+                    self.assertTrue(rt_plus.ready)
+                    self.assertEqual(rt_plus.status_category, "")
+                    self.assertEqual(rt_plus.plan_type, "plus")
+                    # Listener already refreshed daemon.active_pipeline without waiting for status poll
+                    self.assertEqual(daemon.active_pipeline["refiner"].get("plan_type"), "plus")
+                    st_plus = daemon.handle_control({"cmd": "status"})
+                    self.assertTrue(st_plus["pipeline"]["refiner"]["ready"])
+                    self.assertEqual(st_plus["pipeline"]["refiner"].get("plan_type"), "plus")
+                    self.assertIsNone(cli_common_mod._format_codex_cli_fast_tip(st_plus["pipeline"], cfg=cfg))
+
+                    # 3. Re-establish 'pro', then evict; new worker omits planType and turn/start fails with 503
+                    cfg_json.write_text(
+                        json.dumps({"plan_type": "pro", "reply_text": "Refined output.", "login_mode": "chatgpt"}),
+                        encoding="utf-8",
+                    )
+                    res_pro2 = daemon.refiner.refine("back to pro", session_key="s-pro-2")
+                    self.assertEqual(res_pro2.used_fallback, "")
+                    daemon._sync_codex_cli_pipeline_status(daemon.refiner)
+                    self.assertEqual(daemon.active_pipeline["refiner"].get("plan_type"), "pro")
+
+                    self.assertEqual(daemon.refiner.evict_connections(), 1)
+                    cfg_json.write_text(
+                        json.dumps(
+                            {
+                                "plan_type": None,
+                                "reply_text": "Refined output.",
+                                "login_mode": "chatgpt",
+                                "turn_error": {"code": -32000, "message": "HTTP 503 Service Unavailable"},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    res_503_empty = daemon.refiner.refine("missing plan after 503", session_key="s-503-empty")
+                    self.assertEqual(res_503_empty.used_fallback, "asr_draft")
+
+                    rt_empty = daemon.refiner.runtime_status()
+                    assert rt_empty is not None
+                    self.assertTrue(rt_empty.ready)
+                    self.assertEqual(rt_empty.status_category, "")
+                    self.assertEqual(rt_empty.plan_type, "")
+                    self.assertNotIn("plan_type", daemon.active_pipeline["refiner"])
+                    st_empty = daemon.handle_control({"cmd": "status"})
+                    self.assertTrue(st_empty["pipeline"]["refiner"]["ready"])
+                    self.assertNotIn("plan_type", st_empty["pipeline"]["refiner"])
+                    self.assertIsNone(cli_common_mod._format_codex_cli_fast_tip(st_empty["pipeline"], cfg=cfg))
+
+                    # 4. Stale expected_missing_seq is ignored and usage_limit keeps ready=False while refreshing plan_type
+                    daemon.refiner._record_runtime_status(
+                        ready=False, state="error", status_category="usage_limit", reason="limit", plan_type="pro"
+                    )
+                    self.assertFalse(
+                        daemon.refiner._update_runtime_plan_type("plus", expected_missing_seq=999)
+                    )
+                    self.assertEqual(daemon.refiner.runtime_status().plan_type, "pro")  # type: ignore[union-attr]
+                    self.assertTrue(
+                        daemon.refiner._update_runtime_plan_type("plus", notify_listener=True)
+                    )
+                    rt_ul = daemon.refiner.runtime_status()
+                    assert rt_ul is not None
+                    self.assertFalse(rt_ul.ready)
+                    self.assertEqual(rt_ul.status_category, "usage_limit")
+                    self.assertEqual(rt_ul.plan_type, "plus")
                 finally:
                     daemon.close()
 
