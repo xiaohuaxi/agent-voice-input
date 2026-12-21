@@ -177,6 +177,7 @@ jobs:
             pkgs+=(openssh-server)
           fi
           if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
             apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true)
             ok=0
             for attempt in 1 2 3; do
@@ -576,6 +577,7 @@ jobs:
             dconf-gsettings-backend
             dconf-cli
           )
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true)
           ok=0
           for attempt in 1 2 3; do
