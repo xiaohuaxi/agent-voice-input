@@ -2636,15 +2636,35 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         ):
             self.assertEqual(normalize_terminal_title_for_drift(title), "Claude Code", msg=title)
 
-        # Window counter / state / elevation prefixes + multi-whitespace collapse
-        self.assertEqual(normalize_terminal_title_for_drift("[1/2] Administrator: \u280b repo"), "repo")
-        self.assertEqual(normalize_terminal_title_for_drift("1:2* \u7ba1\u7406\u5458: \u25cf  my   repo  "), "my repo")
+        # Tab/tmux index prefixes preserved while stripping elevation prefixes & spinners + multi-whitespace collapse
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] \u280b zsh"), "[1/2] zsh")
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] \u2819 zsh"), "[1/2] zsh")
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] zsh"), "[1/2] zsh")
+        self.assertEqual(normalize_terminal_title_for_drift("Administrator: [1/2] \u280b zsh"), "[1/2] zsh")
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] Administrator: \u280b repo"), "[1/2] repo")
+        self.assertEqual(normalize_terminal_title_for_drift("1:2* \u7ba1\u7406\u5458: \u25cf  my   repo  "), "1:2* my repo")
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] 0:0.1 \u280b zsh"), "[1/2] 0:0.1 zsh")
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] \u280b"), "[1/2]")
+        self.assertEqual(normalize_terminal_title_for_drift("Administrator: \u280b repo"), "repo")
+        self.assertEqual(normalize_terminal_title_for_drift("administrator:   repo"), "repo")
+        self.assertEqual(normalize_terminal_title_for_drift("\u7ba1\u7406\u5458: \u25cf repo"), "repo")
+        self.assertNotEqual(
+            normalize_terminal_title_for_drift("[1/2] zsh"),
+            normalize_terminal_title_for_drift("[2/2] zsh"),
+        )
+        self.assertNotEqual(
+            normalize_terminal_title_for_drift('0:0.0 "bash"'),
+            normalize_terminal_title_for_drift('0:0.1 "bash"'),
+        )
         self.assertEqual(normalize_terminal_title_for_drift("  \u280b   foo \t  bar  "), "foo bar")
         # Non-leading middot / asterisk preserved
         self.assertEqual(normalize_terminal_title_for_drift("claude \u00b7 ~/repo"), "claude \u00b7 ~/repo")
         self.assertEqual(normalize_terminal_title_for_drift("foo * bar"), "foo * bar")
         # Inline transient spinner stripped
         self.assertEqual(normalize_terminal_title_for_drift("codex \u280b repo"), "codex repo")
+        # strip_window_title_prefixes remains unchanged for session routing
+        self.assertEqual(remote_foreground.strip_window_title_prefixes("[1/2] Administrator: zsh"), "zsh")
+        self.assertEqual(remote_foreground.strip_window_title_prefixes('0:0.1 "bash"'), '"bash"')
 
         # Empty, whitespace-only, or spinner-only titles return ""
         for empty_like in (
@@ -2656,6 +2676,7 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
             "\u2733\u2734\u2722\u2736\u273b\u273d",
             "\u00b7 \u2022 \u25cf *",
             "Administrator: \u280b",
+            "Administrator: ",
             "\u7ba1\u7406\u5458: ",
         ):
             self.assertEqual(normalize_terminal_title_for_drift(empty_like), "", msg=repr(empty_like))
@@ -2682,7 +2703,12 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
             ("xhx@PC: ~/repos/app", "xhx@PC: ~/repos/app"),
             ("Ubuntu", "Ubuntu"),
             ("Windows PowerShell", "Windows PowerShell"),
-            ("[1/2] Administrator: \u2733 Claude Code", "Claude Code"),
+            ("Administrator: \u2733 Claude Code", "Claude Code"),
+            ("[1/2] Administrator: \u2733 Claude Code", "[1/2] Claude Code"),
+            ("Administrator: [1/2] \u280b zsh", "[1/2] zsh"),
+            ("[2/2] zsh", "[2/2] zsh"),
+            ('0:0.0 "bash"', '0:0.0 "bash"'),
+            ('0:0.1 "bash"', '0:0.1 "bash"'),
         ):
             captured_reqs.clear()
             out = plat.deliver_text(
@@ -2756,31 +2782,44 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         fn_start = ps1_text.index("function Get-NormalizedTerminalTitle([string]$title) {")
         fn_end = ps1_text.index("\ntry {", fn_start)
         fn_body = ps1_text[fn_start:fn_end]
-        ps_tab_pat = r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+"
-        ps_elev_pat = r"(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)"
+        ps_idx_pat = r"^(\[\d+/\d+\]|\d+:\d+(?:\.\d+)?\*?)(?:\s+|$)"
+        ps_elev_pat = r"(?i)^(?:Administrator:(?:\s+|$)|\u7ba1\u7406\u5458:\s*)"
         ps_spin_prefix_pat = r"^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+"
         ps_spin_inline_pat = r"[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*"
-        for pat in (ps_tab_pat, ps_elev_pat, ps_spin_prefix_pat, ps_spin_inline_pat):
+        for pat in (ps_idx_pat, ps_elev_pat, ps_spin_prefix_pat, ps_spin_inline_pat):
             self.assertIn(pat, fn_body)
 
-        tab_re = re.compile(ps_tab_pat)
-        elev_re = re.compile(r"^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)", re.IGNORECASE)
+        idx_re = re.compile(ps_idx_pat)
+        elev_re = re.compile(r"^(?:Administrator:(?:\s+|$)|\u7ba1\u7406\u5458:\s*)", re.IGNORECASE)
         spin_pre_re = re.compile(ps_spin_prefix_pat)
         spin_in_re = re.compile(ps_spin_inline_pat)
         ws_re = re.compile(r"\s+")
 
         def _eval_ps_norm_title(title: str) -> str:
             body = (title or "").strip()
-            while body:
-                nxt = elev_re.sub("", tab_re.sub("", body).strip()).strip()
-                if nxt == body:
-                    break
-                body = nxt
             if not body:
                 return ""
-            body = spin_pre_re.sub("", body)
+            preserved: list[str] = []
+            while body:
+                m_idx = idx_re.match(body)
+                if m_idx is not None:
+                    preserved.append(m_idx.group(1))
+                    body = body[m_idx.end():].strip()
+                    continue
+                nxt = elev_re.sub("", body).strip()
+                if nxt != body:
+                    body = nxt
+                    continue
+                nxt = spin_pre_re.sub("", body).strip()
+                if nxt != body:
+                    body = nxt
+                    continue
+                break
             body = spin_in_re.sub("", body)
-            return ws_re.sub(" ", body).strip()
+            body = ws_re.sub(" ", body).strip()
+            if preserved:
+                return f"{' '.join(preserved)} {body}" if body else " ".join(preserved)
+            return body
 
         parity_samples = (
             "",
@@ -2791,14 +2830,27 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
             "\u25d0   build   task  ",
             "\u2733 Claude Code",
             "\u00b7 Claude Code",
+            "[1/2] \u280b zsh",
+            "[1/2] \u2819 zsh",
+            "[1/2] zsh",
+            "[2/2] zsh",
+            "Administrator: [1/2] \u280b zsh",
             "[1/2] Administrator: \u280b repo",
+            '0:0.0 "bash"',
+            '0:0.1 "bash"',
+            '0:0.0 \u280b "bash"',
+            "[1/2] 0:0.1 \u280b zsh",
+            "[1/2] \u280b",
             "1:2* \u7ba1\u7406\u5458: \u25cf repo",
+            "Administrator: \u280b repo",
+            "\u7ba1\u7406\u5458: \u25cf repo",
             "xhx@PC: ~/repos/agent-voice-input",
             "Ubuntu",
             "Windows PowerShell",
             "claude \u00b7 ~/repo [#12345678]",
             "  \u280b \u25d1 \u2734  ",
             "Administrator: \u280b",
+            "Administrator: ",
             "\u7ba1\u7406\u5458: ",
         )
         for sample in parity_samples:
@@ -2821,10 +2873,12 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         self.assertIn("-and (-not $titleConflict2)", paste_body)
         self.assertLess(paste_body.index("$winMatch2 ="), paste_body.index("SendPasteChord"))
 
-        # 3. Behavioral simulation of win_shim.ps1 first check ($winMatch) & second check ($winMatch2)
+        # 3. Behavioral simulation of win_shim.ps1 first check ($winMatch) & second check ($winMatch2),
+        #    including transient clipboard ownership check on rollback (real PS 5.1 paste branch is also
+        #    executed directly in TestNativeWindowsRealTerminalHooksAndWin32)
         fg_sequence: list[tuple[int, str, str]] = []
         events: list[str] = []
-        persistent_writes: list[str] = []
+        clip_state: dict[str, object] = {"text": "prior_clip", "owned_transient": False, "user_copy_on_r2": None}
 
         class _SimWinShimPastePlatform(WinShimPlatformBase):
             def _dispatch_paste_rpc(self, req: dict[str, object], **_kw: object) -> dict[str, object]:
@@ -2846,10 +2900,16 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
                 )
                 if not win_match1 or bool(req.get("force_clipboard_only")):
                     events.append("winMatch1_blocked")
-                    persistent_writes.append(fb_txt)
+                    clip_state["text"] = fb_txt
+                    clip_state["owned_transient"] = False
                     return {"ok": True, "pasted": False, "clipboard": True, "reason": "focus_changed", "fg_process": p1}
 
                 events.append("transient_written")
+                clip_state["text"] = txt
+                clip_state["owned_transient"] = True
+                if clip_state["user_copy_on_r2"] is not None:
+                    clip_state["text"] = clip_state["user_copy_on_r2"]
+                    clip_state["owned_transient"] = False
                 h2, p2, t2 = fg_sequence.pop(0) if fg_sequence else (h1, p1, t1)
                 p2_norm = re.sub(r"\.exe$", "", p2, flags=re.IGNORECASE).lower()
                 cur_t2 = _eval_ps_norm_title(t2) if exp_title else ""
@@ -2860,7 +2920,11 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
                 )
                 if not win_match2:
                     events.append("winMatch2_blocked")
-                    persistent_writes.append(fb_txt)
+                    if not clip_state["owned_transient"]:
+                        events.append("rollback_aborted_clipboard_changed")
+                        return {"ok": True, "pasted": False, "clipboard": False, "reason": "clipboard_changed", "fg_process": p2}
+                    clip_state["text"] = fb_txt
+                    clip_state["owned_transient"] = False
                     return {"ok": True, "pasted": False, "clipboard": True, "reason": "focus_changed", "fg_process": p2}
 
                 events.append("send_paste_chord")
@@ -2872,9 +2936,11 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         for orig_t, t_check1, t_check2 in (
             ("\u280b agent-voice-input", "\u2819 agent-voice-input", "agent-voice-input"),
             ("\u2733 Claude Code", "\u00b7 Claude Code", "Claude Code"),
+            ("[1/2] \u280b zsh", "[1/2] \u2819 zsh", "Administrator: [1/2] zsh"),
+            ('0:0.0 \u280b "bash"', '0:0.0 \u2819 "bash"', '0:0.0 "bash"'),
         ):
             events.clear()
-            persistent_writes.clear()
+            clip_state.update({"text": "prior_clip", "owned_transient": False, "user_copy_on_r2": None})
             fg_sequence[:] = [(500, "WindowsTerminal.exe", t_check1), (500, "WindowsTerminal.exe", t_check2)]
             out = plat.deliver_text(
                 "same tab text",
@@ -2886,15 +2952,17 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
             self.assertEqual(out.reason, "ok")
             self.assertEqual(events, ["transient_written", "send_paste_chord"])
 
-        # Case B: Same hwnd tab switch caught at $winMatch (Codex->bash, bash->tagged agent, non-empty->empty)
+        # Case B: Same hwnd tab/pane switch caught at $winMatch
         for orig_t, switched_t in (
             ("\u280b agent-voice-input", "xhx@PC: ~/repos/other"),
             ("xhx@PC: ~/repos/app", "claude \u00b7 ~/repo [#12345678]"),
+            ("[1/2] zsh", "[2/2] zsh"),
+            ('0:0.0 "bash"', '0:0.1 "bash"'),
             ("Ubuntu", ""),
             ("Ubuntu", "\u280b"),
         ):
             events.clear()
-            persistent_writes.clear()
+            clip_state.update({"text": "prior_clip", "owned_transient": False, "user_copy_on_r2": None})
             fg_sequence[:] = [(500, "WindowsTerminal.exe", switched_t)]
             out = plat.deliver_text(
                 "blocked text",
@@ -2907,27 +2975,52 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
             self.assertTrue(out.clipboard)
             self.assertEqual(out.reason, "focus_changed")
             self.assertEqual(events, ["winMatch1_blocked"])
-            self.assertEqual(persistent_writes, ["prev\n\nblocked text"])
+            self.assertEqual(clip_state["text"], "prev\n\nblocked text")
 
-        # Case C: Same hwnd tab switch AFTER transient write and BEFORE SendPasteChord -> caught at $winMatch2
+        # Case C: Same hwnd tab/pane switch AFTER transient write -> caught at $winMatch2 (owned transient -> persistent)
+        for orig_t, t_check1, t_check2 in (
+            ("\u280b agent-voice-input", "\u2819 agent-voice-input", "xhx@PC: ~/repos/other"),
+            ("[1/2] \u280b zsh", "[1/2] \u2819 zsh", "[2/2] zsh"),
+            ('0:0.0 "bash"', '0:0.0 "bash"', '0:0.1 "bash"'),
+        ):
+            events.clear()
+            clip_state.update({"text": "prior_clip", "owned_transient": False, "user_copy_on_r2": None})
+            fg_sequence[:] = [
+                (500, "WindowsTerminal.exe", t_check1),
+                (500, "WindowsTerminal.exe", t_check2),
+            ]
+            out_r2 = plat.deliver_text(
+                "race text",
+                seq_id=3,
+                target_hwnd=500,
+                origin_window=ForegroundWindow(500, "WindowsTerminal.exe", orig_t),
+                fallback_clipboard_text="prev\n\nrace text",
+            )
+            self.assertFalse(out_r2.pasted, msg=(orig_t, t_check2))
+            self.assertTrue(out_r2.clipboard)
+            self.assertEqual(out_r2.reason, "focus_changed")
+            self.assertEqual(events, ["transient_written", "winMatch2_blocked"])
+            self.assertEqual(clip_state["text"], "prev\n\nrace text")
+
+        # Case D: $winMatch2 tab switch + user copied new text after transient write -> clipboard_changed, never overwrite
         events.clear()
-        persistent_writes.clear()
+        clip_state.update({"text": "prior_clip", "owned_transient": False, "user_copy_on_r2": "user_fresh_copy"})
         fg_sequence[:] = [
-            (500, "WindowsTerminal.exe", "\u2819 agent-voice-input"),
-            (500, "WindowsTerminal.exe", "xhx@PC: ~/repos/other"),
+            (500, "WindowsTerminal.exe", "[1/2] zsh"),
+            (500, "WindowsTerminal.exe", "[2/2] zsh"),
         ]
-        out_r2 = plat.deliver_text(
+        out_r2_chg = plat.deliver_text(
             "race text",
-            seq_id=3,
+            seq_id=4,
             target_hwnd=500,
-            origin_window=ForegroundWindow(500, "WindowsTerminal.exe", "\u280b agent-voice-input"),
+            origin_window=ForegroundWindow(500, "WindowsTerminal.exe", "[1/2] zsh"),
             fallback_clipboard_text="prev\n\nrace text",
         )
-        self.assertFalse(out_r2.pasted)
-        self.assertTrue(out_r2.clipboard)
-        self.assertEqual(out_r2.reason, "focus_changed")
-        self.assertEqual(events, ["transient_written", "winMatch2_blocked"])
-        self.assertEqual(persistent_writes, ["prev\n\nrace text"])
+        self.assertFalse(out_r2_chg.pasted)
+        self.assertFalse(out_r2_chg.clipboard)
+        self.assertEqual(out_r2_chg.reason, "clipboard_changed")
+        self.assertEqual(events, ["transient_written", "winMatch2_blocked", "rollback_aborted_clipboard_changed"])
+        self.assertEqual(clip_state["text"], "user_fresh_copy")
 
     def test_powershell_prompt_preserves_status_and_non_windows_rejects_powershell_cli(self) -> None:
         prompt_text = (REPO_ROOT / "integrations" / "powershell" / "voice-prompt.ps1").read_text(encoding="ascii")
@@ -3425,9 +3518,23 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
             "\u25d0   build   task  ",
             "\u2733 Claude Code",
             "\u00b7 Claude Code",
+            "[1/2] \u280b zsh",
+            "[1/2] \u2819 zsh",
+            "[1/2] zsh",
+            "[2/2] zsh",
+            "Administrator: [1/2] \u280b zsh",
             "[1/2] Administrator: \u280b repo",
+            '0:0.0 "bash"',
+            '0:0.1 "bash"',
+            '0:0.0 \u280b "bash"',
+            "[1/2] 0:0.1 \u280b zsh",
+            "[1/2] \u280b",
             "1:2* \u7ba1\u7406\u5458: \u25cf repo",
+            "Administrator: \u280b repo",
+            "\u7ba1\u7406\u5458: \u25cf repo",
             "  \u280b \u25d1 \u2734  ",
+            "Administrator: \u280b",
+            "Administrator: ",
             "Ubuntu",
             "Windows PowerShell",
         ]
@@ -3480,6 +3587,451 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
                     py_norm,
                     f"Get-NormalizedTerminalTitle diverged for {title!r}: ps={row['norm_title']!r} py={py_norm!r}",
                 )
+
+    def test_native_windows_win_shim_real_paste_recheck_and_rollback(self) -> None:
+        """Execute the real win_shim.ps1 paste branch in PS 5.1 with injectable foreground & clipboard double."""
+        ps_exe = self._available_powershell_exes()[0]
+        ps1_text = (REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1").read_text(encoding="ascii")
+
+        # Extract unmodified helper functions and exact paste branch from win_shim.ps1
+        helper_start = ps1_text.index("function Invoke-Tone([string]$kind)")
+        helper_end = ps1_text.index("\ntry {\n    [VoiceWinShim]::EnableDpiAwareness()", helper_start)
+        helper_src = ps1_text[helper_start:helper_end]
+
+        paste_hdr = '} elseif ($op -eq "paste") {'
+        paste_start = ps1_text.index(paste_hdr) + len(paste_hdr)
+        paste_end = ps1_text.index('} elseif ($op -eq "rec_start") {', paste_start)
+        paste_body_src = ps1_text[paste_start:paste_end]
+
+        stub_cs = r"""
+using System;
+using System.Collections.Generic;
+
+public static class VoiceWinShim {
+    private sealed class FgSample {
+        public long Hwnd;
+        public string Proc;
+        public string Title;
+    }
+
+    private static readonly Queue<FgSample> _fgQueue = new Queue<FgSample>();
+    public static string ClipText = "";
+    public static uint ClipSeq = 10u;
+    public static bool OwnedBySelf = false;
+    public static uint ExpectedSeq = 0u;
+    public static ulong NextToken = 0UL;
+    public static ulong ExpectedToken = 0UL;
+    public static string SavedClip = null;
+    public static bool RestorePending = false;
+    public static bool KeysDown = false;
+    public static string UserCopyAfterTransient = null;
+    public static bool FailNextPersistentSet = false;
+    public static int TransientWriteCalls = 0;
+    public static int PersistentWriteCalls = 0;
+    public static int FlushCalls = 0;
+    public static int CancelCalls = 0;
+    public static int ArmCalls = 0;
+    public static int SendPasteCalls = 0;
+    public static readonly List<string> ToneCalls = new List<string>();
+
+    public static void Reset(string initialClip) {
+        _fgQueue.Clear();
+        ClipText = initialClip ?? "";
+        ClipSeq = 10u;
+        OwnedBySelf = false;
+        ExpectedSeq = 0u;
+        ExpectedToken = 0UL;
+        SavedClip = null;
+        RestorePending = false;
+        KeysDown = false;
+        UserCopyAfterTransient = null;
+        FailNextPersistentSet = false;
+        TransientWriteCalls = 0;
+        PersistentWriteCalls = 0;
+        FlushCalls = 0;
+        CancelCalls = 0;
+        ArmCalls = 0;
+        SendPasteCalls = 0;
+        ToneCalls.Clear();
+    }
+
+    public static void EnqueueFg(long hwnd, string proc, string title) {
+        _fgQueue.Enqueue(new FgSample { Hwnd = hwnd, Proc = proc ?? "", Title = title ?? "" });
+    }
+
+    public static void PlayTone(string kind, bool enabled) {
+        if (enabled) ToneCalls.Add(kind ?? "");
+    }
+
+    public static bool IsDeadlineExceeded(long startTick, int deadlineMs) {
+        return false;
+    }
+
+    public static void QueryForeground(out long hwnd, out string procName, out string title) {
+        if (_fgQueue.Count == 0) {
+            hwnd = 0L; procName = ""; title = "";
+            return;
+        }
+        FgSample s = _fgQueue.Dequeue();
+        hwnd = s.Hwnd; procName = s.Proc; title = s.Title;
+    }
+
+    public static bool IsAnyPasteBlockingKeyDown() {
+        return KeysDown;
+    }
+
+    public static bool IsCurrentTransientClipOwned() {
+        return (ExpectedToken != 0UL) && (ExpectedSeq != 0u) && OwnedBySelf && (ClipSeq == ExpectedSeq);
+    }
+
+    public static void CancelPendingClipRestore() {
+        CancelCalls++;
+        RestorePending = false;
+        ExpectedSeq = 0u;
+        ExpectedToken = 0UL;
+        SavedClip = null;
+    }
+
+    public static void ArmPendingClipRestore() {
+        if (RestorePending) ArmCalls++;
+    }
+
+    public static void FlushPendingClipRestore() {
+        FlushCalls++;
+        if (!RestorePending) return;
+        string snap = SavedClip;
+        uint expSeq = ExpectedSeq;
+        CancelPendingClipRestore();
+        if (snap != null && ClipSeq == expSeq && OwnedBySelf) {
+            ClipText = snap;
+            ClipSeq++;
+        }
+    }
+
+    public static bool WriteClipTextOnce(string text, bool transientForPaste, long startTick, int deadlineMs) {
+        string ignored;
+        return WriteClipTextOnce(text, transientForPaste, startTick, deadlineMs, false, out ignored);
+    }
+
+    public static bool WriteClipTextOnce(
+        string text,
+        bool transientForPaste,
+        long startTick,
+        int deadlineMs,
+        bool requireOwnedTransient,
+        out string failReason
+    ) {
+        failReason = "";
+        if (!transientForPaste) {
+            PersistentWriteCalls++;
+            if (requireOwnedTransient && !IsCurrentTransientClipOwned()) {
+                CancelPendingClipRestore();
+                failReason = "clipboard_changed";
+                return false;
+            }
+            if (FailNextPersistentSet) {
+                FailNextPersistentSet = false;
+                failReason = "clipboard_set_failed";
+                return false;
+            }
+            ClipText = text ?? "";
+            ClipSeq++;
+            OwnedBySelf = true;
+            CancelPendingClipRestore();
+            return true;
+        }
+        TransientWriteCalls++;
+        string prevSnap = ClipText;
+        ClipText = text ?? "";
+        ClipSeq++;
+        OwnedBySelf = true;
+        NextToken++;
+        ExpectedToken = NextToken;
+        ExpectedSeq = ClipSeq;
+        SavedClip = prevSnap;
+        RestorePending = true;
+        if (UserCopyAfterTransient != null) {
+            string fresh = UserCopyAfterTransient;
+            UserCopyAfterTransient = null;
+            ClipText = fresh;
+            ClipSeq++;
+            OwnedBySelf = false;
+        }
+        return true;
+    }
+
+    public static bool SendPasteChord(string chord, out uint sentCount, out uint expectedCount, out int win32Error) {
+        SendPasteCalls++;
+        sentCount = 4u;
+        expectedCount = 4u;
+        win32Error = 0;
+        return true;
+    }
+
+    public static string ClassifySendInputResult(uint sent, uint expected) {
+        if (sent == 0u) return "send_input_failed";
+        if (sent < expected) return "send_input_partial";
+        return "ok";
+    }
+}
+"""
+        harness_ps1 = "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+                "Add-Type -TypeDefinition @'",
+                stub_cs,
+                "'@",
+                "$Beep = 1",
+                '$AllowedTerminals = @("windowsterminal", "openconsole", "mintty", "wezterm", "wezterm-gui", "alacritty", "ghostty", "conhost", "putty", "tabby", "hyper", "kitty", "rio", "warp")',
+                "$script:Replies = New-Object 'System.Collections.Generic.List[object]'",
+                "function Write-JsonLine($obj) { $script:Replies.Add($obj) }",
+                helper_src,
+                "function Invoke-RealPasteBranch($cmdObj) {",
+                "    $script:Replies.Clear()",
+                "    $seq = if ($null -ne $cmdObj.seq_id) { [int]$cmdObj.seq_id } else { 0 }",
+                "    $cmdEnqueuedTick = [System.Diagnostics.Stopwatch]::GetTimestamp()",
+                paste_body_src,
+                "    return [ordered]@{",
+                "        reply = $(if ($script:Replies.Count -gt 0) { $script:Replies[$script:Replies.Count - 1] } else { $null })",
+                "        reply_count = $script:Replies.Count",
+                "        clip_text = [VoiceWinShim]::ClipText",
+                "        clip_seq = [uint32][VoiceWinShim]::ClipSeq",
+                "        restore_pending = [bool][VoiceWinShim]::RestorePending",
+                "        transient_writes = [int][VoiceWinShim]::TransientWriteCalls",
+                "        persistent_writes = [int][VoiceWinShim]::PersistentWriteCalls",
+                "        flush_calls = [int][VoiceWinShim]::FlushCalls",
+                "        cancel_calls = [int][VoiceWinShim]::CancelCalls",
+                "        arm_calls = [int][VoiceWinShim]::ArmCalls",
+                "        send_paste_calls = [int][VoiceWinShim]::SendPasteCalls",
+                "        tones = @([VoiceWinShim]::ToneCalls.ToArray())",
+                "    }",
+                "}",
+                "$raw = [Console]::In.ReadToEnd()",
+                "$scenarios = ConvertFrom-Json $raw",
+                "$results = @()",
+                "foreach ($sc in $scenarios) {",
+                "    [VoiceWinShim]::Reset([string]$sc.initial_clip)",
+                "    foreach ($fg in $sc.fg_samples) {",
+                "        [VoiceWinShim]::EnqueueFg([long]$fg.hwnd, [string]$fg.proc, [string]$fg.title)",
+                "    }",
+                "    if ($null -ne $sc.user_copy_after_transient) {",
+                "        [VoiceWinShim]::UserCopyAfterTransient = [string]$sc.user_copy_after_transient",
+                "    }",
+                "    if ($null -ne $sc.fail_next_persistent_set) {",
+                "        [VoiceWinShim]::FailNextPersistentSet = [bool]$sc.fail_next_persistent_set",
+                "    }",
+                "    $r = Invoke-RealPasteBranch $sc.cmd",
+                "    $r.name = [string]$sc.name",
+                "    $results += $r",
+                "}",
+                "ConvertTo-Json -InputObject $results -Depth 6 -Compress",
+            ]
+        )
+
+        scenarios = [
+            {
+                "name": "same_tab_spinner_allowed",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "[1/2] \u2819 zsh"},
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "Administrator: [1/2] zsh"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 1,
+                    "text": "dictated speech",
+                    "fallback_text": "prev\n\ndictated speech",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_title": "[1/2] zsh",
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "winMatch1_tab_index_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "[2/2] zsh"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 2,
+                    "text": "dictated speech",
+                    "fallback_text": "prev\n\ndictated speech",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_title": "[1/2] zsh",
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "winMatch1_tmux_pane_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": '0:0.1 "bash"'},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 3,
+                    "text": "dictated speech",
+                    "fallback_text": "prev\n\ndictated speech",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_title": '0:0.0 "bash"',
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "winMatch2_tab_switch_owned_transient_persists",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "[1/2] \u2819 zsh"},
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "[2/2] zsh"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 4,
+                    "text": "race speech",
+                    "fallback_text": "prev\n\nrace speech",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_title": "[1/2] zsh",
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "winMatch2_tmux_switch_user_recopied_no_overwrite",
+                "initial_clip": "prior_clip",
+                "user_copy_after_transient": "user_fresh_copy",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": '0:0.0 "bash"'},
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": '0:0.1 "bash"'},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 5,
+                    "text": "race speech",
+                    "fallback_text": "prev\n\nrace speech",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_title": '0:0.0 "bash"',
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "winMatch2_tab_switch_persistent_fail_flushes_restore",
+                "initial_clip": "prior_clip",
+                "fail_next_persistent_set": True,
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "[1/2] zsh"},
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "[2/2] zsh"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 6,
+                    "text": "race speech",
+                    "fallback_text": "prev\n\nrace speech",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_title": "[1/2] zsh",
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="avi-win-real-paste-") as td:
+            harness_path = Path(td) / "real_paste_harness.ps1"
+            harness_path.write_text(harness_ps1 + "\n", encoding="ascii")
+            cp = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness_path)],
+                input=json.dumps(scenarios, ensure_ascii=True),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                timeout=30.0,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, f"stderr={cp.stderr!r}\nstdout={cp.stdout!r}")
+            rows = {r["name"]: r for r in json.loads(cp.stdout.strip())}
+
+        # 1. Same tab spinner animation -> pasted=true, SendPasteChord + ArmPendingClipRestore invoked
+        r1 = rows["same_tab_spinner_allowed"]
+        self.assertEqual(r1["reply_count"], 1)
+        self.assertTrue(r1["reply"]["pasted"])
+        self.assertTrue(r1["reply"]["clipboard"])
+        self.assertEqual(r1["reply"]["reason"], "ok")
+        self.assertEqual(r1["send_paste_calls"], 1)
+        self.assertEqual(r1["arm_calls"], 1)
+        self.assertEqual(r1["transient_writes"], 1)
+        self.assertEqual(r1["persistent_writes"], 0)
+
+        # 2 & 3. First-check ($winMatch) blocks [1/2]->[2/2] and 0:0.0->0:0.1 before any transient write
+        for name in ("winMatch1_tab_index_blocked", "winMatch1_tmux_pane_blocked"):
+            r = rows[name]
+            self.assertEqual(r["reply_count"], 1, msg=name)
+            self.assertFalse(r["reply"]["pasted"], msg=name)
+            self.assertTrue(r["reply"]["clipboard"], msg=name)
+            self.assertEqual(r["reply"]["reason"], "focus_changed", msg=name)
+            self.assertEqual(r["transient_writes"], 0, msg=name)
+            self.assertEqual(r["persistent_writes"], 1, msg=name)
+            self.assertEqual(r["send_paste_calls"], 0, msg=name)
+            self.assertEqual(r["clip_text"], "prev\n\ndictated speech", msg=name)
+            self.assertEqual(r["tones"], ["focus"], msg=name)
+
+        # 4. Second-check ($winMatch2) tab switch with owned transient -> persistent downgrade + focus_changed
+        r4 = rows["winMatch2_tab_switch_owned_transient_persists"]
+        self.assertEqual(r4["reply_count"], 1)
+        self.assertFalse(r4["reply"]["pasted"])
+        self.assertTrue(r4["reply"]["clipboard"])
+        self.assertEqual(r4["reply"]["reason"], "focus_changed")
+        self.assertEqual(r4["transient_writes"], 1)
+        self.assertEqual(r4["persistent_writes"], 1)
+        self.assertEqual(r4["send_paste_calls"], 0)
+        self.assertEqual(r4["flush_calls"], 0)
+        self.assertFalse(r4["restore_pending"])
+        self.assertEqual(r4["clip_text"], "prev\n\nrace speech")
+        self.assertEqual(r4["tones"], ["focus"])
+
+        # 5. Second-check ($winMatch2) tmux switch + user copied fresh text -> clipboard_changed, NEVER overwrite
+        r5 = rows["winMatch2_tmux_switch_user_recopied_no_overwrite"]
+        self.assertEqual(r5["reply_count"], 1)
+        self.assertFalse(r5["reply"]["pasted"])
+        self.assertFalse(r5["reply"]["clipboard"])
+        self.assertEqual(r5["reply"]["reason"], "clipboard_changed")
+        self.assertEqual(r5["transient_writes"], 1)
+        self.assertEqual(r5["persistent_writes"], 1)
+        self.assertEqual(r5["send_paste_calls"], 0)
+        self.assertEqual(r5["flush_calls"], 0)
+        self.assertFalse(r5["restore_pending"])
+        self.assertEqual(r5["clip_text"], "user_fresh_copy")
+        self.assertEqual(r5["tones"], [])
+
+        # 6. Second-check ($winMatch2) persistent downgrade failure -> FlushPendingClipRestore restores prior_clip
+        r6 = rows["winMatch2_tab_switch_persistent_fail_flushes_restore"]
+        self.assertEqual(r6["reply_count"], 1)
+        self.assertFalse(r6["reply"]["pasted"])
+        self.assertFalse(r6["reply"]["clipboard"])
+        self.assertEqual(r6["reply"]["reason"], "clipboard_failed")
+        self.assertEqual(r6["transient_writes"], 1)
+        self.assertEqual(r6["persistent_writes"], 1)
+        self.assertEqual(r6["send_paste_calls"], 0)
+        self.assertEqual(r6["flush_calls"], 1)
+        self.assertFalse(r6["restore_pending"])
+        self.assertEqual(r6["clip_text"], "prior_clip")
+        self.assertEqual(r6["tones"], [])
 
 
 if __name__ == "__main__":

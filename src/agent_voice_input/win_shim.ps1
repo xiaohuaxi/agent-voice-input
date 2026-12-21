@@ -339,16 +339,34 @@ function Get-TitleSessionToken([string]$title) {
 function Get-NormalizedTerminalTitle([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return "" }
     $body = $title.Trim()
+    $preserved = New-Object 'System.Collections.Generic.List[string]'
     while ($body.Length -gt 0) {
-        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
-        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
-        if ($next -eq $body) { break }
-        $body = $next
+        $mIdx = [regex]::Match($body, '^(\[\d+/\d+\]|\d+:\d+(?:\.\d+)?\*?)(?:\s+|$)')
+        if ($mIdx.Success) {
+            $preserved.Add($mIdx.Groups[1].Value)
+            $body = $body.Substring($mIdx.Length).Trim()
+            continue
+        }
+        $next = [regex]::Replace($body, '(?i)^(?:Administrator:(?:\s+|$)|\u7ba1\u7406\u5458:\s*)', '').Trim()
+        if ($next -cne $body) {
+            $body = $next
+            continue
+        }
+        $next = [regex]::Replace($body, '^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+', '').Trim()
+        if ($next -cne $body) {
+            $body = $next
+            continue
+        }
+        break
     }
-    if ([string]::IsNullOrWhiteSpace($body)) { return "" }
-    $body = [regex]::Replace($body, '^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+', '')
     $body = [regex]::Replace($body, '[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*', '')
-    return [regex]::Replace($body, '\s+', ' ').Trim()
+    $body = [regex]::Replace($body, '\s+', ' ').Trim()
+    if ($preserved.Count -gt 0) {
+        $prefix = ($preserved.ToArray() -join ' ')
+        if ($body.Length -gt 0) { return ($prefix + ' ' + $body) }
+        return $prefix
+    }
+    return $body
 }
 
 try {
@@ -397,11 +415,24 @@ if ($Mode -eq "self-check") {
         if ((Get-NormalizedTerminalTitle $ntStar) -cne "Claude Code") { throw "Get-NormalizedTerminalTitle star spinner failed" }
         if ((Get-NormalizedTerminalTitle $ntMiddot) -cne "Claude Code") { throw "Get-NormalizedTerminalTitle middot prefix failed" }
         $ntAdmin = "[1/2] Administrator: " + ([char]0x280B) + " repo"
+        $ntAdminLead = "Administrator: [1/2] " + ([char]0x280B) + " zsh"
+        $ntTab1Spin1 = "[1/2] " + ([char]0x280B) + " zsh"
+        $ntTab1Spin2 = "[1/2] " + ([char]0x2819) + " zsh"
         $ntZhAdmin = "1:2* " + ([char]0x7BA1) + ([char]0x7406) + ([char]0x5458) + ": " + ([char]0x25CF) + " repo"
-        if ((Get-NormalizedTerminalTitle $ntAdmin) -cne "repo") { throw "Get-NormalizedTerminalTitle admin prefix failed" }
-        if ((Get-NormalizedTerminalTitle $ntZhAdmin) -cne "repo") { throw "Get-NormalizedTerminalTitle zh admin prefix failed" }
+        $ntPlainAdmin = "Administrator: " + ([char]0x280B) + " repo"
+        $ntPlainZhAdmin = ([char]0x7BA1) + ([char]0x7406) + ([char]0x5458) + ": " + ([char]0x25CF) + " repo"
+        if ((Get-NormalizedTerminalTitle $ntAdmin) -cne "[1/2] repo") { throw "Get-NormalizedTerminalTitle admin tab prefix failed" }
+        if ((Get-NormalizedTerminalTitle $ntAdminLead) -cne "[1/2] zsh") { throw "Get-NormalizedTerminalTitle leading admin tab prefix failed" }
+        if ((Get-NormalizedTerminalTitle $ntTab1Spin1) -cne "[1/2] zsh") { throw "Get-NormalizedTerminalTitle tab spinner 1 failed" }
+        if ((Get-NormalizedTerminalTitle $ntTab1Spin1) -cne (Get-NormalizedTerminalTitle $ntTab1Spin2)) { throw "Get-NormalizedTerminalTitle tab spinner stability failed" }
+        if ((Get-NormalizedTerminalTitle "[1/2] zsh") -ceq (Get-NormalizedTerminalTitle "[2/2] zsh")) { throw "Get-NormalizedTerminalTitle distinct tab indices collided" }
+        if ((Get-NormalizedTerminalTitle '0:0.0 "bash"') -ceq (Get-NormalizedTerminalTitle '0:0.1 "bash"')) { throw "Get-NormalizedTerminalTitle distinct tmux pane indices collided" }
+        if ((Get-NormalizedTerminalTitle $ntZhAdmin) -cne "1:2* repo") { throw "Get-NormalizedTerminalTitle zh admin tmux prefix failed" }
+        if ((Get-NormalizedTerminalTitle $ntPlainAdmin) -cne "repo") { throw "Get-NormalizedTerminalTitle plain admin prefix failed" }
+        if ((Get-NormalizedTerminalTitle $ntPlainZhAdmin) -cne "repo") { throw "Get-NormalizedTerminalTitle plain zh admin prefix failed" }
         $ntOnlySpin = "  " + ([char]0x280B) + " " + ([char]0x25D1) + " " + ([char]0x2734) + "  "
         if ((Get-NormalizedTerminalTitle $ntOnlySpin) -cne "") { throw "Get-NormalizedTerminalTitle spinner-only failed" }
+        if ((Get-NormalizedTerminalTitle ("Administrator: " + ([char]0x280B))) -cne "") { throw "Get-NormalizedTerminalTitle admin spinner-only failed" }
         if ((Get-NormalizedTerminalTitle "   ") -cne "") { throw "Get-NormalizedTerminalTitle whitespace-only failed" }
         $protoSample = (@{ type = "reply"; reply = "ping"; seq_id = 1; ok = $true } | ConvertTo-Json -Compress) | ConvertFrom-Json
         if ((-not $protoSample.ok) -or ($protoSample.reply -ne "ping") -or ([int]$protoSample.seq_id -ne 1)) {

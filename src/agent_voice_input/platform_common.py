@@ -30,7 +30,6 @@ from .hud import (
     recording_countdown_warn_sec,
     resolve_ui_language,
 )
-from .remote_foreground import strip_window_title_prefixes
 
 
 @dataclass(frozen=True)
@@ -90,6 +89,13 @@ def foreground_identity_matches(expected: ForegroundWindow, current: ForegroundW
 _TITLE_SPINNER_PREFIX_RE = re.compile(r"^[\u2800-\u28ff✳✢✶✻✽·•\s]+")
 _TITLE_SPINNER_INLINE_RE = re.compile(r"[\u2800-\u28ff✳✢✶✻✽]+\s*")
 _TITLE_MULTI_WS_RE = re.compile(r"\s+")
+_TERMINAL_TITLE_INDEX_PREFIX_RE = re.compile(
+    r"^(\[\d+/\d+\]|\d+:\d+(?:\.\d+)?\*?)(?:\s+|$)"
+)
+_TERMINAL_TITLE_ELEVATION_PREFIX_RE = re.compile(
+    r"^(?:Administrator:(?:\s+|$)|\u7ba1\u7406\u5458:\s*)",
+    re.IGNORECASE,
+)
 _TERMINAL_TITLE_SPINNER_PREFIX_RE = re.compile(
     r"^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+"
 )
@@ -106,13 +112,36 @@ def normalize_title_for_drift(title: str) -> str:
 
 
 def normalize_terminal_title_for_drift(title: str) -> str:
-    """Normalize terminal titles for same-window drift guards, stripping prefixes and TUI spinners."""
-    cleaned = strip_window_title_prefixes(title)
-    if not cleaned:
+    """Normalize terminal titles for same-window drift guards.
+
+    Preserves distinguishable tab/tmux index prefixes (e.g. ``[1/2]``, ``0:0.1``, ``1:2*``),
+    strips elevation prefixes (``Administrator:``, ``管理员:``) and TUI spinner glyphs,
+    and collapses whitespace.
+    """
+    body = (title or "").strip()
+    if not body:
         return ""
-    cleaned = _TERMINAL_TITLE_SPINNER_PREFIX_RE.sub("", cleaned)
-    cleaned = _TERMINAL_TITLE_SPINNER_INLINE_RE.sub("", cleaned)
-    return _TITLE_MULTI_WS_RE.sub(" ", cleaned).strip()
+    preserved_prefixes: list[str] = []
+    while body:
+        m_idx = _TERMINAL_TITLE_INDEX_PREFIX_RE.match(body)
+        if m_idx is not None:
+            preserved_prefixes.append(m_idx.group(1))
+            body = body[m_idx.end():].strip()
+            continue
+        nxt = _TERMINAL_TITLE_ELEVATION_PREFIX_RE.sub("", body).strip()
+        if nxt != body:
+            body = nxt
+            continue
+        nxt = _TERMINAL_TITLE_SPINNER_PREFIX_RE.sub("", body).strip()
+        if nxt != body:
+            body = nxt
+            continue
+        break
+    body = _TERMINAL_TITLE_SPINNER_INLINE_RE.sub("", body)
+    body = _TITLE_MULTI_WS_RE.sub(" ", body).strip()
+    if preserved_prefixes:
+        return f"{' '.join(preserved_prefixes)} {body}" if body else " ".join(preserved_prefixes)
+    return body
 
 
 @dataclass(frozen=True)
