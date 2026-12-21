@@ -45,6 +45,7 @@ from .platform_common import (
     invoke_same_window_verifier,
     invoke_silence_alert_callback,
     make_once_commit_guard,
+    normalize_terminal_title_for_drift,
     silence_peak_threshold,
     stream_key_test_proc,
 )
@@ -1256,12 +1257,15 @@ class WinShimPlatformBase(JsonlShimMixin):
             return _fallback_clipboard_via_shim()
         orig_session_tok = ""
         orig_shell_title = ""
+        orig_norm_title = ""
         if origin_window is not None and is_windows_terminal_process(origin_proc):
             orig_hint = parse_window_title_hint(origin_window.title)
             if orig_hint is not None:
                 orig_session_tok = orig_hint.session_token
             else:
                 orig_shell_title = normalize_explicit_windows_shell_title(origin_window.title)
+                if not orig_shell_title:
+                    orig_norm_title = normalize_terminal_title_for_drift(origin_window.title)
 
         hold_timeout_sec = self._effective_paste_hold_timeout_sec()
         ptt_dynamic_idle = (
@@ -1401,6 +1405,8 @@ class WinShimPlatformBase(JsonlShimMixin):
             req["expect_session_token"] = orig_session_tok
         elif orig_shell_title:
             req["expect_shell_title"] = orig_shell_title
+        elif orig_norm_title:
+            req["expect_title"] = orig_norm_title
         if fallback_clipboard_text is not None and fallback_clipboard_text != text:
             req["fallback_text"] = fallback_clipboard_text
         if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):

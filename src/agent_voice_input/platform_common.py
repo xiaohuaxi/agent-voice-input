@@ -30,6 +30,7 @@ from .hud import (
     recording_countdown_warn_sec,
     resolve_ui_language,
 )
+from .remote_foreground import strip_window_title_prefixes
 
 
 @dataclass(frozen=True)
@@ -89,12 +90,28 @@ def foreground_identity_matches(expected: ForegroundWindow, current: ForegroundW
 _TITLE_SPINNER_PREFIX_RE = re.compile(r"^[\u2800-\u28ff✳✢✶✻✽·•\s]+")
 _TITLE_SPINNER_INLINE_RE = re.compile(r"[\u2800-\u28ff✳✢✶✻✽]+\s*")
 _TITLE_MULTI_WS_RE = re.compile(r"\s+")
+_TERMINAL_TITLE_SPINNER_PREFIX_RE = re.compile(
+    r"^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+"
+)
+_TERMINAL_TITLE_SPINNER_INLINE_RE = re.compile(
+    r"[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*"
+)
 
 
 def normalize_title_for_drift(title: str) -> str:
     """Strip transient CLI spinner glyphs and collapse whitespace for title-change heuristics."""
     cleaned = _TITLE_SPINNER_PREFIX_RE.sub("", (title or "").strip())
     cleaned = _TITLE_SPINNER_INLINE_RE.sub("", cleaned)
+    return _TITLE_MULTI_WS_RE.sub(" ", cleaned).strip()
+
+
+def normalize_terminal_title_for_drift(title: str) -> str:
+    """Normalize terminal titles for same-window drift guards, stripping prefixes and TUI spinners."""
+    cleaned = strip_window_title_prefixes(title)
+    if not cleaned:
+        return ""
+    cleaned = _TERMINAL_TITLE_SPINNER_PREFIX_RE.sub("", cleaned)
+    cleaned = _TERMINAL_TITLE_SPINNER_INLINE_RE.sub("", cleaned)
     return _TITLE_MULTI_WS_RE.sub(" ", cleaned).strip()
 
 

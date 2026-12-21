@@ -2603,6 +2603,332 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         self.assertIn("Get-NormalizedWindowsShellTitle", shim_text)
         self.assertIn("expect_shell_title", shim_text)
 
+    def test_normalize_terminal_title_for_drift_pure_function(self) -> None:
+        from agent_voice_input.platform_common import normalize_terminal_title_for_drift
+
+        # Codex braille spinner animation and stop normalize identically
+        self.assertEqual(normalize_terminal_title_for_drift("\u280b repo"), "repo")
+        self.assertEqual(normalize_terminal_title_for_drift("\u2819 repo"), "repo")
+        self.assertEqual(normalize_terminal_title_for_drift("repo"), "repo")
+        self.assertEqual(
+            normalize_terminal_title_for_drift("\u280b agent-voice-input"),
+            normalize_terminal_title_for_drift("\u2838 agent-voice-input"),
+        )
+
+        # Semicircle spinners normalize identically
+        for glyph in ("\u25d0", "\u25d1", "\u25d2", "\u25d3"):
+            self.assertEqual(normalize_terminal_title_for_drift(f"{glyph} build"), "build")
+
+        # Claude star spinners and leading middot/bullet/asterisk normalize identically
+        for title in (
+            "\u2733 Claude Code",
+            "\u2734 Claude Code",
+            "\u2722 Claude Code",
+            "\u2736 Claude Code",
+            "\u273b Claude Code",
+            "\u273d Claude Code",
+            "\u00b7 Claude Code",
+            "\u2022 Claude Code",
+            "\u25cf Claude Code",
+            "* Claude Code",
+            "\u25cfClaude Code",
+            "Claude Code",
+        ):
+            self.assertEqual(normalize_terminal_title_for_drift(title), "Claude Code", msg=title)
+
+        # Window counter / state / elevation prefixes + multi-whitespace collapse
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] Administrator: \u280b repo"), "repo")
+        self.assertEqual(normalize_terminal_title_for_drift("1:2* \u7ba1\u7406\u5458: \u25cf  my   repo  "), "my repo")
+        self.assertEqual(normalize_terminal_title_for_drift("  \u280b   foo \t  bar  "), "foo bar")
+        # Non-leading middot / asterisk preserved
+        self.assertEqual(normalize_terminal_title_for_drift("claude \u00b7 ~/repo"), "claude \u00b7 ~/repo")
+        self.assertEqual(normalize_terminal_title_for_drift("foo * bar"), "foo * bar")
+        # Inline transient spinner stripped
+        self.assertEqual(normalize_terminal_title_for_drift("codex \u280b repo"), "codex repo")
+
+        # Empty, whitespace-only, or spinner-only titles return ""
+        for empty_like in (
+            "",
+            "   \t  ",
+            "\u280b",
+            "\u280b \u2819",
+            "\u25d0 \u25d1",
+            "\u2733\u2734\u2722\u2736\u273b\u273d",
+            "\u00b7 \u2022 \u25cf *",
+            "Administrator: \u280b",
+            "\u7ba1\u7406\u5458: ",
+        ):
+            self.assertEqual(normalize_terminal_title_for_drift(empty_like), "", msg=repr(empty_like))
+
+    def test_win_shim_deliver_text_expect_title_rpc_payload_exclusivity(self) -> None:
+        from agent_voice_input.config import Config
+        from agent_voice_input.platform_common import ForegroundWindow
+        from agent_voice_input.platform_win_shim import WinShimPlatformBase
+
+        captured_reqs: list[dict[str, object]] = []
+
+        class _StubShimPlatform(WinShimPlatformBase):
+            def _dispatch_paste_rpc(self, req: dict[str, object], **_kw: object) -> dict[str, object]:
+                captured_reqs.append(dict(req))
+                if req.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                return {"ok": True, "pasted": True, "clipboard": True, "reason": "ok", "fg_process": "WindowsTerminal.exe"}
+
+        plat = _StubShimPlatform(Config())
+
+        # 1. Untagged non-explicit-shell terminal titles -> ONLY expect_title
+        for raw_title, want_expect_title in (
+            ("\u280b agent-voice-input", "agent-voice-input"),
+            ("xhx@PC: ~/repos/app", "xhx@PC: ~/repos/app"),
+            ("Ubuntu", "Ubuntu"),
+            ("Windows PowerShell", "Windows PowerShell"),
+            ("[1/2] Administrator: \u2733 Claude Code", "Claude Code"),
+        ):
+            captured_reqs.clear()
+            out = plat.deliver_text(
+                "hello",
+                seq_id=1,
+                target_hwnd=10,
+                origin_window=ForegroundWindow(10, "WindowsTerminal.exe", raw_title),
+            )
+            self.assertTrue(out.pasted)
+            req = captured_reqs[-1]
+            self.assertEqual(req.get("expect_title"), want_expect_title, msg=raw_title)
+            self.assertNotIn("expect_session_token", req, msg=raw_title)
+            self.assertNotIn("expect_shell_title", req, msg=raw_title)
+
+        # 2. Explicit Windows shell title -> ONLY expect_shell_title
+        captured_reqs.clear()
+        plat.deliver_text(
+            "hello",
+            seq_id=2,
+            target_hwnd=10,
+            origin_window=ForegroundWindow(10, "WindowsTerminal.exe", r"pwsh | C:\repoA"),
+        )
+        req_shell = captured_reqs[-1]
+        self.assertEqual(req_shell.get("expect_shell_title"), "pwsh | c:/repoa")
+        self.assertNotIn("expect_title", req_shell)
+        self.assertNotIn("expect_session_token", req_shell)
+
+        # 3. Tagged session title -> ONLY expect_session_token
+        captured_reqs.clear()
+        plat.deliver_text(
+            "hello",
+            seq_id=3,
+            target_hwnd=10,
+            origin_window=ForegroundWindow(10, "WindowsTerminal.exe", "claude \u00b7 ~/repo [#12345678]"),
+        )
+        req_tok = captured_reqs[-1]
+        self.assertEqual(req_tok.get("expect_session_token"), "12345678")
+        self.assertNotIn("expect_title", req_tok)
+        self.assertNotIn("expect_shell_title", req_tok)
+
+        # 4. Non-terminal GUI windows & spinner-only/empty terminal titles -> NO expect_title
+        for proc, title in (
+            ("notepad.exe", "*Untitled - Notepad"),
+            ("chrome.exe", "GitHub - Pull Requests"),
+            ("WindowsTerminal.exe", "\u280b \u2819"),
+            ("WindowsTerminal.exe", "   "),
+        ):
+            captured_reqs.clear()
+            plat.deliver_text(
+                "hello",
+                seq_id=4,
+                target_hwnd=20,
+                origin_window=ForegroundWindow(20, proc, title),
+            )
+            req_none = captured_reqs[-1]
+            self.assertNotIn("expect_title", req_none, msg=(proc, title))
+            self.assertNotIn("expect_shell_title", req_none, msg=(proc, title))
+            self.assertNotIn("expect_session_token", req_none, msg=(proc, title))
+
+    def test_win_shim_ps1_expect_title_parity_and_recheck_guards(self) -> None:
+        from agent_voice_input.config import Config
+        from agent_voice_input.platform_common import ForegroundWindow, normalize_terminal_title_for_drift
+        from agent_voice_input.platform_win_shim import WinShimPlatformBase
+
+        ps1_path = REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1"
+        ps1_raw = ps1_path.read_bytes()
+        self.assertFalse(ps1_raw.startswith(b"\xef\xbb\xbf"))
+        ps1_text = ps1_raw.decode("ascii")
+
+        # 1. Verify exact regex parity between win_shim.ps1 Get-NormalizedTerminalTitle and Python
+        fn_start = ps1_text.index("function Get-NormalizedTerminalTitle([string]$title) {")
+        fn_end = ps1_text.index("\ntry {", fn_start)
+        fn_body = ps1_text[fn_start:fn_end]
+        ps_tab_pat = r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+"
+        ps_elev_pat = r"(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)"
+        ps_spin_prefix_pat = r"^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+"
+        ps_spin_inline_pat = r"[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*"
+        for pat in (ps_tab_pat, ps_elev_pat, ps_spin_prefix_pat, ps_spin_inline_pat):
+            self.assertIn(pat, fn_body)
+
+        tab_re = re.compile(ps_tab_pat)
+        elev_re = re.compile(r"^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)", re.IGNORECASE)
+        spin_pre_re = re.compile(ps_spin_prefix_pat)
+        spin_in_re = re.compile(ps_spin_inline_pat)
+        ws_re = re.compile(r"\s+")
+
+        def _eval_ps_norm_title(title: str) -> str:
+            body = (title or "").strip()
+            while body:
+                nxt = elev_re.sub("", tab_re.sub("", body).strip()).strip()
+                if nxt == body:
+                    break
+                body = nxt
+            if not body:
+                return ""
+            body = spin_pre_re.sub("", body)
+            body = spin_in_re.sub("", body)
+            return ws_re.sub(" ", body).strip()
+
+        parity_samples = (
+            "",
+            "   ",
+            "\u280b repo",
+            "\u2819 repo",
+            "repo",
+            "\u25d0   build   task  ",
+            "\u2733 Claude Code",
+            "\u00b7 Claude Code",
+            "[1/2] Administrator: \u280b repo",
+            "1:2* \u7ba1\u7406\u5458: \u25cf repo",
+            "xhx@PC: ~/repos/agent-voice-input",
+            "Ubuntu",
+            "Windows PowerShell",
+            "claude \u00b7 ~/repo [#12345678]",
+            "  \u280b \u25d1 \u2734  ",
+            "Administrator: \u280b",
+            "\u7ba1\u7406\u5458: ",
+        )
+        for sample in parity_samples:
+            self.assertEqual(
+                _eval_ps_norm_title(sample),
+                normalize_terminal_title_for_drift(sample),
+                msg=repr(sample),
+            )
+
+        # 2. Verify win_shim.ps1 paste block wires $expectTitle into both $winMatch and $winMatch2
+        paste_start = ps1_text.index('} elseif ($op -eq "paste") {')
+        paste_end = ps1_text.index('} elseif ($op -eq "rec_start") {', paste_start)
+        paste_body = ps1_text[paste_start:paste_end]
+        self.assertIn("$expectTitle = if ($null -ne $cmdObj.expect_title)", paste_body)
+        self.assertIn("$curTitle = if ($expectTitle -ne \"\") { Get-NormalizedTerminalTitle $t } else { \"\" }", paste_body)
+        self.assertIn("$titleConflict = ($expectTitle -ne \"\") -and ($curTitle -cne $expectTitle)", paste_body)
+        self.assertIn("-and (-not $titleConflict)", paste_body)
+        self.assertIn("$curTitle2 = if ($expectTitle -ne \"\") { Get-NormalizedTerminalTitle $t2 } else { \"\" }", paste_body)
+        self.assertIn("$titleConflict2 = ($expectTitle -ne \"\") -and ($curTitle2 -cne $expectTitle)", paste_body)
+        self.assertIn("-and (-not $titleConflict2)", paste_body)
+        self.assertLess(paste_body.index("$winMatch2 ="), paste_body.index("SendPasteChord"))
+
+        # 3. Behavioral simulation of win_shim.ps1 first check ($winMatch) & second check ($winMatch2)
+        fg_sequence: list[tuple[int, str, str]] = []
+        events: list[str] = []
+        persistent_writes: list[str] = []
+
+        class _SimWinShimPastePlatform(WinShimPlatformBase):
+            def _dispatch_paste_rpc(self, req: dict[str, object], **_kw: object) -> dict[str, object]:
+                if req.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                txt = str(req.get("text") or "")
+                fb_txt = str(req.get("fallback_text") or txt)
+                thwnd = int(req.get("target_hwnd") or 0)
+                exp_proc = str(req.get("expect_process") or "").lower()
+                exp_title = str(req.get("expect_title") or "").strip()
+
+                h1, p1, t1 = fg_sequence.pop(0)
+                p1_norm = re.sub(r"\.exe$", "", p1, flags=re.IGNORECASE).lower()
+                cur_t1 = _eval_ps_norm_title(t1) if exp_title else ""
+                win_match1 = (
+                    (thwnd <= 0 or h1 == thwnd)
+                    and (not exp_proc or p1_norm == exp_proc)
+                    and not (bool(exp_title) and cur_t1 != exp_title)
+                )
+                if not win_match1 or bool(req.get("force_clipboard_only")):
+                    events.append("winMatch1_blocked")
+                    persistent_writes.append(fb_txt)
+                    return {"ok": True, "pasted": False, "clipboard": True, "reason": "focus_changed", "fg_process": p1}
+
+                events.append("transient_written")
+                h2, p2, t2 = fg_sequence.pop(0) if fg_sequence else (h1, p1, t1)
+                p2_norm = re.sub(r"\.exe$", "", p2, flags=re.IGNORECASE).lower()
+                cur_t2 = _eval_ps_norm_title(t2) if exp_title else ""
+                win_match2 = (
+                    (thwnd <= 0 or h2 == thwnd)
+                    and (not exp_proc or p2_norm == exp_proc)
+                    and not (bool(exp_title) and cur_t2 != exp_title)
+                )
+                if not win_match2:
+                    events.append("winMatch2_blocked")
+                    persistent_writes.append(fb_txt)
+                    return {"ok": True, "pasted": False, "clipboard": True, "reason": "focus_changed", "fg_process": p2}
+
+                events.append("send_paste_chord")
+                return {"ok": True, "pasted": True, "clipboard": True, "reason": "ok", "fg_process": p2}
+
+        plat = _SimWinShimPastePlatform(Config())
+
+        # Case A: Same tab, only spinner glyph animates/stops -> allowed
+        for orig_t, t_check1, t_check2 in (
+            ("\u280b agent-voice-input", "\u2819 agent-voice-input", "agent-voice-input"),
+            ("\u2733 Claude Code", "\u00b7 Claude Code", "Claude Code"),
+        ):
+            events.clear()
+            persistent_writes.clear()
+            fg_sequence[:] = [(500, "WindowsTerminal.exe", t_check1), (500, "WindowsTerminal.exe", t_check2)]
+            out = plat.deliver_text(
+                "same tab text",
+                seq_id=1,
+                target_hwnd=500,
+                origin_window=ForegroundWindow(500, "WindowsTerminal.exe", orig_t),
+            )
+            self.assertTrue(out.pasted, msg=(orig_t, t_check1, t_check2))
+            self.assertEqual(out.reason, "ok")
+            self.assertEqual(events, ["transient_written", "send_paste_chord"])
+
+        # Case B: Same hwnd tab switch caught at $winMatch (Codex->bash, bash->tagged agent, non-empty->empty)
+        for orig_t, switched_t in (
+            ("\u280b agent-voice-input", "xhx@PC: ~/repos/other"),
+            ("xhx@PC: ~/repos/app", "claude \u00b7 ~/repo [#12345678]"),
+            ("Ubuntu", ""),
+            ("Ubuntu", "\u280b"),
+        ):
+            events.clear()
+            persistent_writes.clear()
+            fg_sequence[:] = [(500, "WindowsTerminal.exe", switched_t)]
+            out = plat.deliver_text(
+                "blocked text",
+                seq_id=2,
+                target_hwnd=500,
+                origin_window=ForegroundWindow(500, "WindowsTerminal.exe", orig_t),
+                fallback_clipboard_text="prev\n\nblocked text",
+            )
+            self.assertFalse(out.pasted, msg=(orig_t, switched_t))
+            self.assertTrue(out.clipboard)
+            self.assertEqual(out.reason, "focus_changed")
+            self.assertEqual(events, ["winMatch1_blocked"])
+            self.assertEqual(persistent_writes, ["prev\n\nblocked text"])
+
+        # Case C: Same hwnd tab switch AFTER transient write and BEFORE SendPasteChord -> caught at $winMatch2
+        events.clear()
+        persistent_writes.clear()
+        fg_sequence[:] = [
+            (500, "WindowsTerminal.exe", "\u2819 agent-voice-input"),
+            (500, "WindowsTerminal.exe", "xhx@PC: ~/repos/other"),
+        ]
+        out_r2 = plat.deliver_text(
+            "race text",
+            seq_id=3,
+            target_hwnd=500,
+            origin_window=ForegroundWindow(500, "WindowsTerminal.exe", "\u280b agent-voice-input"),
+            fallback_clipboard_text="prev\n\nrace text",
+        )
+        self.assertFalse(out_r2.pasted)
+        self.assertTrue(out_r2.clipboard)
+        self.assertEqual(out_r2.reason, "focus_changed")
+        self.assertEqual(events, ["transient_written", "winMatch2_blocked"])
+        self.assertEqual(persistent_writes, ["prev\n\nrace text"])
+
     def test_powershell_prompt_preserves_status_and_non_windows_rejects_powershell_cli(self) -> None:
         prompt_text = (REPO_ROOT / "integrations" / "powershell" / "voice-prompt.ps1").read_text(encoding="ascii")
         self.assertIn("$__aviPrevOk = $?", prompt_text)
@@ -3094,17 +3420,28 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
             "[2/3] \u25cf claude \u00b7 repo [#cafe1234]",
             "PS ~/work",
             r"PS \\server\share",
+            "\u280b agent-voice-input",
+            "\u2819 agent-voice-input",
+            "\u25d0   build   task  ",
+            "\u2733 Claude Code",
+            "\u00b7 Claude Code",
+            "[1/2] Administrator: \u280b repo",
+            "1:2* \u7ba1\u7406\u5458: \u25cf repo",
+            "  \u280b \u25d1 \u2734  ",
+            "Ubuntu",
+            "Windows PowerShell",
         ]
         with tempfile.TemporaryDirectory(prefix="avi-win-titlediff-") as td:
             harness = Path(td) / "title_diff.ps1"
             harness.write_text(
-                fn_src
+                "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+                + fn_src
                 + "\n$raw = [Console]::In.ReadToEnd()\n"
                 + "$items = ConvertFrom-Json $raw\n"
                 + "$out = @()\n"
                 + "foreach ($it in $items) {\n"
                 + "    $s = [string]$it\n"
-                + "    $out += [ordered]@{ shell = (Get-NormalizedWindowsShellTitle $s); tok = (Get-TitleSessionToken $s) }\n"
+                + "    $out += [ordered]@{ shell = (Get-NormalizedWindowsShellTitle $s); tok = (Get-TitleSessionToken $s); norm_title = (Get-NormalizedTerminalTitle $s) }\n"
                 + "}\n"
                 + "ConvertTo-Json -InputObject $out -Compress\n",
                 encoding="ascii",
@@ -3121,10 +3458,13 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
             self.assertEqual(cp.returncode, 0, f"stderr={cp.stderr!r}")
             ps_rows = json.loads(cp.stdout.strip())
             self.assertEqual(len(ps_rows), len(titles))
+            from agent_voice_input.platform_common import normalize_terminal_title_for_drift
+
             for title, row in zip(titles, ps_rows):
                 py_shell = normalize_explicit_windows_shell_title(title)
                 hint = parse_window_title_hint(title)
                 py_tok = hint.session_token if hint is not None else ""
+                py_norm = normalize_terminal_title_for_drift(title)
                 self.assertEqual(
                     row["shell"],
                     py_shell,
@@ -3134,6 +3474,11 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
                     row["tok"],
                     py_tok,
                     f"Get-TitleSessionToken diverged for {title!r}: ps={row['tok']!r} py={py_tok!r}",
+                )
+                self.assertEqual(
+                    row["norm_title"],
+                    py_norm,
+                    f"Get-NormalizedTerminalTitle diverged for {title!r}: ps={row['norm_title']!r} py={py_norm!r}",
                 )
 
 

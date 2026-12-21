@@ -336,6 +336,20 @@ function Get-TitleSessionToken([string]$title) {
     if ($m3.Count -gt 0) { return $m3[$m3.Count - 1].Groups[1].Value.ToLowerInvariant() }
     return ""
 }
+function Get-NormalizedTerminalTitle([string]$title) {
+    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
+    $body = $title.Trim()
+    while ($body.Length -gt 0) {
+        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
+        if ($next -eq $body) { break }
+        $body = $next
+    }
+    if ([string]::IsNullOrWhiteSpace($body)) { return "" }
+    $body = [regex]::Replace($body, '^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+', '')
+    $body = [regex]::Replace($body, '[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*', '')
+    return [regex]::Replace($body, '\s+', ' ').Trim()
+}
 
 try {
     [VoiceWinShim]::EnableDpiAwareness()
@@ -372,6 +386,23 @@ if ($Mode -eq "self-check") {
         if ((Get-NormalizedWindowsShellTitle "PS C:\repoA") -ne "ps c:/repoa") { throw "Get-NormalizedWindowsShellTitle PS drive failed" }
         if ((Get-NormalizedWindowsShellTitle "pwsh | C:/repoB") -eq (Get-NormalizedWindowsShellTitle "pwsh | C:/repoA")) { throw "Get-NormalizedWindowsShellTitle distinct dirs collided" }
         if ((Get-NormalizedWindowsShellTitle "claude [claude:#DEADBEEF]") -ne "") { throw "Get-NormalizedWindowsShellTitle cli title false positive" }
+        $ntBraille1 = ([char]0x280B) + " repo"
+        $ntBraille2 = ([char]0x2819) + " repo"
+        if ((Get-NormalizedTerminalTitle $ntBraille1) -cne "repo") { throw "Get-NormalizedTerminalTitle braille spinner failed" }
+        if ((Get-NormalizedTerminalTitle $ntBraille1) -cne (Get-NormalizedTerminalTitle $ntBraille2)) { throw "Get-NormalizedTerminalTitle braille spinner stability failed" }
+        $ntSemi = ([char]0x25D0) + "   build   task  "
+        if ((Get-NormalizedTerminalTitle $ntSemi) -cne "build task") { throw "Get-NormalizedTerminalTitle semicircle spinner failed" }
+        $ntStar = ([char]0x2733) + " Claude Code"
+        $ntMiddot = ([char]0x00B7) + " Claude Code"
+        if ((Get-NormalizedTerminalTitle $ntStar) -cne "Claude Code") { throw "Get-NormalizedTerminalTitle star spinner failed" }
+        if ((Get-NormalizedTerminalTitle $ntMiddot) -cne "Claude Code") { throw "Get-NormalizedTerminalTitle middot prefix failed" }
+        $ntAdmin = "[1/2] Administrator: " + ([char]0x280B) + " repo"
+        $ntZhAdmin = "1:2* " + ([char]0x7BA1) + ([char]0x7406) + ([char]0x5458) + ": " + ([char]0x25CF) + " repo"
+        if ((Get-NormalizedTerminalTitle $ntAdmin) -cne "repo") { throw "Get-NormalizedTerminalTitle admin prefix failed" }
+        if ((Get-NormalizedTerminalTitle $ntZhAdmin) -cne "repo") { throw "Get-NormalizedTerminalTitle zh admin prefix failed" }
+        $ntOnlySpin = "  " + ([char]0x280B) + " " + ([char]0x25D1) + " " + ([char]0x2734) + "  "
+        if ((Get-NormalizedTerminalTitle $ntOnlySpin) -cne "") { throw "Get-NormalizedTerminalTitle spinner-only failed" }
+        if ((Get-NormalizedTerminalTitle "   ") -cne "") { throw "Get-NormalizedTerminalTitle whitespace-only failed" }
         $protoSample = (@{ type = "reply"; reply = "ping"; seq_id = 1; ok = $true } | ConvertTo-Json -Compress) | ConvertFrom-Json
         if ((-not $protoSample.ok) -or ($protoSample.reply -ne "ping") -or ([int]$protoSample.seq_id -ne 1)) {
             throw "JSON roundtrip check failed"
@@ -514,6 +545,7 @@ try {
                         $expectProc = if ($null -ne $cmdObj.expect_process) { ([string]$cmdObj.expect_process -replace '\.exe$','').Trim().ToLowerInvariant() } else { "" }
                         $expectTok = if ($null -ne $cmdObj.expect_session_token) { ([string]$cmdObj.expect_session_token).Trim().ToLowerInvariant() } else { "" }
                         $expectShell = if ($null -ne $cmdObj.expect_shell_title) { ([string]$cmdObj.expect_shell_title).Trim().ToLowerInvariant() } else { "" }
+                        $expectTitle = if ($null -ne $cmdObj.expect_title) { ([string]$cmdObj.expect_title).Trim() } else { "" }
                         $pasteChord = if ($null -ne $cmdObj.paste_chord -and ([string]$cmdObj.paste_chord).Length -gt 0) { [string]$cmdObj.paste_chord } else { "ctrl_v" }
                         $thwnd = if ($null -ne $cmdObj.target_hwnd) { [long]$cmdObj.target_hwnd } else { 0L }
                         $h = 0L; $p = ""; $t = ""; [VoiceWinShim]::QueryForeground([ref]$h, [ref]$p, [ref]$t)
@@ -522,7 +554,9 @@ try {
                         $tokConflict = ($expectTok -ne "") -and ($curTok -ne $expectTok)
                         $curShell = if ($expectShell -ne "") { Get-NormalizedWindowsShellTitle $t } else { "" }
                         $shellConflict = ($expectShell -ne "") -and ($curShell -ne $expectShell)
-                        $winMatch = (($thwnd -le 0) -or ($h -eq $thwnd)) -and (($expectProc -eq "") -or ($pNorm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $pNorm)) -and (-not $tokConflict) -and (-not $shellConflict)
+                        $curTitle = if ($expectTitle -ne "") { Get-NormalizedTerminalTitle $t } else { "" }
+                        $titleConflict = ($expectTitle -ne "") -and ($curTitle -cne $expectTitle)
+                        $winMatch = (($thwnd -le 0) -or ($h -eq $thwnd)) -and (($expectProc -eq "") -or ($pNorm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $pNorm)) -and (-not $tokConflict) -and (-not $shellConflict) -and (-not $titleConflict)
                         if ($winMatch -and (-not $forceClipOnly)) {
                             if ([VoiceWinShim]::IsAnyPasteBlockingKeyDown()) {
                                 $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs
@@ -539,7 +573,9 @@ try {
                                     $tokConflict2 = ($expectTok -ne "") -and ($curTok2 -ne $expectTok)
                                     $curShell2 = if ($expectShell -ne "") { Get-NormalizedWindowsShellTitle $t2 } else { "" }
                                     $shellConflict2 = ($expectShell -ne "") -and ($curShell2 -ne $expectShell)
-                                    $winMatch2 = (($thwnd -le 0) -or ($h2 -eq $thwnd)) -and (($expectProc -eq "") -or ($p2Norm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $p2Norm)) -and (-not $tokConflict2) -and (-not $shellConflict2)
+                                    $curTitle2 = if ($expectTitle -ne "") { Get-NormalizedTerminalTitle $t2 } else { "" }
+                                    $titleConflict2 = ($expectTitle -ne "") -and ($curTitle2 -cne $expectTitle)
+                                    $winMatch2 = (($thwnd -le 0) -or ($h2 -eq $thwnd)) -and (($expectProc -eq "") -or ($p2Norm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $p2Norm)) -and (-not $tokConflict2) -and (-not $shellConflict2) -and (-not $titleConflict2)
                                     if (-not $winMatch2) {
                                         $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
                                         $clipOk = [bool]$clipRes.ok
