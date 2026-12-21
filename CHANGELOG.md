@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.8] - 2026-12-21
+
+### Added
+- **Opt-in turn-scoped `[refiner] fast = false` mode, zero-RPC Pro startup tip, and 43-module Windows CI matrix**:
+  - Added a default-off `[refiner] fast = false` per-turn pass-through switch sending `serviceTierForTurn = "priority"` on `codex-cli` turns and `service_tier = "priority"` on official OpenAI `/v1/responses` endpoints. When left `false`, the field is omitted completely to inherit existing user Codex settings without ever modifying `~/.codex/config.toml`, and `selftest_wav` / `probe_ping` never inherit Fast mode.
+  - Reused the `codex-cli` handshake `plan_type` with zero extra RPCs to display a concise startup tip for `prolite` / `pro` / `promax` plans, and added `tests.test_refiner_fast_optin` to `scripts/run_windows_ci_tests.py` (expanding the native Windows CI matrix to 43 modules).
+
+### Changed
+- **Enabled bounded persistent `[refiner.general_history]` by default**: Turned on `[refiner.general_history]` with `persist = "always"` by default to retain up to 40,000 characters of general-mode dictation context under `<app_dir>/general/history.json` (`0700`/`0600` permissions, full-entry pre-write secret blocking via `redact_secrets`, and default `<app_dir>/.gitignore`), while allowing `enabled = false` to disable or `persist = "off"` for memory-only storage; updated bilingual `README` / guides, `SECURITY.md`, and architecture docs accordingly.
+
 ## [0.27.7] - 2026-12-21
 
 ### Added
@@ -601,7 +611,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.7...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.8...HEAD
+[0.27.8]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.7...v0.27.8
 [0.27.7]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.6...v0.27.7
 [0.27.6]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.5...v0.27.6
 [0.27.5]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.4...v0.27.5
