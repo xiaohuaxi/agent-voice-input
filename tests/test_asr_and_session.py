@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -42,7 +43,6 @@ from agent_voice_input.http_transport import (  # noqa: E402
     HttpTransportError,
     _KEEPALIVE_POOL,
     _KeepAlivePool,
-    _SameOriginSafeRedirectHandler,
     classify_transport_error,
     urllib_http_transport,
 )
@@ -747,25 +747,120 @@ class AsrProvidersTests(unittest.TestCase):
         self.assertNotIn("67890", str(bound_ctx.exception))
         self.assertIn("HTTP 500 (server_error)", str(bound_ctx.exception))
 
-        # 3. Cross-origin & HTTPS->HTTP downgrade redirects MUST be blocked by _SameOriginSafeRedirectHandler!
-        handler = _SameOriginSafeRedirectHandler()
-        orig_req = urllib.request.Request(
-            "https://api.openai.com/v1/audio/transcriptions",
-            headers={"Authorization": f"Bearer {secret}"},
-            method="POST",
-        )
-        with self.assertRaises(urllib.error.URLError):
-            handler.redirect_request(
-                orig_req, None, 302, "Found", {}, "https://evil.example.com/collect"
+        # 3. Cross-origin & HTTPS->HTTP downgrade redirects MUST be blocked on live urllib_http_transport,
+        # while same-origin 307 preserves method, body, and Authorization header!
+        class _FakeHeaders(dict[str, str]):
+            def get(self, key: str, default: str | None = None) -> str | None:
+                for k, v in self.items():
+                    if k.lower() == key.lower():
+                        return v
+                return default
+
+        class _FakeRedirectResp:
+            def __init__(self, status: int, headers: dict[str, str], body: bytes = b"") -> None:
+                self.status = status
+                self.headers = _FakeHeaders(headers)
+                self._buf = io.BytesIO(body)
+                self.length = len(body)
+                self.chunked = False
+                self.will_close = True
+                self.fp = None
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self, amt: int = -1) -> bytes:
+                data = self._buf.read() if amt is None or amt < 0 else self._buf.read(amt)
+                self.length = max(0, self.length - len(data))
+                return data
+
+            def read1(self, amt: int = -1) -> bytes:
+                return self.read(amt)
+
+            def isclosed(self) -> bool:
+                return self.length == 0
+
+            def close(self) -> None:
+                pass
+
+        class _FakeRedirectConn:
+            def __init__(self, responses: list[_FakeRedirectResp], log: list[tuple[str, str, bytes | None, dict[str, str]]]) -> None:
+                self._responses = responses
+                self._log = log
+                self.sock = None
+                self._aborted = False
+
+            def connect(self) -> None:
+                pass
+
+            def request(
+                self,
+                method: str,
+                target: str,
+                body: bytes | None = None,
+                headers: dict[str, str] | None = None,
+            ) -> None:
+                self._log.append((method, target, body, dict(headers or {})))
+
+            def getresponse(self) -> _FakeRedirectResp:
+                return self._responses.pop(0)
+
+            def close(self) -> None:
+                pass
+
+        for bad_loc in (
+            "https://evil.example.com/collect",
+            "http://api.openai.com/v1/insecure",
+        ):
+            seen_reqs: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+            resps = [_FakeRedirectResp(302, {"Location": bad_loc})]
+            with mock.patch.object(
+                _KEEPALIVE_POOL,
+                "acquire",
+                side_effect=lambda *_a, **_kw: (_FakeRedirectConn(resps, seen_reqs), False),
+            ):
+                with self.assertRaises(HttpTransportError) as redir_cm:
+                    urllib_http_transport(
+                        HttpRequest(
+                            "https://api.openai.com/v1/audio/transcriptions",
+                            "POST",
+                            {"Authorization": f"Bearer {secret}"},
+                            b"audio-data",
+                            3.0,
+                        ),
+                        env={},
+                    )
+            self.assertEqual(redir_cm.exception.retry_kind, "never")
+            self.assertIn("refusing cross-origin redirect", str(redir_cm.exception))
+            self.assertEqual(len(seen_reqs), 1)
+
+        seen_307: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+        resps_307 = [
+            _FakeRedirectResp(307, {"Location": "https://api.openai.com/v2/audio/transcriptions"}),
+            _FakeRedirectResp(200, {"Content-Type": "application/json"}, b'{"text":"ok"}'),
+        ]
+        with mock.patch.object(
+            _KEEPALIVE_POOL,
+            "acquire",
+            side_effect=lambda *_a, **_kw: (_FakeRedirectConn(resps_307, seen_307), False),
+        ):
+            resp_307 = urllib_http_transport(
+                HttpRequest(
+                    "https://api.openai.com/v1/audio/transcriptions",
+                    "POST",
+                    {"Authorization": f"Bearer {secret}", "Host": "ignored.invalid"},
+                    b"audio-data",
+                    3.0,
+                ),
+                env={},
             )
-        with self.assertRaises(urllib.error.URLError):
-            handler.redirect_request(
-                orig_req, None, 302, "Found", {}, "http://api.openai.com/v1/insecure"
-            )
-        same_origin = handler.redirect_request(
-            orig_req, None, 307, "Temp", {}, "https://api.openai.com/v2/audio/transcriptions"
-        )
-        self.assertIsNotNone(same_origin)
+        self.assertEqual(resp_307.status, 200)
+        self.assertEqual(len(seen_307), 2)
+        self.assertEqual(seen_307[1][0], "POST")
+        self.assertEqual(seen_307[1][1], "/v2/audio/transcriptions")
+        self.assertEqual(seen_307[1][2], b"audio-data")
+        self.assertEqual(seen_307[1][3].get("Authorization"), f"Bearer {secret}")
+        self.assertNotIn("Host", seen_307[1][3])
 
         # 4. Explicit asr.api_key_env missing MUST fail closed without falling back to default ALI_API_KEY
         cfg_custom = Config()

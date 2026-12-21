@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -25,6 +26,7 @@ from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa:
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
     _IsolatedSessionTrackerView,
     _Stage1State,
+    _execute_stage2_refine,
     run_pipeline_once,
     run_probe_route_request,
 )
@@ -569,6 +571,138 @@ class TestPhase3AOperationCancelledUnwinding(unittest.TestCase):
             finally:
                 tr.close()
             self.assertEqual(probe_resp, {"ok": False, "error": "daemon stopping"})
+
+    def test_deliver_fn_cancel_during_same_window_verifier_aborts_before_commit(self) -> None:
+        voiced = _make_voiced_wav()
+        win = ForegroundWindow(hwnd=42, process="Codex", title="Thread A")
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3a-vfy-cancel-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            env = {"HOME": td, "AGENT_VOICE_INPUT_HOME": td}
+
+            # 1. Cancel arriving while same_window_verifier runs must win before try_commit() / deliver_fn
+            tok = CancelToken()
+            verifier_entered = threading.Event()
+            cancel_done = threading.Event()
+            cancel_ret: list[bool] = []
+            delivered: list[str] = []
+            verifier_calls = 0
+
+            def _canceller() -> None:
+                self.assertTrue(verifier_entered.wait(timeout=3.0))
+                cancel_ret.append(tok.cancel("cancelled"))
+                cancel_done.set()
+
+            def _blocking_verifier(_cur_win: ForegroundWindow) -> bool:
+                nonlocal verifier_calls
+                verifier_calls += 1
+                verifier_entered.set()
+                self.assertTrue(cancel_done.wait(timeout=3.0))
+                return True
+
+            class _FgPlatform:
+                def get_foreground_window(self) -> ForegroundWindow:
+                    return win
+
+            canceller_thread = threading.Thread(target=_canceller, daemon=True)
+            canceller_thread.start()
+            try:
+                with mock.patch(
+                    "agent_voice_input.daemon_pipeline._make_desktop_same_window_verifier",
+                    return_value=_blocking_verifier,
+                ):
+                    res = run_pipeline_once(
+                        voiced,
+                        cfg=Config(refiner=RefinerConfig(provider="off")),
+                        asr_provider=_StaticAsr("验证期间取消绝不能落字"),
+                        platform=_FgPlatform(),
+                        origin_window=win,
+                        audio_source="avfoundation",
+                        cancel_token=tok,
+                        deliver_fn=lambda txt, _w: (
+                            delivered.append(txt),
+                            PasteOutcome(True, True, "ok", "Codex", False),
+                        )[1],
+                        runtime_dir=rt,
+                        env=env,
+                        mode="general",
+                    )
+            finally:
+                cancel_done.set()
+                canceller_thread.join(timeout=3.0)
+
+            self.assertEqual(verifier_calls, 1)
+            self.assertEqual(cancel_ret, [True])
+            self.assertFalse(tok.is_committed())
+            self.assertEqual(delivered, [])
+            self.assertFalse(res.ok)
+            self.assertEqual(res.skipped_reason, "cancelled")
+            self.assertTrue(res.saved_audio)
+            self.assertEqual(len(list_failed_audios(rt)), 1)
+
+            # 2. Pre-cancelled token entering deliver_fn branch skips verifier factory and deliver_fn altogether
+            tok_pre = CancelToken()
+            asr_pre = _StaticAsr("预取消草稿")
+            refiner_pre = _SpyRefiner(text="预取消精修文本")
+            stage2_returns: list[str] = []
+            pre_verifier_calls = 0
+            pre_delivered: list[str] = []
+
+            def _should_not_verify(_cur_win: ForegroundWindow) -> bool:
+                nonlocal pre_verifier_calls
+                pre_verifier_calls += 1
+                return True
+
+            def _stage2_then_cancel(*args, **kwargs) -> RefinerResult:
+                ref_res = _execute_stage2_refine(*args, **kwargs)
+                stage2_returns.append(ref_res.text)
+                tok_pre.cancel("cancelled")
+                return ref_res
+
+            with (
+                mock.patch(
+                    "agent_voice_input.daemon_pipeline._execute_stage2_refine",
+                    side_effect=_stage2_then_cancel,
+                ),
+                mock.patch(
+                    "agent_voice_input.daemon_pipeline._make_desktop_same_window_verifier",
+                    return_value=_should_not_verify,
+                ) as mock_make_verifier,
+            ):
+                res_pre = run_pipeline_once(
+                    voiced,
+                    cfg=Config(refiner=RefinerConfig(provider="openai")),
+                    asr_provider=asr_pre,
+                    refiner=refiner_pre,
+                    platform=_FgPlatform(),
+                    origin_window=win,
+                    audio_source="avfoundation",
+                    cancel_token=tok_pre,
+                    deliver_fn=lambda txt, _w: (
+                        pre_delivered.append(txt),
+                        PasteOutcome(True, True, "ok", "Codex", False),
+                    )[1],
+                    runtime_dir=rt,
+                    env=env,
+                    mode="general",
+                )
+            self.assertEqual(asr_pre.calls, 1)
+            self.assertEqual(len(refiner_pre.seen_kwargs), 1)
+            self.assertEqual(stage2_returns, ["预取消精修文本"])
+            self.assertIsNotNone(res_pre.asr)
+            assert res_pre.asr is not None
+            self.assertEqual(res_pre.asr.text, "预取消草稿")
+            self.assertIsNotNone(res_pre.refined)
+            assert res_pre.refined is not None
+            self.assertEqual(res_pre.refined.text, "预取消精修文本")
+            self.assertEqual(res_pre.error, "")
+            mock_make_verifier.assert_not_called()
+            self.assertEqual(pre_verifier_calls, 0)
+            self.assertEqual(pre_delivered, [])
+            self.assertFalse(tok_pre.is_committed())
+            self.assertFalse(res_pre.ok)
+            self.assertEqual(res_pre.skipped_reason, "cancelled")
 
 
 if __name__ == "__main__":

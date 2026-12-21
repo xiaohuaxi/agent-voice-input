@@ -3070,8 +3070,8 @@ def run_pipeline_once(
                     raise OperationCancelled(cancel_token.reason or "cancelled")
                 paste_out = None
             elif deliver_fn is not None:
-                if cancel_token is not None and not cancel_token.try_commit():
-                    raise OperationCancelled(cancel_token.reason or "cancelled")
+                if cancel_check is not None and cancel_check():
+                    raise OperationCancelled(_cancel_reason() or "cancelled")
                 verifier = _make_desktop_same_window_verifier(
                     st, tracker=eff_tracker, env=eff_env
                 )
@@ -3082,6 +3082,10 @@ def run_pipeline_once(
                     if (verifier is not None and platform is not None)
                     else st.win
                 )
+                if (cancel_check is not None and cancel_check()) or (
+                    cancel_token is not None and not cancel_token.try_commit()
+                ):
+                    raise OperationCancelled(_cancel_reason() or "cancelled")
                 t_deliv0 = time.monotonic()
                 in_delivery = True
                 paste_out = deliver_fn(cand_text, deliver_win)

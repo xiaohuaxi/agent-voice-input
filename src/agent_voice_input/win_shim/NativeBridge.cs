@@ -218,7 +218,7 @@ public static partial class VoiceWinShim {
         if (h == IntPtr.Zero) return;
         StringBuilder sb = new StringBuilder(1024); GetWindowText(h, sb, sb.Capacity); title = sb.ToString();
         int pid; GetWindowThreadProcessId(h, out pid);
-        if (pid > 0) { try { procName = Process.GetProcessById(pid).ProcessName ?? ""; } catch { procName = ""; } }
+        if (pid > 0) { try { using (Process p = Process.GetProcessById(pid)) { procName = p.ProcessName ?? ""; } } catch { procName = ""; } }
     }
 
     private static void EnqueueTrigger(string kind, uint vk, uint scan, bool ext, bool isDown, bool tainted, int holdMs = 0) {

@@ -82,8 +82,10 @@ from agent_voice_input.config import (  # noqa: E402
 )
 from agent_voice_input.config_toml import TomlParseError, _parse_simple_toml  # noqa: E402
 from agent_voice_input.http_transport import (  # noqa: E402
+    HttpRequest,
     HttpTransportError,
-    _SameOriginSafeRedirectHandler,
+    _KEEPALIVE_POOL,
+    urllib_http_transport,
 )
 from agent_voice_input.refiner_responses import (  # noqa: E402
     OpenAIResponsesRefiner,
@@ -1270,8 +1272,10 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
         finally:
             ref.close()
 
-    def test_same_origin_safe_redirect_handler_over_real_loopback_http(self) -> None:
+    def test_keepalive_transport_safe_redirects_over_real_loopback_http(self) -> None:
         class _RedirectApp(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 del format, args
 
@@ -1281,13 +1285,16 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/r302":
+                    payload = b"redirecting"
                     self.send_response(302)
                     self.send_header("Location", f"{self._base()}/ok")
+                    self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
-                    self.wfile.write(b"redirecting")
+                    self.wfile.write(payload)
                 elif self.path == "/r_root_no_slash":
                     self.send_response(301)
                     self.send_header("URI", self._base())
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                 elif self.path == "/ok" or self.path == "/":
                     body = f"GET:{self.path}".encode("utf-8")
@@ -1298,17 +1305,21 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
                 elif self.path == "/cross_port":
                     self.send_response(302)
                     self.send_header("Location", "http://127.0.0.1:1/steal")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                 elif self.path == "/bad_scheme":
                     self.send_response(302)
                     self.send_header("Location", "ftp://127.0.0.1/file")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                 elif self.path == "/loop":
                     self.send_response(302)
                     self.send_header("Location", f"{self._base()}/loop")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                 else:
                     self.send_response(404)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
 
             def do_POST(self) -> None:  # noqa: N802
@@ -1317,6 +1328,7 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
                 if self.path == "/r307":
                     self.send_response(307)
                     self.send_header("Location", "/echo post")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                 elif self.path == "/echo%20post":
                     resp = b"POST:" + payload + b":" + self.headers.get("X-Custom", "").encode("utf-8")
@@ -1326,67 +1338,165 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
                     self.wfile.write(resp)
                 else:
                     self.send_response(404)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
 
+        _KEEPALIVE_POOL.close_all()
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectApp)
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             host, port = srv.server_address[:2]
             base = f"http://{host}:{port}"
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                _SameOriginSafeRedirectHandler(),
-            )
+            no_proxy_env = {"NO_PROXY": "*"}
 
             # 1. Same-origin 302 and 301 (URI header + empty path normalization)
-            req_get = urllib.request.Request(f"{base}/r302")
-            setattr(req_get, "_voice_deadline", time.monotonic() + 5.0)
-            setattr(req_get, "_voice_req_timeout", 2.0)
-            with opener.open(req_get, timeout=2.0) as resp:
-                self.assertEqual(resp.read(), b"GET:/ok")
+            resp_get = urllib_http_transport(
+                HttpRequest(
+                    f"{base}/r302",
+                    "GET",
+                    {},
+                    b"",
+                    2.0,
+                    deadline=time.monotonic() + 5.0,
+                ),
+                env=no_proxy_env,
+            )
+            self.assertEqual(resp_get.body, b"GET:/ok")
 
-            with opener.open(f"{base}/r_root_no_slash", timeout=2.0) as resp_root:
-                self.assertEqual(resp_root.read(), b"GET:/")
+            resp_root = urllib_http_transport(
+                HttpRequest(f"{base}/r_root_no_slash", "GET", {}, b"", 2.0),
+                env=no_proxy_env,
+            )
+            self.assertEqual(resp_root.body, b"GET:/")
 
             # 2. Same-origin 307 POST preserves method, body, custom headers, and %20 URL escaping
-            req_post = urllib.request.Request(
-                f"{base}/r307",
-                data=b"audio-bytes",
-                headers={"X-Custom": "kept"},
-                method="POST",
+            resp_post = urllib_http_transport(
+                HttpRequest(
+                    f"{base}/r307",
+                    "POST",
+                    {"X-Custom": "kept"},
+                    b"audio-bytes",
+                    2.0,
+                    deadline=time.monotonic() + 5.0,
+                    connect_timeout_sec=2.0,
+                ),
+                env=no_proxy_env,
             )
-            setattr(req_post, "_voice_deadline", time.monotonic() + 5.0)
-            setattr(req_post, "_voice_connect_timeout", 2.0)
-            with opener.open(req_post, timeout=2.0) as resp_post:
-                self.assertEqual(resp_post.read(), b"POST:audio-bytes:kept")
+            self.assertEqual(resp_post.body, b"POST:audio-bytes:kept")
 
-            # 3. Cross-origin port, disallowed scheme, infinite redirect loop, and expired deadline
-            with self.assertRaisesRegex(urllib.error.URLError, "refusing cross-origin redirect"):
-                opener.open(f"{base}/cross_port", timeout=2.0)
-
-            with self.assertRaisesRegex(urllib.error.URLError, "not allowed"):
-                opener.open(f"{base}/bad_scheme", timeout=2.0)
-
-            with self.assertRaises(urllib.error.URLError):
-                opener.open(f"{base}/loop", timeout=2.0)
-
-            req_exp = urllib.request.Request(f"{base}/r302")
-            setattr(req_exp, "_voice_deadline", time.monotonic() - 0.1)
-            with self.assertRaises(TimeoutError):
-                opener.open(req_exp, timeout=1.0)
-
-            # 4. Non-loopback plain HTTP redirect rejection
-            handler = _SameOriginSafeRedirectHandler()
-            ext_req = urllib.request.Request("http://api.example.com/v1/asr")
-            with self.assertRaisesRegex(urllib.error.URLError, "refusing non-HTTPS redirect"):
-                handler.redirect_request(
-                    ext_req, io.BytesIO(b""), 302, "Found", {}, "http://api.example.com/v1/asr2"
+            # 3. Cross-origin port, disallowed scheme, and infinite redirect loop fail closed
+            with self.assertRaisesRegex(HttpTransportError, "refusing cross-origin redirect") as cm_cross:
+                urllib_http_transport(
+                    HttpRequest(f"{base}/cross_port", "GET", {}, b"", 2.0), env=no_proxy_env
                 )
+            self.assertEqual(cm_cross.exception.retry_kind, "never")
+
+            with self.assertRaisesRegex(HttpTransportError, "not allowed") as cm_scheme:
+                urllib_http_transport(
+                    HttpRequest(f"{base}/bad_scheme", "GET", {}, b"", 2.0), env=no_proxy_env
+                )
+            self.assertEqual(cm_scheme.exception.retry_kind, "never")
+
+            with self.assertRaisesRegex(HttpTransportError, "redirect limit") as cm_loop:
+                urllib_http_transport(
+                    HttpRequest(f"{base}/loop", "GET", {}, b"", 2.0), env=no_proxy_env
+                )
+            self.assertEqual(cm_loop.exception.retry_kind, "never")
+
+            # 4. Redirect total deadline exceeded (deterministic clock advance after 302 read, zero sleep)
+            clock_now = [100.0]
+
+            class _Expiring302Resp:
+                status = 302
+                headers = {"Location": "/ok"}
+                length = 0
+                chunked = False
+                will_close = True
+                fp = None
+
+                def getcode(self) -> int:
+                    return self.status
+
+                def read1(self, _amt: int = -1) -> bytes:
+                    clock_now[0] = 200.0
+                    return b""
+
+                def read(self, _amt: int = -1) -> bytes:
+                    return self.read1(_amt)
+
+                def isclosed(self) -> bool:
+                    return True
+
+                def close(self) -> None:
+                    pass
+
+            class _Expiring302Conn:
+                sock = None
+                _aborted = False
+
+                def connect(self) -> None:
+                    pass
+
+                def request(self, *_a: object, **_kw: object) -> None:
+                    pass
+
+                def getresponse(self) -> _Expiring302Resp:
+                    return _Expiring302Resp()
+
+                def close(self) -> None:
+                    pass
+
+            with (
+                mock.patch("agent_voice_input.http_transport.time.monotonic", side_effect=lambda: clock_now[0]),
+                mock.patch.object(_KEEPALIVE_POOL, "acquire", return_value=(_Expiring302Conn(), False)),
+            ):
+                with self.assertRaisesRegex(
+                    HttpTransportError, "HTTP redirect exceeded total request deadline"
+                ) as cm_exp:
+                    urllib_http_transport(
+                        HttpRequest(
+                            f"{base}/r302",
+                            "GET",
+                            {},
+                            b"",
+                            2.0,
+                            deadline=105.0,
+                        ),
+                        env=no_proxy_env,
+                    )
+            self.assertEqual(cm_exp.exception.retry_kind, "transient")
+
+            # 5. Non-loopback plain HTTP request and HTTPS->HTTP downgrade redirect are refused
+            with self.assertRaisesRegex(HttpTransportError, "refusing non-HTTPS") as cm_plain:
+                urllib_http_transport(
+                    HttpRequest("http://api.example.com/v1/asr", "GET", {}, b"", 2.0),
+                    env=no_proxy_env,
+                )
+            self.assertEqual(cm_plain.exception.retry_kind, "never")
+
+            class _Downgrade302Resp(_Expiring302Resp):
+                headers = {"Location": "http://api.example.com/v1/asr2"}
+
+                def read1(self, _amt: int = -1) -> bytes:
+                    return b""
+
+            class _Downgrade302Conn(_Expiring302Conn):
+                def getresponse(self) -> _Downgrade302Resp:
+                    return _Downgrade302Resp()
+
+            with mock.patch.object(_KEEPALIVE_POOL, "acquire", return_value=(_Downgrade302Conn(), False)):
+                with self.assertRaisesRegex(HttpTransportError, "refusing cross-origin redirect") as cm_down:
+                    urllib_http_transport(
+                        HttpRequest("https://api.example.com/v1/asr", "GET", {}, b"", 2.0),
+                        env=no_proxy_env,
+                    )
+            self.assertEqual(cm_down.exception.retry_kind, "never")
         finally:
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+            _KEEPALIVE_POOL.close_all()
 
     def test_dashscope_regional_url_and_ssh_argv_target_extraction(self) -> None:
         ds_cases = [

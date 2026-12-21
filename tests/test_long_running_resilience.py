@@ -42,7 +42,6 @@ from agent_voice_input.http_transport import (  # noqa: E402
     _BoundedDnsResolver,
     _KEEPALIVE_POOL,
     _KeepAlivePool,
-    _SameOriginSafeRedirectHandler,
     _SplitTimeoutHTTPConnection,
     _SplitTimeoutHTTPSConnection,
     _is_idle_socket_stale,
@@ -3115,12 +3114,12 @@ class TransportExceptionSanitizationTests(unittest.TestCase):
                 b"HTTP/9.9 200 OK\r\nContent-Length: 0\r\n\r\n",
                 b"",
                 (
-                    b"HTTP/1.1 302 Found\r\n"
+                    b"HTTP/1.1 302 UpstreamReasonSecret\r\n"
                     b"Location: file:///secret/path/private.txt\r\n"
                     b"Content-Length: 0\r\n\r\n"
                 ),
                 (
-                    b"HTTP/1.1 302 Found\r\n"
+                    b"HTTP/1.1 302 UpstreamReasonSecret\r\n"
                     b"Location: file://[private-location]/abc\r\n"
                     b"Content-Length: 0\r\n\r\n"
                 ),
@@ -3134,7 +3133,7 @@ class TransportExceptionSanitizationTests(unittest.TestCase):
         srv.settimeout(5.0)
         th = threading.Thread(target=_serve_raw, args=(srv, raw_responses), daemon=True)
         th.start()
-        clean_env: dict[str, str] = {}
+        clean_env: dict[str, str] = {"NO_PROXY": "*"}
         try:
             # 1. Malformed status line -> BadStatusLine sanitized
             with self.assertRaises(HttpTransportError) as cm_bad:
@@ -3187,6 +3186,7 @@ class TransportExceptionSanitizationTests(unittest.TestCase):
                 )
             self.assertEqual(cm_redir.exception.retry_kind, "never")
             self.assertIn("Redirection to scheme 'file' is not allowed", str(cm_redir.exception))
+            self.assertNotIn("UpstreamReasonSecret", str(cm_redir.exception))
             self.assertNotIn("/secret/path", str(cm_redir.exception))
             self.assertNotIn("private.txt", str(cm_redir.exception))
 
@@ -3198,6 +3198,7 @@ class TransportExceptionSanitizationTests(unittest.TestCase):
                 )
             self.assertEqual(cm_redir_bad.exception.retry_kind, "never")
             self.assertIn("is not allowed", str(cm_redir_bad.exception))
+            self.assertNotIn("UpstreamReasonSecret", str(cm_redir_bad.exception))
             self.assertNotIn("private-location", str(cm_redir_bad.exception))
             self.assertNotIn("/abc", str(cm_redir_bad.exception))
         finally:
@@ -3253,35 +3254,6 @@ class TransportExceptionSanitizationTests(unittest.TestCase):
                 )
         self.assertEqual(cm_can.exception.retry_kind, "never")
         self.assertEqual(str(cm_can.exception), "HTTP request cancelled")
-
-        # 7. _SameOriginSafeRedirectHandler also omits raw non-HTTP URL path, upstream msg, and malformed Location
-        handler = _SameOriginSafeRedirectHandler()
-        with self.assertRaises(urllib.error.URLError) as cm_h:
-            handler.http_error_302(
-                urllib.request.Request("https://api.example.com/v1/asr"),
-                io.BytesIO(b""),
-                302,
-                "UpstreamReasonSecret",
-                {"location": "file:///secret/path/private.txt"},
-            )
-        self.assertIn("Redirection to scheme 'file' is not allowed", str(cm_h.exception))
-        self.assertNotIn("UpstreamReasonSecret", str(cm_h.exception))
-        self.assertNotIn("/secret/path", str(cm_h.exception))
-        self.assertEqual(classify_transport_error(cm_h.exception), "never")
-
-        with self.assertRaises(urllib.error.URLError) as cm_h_bad:
-            handler.http_error_302(
-                urllib.request.Request("https://api.example.com/v1/asr"),
-                io.BytesIO(b""),
-                302,
-                "UpstreamReasonSecret",
-                {"location": "file://[private-location]/abc"},
-            )
-        self.assertIn("is not allowed", str(cm_h_bad.exception))
-        self.assertNotIn("UpstreamReasonSecret", str(cm_h_bad.exception))
-        self.assertNotIn("private-location", str(cm_h_bad.exception))
-        self.assertNotIn("/abc", str(cm_h_bad.exception))
-        self.assertEqual(classify_transport_error(cm_h_bad.exception), "never")
 
     def test_refiner_responses_sanitizes_protocol_errors_direct_proxy_and_probe(self) -> None:
         auth_target = _ResponsesAuthTarget(

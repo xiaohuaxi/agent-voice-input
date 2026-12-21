@@ -1490,11 +1490,9 @@ class ChatGptOAuthR1HardeningTests(unittest.TestCase):
         from agent_voice_input.config import is_forbidden_chatgpt_backend_api_url
         from agent_voice_input.http_transport import (
             HttpTransportError,
-            _SameOriginSafeRedirectHandler,
+            _KEEPALIVE_POOL,
             urllib_http_transport,
         )
-        import urllib.error
-        import urllib.request
 
         # 1. IDNA full-width dot, percent-encoding, dot-segments all blocked
         for bad_url in (
@@ -1508,12 +1506,68 @@ class ChatGptOAuthR1HardeningTests(unittest.TestCase):
             with self.assertRaises(HttpTransportError):
                 urllib_http_transport(HttpRequest(url=bad_url, method="GET", headers={}, body=b"", timeout_sec=1.0))
 
-        # 2. Same-origin redirect to /./backend-api/codex is blocked
-        handler = _SameOriginSafeRedirectHandler()
-        orig_req = urllib.request.Request("https://chatgpt.com/public/info")
-        with self.assertRaises(urllib.error.URLError) as redir_ctx:
-            handler.redirect_request(orig_req, None, 302, "Found", {}, "/./backend-api/codex")
+        # 2. Same-origin redirect to /./backend-api/codex is blocked on live urllib_http_transport
+        class _FakeRedirResp:
+            status = 302
+            headers = {"Location": "/./backend-api/codex"}
+            length = 0
+            chunked = False
+            will_close = True
+            fp = None
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self, _amt: int = -1) -> bytes:
+                return b""
+
+            def read1(self, _amt: int = -1) -> bytes:
+                return b""
+
+            def isclosed(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+        acquire_calls = 0
+
+        class _FakeRedirConn:
+            sock = None
+            _aborted = False
+
+            def connect(self) -> None:
+                pass
+
+            def request(self, *_a: object, **_kw: object) -> None:
+                pass
+
+            def getresponse(self) -> _FakeRedirResp:
+                return _FakeRedirResp()
+
+            def close(self) -> None:
+                pass
+
+        def _fake_acquire(*_a: object, **_kw: object) -> tuple[_FakeRedirConn, bool]:
+            nonlocal acquire_calls
+            acquire_calls += 1
+            return _FakeRedirConn(), False
+
+        with mock.patch.object(_KEEPALIVE_POOL, "acquire", side_effect=_fake_acquire):
+            with self.assertRaises(HttpTransportError) as redir_ctx:
+                urllib_http_transport(
+                    HttpRequest(
+                        url="https://chatgpt.com/public/info",
+                        method="GET",
+                        headers={},
+                        body=b"",
+                        timeout_sec=1.0,
+                    ),
+                    env={},
+                )
+        self.assertEqual(redir_ctx.exception.retry_kind, "never")
         self.assertIn("forbidden chatgpt.com/backend-api", str(redir_ctx.exception).lower())
+        self.assertEqual(acquire_calls, 1)
 
         # 3. ASR BaseAsrProvider._send blocks forbidden URL directly
         cfg_asr = Config()
