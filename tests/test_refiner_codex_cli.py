@@ -1506,7 +1506,12 @@ class TestCodexCliThreadReuseAndLifecycle(unittest.TestCase):
 
             # 1. Disabled general_history -> disposable ephemeral thread unsubscribed after each turn
             ref_off = CodexCliRefiner(
-                Config(refiner=RefinerConfig(provider="codex-cli")),
+                Config(
+                    refiner=RefinerConfig(
+                        provider="codex-cli",
+                        general_history=GeneralHistoryConfig(enabled=False),
+                    )
+                ),
                 env=env,
                 runtime_dir=td_path / "rt",
             )

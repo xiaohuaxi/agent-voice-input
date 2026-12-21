@@ -138,6 +138,7 @@ def _write_oauth_store(
 class TestGeneralHistoryPersistConfig(unittest.TestCase):
     def test_persist_default_and_example_toml(self) -> None:
         cfg = Config()
+        self.assertTrue(cfg.refiner.general_history.enabled)
         self.assertEqual(cfg.refiner.general_history.persist, "always")
         self.assertEqual(DEFAULT_GENERAL_HISTORY_PERSIST, "always")
 
@@ -146,7 +147,113 @@ class TestGeneralHistoryPersistConfig(unittest.TestCase):
             env={},
             load_default_env_files=False,
         )
+        self.assertTrue(ex_cfg.refiner.general_history.enabled)
         self.assertEqual(ex_cfg.refiner.general_history.persist, "always")
+
+    def test_default_enabled_persists_and_explicit_opt_outs_clean_residual_without_writing(self) -> None:
+        wav_bytes = _make_speech_wav()
+        win = ForegroundWindow(hwnd=1, process="Notes", bundle_id="com.apple.Notes", title="t")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            env = {"HOME": str(td_path), "DEEPSEEK_API_KEY": "sk-test-valid-key"}
+            hist_path = td_path / ".agent-voice-input" / "general" / HISTORY_FILENAME
+
+            # 1. Default Config() -> enabled=True & persist="always" persists confirmed general utterances
+            cfg_default = Config(refiner=RefinerConfig(provider="deepseek"))
+            self.assertTrue(cfg_default.refiner.general_history.enabled)
+            self.assertEqual(cfg_default.refiner.general_history.persist, "always")
+            d_def = VoiceInputDaemon(
+                cfg_default,
+                env=env,
+                runtime_dir=td_path / "rt_def",
+                platform=_MinimalFakePlatform(),
+                asr_provider=_RecordingAsr("默认开启首句"),
+                refiner=_SpyRefiner(out_text="默认开启持久化终稿"),
+                tracker=SessionTracker(
+                    home_dir=td_path,
+                    runtime_dir=td_path / "rt_def",
+                    env=env,
+                ),
+            )
+            try:
+                d_def.acquire_lock()
+                self.assertTrue(d_def._startup_general_history_after_lock())
+                self.assertIsNotNone(d_def.general_history)
+                _run_daemon_utterance(d_def, wav_bytes, seq_id=1, win=win)
+                self.assertTrue(hist_path.is_file())
+                saved = json.loads(hist_path.read_text(encoding="utf-8"))
+                self.assertIn("默认开启持久化终稿", saved["buckets"][0]["active_entries"][0])
+            finally:
+                d_def.close()
+
+            # 2. Explicit enabled=False cleans residual history.json on startup and never writes on utterance/close
+            cfg_disabled = Config(
+                refiner=RefinerConfig(
+                    provider="deepseek",
+                    general_history=GeneralHistoryConfig(enabled=False),
+                )
+            )
+            d_dis = VoiceInputDaemon(
+                cfg_disabled,
+                env=env,
+                runtime_dir=td_path / "rt_dis",
+                platform=_MinimalFakePlatform(),
+                asr_provider=_RecordingAsr("关闭后口述"),
+                refiner=_SpyRefiner(out_text="关闭后不落盘"),
+                tracker=SessionTracker(
+                    home_dir=td_path,
+                    runtime_dir=td_path / "rt_dis",
+                    env=env,
+                ),
+            )
+            try:
+                d_dis.acquire_lock()
+                self.assertFalse(d_dis._startup_general_history_after_lock())
+                self.assertIsNone(d_dis.general_history)
+                self.assertFalse(hist_path.exists())
+                _run_daemon_utterance(d_dis, wav_bytes, seq_id=1, win=win)
+                self.assertFalse(hist_path.exists())
+            finally:
+                d_dis.close()
+            self.assertFalse(hist_path.exists())
+
+            # 3. Re-seed residual file, then explicit persist="off" cleans residual and stays pure in-memory
+            hist_path.parent.mkdir(parents=True, exist_ok=True)
+            hist_path.write_text("{}", encoding="utf-8")
+            os.chmod(hist_path, 0o600)
+            cfg_mem_only = Config(
+                refiner=RefinerConfig(
+                    provider="deepseek",
+                    general_history=GeneralHistoryConfig(persist="off"),
+                )
+            )
+            self.assertTrue(cfg_mem_only.refiner.general_history.enabled)
+            self.assertEqual(cfg_mem_only.refiner.general_history.persist, "off")
+            d_mem = VoiceInputDaemon(
+                cfg_mem_only,
+                env=env,
+                runtime_dir=td_path / "rt_mem",
+                platform=_MinimalFakePlatform(),
+                asr_provider=_RecordingAsr("纯内存口述"),
+                refiner=_SpyRefiner(out_text="纯内存不落盘终稿"),
+                tracker=SessionTracker(
+                    home_dir=td_path,
+                    runtime_dir=td_path / "rt_mem",
+                    env=env,
+                ),
+            )
+            try:
+                d_mem.acquire_lock()
+                self.assertFalse(d_mem._startup_general_history_after_lock())
+                self.assertIsNotNone(d_mem.general_history)
+                self.assertFalse(hist_path.exists())
+                _run_daemon_utterance(d_mem, wav_bytes, seq_id=1, win=win)
+                assert d_mem.general_history is not None
+                self.assertIn("纯内存不落盘终稿", d_mem.general_history.snapshot(process="Notes")[0])
+                self.assertFalse(hist_path.exists())
+            finally:
+                d_mem.close()
+            self.assertFalse(hist_path.exists())
 
     def test_persist_toml_modes_and_validation_even_when_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as td:

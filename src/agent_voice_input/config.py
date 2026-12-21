@@ -679,7 +679,7 @@ def normalize_extra_instructions(
 
 @dataclass
 class GeneralHistoryConfig:
-    enabled: bool = False
+    enabled: bool = True
     scope: str = "global"
     max_chars: int = DEFAULT_GENERAL_HISTORY_MAX_CHARS
     chunk_chars: int = DEFAULT_GENERAL_HISTORY_CHUNK_CHARS
@@ -688,7 +688,7 @@ class GeneralHistoryConfig:
 
     def __init__(
         self,
-        enabled: bool = False,
+        enabled: bool = True,
         scope: str = "global",
         max_chars: int = DEFAULT_GENERAL_HISTORY_MAX_CHARS,
         chunk_chars: Any = _UNSET,

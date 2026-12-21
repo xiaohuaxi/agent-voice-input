@@ -137,7 +137,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
   - Opt-in `[archive]` (`archive.save_audio` and `archive.save_transcripts` both default `false`, controlled independently):
     - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning; falls back to `.m4a` / `.wav` if `ffmpeg` or MP3 encoding fails).
     - `transcripts/YYYY-MM.jsonl` (strict 16-field transcript schema only; details in `docs/architecture/daemon-and-pipeline.md` §5).
-  - Opt-in `[refiner.general_history]` (`enabled=false`, `persist="always" | "on_exit" | "off"`, default `"always"`): `general/history.json` (`0700`/`0600`, Schema v1 JSON, receiver SHA-256 fingerprint & `scope` isolated, `8 MiB` cap, no TTL, whole-entry `redact_secrets` gate across all modes; details in `docs/architecture/daemon-and-pipeline.md` §5 and `docs/architecture/refiner-and-caching.md` §1.1).
+  - Default-on `[refiner.general_history]` (`enabled=true`, `persist="always" | "on_exit" | "off"`, default `"always"`; set `enabled=false` to disable or `persist="off"` for in-memory only): `general/history.json` (`0700`/`0600`, Schema v1 JSON, receiver SHA-256 fingerprint & `scope` isolated, `8 MiB` cap, no TTL, whole-entry `redact_secrets` gate across all modes; details in `docs/architecture/daemon-and-pipeline.md` §5 and `docs/architecture/refiner-and-caching.md` §1.1).
 - **Runtime dir** (`get_runtime_dir()` / `AGENT_VOICE_INPUT_RUNTIME_DIR`, `0700` on POSIX / protected private NTFS DACL on Windows):
   - `daemon.lock`, `daemon.pid`, `control.sock` (POSIX) or `control.json` (Windows loopback TCP endpoint), `daemon.log` (+ `.1`), `diag.jsonl` (<=10 MB).
   - `failed/*.wav` (`0600`, 24h TTL, max 10) for recoverable post-capture errors and in-pipeline cancels.

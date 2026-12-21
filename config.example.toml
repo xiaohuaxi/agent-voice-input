@@ -246,17 +246,18 @@ extra_instructions = []
 # (0 = default: unlimited natural rotation for "agy", capped at 20 turns for "codex-cli")
 # session_max_turns = 0
 
-# Opt-in personal recent dictation context for non-coding-agent (`general`) apps (Stage 2 only).
+# Personal recent dictation context for non-coding-agent (`general`) apps (Stage 2 only; enabled by default).
 # Strictly isolated from `agent` sessions; entries hitting secret patterns are skipped across all modes.
-# When enabled, snapshots persist by default (`persist = "always"`) to ~/.agent-voice-input/general/history.json
-# (`0700`/`0600`, gitignored, receiver-fingerprint isolated, 8 MiB cap, no TTL); set `persist = "on_exit"` for
-# zero disk footprint while running (written on graceful exit, deleted right after startup load; lost on SIGKILL/power loss)
-# or `persist = "off"` for pure in-memory history cleared on restart.
+# Persists by default (`persist = "always"`) to ~/.agent-voice-input/general/history.json
+# (`0700`/`0600`, gitignored, receiver-fingerprint isolated, 8 MiB cap, no TTL).
+# One-line opt-outs: set `enabled = false` to disable completely (removes any residual snapshot on next start),
+# `persist = "off"` for pure in-memory history cleared on restart, or `persist = "on_exit"` for zero disk footprint
+# while running (written on graceful exit, deleted right after startup load; lost on SIGKILL/power loss).
 # Note for `provider = "agy"` / `"codex-cli"`: recommend `scope = "global"` (`scope = "app"` cold-starts every turn),
 # keep `max_chars` <= ~50000 for CJK on `agy` (~52K CJK cold-build ceiling under AGY's 175KB UTF-8 guard),
 # and note that external OS-keyring `agy` or `codex login` account switches cannot be detected offline.
 # [refiner.general_history]
-# enabled = false
+# enabled = true         # Enabled by default; set to false to disable completely
 # scope = "global"       # "global" (shared across general apps, default) | "app" (per bundle_id / process)
 # max_chars = 40000      # Allowed range: 1000..200000
 # chunk_chars = 10000    # Sealed prefix-cache chunk size (500 <= chunk_chars <= max_chars)

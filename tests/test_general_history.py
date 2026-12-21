@@ -297,20 +297,22 @@ class TestGeneralHistoryConfig(unittest.TestCase):
     def test_defaults_and_example_toml(self) -> None:
         cfg = Config()
         gh = cfg.refiner.general_history
-        self.assertFalse(gh.enabled)
+        self.assertTrue(gh.enabled)
         self.assertEqual(gh.scope, "global")
         self.assertEqual(gh.max_chars, DEFAULT_GENERAL_HISTORY_MAX_CHARS)
         self.assertEqual(gh.chunk_chars, DEFAULT_GENERAL_HISTORY_CHUNK_CHARS)
+        self.assertEqual(gh.persist, "always")
 
         ex_cfg, _ = load_config(
             config_path=REPO_ROOT / "config.example.toml",
             env={},
             load_default_env_files=False,
         )
-        self.assertFalse(ex_cfg.refiner.general_history.enabled)
+        self.assertTrue(ex_cfg.refiner.general_history.enabled)
         self.assertEqual(ex_cfg.refiner.general_history.scope, "global")
         self.assertEqual(ex_cfg.refiner.general_history.max_chars, 40000)
         self.assertEqual(ex_cfg.refiner.general_history.chunk_chars, 10000)
+        self.assertEqual(ex_cfg.refiner.general_history.persist, "always")
 
     def test_toml_loading_both_parsers_and_auto_chunk_adjust(self) -> None:
         raw = """
@@ -949,7 +951,11 @@ class TestPromptsTagsAndEchoProtection(unittest.TestCase):
         )
 
     def test_prompt_and_block_assembly_disabled_byte_identical_vs_enabled(self) -> None:
-        cfg_off = Config()
+        cfg_off = Config(
+            refiner=RefinerConfig(
+                general_history=GeneralHistoryConfig(enabled=False)
+            )
+        )
         cfg_on = Config(
             refiner=RefinerConfig(
                 general_history=GeneralHistoryConfig(enabled=True, scope="global")
