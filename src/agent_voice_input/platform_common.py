@@ -173,10 +173,37 @@ def is_terminal_title_drifted(
     return o_norm != c_norm
 
 
+def parse_optional_int(val: Any) -> int | None:
+    """Return ``val`` iff it is an exact ``int`` (excluding ``bool``)."""
+    return val if (isinstance(val, int) and not isinstance(val, bool)) else None
+
+
+def parse_consumed_fallback_ids(raw: Any) -> tuple[int, ...]:
+    """Parse positive integer fallback IDs from a native shim reply (list or single int)."""
+    if raw is None:
+        return ()
+    seq_in: list[Any]
+    if isinstance(raw, (list, tuple)):
+        seq_in = list(raw)
+    elif isinstance(raw, int) and not isinstance(raw, bool):
+        seq_in = [raw]
+    else:
+        return ()
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in seq_in:
+        val = parse_optional_int(item)
+        if val is not None and val > 0 and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class PasteOutcome:
     pasted: bool; clipboard: bool; reason: str = "ok"; fg_process: str = ""; used_clipboard_paste: bool = False
     clipboard_seq: int | None = None; shim_instance_id: int = 0; paste_shortcut_seq: int | None = None
+    consumed_fallback_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +211,36 @@ class DeferredProbeResult:
     bundle_id: str = ""; app_pid: int = 0; hwnd: int = 0; title: str = ""
     clipboard_seq: int | None = None; mouse_buttons_down: bool = False; modifiers_down: bool = False; key_down_count: int | None = None
     key_count_available: bool = False; paste_shortcut_seq: int = 0; app_instances: int = 0
+    process: str = ""; current_fallback_id: int = 0; consumed_fallback_ids: tuple[int, ...] = (); restore_pending: bool = False
+    transient_busy: bool = False
+
+
+def parse_deferred_probe_reply(res: Mapping[str, Any]) -> DeferredProbeResult:
+    """Parse a validated native ``deferred_probe`` JSON reply into :class:`DeferredProbeResult`."""
+    if res.get("_transient_busy") is True:
+        return DeferredProbeResult(transient_busy=True)
+    raw_hwnd = parse_optional_int(res.get("hwnd"))
+    raw_pid = parse_optional_int(res.get("app_pid"))
+    raw_paste_seq = parse_optional_int(res.get("paste_shortcut_seq"))
+    raw_inst = parse_optional_int(res.get("app_instances"))
+    raw_fb_id = parse_optional_int(res.get("current_fallback_id"))
+    return DeferredProbeResult(
+        bundle_id=str(res.get("bundle_id") or "").strip(),
+        app_pid=raw_pid if (raw_pid is not None and raw_pid > 0) else 0,
+        hwnd=raw_hwnd if (raw_hwnd is not None and raw_hwnd > 0) else 0,
+        title=str(res.get("title") or "").strip(),
+        clipboard_seq=parse_optional_int(res.get("clipboard_seq")),
+        mouse_buttons_down=bool(res.get("mouse_buttons_down")),
+        modifiers_down=bool(res.get("modifiers_down")),
+        key_down_count=parse_optional_int(res.get("key_down_count")),
+        key_count_available=bool(res.get("key_count_available") is True),
+        paste_shortcut_seq=raw_paste_seq if (raw_paste_seq is not None and raw_paste_seq >= 0) else 0,
+        app_instances=raw_inst if (raw_inst is not None and raw_inst >= 0) else 0,
+        process=str(res.get("process") or "").strip(),
+        current_fallback_id=raw_fb_id if (raw_fb_id is not None and raw_fb_id > 0) else 0,
+        consumed_fallback_ids=parse_consumed_fallback_ids(res.get("consumed_fallback_ids")),
+        restore_pending=bool(res.get("restore_pending")),
+    )
 
 
 class NoMicrophoneError(RuntimeError):
@@ -900,6 +957,7 @@ class JsonlShimMixin:
         self._spawned_ready: bool = False
         self._shim_caps: frozenset[str] = frozenset()
         self._shim_instance_id: int = 0
+        self._rpc_tls = threading.local()
         self._shim_ever_ready: bool = False
         self._shim_fail_count: int = 0
         self._shim_retry_after: float = 0.0
@@ -1450,11 +1508,81 @@ class JsonlShimMixin:
             w = self._get_writer_locked(self._shim)
             return w if (w is not None and w.is_open) else None
 
+    def _shim_instance_rpc(
+        self,
+        shim_instance_id: int,
+        payload: dict[str, Any],
+        *,
+        timeout_sec: float = 0.35,
+        cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
+        transient_on_timeout: bool = False,
+    ) -> dict[str, Any] | None:
+        """Send a pinned-instance non-retrying RPC for deferred probe/cleanup (never respawns)."""
+        if not self._shim_supports_deferred_paste():
+            return None
+        writer = self._get_live_writer_for_instance(shim_instance_id)
+        if writer is None:
+            return None
+        rpc_kw: dict[str, Any] = {
+            "timeout_sec": max(0.05, float(timeout_sec)),
+            "allow_retry": False,
+            "target_writer": writer,
+            "deadline": deadline,
+            "cancel_token": cancel_token,
+        }
+        if transient_on_timeout:
+            rpc_kw["raise_timeout"] = True
+        try:
+            res = self._shim_rpc(payload, **rpc_kw)
+        except _ShimWriteTimeout as exc:
+            if (
+                transient_on_timeout
+                and exc.write_status == "not_sent"
+                and self._get_live_writer_for_instance(shim_instance_id) is writer
+            ):
+                return {"ok": True, "_transient_busy": True}
+            return None
+        except (queue.Empty, TimeoutError):
+            if (
+                transient_on_timeout
+                and self._get_live_writer_for_instance(shim_instance_id) is writer
+            ):
+                return {"ok": True, "_transient_busy": True}
+            return None
+        except (OperationCancelled, Exception):
+            return None
+        if not isinstance(res, dict) or res.get("ok") is not True:
+            return None
+        return res
+
+    def clear_clip_if_fallback_id(
+        self,
+        fallback_id: int,
+        *,
+        shim_instance_id: int,
+        timeout_sec: float = 0.35,
+        cancel_token: CancelToken | None = None,
+    ) -> bool:
+        """Conditionally clear clipboard iff native shim still owns ``fallback_id`` unchanged."""
+        if fallback_id <= 0 or shim_instance_id <= 0:
+            return False
+        res = self._shim_instance_rpc(
+            shim_instance_id,
+            {"cmd": "clear_clip_if_fallback_id", "fallback_id": int(fallback_id)},
+            timeout_sec=timeout_sec,
+            cancel_token=cancel_token,
+        )
+        return bool(res and res.get("cleared") is True)
+
     def deferred_paste_probe(self, shim_instance_id: int, **_: Any) -> DeferredProbeResult | None:
         return None
 
     def deferred_paste_direct(self, text: str, origin_win: ForegroundWindow, **_: Any) -> str:
         return "aborted"
+
+    def deferred_paste_deliver(self, text: str, origin_win: ForegroundWindow, **kw: Any) -> tuple[str, bool]:
+        return self.deferred_paste_direct(text, origin_win, **kw), False
 
     def _ready_shim_writer(self) -> _ShimWriter | None:
         """Return the current shim writer iff already alive & ready (never blocks or spawns)."""
@@ -1716,11 +1844,23 @@ class JsonlShimMixin:
                             seen_q_ids.add(id(wait_q))
                             stale_queues.append(wait_q)
                         self._pending.pop(k_sid, None)
-                if ptt_active_in_proc and not self._closed and self._on_event is not None:
-                    # Enqueue under _shim_lock without recreating an event worker (ptt_start already started one);
-                    # close() serializes _closed + None sentinel under the same lock so no worker can leak.
-                    if self._event_worker is not None and self._event_worker.is_alive():
-                        self._event_q.put({"event": "shim_disconnected", "_shim_instance_id": shim_id})
+                is_unexpected_managed_eof = (
+                    not self._closed
+                    and not skip_reap
+                    and self._on_event is not None
+                    and (got_ready or ptt_active_in_proc or (not managed_spawn and self._shim is proc))
+                )
+                if is_unexpected_managed_eof:
+                    # Enqueue under _shim_lock so close() serializes _closed + None sentinel cleanly;
+                    # ensures tap_toggle / idle / post-PTT EOF also establishes mailbox invalidation fences.
+                    self._ensure_event_worker_locked()
+                    self._event_q.put(
+                        {
+                            "event": "shim_disconnected",
+                            "_shim_instance_id": shim_id,
+                            "ptt_active": ptt_active_in_proc,
+                        }
+                    )
                 if self._shim is proc:
                     self._shim = None
                     self._shim_writer = None
@@ -1757,6 +1897,7 @@ class JsonlShimMixin:
         deadline: float | None = None,
         cancel_token: CancelToken | None = None,
         raise_not_sent: bool = False,
+        raise_timeout: bool = False,
         on_sent: Callable[[_ShimWriter], None] | None = None,
     ) -> dict[str, Any] | None:
         if cancel_token is not None:
@@ -1863,6 +2004,7 @@ class JsonlShimMixin:
                                 "shim_stdin_write_timeout", write_status="not_sent"
                             )
                         raise BrokenPipeError(f"shim_stdin_{write_reason or 'closed'}")
+                    self._rpc_tls.last_sent_shim_id = int(getattr(sent_proc, "_shim_instance_id", 0) or 0)
                     if on_sent is not None:
                         on_sent(sent_writer)
                     if cancel_token is not None:
@@ -1902,13 +2044,13 @@ class JsonlShimMixin:
                     return res
                 except _ShimWriteTimeout as exc:
                     _unregister_all()
-                    if self._shim_graceful and not (raise_not_sent and exc.write_status == "not_sent"):
+                    if self._shim_graceful and not ((raise_not_sent or raise_timeout) and exc.write_status == "not_sent"):
                         return None
                     raise
                 except queue.Empty:
                     # Reply wait timed out after the request was written: NEVER re-send.
                     _unregister_all()
-                    if self._shim_graceful:
+                    if self._shim_graceful and not raise_timeout:
                         return None
                     raise
                 except (BrokenPipeError, OSError) as exc:

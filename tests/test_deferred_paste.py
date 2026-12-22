@@ -112,6 +112,10 @@ def _probe_res(
     key_count_available: bool = True,
     paste_shortcut_seq: int = 0,
     app_instances: int = 1,
+    process: str = "",
+    current_fallback_id: int = 0,
+    consumed_fallback_ids: tuple[int, ...] = (),
+    restore_pending: bool = False,
 ) -> DeferredProbeResult:
     return DeferredProbeResult(
         bundle_id=bundle_id,
@@ -125,6 +129,10 @@ def _probe_res(
         key_count_available=key_count_available,
         paste_shortcut_seq=paste_shortcut_seq,
         app_instances=app_instances,
+        process=process,
+        current_fallback_id=current_fallback_id,
+        consumed_fallback_ids=consumed_fallback_ids,
+        restore_pending=restore_pending,
     )
 
 
@@ -291,14 +299,12 @@ class TestDeferredPasteController(unittest.TestCase):
 
     def test_disabled_zero_threads_created(self) -> None:
         ctrl = self._make_controller(probe_fn=lambda *a, **kw: None)
-        gen = ctrl.bump_generation("rec")
         self.assertFalse(
-            ctrl.try_arm(
-                capture_gen=gen,
+            ctrl.enqueue(
                 origin_win=_ghostty_win(),
                 text="hi",
                 seq_id=1,
-                clipboard_seq=10,
+                fallback_id=10,
                 shim_instance_id=1,
                 timeout_sec=0,
             )
@@ -343,14 +349,13 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=_deliver,
-            on_pasted_locked=lambda: locked_cleared.append(True),
+            on_pasted_locked=lambda _clip=False: locked_cleared.append(True),
             on_pasted_after=lambda sid, w: (after_events.append(sid), done_evt.set()),
         )
         try:
-            gen = ctrl.bump_generation("rec")
-            armed = ctrl.try_arm(
-                capture_gen=gen, origin_win=win, text="deploy now", seq_id=3,
-                clipboard_seq=42, shim_instance_id=7, timeout_sec=60,
+            armed = ctrl.enqueue(
+                origin_win=win, text="deploy now", seq_id=3,
+                fallback_id=42, shim_instance_id=7, timeout_sec=60,
             )
             self.assertTrue(armed)
             self.assertTrue(ctrl.has_worker_thread())
@@ -418,11 +423,10 @@ class TestDeferredPasteController(unittest.TestCase):
             log_fn=_log,
         )
         try:
-            gen = ctrl.bump_generation("rec")
             self.assertTrue(
-                ctrl.try_arm(
-                    capture_gen=gen, origin_win=win, text="tab return ok", seq_id=5,
-                    clipboard_seq=9, shim_instance_id=2, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=win, text="tab return ok", seq_id=5,
+                    fallback_id=9, shim_instance_id=2, timeout_sec=60,
                 )
             )
             self.assertTrue(tab2_init_polled.wait(timeout=3.0))
@@ -487,9 +491,8 @@ class TestDeferredPasteController(unittest.TestCase):
             log_fn=_log,
         )
         try:
-            g = ctrl.bump_generation("rec")
             self.assertTrue(
-                ctrl.try_arm(capture_gen=g, origin_win=win, text="cross-app tab ok", seq_id=7, clipboard_seq=12, shim_instance_id=1, timeout_sec=60)
+                ctrl.enqueue(origin_win=win, text="cross-app tab ok", seq_id=7, fallback_id=12, shim_instance_id=1, timeout_sec=60)
             )
             # Return from Safari to wrong tab (tab-B) -> wrong_target preserves slot & parks on away_title="tab-B" (no spam!)
             phase["cur"] = "tabB"
@@ -523,8 +526,7 @@ class TestDeferredPasteController(unittest.TestCase):
             on_pasted_after=lambda *a: done_a.set(),
         )
         try:
-            ga = ctrl_a.bump_generation("rec")
-            self.assertTrue(ctrl_a.try_arm(capture_gen=ga, origin_win=win, text="dynamic title ok", seq_id=11, clipboard_seq=14, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl_a.enqueue(origin_win=win, text="dynamic title ok", seq_id=11, fallback_id=14, shim_instance_id=1, timeout_sec=60))
             state_a["in_origin"] = True
             self.assertTrue(done_a.wait(timeout=3.0))
             self.assertEqual(delivered_a, ["dynamic title ok"])
@@ -575,8 +577,7 @@ class TestDeferredPasteController(unittest.TestCase):
             log_fn=_log_b,
         )
         try:
-            gb = ctrl_b.bump_generation("rec")
-            self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win_b, text="same title ok", seq_id=12, clipboard_seq=15, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl_b.enqueue(origin_win=win_b, text="same title ok", seq_id=12, fallback_id=15, shim_instance_id=1, timeout_sec=60))
             phase_b["cur"] = "tabB"
             self.assertTrue(tabB_parked_evt.wait(timeout=3.0))
             self.assertTrue(tabB_no_spam_evt.wait(timeout=3.0))
@@ -598,11 +599,10 @@ class TestDeferredPasteController(unittest.TestCase):
                 bundle_id="com.mitchellh.ghostty", hwnd=101, title="same-title", clipboard_seq=11
             )
         )
-        gen = ctrl.bump_generation("rec")
         self.assertFalse(
-            ctrl.try_arm(
-                capture_gen=gen, origin_win=win, text="hi", seq_id=1,
-                clipboard_seq=11, shim_instance_id=1, timeout_sec=60,
+            ctrl.enqueue(
+                origin_win=win, text="hi", seq_id=1,
+                fallback_id=11, shim_instance_id=1, timeout_sec=60,
             )
         )
         # Empty probe title also refuses
@@ -611,11 +611,10 @@ class TestDeferredPasteController(unittest.TestCase):
                 bundle_id="com.mitchellh.ghostty", hwnd=101, title="", clipboard_seq=11
             )
         )
-        g2 = ctrl2.bump_generation("rec")
         self.assertFalse(
-            ctrl2.try_arm(
-                capture_gen=g2, origin_win=win, text="hi", seq_id=1,
-                clipboard_seq=11, shim_instance_id=1, timeout_sec=60,
+            ctrl2.enqueue(
+                origin_win=win, text="hi", seq_id=1,
+                fallback_id=11, shim_instance_id=1, timeout_sec=60,
             )
         )
         # Terminal with polluted title ("Terminal — tmux-pane") but matching raw_ax_title ("Terminal") refuses false arm!
@@ -625,20 +624,18 @@ class TestDeferredPasteController(unittest.TestCase):
                 bundle_id="com.apple.Terminal", hwnd=202, title="Terminal", clipboard_seq=11
             )
         )
-        g3 = ctrl3.bump_generation("rec")
         self.assertFalse(
-            ctrl3.try_arm(
-                capture_gen=g3, origin_win=term_win, text="hi", seq_id=1,
-                clipboard_seq=11, shim_instance_id=1, timeout_sec=60,
+            ctrl3.enqueue(
+                origin_win=term_win, text="hi", seq_id=1,
+                fallback_id=11, shim_instance_id=1, timeout_sec=60,
             )
         )
         # Missing raw_ax_title on same window refuses arm even if title differs from probe.title
         no_raw_win = _terminal_tmux_win(title="Terminal tmux-pane", raw_ax_title="")
-        g4 = ctrl3.bump_generation("rec")
         self.assertFalse(
-            ctrl3.try_arm(
-                capture_gen=g4, origin_win=no_raw_win, text="hi", seq_id=1,
-                clipboard_seq=11, shim_instance_id=1, timeout_sec=60,
+            ctrl3.enqueue(
+                origin_win=no_raw_win, text="hi", seq_id=1,
+                fallback_id=11, shim_instance_id=1, timeout_sec=60,
             )
         )
         ctrl.close()
@@ -668,87 +665,50 @@ class TestDeferredPasteController(unittest.TestCase):
             input_release_max_sec=0.25,
         )
         try:
-            gen = ctrl.bump_generation("rec")
-            self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="after drag", seq_id=1, clipboard_seq=5, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl.enqueue(origin_win=win, text="after drag", seq_id=1, fallback_id=5, shim_instance_id=1, timeout_sec=60))
             self.assertTrue(done_evt.wait(timeout=3.0))
             self.assertEqual(delivered, ["after drag"])
         finally:
             ctrl.close()
 
-        # Case B: modifier stays held beyond max -> disarms one-shot without delivery
+        # Case B: modifier stays held beyond max -> v0.27.14 skips without disarming, then delivers once released!
         called_b: list[str] = []
-        n_b = {"n": 0}
-        disarmed_b, log_b = self._make_disarm_logger()
+        done_b = threading.Event()
+        held_cycles_b = threading.Event()
+        state_b = {"n": 0, "held": True}
 
         def _probe_stuck(*a, **kw):
-            n_b["n"] += 1
-            if n_b["n"] == 1:
+            state_b["n"] += 1
+            if state_b["n"] == 1:
                 return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=6, key_down_count=1)
-            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=6, modifiers_down=True, key_down_count=1)
+            if state_b["n"] >= 6:
+                held_cycles_b.set()
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=6, modifiers_down=state_b["held"], key_down_count=1)
 
         ctrl_b = self._make_controller(
             probe_fn=_probe_stuck,
             deliver_fn=lambda txt, *a, **kw: (called_b.append(txt), True)[1],
-            log_fn=log_b,
+            on_pasted_after=lambda *a: done_b.set(),
             input_release_step_sec=0.01,
             input_release_max_sec=0.03,
         )
         try:
-            gb = ctrl_b.bump_generation("rec")
-            self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win, text="never", seq_id=2, clipboard_seq=6, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(disarmed_b.wait(timeout=3.0))
-            self.assertFalse(ctrl_b.is_armed())
+            self.assertTrue(ctrl_b.enqueue(origin_win=win, text="after_release", seq_id=2, fallback_id=6, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(held_cycles_b.wait(timeout=3.0))
+            self.assertTrue(ctrl_b.is_armed())
             self.assertEqual(called_b, [])
+            state_b["held"] = False
+            self.assertTrue(done_b.wait(timeout=3.0))
+            self.assertEqual(called_b, ["after_release"])
         finally:
             ctrl_b.close()
 
-        # Case C: probe returns released AFTER 800ms release deadline elapsed -> post-probe check disarms!
-        mono_c = {"t": 100.0}
-        n_c = {"n": 0}
-        called_c: list[str] = []
-        second_probe_c = threading.Event()
-        disarmed_c, log_c = self._make_disarm_logger()
-
-        def _probe_late_release(*a, **kw):
-            n_c["n"] += 1
-            if n_c["n"] == 1:
-                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=8, key_down_count=1)
-            if n_c["n"] == 2:
-                second_probe_c.set()
-                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=8, modifiers_down=True, key_down_count=1)
-            # Simulate slow probe crossing release_deadline before returning modifiers_down=False
-            mono_c["t"] += 10.0
-            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=8, modifiers_down=False, key_down_count=1)
-
-        ctrl_c = self._make_controller(
-            probe_fn=_probe_late_release,
-            deliver_fn=lambda txt, *a, **kw: (called_c.append(txt), True)[1],
-            log_fn=log_c,
-            clock_fn=lambda: mono_c["t"],
-            input_release_step_sec=0.01,
-            input_release_max_sec=5.0,
-        )
-        try:
-            gc = ctrl_c.bump_generation("rec")
-            self.assertTrue(ctrl_c.try_arm(capture_gen=gc, origin_win=win, text="late release", seq_id=3, clipboard_seq=8, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(second_probe_c.wait(timeout=3.0))
-            # Advance fake clock in small steps until the 3rd probe fires and post-probe deadline check disarms
-            deadline = time.monotonic() + 3.0
-            while not disarmed_c.wait(timeout=0.01) and time.monotonic() < deadline:
-                if n_c["n"] < 3:
-                    mono_c["t"] += 0.02
-            self.assertTrue(disarmed_c.is_set())
-            self.assertEqual(n_c["n"], 3)
-            self.assertFalse(ctrl_c.is_armed())
-            self.assertEqual(called_c, [])
-        finally:
-            ctrl_c.close()
-
-    def test_keydown_during_settle_disarms_without_double_paste(self) -> None:
+    def test_keydown_during_settle_defers_without_interrupting_and_delivers_when_quiet(self) -> None:
         win = _ghostty_win()
         calls = {"n": 0}
         delivered: list[str] = []
-        disarmed_evt, log_fn = self._make_disarm_logger()
+        done_evt = threading.Event()
+        typing_seen = threading.Event()
 
         def _probe(*a, **kw):
             calls["n"] += 1
@@ -756,25 +716,28 @@ class TestDeferredPasteController(unittest.TestCase):
                 return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=20, key_down_count=100)
             if calls["n"] == 2:
                 return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=20, key_down_count=100)
-            # User typed during 350ms settle
+            if calls["n"] == 3:
+                typing_seen.set()
+                # User typed during settle -> skip this cycle without disarming
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=20, key_down_count=101)
+            # Subsequent quiet cycle -> delivers cleanly!
             return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=20, key_down_count=101)
 
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
-            log_fn=log_fn,
+            on_pasted_after=lambda *a: done_evt.set(),
         )
         try:
-            gen = ctrl.bump_generation("rec")
-            self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="no double", seq_id=1, clipboard_seq=20, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(disarmed_evt.wait(timeout=3.0))
-            self.assertFalse(ctrl.is_armed())
-            self.assertEqual(delivered, [])
+            self.assertTrue(ctrl.enqueue(origin_win=win, text="after quiet", seq_id=1, fallback_id=20, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(typing_seen.wait(timeout=3.0))
+            self.assertTrue(done_evt.wait(timeout=3.0))
+            self.assertEqual(delivered, ["after quiet"])
         finally:
             ctrl.close()
 
     def test_cmd_v_before_first_return_poll_disarms_without_double_paste(self) -> None:
-        """Astra P0-1: user switches back and immediately presses Cmd+V BEFORE first return poll."""
+        """User switches back and immediately presses Cmd+V -> consumed_fallback_ids disarms without double paste."""
         win = _ghostty_win()
         calls = {"n": 0}
         delivered: list[str] = []
@@ -783,10 +746,8 @@ class TestDeferredPasteController(unittest.TestCase):
         def _probe(*a, **kw):
             calls["n"] += 1
             if calls["n"] == 1:
-                # Armed while away: key_down_count=10, paste_shortcut_seq=3
-                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=25, key_down_count=10, paste_shortcut_seq=3)
-            # User returned & pressed Cmd+V BEFORE this poll: key_down_count=11, paste_shortcut_seq=4 (and stays 11 afterwards!)
-            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=25, key_down_count=11, paste_shortcut_seq=4)
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=25, current_fallback_id=25, key_down_count=10, paste_shortcut_seq=3)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=25, consumed_fallback_ids=(25,), key_down_count=11, paste_shortcut_seq=4)
 
         ctrl = self._make_controller(
             probe_fn=_probe,
@@ -794,8 +755,7 @@ class TestDeferredPasteController(unittest.TestCase):
             log_fn=log_fn,
         )
         try:
-            gen = ctrl.bump_generation("rec")
-            self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="no manual double", seq_id=1, clipboard_seq=25, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl.enqueue(origin_win=win, text="no manual double", seq_id=1, fallback_id=25, shim_instance_id=1, timeout_sec=60))
             self.assertTrue(disarmed_evt.wait(timeout=3.0))
             self.assertFalse(ctrl.is_armed())
             self.assertEqual(delivered, [])
@@ -803,19 +763,18 @@ class TestDeferredPasteController(unittest.TestCase):
             ctrl.close()
 
     def test_cmd_v_between_clipboard_write_and_arm_refuses_arm(self) -> None:
-        """Astra R2 P1-2: write reply reports paste_shortcut_seq=5, arm probe sees 6 -> refuses arm."""
+        """If fallback_id is already in consumed_fallback_ids before enqueue, refuse enqueue cleanly."""
         win = _ghostty_win()
         ctrl = self._make_controller(
             probe_fn=lambda *a, **kw: _probe_res(
-                bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=26, key_down_count=10, paste_shortcut_seq=6
+                bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=26, consumed_fallback_ids=(26,), key_down_count=10, paste_shortcut_seq=6
             )
         )
         try:
-            gen = ctrl.bump_generation("rec")
             self.assertFalse(
-                ctrl.try_arm(
-                    capture_gen=gen, origin_win=win, text="already pasted manually", seq_id=2,
-                    clipboard_seq=26, shim_instance_id=1, paste_shortcut_seq=5, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=win, text="already pasted manually", seq_id=2,
+                    fallback_id=26, shim_instance_id=1, timeout_sec=60,
                 )
             )
             self.assertFalse(ctrl.is_armed())
@@ -824,7 +783,7 @@ class TestDeferredPasteController(unittest.TestCase):
             ctrl.close()
 
     def test_cancel_matching_during_inflight_delivery_blocks_pre_commit_check(self) -> None:
-        """Astra R2 P1-1: exact cancel_matching(seq_id) while _consume_and_deliver is in-flight blocks commit."""
+        """Exact cancel_matching(seq_id) while delivery is in-flight blocks commit."""
         win = _ghostty_win()
         in_deliver = threading.Event()
         release_deliver = threading.Event()
@@ -851,11 +810,10 @@ class TestDeferredPasteController(unittest.TestCase):
 
         ctrl = self._make_controller(probe_fn=_probe, deliver_fn=_deliver)
         try:
-            gen = ctrl.bump_generation("rec")
             self.assertTrue(
-                ctrl.try_arm(
-                    capture_gen=gen, origin_win=win, text="cancel in flight", seq_id=42,
-                    clipboard_seq=27, shim_instance_id=1, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=win, text="cancel in flight", seq_id=42,
+                    fallback_id=27, shim_instance_id=1, timeout_sec=60,
                 )
             )
             self.assertTrue(in_deliver.wait(timeout=3.0))
@@ -872,7 +830,7 @@ class TestDeferredPasteController(unittest.TestCase):
             ctrl.close()
 
     def test_cancel_matching_stale_inflight_a_does_not_invalidate_new_generation_b(self) -> None:
-        """Astra R3 P1: A in-flight -> B bumps gen_b -> cancel_matching(A_seq) must NOT stale gen_b or block B arming."""
+        """A in-flight -> invalidate_through(101) -> cancel_matching(101) must NOT block newer seq_id=102 from enqueuing."""
         win = _ghostty_win()
         in_deliver_a = threading.Event()
         release_deliver_a = threading.Event()
@@ -898,35 +856,30 @@ class TestDeferredPasteController(unittest.TestCase):
 
         ctrl = self._make_controller(probe_fn=_probe, deliver_fn=_deliver, log_fn=log_a)
         try:
-            gen_a = ctrl.bump_generation("rec_a")
             self.assertTrue(
-                ctrl.try_arm(
-                    capture_gen=gen_a, origin_win=win, text="utt A", seq_id=101,
-                    clipboard_seq=28, shim_instance_id=1, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=win, text="utt A", seq_id=101,
+                    fallback_id=28, shim_instance_id=1, timeout_sec=60,
                 )
             )
             phase["cur"] = "origin"
             self.assertTrue(in_deliver_a.wait(timeout=3.0))
 
-            # B starts recording and gets gen_b while A is still in-flight
-            gen_b = ctrl.bump_generation("rec_b")
-            self.assertFalse(ctrl.is_generation_stale(gen_b))
-
-            # Cancelling old in-flight A_seq must NOT bump gen_b!
+            # Global invalidation through 101 invalidates A but allows newer seq_id=102
+            ctrl.invalidate_through(101, reason="session_inactive")
             self.assertFalse(ctrl.cancel_matching(101))
-            self.assertFalse(ctrl.is_generation_stale(gen_b))
 
             release_deliver_a.set()
             self.assertTrue(deliver_a_done.wait(timeout=3.0))
             self.assertTrue(disarmed_a.wait(timeout=3.0))
             self.assertEqual(a_pre_commit_res, [False])
 
-            # B finishes with focus away -> try_arm(capture_gen=gen_b) succeeds!
+            # B (seq_id=102 > 101) finishes with focus away -> enqueue succeeds!
             phase["cur"] = "away"
             self.assertTrue(
-                ctrl.try_arm(
-                    capture_gen=gen_b, origin_win=win, text="utt B", seq_id=102,
-                    clipboard_seq=28, shim_instance_id=1, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=win, text="utt B", seq_id=102,
+                    fallback_id=29, shim_instance_id=1, timeout_sec=60,
                 )
             )
             self.assertTrue(ctrl.is_armed())
@@ -943,9 +896,8 @@ class TestDeferredPasteController(unittest.TestCase):
             )
         )
         try:
-            g = ctrl_no_perm.bump_generation("rec")
             self.assertFalse(
-                ctrl_no_perm.try_arm(capture_gen=g, origin_win=win, text="blocked", seq_id=1, clipboard_seq=30, shim_instance_id=1, timeout_sec=60)
+                ctrl_no_perm.enqueue(origin_win=win, text="blocked", seq_id=1, fallback_id=30, shim_instance_id=1, timeout_sec=60)
             )
             self.assertFalse(ctrl_no_perm.has_worker_thread())
         finally:
@@ -968,37 +920,57 @@ class TestDeferredPasteController(unittest.TestCase):
             log_fn=log_m,
         )
         try:
-            gm = ctrl_m.bump_generation("rec")
-            self.assertTrue(ctrl_m.try_arm(capture_gen=gm, origin_win=win, text="no multi", seq_id=2, clipboard_seq=31, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl_m.enqueue(origin_win=win, text="no multi", seq_id=2, fallback_id=31, shim_instance_id=1, timeout_sec=60))
             self.assertTrue(disarmed_m.wait(timeout=3.0))
             self.assertFalse(ctrl_m.is_armed())
             self.assertEqual(delivered, [])
         finally:
             ctrl_m.close()
 
-    def test_clipboard_change_or_shim_disconnect_disarms(self) -> None:
+    def test_clipboard_change_preserves_slot_while_shim_disconnect_disarms(self) -> None:
         win = _ghostty_win()
-        for bad_probe in (
-            _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=99),
-            None,
-        ):
-            step = {"n": 0}
-            disarmed_evt, log_fn = self._make_disarm_logger()
+        # 1) External clipboard change (seq 50 -> 99, without 50 in consumed_fallback_ids) preserves slot!
+        step_c = {"n": 0}
+        done_c = threading.Event()
+        delivered_c: list[str] = []
 
-            def _probe(*a, _bad=bad_probe, _st=step, **kw):
-                _st["n"] += 1
-                if _st["n"] == 1:
-                    return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=50)
-                return _bad
+        def _probe_clip_change(*a, **kw):
+            step_c["n"] += 1
+            if step_c["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=50, current_fallback_id=50)
+            if step_c["n"] == 2:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=99, current_fallback_id=0)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=99, current_fallback_id=0)
 
-            ctrl = self._make_controller(probe_fn=_probe, log_fn=log_fn)
-            try:
-                g = ctrl.bump_generation("rec")
-                self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="x", seq_id=1, clipboard_seq=50, shim_instance_id=1, timeout_sec=60))
-                self.assertTrue(disarmed_evt.wait(timeout=3.0))
-                self.assertFalse(ctrl.is_armed())
-            finally:
-                ctrl.close()
+        ctrl_c = self._make_controller(
+            probe_fn=_probe_clip_change,
+            deliver_fn=lambda txt, *a, **kw: (delivered_c.append(txt), True)[1],
+            on_pasted_after=lambda *a: done_c.set(),
+        )
+        try:
+            self.assertTrue(ctrl_c.enqueue(origin_win=win, text="survives clip change", seq_id=1, fallback_id=50, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(done_c.wait(timeout=3.0))
+            self.assertEqual(delivered_c, ["survives clip change"])
+        finally:
+            ctrl_c.close()
+
+        # 2) Shim disconnect (probe returns None) disarms cleanly
+        step_d = {"n": 0}
+        disarmed_evt, log_fn = self._make_disarm_logger()
+
+        def _probe_disc(*a, **kw):
+            step_d["n"] += 1
+            if step_d["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=50)
+            return None
+
+        ctrl_d = self._make_controller(probe_fn=_probe_disc, log_fn=log_fn)
+        try:
+            self.assertTrue(ctrl_d.enqueue(origin_win=win, text="x", seq_id=1, fallback_id=50, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(disarmed_evt.wait(timeout=3.0))
+            self.assertFalse(ctrl_d.is_armed())
+        finally:
+            ctrl_d.close()
 
     def test_wall_clock_expiry_disarms_across_sleep(self) -> None:
         win = _ghostty_win()
@@ -1023,8 +995,7 @@ class TestDeferredPasteController(unittest.TestCase):
             wall_clock_fn=lambda: wall_now["t"],
         )
         try:
-            g = ctrl.bump_generation("rec")
-            self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="sleep test", seq_id=1, clipboard_seq=7, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl.enqueue(origin_win=win, text="sleep test", seq_id=1, fallback_id=7, shim_instance_id=1, timeout_sec=60))
             wall_now["t"] = 2000.0  # monotonic barely moved, wall clock jumped +1000s
             self.assertTrue(disarmed_evt.wait(timeout=3.0))
             self.assertFalse(ctrl.is_armed())
@@ -1032,53 +1003,65 @@ class TestDeferredPasteController(unittest.TestCase):
         finally:
             ctrl.close()
 
-    def test_deliver_lock_busy_aborts_nonblocking_and_disarms(self) -> None:
+    def test_deliver_lock_busy_retries_without_disarming_and_delivers_on_release(self) -> None:
         win = _ghostty_win()
         dlock = threading.Lock()
         dlock.acquire()
         step = {"n": 0}
+        busy_seen = threading.Event()
+        done_evt = threading.Event()
         delivered: list[str] = []
-        disarmed_evt, log_fn = self._make_disarm_logger()
 
         def _probe(*a, **kw):
             step["n"] += 1
             if step["n"] == 1:
                 return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=3, key_down_count=1)
+            if step["n"] >= 4:
+                busy_seen.set()
             return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=3, key_down_count=1)
 
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+            on_pasted_after=lambda *a: done_evt.set(),
             deliver_lock=dlock,
-            log_fn=log_fn,
         )
         try:
-            g = ctrl.bump_generation("rec")
-            self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="busy", seq_id=1, clipboard_seq=3, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(disarmed_evt.wait(timeout=3.0))
-            self.assertFalse(ctrl.is_armed())
+            self.assertTrue(ctrl.enqueue(origin_win=win, text="busy_then_ok", seq_id=1, fallback_id=3, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(busy_seen.wait(timeout=3.0))
+            self.assertTrue(ctrl.is_armed())
             self.assertEqual(delivered, [])
-        finally:
             dlock.release()
+            self.assertTrue(done_evt.wait(timeout=3.0))
+            self.assertEqual(delivered, ["busy_then_ok"])
+        finally:
+            if dlock.locked():
+                dlock.release()
             ctrl.close()
 
-    def test_generation_prevents_stale_utterance_a_arming_after_b_started(self) -> None:
+    def test_invalidate_through_prevents_stale_utterance_a_arming_after_global_clear(self) -> None:
         win = _ghostty_win()
         ctrl = self._make_controller(
             probe_fn=lambda *a, **kw: _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=8)
         )
         try:
-            gen_a = ctrl.bump_generation("rec_a")
-            _gen_b = ctrl.bump_generation("rec_b")
-            # Utterance A finishes late and attempts to arm with stale gen_a
+            ctrl.invalidate_through(10, reason="session_inactive")
+            # Stale utterance seq_id <= 10 cannot enqueue; newer seq_id=11 can
             self.assertFalse(
-                ctrl.try_arm(
-                    capture_gen=gen_a, origin_win=win, text="late A", seq_id=1,
-                    clipboard_seq=8, shim_instance_id=1, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=win, text="late A", seq_id=10,
+                    fallback_id=8, shim_instance_id=1, timeout_sec=60,
                 )
             )
             self.assertFalse(ctrl.is_armed())
             self.assertFalse(ctrl.has_worker_thread())
+            self.assertTrue(
+                ctrl.enqueue(
+                    origin_win=win, text="fresh B", seq_id=11,
+                    fallback_id=9, shim_instance_id=1, timeout_sec=60,
+                )
+            )
+            self.assertTrue(ctrl.is_armed())
         finally:
             ctrl.close()
 
@@ -1088,8 +1071,7 @@ class TestDeferredPasteController(unittest.TestCase):
             probe_fn=lambda *a, **kw: _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=1),
             poll_interval_sec=5.0,
         )
-        g = ctrl.bump_generation("rec")
-        self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="x", seq_id=1, clipboard_seq=1, shim_instance_id=1, timeout_sec=60))
+        self.assertTrue(ctrl.enqueue(origin_win=win, text="x", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
         t0 = time.monotonic()
         ctrl.close(timeout_sec=2.0)
         self.assertLess(time.monotonic() - t0, 2.0)
@@ -1125,8 +1107,7 @@ class TestDeferredPasteController(unittest.TestCase):
             log_fn=logs_a.append, poll_interval_sec=0.008, settle_sec=0.015,
         )
         try:
-            ga = ctrl_a.bump_generation("rec")
-            self.assertTrue(ctrl_a.try_arm(capture_gen=ga, origin_win=win_a, text="spinner case A", seq_id=21, clipboard_seq=71, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl_a.enqueue(origin_win=win_a, text="spinner case A", seq_id=21, fallback_id=71, shim_instance_id=1, timeout_sec=60))
             self.assertTrue(enough_a.wait(timeout=3.0))
             self.assertTrue(ctrl_a.is_armed())
             self.assertEqual(attempts_a, [])
@@ -1168,8 +1149,7 @@ class TestDeferredPasteController(unittest.TestCase):
             log_fn=logs_b.append, poll_interval_sec=0.008, settle_sec=0.015,
         )
         try:
-            gb = ctrl_b.bump_generation("rec")
-            self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win_b, text="spinner case B", seq_id=22, clipboard_seq=72, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl_b.enqueue(origin_win=win_b, text="spinner case B", seq_id=22, fallback_id=72, shim_instance_id=1, timeout_sec=60))
             st_b["phase"] = "tab2"
             self.assertTrue(enough_b.wait(timeout=3.0))
             self.assertTrue(ctrl_b.is_armed())
@@ -1195,8 +1175,7 @@ class TestDeferredPasteController(unittest.TestCase):
                 )
             )
             try:
-                g = c_refuse.bump_generation("rec")
-                self.assertFalse(c_refuse.try_arm(capture_gen=g, origin_win=win_same, text="refuse", seq_id=idx, clipboard_seq=50 + idx, shim_instance_id=1, timeout_sec=60))
+                self.assertFalse(c_refuse.enqueue(origin_win=win_same, text="refuse", seq_id=idx, fallback_id=50 + idx, shim_instance_id=1, timeout_sec=60))
             finally:
                 c_refuse.close()
 
@@ -1224,8 +1203,7 @@ class TestDeferredPasteController(unittest.TestCase):
             log_fn=_log_c, poll_interval_sec=0.008, settle_sec=0.0,
         )
         try:
-            gc = ctrl_c.bump_generation("rec")
-            self.assertTrue(ctrl_c.try_arm(capture_gen=gc, origin_win=win_same, text="park immediately", seq_id=25, clipboard_seq=75, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl_c.enqueue(origin_win=win_same, text="park immediately", seq_id=25, fallback_id=75, shim_instance_id=1, timeout_sec=60))
             st_c["phase"] = "wrong_same_title"
             self.assertTrue(parked_c.wait(timeout=3.0), msg=f"logs_c={logs_c!r}")
             self.assertTrue(polls_after_park_c.wait(timeout=3.0))
@@ -1240,8 +1218,12 @@ class TestDeferredPasteController(unittest.TestCase):
     def test_settle_title_switch_back_to_spinner_variant_of_away_tab_aborts_delivery(self) -> None:
         win = _ghostty_win(title="✳ tab-A", raw_ax_title="✳ tab-A")
         step = {"n": 0}
-        delivered: list[str] = []; logs: list[str] = []
-        disarmed_evt, log_fn = self._make_disarm_logger(logs)
+        delivered: list[str] = []
+        away_again_seen = threading.Event()
+        away_reprobed = threading.Event()
+        away_polls = {"n": 0}
+        done_evt = threading.Event()
+        allow_return = {"ok": False}
 
         def _probe(*a, **kw):
             step["n"] += 1
@@ -1249,22 +1231,32 @@ class TestDeferredPasteController(unittest.TestCase):
                 return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="⠋ tab-B", clipboard_seq=79, key_down_count=4)
             if step["n"] == 2:
                 return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="✳ tab-A", clipboard_seq=79, key_down_count=4)
-            # During settle, user switched back to wrong tab-B whose spinner ticked from ⠋ to ⠹!
-            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="⠹ tab-B", clipboard_seq=79, key_down_count=4)
+            if not allow_return["ok"]:
+                away_again_seen.set()
+                away_polls["n"] += 1
+                if away_polls["n"] >= 3:
+                    away_reprobed.set()
+                # During settle, user switched back to wrong tab-B whose spinner ticked from ⠋ to ⠹!
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="⠹ tab-B", clipboard_seq=79, key_down_count=4)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="✳ tab-A", clipboard_seq=79, key_down_count=4)
 
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), "pasted")[1],
-            log_fn=log_fn, poll_interval_sec=0.008, settle_sec=0.015,
+            on_pasted_after=lambda *a: done_evt.set(),
+            poll_interval_sec=0.008, settle_sec=0.015,
         )
         try:
-            g = ctrl.bump_generation("rec")
-            self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="never paste on away tab", seq_id=29, clipboard_seq=79, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(disarmed_evt.wait(timeout=3.0), msg=f"logs={logs!r}")
-            self.assertFalse(ctrl.is_armed())
+            self.assertTrue(ctrl.enqueue(origin_win=win, text="only paste on tab A", seq_id=29, fallback_id=79, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(away_again_seen.wait(timeout=3.0))
+            self.assertTrue(away_reprobed.wait(timeout=3.0))
+            # Never delivered while back on spinner variant of tab-B, and stays armed in mailbox
             self.assertEqual(delivered, [])
-            disarm_lines = [ln for ln in logs if "deferred_paste disarmed" in ln]
-            self.assertEqual(disarm_lines, ["deferred_paste disarmed (seq=29, reason=focus_changed)"])
+            self.assertTrue(ctrl.is_armed())
+            # Returning to tab-A delivers cleanly
+            allow_return["ok"] = True
+            self.assertTrue(done_evt.wait(timeout=3.0))
+            self.assertEqual(delivered, ["only paste on tab A"])
         finally:
             ctrl.close()
 
@@ -1273,10 +1265,10 @@ class TestDeferredPasteController(unittest.TestCase):
         cases = (
             ("cancel_before_commit", "cancel", "respect_pre_commit", "disarmed", "reason=manual_cancel"),
             ("pasted_during_cancel", "cancel", "pasted", "delivered", "target=Ghostty"),
-            ("pasted_during_new_recording", "new_recording", "pasted", "delivered", "target=Ghostty"),
+            ("pasted_during_invalidate", "invalidate", "pasted", "delivered", "target=Ghostty"),
             ("pasted_during_shutdown", "shutdown", "pasted", "delivered", "target=Ghostty"),
             ("aborted_during_cancel", "cancel", "aborted", "disarmed", "reason=manual_cancel"),
-            ("aborted_during_new_recording", "new_recording", "aborted", "disarmed", "reason=new_recording"),
+            ("aborted_during_invalidate", "invalidate", "aborted", "disarmed", "reason=session_inactive"),
             ("aborted_during_shutdown", "shutdown", "aborted", "disarmed", "reason=close"),
         )
         for name, trigger, deliver_mode, expected_kind, expected_frag in cases:
@@ -1309,14 +1301,13 @@ class TestDeferredPasteController(unittest.TestCase):
                     poll_interval_sec=0.008, settle_sec=0.0,
                 )
                 try:
-                    g = ctrl.bump_generation("rec")
-                    self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="race test", seq_id=61, clipboard_seq=88, shim_instance_id=1, timeout_sec=60))
+                    self.assertTrue(ctrl.enqueue(origin_win=win, text="race test", seq_id=61, fallback_id=88, shim_instance_id=1, timeout_sec=60))
                     phase["in_origin"] = True
                     self.assertTrue(in_deliver.wait(timeout=3.0))
                     if trigger == "cancel":
                         self.assertTrue(ctrl.cancel_matching(61, reason="cancel"))
-                    elif trigger == "new_recording":
-                        ctrl.bump_generation("new_recording")
+                    elif trigger == "invalidate":
+                        ctrl.invalidate_through(61, reason="session_inactive")
                     else:
                         ctrl.shutdown()
                     # External invalidation MUST NOT emit a premature disarmed log while in-flight!
@@ -1360,7 +1351,7 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl_tmux = self._make_controller(
             probe_fn=_probe_tmux,
             deliver_fn=_deliver_tmux,
-            on_pasted_locked=lambda: mono_tmux.__setitem__("t", 105.0),  # post-delivery drift must NOT skew elapsed_ms!
+            on_pasted_locked=lambda _clip=False: mono_tmux.__setitem__("t", 105.0),  # post-delivery drift must NOT skew elapsed_ms!
             on_pasted_after=lambda *a: done_tmux.set(),
             log_fn=logs_tmux.append,
             clock_fn=lambda: mono_tmux["t"],
@@ -1368,9 +1359,8 @@ class TestDeferredPasteController(unittest.TestCase):
             settle_sec=0.0,
         )
         try:
-            g = ctrl_tmux.bump_generation("new_recording")
             self.assertEqual(logs_tmux, [])
-            self.assertTrue(ctrl_tmux.try_arm(capture_gen=g, origin_win=tmux_win, text=secret_speech, seq_id=31, clipboard_seq=81, shim_instance_id=1, timeout_sec=45))
+            self.assertTrue(ctrl_tmux.enqueue(origin_win=tmux_win, text=secret_speech, seq_id=31, fallback_id=81, shim_instance_id=1, timeout_sec=45))
             phase_tmux["in_origin"] = True
             self.assertTrue(done_tmux.wait(timeout=3.0))
             self.assertEqual(
@@ -1386,12 +1376,12 @@ class TestDeferredPasteController(unittest.TestCase):
         finally:
             ctrl_tmux.close()
 
-        # 2) Disarm reasons matrix (probe_failed, clipboard_changed, paste_shortcut, expired, key_activity,
-        #    aborted, manual_cancel, generation_bumped, close) — each emits strictly ONE disarmed log!
+        # 2) Disarm reasons matrix (paste_shortcut, probe_failed, expired, aborted, manual_cancel,
+        #    session_inactive, close) — each emits strictly ONE disarmed log!
         win_g = _ghostty_win(title=secret_title, raw_ax_title=secret_raw_title)
         for scenario in (
-            "clipboard_changed", "paste_shortcut", "probe_failed", "expired",
-            "key_activity", "aborted", "manual_cancel", "generation_bumped", "close",
+            "paste_shortcut", "probe_failed", "expired",
+            "aborted", "manual_cancel", "session_inactive", "close",
         ):
             with self.subTest(disarm_reason=scenario):
                 logs: list[str] = []
@@ -1403,35 +1393,29 @@ class TestDeferredPasteController(unittest.TestCase):
                 def _probe(*a, _sc=scenario, _st=step, **kw):
                     _st["n"] += 1
                     if _st["n"] == 1:
-                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=2)
-                    if _sc == "clipboard_changed":
-                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=91, key_down_count=5, paste_shortcut_seq=2)
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, current_fallback_id=90, key_down_count=5, paste_shortcut_seq=2)
                     if _sc == "paste_shortcut":
-                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=3)
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, consumed_fallback_ids=(90,), key_down_count=5, paste_shortcut_seq=3)
                     if _sc == "probe_failed":
                         return None
-                    if _sc == "key_activity":
-                        kd = 5 if _st["n"] == 2 else 6
-                        return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=90, key_down_count=kd, paste_shortcut_seq=2)
                     if _sc == "aborted":
-                        return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=2)
-                    return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=2)
+                        return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=90, current_fallback_id=90, key_down_count=5, paste_shortcut_seq=2)
+                    return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, current_fallback_id=90, key_down_count=5, paste_shortcut_seq=2)
 
                 ctrl = self._make_controller(
                     probe_fn=_probe, deliver_fn=lambda *a, **kw: "aborted", log_fn=log_fn,
                     clock_fn=(lambda: mono_t["t"]) if scenario == "expired" else time.monotonic,
                     wall_clock_fn=(lambda: wall_t["t"]) if scenario == "expired" else time.time,
-                    poll_interval_sec=0.01, settle_sec=0.015 if scenario == "key_activity" else 0.0,
+                    poll_interval_sec=0.01, settle_sec=0.0,
                 )
                 try:
-                    g = ctrl.bump_generation("rec")
-                    self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win_g, text=secret_speech, seq_id=41, clipboard_seq=90, shim_instance_id=1, paste_shortcut_seq=2, timeout_sec=60))
+                    self.assertTrue(ctrl.enqueue(origin_win=win_g, text=secret_speech, seq_id=41, fallback_id=90, shim_instance_id=1, timeout_sec=60))
                     if scenario == "expired":
                         wall_t["t"] = 2000.0
                     elif scenario == "manual_cancel":
                         self.assertTrue(ctrl.cancel_matching(41, reason="cancel"))
-                    elif scenario == "generation_bumped":
-                        ctrl.bump_generation("")
+                    elif scenario == "session_inactive":
+                        ctrl.invalidate_through(41, reason="session_inactive")
                     elif scenario == "close":
                         ctrl.close()
                     self.assertTrue(disarmed_evt.wait(timeout=3.0), msg=f"scenario={scenario} logs={logs!r}")
@@ -1481,8 +1465,7 @@ class TestDeferredPasteController(unittest.TestCase):
             poll_interval_sec=0.006, settle_sec=0.0,
         )
         try:
-            g = ctrl_wt.bump_generation("rec")
-            self.assertTrue(ctrl_wt.try_arm(capture_gen=g, origin_win=win_g, text=secret_speech, seq_id=55, clipboard_seq=95, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(ctrl_wt.enqueue(origin_win=win_g, text=secret_speech, seq_id=55, fallback_id=95, shim_instance_id=1, timeout_sec=60))
             wt_state["i"] = 1
             self.assertTrue(parked_evt.wait(timeout=3.0), msg=f"logs_wt={logs_wt!r}")
             calls_at_park = wt_state["deliver_calls"]
@@ -1749,12 +1732,12 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
                     "aborted",
                 )
 
-        # 2) Ghostty fails closed on clipboard_seq, key_count_available=False, paste_shortcut_seq mismatch,
+        # 2) Ghostty fails closed on consumed_fallback_ids hit, key_count_available=False,
         #    multi-instance origin or runtime app_instances=2, or Ghostty+tmux_pane without socket; NEVER writes clipboard!
+        #    Note: external clipboard_seq change (43) without 42 in consumed_fallback_ids IS allowed for zero-clipboard direct paste.
         bad_probes = [
-            _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=43, key_down_count=10, paste_shortcut_seq=2),
+            _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, consumed_fallback_ids=(42,), key_down_count=10, paste_shortcut_seq=2),
             _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, key_count_available=False, paste_shortcut_seq=2),
-            _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, paste_shortcut_seq=3),
             _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, paste_shortcut_seq=2, app_instances=2),
         ]
         for bp in bad_probes:
@@ -2331,13 +2314,13 @@ class _FakeMacPlatformForDaemon:
         del shim_instance_id, kw
         return self.probe_state
 
-    def deferred_paste_direct(self, text: str, origin_win: ForegroundWindow, *, seq_id: int, **kw) -> str:
+    def deferred_paste_deliver(self, text: str, origin_win: ForegroundWindow, *, seq_id: int, **kw) -> tuple[str, bool]:
         del origin_win, kw
         if not self.direct_should_succeed:
-            return "aborted"
+            return "aborted", False
         self.direct_deliveries.append((text, seq_id))
         self.direct_done.set()
-        return "pasted"
+        return "pasted", False
 
     def close(self, deadline=None) -> None:
         del deadline
@@ -2368,13 +2351,11 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
             d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
             try:
-                gen = d._deferred_paste.bump_generation("rec")
-                task = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen)
+                task = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win)
                 res_out = d._deliver_for_utterance(task, "ship it", win)
                 self.assertEqual(res_out.reason, "focus_changed")
                 self.assertTrue(task.deferred_armed)
                 self.assertTrue(d._deferred_paste.is_armed())
-                self.assertEqual(d._batch_unpasted_clips, ["ship it"])
                 # Verify armed HUD copy via real _publish_utterance_outcome AND verify diag.jsonl omits deferred_paste_armed
                 st = _Stage1State(t_total0=time.monotonic(), queue_wait_ms=0, win=win)
                 summary = {
@@ -2392,46 +2373,46 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 self.assertEqual(len(diag_rows), 1)
                 self.assertNotIn("deferred_paste_armed", diag_rows[0])
                 self.assertTrue(any(txt == "✓ 已复制 · 切回自动填入" for _, txt, _, _ in plat.hud_calls))
-                # Return to Ghostty -> triggers deferred direct paste & clears _batch_unpasted_clips
+                # Return to Ghostty -> triggers deferred direct paste
                 plat.probe_state = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=10, key_down_count=1)
                 self.assertTrue(plat.direct_done.wait(timeout=3.0))
                 self.assertEqual(plat.direct_deliveries, [("ship it", 1)])
                 # Wait for on_pasted_after HUD call
                 self.assertTrue(plat.deferred_hud_done.wait(timeout=3.0))
-                self.assertEqual(d._batch_unpasted_clips, [])
                 self.assertTrue(any(st == "done" and txt == "✓ 已自动填入" for st, txt, _, _ in plat.hud_calls))
             finally:
                 d.close()
 
-    def test_daemon_multi_sentence_concat_refuses_arm_and_events_disarm(self) -> None:
+    def test_daemon_same_slot_fifo_and_events_disarm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             win = _ghostty_win()
             out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
             d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
             try:
-                # Seed an existing unpasted clip -> multi-sentence concat must NOT arm
-                d._batch_unpasted_clips.append("first sentence")
-                gen = d._deferred_paste.bump_generation("rec")
-                task = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen)
-                d._deliver_for_utterance(task, "second sentence", win)
-                self.assertFalse(task.deferred_armed)
+                # Two focus_changed utterances for the same slot queue FIFO (no "\n\n" concat!)
+                t1 = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win)
+                t2 = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="mic", origin_win=win)
+                d._deliver_for_utterance(t1, "first sentence", win)
+                d._deliver_for_utterance(t2, "second sentence", win)
+                self.assertTrue(t1.deferred_armed)
+                self.assertTrue(t2.deferred_armed)
+                self.assertEqual(d._deferred_paste.pending_count(), 2)
+                d._deferred_paste.invalidate_through(2, reason="reset")
                 self.assertFalse(d._deferred_paste.is_armed())
 
                 # Arm a fresh single utterance, then test unrelated cancel(seq_id=999) + exact cancel + events disarming
-                d._batch_unpasted_clips.clear()
+                next_seq = 10
                 for ev_kind in ("session_inactive", "power_resume", "shim_disconnected", "idle_cancel", "exact_seq_cancel"):
-                    g = d._deferred_paste.bump_generation("rec")
-                    t = _QueuedUtterance(seq_id=10, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=g)
+                    next_seq += 1
+                    d.seq_id = next_seq
+                    t = _QueuedUtterance(seq_id=next_seq, raw_wav=b"", audio_source="mic", origin_win=win)
                     d._deliver_for_utterance(t, "single", win)
                     self.assertTrue(d._deferred_paste.is_armed(), msg=f"failed to arm before {ev_kind}")
-                    d._batch_unpasted_clips.clear()
-                    # Unrelated cancel(seq_id=999) must return not_found AND NOT disarm slot or bump generation!
-                    gen_before = d._deferred_paste.current_generation()
+                    # Unrelated cancel(seq_id=999) must return not_found AND NOT disarm slot!
                     bad_resp = d._exec_cancel_on_lane(seq_id=999)
                     self.assertFalse(bad_resp.get("ok"))
                     self.assertEqual(bad_resp.get("ignored"), "not_found")
                     self.assertTrue(d._deferred_paste.is_armed())
-                    self.assertEqual(d._deferred_paste.current_generation(), gen_before)
                     if ev_kind == "session_inactive":
                         d._on_platform_event({"event": "session_inactive"}, wait=True)
                     elif ev_kind == "power_resume":
@@ -2447,7 +2428,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                         self.assertFalse(any(st == "cancelled" for st, _, _, _ in plat.hud_calls))
                     else:
                         plat.hud_calls.clear()
-                        resp = d._exec_cancel_on_lane(seq_id=10)
+                        resp = d._exec_cancel_on_lane(seq_id=next_seq)
                         self.assertTrue(resp.get("ok"))
                         self.assertTrue(resp.get("cancelled_deferred"))
                         self.assertFalse(any(st == "cancelled" for st, _, _, _ in plat.hud_calls))
@@ -2455,8 +2436,8 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             finally:
                 d.close()
 
-    def test_daemon_a_inflight_b_starts_recording_a_arrives_late_never_arms(self) -> None:
-        """Daemon-level integration: A in-flight -> B starts recording -> A finishes late -> A cannot arm."""
+    def test_daemon_a_inflight_b_starts_recording_a_still_enqueues_and_global_clear_blocks_stale(self) -> None:
+        """v0.27.14: B starting recording pauses delivery rather than killing A; global session_inactive blocks stale A."""
         with tempfile.TemporaryDirectory() as td:
             win = _ghostty_win()
             out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
@@ -2466,30 +2447,25 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 t0 = time.monotonic()
                 res_a_start = d._exec_trigger_on_lane("ptt_start", win, from_hotkey=False, arrival_ts=t0)
                 self.assertTrue(res_a_start.get("ok"))
-                gen_a = d._recording_deferred_gen
                 seq_a = d._recording_seq_id
-                self.assertGreater(gen_a, 0)
-                # Simulate A finishing recording and entering in-flight pipeline
                 with d._lock:
                     d._clear_recording_state_locked()
                     d._recompute_state_locked()
-                task_a = _QueuedUtterance(seq_id=seq_a, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen_a)
+                task_a = _QueuedUtterance(seq_id=seq_a, raw_wav=b"", audio_source="mic", origin_win=win)
 
-                # 2) Utterance B starts recording via real trigger lane (bumps deferred generation!)
+                # 2) Utterance B starts recording -> A finishes late while B is recording -> A STILL enqueues!
                 res_b_start = d._exec_trigger_on_lane("ptt_start", win, from_hotkey=False, arrival_ts=t0 + 1.0)
                 self.assertTrue(res_b_start.get("ok"))
-                gen_b = d._recording_deferred_gen
-                self.assertGreater(gen_b, gen_a)
+                d._deliver_for_utterance(task_a, "utterance A while B records", win)
+                self.assertTrue(task_a.deferred_armed)
+                self.assertTrue(d._deferred_paste.is_armed())
 
-                # Unrelated cancel(seq_id=999) while B is recording must NOT invalidate B's deferred_gen!
-                miss_resp = d._exec_cancel_on_lane(seq_id=999)
-                self.assertFalse(miss_resp.get("ok"))
-                self.assertEqual(miss_resp.get("ignored"), "not_found")
-                self.assertFalse(d._deferred_paste.is_generation_stale(gen_b))
-
-                # 3) Utterance A finishes late while B is recording -> MUST NOT arm deferred paste!
-                d._deliver_for_utterance(task_a, "late utterance A", win)
-                self.assertFalse(task_a.deferred_armed)
+                # 3) Global session_inactive clears mailbox and pushes invalid_through_seq so stale seq_a cannot re-enqueue
+                d._on_platform_event({"event": "session_inactive"}, wait=True)
+                self.assertFalse(d._deferred_paste.is_armed())
+                task_a_stale = _QueuedUtterance(seq_id=seq_a, raw_wav=b"", audio_source="mic", origin_win=win)
+                d._deliver_for_utterance(task_a_stale, "stale after lock", win)
+                self.assertFalse(task_a_stale.deferred_armed)
                 self.assertFalse(d._deferred_paste.is_armed())
             finally:
                 d.close()
@@ -2504,10 +2480,10 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
             try:
                 plat.probe_state = _probe_res(
-                    bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1, paste_shortcut_seq=6
+                    bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10,
+                    consumed_fallback_ids=(10,), key_down_count=1, paste_shortcut_seq=6,
                 )
-                gen = d._deferred_paste.bump_generation("rec")
-                task = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen)
+                task = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win)
                 d._deliver_for_utterance(task, "already manually pasted", win)
                 self.assertFalse(task.deferred_armed)
                 self.assertFalse(d._deferred_paste.is_armed())
@@ -2544,8 +2520,8 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             try:
                 with mock.patch("sys.stderr", stderr_buf):
                     # 1) Arm & deliver -> timestamped armed + delivered logs (zero speech/title)
-                    gen1 = d._deferred_paste.bump_generation("rec")
-                    t1 = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen1)
+                    d.seq_id = 1
+                    t1 = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win)
                     d._deliver_for_utterance(t1, secret_speech, win)
                     self.assertTrue(t1.deferred_armed)
                     st = _Stage1State(t_total0=time.monotonic(), queue_wait_ms=0, win=win)
@@ -2558,8 +2534,8 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
 
                     # 2) Arm & disarm via session_inactive -> timestamped disarmed log
                     plat.probe_state = _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1)
-                    gen2 = d._deferred_paste.bump_generation("rec")
-                    t2 = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen2)
+                    d.seq_id = 2
+                    t2 = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="mic", origin_win=win)
                     d._deliver_for_utterance(t2, secret_speech, win)
                     self.assertTrue(t2.deferred_armed)
                     d._on_platform_event({"event": "session_inactive"}, wait=True)
@@ -2623,51 +2599,50 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             poll_interval_sec=60.0,
         )
         try:
-            gen = ctrl.bump_generation("rec")
             self.assertTrue(
-                ctrl.try_arm(
-                    capture_gen=gen, origin_win=orig_g, text="hello", seq_id=1,
-                    clipboard_seq=11, shim_instance_id=7, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=orig_g, text="hello", seq_id=1,
+                    fallback_id=11, shim_instance_id=7, timeout_sec=60,
                 )
             )
-            slot = ctrl._slot
-            assert slot is not None
+            slot = next(iter(ctrl._slots.values()))
+            head = slot.items[0]
             # Keep waiting on other-app multi-instance; disarm on own-app multi-instance
-            self.assertIsNone(
-                ctrl._probe_failure_reason(
+            self.assertEqual(
+                ctrl._probe_matches_slot(
                     _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=11, app_instances=2),
-                    slot,
-                )
-            )
-            self.assertIsNone(
-                ctrl._probe_failure_reason(
-                    _probe_res(bundle_id="com.googlecode.iterm2", hwnd=303, clipboard_seq=11, app_instances=2),
-                    slot,
-                )
+                    slot.key, head, slot.mode, slot.away_title,
+                ),
+                (False, ""),
             )
             self.assertEqual(
-                ctrl._probe_failure_reason(
-                    _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=11, app_instances=2),
-                    slot,
+                ctrl._probe_matches_slot(
+                    _probe_res(bundle_id="com.googlecode.iterm2", hwnd=303, clipboard_seq=11, app_instances=2),
+                    slot.key, head, slot.mode, slot.away_title,
                 ),
-                "multi_instance",
+                (False, ""),
+            )
+            self.assertEqual(
+                ctrl._probe_matches_slot(
+                    _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=11, app_instances=2),
+                    slot.key, head, slot.mode, slot.away_title,
+                ),
+                (False, "multi_instance"),
             )
             # Same-app multi-instance at arm time with DIFFERENT positive hwnd (999 != 101) is rejected
             probe_box[0] = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=999, clipboard_seq=12, app_instances=2)
-            gen2 = ctrl.bump_generation("rec2")
             self.assertFalse(
-                ctrl.try_arm(
-                    capture_gen=gen2, origin_win=orig_g, text="hello", seq_id=2,
-                    clipboard_seq=12, shim_instance_id=7, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=orig_g, text="hello", seq_id=2,
+                    fallback_id=12, shim_instance_id=7, timeout_sec=60,
                 )
             )
             # Control: identical probe with app_instances=1 arms cleanly in away mode
             probe_box[0] = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=999, clipboard_seq=13, app_instances=1)
-            gen3 = ctrl.bump_generation("rec3")
             self.assertTrue(
-                ctrl.try_arm(
-                    capture_gen=gen3, origin_win=orig_g, text="hello", seq_id=3,
-                    clipboard_seq=13, shim_instance_id=7, timeout_sec=60,
+                ctrl.enqueue(
+                    origin_win=orig_g, text="hello", seq_id=3,
+                    fallback_id=13, shim_instance_id=7, timeout_sec=60,
                 )
             )
         finally:
@@ -2728,6 +2703,139 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                     m_deliver2.assert_not_called()
             finally:
                 plat.close()
+
+    def test_stale_probe_failure_does_not_delete_post_invalidation_item(self) -> None:
+        """M4: Stale probe returning None / key_count_unavailable / multi_instance never wipes items enqueued after probe started."""
+        for mode in ("probe_failed", "key_count_unavailable", "multi_instance"):
+            with self.subTest(mode=mode):
+                win = _ghostty_win()
+                first_worker_probe_entered = threading.Event()
+                release_stale_probe = threading.Event()
+                delivered_evt = threading.Event()
+                delivered: list[tuple[int, str]] = []
+                state = {"calls": 0, "allow_return": False}
+
+                def _probe(*a, _st=state, _mode=mode, _ent=first_worker_probe_entered, _rel=release_stale_probe, **kw):
+                    _st["calls"] += 1
+                    # Call 1 is enqueue() initial away check for seq=1
+                    if _st["calls"] == 1:
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1)
+                    # Call 2 is worker loop probe for seq=1 -> block here until seq=1 invalidated and seq=2 enqueued
+                    if _st["calls"] == 2:
+                        _ent.set()
+                        _rel.wait(timeout=3.0)
+                        if _mode == "probe_failed":
+                            return None
+                        if _mode == "key_count_unavailable":
+                            return _probe_res(
+                                bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10,
+                                key_down_count=None, key_count_available=False,
+                            )
+                        return _probe_res(
+                            bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=10,
+                            key_down_count=1, app_instances=2,
+                        )
+                    # Call 3 is enqueue() initial away check for seq=2; subsequent calls return healthy Ghostty!
+                    if not _st["allow_return"]:
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=20, key_down_count=2)
+                    return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=20, key_down_count=2)
+
+                ctrl = DeferredPasteController(
+                    platform_kind="macos",
+                    deliver_lock=threading.Lock(),
+                    probe_fn=_probe,
+                    deliver_fn=lambda txt, _w, seq_id=0, _d=delivered, **kw: (_d.append((seq_id, txt)), "pasted")[1],
+                    root_cancel_token=CancelToken(),
+                    on_pasted_after=lambda *a, _ev=delivered_evt: _ev.set(),
+                    poll_interval_sec=0.008, settle_sec=0.0,
+                )
+                try:
+                    self.assertTrue(ctrl.enqueue(origin_win=win, text="old seq1", seq_id=1, fallback_id=10, shim_instance_id=1, timeout_sec=60))
+                    self.assertTrue(first_worker_probe_entered.wait(timeout=3.0))
+                    # Invalidate seq=1 and enqueue fresh seq=2 on the same shim while old probe is still blocked!
+                    ctrl.invalidate_through(1, reason="session_inactive")
+                    self.assertTrue(ctrl.enqueue(origin_win=win, text="fresh seq2", seq_id=2, fallback_id=20, shim_instance_id=1, timeout_sec=60))
+                    self.assertEqual(ctrl.pending_count(), 1)
+                    # Release stale probe -> MUST NOT delete seq=2!
+                    state["allow_return"] = True
+                    release_stale_probe.set()
+                    self.assertTrue(delivered_evt.wait(timeout=3.0))
+                    self.assertEqual(delivered, [(2, "fresh seq2")])
+                finally:
+                    release_stale_probe.set()
+                    ctrl.close()
+
+    def test_pause_race_during_second_probe_and_pre_commit_preserves_head_item(self) -> None:
+        """M6: Recording pause activating during post-settle probe or inside pre_commit_check skips paste and preserves head item."""
+        for phase in ("during_post_probe", "during_pre_commit"):
+            with self.subTest(phase=phase):
+                win = _ghostty_win()
+                paused = {"flag": False}
+                pause_triggered = threading.Event()
+                paused_checks_seen = threading.Event()
+                resumed_deliver = threading.Event()
+                delivered: list[str] = []
+                probe_calls = {"n": 0, "after_pause": 0}
+                pause_checks = {"after_pause": 0}
+                deliver_attempts = {"n": 0}
+
+                def _is_paused(_p=paused, _pt=pause_triggered, _pc=pause_checks, _pcs=paused_checks_seen) -> bool:
+                    if _pt.is_set() and _p["flag"]:
+                        _pc["after_pause"] += 1
+                        if _pc["after_pause"] >= 2:
+                            _pcs.set()
+                    return _p["flag"]
+
+                def _probe(*a, _pc=probe_calls, _p=paused, _pt=pause_triggered, _ph=phase, **kw):
+                    _pc["n"] += 1
+                    if _pc["n"] == 1:
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=30, key_down_count=5)
+                    # Call 3 is the post-settle probe inside _attempt_deliver_slot
+                    if _ph == "during_post_probe" and _pc["n"] == 3 and not _pt.is_set():
+                        _p["flag"] = True
+                        _pt.set()
+                    elif _pt.is_set() and _p["flag"]:
+                        _pc["after_pause"] += 1
+                    return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=30, key_down_count=5)
+
+                def _deliver(txt, _w, pre_commit_check=None, _da=deliver_attempts, _p=paused, _pt=pause_triggered, _ph=phase, _d=delivered, **kw):
+                    _da["n"] += 1
+                    if _ph == "during_pre_commit" and not _pt.is_set():
+                        _p["flag"] = True
+                        _pt.set()
+                    if pre_commit_check is not None and not pre_commit_check():
+                        return "aborted"
+                    # Must never paste while paused!
+                    self.assertFalse(_p["flag"])
+                    _d.append(txt)
+                    return "pasted"
+
+                ctrl = DeferredPasteController(
+                    platform_kind="macos",
+                    deliver_lock=threading.Lock(),
+                    probe_fn=_probe,
+                    deliver_fn=_deliver,
+                    root_cancel_token=CancelToken(),
+                    is_paused_fn=_is_paused,
+                    on_pasted_after=lambda *a, _ev=resumed_deliver: _ev.set(),
+                    poll_interval_sec=0.008, settle_sec=0.005,
+                )
+                try:
+                    self.assertTrue(ctrl.enqueue(origin_win=win, text="survives pause race", seq_id=31, fallback_id=30, shim_instance_id=1, timeout_sec=60))
+                    self.assertTrue(pause_triggered.wait(timeout=3.0))
+                    self.assertTrue(paused_checks_seen.wait(timeout=3.0))
+                    self.assertEqual(probe_calls["after_pause"], 0, "worker loop must skip probes while paused (B2)")
+                    self.assertEqual(delivered, [])
+                    self.assertEqual(ctrl.pending_count(), 1)
+                    if phase == "during_post_probe":
+                        self.assertEqual(deliver_attempts["n"], 0)
+                    # Unpause -> item delivers cleanly!
+                    paused["flag"] = False
+                    ctrl.wake()
+                    self.assertTrue(resumed_deliver.wait(timeout=3.0))
+                    self.assertEqual(delivered, ["survives pause race"])
+                finally:
+                    ctrl.close()
 
 
 if __name__ == "__main__":

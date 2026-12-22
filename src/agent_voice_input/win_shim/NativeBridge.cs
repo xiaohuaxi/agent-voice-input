@@ -94,6 +94,8 @@ public static partial class VoiceWinShim {
     private static PowerResumeDebouncer _powerResumeDebouncer = new PowerResumeDebouncer();
     private static readonly Dictionary<string, SoundPlayer> _tones = new Dictionary<string, SoundPlayer>(StringComparer.OrdinalIgnoreCase);
     private static uint _mainTid = 0, _targetVk = 0xA3;
+    private static long _physicalKeyDownCount = 0L;
+    private static long _pasteShortcutSeq = 0L;
     private static bool _isPtt = false, _keyTest = false, _hasQuitTimer = false;
     private static WinHotkeyEngine _hotkeyEngine = null;
     private static System.Windows.Forms.Timer _holdHintTimer = null;
@@ -213,18 +215,54 @@ public static partial class VoiceWinShim {
         return ElapsedStopwatchMs(startTick, Stopwatch.GetTimestamp()) >= (long)deadlineMs;
     }
 
-    public static void QueryForeground(out long hwnd, out string procName, out string title) {
-        IntPtr h = GetForegroundWindow(); hwnd = h.ToInt64(); procName = ""; title = "";
+    public static long PhysicalKeyDownCount { get { return Interlocked.Read(ref _physicalKeyDownCount); } }
+    public static long PasteShortcutSeq { get { return Interlocked.Read(ref _pasteShortcutSeq); } }
+    public static uint GetClipboardSeq() { return GetClipboardSequenceNumber(); }
+
+    public static bool IsWindowsPasteShortcutDown(uint vk, bool ctrlDown, bool shiftDown, bool altDown, bool winDown) {
+        if (vk == VK_V && ctrlDown && !altDown && !winDown) return true;
+        if (vk == VK_INSERT && shiftDown && !ctrlDown && !altDown && !winDown) return true;
+        return false;
+    }
+
+    public static bool IsAnyMouseButtonDown() {
+        return IsVkPhysicallyDown(0x01u) || IsVkPhysicallyDown(0x02u) || IsVkPhysicallyDown(0x04u);
+    }
+
+    public static void QueryForeground(out long hwnd, out int pid, out string procName, out string title) {
+        IntPtr h = GetForegroundWindow(); hwnd = h.ToInt64(); pid = 0; procName = ""; title = "";
         if (h == IntPtr.Zero) return;
         StringBuilder sb = new StringBuilder(1024); GetWindowText(h, sb, sb.Capacity); title = sb.ToString();
-        int pid; GetWindowThreadProcessId(h, out pid);
+        GetWindowThreadProcessId(h, out pid);
         if (pid > 0) { try { using (Process p = Process.GetProcessById(pid)) { procName = p.ProcessName ?? ""; } } catch { procName = ""; } }
     }
 
+    public static void QueryForeground(out long hwnd, out string procName, out string title) {
+        int ignoredPid;
+        QueryForeground(out hwnd, out ignoredPid, out procName, out title);
+    }
+
+    public static void QueryDeferredProbe(long[] wantHwnds, out long hwnd, out int pid, out string title) {
+        IntPtr h = GetForegroundWindow(); hwnd = h.ToInt64(); pid = 0; title = "";
+        if (h == IntPtr.Zero) return;
+        GetWindowThreadProcessId(h, out pid);
+        bool wantTitle = (wantHwnds == null || wantHwnds.Length == 0);
+        if (!wantTitle) {
+            for (int i = 0; i < wantHwnds.Length; i++) {
+                if (wantHwnds[i] == hwnd) { wantTitle = true; break; }
+            }
+        }
+        if (wantTitle) {
+            StringBuilder sb = new StringBuilder(1024);
+            GetWindowText(h, sb, sb.Capacity);
+            title = sb.ToString();
+        }
+    }
+
     private static void EnqueueTrigger(string kind, uint vk, uint scan, bool ext, bool isDown, bool tainted, int holdMs = 0) {
-        long hwnd = 0; string proc = "", title = "";
-        if (kind == "toggle" || kind == "ptt_start" || kind == "ptt_stop" || kind == "hold_cancel") QueryForeground(out hwnd, out proc, out title);
-        EvtQueue.Enqueue(new ShimEvent { Kind = kind, Vk = vk, Scan = scan, Extended = ext, IsDown = isDown, Tainted = tainted, Hwnd = hwnd, Process = proc, Title = title, HoldMs = holdMs, TsMs = GetTickCount64() });
+        long hwnd = 0; int pid = 0; string proc = "", title = "";
+        if (kind == "toggle" || kind == "ptt_start" || kind == "ptt_stop" || kind == "hold_cancel") QueryForeground(out hwnd, out pid, out proc, out title);
+        EvtQueue.Enqueue(new ShimEvent { Kind = kind, Vk = vk, Scan = scan, Extended = ext, IsDown = isDown, Tainted = tainted, Hwnd = hwnd, Pid = pid, Process = proc, Title = title, HoldMs = holdMs, TsMs = GetTickCount64() });
         if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
     }
 
@@ -305,6 +343,19 @@ public static partial class VoiceWinShim {
                     PostThreadMessage(_mainTid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
                     return CallNextHookEx(_hook, nCode, wParam, lParam);
                 }
+                if (isDown) {
+                    Interlocked.Increment(ref _physicalKeyDownCount);
+                    if (!_keyTest) {
+                        bool ctrlDown = IsVkPhysicallyDown(0x11u) || IsVkPhysicallyDown(0xA2u) || IsVkPhysicallyDown(0xA3u);
+                        bool shiftDown = IsVkPhysicallyDown(0x10u) || IsVkPhysicallyDown(0xA0u) || IsVkPhysicallyDown(0xA1u);
+                        bool altDown = IsVkPhysicallyDown(0x12u) || IsVkPhysicallyDown(0xA4u) || IsVkPhysicallyDown(0xA5u);
+                        bool winDown = IsVkPhysicallyDown(0x5Bu) || IsVkPhysicallyDown(0x5Cu);
+                        if (IsWindowsPasteShortcutDown(vk, ctrlDown, shiftDown, altDown, winDown)) {
+                            Interlocked.Increment(ref _pasteShortcutSeq);
+                            RecordPhysicalPasteShortcut();
+                        }
+                    }
+                }
                 if (_hotkeyEngine != null && (isDown || isUp)) {
                     HotkeyStepResult step = _hotkeyEngine.ProcessKeyEvent(vk, kb.scanCode, ext, isDown, isUp, GetTickCount64(), IsVkPhysicallyDown);
                     ApplyHotkeyStep(step);
@@ -346,6 +397,12 @@ public static partial class VoiceWinShim {
             if (_hud != null && !_hud.IsDisposed) _hud.SetHoldCancelPreview(false, _headlessHudMode);
         }
         EvtQueue.Enqueue(new ShimEvent { Kind = "power_resume", TsMs = nowMs });
+        if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static void OnSessionInactive(ulong nowMs) {
+        if (_keyTest) return;
+        EvtQueue.Enqueue(new ShimEvent { Kind = "session_inactive", TsMs = nowMs });
         if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
     }
 

@@ -29,14 +29,20 @@ from .app_scope import (
 )
 from .cancel import CancelToken, OperationCancelled, deadline_after, sleep_cooperative, step_timeout
 from .config import Config, ConfigError, redact_secrets, validate_hotkey_for_platform
+from .deferred_paste import (
+    extract_windows_title_anchor,
+    normalize_explicit_windows_shell_title,
+)
 from .hud import resolve_ui_language
 from .platform_common import (
+    DeferredProbeResult,
     ForegroundWindow,
     JsonlShimMixin,
     MicrophoneUnavailableError,
     NoMicrophoneError,
     PasteHoldDeadlineTracker,
     PasteOutcome,
+    _ShimWriter,
     _ShimWriteTimeout,
     effective_paste_hold_timeout_sec,
     foreground_identity_matches,
@@ -47,11 +53,13 @@ from .platform_common import (
     invoke_silence_alert_callback,
     make_once_commit_guard,
     normalize_terminal_title_for_drift,
+    parse_consumed_fallback_ids,
+    parse_deferred_probe_reply,
+    parse_optional_int,
     silence_peak_threshold,
     stream_key_test_proc,
 )
-from .remote_foreground import is_explicit_windows_shell_title
-from .session_model import parse_window_title_hint
+from .remote_foreground import parse_window_host_tag
 
 SHIM_SCRIPT = Path(__file__).resolve().with_name("win_shim.ps1")
 WIN_SHIM_DIR = Path(__file__).resolve().with_name("win_shim")
@@ -62,6 +70,8 @@ WIN_FG_PROBE_BUDGET_SEC: float = 3.0
 WIN_STANDALONE_FG_PROBE_TIMEOUT_SEC: float = 5.0
 WIN_DELIVER_WORK_BUDGET_SEC: float = 8.0
 WIN_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
+WIN_DEFERRED_MIN_NATIVE_DEADLINE_MS: int = 200
+WIN_DEFERRED_RPC_HEADROOM_SEC: float = 0.30
 # Keep aligned with win_shim/ClipboardGuard.cs ClipRestoreDelayMs (1200ms).
 WIN_CLIP_RESTORE_DELAY_SEC: float = 1.2
 WIN_WASAPI_REC_START_TIMEOUT_SEC: float = 8.0
@@ -71,11 +81,36 @@ WIN_COLD_START_PROGRESS_MSG: str = (
 )
 
 
-def normalize_explicit_windows_shell_title(window_title: str) -> str:
-    """Return normalized explicit Windows shell prompt title preserving tab/tmux indices, or ``''``."""
-    if not is_explicit_windows_shell_title(window_title):
-        return ""
-    return normalize_terminal_title_for_drift(window_title).replace("\\", "/").lower()
+def _build_win_paste_title_guards(origin_window: ForegroundWindow | None) -> tuple[bool, dict[str, Any]]:
+    """Build mutually exclusive Windows/WSL2 terminal title guards shared by live & deferred paste."""
+    if origin_window is None:
+        return False, {}
+    origin_proc = normalize_app_token(origin_window.process)
+    is_term_guard = is_windows_terminal_process(origin_proc) or is_dedicated_ssh_client_window(
+        origin_window, is_windows=True
+    )
+    if not is_term_guard:
+        return False, {}
+    _, host_ambiguous, host_malformed = parse_window_host_tag(origin_window.title)
+    if host_ambiguous or host_malformed:
+        norm = normalize_terminal_title_for_drift(origin_window.title)
+        guards: dict[str, Any] = {"expect_host_tag": "__ambiguous__"}
+        if norm:
+            guards["expect_title"] = norm
+        return True, guards
+    anchor = extract_windows_title_anchor(origin_window.title)
+    if anchor is None:
+        # Generic bare-shell titles are excluded from deferred auto-paste, but live immediate
+        # paste still keeps expect_title so switching to a differently titled tab is caught.
+        norm = normalize_terminal_title_for_drift(origin_window.title)
+        return True, ({"expect_title": norm} if norm else {})
+    kind, val = anchor
+    if kind == "tok":
+        tok, host_tag, cli = val
+        return True, {"expect_session_token": tok, "expect_host_tag": host_tag, "expect_cli": cli}
+    if kind == "shell":
+        return True, {"expect_shell_title": str(val)}
+    return True, {"expect_title": str(val)}
 
 
 def list_win_shim_sources(
@@ -357,6 +392,7 @@ class WinShimPlatformBase(JsonlShimMixin):
     _shim_graceful = False
     _shim_ready_timeout = WIN_SHIM_COLD_TIMEOUT_SEC
     _shim_label = "win_shim"
+    _deferred_platform_kind = "windows"
     clipboard_paste_settle_sec: float = WIN_CLIP_RESTORE_DELAY_SEC
     async_clipboard_restore_sec: float = WIN_CLIP_RESTORE_DELAY_SEC
 
@@ -397,6 +433,7 @@ class WinShimPlatformBase(JsonlShimMixin):
         self._winmm_starting = False
         self._winmm_rpc_dispatched = False
         self._last_clipboard_paste_mono: float = 0.0
+        self._last_paste_shim_id: int = 0
         self._rec_writer: Any = None
         self._pending_winmm_lost_reason = ""
         self._pending_winmm_recovered_gaps: list[int] = []
@@ -500,9 +537,10 @@ class WinShimPlatformBase(JsonlShimMixin):
         hwnd = int(d.get("hwnd") or 0)
         proc = str(d.get("process") or "")
         title = str(d.get("title") or "")
+        pid = int(d.get("pid") or 0)
         if hwnd <= 0 and not proc and not title:
             return ForegroundWindow(origin_drifted=True)
-        return ForegroundWindow(hwnd, proc, title)
+        return ForegroundWindow(hwnd, proc, title, pid=pid)
 
     def _idle_audio_backend_name(self) -> str:
         return "winmm"
@@ -721,9 +759,10 @@ class WinShimPlatformBase(JsonlShimMixin):
         hwnd = int(r.get("hwnd") or 0)
         proc = str(r.get("process") or "")
         title = str(r.get("title") or "")
+        pid = int(r.get("pid") or 0)
         if hwnd <= 0 and not proc and not title:
             return ForegroundWindow(origin_drifted=True)
-        return ForegroundWindow(hwnd, proc, title)
+        return ForegroundWindow(hwnd, proc, title, pid=pid)
 
     def capture_lightweight_origin(
         self,
@@ -1181,16 +1220,28 @@ class WinShimPlatformBase(JsonlShimMixin):
         deadline: float | None = None,
         raise_not_sent: bool = False,
     ) -> dict[str, Any]:
-        return (
-            self._shim_rpc(
-                req,
-                timeout_sec=timeout_sec,
-                allow_retry=False,
-                deadline=deadline,
-                raise_not_sent=raise_not_sent,
-            )
-            or {}
-        )
+        tls = getattr(self, "_rpc_tls", None)
+        if tls is not None:
+            tls.last_sent_shim_id = 0
+        res = self._shim_rpc(
+            req, timeout_sec=timeout_sec, allow_retry=False,
+            deadline=deadline, raise_not_sent=raise_not_sent,
+        ) or {}
+        sent_sid = int(getattr(tls, "last_sent_shim_id", 0) or 0) if tls is not None else 0
+        self._last_paste_shim_id = sent_sid or self.current_shim_instance_id()
+        return res
+
+    @staticmethod
+    def _extract_fallback_receipt(
+        res: Mapping[str, Any], sent_shim_id: int
+    ) -> tuple[int | None, int, int | None, tuple[int, ...]]:
+        cseq = parse_optional_int(res.get("clipboard_seq"))
+        pseq = parse_optional_int(res.get("paste_shortcut_seq"))
+        consumed = parse_consumed_fallback_ids(res.get("consumed_fallback_ids"))
+        eff_cseq = cseq if (sent_shim_id > 0 and cseq is not None and cseq > 0) else None
+        eff_sid = sent_shim_id if (sent_shim_id > 0 and (eff_cseq is not None or consumed)) else 0
+        eff_pseq = pseq if (eff_cseq is not None and pseq is not None and pseq >= 0) else None
+        return eff_cseq, eff_sid, eff_pseq, consumed
 
     def deliver_text(
         self,
@@ -1199,7 +1250,6 @@ class WinShimPlatformBase(JsonlShimMixin):
         target_hwnd: int = 0,
         *,
         origin_window: ForegroundWindow | None = None,
-        fallback_clipboard_text: str | None = None,
         suppress_beep: bool | Callable[[], bool] = False,
         is_cancelled: Callable[[], bool] | None = None,
         before_clipboard_write: Callable[[], None] | None = None,
@@ -1209,6 +1259,7 @@ class WinShimPlatformBase(JsonlShimMixin):
     ) -> PasteOutcome:
         eff_hwnd = target_hwnd or (origin_window.hwnd if origin_window is not None else 0)
         origin_proc = normalize_app_token(origin_window.process) if origin_window is not None else ""
+        origin_pid = int(origin_window.pid) if (origin_window is not None and origin_window.pid > 0) else 0
         known_origin = (eff_hwnd > 0) or bool(origin_proc)
         expect_terminal = not known_origin
         paste_chord = resolve_windows_paste_chord(origin_proc) if origin_proc else "ctrl_v"
@@ -1224,20 +1275,13 @@ class WinShimPlatformBase(JsonlShimMixin):
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", "")
             fb_req: dict[str, Any] = {
-                "cmd": "paste",
-                "seq_id": seq_id,
-                "text": text,
-                "target_hwnd": eff_hwnd,
-                "expect_terminal": expect_terminal,
-                "expect_process": origin_proc,
-                "paste_chord": paste_chord,
-                "force_clipboard_only": True,
-                "deadline_ms": 3800,
+                "cmd": "paste", "seq_id": seq_id, "text": text, "target_hwnd": eff_hwnd,
+                "expect_terminal": expect_terminal, "expect_process": origin_proc,
+                "paste_chord": paste_chord, "force_clipboard_only": True, "deadline_ms": 3800,
             }
-            if fallback_clipboard_text is not None:
-                fb_req["fallback_text"] = fallback_clipboard_text
             if silent_focus_beep or bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
                 fb_req["suppress_beep"] = True
+            self._last_paste_shim_id = 0
             try:
                 res_fb = self._dispatch_paste_rpc(fb_req, timeout_sec=5.0, deadline=rpc_deadline)
             except Exception:
@@ -1246,12 +1290,14 @@ class WinShimPlatformBase(JsonlShimMixin):
                 return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
             clip_ok = bool(res_fb.get("clipboard"))
             fg_proc_fb = str(res_fb.get("fg_process") or "")
+            fb_sid = self._last_paste_shim_id or self.current_shim_instance_id()
+            eff_cseq, eff_sid, eff_pseq, consumed = (
+                self._extract_fallback_receipt(res_fb, fb_sid) if clip_ok else (None, 0, None, ())
+            )
             return PasteOutcome(
-                False,
-                clip_ok,
-                reason if clip_ok else str(res_fb.get("reason") or "clipboard_failed"),
-                fg_proc_fb,
-                used_clipboard_paste=False,
+                False, clip_ok, reason if clip_ok else str(res_fb.get("reason") or "clipboard_failed"),
+                fg_proc_fb, used_clipboard_paste=False, clipboard_seq=eff_cseq,
+                shim_instance_id=eff_sid, paste_shortcut_seq=eff_pseq, consumed_fallback_ids=consumed,
             )
 
         if cancelled_fn():
@@ -1264,22 +1310,7 @@ class WinShimPlatformBase(JsonlShimMixin):
             return _fallback_clipboard_via_shim("clipboard_only", silent_focus_beep=True)
         if origin_window is not None and origin_window.origin_drifted:
             return _fallback_clipboard_via_shim()
-        orig_session_tok = ""
-        orig_shell_title = ""
-        orig_norm_title = ""
-        is_term_guard_window = origin_window is not None and (
-            is_windows_terminal_process(origin_proc)
-            or is_dedicated_ssh_client_window(origin_window, is_windows=True)
-        )
-        if is_term_guard_window:
-            assert origin_window is not None
-            orig_hint = parse_window_title_hint(origin_window.title)
-            if orig_hint is not None:
-                orig_session_tok = orig_hint.session_token
-            else:
-                orig_shell_title = normalize_explicit_windows_shell_title(origin_window.title)
-                if not orig_shell_title:
-                    orig_norm_title = normalize_terminal_title_for_drift(origin_window.title)
+        is_term_guard_window, title_guards = _build_win_paste_title_guards(origin_window)
 
         hold_timeout_sec = self._effective_paste_hold_timeout_sec()
         ptt_dynamic_idle = (
@@ -1410,7 +1441,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                 post_fg is not None
                 and known_origin
                 and not is_term_guard_window
-                and not (orig_session_tok or orig_shell_title or orig_norm_title)
+                and not title_guards
                 and ((eff_hwnd <= 0) or (post_fg.hwnd == eff_hwnd))
                 and ((not origin_proc) or (normalize_app_token(post_fg.process) == origin_proc))
             ):
@@ -1427,22 +1458,17 @@ class WinShimPlatformBase(JsonlShimMixin):
             "paste_chord": paste_chord,
             "deadline_ms": 3800,
         }
-        if orig_session_tok:
-            req["expect_session_token"] = orig_session_tok
-        elif orig_shell_title:
-            req["expect_shell_title"] = orig_shell_title
-        elif orig_norm_title:
-            req["expect_title"] = orig_norm_title
+        if origin_pid > 0:
+            req["expect_pid"] = origin_pid
+        if title_guards:
+            req.update(title_guards)
         elif expect_desktop_title:
             req["expect_desktop_title"] = expect_desktop_title
-        if fallback_clipboard_text is not None and fallback_clipboard_text != text:
-            req["fallback_text"] = fallback_clipboard_text
         if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
             req["suppress_beep"] = True
+        self._last_paste_shim_id = 0
         try:
-            res = self._dispatch_paste_rpc(
-                req, timeout_sec=5.0, deadline=work_deadline, raise_not_sent=True
-            )
+            res = self._dispatch_paste_rpc(req, timeout_sec=5.0, deadline=work_deadline, raise_not_sent=True)
         except (_ShimWriteTimeout, BrokenPipeError) as exc:
             if isinstance(exc, BrokenPipeError) or exc.write_status == "not_sent":
                 # Confirmed zero bytes sent for paste RPC: safe to try one bounded clipboard-only fallback.
@@ -1450,11 +1476,8 @@ class WinShimPlatformBase(JsonlShimMixin):
                 if ns_fb.clipboard:
                     return ns_fb
                 return PasteOutcome(
-                    False,
-                    False,
-                    "paste_not_sent" if ns_fb.reason == "shim_paste_unconfirmed" else ns_fb.reason,
-                    origin_proc,
-                    used_clipboard_paste=False,
+                    False, False, "paste_not_sent" if ns_fb.reason == "shim_paste_unconfirmed" else ns_fb.reason,
+                    origin_proc, used_clipboard_paste=False,
                 )
             return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
         except Exception:
@@ -1484,10 +1507,124 @@ class WinShimPlatformBase(JsonlShimMixin):
         used_clip_paste = bool(pasted and clip_ok)
         if used_clip_paste:
             self._last_clipboard_paste_mono = time.monotonic()
-        return PasteOutcome(
-            pasted,
-            clip_ok,
-            reason,
-            fg_proc,
-            used_clipboard_paste=used_clip_paste,
+        sent_sid = self._last_paste_shim_id or self.current_shim_instance_id()
+        eff_cseq, eff_sid, eff_pseq, consumed = (
+            self._extract_fallback_receipt(res, sent_sid) if (not pasted and clip_ok) else (None, 0, None, ())
         )
+        return PasteOutcome(
+            pasted, clip_ok, reason, fg_proc, used_clipboard_paste=used_clip_paste,
+            clipboard_seq=eff_cseq, shim_instance_id=eff_sid,
+            paste_shortcut_seq=eff_pseq, consumed_fallback_ids=consumed,
+        )
+
+    def deferred_paste_probe(
+        self,
+        shim_instance_id: int,
+        *,
+        want_hwnds: tuple[int, ...] | list[int] = (),
+        timeout_sec: float = 0.5,
+        cancel_token: CancelToken | None = None,
+        **_: Any,
+    ) -> DeferredProbeResult | None:
+        hwnds = sorted({int(h) for h in want_hwnds if isinstance(h, int) and not isinstance(h, bool) and h > 0})
+        res = self._shim_instance_rpc(
+            shim_instance_id, {"cmd": "deferred_probe", "want_hwnds": hwnds},
+            timeout_sec=max(0.1, float(timeout_sec)), cancel_token=cancel_token,
+            transient_on_timeout=True,
+        )
+        return None if res is None else parse_deferred_probe_reply(res)
+
+    def deferred_paste_deliver(
+        self,
+        text: str,
+        origin_win: ForegroundWindow,
+        *,
+        seq_id: int,
+        shim_instance_id: int = 0,
+        clear_after_paste_if_fallback_id: int = 0,
+        expected_key_down_count: int | None = None,
+        expected_paste_shortcut_seq: int | None = None,
+        pre_commit_check: Callable[[], bool] | None = None,
+        on_consumed_fallback_ids: Callable[[tuple[int, ...]], None] | None = None,
+        cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
+        **_: Any,
+    ) -> tuple[str, bool]:
+        if not text or (cancel_token is not None and cancel_token.is_cancelled()):
+            return "aborted", False
+        writer = self._get_live_writer_for_instance(shim_instance_id)
+        if writer is None or extract_windows_title_anchor(origin_win.title) is None:
+            return "aborted", False
+        _, title_guards = _build_win_paste_title_guards(origin_win)
+        if not title_guards:
+            return "aborted", False
+        origin_proc = normalize_app_token(origin_win.process)
+        max_dl = deadline_after(WIN_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
+        eff_dl = max_dl if deadline is None else min(max_dl, float(deadline))
+        if pre_commit_check is not None and not pre_commit_check():
+            return "aborted", False
+        # Compute RPC and native budgets strictly after pre_commit_check() returns,
+        # immediately before _shim_rpc, so rpc_timeout - native_deadline_ms/1000 >= 0.30s.
+        rem_now = eff_dl - time.monotonic()
+        rpc_timeout = min(5.0, rem_now)
+        native_deadline_ms = min(3800, int((rpc_timeout - WIN_DEFERRED_RPC_HEADROOM_SEC) * 1000))
+        if (
+            native_deadline_ms < WIN_DEFERRED_MIN_NATIVE_DEADLINE_MS
+            or (cancel_token is not None and cancel_token.is_cancelled())
+        ):
+            return "aborted", False
+        req: dict[str, Any] = {
+            "cmd": "paste", "seq_id": seq_id, "text": text,
+            "target_hwnd": origin_win.hwnd, "expect_pid": origin_win.pid,
+            "expect_terminal": False, "expect_process": origin_proc,
+            "paste_chord": resolve_windows_paste_chord(origin_proc) if origin_proc else "ctrl_v",
+            "no_fallback_write": True, "suppress_beep": True,
+            "deadline_ms": native_deadline_ms,
+            **title_guards,
+        }
+        if clear_after_paste_if_fallback_id > 0:
+            req["clear_after_paste_if_fallback_id"] = int(clear_after_paste_if_fallback_id)
+        if expected_key_down_count is not None:
+            req["expected_key_down_count"] = int(expected_key_down_count)
+        if expected_paste_shortcut_seq is not None:
+            req["expected_paste_shortcut_seq"] = int(expected_paste_shortcut_seq)
+        try:
+            res = self._shim_rpc(
+                req, timeout_sec=rpc_timeout, allow_retry=False,
+                target_writer=writer, deadline=eff_dl, cancel_token=cancel_token, raise_not_sent=True,
+            )
+        except _ShimWriteTimeout as exc:
+            return ("retry_later", False) if exc.write_status == "not_sent" else ("aborted", False)
+        except (OperationCancelled, BrokenPipeError, Exception):
+            return "aborted", False
+        if not isinstance(res, dict) or res.get("ok") is False or "error" in res:
+            return "aborted", False
+        consumed = parse_consumed_fallback_ids(res.get("consumed_fallback_ids"))
+        if consumed and on_consumed_fallback_ids is not None:
+            try:
+                on_consumed_fallback_ids(consumed)
+            except Exception:
+                pass
+        if bool(res.get("pasted")):
+            self._last_clipboard_paste_mono = time.monotonic()
+            return "pasted", True
+        reason = str(res.get("reason") or "aborted")
+        if reason == "paste_shortcut_activity":
+            if clear_after_paste_if_fallback_id > 0 and clear_after_paste_if_fallback_id in consumed:
+                return "aborted", False
+            return "retry_later", False
+        if reason == "send_input_partial":
+            self._last_clipboard_paste_mono = time.monotonic()
+            return "aborted", True
+        if reason == "send_input_failed":
+            sent_val = parse_optional_int(res.get("send_input_sent"))
+            if sent_val is None or sent_val == 0:
+                return "retry_backoff", False
+            self._last_clipboard_paste_mono = time.monotonic()
+            return "aborted", True
+        retry_reasons = (
+            "focus_changed", "hotkey_held", "input_held", "key_activity",
+            "unrestorable_snapshot", "clipboard_open_failed", "paste_deadline_exceeded",
+            "clipboard_changed",
+        )
+        return ("retry_later", False) if reason in retry_reasons else ("aborted", False)

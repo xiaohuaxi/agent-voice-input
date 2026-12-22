@@ -53,7 +53,8 @@ func buildPasteCmdVReplyPayload(
     reason: String,
     fgName: String,
     clipSeq: Int?,
-    pasteShortcutSeq: Int? = nil
+    pasteShortcutSeq: Int? = nil,
+    consumedFallbackIds: [Int]? = nil
 ) -> [String: Any] {
     var payload: [String: Any] = [
         "type": "reply", "reply": "paste_cmd_v", "seq_id": seqId, "ok": ok,
@@ -66,6 +67,9 @@ func buildPasteCmdVReplyPayload(
         if let pSeq = pasteShortcutSeq {
             payload["paste_shortcut_seq"] = pSeq
         }
+    }
+    if let consumed = consumedFallbackIds {
+        payload["consumed_fallback_ids"] = consumed
     }
     return payload
 }
@@ -138,7 +142,6 @@ func evaluatePasteFocusMatch(
 
 func executeManagedPasteGate(
     pasteText: String,
-    fallbackText: String,
     expectation: PasteFocusExpectation,
     deadlineMonoMs: UInt64,
     preChangeCount: Int,
@@ -160,7 +163,7 @@ func executeManagedPasteGate(
     let focus = checkFocus()
     if !focus.matched {
         // (c) Focus drifted: cancel pending restore & persist fallback
-        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(pasteText)
         return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "focus_changed" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
     }
     if expectation.hasTitleExpectation {
@@ -171,19 +174,19 @@ func executeManagedPasteGate(
             expectSessionToken: expectation.sessionToken,
             expectTitle: expectation.title
         ) {
-            let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+            let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(pasteText)
             return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "focus_changed" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
         }
     }
     if isHotkeyOrModifierHeld() {
         // (c) Modifier/hotkey held: cancel pending restore & persist fallback
-        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(pasteText)
         return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "key_held" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
     }
     // (d) Same window & keys released: if clipboard changed during read, drop snapshot (no recapture, no refusal)
     let effectiveSnap: PasteboardGuard.ClipSnap? = (pasteboardGuard.currentChangeCount == preChangeCount) ? snap : nil
     guard let postCmdV = prepareCmdV() else {
-        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(pasteText)
         return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "cgevent_failed" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
     }
     // Atomic main-thread sequence (<1ms, zero async, zero focus re-check):
@@ -198,7 +201,6 @@ func executeManagedPasteGate(
 
 func runManagedPastePipeline(
     pasteText: String,
-    fallbackText: String,
     expectation: PasteFocusExpectation,
     deadlineMonoMs: UInt64,
     pasteboardGuard: PasteboardGuard,
@@ -214,7 +216,6 @@ func runManagedPastePipeline(
         let finishManagedPaste: (String?, Int, Int) -> Void = { probedTitle, probedPid, probedHwnd in
             let outcome = executeManagedPasteGate(
                 pasteText: pasteText,
-                fallbackText: fallbackText,
                 expectation: expectation,
                 deadlineMonoMs: deadlineMonoMs,
                 preChangeCount: preChangeCount,
@@ -242,7 +243,7 @@ func runManagedPastePipeline(
         }
         let preFocus = checkFocus()
         if !preFocus.matched || preFocus.pid <= 0 {
-            let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fallbackText)
+            let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(pasteText)
             completion(ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "focus_changed" : "clipboard_failed", fgName: preFocus.fgName, ok: true, clipSeq: clipSeq))
             return
         }
@@ -473,6 +474,7 @@ struct MacShimMain {
             if !isKeyTest && canMonitorPasteShortcut && rawKind == .keyDown
                 && isPasteShortcutEvent(keyCode: ev.keyCode, modifierFlags: ev.modifierFlags) {
                 pasteShortcutSeq &+= 1
+                pasteboardGuard.recordPhysicalPasteShortcut()
             }
             if isKeyTest && rawKind == .keyDown && ev.keyCode == 0x35 { cleanupAndExit(0) }
 
@@ -612,27 +614,56 @@ struct MacShimMain {
                                 }
                             }
                         case "deferred_probe":
-                            let wantBundle = (obj["want_bundle_id"] as? String) ?? ""
-                            let wantTitleHwnd = (obj["want_title_for_hwnd"] as? Int) ?? ((obj["want_title_for_hwnd"] as? NSNumber)?.intValue ?? 0)
+                            var wantBundles: [String] = []
+                            if let arr = obj["want_bundle_ids"] as? [Any] {
+                                for raw in arr {
+                                    if let s = raw as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        wantBundles.append(s)
+                                    }
+                                }
+                            }
+                            if let singleBundle = obj["want_bundle_id"] as? String, !singleBundle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                wantBundles.append(singleBundle)
+                            }
+                            var wantTitleHwnds: [Int] = []
+                            if let arr = obj["want_title_for_hwnds"] as? [Any] {
+                                for raw in arr {
+                                    if let n = raw as? Int, n > 0 {
+                                        wantTitleHwnds.append(n)
+                                    } else if let n = (raw as? NSNumber)?.intValue, n > 0 {
+                                        wantTitleHwnds.append(n)
+                                    }
+                                }
+                            }
+                            let singleTitleHwnd = (obj["want_title_for_hwnd"] as? Int) ?? ((obj["want_title_for_hwnd"] as? NSNumber)?.intValue ?? 0)
+                            if singleTitleHwnd > 0 {
+                                wantTitleHwnds.append(singleTitleHwnd)
+                            }
                             let frontmost = NSWorkspace.shared.frontmostApplication
                             let bundleId = (frontmost?.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                             let appPid = Int(frontmost?.processIdentifier ?? 0)
                             let appInstances = appPid > 0 ? runningInstanceCount(bundleId: bundleId) : 0
-                            let hwnd = (appPid > 0 && shouldQueryDeferredHwnd(wantBundleId: wantBundle, currentBundleId: bundleId)) ? queryFrontmostWindowNumber(pid: appPid) : 0
+                            let hwnd = (appPid > 0 && shouldQueryDeferredHwnd(wantBundleIds: wantBundles, currentBundleId: bundleId)) ? queryFrontmostWindowNumber(pid: appPid) : 0
                             let mods: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
                             let clipSeq = pasteboardGuard.currentChangeCount
+                            let currentFallbackId = pasteboardGuard.activeFallbackId
+                            let consumedIds = pasteboardGuard.consumedFallbackIdsSnapshot()
+                            let restorePending = pasteboardGuard.restorePending
                             let mouseDown = NSEvent.pressedMouseButtons != 0
                             let modsDown = !CGEventSource.flagsState(.combinedSessionState).intersection(mods).isEmpty
                             let keyCountAvailable = canMonitorPasteShortcut && CGPreflightListenEventAccess()
                             let keyDownCount = Int(CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown))
                             let pasteSeq = keyCountAvailable ? pasteShortcutSeq : 0
-                            let needAxTitle = (appPid > 0 && shouldProbeDeferredTitle(wantTitleForHwnd: wantTitleHwnd, currentHwnd: hwnd))
+                            let needAxTitle = (appPid > 0 && shouldProbeDeferredTitle(wantTitleForHwnds: wantTitleHwnds, currentHwnd: hwnd))
                             let sendReply: (String) -> Void = { title in
                                 writeJsonLine([
                                     "type": "reply", "reply": "deferred_probe", "seq_id": seqId, "ok": true,
                                     "bundle_id": bundleId, "app_pid": appPid, "app_instances": appInstances,
                                     "hwnd": hwnd, "title": title,
                                     "clipboard_seq": clipSeq,
+                                    "current_fallback_id": currentFallbackId,
+                                    "consumed_fallback_ids": consumedIds,
+                                    "restore_pending": restorePending,
                                     "mouse_buttons_down": mouseDown,
                                     "modifiers_down": modsDown,
                                     "key_down_count": keyDownCount,
@@ -648,14 +679,12 @@ struct MacShimMain {
                             } else {
                                 sendReply("")
                             }
+                        case "clear_clip_if_fallback_id":
+                            let fbId = (obj["fallback_id"] as? Int) ?? ((obj["fallback_id"] as? NSNumber)?.intValue ?? 0)
+                            let cleared = pasteboardGuard.clearIfFallbackIdMatches(fbId)
+                            writeJsonLine(["type": "reply", "reply": "clear_clip_if_fallback_id", "seq_id": seqId, "ok": true, "cleared": cleared])
                         case "paste_cmd_v":
                             let pasteTextOpt = obj["text"] as? String
-                            let fbText: String = {
-                                if let rawFb = obj["fallback_text"] as? String, !rawFb.isEmpty {
-                                    return rawFb
-                                }
-                                return pasteTextOpt ?? ""
-                            }()
                             let forceClipboardOnly = parseOptionalBool(obj["force_clipboard_only"]) ?? false
                             let reqDeadlineMs = (obj["deadline_ms"] as? Int) ?? ((obj["deadline_ms"] as? NSNumber)?.intValue ?? 0)
                             let effectiveBudgetMs: UInt64 = (reqDeadlineMs > 0) ? UInt64(min(reqDeadlineMs, 10_000)) : 2800
@@ -682,6 +711,7 @@ struct MacShimMain {
                                 }
                                 let replyPaste: (Bool, Bool?, String, String, Bool, Int?) -> Void = { posted, clip, reason, fgName, ok, clipSeq in
                                     let pSeq: Int? = (clipSeq != nil && canMonitorPasteShortcut && CGPreflightListenEventAccess()) ? pasteShortcutSeq : nil
+                                    let consumedIds: [Int]? = (!posted && clip == true) ? pasteboardGuard.consumedFallbackIdsSnapshot() : nil
                                     writeJsonLine(buildPasteCmdVReplyPayload(
                                         seqId: seqId,
                                         ok: ok,
@@ -690,7 +720,8 @@ struct MacShimMain {
                                         reason: reason,
                                         fgName: fgName,
                                         clipSeq: clipSeq,
-                                        pasteShortcutSeq: pSeq
+                                        pasteShortcutSeq: pSeq,
+                                        consumedFallbackIds: consumedIds
                                     ))
                                     completeJob()
                                 }
@@ -737,9 +768,9 @@ struct MacShimMain {
 
                                 // Fast-path: force_clipboard_only persists text on main thread without worker snapshot, focus, or AX checks,
                                 // while still honoring pasteDeadlineMs so an expired request never clobbers a newer user copy.
-                                if forceClipboardOnly, pasteTextOpt != nil {
+                                if forceClipboardOnly, let pasteTxt = pasteTextOpt {
                                     let (clipOk, clipReason, clipSeq) = pasteboardGuard.writePersistentFallbackIfWithinDeadline(
-                                        fbText,
+                                        pasteTxt,
                                         deadlineMonoMs: pasteDeadlineMs
                                     )
                                     replyPaste(false, clipOk, clipReason, "", true, clipSeq)
@@ -751,8 +782,8 @@ struct MacShimMain {
                                     return
                                 }
                                 guard CGPreflightPostEventAccess() else {
-                                    if pasteTextOpt != nil {
-                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fbText)
+                                    if let pasteTxt = pasteTextOpt {
+                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(pasteTxt)
                                         replyPaste(false, clipOk, clipOk ? "accessibility_denied" : "clipboard_failed", "", true, clipSeq)
                                     } else {
                                         replyPaste(false, nil, "accessibility_denied", "", true, nil)
@@ -832,7 +863,6 @@ struct MacShimMain {
 
                                 runManagedPastePipeline(
                                     pasteText: pasteTxt,
-                                    fallbackText: fbText,
                                     expectation: pasteExpectation,
                                     deadlineMonoMs: pasteDeadlineMs,
                                     pasteboardGuard: pasteboardGuard,

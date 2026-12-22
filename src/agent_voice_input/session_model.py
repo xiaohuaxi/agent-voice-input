@@ -31,6 +31,7 @@ class TitleHint:
     explicit_cli: bool = False
     host_tag: str | None = None
     structured_cli_prefix: bool = False
+    host_tag_ambiguous: bool = False
 
 
 @dataclass
@@ -142,7 +143,8 @@ def parse_window_title_hint(window_title: str) -> TitleHint | None:
     if is_explicit_windows_shell_title(window_title):
         return None
 
-    host_tag, _, _ = parse_window_host_tag(window_title)
+    host_tag, host_ambiguous, host_malformed = parse_window_host_tag(window_title)
+    is_host_ambiguous = bool(host_ambiguous or host_malformed)
     clean_title = strip_host_tags_from_title(window_title)
 
     prefixed_matches = list(_PREFIXED_TAG_RE.finditer(clean_title))
@@ -157,6 +159,7 @@ def parse_window_title_hint(window_title: str) -> TitleHint | None:
             explicit_cli=True,
             host_tag=host_tag,
             structured_cli_prefix=True,
+            host_tag_ambiguous=is_host_ambiguous,
         )
 
     hash_matches = list(_HASH_TAG_RE.finditer(clean_title))
@@ -170,6 +173,7 @@ def parse_window_title_hint(window_title: str) -> TitleHint | None:
             explicit_cli=False,
             host_tag=host_tag,
             structured_cli_prefix=bool(structured_cli),
+            host_tag_ambiguous=is_host_ambiguous,
         )
 
     # Bare UUIDs adjacent to path separators (/ or \) are excluded by _FULL_UUID_RE
@@ -185,6 +189,7 @@ def parse_window_title_hint(window_title: str) -> TitleHint | None:
             explicit_cli=False,
             host_tag=host_tag,
             structured_cli_prefix=bool(structured_cli),
+            host_tag_ambiguous=is_host_ambiguous,
         )
 
     return None

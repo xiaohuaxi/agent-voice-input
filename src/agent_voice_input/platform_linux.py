@@ -2370,7 +2370,6 @@ class LinuxPlatform:
         target_hwnd: int = 0,
         *,
         origin_window: ForegroundWindow | None = None,
-        fallback_clipboard_text: str | None = None,
         suppress_beep: bool | Callable[[], bool] = False,
         is_cancelled: Callable[[], bool] | None = None,
         before_clipboard_write: Callable[[], Any] | None = None,
@@ -2409,9 +2408,8 @@ class LinuxPlatform:
             _ensure_settled()
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", fg_proc)
-            fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
             clip_ok = self._write_persistent_clipboard(
-                fb_txt, deadline=eff_deadline, cap_sec=1.2
+                text, deadline=eff_deadline, cap_sec=1.2
             )
             if clip_ok:
                 if not silent_focus_beep and not _is_beep_suppressed():
@@ -2637,33 +2635,15 @@ class LinuxPlatform:
                     return PasteOutcome(
                         False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
                     )
-                needs_second_write = (
-                    fallback_clipboard_text is not None and fallback_clipboard_text != text
-                )
                 cur_clip = _read_current_x11_text()
-                if (cur_clip is not None and cur_clip != text_bytes) or (
-                    needs_second_write and cur_clip is None
-                ):
+                if cur_clip is not None and cur_clip != text_bytes:
                     return PasteOutcome(
                         False, False, "clipboard_changed", orig_proc, used_clipboard_paste=False
                     )
-                clip_ok = True
-                if needs_second_write:
-                    assert fallback_clipboard_text is not None
-                    clip_ok = self._write_x11_clipboard_bytes(
-                        fallback_clipboard_text.encode("utf-8"),
-                        target="UTF8_STRING",
-                        deadline=eff_deadline,
-                        cap_sec=0.4,
-                    )
-                if clip_ok:
-                    if not _is_beep_suppressed():
-                        self.beep("focus")
-                    return PasteOutcome(
-                        False, True, reason_if_ok, orig_proc, used_clipboard_paste=False
-                    )
+                if not _is_beep_suppressed():
+                    self.beep("focus")
                 return PasteOutcome(
-                    False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
+                    False, True, reason_if_ok, orig_proc, used_clipboard_paste=False
                 )
 
             if not self._write_x11_clipboard_bytes(

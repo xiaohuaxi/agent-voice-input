@@ -2770,7 +2770,7 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         self.assertNotIn("expect_title", req_shell)
         self.assertNotIn("expect_session_token", req_shell)
 
-        # 3. Tagged session title -> ONLY expect_session_token
+        # 3. Tagged session title -> expect_session_token + expect_host_tag ("" for local, host for remote)
         captured_reqs.clear()
         plat.deliver_text(
             "hello",
@@ -2780,8 +2780,71 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         )
         req_tok = captured_reqs[-1]
         self.assertEqual(req_tok.get("expect_session_token"), "12345678")
+        self.assertEqual(req_tok.get("expect_host_tag"), "")
         self.assertNotIn("expect_title", req_tok)
         self.assertNotIn("expect_shell_title", req_tok)
+
+        captured_reqs.clear()
+        plat.deliver_text(
+            "hello",
+            seq_id=4,
+            target_hwnd=10,
+            origin_window=ForegroundWindow(10, "WindowsTerminal.exe", "claude \u00b7 ~/repo [#12345678] [@devbox]"),
+        )
+        req_remote = captured_reqs[-1]
+        self.assertEqual(req_remote.get("expect_session_token"), "12345678")
+        self.assertEqual(req_remote.get("expect_host_tag"), "devbox")
+        self.assertNotIn("expect_title", req_remote)
+        self.assertNotIn("expect_shell_title", req_remote)
+
+        # 3b. R2: Duplicate identical host tag stays valid; empty, unclosed, and trailing-unclosed [@ tags fail closed
+        from agent_voice_input.deferred_paste import extract_windows_title_anchor
+
+        self.assertEqual(
+            remote_foreground.parse_window_host_tag("codex [#12345678] [@DevBox.] [@devbox]"),
+            ("devbox", False, False),
+        )
+        self.assertEqual(
+            extract_windows_title_anchor("codex [#12345678] [@DevBox.] [@devbox]"),
+            ("tok", ("12345678", "devbox", "codex")),
+        )
+        for bad_title, exp_ambig in (
+            ("codex [#12345678] [@]", False),
+            ("codex [#12345678] [@devbox", False),
+            ("codex [#12345678] [@devbox] [@trunc", True),
+        ):
+            self.assertEqual(
+                remote_foreground.parse_window_host_tag(bad_title),
+                (None, exp_ambig, True),
+                msg=bad_title,
+            )
+            self.assertIsNone(extract_windows_title_anchor(bad_title), msg=bad_title)
+            rf_bad = remote_foreground.detect_remote_foreground(bad_title, window_process="WindowsTerminal.exe")
+            self.assertTrue(rf_bad.is_remote, msg=bad_title)
+            self.assertTrue(rf_bad.ambiguous_host, msg=bad_title)
+            captured_reqs.clear()
+            plat.deliver_text(
+                "hello",
+                seq_id=41,
+                target_hwnd=10,
+                origin_window=ForegroundWindow(10, "WindowsTerminal.exe", bad_title),
+            )
+            req_bad = captured_reqs[-1]
+            self.assertEqual(req_bad.get("expect_host_tag"), "__ambiguous__", msg=bad_title)
+            self.assertNotIn("expect_session_token", req_bad, msg=bad_title)
+
+        # Verify win_shim.ps1 Get-TitleHostTag & self-check enforce identical R2 fail-closed rules
+        ps1_r2 = (REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1").read_text(encoding="ascii")
+        host_fn_block = ps1_r2.split("function Get-TitleHostTag([string]$title) {", 1)[1].split("function Test-WinPasteTargetMatch(", 1)[0]
+        self.assertIn(r"[regex]::Matches($title, '\[@')", host_fn_block)
+        self.assertIn(r"\G\[@([A-Za-z0-9_][A-Za-z0-9._-]{0,63})\](?=$|[^0-9A-Za-z_])", host_fn_block)
+        for snippet in (
+            'Get-TitleHostTag "codex [#a1b2c3d4] [@]"',
+            'Get-TitleHostTag "codex [#a1b2c3d4] [@devbox"',
+            'Get-TitleHostTag "codex [#a1b2c3d4] [@devbox] [@trunc"',
+            'Get-TitleHostTag "codex [#a1b2c3d4] [@DevBox.] [@devbox]"',
+        ):
+            self.assertIn(snippet, ps1_r2)
 
         # 4. Non-terminal GUI windows & spinner-only/empty terminal titles -> NO expect_title
         for proc, title in (
@@ -2894,17 +2957,14 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
                 msg=repr(sample),
             )
 
-        # 2. Verify win_shim.ps1 paste block wires $expectTitle into both $winMatch and $winMatch2
+        # 2. Verify win_shim.ps1 paste block wires $expectTitle into both $winMatch and $winMatch2 via Test-WinPasteTargetMatch
         paste_start = ps1_text.index('} elseif ($op -eq "paste") {')
         paste_end = ps1_text.index('} elseif ($op -eq "rec_start") {', paste_start)
         paste_body = ps1_text[paste_start:paste_end]
+        self.assertIn('if ($expectTitle -ne "" -and (Get-NormalizedTerminalTitle $curTitle) -cne $expectTitle) { return $false }', ps1_text)
         self.assertIn("$expectTitle = if ($null -ne $cmdObj.expect_title)", paste_body)
-        self.assertIn("$curTitle = if ($expectTitle -ne \"\") { Get-NormalizedTerminalTitle $t } else { \"\" }", paste_body)
-        self.assertIn("$titleConflict = ($expectTitle -ne \"\") -and ($curTitle -cne $expectTitle)", paste_body)
-        self.assertIn("-and (-not $titleConflict)", paste_body)
-        self.assertIn("$curTitle2 = if ($expectTitle -ne \"\") { Get-NormalizedTerminalTitle $t2 } else { \"\" }", paste_body)
-        self.assertIn("$titleConflict2 = ($expectTitle -ne \"\") -and ($curTitle2 -cne $expectTitle)", paste_body)
-        self.assertIn("-and (-not $titleConflict2)", paste_body)
+        self.assertIn("$winMatch = Test-WinPasteTargetMatch ", paste_body)
+        self.assertIn("$winMatch2 = Test-WinPasteTargetMatch ", paste_body)
         self.assertLess(paste_body.index("$winMatch2 ="), paste_body.index("SendPasteChord"))
 
         # 3. Behavioral simulation of win_shim.ps1 first check ($winMatch) & second check ($winMatch2),
@@ -3003,13 +3063,12 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
                 seq_id=2,
                 target_hwnd=500,
                 origin_window=ForegroundWindow(500, "WindowsTerminal.exe", orig_t),
-                fallback_clipboard_text="prev\n\nblocked text",
             )
             self.assertFalse(out.pasted, msg=(orig_t, switched_t))
             self.assertTrue(out.clipboard)
             self.assertEqual(out.reason, "focus_changed")
             self.assertEqual(events, ["winMatch1_blocked"])
-            self.assertEqual(clip_state["text"], "prev\n\nblocked text")
+            self.assertEqual(clip_state["text"], "blocked text")
 
         # Case C: Same hwnd tab/pane switch AFTER transient write -> caught at $winMatch2 (owned transient -> persistent)
         for orig_t, t_check1, t_check2 in (
@@ -3028,13 +3087,12 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
                 seq_id=3,
                 target_hwnd=500,
                 origin_window=ForegroundWindow(500, "WindowsTerminal.exe", orig_t),
-                fallback_clipboard_text="prev\n\nrace text",
             )
             self.assertFalse(out_r2.pasted, msg=(orig_t, t_check2))
             self.assertTrue(out_r2.clipboard)
             self.assertEqual(out_r2.reason, "focus_changed")
             self.assertEqual(events, ["transient_written", "winMatch2_blocked"])
-            self.assertEqual(clip_state["text"], "prev\n\nrace text")
+            self.assertEqual(clip_state["text"], "race text")
 
         # Case D: $winMatch2 tab switch + user copied new text after transient write -> clipboard_changed, never overwrite
         events.clear()
@@ -3048,7 +3106,6 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
             seq_id=4,
             target_hwnd=500,
             origin_window=ForegroundWindow(500, "WindowsTerminal.exe", "[1/2] zsh"),
-            fallback_clipboard_text="prev\n\nrace text",
         )
         self.assertFalse(out_r2_chg.pasted)
         self.assertFalse(out_r2_chg.clipboard)
@@ -3223,16 +3280,15 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         )
         self.assertNotIn("expect_desktop_title", captured_reqs[-1])
 
-        # 5) Verify win_shim.ps1 wires $expectDesktopTitle into both $winMatch and $winMatch2 with exact trim check
+        # 5) Verify win_shim.ps1 wires $expectDesktopTitle into both $winMatch and $winMatch2 via Test-WinPasteTargetMatch
         ps1_text = (REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1").read_text(encoding="ascii")
         paste_start = ps1_text.index('} elseif ($op -eq "paste") {')
         paste_end = ps1_text.index('} elseif ($op -eq "rec_start") {', paste_start)
         paste_body = ps1_text[paste_start:paste_end]
+        self.assertIn('if ($expectDesktopTitle -ne "" -and ([string]$curTitle).Trim() -cne $expectDesktopTitle) { return $false }', ps1_text)
         self.assertIn("$expectDesktopTitle = if ($null -ne $cmdObj.expect_desktop_title)", paste_body)
-        self.assertIn("$desktopTitleConflict = ($expectDesktopTitle -ne \"\") -and (([string]$t).Trim() -cne $expectDesktopTitle)", paste_body)
-        self.assertIn("-and (-not $desktopTitleConflict)", paste_body)
-        self.assertIn("$desktopTitleConflict2 = ($expectDesktopTitle -ne \"\") -and (([string]$t2).Trim() -cne $expectDesktopTitle)", paste_body)
-        self.assertIn("-and (-not $desktopTitleConflict2)", paste_body)
+        self.assertIn("$winMatch = Test-WinPasteTargetMatch ", paste_body)
+        self.assertIn("$winMatch2 = Test-WinPasteTargetMatch ", paste_body)
 
     def test_powershell_prompt_preserves_status_and_non_windows_rejects_powershell_cli(self) -> None:
         prompt_text = (REPO_ROOT / "integrations" / "powershell" / "voice-prompt.ps1").read_text(encoding="ascii")
@@ -3861,11 +3917,17 @@ public static class VoiceWinShim {
     public static bool KeysDown = false;
     public static string UserCopyAfterTransient = null;
     public static bool FailNextPersistentSet = false;
+    public static int FailNextOpenCount = 0;
+    public static bool FailSendInput = false;
+    public static uint PartialSendInputSent = 0u;
+    public static long SimulatedPasteShortcutSeq = 0L;
+    public static uint[] SimulatedConsumedIds = new uint[0];
     public static int TransientWriteCalls = 0;
     public static int PersistentWriteCalls = 0;
     public static int FlushCalls = 0;
     public static int CancelCalls = 0;
     public static int ArmCalls = 0;
+    public static int PromoteCalls = 0;
     public static int SendPasteCalls = 0;
     public static readonly List<string> ToneCalls = new List<string>();
 
@@ -3881,11 +3943,17 @@ public static class VoiceWinShim {
         KeysDown = false;
         UserCopyAfterTransient = null;
         FailNextPersistentSet = false;
+        FailNextOpenCount = 0;
+        FailSendInput = false;
+        PartialSendInputSent = 0u;
+        SimulatedPasteShortcutSeq = 0L;
+        SimulatedConsumedIds = new uint[0];
         TransientWriteCalls = 0;
         PersistentWriteCalls = 0;
         FlushCalls = 0;
         CancelCalls = 0;
         ArmCalls = 0;
+        PromoteCalls = 0;
         SendPasteCalls = 0;
         ToneCalls.Clear();
     }
@@ -3902,7 +3970,8 @@ public static class VoiceWinShim {
         return false;
     }
 
-    public static void QueryForeground(out long hwnd, out string procName, out string title) {
+    public static void QueryForeground(out long hwnd, out int pid, out string procName, out string title) {
+        pid = 0;
         if (_fgQueue.Count == 0) {
             hwnd = 0L; procName = ""; title = "";
             return;
@@ -3910,6 +3979,17 @@ public static class VoiceWinShim {
         FgSample s = _fgQueue.Dequeue();
         hwnd = s.Hwnd; procName = s.Proc; title = s.Title;
     }
+
+    public static void QueryForeground(out long hwnd, out string procName, out string title) {
+        int ignoredPid;
+        QueryForeground(out hwnd, out ignoredPid, out procName, out title);
+    }
+
+    public static long PhysicalKeyDownCount { get { return 0L; } }
+    public static long PasteShortcutSeq { get { return SimulatedPasteShortcutSeq; } }
+    public static bool IsAnyMouseButtonDown() { return false; }
+    public static uint[] GetConsumedFallbackIdsSnapshot() { return SimulatedConsumedIds; }
+    public static bool PromotePendingRestoreToClearOnly(uint targetFallbackId) { PromoteCalls++; return targetFallbackId > 0u; }
 
     public static bool IsAnyPasteBlockingKeyDown() {
         return KeysDown;
@@ -3956,6 +4036,22 @@ public static class VoiceWinShim {
         bool requireOwnedTransient,
         out string failReason
     ) {
+        uint ignoredSeq;
+        return WriteClipTextOnce(text, transientForPaste, startTick, deadlineMs, requireOwnedTransient, 0u, false, out ignoredSeq, out failReason);
+    }
+
+    public static bool WriteClipTextOnce(
+        string text,
+        bool transientForPaste,
+        long startTick,
+        int deadlineMs,
+        bool requireOwnedTransient,
+        uint clearAfterPasteIfFallbackId,
+        bool requireRestorableSnapshot,
+        out uint verifiedPersistentSeq,
+        out string failReason
+    ) {
+        verifiedPersistentSeq = 0u;
         failReason = "";
         if (!transientForPaste) {
             PersistentWriteCalls++;
@@ -3973,7 +4069,13 @@ public static class VoiceWinShim {
             ClipSeq++;
             OwnedBySelf = true;
             CancelPendingClipRestore();
+            verifiedPersistentSeq = ClipSeq;
             return true;
+        }
+        if (FailNextOpenCount > 0) {
+            FailNextOpenCount--;
+            failReason = "clipboard_open_failed";
+            return false;
         }
         TransientWriteCalls++;
         string prevSnap = ClipText;
@@ -3997,6 +4099,18 @@ public static class VoiceWinShim {
 
     public static bool SendPasteChord(string chord, out uint sentCount, out uint expectedCount, out int win32Error) {
         SendPasteCalls++;
+        if (PartialSendInputSent > 0u) {
+            sentCount = PartialSendInputSent;
+            expectedCount = 4u;
+            win32Error = 5;
+            return false;
+        }
+        if (FailSendInput) {
+            sentCount = 0u;
+            expectedCount = 4u;
+            win32Error = 5;
+            return false;
+        }
         sentCount = 4u;
         expectedCount = 4u;
         win32Error = 0;
@@ -4038,6 +4152,7 @@ public static class VoiceWinShim {
                 "        flush_calls = [int][VoiceWinShim]::FlushCalls",
                 "        cancel_calls = [int][VoiceWinShim]::CancelCalls",
                 "        arm_calls = [int][VoiceWinShim]::ArmCalls",
+                "        promote_calls = [int][VoiceWinShim]::PromoteCalls",
                 "        send_paste_calls = [int][VoiceWinShim]::SendPasteCalls",
                 "        tones = @([VoiceWinShim]::ToneCalls.ToArray())",
                 "    }",
@@ -4055,6 +4170,23 @@ public static class VoiceWinShim {
                 "    }",
                 "    if ($null -ne $sc.fail_next_persistent_set) {",
                 "        [VoiceWinShim]::FailNextPersistentSet = [bool]$sc.fail_next_persistent_set",
+                "    }",
+                "    if ($null -ne $sc.fail_next_open_count) {",
+                "        [VoiceWinShim]::FailNextOpenCount = [int]$sc.fail_next_open_count",
+                "    }",
+                "    if ($null -ne $sc.fail_send_input) {",
+                "        [VoiceWinShim]::FailSendInput = [bool]$sc.fail_send_input",
+                "    }",
+                "    if ($null -ne $sc.partial_send_input_sent) {",
+                "        [VoiceWinShim]::PartialSendInputSent = [uint32]$sc.partial_send_input_sent",
+                "    }",
+                "    if ($null -ne $sc.paste_shortcut_seq) {",
+                "        [VoiceWinShim]::SimulatedPasteShortcutSeq = [long]$sc.paste_shortcut_seq",
+                "    }",
+                "    if ($null -ne $sc.consumed_ids) {",
+                "        $cList = New-Object 'System.Collections.Generic.List[uint32]'",
+                "        foreach ($cid in @($sc.consumed_ids)) { $cList.Add([uint32]$cid) }",
+                "        [VoiceWinShim]::SimulatedConsumedIds = $cList.ToArray()",
                 "    }",
                 "    $r = Invoke-RealPasteBranch $sc.cmd",
                 "    $r.name = [string]$sc.name",
@@ -4076,7 +4208,6 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 1,
                     "text": "dictated speech",
-                    "fallback_text": "prev\n\ndictated speech",
                     "target_hwnd": 500,
                     "expect_terminal": False,
                     "expect_process": "windowsterminal",
@@ -4095,7 +4226,6 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 2,
                     "text": "dictated speech",
-                    "fallback_text": "prev\n\ndictated speech",
                     "target_hwnd": 500,
                     "expect_terminal": False,
                     "expect_process": "windowsterminal",
@@ -4114,7 +4244,6 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 3,
                     "text": "dictated speech",
-                    "fallback_text": "prev\n\ndictated speech",
                     "target_hwnd": 500,
                     "expect_terminal": False,
                     "expect_process": "windowsterminal",
@@ -4134,7 +4263,6 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 4,
                     "text": "race speech",
-                    "fallback_text": "prev\n\nrace speech",
                     "target_hwnd": 500,
                     "expect_terminal": False,
                     "expect_process": "windowsterminal",
@@ -4155,7 +4283,6 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 5,
                     "text": "race speech",
-                    "fallback_text": "prev\n\nrace speech",
                     "target_hwnd": 500,
                     "expect_terminal": False,
                     "expect_process": "windowsterminal",
@@ -4176,7 +4303,6 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 6,
                     "text": "race speech",
-                    "fallback_text": "prev\n\nrace speech",
                     "target_hwnd": 500,
                     "expect_terminal": False,
                     "expect_process": "windowsterminal",
@@ -4196,7 +4322,6 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 7,
                     "text": "desktop speech",
-                    "fallback_text": "prev\n\ndesktop speech",
                     "target_hwnd": 600,
                     "expect_terminal": False,
                     "expect_process": "claude",
@@ -4215,7 +4340,6 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 8,
                     "text": "desktop speech",
-                    "fallback_text": "prev\n\ndesktop speech",
                     "target_hwnd": 600,
                     "expect_terminal": False,
                     "expect_process": "claude",
@@ -4235,12 +4359,253 @@ public static class VoiceWinShim {
                     "cmd": "paste",
                     "seq_id": 9,
                     "text": "desktop race speech",
-                    "fallback_text": "prev\n\ndesktop race speech",
                     "target_hwnd": 600,
                     "expect_terminal": False,
                     "expect_process": "claude",
                     "expect_desktop_title": "Weekly Plan - Claude",
                     "paste_chord": "ctrl_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "m5_same_token_cross_cli_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "agy [#a1b2c3d4]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 10,
+                    "text": "codex only",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "m5_ambiguous_host_vs_local_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 11,
+                    "text": "ambig only",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_host_tag": "__ambiguous__",
+                    "no_fallback_write": True,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "r2_empty_host_tag_vs_local_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4] [@]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 110,
+                    "text": "local only",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "r2_unclosed_host_tag_vs_local_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4] [@devbox"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 111,
+                    "text": "local only",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "r2_trailing_unclosed_host_tag_vs_remote_blocked",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4] [@devbox] [@trunc"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 112,
+                    "text": "devbox only",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "devbox",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "r2_duplicate_same_host_tag_allowed",
+                "initial_clip": "prior_clip",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4] [@DevBox.] [@devbox]"},
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4] [@DevBox.] [@devbox]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 113,
+                    "text": "dup devbox ok",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "devbox",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "m8_clipboard_open_failed_preserved",
+                "initial_clip": "prior_clip",
+                "fail_next_open_count": 3,
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 12,
+                    "text": "retry open fail",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "m7_paste_shortcut_activity_returns_consumed_ids",
+                "initial_clip": "prior_clip",
+                "paste_shortcut_seq": 6,
+                "consumed_ids": [102],
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 13,
+                    "text": "slot a",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "expected_paste_shortcut_seq": 5,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "m2_send_input_fail_does_not_promote",
+                "initial_clip": "slot_a_fallback",
+                "fail_send_input": True,
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 14,
+                    "text": "slot_a_fallback",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "clear_after_paste_if_fallback_id": 101,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "m2_send_input_ok_promotes_after_inject",
+                "initial_clip": "slot_a_fallback",
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 15,
+                    "text": "slot_a_fallback",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "clear_after_paste_if_fallback_id": 101,
+                    "paste_chord": "ctrl_shift_v",
+                    "deadline_ms": 3800,
+                },
+            },
+            {
+                "name": "b4_send_input_partial_arms_restore_without_promote",
+                "initial_clip": "slot_a_fallback",
+                "partial_send_input_sent": 2,
+                "fg_samples": [
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                    {"hwnd": 500, "proc": "WindowsTerminal.exe", "title": "codex [#a1b2c3d4]"},
+                ],
+                "cmd": {
+                    "cmd": "paste",
+                    "seq_id": 16,
+                    "text": "slot_a_fallback",
+                    "target_hwnd": 500,
+                    "expect_terminal": False,
+                    "expect_process": "windowsterminal",
+                    "expect_session_token": "a1b2c3d4",
+                    "expect_host_tag": "",
+                    "expect_cli": "codex",
+                    "no_fallback_write": True,
+                    "clear_after_paste_if_fallback_id": 101,
+                    "paste_chord": "ctrl_shift_v",
                     "deadline_ms": 3800,
                 },
             },
@@ -4282,7 +4647,7 @@ public static class VoiceWinShim {
             self.assertEqual(r["transient_writes"], 0, msg=name)
             self.assertEqual(r["persistent_writes"], 1, msg=name)
             self.assertEqual(r["send_paste_calls"], 0, msg=name)
-            self.assertEqual(r["clip_text"], "prev\n\ndictated speech", msg=name)
+            self.assertEqual(r["clip_text"], "dictated speech", msg=name)
             self.assertEqual(r["tones"], ["focus"], msg=name)
 
         # 4. Second-check ($winMatch2) tab switch with owned transient -> persistent downgrade + focus_changed
@@ -4296,7 +4661,7 @@ public static class VoiceWinShim {
         self.assertEqual(r4["send_paste_calls"], 0)
         self.assertEqual(r4["flush_calls"], 0)
         self.assertFalse(r4["restore_pending"])
-        self.assertEqual(r4["clip_text"], "prev\n\nrace speech")
+        self.assertEqual(r4["clip_text"], "race speech")
         self.assertEqual(r4["tones"], ["focus"])
 
         # 5. Second-check ($winMatch2) tmux switch + user copied fresh text -> clipboard_changed, NEVER overwrite
@@ -4347,7 +4712,7 @@ public static class VoiceWinShim {
         self.assertEqual(r8["transient_writes"], 0)
         self.assertEqual(r8["persistent_writes"], 1)
         self.assertEqual(r8["send_paste_calls"], 0)
-        self.assertEqual(r8["clip_text"], "prev\n\ndesktop speech")
+        self.assertEqual(r8["clip_text"], "desktop speech")
         self.assertEqual(r8["tones"], ["focus"])
 
         # 9. expect_desktop_title drift at $winMatch2 -> downgrades owned transient to persistent fallback
@@ -4360,8 +4725,61 @@ public static class VoiceWinShim {
         self.assertEqual(r9["persistent_writes"], 1)
         self.assertEqual(r9["send_paste_calls"], 0)
         self.assertFalse(r9["restore_pending"])
-        self.assertEqual(r9["clip_text"], "prev\n\ndesktop race speech")
+        self.assertEqual(r9["clip_text"], "desktop race speech")
         self.assertEqual(r9["tones"], ["focus"])
+
+        # 10. M5 / R2: same token cross-CLI, ambiguous, empty, or unclosed host tags blocked; duplicate same host allowed
+        for name in (
+            "m5_same_token_cross_cli_blocked",
+            "m5_ambiguous_host_vs_local_blocked",
+            "r2_empty_host_tag_vs_local_blocked",
+            "r2_unclosed_host_tag_vs_local_blocked",
+            "r2_trailing_unclosed_host_tag_vs_remote_blocked",
+        ):
+            r = rows[name]
+            self.assertFalse(r["reply"]["pasted"], msg=name)
+            self.assertEqual(r["reply"]["reason"], "focus_changed", msg=name)
+            self.assertEqual(r["send_paste_calls"], 0, msg=name)
+        r_dup = rows["r2_duplicate_same_host_tag_allowed"]
+        self.assertTrue(r_dup["reply"]["pasted"])
+        self.assertEqual(r_dup["send_paste_calls"], 1)
+
+        # 11. M8: 3 consecutive clipboard_open_failed preserved verbatim as clipboard_open_failed
+        r11 = rows["m8_clipboard_open_failed_preserved"]
+        self.assertFalse(r11["reply"]["pasted"])
+        self.assertEqual(r11["reply"]["reason"], "clipboard_open_failed")
+        self.assertEqual(r11["send_paste_calls"], 0)
+
+        # 12. M7: no_fallback_write paste_shortcut_activity returns consumed_fallback_ids
+        r12 = rows["m7_paste_shortcut_activity_returns_consumed_ids"]
+        self.assertFalse(r12["reply"]["pasted"])
+        self.assertEqual(r12["reply"]["reason"], "paste_shortcut_activity")
+        self.assertEqual(r12["reply"]["consumed_fallback_ids"], [102])
+        self.assertEqual(r12["send_paste_calls"], 0)
+
+        # 13. M2: PromotePendingRestoreToClearOnly called ONLY when SendPasteChord succeeds, NOT when SendInput fails
+        r13a = rows["m2_send_input_fail_does_not_promote"]
+        self.assertFalse(r13a["reply"]["pasted"])
+        self.assertEqual(r13a["reply"]["reason"], "send_input_failed")
+        self.assertEqual(r13a["promote_calls"], 0)
+        self.assertEqual(r13a["flush_calls"], 1)
+        self.assertEqual(r13a["clip_text"], "slot_a_fallback")
+
+        r13b = rows["m2_send_input_ok_promotes_after_inject"]
+        self.assertTrue(r13b["reply"]["pasted"])
+        self.assertEqual(r13b["promote_calls"], 1)
+        self.assertEqual(r13b["arm_calls"], 1)
+
+        # 14. B4: send_input_partial in no_fallback_write arms 1.2s restore without flush or promote
+        r14 = rows["b4_send_input_partial_arms_restore_without_promote"]
+        self.assertFalse(r14["reply"]["pasted"])
+        self.assertEqual(r14["reply"]["reason"], "send_input_partial")
+        self.assertEqual(r14["reply"]["send_input_sent"], 2)
+        self.assertEqual(r14["reply"]["send_input_expected"], 4)
+        self.assertEqual(r14["promote_calls"], 0)
+        self.assertEqual(r14["flush_calls"], 0)
+        self.assertEqual(r14["arm_calls"], 1)
+        self.assertTrue(r14["restore_pending"])
 
 
 if __name__ == "__main__":

@@ -67,6 +67,7 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_app_scope_and_global_delivery",
     "tests.test_delivery_focus_drift_matrix",
     "tests.test_deferred_paste",
+    "tests.test_cross_window_concurrent_journeys",
     "tests.test_v018_ping_hud_status",
     "tests.test_v018_batch2_leaf1",
     "tests.test_v018_batch2_leaf2",

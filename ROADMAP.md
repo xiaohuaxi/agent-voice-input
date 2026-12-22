@@ -315,7 +315,9 @@
 16. **切窗期间识别失败的事后可见性提醒（第一层主干已落地 · `6a265c9` · 重型第二层已按复杂度评估砍掉）**：
     - **第一层（主干已落地 · `6a265c9`）**：① 将精确 5 个可重试失败态（`error_retry`、`asr_empty_retry`、`paste_failed_retry`、`partial_asr`、`partial_asr_copied`）在 Python / macOS / Windows 三端统一延长至 `5000 ms`（对齐切窗 `copied` 时长，不可重试态与 `refiner_fallback` 保持原值）；② 修复 macOS `HudPanel.swift` 与 Windows `HudPill.cs` 双屏终结失败重锚——仅在 `clearMain == true` 的终结失败 toast 上显式绕过主 HUD 与旧 toast 双来源锚点继承、重锚至当前前台屏幕，严格保留并发录音/精修（`clearMain == false`）的同屏锚定保护；③ Linux `platform_linux.py` 将上述 5 个可重试失败态改为独立非瞬态桌面通知（`'transient': <false>`、`replaces_id = 0`、脱离 `_hud_toast_id` 替换与 `CloseNotification` 自动/停机关闭生命周期、固定脱敏错误文案），争取在通知中心留痕且天然覆盖 Wayland/X11。
     - **第二层（已按复杂度评估砍掉，不引入）**：经跨家族冷审复核，独立跨线程前窗轮询补弹状态机受限于独立 CLI `retry` 不经守护进程、Windows 无等价锁屏通知及并发代次/延迟粘贴争用，暂不引入第二层轮询状态机（若用户切离时间远超 5 秒，仍可通过 `agent-voice-input status` / `retry` 找回已暂存的 `failed/` 录音）。
-17. **跨窗并发续录与按目标窗口内存待投递信箱（独立专项 · 待共议）**：针对切窗并发续录场景，探索以按目标窗口索引的内存待投递信箱替代全局 `_batch_unpasted_clips` 跨窗拼接，切回原目标窗口时自动完成投递并清理剪贴板，同时避免向剪贴板正文塞入任何元信息而污染用户手动粘贴。
+17. **跨窗并发续录与按目标窗口内存待投递信箱（核心已落地，留存低优技术债跟踪）**：已以按目标窗口/标签页分槽的内存 FIFO 待投递信箱（`PendingDeliveryMailbox`，支持 macOS 单实例 Ghostty/`tmux` 零剪贴板直投及 Windows/WSL2 终端与专用 SSH 客户端 `no_fallback_write` 延迟自动粘贴）替代全局 `_batch_unpasted_clips` 跨窗拼接，连续跨窗回退统一仅保留最新单句干净纯文本。**跨提交健康体检留存低优技术债**：
+    - **D1（状态锁内撤防日志 I/O 收口）**：`daemon.py` 部分全局失效入口（如 `power_resume`、`session_inactive`、`shim_disconnected`、取消与关闭）仍在持有 `_lock` 或 `_commit_cv` 期间调用信箱失效并触发撤防日志回调；后续按需改为锁内完成失效并返回待打日志列表、释放外层状态锁后再落盘输出，严格对齐锁内零阻塞 I/O 纪律。
+    - **D3（桥接实例回执与旧接口兼容分支清理）**：收口 Windows 侧线程局部 `_last_paste_shim_id` 与 `on_sent` 回调、移除信箱与平台间重复的 `expected_clipboard_seq` / `expected_fallback_id` 平行参数、清理 `platform_macos.py` 中固定六元组的冗余补齐切片，并在核实剩余调用方与测试后移除 `DeferredPasteController` 旧类名别名。
 
 #### 近期架构复评与技术债跟踪
 

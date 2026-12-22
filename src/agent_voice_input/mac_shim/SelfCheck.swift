@@ -2250,15 +2250,19 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
             ])
             try check(selBlank.title == "Claude" && selBlank.pageUrl == "app://localhost/epitaxy", "selectPreferredWebAreaResult preserves blank app:// route for Python fail-closed check")
 
-            // 11) Deferred auto-paste lightweight probe gating, 50ms shared AXTitle budget,
+            // 11) Deferred auto-paste lightweight probe gating (single & multi-target), 50ms shared AXTitle budget,
             //     paste_shortcut_seq / key_count_available, & atomic owned persistent fallback clipboard_seq
             try check(shouldQueryDeferredHwnd(wantBundleId: "", currentBundleId: "com.apple.Safari"), "deferred_probe empty wantBundleId allows CGWindowList")
             try check(shouldQueryDeferredHwnd(wantBundleId: "com.mitchellh.ghostty", currentBundleId: "COM.MITCHELLH.GHOSTTY"), "deferred_probe matches wantBundleId case-insensitively")
             try check(!shouldQueryDeferredHwnd(wantBundleId: "com.mitchellh.ghostty", currentBundleId: "com.apple.Safari"), "deferred_probe skips CGWindowList when frontmost bundle differs")
             try check(!shouldQueryDeferredHwnd(wantBundleId: "com.mitchellh.ghostty", currentBundleId: ""), "deferred_probe skips CGWindowList when frontmost bundle empty")
+            try check(shouldQueryDeferredHwnd(wantBundleIds: ["com.mitchellh.ghostty", "com.apple.Terminal"], currentBundleId: "COM.APPLE.TERMINAL"), "deferred_probe multi-target wantBundleIds matches second bundle")
+            try check(!shouldQueryDeferredHwnd(wantBundleIds: ["com.mitchellh.ghostty", "com.apple.Terminal"], currentBundleId: "com.google.Chrome"), "deferred_probe multi-target wantBundleIds skips CGWindowList off-app")
             try check(shouldProbeDeferredTitle(wantTitleForHwnd: 42, currentHwnd: 42), "deferred_probe probes AXTitle only when hwnd matches wantTitleForHwnd")
             try check(!shouldProbeDeferredTitle(wantTitleForHwnd: 0, currentHwnd: 42), "deferred_probe skips AXTitle when wantTitleForHwnd == 0")
             try check(!shouldProbeDeferredTitle(wantTitleForHwnd: 42, currentHwnd: 99), "deferred_probe skips AXTitle when hwnd differs")
+            try check(shouldProbeDeferredTitle(wantTitleForHwnds: [42, 84], currentHwnd: 84), "deferred_probe multi-target wantTitleForHwnds matches second hwnd")
+            try check(!shouldProbeDeferredTitle(wantTitleForHwnds: [42, 84], currentHwnd: 99), "deferred_probe multi-target wantTitleForHwnds skips AXTitle off-window")
             try check(resolveFastAxRemainingTimeoutSec(nowMs: 1000, deadlineMs: 1050) == 0.05, "shared 50ms AXTitle budget full remaining")
             try check(resolveFastAxRemainingTimeoutSec(nowMs: 1040, deadlineMs: 1050) == 0.01, "shared 50ms AXTitle budget shrinks across calls")
             try check(resolveFastAxRemainingTimeoutSec(nowMs: 1045, deadlineMs: 1050) == nil, "shared 50ms AXTitle budget stops at <=5ms floor")
@@ -2302,14 +2306,121 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
             try check(dpPb.string(forType: .string) == "user_external_copy", "concurrent user copy preserved")
             let dpReplyWithSeq = buildPasteCmdVReplyPayload(
                 seqId: 7, ok: true, posted: false, clip: true, reason: "clipboard_only", fgName: "",
-                clipSeq: dpOwnedCc, pasteShortcutSeq: 5
+                clipSeq: dpOwnedCc, pasteShortcutSeq: 5, consumedFallbackIds: [11, 12]
             )
-            try check((dpReplyWithSeq["clipboard_seq"] as? Int) == dpOwnedCc && (dpReplyWithSeq["paste_shortcut_seq"] as? Int) == 5, "persistent fallback reply atomically includes clipboard_seq and paste_shortcut_seq")
+            try check((dpReplyWithSeq["clipboard_seq"] as? Int) == dpOwnedCc && (dpReplyWithSeq["paste_shortcut_seq"] as? Int) == 5 && (dpReplyWithSeq["consumed_fallback_ids"] as? [Int]) == [11, 12], "persistent fallback reply atomically includes clipboard_seq, paste_shortcut_seq, and consumed_fallback_ids")
             let dpReplyNoSeq = buildPasteCmdVReplyPayload(
                 seqId: 8, ok: true, posted: false, clip: true, reason: "clipboard_only", fgName: "",
                 clipSeq: nil, pasteShortcutSeq: 5
             )
             try check(dpReplyNoSeq["clipboard_seq"] == nil && dpReplyNoSeq["paste_shortcut_seq"] == nil, "raced persistent fallback reply omits both clipboard_seq and paste_shortcut_seq")
+
+            // 12) v0.27.14 fallback_id receipt, double-hop plain-text restore rebinding, 8-slot consumed ring,
+            //     clearIfFallbackIdMatches hit/miss, and AVI_INJECT_TAG check
+            let fbPb = NSPasteboard(name: NSPasteboard.Name("avi.selfcheck.fb.\(ProcessInfo.processInfo.processIdentifier).\(monotonicMs())"))
+            let fbGuard = PasteboardGuard(pasteboard: fbPb, restoreDelayMs: 5000)
+            defer {
+                fbGuard.shutdown()
+                fbPb.releaseGlobally()
+            }
+            let (fbW1, fbIdC) = fbGuard.writePersistentFallback("slot_c_plain")
+            try check(fbW1 && fbIdC != nil && fbGuard.activeFallbackId == fbIdC!, "fallback_id receipt minted on persistent write")
+            // Hop 1: A borrows clipboard via captureSnapshotAsync -> writeTransient -> flushPendingRestore
+            var hop1Snap: PasteboardGuard.ClipSnap? = nil
+            var hop1Done = false
+            fbGuard.captureSnapshotAsync(deadlineMonoMs: monotonicMs() &+ 1000) { _, snap in
+                hop1Snap = snap
+                hop1Done = true
+            }
+            let h1Limit = Date().addingTimeInterval(1.0)
+            while !hop1Done && Date() < h1Limit { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002)) }
+            try check(hop1Done && fbGuard.writeTransient("borrow_a", snap: hop1Snap), "hop 1 transient write succeeded")
+            try check(fbGuard.flushPendingRestore(), "hop 1 flush succeeded")
+            let hop1Seq = fbPb.changeCount
+            try check(fbPb.string(forType: .string) == "slot_c_plain", "hop 1 restored exact plain fallback text")
+            try check(!(fbPb.types?.contains(PasteboardGuard.ownRestoredMarker) ?? false) && !(fbPb.types?.contains(PasteboardGuard.transientType) ?? false), "hop 1 plain fallback restore omits hidden markers")
+            try check(fbGuard.activeFallbackId == fbIdC! && hop1Seq != fbIdC!, "hop 1 preserved logical fallback_id across new changeCount")
+
+            // Hop 2: B borrows clipboard again -> flush restores clean plain text and STILL preserves logical fbIdC
+            var hop2Snap: PasteboardGuard.ClipSnap? = nil
+            var hop2Done = false
+            fbGuard.captureSnapshotAsync(deadlineMonoMs: monotonicMs() &+ 1000) { _, snap in
+                hop2Snap = snap
+                hop2Done = true
+            }
+            let h2Limit = Date().addingTimeInterval(1.0)
+            while !hop2Done && Date() < h2Limit { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002)) }
+            try check(hop2Done && fbGuard.writeTransient("borrow_b", snap: hop2Snap), "hop 2 transient write succeeded")
+            try check(fbGuard.flushPendingRestore(), "hop 2 flush succeeded")
+            let hop2Seq = fbPb.changeCount
+            try check(hop2Seq != hop1Seq && fbPb.string(forType: .string) == "slot_c_plain", "hop 2 restored exact plain fallback text")
+            try check(!(fbPb.types?.contains(PasteboardGuard.ownRestoredMarker) ?? false) && !(fbPb.types?.contains(PasteboardGuard.transientType) ?? false), "hop 2 plain fallback restore omits hidden markers")
+            try check(fbGuard.activeFallbackId == fbIdC!, "hop 2 preserved logical fallback_id")
+
+            // clearIfFallbackIdMatches hit clears clipboard; external overwrite skips without clobbering
+            try check(fbGuard.clearIfFallbackIdMatches(fbIdC!), "clearIfFallbackIdMatches hit clears matching fallback")
+            try check((fbPb.pasteboardItems ?? []).isEmpty && fbGuard.activeFallbackId == 0, "clearIfFallbackIdMatches emptied clipboard and cleared tracking")
+            let (_, fbIdKeep) = fbGuard.writePersistentFallback("slot_keep")
+            try check(fbIdKeep != nil && fbGuard.activeFallbackId == fbIdKeep!, "setup clear-skip fallback")
+            fbPb.clearContents()
+            _ = fbPb.setString("user_external_x", forType: .string)
+            try check(!fbGuard.clearIfFallbackIdMatches(fbIdKeep!), "clearIfFallbackIdMatches must skip after external user copy")
+            try check(fbPb.string(forType: .string) == "user_external_x", "external user copy preserved after skipped clear")
+
+            // M9: clearIfFallbackIdMatches while another Cmd+V (B) is borrowing clipboard over A converts
+            // pending .plainFallback(A) to .clearOnly without prematurely clearing B or resurrecting A.
+            let (_, fbIdBorrowA) = fbGuard.writePersistentFallback("slot_a_under_b")
+            try check(fbIdBorrowA != nil && fbGuard.activeFallbackId == fbIdBorrowA!, "M9 setup fallback A")
+            var m9Snap: PasteboardGuard.ClipSnap? = nil
+            var m9SnapDone = false
+            fbGuard.captureSnapshotAsync(deadlineMonoMs: monotonicMs() &+ 1000) { _, snap in
+                m9Snap = snap
+                m9SnapDone = true
+            }
+            let m9Limit = Date().addingTimeInterval(1.0)
+            while !m9SnapDone && Date() < m9Limit { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002)) }
+            try check(m9SnapDone && fbGuard.writeTransient("borrow_b_transient", snap: m9Snap), "M9 B transient write over A succeeded")
+            try check(fbGuard.activeFallbackId == 0 && fbGuard.restorePending, "M9 activeFallbackId cleared while B owns transient")
+            try check(!fbGuard.clearIfFallbackIdMatches(fbIdBorrowA! + 999), "M9 mismatched id must not promote pending plainFallback")
+            try check(fbGuard.clearIfFallbackIdMatches(fbIdBorrowA!), "M9 matching savedFallbackId must promote pending plainFallback to clearOnly")
+            try check(fbPb.string(forType: .string) == "borrow_b_transient" && fbGuard.restorePending, "M9 B transient clip stays intact until 1.2s timer fires")
+            try check(fbGuard.flushPendingRestore(), "M9 flush after promotion succeeded")
+            try check((fbPb.pasteboardItems ?? []).isEmpty && fbGuard.activeFallbackId == 0, "M9 flush cleared clipboard without resurrecting A")
+
+            // M9b: if user copies X after promotion, flush still respects changeCount and preserves X
+            let (_, fbIdBorrowA2) = fbGuard.writePersistentFallback("slot_a2_under_b")
+            try check(fbIdBorrowA2 != nil, "M9b setup fallback A2")
+            var m9bSnap: PasteboardGuard.ClipSnap? = nil
+            var m9bDone = false
+            fbGuard.captureSnapshotAsync(deadlineMonoMs: monotonicMs() &+ 1000) { _, snap in
+                m9bSnap = snap
+                m9bDone = true
+            }
+            let m9bLimit = Date().addingTimeInterval(1.0)
+            while !m9bDone && Date() < m9bLimit { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002)) }
+            try check(m9bDone && fbGuard.writeTransient("borrow_b2_transient", snap: m9bSnap), "M9b B2 transient write succeeded")
+            try check(fbGuard.clearIfFallbackIdMatches(fbIdBorrowA2!), "M9b matching savedFallbackId promoted to clearOnly")
+            fbPb.clearContents()
+            _ = fbPb.setString("user_x_mid_restore", forType: .string)
+            _ = fbGuard.flushPendingRestore()
+            try check(fbPb.string(forType: .string) == "user_x_mid_restore" && fbGuard.activeFallbackId == 0, "M9b user copy during restore window preserved after promotion")
+
+            // 8-slot consumedFallbackIds ring: Cmd+V(A) -> Cmd+C(X) -> Cmd+V(X) records A and ignores X
+            let (_, fbIdA) = fbGuard.writePersistentFallback("slot_a_manual")
+            try check(fbIdA != nil, "setup manual consume A")
+            fbGuard.recordPhysicalPasteShortcut()
+            fbPb.clearContents()
+            _ = fbPb.setString("user_x_manual", forType: .string)
+            fbGuard.recordPhysicalPasteShortcut()
+            try check(fbGuard.consumedFallbackIdsSnapshot() == [fbIdA!], "consumed ring recorded A and ignored X")
+            var lastIds: [Int] = []
+            for idx in 0..<9 {
+                let (_, nextId) = fbGuard.writePersistentFallback("slot_ring_\(idx)")
+                fbGuard.recordPhysicalPasteShortcut()
+                if let nid = nextId { lastIds.append(nid) }
+            }
+            try check(fbGuard.consumedFallbackIdsSnapshot() == Array(lastIds.suffix(8)), "consumedFallbackIds ring retains latest 8 distinct IDs")
+            try check(AVI_INJECT_TAG != 0, "AVI_INJECT_TAG sentinel non-zero for injected Cmd+V filtering")
         }
 
         let hudLayoutCases = try runHudLayoutSelfCheck()
@@ -2463,7 +2574,6 @@ private func runPasteGuardSelfCheck() throws -> Int {
     func runManagedCase(
         label: String,
         pasteText: String,
-        fallbackText: String,
         expectation: PasteFocusExpectation,
         focusProvider: @escaping () -> PasteFocusSnapshot,
         probedTitle: String,
@@ -2476,7 +2586,6 @@ private func runPasteGuardSelfCheck() throws -> Int {
         var capturedOutcome: ManagedPasteOutcome?
         runManagedPastePipeline(
             pasteText: pasteText,
-            fallbackText: fallbackText,
             expectation: expectation,
             deadlineMonoMs: monotonicMs() &+ 2500,
             pasteboardGuard: pgGuard,
@@ -2531,74 +2640,68 @@ private func runPasteGuardSelfCheck() throws -> Int {
     let hwndRes = try runManagedCase(
         label: "refuse_hwnd_mismatch",
         pasteText: "voice_hwnd",
-        fallbackText: "fb_hwnd_fallback",
         expectation: hwndExp,
         focusProvider: {
             evaluatePasteFocusMatch(expectation: hwndExp, curName: "Ghostty", curBundleId: "com.mitchellh.ghostty", curPid: 500, curHwnd: 202)
         },
         probedTitle: "[1/2] zsh"
     )
-    try verifyRefused("refuse_hwnd_mismatch", outcome: hwndRes.outcome, postCount: hwndRes.postCount, expectedFallback: "fb_hwnd_fallback")
+    try verifyRefused("refuse_hwnd_mismatch", outcome: hwndRes.outcome, postCount: hwndRes.postCount, expectedFallback: "voice_hwnd")
 
     // 4b) expect_title mismatch ([1/2] zsh -> [2/2] zsh)
     let titleExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, title: "[1/2] \u{280b} zsh")
     let titleMismatchRes = try runManagedCase(
         label: "refuse_title_mismatch",
         pasteText: "voice_title",
-        fallbackText: "fb_title_fallback",
         expectation: titleExp,
         focusProvider: {
             evaluatePasteFocusMatch(expectation: titleExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
         },
         probedTitle: "[2/2] zsh"
     )
-    try verifyRefused("refuse_title_mismatch", outcome: titleMismatchRes.outcome, postCount: titleMismatchRes.postCount, expectedFallback: "fb_title_fallback")
+    try verifyRefused("refuse_title_mismatch", outcome: titleMismatchRes.outcome, postCount: titleMismatchRes.postCount, expectedFallback: "voice_title")
 
     // 4c) expect_session_token mismatch
     let tokExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, sessionToken: "a1b2c3d4")
     let tokMismatchRes = try runManagedCase(
         label: "refuse_token_mismatch",
         pasteText: "voice_tok",
-        fallbackText: "fb_tok_fallback",
         expectation: tokExp,
         focusProvider: {
             evaluatePasteFocusMatch(expectation: tokExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
         },
         probedTitle: "claude \u{00b7} other [#deadbeef]"
     )
-    try verifyRefused("refuse_token_mismatch", outcome: tokMismatchRes.outcome, postCount: tokMismatchRes.postCount, expectedFallback: "fb_tok_fallback")
+    try verifyRefused("refuse_token_mismatch", outcome: tokMismatchRes.outcome, postCount: tokMismatchRes.postCount, expectedFallback: "voice_tok")
 
     // 4d) Empty / timed-out AX title fail-closed (both title & token expectations)
     let emptyTitleRes = try runManagedCase(
         label: "refuse_empty_ax_title",
         pasteText: "voice_empty",
-        fallbackText: "fb_empty_title_fallback",
         expectation: titleExp,
         focusProvider: {
             evaluatePasteFocusMatch(expectation: titleExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
         },
         probedTitle: ""
     )
-    try verifyRefused("refuse_empty_ax_title", outcome: emptyTitleRes.outcome, postCount: emptyTitleRes.postCount, expectedFallback: "fb_empty_title_fallback")
+    try verifyRefused("refuse_empty_ax_title", outcome: emptyTitleRes.outcome, postCount: emptyTitleRes.postCount, expectedFallback: "voice_empty")
 
     let emptyTokRes = try runManagedCase(
         label: "refuse_empty_ax_token",
         pasteText: "voice_empty_tok",
-        fallbackText: "fb_empty_tok_fallback",
         expectation: tokExp,
         focusProvider: {
             evaluatePasteFocusMatch(expectation: tokExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
         },
         probedTitle: ""
     )
-    try verifyRefused("refuse_empty_ax_token", outcome: emptyTokRes.outcome, postCount: emptyTokRes.postCount, expectedFallback: "fb_empty_tok_fallback")
+    try verifyRefused("refuse_empty_ax_token", outcome: emptyTokRes.outcome, postCount: emptyTokRes.postCount, expectedFallback: "voice_empty_tok")
 
     // 4e) Focus hwnd shifted while AX probe was in flight
     var focusCallIdx = 0
     let midShiftRes = try runManagedCase(
         label: "refuse_mid_probe_hwnd_shift",
         pasteText: "voice_shift",
-        fallbackText: "fb_shift_fallback",
         expectation: titleExp,
         focusProvider: {
             focusCallIdx += 1
@@ -2607,13 +2710,12 @@ private func runPasteGuardSelfCheck() throws -> Int {
         },
         probedTitle: "[1/2] zsh"
     )
-    try verifyRefused("refuse_mid_probe_hwnd_shift", outcome: midShiftRes.outcome, postCount: midShiftRes.postCount, expectedFallback: "fb_shift_fallback")
+    try verifyRefused("refuse_mid_probe_hwnd_shift", outcome: midShiftRes.outcome, postCount: midShiftRes.postCount, expectedFallback: "voice_shift")
 
     // 4f) Matching path: same session token + dynamic suffix -> posts keystroke, writes transient, arms restore
     let tokMatchRes = try runManagedCase(
         label: "allow_token_dynamic_suffix",
         pasteText: "voice_tok_ok",
-        fallbackText: "fb_unused",
         expectation: tokExp,
         focusProvider: {
             evaluatePasteFocusMatch(expectation: tokExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
@@ -2631,7 +2733,6 @@ private func runPasteGuardSelfCheck() throws -> Int {
     let spinMatchRes = try runManagedCase(
         label: "allow_spinner_variation",
         pasteText: "voice_spin_ok",
-        fallbackText: "fb_unused",
         expectation: titleExp,
         focusProvider: {
             evaluatePasteFocusMatch(expectation: titleExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
@@ -2655,14 +2756,13 @@ private func runPasteGuardSelfCheck() throws -> Int {
     let pathUuidDriftRes = try runManagedCase(
         label: "refuse_path_uuid_cross_tab",
         pasteText: "voice_path_uuid",
-        fallbackText: "fb_path_uuid_fallback",
         expectation: pathUuidExp,
         focusProvider: {
             evaluatePasteFocusMatch(expectation: pathUuidExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
         },
         probedTitle: "[2/2] root@box:/mnt/12345678-1111-4222-8333-444444444444"
     )
-    try verifyRefused("refuse_path_uuid_cross_tab", outcome: pathUuidDriftRes.outcome, postCount: pathUuidDriftRes.postCount, expectedFallback: "fb_path_uuid_fallback")
+    try verifyRefused("refuse_path_uuid_cross_tab", outcome: pathUuidDriftRes.outcome, postCount: pathUuidDriftRes.postCount, expectedFallback: "voice_path_uuid")
 
     for (shellLbl, shellTitle) in [
         ("allow_explicit_pwsh_title", "pwsh | C:/work/[#12345678]"),
@@ -2672,7 +2772,6 @@ private func runPasteGuardSelfCheck() throws -> Int {
         let shellRes = try runManagedCase(
             label: shellLbl,
             pasteText: "voice_shell_ok",
-            fallbackText: "fb_unused",
             expectation: shellExp,
             focusProvider: {
                 evaluatePasteFocusMatch(expectation: shellExp, curName: "Alacritty", curBundleId: "org.alacritty", curPid: 501, curHwnd: 101)
@@ -2700,7 +2799,6 @@ private func runPasteGuardSelfCheck() throws -> Int {
     var sawVoiceTextAtCompletion = false
     runManagedPastePipeline(
         pasteText: "voice_auto_restore_ok",
-        fallbackText: "fb_unused",
         expectation: titleExp,
         deadlineMonoMs: monotonicMs() &+ 2500,
         pasteboardGuard: autoGuard,

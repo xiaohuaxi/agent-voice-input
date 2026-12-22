@@ -950,57 +950,60 @@ class TestDeferredPasteSharedNormalizationConsistency(unittest.TestCase):
         self.addCleanup(ctrl.close)
 
         # 1. Same window on [2/2] (with spinner) enters same_window_away with normalized away_title="[2/2] zsh"
-        gen = ctrl.bump_generation("rec")
-        armed = ctrl.try_arm(
-            capture_gen=gen,
+        armed = ctrl.enqueue(
             origin_win=origin,
             text="deferred hello",
             seq_id=1,
-            clipboard_seq=42,
+            fallback_id=42,
             shim_instance_id=1,
             timeout_sec=30,
         )
         self.assertTrue(armed)
-        slot = ctrl._slot
-        self.assertIsNotNone(slot)
-        assert slot is not None
+        slot = next(iter(ctrl._slots.values()))
+        head = slot.items[0]
         self.assertEqual(slot.mode, "same_window_away")
         self.assertEqual(slot.away_title, "[2/2] zsh")
 
-        # 2. Staying on [2/2] with only spinner changing -> still blocked as focus_changed
+        # 2. Staying on [2/2] with only spinner changing -> still not matched (stays in mailbox)
         self.assertEqual(
-            ctrl._probe_failure_reason(
+            ctrl._probe_matches_slot(
                 DeferredProbeResult(
                     bundle_id=GHOSTTY_BUNDLE_ID,
                     hwnd=501,
                     title="[2/2] \u2819 zsh",
                     clipboard_seq=42,
+                    current_fallback_id=42,
                     key_down_count=5,
                     key_count_available=True,
                     app_instances=1,
                 ),
-                slot,
-                check_target=True,
+                slot.key,
+                head,
+                slot.mode,
+                slot.away_title,
             ),
-            "focus_changed",
+            (False, ""),
         )
 
-        # 3. Empty title probe -> fail-closed (focus_changed)
+        # 3. Empty title probe -> fail-closed (not matched)
         self.assertEqual(
-            ctrl._probe_failure_reason(
+            ctrl._probe_matches_slot(
                 DeferredProbeResult(
                     bundle_id=GHOSTTY_BUNDLE_ID,
                     hwnd=501,
                     title="",
                     clipboard_seq=42,
+                    current_fallback_id=42,
                     key_down_count=5,
                     key_count_available=True,
                     app_instances=1,
                 ),
-                slot,
-                check_target=True,
+                slot.key,
+                head,
+                slot.mode,
+                slot.away_title,
             ),
-            "focus_changed",
+            (False, ""),
         )
 
         # 4. Returning to [1/2] with spinner variation -> allowed & delivered once

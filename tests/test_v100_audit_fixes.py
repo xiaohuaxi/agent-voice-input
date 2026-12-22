@@ -400,9 +400,10 @@ class TestV100AuditFixes(unittest.TestCase):
             self.assertEqual(non_ascii, [], f"{src_path.name} must stay strictly 7-bit ASCII")
         ps1_text = SHIM_SCRIPT.read_text(encoding="ascii")
 
-        # Verify both paste focus checks require curTok == expectTok (missing token is treated as conflict)
-        self.assertIn('$tokConflict = ($expectTok -ne "") -and ($curTok -ne $expectTok)', ps1_text)
-        self.assertIn('$tokConflict2 = ($expectTok -ne "") -and ($curTok2 -ne $expectTok)', ps1_text)
+        # Verify both paste focus checks go through Test-WinPasteTargetMatch and require curTok == expectTok
+        self.assertIn('if ($expectTok -ne "" -and (Get-TitleSessionToken $curTitle) -ne $expectTok) { return $false }', ps1_text)
+        self.assertIn("$winMatch = Test-WinPasteTargetMatch ", ps1_text)
+        self.assertIn("$winMatch2 = Test-WinPasteTargetMatch ", ps1_text)
         self.assertNotIn('($curTok -ne "") -and ($curTok -ne $expectTok)', ps1_text)
         self.assertNotIn('($curTok2 -ne "") -and ($curTok2 -ne $expectTok)', ps1_text)
 

@@ -507,11 +507,22 @@ func snapshotFrontmostAppBasic() -> (name: String, bundleId: String, pid: Int) {
     return (name, bundleId, pid)
 }
 
-func shouldQueryDeferredHwnd(wantBundleId: String, currentBundleId: String) -> Bool {
-    let want = wantBundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if want.isEmpty { return true }
+func shouldQueryDeferredHwnd(wantBundleIds: [String], currentBundleId: String) -> Bool {
+    let wants = wantBundleIds
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+    if wants.isEmpty { return true }
     let cur = currentBundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return !cur.isEmpty && cur == want
+    return !cur.isEmpty && wants.contains(cur)
+}
+
+func shouldQueryDeferredHwnd(wantBundleId: String, currentBundleId: String) -> Bool {
+    let want = wantBundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+    return shouldQueryDeferredHwnd(wantBundleIds: want.isEmpty ? [] : [want], currentBundleId: currentBundleId)
+}
+
+func shouldProbeDeferredTitle(wantTitleForHwnds: [Int], currentHwnd: Int) -> Bool {
+    currentHwnd > 0 && wantTitleForHwnds.contains(currentHwnd)
 }
 
 func shouldProbeDeferredTitle(wantTitleForHwnd: Int, currentHwnd: Int) -> Bool {

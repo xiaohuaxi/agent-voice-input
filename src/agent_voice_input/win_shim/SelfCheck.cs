@@ -173,6 +173,7 @@ public static partial class VoiceWinShim {
         public int OversizeFmt = 0;
         public bool ThrowOnRead = false;
         public Action OnOpen = null;
+        public Action OnClose = null;
         public Action OnRead = null;
         public Action OnEmpty = null;
         public readonly Dictionary<uint, byte[]> Formats = new Dictionary<uint, byte[]>();
@@ -190,7 +191,7 @@ public static partial class VoiceWinShim {
         public bool IsOwnerHung() { return Hung; }
         public bool IsOwnedBySelf() { return OwnedBySelf; }
         public bool Open() { if (FailNextOpens > 0) { FailNextOpens--; return false; } if (OnOpen != null) OnOpen(); return true; }
-        public void Close() { }
+        public void Close() { if (OnClose != null) OnClose(); }
         public bool IsEmptyWhenOpen() { return Formats.Count == 0; }
         public bool HasFormatWhenOpen(uint fmt) { return Formats.ContainsKey(fmt); }
         public ClipReadStatus ReadFormatBytesWhenOpen(uint fmt, int maxBytes, out byte[] data) {
@@ -487,11 +488,12 @@ public static partial class VoiceWinShim {
 
         // 10. Owned-transient persistent downgrade rejects external clipboard changes (both pre-open and post-open TOCTOU)
         //     without calling EmptyWhenOpen or clobbering user copy, and succeeds while ownership is intact.
+        uint dgIgnoredSeq;
         string dgReason;
         mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("orig_before_dg"));
         if (!WriteClipTextCore(st, mem, "voice_dg_ok", true, stopFn))
             throw new InvalidOperationException("step12a setup transient write failed");
-        if (!WriteClipTextCore(st, mem, "downgrade_owned_ok", false, stopFn, null, true, out dgReason) || dgReason != "")
+        if (!WriteClipTextCore(st, mem, "downgrade_owned_ok", false, stopFn, null, true, 0u, false, out dgIgnoredSeq, out dgReason) || dgReason != "")
             throw new InvalidOperationException("step12a owned persistent downgrade failed");
         if (st.RestorePending || st.SavedClip != null || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "downgrade_owned_ok")
             throw new InvalidOperationException("step12a owned persistent downgrade state mismatch");
@@ -502,7 +504,7 @@ public static partial class VoiceWinShim {
         mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_copy_before_dg"));
         bool emptyOnLost1 = false;
         mem.OnEmpty = () => { emptyOnLost1 = true; };
-        if (WriteClipTextCore(st, mem, "must_not_clobber_1", false, stopFn, null, true, out dgReason))
+        if (WriteClipTextCore(st, mem, "must_not_clobber_1", false, stopFn, null, true, 0u, false, out dgIgnoredSeq, out dgReason))
             throw new InvalidOperationException("step12b lost-ownership downgrade unexpectedly succeeded");
         mem.OnEmpty = null;
         if (dgReason != "clipboard_changed" || emptyOnLost1 || st.RestorePending || st.SavedClip != null)
@@ -516,7 +518,7 @@ public static partial class VoiceWinShim {
         bool emptyOnLost2 = false;
         mem.OnOpen = () => { mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_copy_during_open")); };
         mem.OnEmpty = () => { emptyOnLost2 = true; };
-        if (WriteClipTextCore(st, mem, "must_not_clobber_2", false, stopFn, null, true, out dgReason))
+        if (WriteClipTextCore(st, mem, "must_not_clobber_2", false, stopFn, null, true, 0u, false, out dgIgnoredSeq, out dgReason))
             throw new InvalidOperationException("step12c post-open TOCTOU downgrade unexpectedly succeeded");
         mem.OnOpen = null;
         mem.OnEmpty = null;
@@ -534,7 +536,7 @@ public static partial class VoiceWinShim {
         if (!WriteClipTextCore(st, mem, "voice_before_persist_set_fail", true, stopFn))
             throw new InvalidOperationException("step13 setup transient write failed");
         mem.FailNextSet = true;
-        if (WriteClipTextCore(st, mem, "persist_fallback_set_fail", false, stopFn, null, true, out dgReason))
+        if (WriteClipTextCore(st, mem, "persist_fallback_set_fail", false, stopFn, null, true, 0u, false, out dgIgnoredSeq, out dgReason))
             throw new InvalidOperationException("step13 persistent set failure unexpectedly succeeded");
         if (dgReason != "clipboard_set_failed" || st.RestorePending || st.SavedClip != null)
             throw new InvalidOperationException("step13 persistent set failure state mismatch");
@@ -554,6 +556,136 @@ public static partial class VoiceWinShim {
         FlushClipRestoreCore(st, mem, null, stopFn);
         if (st.RestorePending || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "orig_before_transient_empty_fail")
             throw new InvalidOperationException("step14 original clipboard not restored after transient EmptyWhenOpen failure");
+
+        // 13. v0.27.14 fallback_id receipt, concurrent overwrite rejection, double-hop plain-text restore rebinding (102->104->106),
+        //     8-slot ConsumedFallbackIds ring (Ctrl+V(A) -> Ctrl+C(X) -> Ctrl+V(X)), clearAfterPasteIfFallbackId,
+        //     and requireRestorableSnapshot guard.
+        ClipGuardState fbSt = new ClipGuardState();
+        MemClipStore fbMem = new MemClipStore();
+        fbMem.Seq = 100u;
+        uint fbSeqC = 0u; string fbReason = "";
+        if (!WriteClipTextCore(fbSt, fbMem, "slot_c_text", false, stopFn, null, false, 0u, false, out fbSeqC, out fbReason) || fbSeqC == 0u || fbReason != "")
+            throw new InvalidOperationException("step15a persistent fallback receipt failed");
+        if (GetActiveFallbackIdCore(fbSt, fbMem) != fbSeqC || fbMem.Formats.ContainsKey(fbMem.FormatExcludeMonitor) || fbMem.Formats.ContainsKey(fbMem.FormatAviRestored))
+            throw new InvalidOperationException("step15a fallback active id or plain-text check failed");
+
+        // Concurrent external overwrite in micro-window during Close() must NOT mint a fallback_id receipt
+        uint racedSeq = 0u;
+        fbMem.OnClose = () => { fbMem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("ext_race_copy")); };
+        bool racedOk = WriteClipTextCore(fbSt, fbMem, "raced_fallback", false, stopFn, null, false, 0u, false, out racedSeq, out fbReason);
+        fbMem.OnClose = null;
+        if (!racedOk || racedSeq != 0u || GetActiveFallbackIdCore(fbSt, fbMem) != 0u || DecodeUnicodeClipBytes(fbMem.Formats[CF_UNICODETEXT]) != "ext_race_copy")
+            throw new InvalidOperationException("step15b concurrent overwrite minted stale fallback receipt");
+
+        // Double-hop 1.2s plain-text restore rebinding: C written -> A borrows clipboard -> restore #1 -> B borrows clipboard -> restore #2
+        if (!WriteClipTextCore(fbSt, fbMem, "slot_c_hop", false, stopFn, null, false, 0u, false, out fbSeqC, out fbReason) || fbSeqC == 0u)
+            throw new InvalidOperationException("step15c setup C failed");
+        uint hopIgnoredSeq;
+        if (!WriteClipTextCore(fbSt, fbMem, "borrow_a_text", true, stopFn, null, false, 0u, true, out hopIgnoredSeq, out fbReason))
+            throw new InvalidOperationException("step15c borrow A transient failed");
+        FlushClipRestoreCore(fbSt, fbMem, null, stopFn);
+        uint seqAfterHop1 = fbMem.SequenceNumber;
+        if (DecodeUnicodeClipBytes(fbMem.Formats[CF_UNICODETEXT]) != "slot_c_hop" || fbMem.Formats.ContainsKey(fbMem.FormatAviRestored) || fbMem.Formats.ContainsKey(fbMem.FormatExcludeMonitor))
+            throw new InvalidOperationException("step15c hop 1 restore must be clean plain text without hidden markers");
+        if (GetActiveFallbackIdCore(fbSt, fbMem) != fbSeqC || fbSt.CurrentFallbackSeq != seqAfterHop1)
+            throw new InvalidOperationException("step15c hop 1 failed to rebind logical fallback_id");
+        if (!WriteClipTextCore(fbSt, fbMem, "borrow_b_text", true, stopFn, null, false, 0u, true, out hopIgnoredSeq, out fbReason))
+            throw new InvalidOperationException("step15c borrow B transient failed");
+        FlushClipRestoreCore(fbSt, fbMem, null, stopFn);
+        uint seqAfterHop2 = fbMem.SequenceNumber;
+        if (seqAfterHop2 == seqAfterHop1 || DecodeUnicodeClipBytes(fbMem.Formats[CF_UNICODETEXT]) != "slot_c_hop" || fbMem.Formats.ContainsKey(fbMem.FormatAviRestored) || fbMem.Formats.ContainsKey(fbMem.FormatExcludeMonitor))
+            throw new InvalidOperationException("step15c hop 2 restore must remain clean plain text");
+        if (GetActiveFallbackIdCore(fbSt, fbMem) != fbSeqC || fbSt.CurrentFallbackSeq != seqAfterHop2)
+            throw new InvalidOperationException("step15c hop 2 failed to preserve logical fallback_id");
+
+        // clearAfterPasteIfFallbackId rollback safety (M2):
+        // (1) Failed transient write (SetFormatBytesWhenOpen fails) recovers original fallback text AND logical ID
+        fbMem.FailNextSet = true;
+        if (WriteClipTextCore(fbSt, fbMem, "slot_c_hop", true, stopFn, null, false, fbSeqC, true, out hopIgnoredSeq, out fbReason))
+            throw new InvalidOperationException("step15d0 set failure unexpectedly succeeded");
+        if (fbReason != "clipboard_set_failed" || DecodeUnicodeClipBytes(fbMem.Formats[CF_UNICODETEXT]) != "slot_c_hop" || GetActiveFallbackIdCore(fbSt, fbMem) != fbSeqC)
+            throw new InvalidOperationException("step15d0 set failure lost original fallback text or logical id");
+
+        // (2) Post-write abort before SendInput (focus drift / modifier / SendInput==0) flushes original fallback text AND logical ID
+        if (!WriteClipTextCore(fbSt, fbMem, "slot_c_hop", true, stopFn, null, false, fbSeqC, true, out hopIgnoredSeq, out fbReason))
+            throw new InvalidOperationException("step15d1 transient write failed");
+        FlushClipRestoreCore(fbSt, fbMem, null, stopFn);
+        if (DecodeUnicodeClipBytes(fbMem.Formats[CF_UNICODETEXT]) != "slot_c_hop" || GetActiveFallbackIdCore(fbSt, fbMem) != fbSeqC)
+            throw new InvalidOperationException("step15d1 pre-injection flush wiped original fallback instead of restoring it");
+
+        // (3) Post-SendInput success promotes matching fallback to ClearOnly -> clears clipboard on flush
+        if (!WriteClipTextCore(fbSt, fbMem, "slot_c_hop", true, stopFn, null, false, fbSeqC, true, out hopIgnoredSeq, out fbReason))
+            throw new InvalidOperationException("step15d2 clearAfterPasteIfFallbackId hit write failed");
+        if (PromotePendingRestoreToClearOnlyCore(fbSt, fbSeqC + 999u))
+            throw new InvalidOperationException("step15d2 mismatched id must not promote to ClearOnly");
+        if (!PromotePendingRestoreToClearOnlyCore(fbSt, fbSeqC))
+            throw new InvalidOperationException("step15d2 matching id failed to promote to ClearOnly");
+        FlushClipRestoreCore(fbSt, fbMem, null, stopFn);
+        if (fbMem.Formats.Count != 0 || GetActiveFallbackIdCore(fbSt, fbMem) != 0u)
+            throw new InvalidOperationException("step15d2 promoted ClearOnly did not clear clipboard");
+
+        fbMem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_x_protected"));
+        if (!WriteClipTextCore(fbSt, fbMem, "auto_a_over_x", true, stopFn, null, false, fbSeqC, true, out hopIgnoredSeq, out fbReason))
+            throw new InvalidOperationException("step15e clearAfterPasteIfFallbackId miss write failed");
+        if (PromotePendingRestoreToClearOnlyCore(fbSt, fbSeqC))
+            throw new InvalidOperationException("step15e non-fallback user clip must not promote to ClearOnly");
+        FlushClipRestoreCore(fbSt, fbMem, null, stopFn);
+        if (DecodeUnicodeClipBytes(fbMem.Formats[CF_UNICODETEXT]) != "user_x_protected")
+            throw new InvalidOperationException("step15e clearAfterPasteIfFallbackId miss clobbered user X");
+
+        // 8-slot ConsumedFallbackIds ring: Ctrl+V(A) -> Ctrl+C(X) -> Ctrl+V(X) records A and never pollutes ring with X
+        uint fbSeqA = 0u;
+        if (!WriteClipTextCore(fbSt, fbMem, "slot_a_manual", false, stopFn, null, false, 0u, false, out fbSeqA, out fbReason) || fbSeqA == 0u)
+            throw new InvalidOperationException("step15f setup A failed");
+        RecordPhysicalPasteShortcutCore(fbSt, fbMem);
+        fbMem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_x_after_paste"));
+        RecordPhysicalPasteShortcutCore(fbSt, fbMem);
+        uint[] consumed = GetConsumedFallbackIdsSnapshotCore(fbSt);
+        if (consumed.Length != 1 || consumed[0] != fbSeqA)
+            throw new InvalidOperationException("step15f consumed ring mismatch after Ctrl+V(A)->Ctrl+C(X)->Ctrl+V(X)");
+        // Fill 9 more distinct IDs to verify 8-slot FIFO wraparound
+        for (uint k = 500u; k < 509u; k++) RecordConsumedFallbackIdCore(fbSt, k);
+        uint[] wrapped = GetConsumedFallbackIdsSnapshotCore(fbSt);
+        if (wrapped.Length != 8 || wrapped[0] != 501u || wrapped[7] != 508u)
+            throw new InvalidOperationException("step15f 8-slot consumed ring wraparound mismatch");
+
+        // requireRestorableSnapshot refuses overwrite on oversize/hung clipboard without touching EmptyWhenOpen
+        fbMem.Formats.Clear();
+        fbMem.Formats[fbMem.FormatPng] = png0;
+        fbMem.OversizeFmt = (int)fbMem.FormatPng;
+        fbMem.OwnedBySelf = false;
+        fbMem.Seq++;
+        bool touchedEmpty = false;
+        fbMem.OnEmpty = () => { touchedEmpty = true; };
+        bool reqRestOk = WriteClipTextCore(fbSt, fbMem, "must_not_overwrite_oversize", true, stopFn, null, false, 0u, true, out hopIgnoredSeq, out fbReason);
+        fbMem.OnEmpty = null;
+        fbMem.OversizeFmt = 0;
+        if (reqRestOk || fbReason != "unrestorable_snapshot" || touchedEmpty || !fbMem.Formats.ContainsKey(fbMem.FormatPng))
+            throw new InvalidOperationException("step15h requireRestorableSnapshot overwrote oversize clipboard");
+
+        // requireRestorableSnapshot refuses overwrite on password-manager sensitive clipboard markers (M3) without touching EmptyWhenOpen,
+        // while still allowing truly empty clipboard.
+        foreach (uint pwFmt in new uint[] { fbMem.FormatViewerIgnore, fbMem.FormatViewerIgnoreSpaced, fbMem.FormatExcludeMonitor }) {
+            fbMem.Formats.Clear();
+            fbMem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("p4ssw0rd_vault");
+            fbMem.Formats[pwFmt] = DwordZeroBytes;
+            fbMem.OwnedBySelf = false;
+            fbMem.Seq++;
+            bool pwTouchedEmpty = false;
+            fbMem.OnEmpty = () => { pwTouchedEmpty = true; };
+            bool pwOk = WriteClipTextCore(fbSt, fbMem, "deferred_must_not_clobber_pw", true, stopFn, null, false, 0u, true, out hopIgnoredSeq, out fbReason);
+            fbMem.OnEmpty = null;
+            if (pwOk || fbReason != "unrestorable_snapshot" || pwTouchedEmpty || DecodeUnicodeClipBytes(fbMem.Formats[CF_UNICODETEXT]) != "p4ssw0rd_vault" || !fbMem.Formats.ContainsKey(pwFmt))
+                throw new InvalidOperationException("step15i requireRestorableSnapshot overwrote sensitive clipboard for fmt " + pwFmt);
+        }
+        fbMem.Formats.Clear();
+        fbMem.OwnedBySelf = false;
+        fbMem.Seq++;
+        if (!WriteClipTextCore(fbSt, fbMem, "deferred_over_empty_ok", true, stopFn, null, false, 0u, true, out hopIgnoredSeq, out fbReason))
+            throw new InvalidOperationException("step15j requireRestorableSnapshot rejected truly empty clipboard");
+        FlushClipRestoreCore(fbSt, fbMem, null, stopFn);
+        if (fbMem.Formats.Count != 0)
+            throw new InvalidOperationException("step15j empty clipboard did not restore to empty");
     }
 
     private static bool OpenWin32ClipWithRetry(Win32ClipStore store) {
@@ -1546,6 +1678,27 @@ public static partial class VoiceWinShim {
             throw new InvalidOperationException("ClassifySendInputResult zero mismatch");
         if (ClassifySendInputResult(0u, 0u) != "send_input_failed")
             throw new InvalidOperationException("ClassifySendInputResult empty mismatch");
+
+        if (!IsWindowsPasteShortcutDown(0x56u, true, false, false, false))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown Ctrl+V failed");
+        if (!IsWindowsPasteShortcutDown(0x56u, true, true, false, false))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown Ctrl+Shift+V failed");
+        if (!IsWindowsPasteShortcutDown(0x2Du, false, true, false, false))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown Shift+Insert failed");
+        if (IsWindowsPasteShortcutDown(0x56u, true, false, true, false))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown AltGr+V must be rejected");
+        if (IsWindowsPasteShortcutDown(0x56u, true, false, false, true))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown Ctrl+Win+V must be rejected");
+        if (IsWindowsPasteShortcutDown(0x56u, false, false, false, true))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown Win+V must be rejected");
+        if (IsWindowsPasteShortcutDown(0x56u, false, false, false, false))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown bare V must be rejected");
+        if (IsWindowsPasteShortcutDown(0x2Du, false, false, false, false))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown bare Insert must be rejected");
+        if (IsWindowsPasteShortcutDown(0x2Du, true, true, false, false))
+            throw new InvalidOperationException("IsWindowsPasteShortcutDown Ctrl+Shift+Insert must be rejected");
+        if (!PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_SESSION_LOCK)) || !PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_CONSOLE_DISCONNECT)) || !PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_REMOTE_DISCONNECT)) || PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(0x8)))
+            throw new InvalidOperationException("IsSessionInactiveWParam matrix failed");
 
         string segIcon, segMain, segHint; bool segSp;
         SplitHudSegments("\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", out segIcon, out segMain, out segHint, out segSp);

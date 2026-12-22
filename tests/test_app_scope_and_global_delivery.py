@@ -818,14 +818,13 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             "同窗切Tab拦截",
             seq_id=4,
             origin_window=wt_origin,
-            fallback_clipboard_text="前段\n\n同窗切Tab拦截",
         )
         self.assertFalse(out_wt_conflict.pasted)
         self.assertTrue(out_wt_conflict.clipboard)
         self.assertEqual(out_wt_conflict.reason, "focus_changed")
         self.assertEqual([r["cmd"] for r in sent_rpcs], ["paste"])
         self.assertEqual(sent_rpcs[0].get("expect_session_token"), "abcd1234")
-        self.assertEqual(sent_rpcs[0].get("fallback_text"), "前段\n\n同窗切Tab拦截")
+        self.assertNotIn("fallback_text", sent_rpcs[0])
 
         # 4. P0 Guard: Switching to a DIFFERENT [#id8] tab WHILE waiting for hotkey release (key_state) is also blocked
         #    with a single paste RPC (no duplicate paste / no second force_clipboard_only RPC)!
@@ -847,7 +846,6 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             "等待松键期间切Tab拦截",
             seq_id=5,
             origin_window=wt_origin,
-            fallback_clipboard_text="前段\n\n等待松键期间切Tab拦截",
         )
         self.assertFalse(out_wt_hold_switch.pasted)
         self.assertTrue(out_wt_hold_switch.clipboard)
@@ -918,7 +916,6 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             "屏障超时不提交粘贴",
             seq_id=101,
             origin_window=ForegroundWindow(401, "Code.exe", "main.py - VS Code"),
-            fallback_clipboard_text="安全兜底文本",
             is_cancelled=tok_to.is_cancelled,
             before_commit=tok_to.try_commit,
         )
@@ -929,7 +926,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
         paste_rpcs_to = [r for r in rpcs_to if r.get("cmd") == "paste"]
         self.assertEqual(len(paste_rpcs_to), 1)
         self.assertIs(paste_rpcs_to[0].get("force_clipboard_only"), True)
-        self.assertEqual(paste_rpcs_to[0].get("fallback_text"), "安全兜底文本")
+        self.assertEqual(paste_rpcs_to[0].get("text"), "屏障超时不提交粘贴")
 
         # 3. Real _event_worker blocked past 50ms slice with hold_cancel behind it (both waited_for_key=False and True):
         #    deliver_text retries flush until hold_cancel drains, then cancels with ZERO paste RPCs and uncommitted token!
@@ -1153,13 +1150,12 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
                 "未知起点不盲投GUI",
                 seq_id=10,
                 origin_window=ForegroundWindow(),
-                fallback_clipboard_text="历史\n\n未知起点不盲投GUI",
             )
             self.assertFalse(out_empty_origin.pasted)
             self.assertTrue(out_empty_origin.clipboard)
             self.assertEqual(out_empty_origin.reason, "focus_changed")
             self.assertEqual(paste_rpc_calls, [])
-            self.assertEqual(pbcopy_writes, ["历史\n\n未知起点不盲投GUI"])
+            self.assertEqual(pbcopy_writes, ["未知起点不盲投GUI"])
 
             # Different GUI window ID (hwnd 42 -> 43) still triggers focus_changed
             cur_fg[0] = ForegroundWindow(
@@ -1188,7 +1184,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             self.assertTrue(plat._is_focus_drifted(iterm_orig, iterm_diff_tok))
             self.assertTrue(plat._is_focus_drifted(iterm_orig, iterm_plain_zsh))
 
-            # 2. Accessibility denied via native shim -> returns actionable reason, restores fallback_clipboard_text, zero osascript
+            # 2. Accessibility denied via native shim -> returns actionable reason, keeps single pbcopy write, zero osascript
             cur_fg[0] = ForegroundWindow(
                 hwnd=42, process="ChatGPT", title="New chat", bundle_id="com.openai.chat", pid=920
             )
@@ -1199,7 +1195,6 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
                 "无辅助功能权限",
                 seq_id=3,
                 origin_window=origin_chatgpt,
-                fallback_clipboard_text="上一段\n\n无辅助功能权限",
             )
             self.assertFalse(out_ax_denied.pasted)
             self.assertTrue(out_ax_denied.clipboard)
@@ -1207,7 +1202,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             self.assertIn("accessibility_denied", out_ax_denied.reason)
             self.assertEqual(osa_cmd_v_calls[0], 0)
             self.assertEqual(beeps, ["focus"])
-            self.assertEqual(pbcopy_writes, ["无辅助功能权限", "上一段\n\n无辅助功能权限"])
+            self.assertEqual(pbcopy_writes, ["无辅助功能权限"])
 
             # 3. In-flight RPC timeout/EOF (both None from _shim_graceful AND Exception) -> NEVER falls back to osascript
             #    and NEVER performs a second pbcopy overwrite (A+B); returns clipboard=False so daemon stashes in failed/.
@@ -1219,7 +1214,6 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
                     "超时防双贴",
                     seq_id=40 + idx_case,
                     origin_window=origin_chatgpt,
-                    fallback_clipboard_text="前文\n\n超时防双贴",
                 )
                 self.assertFalse(out_rpc_err.pasted, msg=failure_beh)
                 self.assertFalse(out_rpc_err.clipboard, msg=failure_beh)
@@ -1241,7 +1235,6 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
                 "pbcopy期间切窗拦截",
                 seq_id=49,
                 origin_window=origin_chatgpt,
-                fallback_clipboard_text="前文\n\npbcopy期间切窗拦截",
             )
             self.assertFalse(out_shim_drift.pasted)
             self.assertTrue(out_shim_drift.clipboard)
@@ -1249,7 +1242,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             self.assertEqual(out_shim_drift.fg_process, "WeChat")
             self.assertEqual(osa_cmd_v_calls[0], 0)
             self.assertEqual(beeps, ["focus"])
-            self.assertEqual(pbcopy_writes, ["pbcopy期间切窗拦截", "前文\n\npbcopy期间切窗拦截"])
+            self.assertEqual(pbcopy_writes, ["pbcopy期间切窗拦截"])
 
             # 4. No managed shim -> falls back to osascript _CMD_V_SCRIPT cleanly
             plat._has_managed_shim = lambda: False  # type: ignore[method-assign]

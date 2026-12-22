@@ -250,53 +250,93 @@ if (-not ('VoiceWinShim' -as [type])) {
 }
 
 function Invoke-Tone([string]$kind) { [VoiceWinShim]::PlayTone($kind, [bool]$Beep) }
-function Get-ClipFailReason([long]$startTick, [int]$deadlineMs) {
+function Get-ClipFailReason([long]$startTick, [int]$deadlineMs, [string]$lastReason = "") {
     if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) { return "paste_deadline_exceeded" }
+    if ($lastReason -eq "clipboard_open_failed") { return "clipboard_open_failed" }
     return "clipboard_failed"
 }
-function Set-ClipboardPersistent([string]$val, [long]$startTick = 0L, [int]$deadlineMs = 0, [bool]$requireOwnedTransient = $false) {
+function Set-ClipboardText([string]$val, [bool]$transient, [long]$startTick = 0L, [int]$deadlineMs = 0, [bool]$requireOwnedTransient = $false, [uint32]$clearAfterPasteIfFallbackId = 0, [bool]$requireRestorableSnapshot = $false) {
+    $lastAttemptReason = ""
     for ($i = 0; $i -lt 3; $i++) {
         if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) {
-            return @{ ok = $false; reason = "paste_deadline_exceeded" }
+            return @{ ok = $false; reason = "paste_deadline_exceeded"; clipboard_seq = 0L }
         }
-        $attemptReason = ""
+        $attemptReason = ""; $verifiedSeq = [uint32]0
         try {
-            if ([VoiceWinShim]::WriteClipTextOnce($val, $false, $startTick, $deadlineMs, $requireOwnedTransient, [ref]$attemptReason)) {
-                return @{ ok = $true; reason = "" }
+            if ([VoiceWinShim]::WriteClipTextOnce($val, $transient, $startTick, $deadlineMs, $requireOwnedTransient, $clearAfterPasteIfFallbackId, $requireRestorableSnapshot, [ref]$verifiedSeq, [ref]$attemptReason)) {
+                return @{ ok = $true; reason = ""; clipboard_seq = [int64]$verifiedSeq }
             }
-        } catch {
-            $attemptReason = "clipboard_failed"
+        } catch { $attemptReason = "clipboard_failed" }
+        $lastAttemptReason = $attemptReason
+        if ($attemptReason -eq "clipboard_changed" -or $attemptReason -eq "unrestorable_snapshot" -or $attemptReason -eq "paste_deadline_exceeded") {
+            return @{ ok = $false; reason = $attemptReason; clipboard_seq = 0L }
         }
-        if ($attemptReason -eq "clipboard_changed") {
-            return @{ ok = $false; reason = "clipboard_changed" }
-        }
-        if ($attemptReason -eq "paste_deadline_exceeded") {
-            return @{ ok = $false; reason = "paste_deadline_exceeded" }
-        }
-        if ($attemptReason -eq "clipboard_set_failed") {
-            return @{ ok = $false; reason = (Get-ClipFailReason $startTick $deadlineMs) }
-        }
-        if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) {
-            return @{ ok = $false; reason = "paste_deadline_exceeded" }
+        if ($attemptReason -eq "clipboard_set_failed" -or ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs))) {
+            return @{ ok = $false; reason = (Get-ClipFailReason $startTick $deadlineMs $attemptReason); clipboard_seq = 0L }
         }
         if ($i -lt 2) { Start-Sleep -Milliseconds 10 }
     }
-    return @{ ok = $false; reason = (Get-ClipFailReason $startTick $deadlineMs) }
+    return @{ ok = $false; reason = (Get-ClipFailReason $startTick $deadlineMs $lastAttemptReason); clipboard_seq = 0L }
 }
-function Set-ClipboardSafe([string]$val, [long]$startTick = 0L, [int]$deadlineMs = 0) {
-    $res = Set-ClipboardPersistent $val $startTick $deadlineMs $false
-    return [bool]$res.ok
-}
-function Set-ClipboardTransient([string]$val, [long]$startTick = 0L, [int]$deadlineMs = 0) {
-    for ($i = 0; $i -lt 3; $i++) {
-        if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) { return $false }
-        try {
-            if ([VoiceWinShim]::WriteClipTextOnce($val, $true, $startTick, $deadlineMs)) { return $true }
-        } catch { }
-        if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) { return $false }
-        if ($i -lt 2) { Start-Sleep -Milliseconds 10 }
+function Send-PasteFallbackReply([int]$seq, [string]$txt, [string]$reason, [string]$fgProc, [long]$startTick, [int]$deadlineMs, [bool]$noFallbackWrite, [bool]$fromTransient, [bool]$suppressBeep, [hashtable]$extra = $null) {
+    $rObj = @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $false; reason = $reason; fg_process = $fgProc }
+    if ($null -ne $extra) { foreach ($k in $extra.Keys) { $rObj[$k] = $extra[$k] } }
+    if ($noFallbackWrite) {
+        if ($fromTransient) {
+            if ($reason -eq "send_input_partial") { [VoiceWinShim]::ArmPendingClipRestore() }
+            elseif ([VoiceWinShim]::IsCurrentTransientClipOwned()) { [VoiceWinShim]::FlushPendingClipRestore() }
+            else { [VoiceWinShim]::CancelPendingClipRestore() }
+        }
+        $rObj.consumed_fallback_ids = [object[]]@([VoiceWinShim]::GetConsumedFallbackIdsSnapshot())
+        Write-JsonLine $rObj
+        return
     }
-    return $false
+    $clipRes = Set-ClipboardText $txt $false $startTick $deadlineMs $fromTransient
+    $clipOk = [bool]$clipRes.ok
+    if ($fromTransient -and (-not $clipOk) -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }
+    if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
+    $rObj.clipboard = $clipOk
+    $rObj.reason = if ($clipOk) { $reason } else { [string]$clipRes.reason }
+    $rObj.consumed_fallback_ids = [object[]]@([VoiceWinShim]::GetConsumedFallbackIdsSnapshot())
+    if ($clipOk -and ([int64]$clipRes.clipboard_seq -gt 0L)) {
+        $rObj.clipboard_seq = [int64]$clipRes.clipboard_seq
+        $rObj.paste_shortcut_seq = [int64][VoiceWinShim]::PasteShortcutSeq
+    }
+    Write-JsonLine $rObj
+}
+function Get-TitleHostTag([string]$title) {
+    if ([string]::IsNullOrWhiteSpace($title) -or (-not $title.Contains("[@"))) { return "" }
+    $starts = [regex]::Matches($title, '\[@')
+    $validRe = [regex]::new('\G\[@([A-Za-z0-9_][A-Za-z0-9._-]{0,63})\](?=$|[^0-9A-Za-z_])')
+    $seen = @{}
+    foreach ($s in $starts) {
+        $m = $validRe.Match($title, $s.Index)
+        if ((-not $m.Success) -or ($m.Index -ne $s.Index)) { return "__ambiguous__" }
+        $seen[$m.Groups[1].Value.ToLowerInvariant().TrimEnd('.')] = $true
+    }
+    if ($seen.Count -ne 1) { return "__ambiguous__" }
+    return [string]@($seen.Keys)[0]
+}
+function Test-WinPasteTargetMatch(
+    [long]$curHwnd, [int]$curPid, [string]$curProc, [string]$curTitle,
+    [long]$targetHwnd, [int]$expectPid, [string]$expectProc, [bool]$expectTerm,
+    [string]$expectTok, [bool]$hasExpectHostTag, [string]$expectHostTag,
+    [string]$expectShell, [string]$expectTitle, [string]$expectDesktopTitle,
+    [string[]]$allowedTerminals,
+    [bool]$hasExpectCli = $false, [string]$expectCli = ""
+) {
+    if ($targetHwnd -gt 0 -and $curHwnd -ne $targetHwnd) { return $false }
+    if ($expectPid -gt 0 -and $curPid -ne $expectPid) { return $false }
+    $pNorm = ($curProc -replace '\.exe$','').ToLowerInvariant()
+    if ($expectProc -ne "" -and $pNorm -ne $expectProc) { return $false }
+    if ($expectTerm -and ($allowedTerminals -notcontains $pNorm)) { return $false }
+    if ($expectTok -ne "" -and (Get-TitleSessionToken $curTitle) -ne $expectTok) { return $false }
+    if ($hasExpectHostTag -and (Get-TitleHostTag $curTitle) -ne $expectHostTag) { return $false }
+    if ($hasExpectCli -and (Get-TitleSessionCli $curTitle) -ne $expectCli) { return $false }
+    if ($expectShell -ne "" -and (Get-NormalizedWindowsShellTitle $curTitle) -ne $expectShell) { return $false }
+    if ($expectTitle -ne "" -and (Get-NormalizedTerminalTitle $curTitle) -cne $expectTitle) { return $false }
+    if ($expectDesktopTitle -ne "" -and ([string]$curTitle).Trim() -cne $expectDesktopTitle) { return $false }
+    return $true
 }
 function Get-NormalizedWindowsShellTitle([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return "" }
@@ -334,6 +374,51 @@ function Get-TitleSessionToken([string]$title) {
     if ($m2.Count -gt 0) { return $m2[$m2.Count - 1].Groups[1].Value.ToLowerInvariant() }
     $m3 = [regex]::Matches($clean, '(?i)(?:^|[^0-9a-f/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[^0-9a-f/\\-])')
     if ($m3.Count -gt 0) { return $m3[$m3.Count - 1].Groups[1].Value.ToLowerInvariant() }
+    return ""
+}
+function Get-TitleSessionCli([string]$title) {
+    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
+    $body = $title.Trim()
+    while ($body.Length -gt 0) {
+        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
+        if ($next -eq $body) { break }
+        $body = $next
+    }
+    if ([string]::IsNullOrWhiteSpace($body)) { return "" }
+    if ([regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
+        return ""
+    }
+    $clean = [regex]::Replace($title, '\s*\[@[^\]]*\]', '').Trim()
+    if ([string]::IsNullOrWhiteSpace($clean)) { return "" }
+    $m1 = [regex]::Matches($clean, '(?i)\[(agy|claude|codex):#?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,36})\]')
+    if ($m1.Count -gt 0) { return $m1[$m1.Count - 1].Groups[1].Value.ToLowerInvariant() }
+    $m2 = [regex]::Matches($clean, '(?i)\[[#\u00a7]([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{6,36})\](?=$|[^0-9A-Za-z_])')
+    $isUuid = $false
+    if ($m2.Count -eq 0) {
+        $m3 = [regex]::Matches($clean, '(?i)(?:^|[^0-9a-f/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[^0-9a-f/\\-])')
+        if ($m3.Count -eq 0) { return "" }
+        $isUuid = $true
+    }
+    $cleanBody = $clean
+    while ($cleanBody.Length -gt 0) {
+        $nextClean = [regex]::Replace($cleanBody, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $nextClean = [regex]::Replace($nextClean, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
+        if ($nextClean -eq $cleanBody) { break }
+        $cleanBody = $nextClean
+    }
+    $ms = [regex]::Match($cleanBody, '(?i)^(?:\[\d+/\d+\]\s*)?(?:[^\w\s]\s*)*(?:(claude\s+code)(?=$|\s*[\u00b7|:]|\s+[-\u2013\u2014]\s+|\s+\[)|(agy|antigravity|claude|codex)(?:\s*[\u00b7|:]|\s+[-\u2013\u2014]\s+|\s+\[))')
+    if ($ms.Success) {
+        if ($ms.Groups[1].Success) { return "claude" }
+        $w = $ms.Groups[2].Value.ToLowerInvariant()
+        return $(if ($w -eq "antigravity") { "agy" } else { $w })
+    }
+    $mw = [regex]::Match($clean, '(?i)(?:^|[\s\[\(\{\u00b7|:])(agy|antigravity|claude|codex)(?=$|[\s\]\)\}\u00b7|:])')
+    if ($mw.Success) {
+        $w2 = $mw.Groups[1].Value.ToLowerInvariant()
+        return $(if ($w2 -eq "antigravity") { "agy" } else { $w2 })
+    }
+    if ($isUuid) { return "codex" }
     return ""
 }
 function Get-NormalizedTerminalTitle([string]$title) {
@@ -449,6 +534,52 @@ if ($Mode -eq "self-check") {
         if ((-not $protoSample.ok) -or ($protoSample.reply -ne "ping") -or ([int]$protoSample.seq_id -ne 1)) {
             throw "JSON roundtrip check failed"
         }
+        if ((Get-TitleHostTag "codex [#a1b2c3d4]") -ne "") { throw "Get-TitleHostTag local empty failed" }
+        if ((Get-TitleHostTag "codex [#a1b2c3d4] [@DevBox.]") -ne "devbox") { throw "Get-TitleHostTag single host failed" }
+        if ((Get-TitleHostTag "codex [#a1b2c3d4] [@DevBox.] [@devbox]") -ne "devbox") { throw "Get-TitleHostTag duplicate same host failed" }
+        if ((Get-TitleHostTag "codex [#a1b2c3d4] [@box1] [@box2]") -ne "__ambiguous__") { throw "Get-TitleHostTag ambiguous multi-host failed" }
+        if ((Get-TitleHostTag "codex [@bad host]") -ne "__ambiguous__") { throw "Get-TitleHostTag malformed host failed" }
+        if ((Get-TitleHostTag "codex [#a1b2c3d4] [@]") -ne "__ambiguous__") { throw "Get-TitleHostTag empty host failed" }
+        if ((Get-TitleHostTag "codex [#a1b2c3d4] [@devbox") -ne "__ambiguous__") { throw "Get-TitleHostTag unclosed host failed" }
+        if ((Get-TitleHostTag "codex [#a1b2c3d4] [@devbox] [@trunc") -ne "__ambiguous__") { throw "Get-TitleHostTag trailing unclosed host failed" }
+        if ((Get-TitleSessionCli "codex [#a1b2c3d4]") -ne "codex") { throw "Get-TitleSessionCli codex failed" }
+        if ((Get-TitleSessionCli "agy [#a1b2c3d4]") -ne "agy") { throw "Get-TitleSessionCli agy failed" }
+        if ((Get-TitleSessionCli "antigravity - repo [#a1b2c3d4]") -ne "agy") { throw "Get-TitleSessionCli antigravity failed" }
+        if ((Get-TitleSessionCli "Claude Code [#a1b2c3d4]") -ne "claude") { throw "Get-TitleSessionCli claude code failed" }
+        if ((Get-TitleSessionCli "repo [#a1b2c3d4]") -ne "") { throw "Get-TitleSessionCli untyped hash failed" }
+        if ((Get-TitleSessionCli "0196abcd-1111-4222-8333-444444444444") -ne "codex") { throw "Get-TitleSessionCli bare uuid default failed" }
+        if ((Get-ClipFailReason 0L 0 "clipboard_open_failed") -ne "clipboard_open_failed") { throw "Get-ClipFailReason open_failed preservation failed" }
+        if ((Get-ClipFailReason 0L 0 "clipboard_set_failed") -ne "clipboard_failed") { throw "Get-ClipFailReason set_failed fallback failed" }
+        $scExpiredTick = [System.Diagnostics.Stopwatch]::GetTimestamp() - [System.Diagnostics.Stopwatch]::Frequency
+        if ((Get-ClipFailReason $scExpiredTick 100 "clipboard_open_failed") -ne "paste_deadline_exceeded") { throw "Get-ClipFailReason deadline precedence failed" }
+        $scAllowed = @("windowsterminal")
+        if (-not (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3d4] [@devbox]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "devbox" "" "" "" $scAllowed $true "codex")) {
+            throw "Test-WinPasteTargetMatch valid remote token failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 99 "WindowsTerminal" "codex [#a1b2c3d4] [@devbox]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "devbox" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch expect_pid guard failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3d4] [@otherbox]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "devbox" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch expect_host_tag mismatch guard failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3d4] [@devbox]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch local vs remote host_tag guard failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "agy [#a1b2c3d4]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch cross-CLI guard failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3d4]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "__ambiguous__" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch ambiguous host vs local guard failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3d4] [@]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch empty host vs local guard failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3d4] [@devbox" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch unclosed host vs local guard failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3d4] [@devbox] [@trunc" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "devbox" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch trailing unclosed host vs remote guard failed"
+        }
         $realClipOk = $false
         if ($RealClipboard) {
             [VoiceWinShim]::RunRealWin32ClipStoreSelfCheck()
@@ -467,9 +598,9 @@ if ($Mode -eq "clip-self-check") {
     exit 0
 }
 if ($Mode -eq "probe") {
-    $hwnd = 0L; $proc = ""; $title = ""; [VoiceWinShim]::QueryForeground([ref]$hwnd, [ref]$proc, [ref]$title)
+    $hwnd = 0L; $fgPid = 0; $proc = ""; $title = ""; [VoiceWinShim]::QueryForeground([ref]$hwnd, [ref]$fgPid, [ref]$proc, [ref]$title)
     $wasapiState = ""; $wasapiOk = [VoiceWinShim]::ProbeDefaultWasapiCapture([ref]$wasapiState)
-    Write-JsonLine @{ ok = $true; ps_version = $PSVersionTable.PSVersion.ToString(); wasapi_ok = [bool]$wasapiOk; wasapi_state = [string]$wasapiState; wave_in_devs = [VoiceWinShim]::waveInGetNumDevs(); hwnd = $hwnd; process = $proc; title = $title; ui_culture = [VoiceWinShim]::GetHostUiCulture(); dpi = [VoiceWinShim]::GetTargetDpi([IntPtr]$hwnd) }
+    Write-JsonLine @{ ok = $true; ps_version = $PSVersionTable.PSVersion.ToString(); wasapi_ok = [bool]$wasapiOk; wasapi_state = [string]$wasapiState; wave_in_devs = [VoiceWinShim]::waveInGetNumDevs(); hwnd = $hwnd; pid = $fgPid; process = $proc; title = $title; ui_culture = [VoiceWinShim]::GetHostUiCulture(); dpi = [VoiceWinShim]::GetTargetDpi([IntPtr]$hwnd) }
     exit 0
 }
 
@@ -512,7 +643,7 @@ try {
         [VoiceWinShim]::StartHook($targetVk, $isPtt, $TapMaxMs, $DebounceMs, $false, 0, $HoldCancelMs, $HoldHintMs)
         [VoiceWinShim]::StartStdinReader()
     }
-    Write-JsonLine @{ event = "ready"; target_vk = ("0x{0:X2}" -f $targetVk); mode = $TriggerMode; wave_in_devs = [VoiceWinShim]::waveInGetNumDevs(); ui_culture = [VoiceWinShim]::GetHostUiCulture() }
+    Write-JsonLine @{ event = "ready"; target_vk = ("0x{0:X2}" -f $targetVk); mode = $TriggerMode; wave_in_devs = [VoiceWinShim]::waveInGetNumDevs(); ui_culture = [VoiceWinShim]::GetHostUiCulture(); caps = @("deferred_paste") }
     $bridgeReady = $true
     function Complete-PendingRecStart {
         $pSeq = 0; $pOk = $false; $pErr = ""
@@ -536,11 +667,13 @@ try {
                 } elseif ($ev.Kind -eq "rec_audio_active") {
                     Write-JsonLine @{ event = "rec_audio_active"; rec_gen = [long]$ev.RecGen }
                 } elseif ($ev.Kind -eq "hold_cancel") {
-                    Write-JsonLine @{ event = "hold_cancel"; hold_ms = [int]$ev.HoldMs; hwnd = $ev.Hwnd; process = $ev.Process; title = $ev.Title; ts_ms = $ev.TsMs }
+                    Write-JsonLine @{ event = "hold_cancel"; hold_ms = [int]$ev.HoldMs; hwnd = $ev.Hwnd; pid = [int]$ev.Pid; process = $ev.Process; title = $ev.Title; ts_ms = $ev.TsMs }
                 } elseif ($ev.Kind -eq "power_resume") {
                     Write-JsonLine @{ event = "power_resume"; ts_ms = $ev.TsMs }
+                } elseif ($ev.Kind -eq "session_inactive") {
+                    Write-JsonLine @{ event = "session_inactive"; ts_ms = $ev.TsMs }
                 } else {
-                    Write-JsonLine @{ event = $ev.Kind; hwnd = $ev.Hwnd; process = $ev.Process; title = $ev.Title; ts_ms = $ev.TsMs }
+                    Write-JsonLine @{ event = $ev.Kind; hwnd = $ev.Hwnd; pid = [int]$ev.Pid; process = $ev.Process; title = $ev.Title; ts_ms = $ev.TsMs }
                 }
             }
         } catch { }
@@ -557,7 +690,34 @@ try {
                     if ($null -ne $cmdObj.echo_b64) { $pingReply.echo_b64 = [string]$cmdObj.echo_b64 }
                     Write-JsonLine $pingReply
                 }
-                elseif ($op -eq "fg_window") { $h = 0L; $p = ""; $t = ""; [VoiceWinShim]::QueryForeground([ref]$h, [ref]$p, [ref]$t); Write-JsonLine @{ type = "reply"; reply = "fg_window"; seq_id = $seq; ok = $true; hwnd = $h; process = $p; title = $t } }
+                elseif ($op -eq "fg_window") { $h = 0L; $pidOut = 0; $p = ""; $t = ""; [VoiceWinShim]::QueryForeground([ref]$h, [ref]$pidOut, [ref]$p, [ref]$t); Write-JsonLine @{ type = "reply"; reply = "fg_window"; seq_id = $seq; ok = $true; hwnd = $h; pid = $pidOut; process = $p; title = $t } }
+                elseif ($op -eq "deferred_probe") {
+                    $wantList = New-Object 'System.Collections.Generic.List[long]'
+                    if ($null -ne $cmdObj.want_hwnds) {
+                        foreach ($wh in @($cmdObj.want_hwnds)) {
+                            if ($null -ne $wh) {
+                                $whVal = [long]$wh
+                                if ($whVal -gt 0L) { $wantList.Add($whVal) }
+                            }
+                        }
+                    }
+                    $wantArr = if ($wantList.Count -gt 0) { $wantList.ToArray() } else { $null }
+                    $dh = 0L; $dpid = 0; $dt = ""
+                    [VoiceWinShim]::QueryDeferredProbe($wantArr, [ref]$dh, [ref]$dpid, [ref]$dt)
+                    Write-JsonLine @{
+                        type = "reply"; reply = "deferred_probe"; seq_id = $seq; ok = $true
+                        hwnd = $dh; app_pid = $dpid; title = $dt
+                        clipboard_seq = [int64][VoiceWinShim]::GetClipboardSeq()
+                        current_fallback_id = [int64][VoiceWinShim]::GetActiveFallbackId()
+                        consumed_fallback_ids = [object[]]@([VoiceWinShim]::GetConsumedFallbackIdsSnapshot())
+                        restore_pending = [bool][VoiceWinShim]::IsClipRestorePending()
+                        mouse_buttons_down = [bool][VoiceWinShim]::IsAnyMouseButtonDown()
+                        modifiers_down = [bool][VoiceWinShim]::IsAnyPasteBlockingKeyDown()
+                        key_down_count = [int64][VoiceWinShim]::PhysicalKeyDownCount
+                        key_count_available = $true
+                        paste_shortcut_seq = [int64][VoiceWinShim]::PasteShortcutSeq
+                    }
+                }
                 elseif ($op -eq "key_state") { Write-JsonLine @{ type = "reply"; reply = "key_state"; seq_id = $seq; ok = $true; hotkey_held = [bool][VoiceWinShim]::IsAnyPasteBlockingKeyDown() } }
                 elseif ($op -eq "beep") { Invoke-Tone ([string]$cmdObj.kind); Write-JsonLine @{ type = "reply"; reply = "beep"; seq_id = $seq; ok = $true } }
                 elseif ($op -eq "hud") {
@@ -580,59 +740,63 @@ try {
                         Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $false; reason = "paste_deadline_exceeded"; fg_process = "" }
                     } else {
                         $txt = [string]$cmdObj.text
-                        $fbTxt = if ($null -ne $cmdObj.fallback_text -and ([string]$cmdObj.fallback_text).Length -gt 0) { [string]$cmdObj.fallback_text } else { $txt }
                         $forceClipOnly = if ($null -ne $cmdObj.force_clipboard_only) { [bool]$cmdObj.force_clipboard_only } else { $false }
+                        $noFallbackWrite = if ($null -ne $cmdObj.no_fallback_write) { [bool]$cmdObj.no_fallback_write } else { $false }
+                        $clearAfterFbId = if ($null -ne $cmdObj.clear_after_paste_if_fallback_id -and [int64]$cmdObj.clear_after_paste_if_fallback_id -gt 0L) { [uint32]([int64]$cmdObj.clear_after_paste_if_fallback_id) } else { [uint32]0 }
+                        $hasExpKeyDown = ($null -ne $cmdObj.expected_key_down_count)
+                        $expKeyDown = if ($hasExpKeyDown) { [long]$cmdObj.expected_key_down_count } else { 0L }
+                        $hasExpPasteSeq = ($null -ne $cmdObj.expected_paste_shortcut_seq)
+                        $expPasteSeq = if ($hasExpPasteSeq) { [long]$cmdObj.expected_paste_shortcut_seq } else { 0L }
                         $suppressBeep = if ($null -ne $cmdObj.suppress_beep) { [bool]$cmdObj.suppress_beep } else { $false }
                         $expectTerm = if ($null -ne $cmdObj.expect_terminal) { [bool]$cmdObj.expect_terminal } else { $true }
                         $expectProc = if ($null -ne $cmdObj.expect_process) { ([string]$cmdObj.expect_process -replace '\.exe$','').Trim().ToLowerInvariant() } else { "" }
+                        $expectPid = if ($null -ne $cmdObj.expect_pid) { [int]$cmdObj.expect_pid } else { 0 }
                         $expectTok = if ($null -ne $cmdObj.expect_session_token) { ([string]$cmdObj.expect_session_token).Trim().ToLowerInvariant() } else { "" }
+                        $hasExpectHostTag = ($null -ne $cmdObj.expect_host_tag)
+                        $expectHostTag = if ($hasExpectHostTag) { ([string]$cmdObj.expect_host_tag).Trim().ToLowerInvariant().TrimEnd('.') } else { "" }
+                        $hasExpectCli = ($null -ne $cmdObj.expect_cli)
+                        $expectCli = if ($hasExpectCli) { ([string]$cmdObj.expect_cli).Trim().ToLowerInvariant() } else { "" }
                         $expectShell = if ($null -ne $cmdObj.expect_shell_title) { ([string]$cmdObj.expect_shell_title).Trim().ToLowerInvariant() } else { "" }
                         $expectTitle = if ($null -ne $cmdObj.expect_title) { ([string]$cmdObj.expect_title).Trim() } else { "" }
                         $expectDesktopTitle = if ($null -ne $cmdObj.expect_desktop_title) { ([string]$cmdObj.expect_desktop_title).Trim() } else { "" }
                         $pasteChord = if ($null -ne $cmdObj.paste_chord -and ([string]$cmdObj.paste_chord).Length -gt 0) { [string]$cmdObj.paste_chord } else { "ctrl_v" }
                         $thwnd = if ($null -ne $cmdObj.target_hwnd) { [long]$cmdObj.target_hwnd } else { 0L }
-                        $h = 0L; $p = ""; $t = ""; [VoiceWinShim]::QueryForeground([ref]$h, [ref]$p, [ref]$t)
-                        $pNorm = ($p -replace '\.exe$','').ToLowerInvariant()
-                        $curTok = if ($expectTok -ne "") { Get-TitleSessionToken $t } else { "" }
-                        $tokConflict = ($expectTok -ne "") -and ($curTok -ne $expectTok)
-                        $curShell = if ($expectShell -ne "") { Get-NormalizedWindowsShellTitle $t } else { "" }
-                        $shellConflict = ($expectShell -ne "") -and ($curShell -ne $expectShell)
-                        $curTitle = if ($expectTitle -ne "") { Get-NormalizedTerminalTitle $t } else { "" }
-                        $titleConflict = ($expectTitle -ne "") -and ($curTitle -cne $expectTitle)
-                        $desktopTitleConflict = ($expectDesktopTitle -ne "") -and (([string]$t).Trim() -cne $expectDesktopTitle)
-                        $winMatch = (($thwnd -le 0) -or ($h -eq $thwnd)) -and (($expectProc -eq "") -or ($pNorm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $pNorm)) -and (-not $tokConflict) -and (-not $shellConflict) -and (-not $titleConflict) -and (-not $desktopTitleConflict)
+                        $h = 0L; $hPid = 0; $p = ""; $t = ""; [VoiceWinShim]::QueryForeground([ref]$h, [ref]$hPid, [ref]$p, [ref]$t)
+                        $winMatch = Test-WinPasteTargetMatch $h $hPid $p $t $thwnd $expectPid $expectProc $expectTerm $expectTok $hasExpectHostTag $expectHostTag $expectShell $expectTitle $expectDesktopTitle $AllowedTerminals $hasExpectCli $expectCli
                         if ($winMatch -and (-not $forceClipOnly)) {
+                            $preGateReason = ""
                             if ([VoiceWinShim]::IsAnyPasteBlockingKeyDown()) {
-                                $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs
-                                if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                                Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "hotkey_held" } else { Get-ClipFailReason $cmdEnqueuedTick $pasteDeadlineMs }); fg_process = $p }
+                                $preGateReason = if ($noFallbackWrite) { "input_held" } else { "hotkey_held" }
+                            } elseif ($noFallbackWrite -and [VoiceWinShim]::IsAnyMouseButtonDown()) {
+                                $preGateReason = "input_held"
+                            } elseif ($noFallbackWrite -and $hasExpPasteSeq -and ([VoiceWinShim]::PasteShortcutSeq -ne $expPasteSeq)) {
+                                $preGateReason = "paste_shortcut_activity"
+                            } elseif ($noFallbackWrite -and $hasExpKeyDown -and ([VoiceWinShim]::PhysicalKeyDownCount -ne $expKeyDown)) {
+                                $preGateReason = "key_activity"
+                            }
+                            if ($preGateReason -ne "") {
+                                Send-PasteFallbackReply $seq $txt $preGateReason $p $cmdEnqueuedTick $pasteDeadlineMs $noFallbackWrite $false $suppressBeep
                             } else {
-                                $clipOk = Set-ClipboardTransient $txt $cmdEnqueuedTick $pasteDeadlineMs
-                                if (-not $clipOk) {
-                                    Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $false; reason = (Get-ClipFailReason $cmdEnqueuedTick $pasteDeadlineMs); fg_process = $p }
+                                $transRes = Set-ClipboardText $txt $true $cmdEnqueuedTick $pasteDeadlineMs $false $clearAfterFbId $noFallbackWrite
+                                if (-not [bool]$transRes.ok) {
+                                    Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $false; reason = [string]$transRes.reason; fg_process = $p }
                                 } else {
-                                    $h2 = 0L; $p2 = ""; $t2 = ""; [VoiceWinShim]::QueryForeground([ref]$h2, [ref]$p2, [ref]$t2)
-                                    $p2Norm = ($p2 -replace '\.exe$','').ToLowerInvariant()
-                                    $curTok2 = if ($expectTok -ne "") { Get-TitleSessionToken $t2 } else { "" }
-                                    $tokConflict2 = ($expectTok -ne "") -and ($curTok2 -ne $expectTok)
-                                    $curShell2 = if ($expectShell -ne "") { Get-NormalizedWindowsShellTitle $t2 } else { "" }
-                                    $shellConflict2 = ($expectShell -ne "") -and ($curShell2 -ne $expectShell)
-                                    $curTitle2 = if ($expectTitle -ne "") { Get-NormalizedTerminalTitle $t2 } else { "" }
-                                    $titleConflict2 = ($expectTitle -ne "") -and ($curTitle2 -cne $expectTitle)
-                                    $desktopTitleConflict2 = ($expectDesktopTitle -ne "") -and (([string]$t2).Trim() -cne $expectDesktopTitle)
-                                    $winMatch2 = (($thwnd -le 0) -or ($h2 -eq $thwnd)) -and (($expectProc -eq "") -or ($p2Norm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $p2Norm)) -and (-not $tokConflict2) -and (-not $shellConflict2) -and (-not $titleConflict2) -and (-not $desktopTitleConflict2)
+                                    $h2 = 0L; $h2Pid = 0; $p2 = ""; $t2 = ""; [VoiceWinShim]::QueryForeground([ref]$h2, [ref]$h2Pid, [ref]$p2, [ref]$t2)
+                                    $winMatch2 = Test-WinPasteTargetMatch $h2 $h2Pid $p2 $t2 $thwnd $expectPid $expectProc $expectTerm $expectTok $hasExpectHostTag $expectHostTag $expectShell $expectTitle $expectDesktopTitle $AllowedTerminals $hasExpectCli $expectCli
+                                    $postGateReason = ""
                                     if (-not $winMatch2) {
-                                        $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
-                                        $clipOk = [bool]$clipRes.ok
-                                        if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }
-                                        if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                                        Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "focus_changed" } else { [string]$clipRes.reason }); fg_process = $p2 }
+                                        $postGateReason = "focus_changed"
                                     } elseif ([VoiceWinShim]::IsAnyPasteBlockingKeyDown()) {
-                                        $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
-                                        $clipOk = [bool]$clipRes.ok
-                                        if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }
-                                        if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                                        Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "hotkey_held" } else { [string]$clipRes.reason }); fg_process = $p2 }
+                                        $postGateReason = if ($noFallbackWrite) { "input_held" } else { "hotkey_held" }
+                                    } elseif ($noFallbackWrite -and [VoiceWinShim]::IsAnyMouseButtonDown()) {
+                                        $postGateReason = "input_held"
+                                    } elseif ($noFallbackWrite -and $hasExpPasteSeq -and ([VoiceWinShim]::PasteShortcutSeq -ne $expPasteSeq)) {
+                                        $postGateReason = "paste_shortcut_activity"
+                                    } elseif ($noFallbackWrite -and $hasExpKeyDown -and ([VoiceWinShim]::PhysicalKeyDownCount -ne $expKeyDown)) {
+                                        $postGateReason = "key_activity"
+                                    }
+                                    if ($postGateReason -ne "") {
+                                        Send-PasteFallbackReply $seq $txt $postGateReason $p2 $cmdEnqueuedTick $pasteDeadlineMs $noFallbackWrite $true $suppressBeep
                                     } elseif ($pasteDeadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($cmdEnqueuedTick, $pasteDeadlineMs)) {
                                         [VoiceWinShim]::FlushPendingClipRestore()
                                         Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $false; reason = "paste_deadline_exceeded"; fg_process = $p2 }
@@ -643,23 +807,19 @@ try {
                                         $sentCount = [uint32]0; $expectedCount = [uint32]0; $sendErr = 0
                                         $sent = [VoiceWinShim]::SendPasteChord($pasteChord, [ref]$sentCount, [ref]$expectedCount, [ref]$sendErr)
                                         if ($sent) {
+                                            if ($clearAfterFbId -gt 0) { [void][VoiceWinShim]::PromotePendingRestoreToClearOnly($clearAfterFbId) }
                                             [VoiceWinShim]::ArmPendingClipRestore()
                                             Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $true; clipboard = $true; reason = "ok"; fg_process = $p2 }
                                         } else {
                                             $sendReason = [VoiceWinShim]::ClassifySendInputResult($sentCount, $expectedCount)
-                                            $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
-                                            $clipOk = [bool]$clipRes.ok
-                                            if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }
-                                            if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                                            Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { $sendReason } else { [string]$clipRes.reason }); send_input_sent = [int]$sentCount; send_input_expected = [int]$expectedCount; send_input_err = [int]$sendErr; fg_process = $p2 }
+                                            $sendExtra = @{ send_input_sent = [int]$sentCount; send_input_expected = [int]$expectedCount; send_input_err = [int]$sendErr }
+                                            Send-PasteFallbackReply $seq $txt $sendReason $p2 $cmdEnqueuedTick $pasteDeadlineMs $noFallbackWrite $true $suppressBeep $sendExtra
                                         }
                                     }
                                 }
                             }
                         } else {
-                            $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs
-                            if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                            Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "focus_changed" } else { Get-ClipFailReason $cmdEnqueuedTick $pasteDeadlineMs }); fg_process = $p }
+                            Send-PasteFallbackReply $seq $txt "focus_changed" $p $cmdEnqueuedTick $pasteDeadlineMs $noFallbackWrite $false $suppressBeep
                         }
                     }
                 } elseif ($op -eq "rec_start") {

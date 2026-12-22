@@ -1,113 +1,211 @@
-"""Minimal macOS deferred auto-paste controller (single leaf lock, lazy single thread)."""
+"""Cross-platform in-memory per-target pending delivery mailbox (single leaf lock, lazy thread)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
+import os
+import re
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable, Iterable
 
-from .app_scope import GHOSTTY_BUNDLE_ID, MACOS_TERMINAL_BUNDLE_IDS, MACOS_TERMINALS
+from .app_scope import (
+    GHOSTTY_BUNDLE_ID, MACOS_TERMINAL_BUNDLE_IDS, MACOS_TERMINALS,
+    is_dedicated_ssh_client_window, is_windows_terminal_process, normalize_app_token,
+)
 from .cancel import CancelToken
 from .platform_common import DeferredProbeResult, ForegroundWindow, normalize_terminal_title_for_drift
+from .remote_foreground import is_explicit_windows_shell_title, parse_window_host_tag
+from .session_model import parse_window_title_hint
+
+TargetKey = tuple[Any, ...]
 
 
-def _deferred_target_label(origin_win: ForegroundWindow) -> str:
-    return "tmux" if (origin_win.tmux_pane or "").strip() else "Ghostty"
+def _deferred_target_label(origin_win: ForegroundWindow, channel: str = "") -> str:
+    return "win_term" if channel == "win_clipboard" else ("tmux" if (origin_win.tmux_pane or "").strip() else "Ghostty")
 
 
 def _normalize_external_reason(reason: str, default: str) -> str:
     clean = (reason or "").strip()
-    if not clean:
-        return default
-    return "manual_cancel" if clean == "cancel" else clean
+    return default if not clean else ("manual_cancel" if clean == "cancel" else clean)
+
+
+def normalize_explicit_windows_shell_title(window_title: str) -> str:
+    """Return normalized explicit Windows shell prompt title preserving tab/tmux indices, or ``''``."""
+    return normalize_terminal_title_for_drift(window_title).replace("\\", "/").lower() if is_explicit_windows_shell_title(window_title) else ""
+
+
+_GENERIC_BARE_WINDOWS_SHELL_TITLES = frozenset({
+    "windows powershell", "powershell", "pwsh",
+    "command prompt", "cmd", "命令提示符",
+    "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "tcsh", "csh", "nu", "nushell", "elvish", "xonsh",
+    "wsl", "ubuntu", "debian", "fedora", "arch", "archlinux", "alpine", "kali", "kali-linux",
+    "opensuse", "suse", "oraclelinux", "rocky", "almalinux", "pengwin",
+    "windows terminal", "windows terminal preview", "terminal", "windows 终端", "终端",
+    "console", "conhost", "openconsole", "mintty", "git bash",
+    "mingw64", "mingw32", "msys", "msys2", "cygwin", "ucrt64", "clang64",
+    "wezterm", "alacritty", "kitty", "tabby", "hyper", "rio", "warp",
+    "putty", "mobaxterm", "windterm", "securecrt", "xshell", "termius",
+})
+_GENERIC_BARE_WINDOWS_SHELL_RE = re.compile(
+    r"^(?:"
+    r"(?:windows\s+)?(?:powershell|pwsh)(?:\s+\d+(?:\.\d+)*)?"
+    r"|(?:ubuntu|debian|fedora|opensuse|suse|kali|oraclelinux|rocky|almalinux|arch|alpine)"
+    r"(?:[-_\s]?(?:linux|leap|tumbleweed|wsl))?(?:[-_\s]?\d+(?:\.\d+)*)?(?:\s+lts)?"
+    r")$"
+)
+
+
+def _is_generic_bare_windows_shell_title(norm_title: str) -> bool:
+    """Return True for unindexed generic shell/distro/terminal titles lacking session/project identity."""
+    low = (norm_title or "").strip().lower()
+    if not low:
+        return True
+    base = low[:-4] if low.endswith(".exe") else low
+    return (base in _GENERIC_BARE_WINDOWS_SHELL_TITLES) or bool(_GENERIC_BARE_WINDOWS_SHELL_RE.match(base))
+
+
+def extract_windows_title_anchor(window_title: str) -> tuple[str, Any] | None:
+    """Extract canonical Windows/WSL2 terminal title anchor ``(kind, value)`` or ``None`` (fail-closed)."""
+    _, host_ambiguous, host_malformed = parse_window_host_tag(window_title)
+    if host_ambiguous or host_malformed:
+        return None
+    if (hint := parse_window_title_hint(window_title)) is not None:
+        return ("tok", (hint.session_token.strip().lower(), (hint.host_tag or "").strip().lower(), (hint.cli or "").strip().lower()))
+    if shell := normalize_explicit_windows_shell_title(window_title):
+        return ("shell", shell)
+    norm = normalize_terminal_title_for_drift(window_title)
+    return ("title", norm) if (norm and not _is_generic_bare_windows_shell_title(norm)) else None
 
 
 def is_deferred_target_multi_instance(
-    origin_win: ForegroundWindow,
-    *,
-    current_bundle_id: str = "",
-    current_app_instances: int = 0,
+    origin_win: ForegroundWindow, *, current_bundle_id: str = "", current_app_instances: int = 0
 ) -> bool:
     """Return True iff the deferred target app is known to have multiple running instances."""
     if origin_win.app_instances > 1:
         return True
-    orig_bundle = (origin_win.bundle_id or "").strip().lower()
-    cur_bundle = (current_bundle_id or "").strip().lower()
-    return bool(orig_bundle and cur_bundle == orig_bundle and current_app_instances > 1)
+    orig_b = (origin_win.bundle_id or "").strip().lower()
+    return bool(orig_b and (current_bundle_id or "").strip().lower() == orig_b and current_app_instances > 1)
+
+
+def _macos_session_anchor(origin_win: ForegroundWindow) -> tuple[str, str, str] | str:
+    for raw in (origin_win.title, origin_win.raw_ax_title):
+        if (hint := parse_window_title_hint(raw or "")) is not None:
+            host_part = "__ambiguous__" if hint.host_tag_ambiguous else (hint.host_tag or "").strip().lower()
+            return (hint.session_token.strip().lower(), host_part, (hint.cli or "").strip().lower())
+    return ""
+
+
+def _canonical_socket_path(sock: str) -> str:
+    clean = (sock or "").strip()
+    return "" if not clean else (os.path.realpath(clean) if os.path.exists(clean) else os.path.normpath(clean))
+
+
+def macos_deferred_target_key(origin_win: ForegroundWindow) -> TargetKey | None:
+    """Return immutable TargetKey for eligible macOS single-instance Ghostty / tmux origins."""
+    if (origin_win.origin_drifted or origin_win.tty_ambiguous or origin_win.ghostty_window_fallback
+            or origin_win.hwnd <= 0 or is_deferred_target_multi_instance(origin_win)):
+        return None
+    bid, proc = (origin_win.bundle_id or "").strip().lower(), (origin_win.process or "").strip().lower().removesuffix(".app")
+    if not bid or (bid not in MACOS_TERMINAL_BUNDLE_IDS and proc not in MACOS_TERMINALS):
+        return None
+    pane, sock, anchor = (origin_win.tmux_pane or "").strip(), (origin_win.tmux_socket or "").strip(), _macos_session_anchor(origin_win)
+    if pane:
+        return ("macos_tmux", bid, int(origin_win.hwnd), _canonical_socket_path(sock), pane, anchor) if sock else None
+    surf = (origin_win.surface_id or "").strip()
+    return ("macos_ghostty", GHOSTTY_BUNDLE_ID, int(origin_win.hwnd), surf, anchor) if (surf and (bid == GHOSTTY_BUNDLE_ID or proc == "ghostty")) else None
+
+
+def windows_deferred_target_key(origin_win: ForegroundWindow) -> TargetKey | None:
+    """Return immutable TargetKey for eligible Windows/WSL2 terminal & dedicated SSH origins."""
+    if origin_win.origin_drifted or origin_win.hwnd <= 0 or origin_win.pid <= 0:
+        return None
+    proc = normalize_app_token(origin_win.process)
+    if not (is_windows_terminal_process(proc) or is_dedicated_ssh_client_window(origin_win, is_windows=True)):
+        return None
+    anchor = extract_windows_title_anchor(origin_win.title)
+    return None if anchor is None else ("win_term", int(origin_win.pid), int(origin_win.hwnd), proc, anchor[0], anchor[1])
+
+
+def build_deferred_target_key(origin_win: ForegroundWindow, *, platform_kind: str) -> TargetKey | None:
+    kind = (platform_kind or "").strip().lower()
+    return macos_deferred_target_key(origin_win) if kind == "macos" else (windows_deferred_target_key(origin_win) if kind in ("windows", "wsl") else None)
 
 
 def is_deferred_paste_eligible(origin_win: ForegroundWindow, *, platform_kind: str) -> bool:
-    """Return True iff ``origin_win`` matches the macOS Ghostty / tmux direct-paste allowlist."""
-    if (platform_kind != "macos" or origin_win.origin_drifted or origin_win.tty_ambiguous
-            or origin_win.ghostty_window_fallback or origin_win.hwnd <= 0
-            or is_deferred_target_multi_instance(origin_win)):
+    """Return True iff ``origin_win`` is eligible for in-memory pending delivery on ``platform_kind``."""
+    return build_deferred_target_key(origin_win, platform_kind=platform_kind) is not None
+
+
+def windows_probe_matches_target_key(probe: DeferredProbeResult, key: TargetKey) -> bool:
+    """Return True iff a live Windows ``deferred_probe`` matches ``("win_term", ...)`` strictly."""
+    if len(key) != 6 or key[0] != "win_term":
         return False
-    bid = (origin_win.bundle_id or "").strip().lower()
-    if not bid:
+    _, pid, hwnd, proc_norm, anchor_kind, anchor_val = key
+    if probe.app_pid != pid or probe.hwnd != hwnd or (probe.process and normalize_app_token(probe.process) != proc_norm):
         return False
-    proc = (origin_win.process or "").strip().lower()
-    if proc.endswith(".app"):
-        proc = proc[:-4]
-    if bid not in MACOS_TERMINAL_BUNDLE_IDS and proc not in MACOS_TERMINALS:
-        return False
-    orig_pane = (origin_win.tmux_pane or "").strip()
-    orig_sock = (origin_win.tmux_socket or "").strip()
-    if orig_pane:
-        return bool(orig_sock)
-    if (origin_win.surface_id or "").strip() and (bid == GHOSTTY_BUNDLE_ID or proc == "ghostty"):
-        return True
-    return False
+    return extract_windows_title_anchor(probe.title) == (anchor_kind, anchor_val)
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingItem:
+    seq_id: int; origin_win: ForegroundWindow; text: str; fallback_id: int; shim_instance_id: int
+    mono_deadline: float; wall_deadline: float; armed_mono: float
 
 
 @dataclass(slots=True)
-class _DeferredSlot:
-    gen: int; seq_id: int; origin_win: ForegroundWindow; text: str
-    clipboard_seq: int; shim_instance_id: int
-    mono_deadline: float; wall_deadline: float; armed_mono: float
-    mode: str; away_title: str = ""; arm_paste_shortcut_seq: int = 0
-    wrong_target_count: int = 0; cancel_reason: str = ""
+class _TargetSlot:
+    key: TargetKey; channel: str; items: deque[_PendingItem] = field(default_factory=deque)
+    mode: str = "away"; away_title: str = ""; wrong_target_count: int = 0
+    backoff_until: float = 0.0
 
 
-class DeferredPasteController:
-    """Single-slot deferred auto-paste state machine with generation guard and one-shot delivery."""
+class PendingDeliveryMailbox:
+    """Per-target in-memory FIFO mailbox for deferred auto-paste across macOS & Windows/WSL2."""
 
-    POLL_INTERVAL_SEC = 0.40
-    INPUT_RELEASE_STEP_SEC = 0.10
-    INPUT_RELEASE_MAX_SEC = 0.80
-    SETTLE_QUIET_SEC = 0.35
-    DELIVER_BUDGET_SEC = 2.50
+    MAX_TARGETS, MAX_ITEMS_PER_TARGET, MAX_TOTAL_ITEMS = 4, 4, 8
+    POLL_INTERVAL_SEC, INPUT_RELEASE_STEP_SEC, INPUT_RELEASE_MAX_SEC = 0.40, 0.10, 0.80
+    SETTLE_QUIET_SEC, DELIVER_BUDGET_SEC, WIN_DELIVER_BUDGET_SEC = 0.35, 2.50, 8.00
     MAX_WRONG_TARGET_TITLE_RETRIES = 8
+    SEND_INPUT_BACKOFF_SEC = 5.0
 
     def __init__(
         self, *, platform_kind: str, deliver_lock: threading.Lock,
-        probe_fn: Callable[..., DeferredProbeResult | None], deliver_fn: Callable[..., bool | str],
-        root_cancel_token: CancelToken, on_pasted_locked: Callable[[], None] | None = None,
+        probe_fn: Callable[..., DeferredProbeResult | None], deliver_fn: Callable[..., Any],
+        root_cancel_token: CancelToken, is_paused_fn: Callable[[], bool] | None = None,
+        clipboard_busy_until_fn: Callable[[], float] | None = None,
+        on_pasted_locked: Callable[[bool], None] | None = None,
+        on_clipboard_busy_locked: Callable[[], None] | None = None,
         on_pasted_after: Callable[[int, ForegroundWindow], None] | None = None,
         log_fn: Callable[[str], None] | None = None,
         clock_fn: Callable[[], float] = time.monotonic, wall_clock_fn: Callable[[], float] = time.time,
         poll_interval_sec: float = POLL_INTERVAL_SEC, input_release_step_sec: float = INPUT_RELEASE_STEP_SEC,
         input_release_max_sec: float = INPUT_RELEASE_MAX_SEC, settle_sec: float = SETTLE_QUIET_SEC,
-        deliver_budget_sec: float = DELIVER_BUDGET_SEC,
+        deliver_budget_sec: float | None = None,
+        send_input_backoff_sec: float = SEND_INPUT_BACKOFF_SEC,
     ) -> None:
-        self._platform_kind, self._deliver_lock = platform_kind, deliver_lock
-        self._probe_fn, self._deliver_fn = probe_fn, deliver_fn
+        self._platform_kind = (platform_kind or "").strip().lower()
+        self._deliver_lock, self._probe_fn, self._deliver_fn = deliver_lock, probe_fn, deliver_fn
         self._root_cancel_token = root_cancel_token
-        self._on_pasted_locked, self._on_pasted_after = on_pasted_locked, on_pasted_after
-        self._log_fn = log_fn
+        self._is_paused_fn, self._clipboard_busy_until_fn = is_paused_fn, clipboard_busy_until_fn
+        self._on_pasted_locked, self._on_pasted_after, self._log_fn = on_pasted_locked, on_pasted_after, log_fn
+        self._on_clipboard_busy_locked = on_clipboard_busy_locked
         self._clock_fn, self._wall_clock_fn = clock_fn, wall_clock_fn
         self._poll_interval_sec = max(0.005, float(poll_interval_sec))
         self._input_release_step_sec = max(0.002, float(input_release_step_sec))
-        self._input_release_max_sec = max(0.0, float(input_release_max_sec))
-        self._settle_sec = max(0.0, float(settle_sec))
-        self._deliver_budget_sec = max(0.2, float(deliver_budget_sec))
-        # Leaf lock (strictly below _deliver_lock / _hud_lock / _lock): never hold across RPC/I/O/sleep.
+        self._input_release_max_sec, self._settle_sec = max(0.0, float(input_release_max_sec)), max(0.0, float(settle_sec))
+        self._send_input_backoff_sec = max(0.0, float(send_input_backoff_sec))
+        default_budget = self.WIN_DELIVER_BUDGET_SEC if self._platform_kind in ("windows", "wsl") else self.DELIVER_BUDGET_SEC
+        self._deliver_budget_sec = max(0.2, float(default_budget if deliver_budget_sec is None else deliver_budget_sec))
+        # Leaf lock (strictly below _deliver_lock / _hud_lock / _lock): never hold across RPC/I/O/callbacks.
         self._dp_lock = threading.Lock()
         self._dp_cv = threading.Condition(self._dp_lock)
-        self._gen = 0
-        self._slot: _DeferredSlot | None = None
-        self._inflight_slot: _DeferredSlot | None = None
-        self._rearm_allowed = False
-        self._closed = False
+        self._slots: OrderedDict[TargetKey, _TargetSlot] = OrderedDict()
+        self._invalid_through_seq = 0
+        self._inflight_item: _PendingItem | None = None
+        self._inflight_key: TargetKey | None = None
+        self._inflight_cancelled, self._inflight_cancel_reason = False, ""
+        self._wake_immediate, self._closed = False, False
         self._thread: threading.Thread | None = None
 
     def _log(self, message: str) -> None:
@@ -115,425 +213,616 @@ class DeferredPasteController:
             try: self._log_fn(message)
             except Exception: pass
 
-    def _log_disarmed(self, seq_id: int, reason: str) -> None:
-        self._log(f"deferred_paste disarmed (seq={seq_id}, reason={reason})")
+    def _log_disarmed_many(self, pairs: list[tuple[int, str]]) -> None:
+        for seq_id, reason in pairs:
+            self._log(f"deferred_paste disarmed (seq={seq_id}, reason={reason})")
+
+    def resolve_target_key(self, origin_win: ForegroundWindow) -> TargetKey | None:
+        return build_deferred_target_key(origin_win, platform_kind=self._platform_kind)
 
     @staticmethod
-    def _probe_failure_reason(
-        probe: DeferredProbeResult | None, slot: _DeferredSlot, *, check_target: bool = False
-    ) -> str | None:
-        if probe is None:
-            return "probe_failed"
-        if probe.clipboard_seq != slot.clipboard_seq:
-            return "clipboard_changed"
-        if probe.paste_shortcut_seq != slot.arm_paste_shortcut_seq:
-            return "paste_shortcut"
-        if not probe.key_count_available or probe.key_down_count is None:
-            return "key_count_unavailable"
-        orig_bundle = slot.origin_win.bundle_id.strip().lower()
-        if is_deferred_target_multi_instance(
-            slot.origin_win,
-            current_bundle_id=probe.bundle_id,
-            current_app_instances=probe.app_instances,
-        ):
-            return "multi_instance"
-        if not check_target:
-            return None
-        if probe.bundle_id.lower() != orig_bundle or probe.hwnd != slot.origin_win.hwnd:
-            return "focus_changed"
-        if slot.mode == "same_window_away" and slot.away_title:
-            cur_title = normalize_terminal_title_for_drift(probe.title)
-            if not cur_title or cur_title == slot.away_title:
-                return "focus_changed"
-        return None
+    def _build_probe_kwargs(*, bundles: Iterable[str] = (), title_hwnds: Iterable[int] = (), win_hwnds: Iterable[int] = ()) -> dict[str, Any]:
+        b_tup, t_tup, w_tup = tuple(bundles), tuple(title_hwnds), tuple(win_hwnds)
+        if w_tup and not b_tup and not t_tup:
+            return {"want_hwnds": w_tup}
+        kw: dict[str, Any] = {
+            "want_bundle_id": b_tup[0] if len(b_tup) == 1 else "", "want_bundle_ids": b_tup,
+            "want_title_for_hwnd": t_tup[0] if len(t_tup) == 1 else 0, "want_title_for_hwnds": t_tup,
+        }
+        return {**kw, "want_hwnds": w_tup} if w_tup else kw
 
-    def current_generation(self) -> int:
-        with self._dp_lock:
-            return self._gen
+    def _remaining_sec(self, item: _PendingItem) -> float:
+        return min(item.mono_deadline - self._clock_fn(), item.wall_deadline - self._wall_clock_fn())
 
-    def is_generation_stale(self, expected_gen: int) -> bool:
-        with self._dp_lock:
-            return self._closed or expected_gen <= 0 or self._gen != expected_gen
+    def _is_expired(self, item: _PendingItem) -> bool:
+        return self._remaining_sec(item) <= 0.0
+
+    def _pop_head_locked(self, key: TargetKey, item: _PendingItem) -> bool:
+        slot = self._slots.get(key)
+        if not (slot and slot.items and slot.items[0] is item):
+            return False
+        slot.items.popleft()
+        if not slot.items:
+            del self._slots[key]
+        return True
+
+    def _filter_items_locked(
+        self, pred: Callable[[_PendingItem], bool], reason: str, *, cancel_inflight: bool = False, only_key: TargetKey | None = None
+    ) -> tuple[list[tuple[int, str]], bool]:
+        hit_inflight = False
+        if cancel_inflight and self._inflight_item is not None and pred(self._inflight_item) and not self._inflight_cancelled:
+            hit_inflight, self._inflight_cancelled = True, True
+            self._inflight_cancel_reason = self._inflight_cancel_reason or reason
+        removed: list[tuple[int, str]] = []
+        keys = [only_key] if (only_key is not None and only_key in self._slots) else ([] if only_key is not None else list(self._slots))
+        for k in keys:
+            slot = self._slots[k]
+            kept = deque(it for it in slot.items if it is self._inflight_item or not pred(it))
+            removed.extend((it.seq_id, reason) for it in slot.items if it is not self._inflight_item and pred(it))
+            if kept:
+                slot.items = kept
+            else:
+                del self._slots[k]
+        return removed, hit_inflight
+
+    def _prune_expired_locked(self) -> list[tuple[int, str]]:
+        return self._filter_items_locked(self._is_expired, "expired")[0]
 
     def is_armed(self) -> bool:
         with self._dp_lock:
-            return not self._closed and self._slot is not None
+            return (not self._closed) and any(it is not self._inflight_item and not self._is_expired(it) for s in self._slots.values() for it in s.items)
+
+    def pending_count(self) -> int:
+        with self._dp_lock:
+            return 0 if self._closed else sum(1 for s in self._slots.values() for it in s.items if it is not self._inflight_item or not self._inflight_cancelled)
+
+    def has_live_items(self, key: TargetKey | None) -> bool:
+        if key is None:
+            return False
+        expired_logs, live = [], False
+        with self._dp_lock:
+            if not self._closed:
+                expired_logs = self._prune_expired_locked()
+                slot = self._slots.get(key)
+                live = bool(slot and any(it is not self._inflight_item or not self._inflight_cancelled for it in slot.items))
+        self._log_disarmed_many(expired_logs)
+        return live
 
     def has_worker_thread(self) -> bool:
         with self._dp_lock:
             return self._thread is not None
 
-    def _invalidate_locked(
-        self, *, seq_id: int | None, reason: str, bump_gen: bool, close: bool = False
-    ) -> tuple[bool, int | None]:
-        """Invalidate waiting or in-flight slot under ``_dp_lock``.
+    def max_shim_instance_id(self) -> int:
+        with self._dp_lock:
+            if self._closed:
+                return 0
+            return max((it.shim_instance_id for s in self._slots.values() for it in s.items), default=0)
 
-        Waiting ``_slot`` is cleared immediately (caller logs ``disarmed`` outside lock).
-        In-flight ``_inflight_slot`` only records its first ``cancel_reason`` so
-        ``_consume_and_deliver`` remains the single owner of its terminal log.
-        """
-        slot = self._slot
-        inflight = self._inflight_slot if (self._inflight_slot is not None and self._inflight_slot.gen == self._gen) else None
-        hit_slot = slot if (slot is not None and (seq_id is None or slot.seq_id == seq_id)) else None
-        hit_inflight = inflight if (inflight is not None and (seq_id is None or inflight.seq_id == seq_id)) else None
-        matched = hit_slot is not None or hit_inflight is not None
-        disarmed_seq: int | None = None
-        if hit_slot is not None:
-            disarmed_seq = hit_slot.seq_id
-            self._slot = None
-        if hit_inflight is not None and not hit_inflight.cancel_reason:
-            hit_inflight.cancel_reason = reason
-        if close:
-            self._closed = True
-        did_bump = bump_gen and (seq_id is None or matched)
-        if did_bump:
-            self._gen += 1
-        if seq_id is None or matched or not bump_gen:
-            self._rearm_allowed = False
-        if close or did_bump or hit_slot is not None:
+    def disarm_shim_through(self, shim_instance_id: int, *, reason: str = "") -> bool:
+        """Clear waiting/in-flight items belonging to ``shim_instance_id`` or older without fencing newer shims."""
+        if shim_instance_id <= 0:
+            return False
+        eff_reason = _normalize_external_reason(reason, "shim_disconnected")
+        with self._dp_lock:
+            disarmed, hit_inflight = self._filter_items_locked(
+                lambda it: it.shim_instance_id <= shim_instance_id, eff_reason, cancel_inflight=True
+            )
+            had_any = bool(disarmed) or hit_inflight
+            if had_any:
+                self._dp_cv.notify_all()
+        self._log_disarmed_many(disarmed)
+        return had_any
+
+    def _invalidate(
+        self, seq_id: int | None, *, reason: str, close: bool = False, max_shim_instance_id: int | None = None
+    ) -> tuple[bool, threading.Thread | None]:
+        pred = (
+            (lambda it: it.shim_instance_id <= max_shim_instance_id)
+            if (max_shim_instance_id is not None and max_shim_instance_id > 0)
+            else (lambda _it: True)
+        )
+        with self._dp_lock:
+            if close:
+                self._closed = True
+            if seq_id is not None and seq_id > self._invalid_through_seq:
+                self._invalid_through_seq = int(seq_id)
+            disarmed, hit_inflight = self._filter_items_locked(pred, reason, cancel_inflight=True)
+            had_any, th = bool(disarmed) or hit_inflight or (max_shim_instance_id is None and self._inflight_item is not None), self._thread
             self._dp_cv.notify_all()
-        return matched, disarmed_seq
+        self._log_disarmed_many(disarmed)
+        return had_any, th
 
-    def bump_generation(self, reason: str = "") -> int:
-        eff_reason = _normalize_external_reason(reason, "generation_bumped")
-        with self._dp_lock:
-            _, disarmed_seq = self._invalidate_locked(seq_id=None, reason=eff_reason, bump_gen=True)
-            new_gen = self._gen
-        if disarmed_seq is not None:
-            self._log_disarmed(disarmed_seq, eff_reason)
-        return new_gen
+    def invalidate_through(self, seq_id: int, *, reason: str = "", max_shim_instance_id: int | None = None) -> bool:
+        """Clear waiting slots (optionally scoped to ``<= max_shim_instance_id``) and reject late items ``<= seq_id``."""
+        return self._invalidate(
+            seq_id,
+            reason=_normalize_external_reason(reason, "invalidated"),
+            max_shim_instance_id=max_shim_instance_id,
+        )[0]
 
-    def cancel_matching(self, seq_id: int | None = None, *, reason: str = "") -> bool:
-        """Disarm & bump generation iff ``seq_id is None`` or it matches the active armed/in-flight ``seq_id``."""
+    def cancel_matching(self, seq_id: int | None = None, *, reason: str = "", through_seq: int | None = None) -> bool:
+        """Cancel a specific ``seq_id`` (leaving other slots untouched) or clear all when ``seq_id is None``."""
         eff_reason = _normalize_external_reason(reason, "manual_cancel")
+        if seq_id is None:
+            return self.invalidate_through(self._invalid_through_seq if through_seq is None else int(through_seq), reason=eff_reason)
         with self._dp_lock:
-            matched, disarmed_seq = self._invalidate_locked(seq_id=seq_id, reason=eff_reason, bump_gen=True)
-        if disarmed_seq is not None:
-            self._log_disarmed(disarmed_seq, eff_reason)
+            disarmed, hit_inflight = self._filter_items_locked(lambda it: it.seq_id == seq_id, eff_reason, cancel_inflight=True)
+            if matched := bool(disarmed) or hit_inflight:
+                self._dp_cv.notify_all()
+        self._log_disarmed_many(disarmed)
         return matched
 
-    def disarm(self, reason: str = "") -> bool:
-        eff_reason = _normalize_external_reason(reason, "disarmed")
+    def note_consumed_fallback_ids(self, consumed_ids: Iterable[int], *, shim_instance_id: int = 0) -> int:
+        """Revoke any mailbox item whose ``fallback_id`` was manually pasted by the user."""
+        id_set = {int(x) for x in consumed_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0}
+        if not id_set:
+            return 0
         with self._dp_lock:
-            _, disarmed_seq = self._invalidate_locked(seq_id=None, reason=eff_reason, bump_gen=False)
-        if disarmed_seq is not None:
-            self._log_disarmed(disarmed_seq, eff_reason)
-        return disarmed_seq is not None
+            disarmed, hit_inflight = self._filter_items_locked(
+                lambda it: it.fallback_id in id_set and (shim_instance_id <= 0 or it.shim_instance_id == shim_instance_id),
+                "paste_shortcut", cancel_inflight=True,
+            )
+            if disarmed or hit_inflight:
+                self._dp_cv.notify_all()
+        self._log_disarmed_many(disarmed)
+        return len(disarmed)
 
-    def shutdown(self) -> threading.Thread | None:
+    def wake(self) -> None:
         with self._dp_lock:
-            _, disarmed_seq = self._invalidate_locked(seq_id=None, reason="close", bump_gen=True, close=True)
-            th = self._thread
-        if disarmed_seq is not None:
-            self._log_disarmed(disarmed_seq, "close")
-        return th
+            if not self._closed and self._slots:
+                self._wake_immediate = True
+                self._dp_cv.notify_all()
+
+    def shutdown(self, *, through_seq: int | None = None) -> threading.Thread | None:
+        return self._invalidate(through_seq, reason="close", close=True)[1]
 
     def close(self, timeout_sec: float = 2.0) -> None:
-        th = self.shutdown()
-        if th is not None and th.is_alive() and th is not threading.current_thread():
+        if (th := self.shutdown()) is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=max(0.05, float(timeout_sec)))
 
-    def _safe_probe(self, shim_id: int, *, want_bundle_id: str, want_title_for_hwnd: int) -> DeferredProbeResult | None:
-        try:
-            return self._probe_fn(shim_id, want_bundle_id=want_bundle_id, want_title_for_hwnd=want_title_for_hwnd, timeout_sec=0.35, cancel_token=self._root_cancel_token)
-        except Exception:
-            return None
+    def _safe_probe(self, shim_id: int, **kwargs: Any) -> DeferredProbeResult | None:
+        try: return self._probe_fn(shim_id, timeout_sec=0.35, cancel_token=self._root_cancel_token, **kwargs)
+        except Exception: return None
 
-    def try_arm(
-        self, *, capture_gen: int, origin_win: ForegroundWindow, text: str, seq_id: int,
-        clipboard_seq: int | None, shim_instance_id: int | None, timeout_sec: int,
-        paste_shortcut_seq: int | None = None,
-    ) -> bool:
-        if (timeout_sec <= 0 or not text or clipboard_seq is None or shim_instance_id is None
-                or shim_instance_id <= 0 or not is_deferred_paste_eligible(origin_win, platform_kind=self._platform_kind)
-                or self.is_generation_stale(capture_gen)):
-            return False
+    def _classify_macos_window_state(
+        self, origin_win: ForegroundWindow, shim_id: int, *, fallback_id: int = 0, wrong_target_count: int | None = None
+    ) -> tuple[str, str, str, str]:
+        """Probe macOS foreground and return ``(mode, away_title, parked_reason, fatal_reason)``."""
         orig_bundle = origin_win.bundle_id.strip().lower()
-        probe = self._safe_probe(shim_instance_id, want_bundle_id=orig_bundle, want_title_for_hwnd=origin_win.hwnd)
-        if (probe is None or probe.clipboard_seq != clipboard_seq
-                or not probe.key_count_available or probe.key_down_count is None):
-            return False
-        if paste_shortcut_seq is not None and probe.paste_shortcut_seq != paste_shortcut_seq:
-            return False
-        if is_deferred_target_multi_instance(
-            origin_win,
-            current_bundle_id=probe.bundle_id,
-            current_app_instances=probe.app_instances,
-        ):
-            return False
-        orig_ax_title = normalize_terminal_title_for_drift(origin_win.raw_ax_title or "")
+        probe = self._safe_probe(shim_id, **self._build_probe_kwargs(bundles=(orig_bundle,), title_hwnds=(origin_win.hwnd,)))
+        if probe is not None and probe.consumed_fallback_ids:
+            self.note_consumed_fallback_ids(probe.consumed_fallback_ids, shim_instance_id=shim_id)
+            if fallback_id > 0 and fallback_id in probe.consumed_fallback_ids:
+                return "", "", "", "paste_shortcut"
+        if probe is None:
+            return "", "", "", "probe_failed"
+        if probe.transient_busy:
+            return ("away", "", "", "") if wrong_target_count is not None else ("", "", "", "probe_failed")
+        if not probe.key_count_available or probe.key_down_count is None:
+            return "", "", "", "key_count_unavailable"
+        if is_deferred_target_multi_instance(origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
+            return "", "", "", "multi_instance"
         if probe.bundle_id.lower() != orig_bundle or probe.hwnd != origin_win.hwnd:
-            mode, away_title = "away", ""
-        else:
-            cur_title = normalize_terminal_title_for_drift(probe.title or "")
-            if orig_ax_title and cur_title and cur_title != orig_ax_title:
-                mode, away_title = "same_window_away", cur_title
-            else:
-                return False
-        arm_paste_seq = paste_shortcut_seq if paste_shortcut_seq is not None else probe.paste_shortcut_seq
-        now_mono = self._clock_fn()
-        slot = _DeferredSlot(
-            gen=capture_gen, seq_id=seq_id, origin_win=origin_win, text=text,
-            clipboard_seq=clipboard_seq, shim_instance_id=shim_instance_id,
-            mono_deadline=now_mono + float(timeout_sec),
-            wall_deadline=self._wall_clock_fn() + float(timeout_sec),
-            armed_mono=now_mono, mode=mode, away_title=away_title,
-            arm_paste_shortcut_seq=arm_paste_seq,
+            return "away", "", "", ""
+        orig_ax, cur_t = normalize_terminal_title_for_drift(origin_win.raw_ax_title or ""), normalize_terminal_title_for_drift(probe.title or "")
+        if wrong_target_count is None:
+            return ("same_window_away", cur_t, "", "") if (orig_ax and cur_t and cur_t != orig_ax) else ("", "", "", "same_window")
+        if wrong_target_count >= self.MAX_WRONG_TARGET_TITLE_RETRIES:
+            return "same_window_away", "", "retry_limit", ""
+        if not cur_t:
+            return "same_window_away", "", "empty_title", ""
+        return ("same_window_away", "", "title_indistinguishable", "") if (orig_ax and cur_t == orig_ax) else ("same_window_away", cur_t, "", "")
+
+    def enqueue(
+        self, *, origin_win: ForegroundWindow, text: str, seq_id: int,
+        fallback_id: int | None, shim_instance_id: int | None, timeout_sec: int,
+        origin_shim_instance_id: int = 0,
+        force_same_slot: bool = False, consumed_fallback_ids: Iterable[int] = (),
+    ) -> bool:
+        """Enqueue a pending dictation item into its per-target FIFO slot."""
+        fb_id = int(fallback_id) if (isinstance(fallback_id, int) and not isinstance(fallback_id, bool) and fallback_id > 0) else 0
+        sid = int(shim_instance_id) if (isinstance(shim_instance_id, int) and not isinstance(shim_instance_id, bool)) else 0
+        origin_sid = (
+            int(origin_shim_instance_id)
+            if (isinstance(origin_shim_instance_id, int) and not isinstance(origin_shim_instance_id, bool) and origin_shim_instance_id > 0)
+            else 0
         )
+        if consumed_fallback_ids:
+            self.note_consumed_fallback_ids(consumed_fallback_ids, shim_instance_id=sid)
+            if fb_id > 0 and fb_id in set(consumed_fallback_ids):
+                return False
+        if origin_sid > 0 and sid > 0 and origin_sid != sid:
+            self._log(
+                f"deferred_paste skipped (seq={seq_id}, reason=origin_shim_changed, "
+                f"origin_shim={origin_sid}, outcome_shim={sid})"
+            )
+            return False
+        if timeout_sec <= 0 or not text or sid <= 0 or seq_id <= 0 or (key := self.resolve_target_key(origin_win)) is None:
+            return False
         with self._dp_lock:
-            if self._closed or self._gen != capture_gen:
+            if self._closed or seq_id <= self._invalid_through_seq:
                 return False
-            self._slot = slot
+        channel, mode, away_title = ("win_clipboard" if key[0] == "win_term" else "macos_direct"), "away", ""
+        if channel == "macos_direct" and not force_same_slot:
+            mode, away_title, _, fatal = self._classify_macos_window_state(origin_win, sid, fallback_id=fb_id)
+            if fatal:
+                return False
+
+        now_mono = self._clock_fn()
+        item = _PendingItem(seq_id, origin_win, text, fb_id, sid, now_mono + float(timeout_sec), self._wall_clock_fn() + float(timeout_sec), now_mono)
+        evicted_logs: list[tuple[int, str]] = []
+        thread_to_start: threading.Thread | None = None
+        with self._dp_lock:
+            if self._closed or seq_id <= self._invalid_through_seq:
+                return False
+            evicted_logs.extend(self._prune_expired_locked())
+            evicted_logs.extend(self._filter_items_locked(lambda it: it.shim_instance_id != sid, "shim_restarted")[0])
+            if key in self._slots:
+                slot = self._slots[key]
+                self._slots.move_to_end(key)
+                while len(slot.items) >= self.MAX_ITEMS_PER_TARGET:
+                    di = 1 if (slot.items[0] is self._inflight_item and len(slot.items) > 1) else 0
+                    if slot.items[di] is self._inflight_item:
+                        break
+                    evicted_logs.append((slot.items[di].seq_id, "evicted"))
+                    del slot.items[di]
+                if not force_same_slot and channel == "macos_direct":
+                    slot.mode, slot.away_title = mode, away_title
+            else:
+                while len(self._slots) >= self.MAX_TARGETS and (lru_k := next((k for k in self._slots if k != self._inflight_key), None)) is not None:
+                    evicted_logs.extend((it.seq_id, "evicted") for it in self._slots.pop(lru_k).items)
+                slot = self._slots[key] = _TargetSlot(key, channel, mode=mode, away_title=away_title)
+            slot.items.append(item)
+            while sum(len(s.items) for s in self._slots.values()) > self.MAX_TOTAL_ITEMS:
+                victim = min(((c.armed_mono, c.seq_id, k, i) for k, s in self._slots.items() for i, c in enumerate(s.items) if c is not item and c is not self._inflight_item), key=lambda x: (x[0], x[1]), default=None)
+                if victim is None:
+                    break
+                _, _, vk, vi = victim
+                evicted_logs.append((self._slots[vk].items[vi].seq_id, "evicted"))
+                del self._slots[vk].items[vi]
+                if not self._slots[vk].items:
+                    del self._slots[vk]
+            self._wake_immediate = self._wake_immediate or force_same_slot
             if self._thread is None:
-                self._thread = threading.Thread(target=self._worker_loop, name="avi-deferred-paste", daemon=True)
-                self._thread.start()
+                thread_to_start = threading.Thread(target=self._worker_loop, name="avi-deferred-paste", daemon=True)
+                self._thread = thread_to_start
             self._dp_cv.notify_all()
-        self._log(
-            f"deferred_paste armed (seq={seq_id}, target={_deferred_target_label(origin_win)}, "
-            f"timeout_sec={timeout_sec}, mode={mode})"
-        )
+        if thread_to_start is not None:
+            thread_to_start.start()
+
+        self._log_disarmed_many(evicted_logs)
+        self._log(f"deferred_paste armed (seq={seq_id}, target={_deferred_target_label(origin_win, channel)}, timeout_sec={timeout_sec}, mode={mode})")
         return True
 
-    def _remaining_sec(self, slot: _DeferredSlot) -> float:
-        return min(
-            slot.mono_deadline - self._clock_fn(),
-            slot.wall_deadline - self._wall_clock_fn(),
-        )
+    def _is_paused(self) -> bool:
+        try: return bool(self._is_paused_fn()) if self._is_paused_fn is not None else False
+        except Exception: return False
 
-    def _is_expired(self, slot: _DeferredSlot) -> bool:
-        return self._remaining_sec(slot) <= 0.0
+    def _clipboard_busy_remaining(self) -> float:
+        try: return max(0.0, float(self._clipboard_busy_until_fn()) - self._clock_fn()) if self._clipboard_busy_until_fn is not None else 0.0
+        except Exception: return 0.0
 
-    def _clear_slot_if_same(self, slot: _DeferredSlot, *, reason: str = "") -> None:
-        disarmed_seq: int | None = None
-        with self._dp_lock:
-            if self._slot is slot:
-                self._slot = None; self._dp_cv.notify_all()
-                if reason:
-                    disarmed_seq = slot.seq_id
-        if disarmed_seq is not None:
-            self._log_disarmed(disarmed_seq, reason)
-
-    def _wait_interruptible(self, slot: _DeferredSlot, duration_sec: float) -> bool:
-        end_ts = self._clock_fn() + max(0.0, duration_sec)
-        expired_seq: int | None = None
+    def _wait_interruptible_item(self, key: TargetKey, item: _PendingItem, duration_sec: float) -> bool:
+        end_ts, expired_logs = self._clock_fn() + duration_sec, []
         with self._dp_lock:
             while True:
-                if self._closed or self._slot is not slot or self._gen != slot.gen:
+                slot = self._slots.get(key)
+                if self._closed or not (slot and slot.items and slot.items[0] is item):
                     return False
-                if self._is_expired(slot):
-                    self._slot = None; expired_seq = slot.seq_id
+                if self._is_expired(item):
+                    expired_logs = self._prune_expired_locked()
                     break
                 if (rem := end_ts - self._clock_fn()) <= 0.0:
                     return True
-                self._dp_cv.wait(timeout=rem)
-        if expired_seq is not None:
-            self._log_disarmed(expired_seq, "expired")
+                self._dp_cv.wait(timeout=min(rem, max(0.005, self._remaining_sec(item))))
+        self._log_disarmed_many(expired_logs)
         return False
 
-    def _probe_slot(self, slot: _DeferredSlot) -> DeferredProbeResult | None:
-        want_title = slot.origin_win.hwnd if (slot.mode == "same_window_away" and slot.away_title) else 0
-        return self._safe_probe(
-            slot.shim_instance_id,
-            want_bundle_id=slot.origin_win.bundle_id.strip().lower(),
-            want_title_for_hwnd=want_title,
-        )
+    def _disarm_where(self, pred: Callable[[_PendingItem], bool], reason: str, *, only_key: TargetKey | None = None) -> None:
+        with self._dp_lock:
+            disarmed = self._filter_items_locked(pred, reason, only_key=only_key)[0]
+        self._log_disarmed_many(disarmed)
 
-    def _consume_and_deliver(self, slot: _DeferredSlot, initial_probe: DeferredProbeResult) -> None:
-        result = "aborted"
-        rearmed = False
-        disarm_reason = "aborted"
-        elapsed_ms = 0
-        wrong_target_log = ""
-        orig_bundle = slot.origin_win.bundle_id.strip().lower()
-        try:
-            cur = initial_probe
-            if cur.mouse_buttons_down or cur.modifiers_down:
-                rel_dl = self._clock_fn() + self._input_release_max_sec
-                while True:
-                    if (rem := rel_dl - self._clock_fn()) <= 0.0:
-                        disarm_reason = "input_held"; return
-                    if not self._wait_interruptible(slot, min(self._input_release_step_sec, rem)):
-                        return
-                    cur = self._probe_slot(slot)
-                    if self._clock_fn() >= rel_dl:
-                        disarm_reason = "input_held"; return
-                    if (reason := self._probe_failure_reason(cur, slot, check_target=True)) is not None:
-                        disarm_reason = reason; return
-                    assert cur is not None
-                    if not cur.mouse_buttons_down and not cur.modifiers_down:
-                        break
-            base_key = cur.key_down_count
-            if base_key is None or not cur.key_count_available:
-                disarm_reason = "key_count_unavailable"; return
-            if not self._wait_interruptible(slot, self._settle_sec):
+    def _snapshot_shim_items(self, shim_id: int) -> tuple[_PendingItem, ...]:
+        with self._dp_lock:
+            return tuple(it for s in self._slots.values() for it in s.items if it.shim_instance_id == shim_id)
+
+    def _probe_kwargs_for_slot(self, key: TargetKey, slot_mode: str, slot_away_title: str, origin_win: ForegroundWindow) -> dict[str, Any]:
+        if key[0] == "win_term":
+            return self._build_probe_kwargs(win_hwnds=(origin_win.hwnd,))
+        want_t = (origin_win.hwnd,) if (slot_mode == "same_window_away" and slot_away_title) else ()
+        return self._build_probe_kwargs(bundles=(origin_win.bundle_id.strip().lower(),), title_hwnds=want_t)
+
+    def _probe_matches_slot(
+        self, probe: DeferredProbeResult | None, key: TargetKey, item: _PendingItem, slot_mode: str, slot_away_title: str
+    ) -> tuple[bool, str]:
+        if probe is None:
+            return False, "probe_failed"
+        if probe.transient_busy:
+            return False, "transient_busy"
+        if probe.consumed_fallback_ids:
+            self.note_consumed_fallback_ids(probe.consumed_fallback_ids, shim_instance_id=item.shim_instance_id)
+            if item.fallback_id > 0 and item.fallback_id in probe.consumed_fallback_ids:
+                return False, "paste_shortcut"
+        if not probe.key_count_available or probe.key_down_count is None:
+            return False, "key_count_unavailable"
+        if key[0] == "win_term":
+            return windows_probe_matches_target_key(probe, key), ""
+        if is_deferred_target_multi_instance(item.origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
+            return False, "multi_instance"
+        if probe.bundle_id.lower() != item.origin_win.bundle_id.strip().lower() or probe.hwnd != item.origin_win.hwnd:
+            return False, ""
+        if slot_mode == "same_window_away" and slot_away_title and (normalize_terminal_title_for_drift(probe.title) in ("", slot_away_title)):
+            return False, ""
+        return True, ""
+
+    def _check_probe_or_disarm(
+        self, probe: DeferredProbeResult | None, key: TargetKey, item: _PendingItem, slot_mode: str, slot_away_title: str,
+        probe_items: tuple[_PendingItem, ...],
+    ) -> bool:
+        ok, fatal = self._probe_matches_slot(probe, key, item, slot_mode, slot_away_title)
+        if fatal in ("probe_failed", "key_count_unavailable"):
+            self._disarm_where(lambda it: it.shim_instance_id == item.shim_instance_id and any(it is p for p in probe_items), fatal)
+        elif fatal == "multi_instance":
+            self._disarm_where(lambda it: any(it is p for p in probe_items), fatal, only_key=key)
+        return ok and not fatal
+
+    def _attempt_deliver_slot(
+        self, key: TargetKey, initial_probe: DeferredProbeResult, initial_probe_items: tuple[_PendingItem, ...]
+    ) -> None:
+        with self._dp_lock:
+            slot = self._slots.get(key)
+            if self._closed or not (slot and slot.items):
                 return
-            post = self._probe_slot(slot)
-            if (reason := self._probe_failure_reason(post, slot, check_target=True)) is not None:
-                disarm_reason = reason; return
-            assert post is not None
-            if post.key_down_count != base_key:
-                disarm_reason = "key_activity"; return
-            if post.mouse_buttons_down or post.modifiers_down:
-                disarm_reason = "input_held"; return
-            if not self._deliver_lock.acquire(blocking=False):
-                disarm_reason = "deliver_lock_busy"; return
-            try:
+            item, channel, slot_mode, slot_away_title = slot.items[0], slot.channel, slot.mode, slot.away_title
+
+        if self._is_paused():
+            return
+        if channel == "win_clipboard" and ((busy_rem := self._clipboard_busy_remaining()) > 0.0 or initial_probe.restore_pending):
+            if self._wait_interruptible_item(key, item, busy_rem if busy_rem > 0.0 else min(self._poll_interval_sec, 0.05)):
                 with self._dp_lock:
-                    rem_sec = self._remaining_sec(slot)
-                    valid = not self._closed and self._slot is slot and self._gen == slot.gen and rem_sec > 0.0
-                    if valid:
-                        self._slot = None
-                        self._inflight_slot = slot
-                        self._rearm_allowed = True
-                    elif rem_sec <= 0.0:
-                        disarm_reason = "expired"
-                if not valid:
+                    self._wake_immediate = True
+            return
+
+        probe_kw, cur, cur_items = self._probe_kwargs_for_slot(key, slot_mode, slot_away_title, item.origin_win), initial_probe, initial_probe_items
+        if cur.mouse_buttons_down or cur.modifiers_down:
+            rel_dl = self._clock_fn() + self._input_release_max_sec
+            while True:
+                if self._is_paused() or (rem := rel_dl - self._clock_fn()) <= 0.0 or not self._wait_interruptible_item(key, item, min(self._input_release_step_sec, rem)):
                     return
-                eff_budget = min(self._deliver_budget_sec, rem_sec)
-                if eff_budget <= 0.0:
-                    disarm_reason = "expired"; return
-                def _pre_commit_ok() -> bool:
-                    return (
-                        not self.is_generation_stale(slot.gen)
-                        and not self._root_cancel_token.is_cancelled()
-                        and self._remaining_sec(slot) > 0.0
-                    )
-                try:
-                    res = self._deliver_fn(
-                        slot.text, slot.origin_win, seq_id=slot.seq_id,
-                        expected_clipboard_seq=slot.clipboard_seq, shim_instance_id=slot.shim_instance_id,
-                        expected_key_down_count=base_key,
-                        expected_paste_shortcut_seq=slot.arm_paste_shortcut_seq,
-                        is_aborted=lambda: not _pre_commit_ok(),
-                        remaining_sec=eff_budget,
-                        pre_commit_check=_pre_commit_ok,
-                        cancel_token=self._root_cancel_token,
-                        deadline=time.monotonic() + eff_budget,
-                    )
-                except Exception:
-                    res = "aborted"
-                if res is True or res == "pasted":
-                    result = "pasted"
-                    elapsed_ms = max(0, int(round((self._clock_fn() - slot.armed_mono) * 1000.0)))
-                    if self._on_pasted_locked is not None:
-                        try: self._on_pasted_locked()
-                        except Exception: pass
-                elif res == "wrong_target":
-                    result = "wrong_target"
-                elif self._is_expired(slot):
-                    disarm_reason = "expired"
-            finally:
-                self._deliver_lock.release()
-            if result == "wrong_target":
-                reprobe = self._safe_probe(
-                    slot.shim_instance_id, want_bundle_id=orig_bundle, want_title_for_hwnd=slot.origin_win.hwnd
-                )
-                if (reason := self._probe_failure_reason(reprobe, slot)) is not None:
-                    disarm_reason = reason
-                else:
-                    assert reprobe is not None
-                    same_win = reprobe.bundle_id.lower() == orig_bundle and reprobe.hwnd == slot.origin_win.hwnd
-                    parked_reason = ""
-                    if not same_win:
-                        next_mode, next_away_title = "away", ""
-                    else:
-                        cur_title = normalize_terminal_title_for_drift(reprobe.title or "")
-                        orig_ax_title = normalize_terminal_title_for_drift(slot.origin_win.raw_ax_title or "")
-                        next_mode = "same_window_away"
-                        if slot.wrong_target_count >= self.MAX_WRONG_TARGET_TITLE_RETRIES:
-                            next_away_title, parked_reason = "", "retry_limit"
-                        elif not cur_title:
-                            next_away_title, parked_reason = "", "empty_title"
-                        elif orig_ax_title and cur_title == orig_ax_title:
-                            next_away_title, parked_reason = "", "title_indistinguishable"
-                        else:
-                            next_away_title = cur_title
-                    with self._dp_lock:
-                        if (self._rearm_allowed and not self._closed and self._gen == slot.gen
-                                and self._slot is None and not self._is_expired(slot)
-                                and not self._root_cancel_token.is_cancelled()):
-                            was_first = slot.wrong_target_count == 0
-                            mode_changed = next_mode != slot.mode
-                            became_parked = bool(parked_reason) and not (slot.mode == "same_window_away" and not slot.away_title)
-                            slot.mode, slot.away_title = next_mode, next_away_title
-                            slot.wrong_target_count += 1
-                            self._slot, self._inflight_slot, self._rearm_allowed = slot, None, False
-                            rearmed = True
-                            self._dp_cv.notify_all()
-                            if was_first or mode_changed or became_parked:
-                                wt_used = min(slot.wrong_target_count, self.MAX_WRONG_TARGET_TITLE_RETRIES)
-                                reason_sfx = f", reason={parked_reason}" if parked_reason else ""
-                                wrong_target_log = (
-                                    f"deferred_paste wrong_target (seq={slot.seq_id}, "
-                                    f"target={_deferred_target_label(slot.origin_win)}, "
-                                    f"retries={wt_used}/{self.MAX_WRONG_TARGET_TITLE_RETRIES}, "
-                                    f"mode={next_mode}, parked={'true' if parked_reason else 'false'}{reason_sfx})"
-                                )
-                        elif self._is_expired(slot):
-                            disarm_reason = "expired"
-        finally:
-            emit_disarm_reason = ""
+                cur_items = self._snapshot_shim_items(item.shim_instance_id)
+                cur = self._safe_probe(item.shim_instance_id, **probe_kw)
+                if self._clock_fn() >= rel_dl or not self._check_probe_or_disarm(cur, key, item, slot_mode, slot_away_title, cur_items):
+                    return
+                assert cur is not None
+                if not cur.mouse_buttons_down and not cur.modifiers_down:
+                    break
+
+        if (base_key := cur.key_down_count) is None or not cur.key_count_available:
+            self._disarm_where(lambda it: it.shim_instance_id == item.shim_instance_id and any(it is p for p in cur_items), "key_count_unavailable")
+            return
+        if not self._wait_interruptible_item(key, item, self._settle_sec) or self._is_paused():
+            return
+        post_items = self._snapshot_shim_items(item.shim_instance_id)
+        post = self._safe_probe(item.shim_instance_id, **probe_kw)
+        if not self._check_probe_or_disarm(post, key, item, slot_mode, slot_away_title, post_items):
+            return
+        assert post is not None
+        if post.key_down_count != base_key or post.mouse_buttons_down or post.modifiers_down:
+            return
+        if (channel == "win_clipboard" and (post.restore_pending or self._clipboard_busy_remaining() > 0.0)) or not self._deliver_lock.acquire(blocking=False):
+            return
+        if self._is_paused():
+            self._deliver_lock.release()
+            return
+
+        status, used_clipboard_paste, elapsed_ms, wrong_target_log, emit_disarm_reason = "aborted", False, 0, "", ""
+        paused_pre_commit = False
+        try:
             with self._dp_lock:
-                was_inflight = self._inflight_slot is slot
-                if was_inflight:
-                    self._inflight_slot = None
-                self._rearm_allowed = False
-                cleared_waiting = (not rearmed) and (self._slot is slot)
-                if cleared_waiting:
-                    self._slot = None; self._dp_cv.notify_all()
-                if result != "pasted" and not rearmed and (was_inflight or cleared_waiting):
-                    emit_disarm_reason = slot.cancel_reason or disarm_reason
-            if wrong_target_log:
-                self._log(wrong_target_log)
-            if emit_disarm_reason:
-                self._log_disarmed(slot.seq_id, emit_disarm_reason)
-        if result == "pasted":
-            self._log(
-                f"deferred_paste delivered (seq={slot.seq_id}, "
-                f"target={_deferred_target_label(slot.origin_win)}, elapsed_ms={elapsed_ms})"
-            )
-            if self._on_pasted_after is not None:
-                try: self._on_pasted_after(slot.seq_id, slot.origin_win)
+                slot_now, rem_sec = self._slots.get(key), self._remaining_sec(item)
+                if (self._closed or not (slot_now and slot_now.items and slot_now.items[0] is item)
+                        or item.seq_id <= self._invalid_through_seq or rem_sec <= 0.0):
+                    if rem_sec <= 0.0 and self._pop_head_locked(key, item):
+                        emit_disarm_reason = "expired"
+                    return
+                self._inflight_item, self._inflight_key, self._inflight_cancelled, self._inflight_cancel_reason = item, key, False, ""
+
+            def _pre_commit_ok() -> bool:
+                nonlocal paused_pre_commit
+                if self._is_paused():
+                    paused_pre_commit = True
+                    return False
+                with self._dp_lock:
+                    if self._closed or self._inflight_cancelled or item.seq_id <= self._invalid_through_seq:
+                        return False
+                return (not self._root_cancel_token.is_cancelled()) and (self._remaining_sec(item) > 0.0)
+
+            try:
+                raw_res = self._deliver_fn(
+                    item.text, item.origin_win, seq_id=item.seq_id, expected_fallback_id=item.fallback_id,
+                    expected_clipboard_seq=item.fallback_id, clear_after_paste_if_fallback_id=item.fallback_id,
+                    shim_instance_id=item.shim_instance_id, expected_key_down_count=base_key,
+                    expected_paste_shortcut_seq=post.paste_shortcut_seq, pre_commit_check=_pre_commit_ok,
+                    on_consumed_fallback_ids=lambda ids: self.note_consumed_fallback_ids(ids, shim_instance_id=item.shim_instance_id),
+                    cancel_token=self._root_cancel_token, deadline=time.monotonic() + min(self._deliver_budget_sec, rem_sec),
+                )
+            except Exception:
+                raw_res = ("aborted", False)
+
+            if isinstance(raw_res, tuple) and len(raw_res) == 2:
+                raw_st, used_clipboard_paste = raw_res[0], bool(raw_res[1])
+            else:
+                raw_st, used_clipboard_paste = raw_res, (channel == "win_clipboard" and (raw_res is True or raw_res == "pasted"))
+            if raw_st is True or raw_st == "pasted":
+                status, elapsed_ms = "pasted", max(0, int(round((self._clock_fn() - item.armed_mono) * 1000.0)))
+                if self._on_pasted_locked is not None:
+                    try: self._on_pasted_locked(used_clipboard_paste)
+                    except Exception: pass
+            elif raw_st in ("wrong_target", "retry_later", "retry_backoff"):
+                status = raw_st
+            elif paused_pre_commit:
+                status = "retry_later"
+            elif used_clipboard_paste and self._on_clipboard_busy_locked is not None:
+                try: self._on_clipboard_busy_locked()
                 except Exception: pass
+        finally:
+            self._deliver_lock.release()
+            next_mode, next_away_title, parked_reason = "away", "", ""
+            if status == "wrong_target" and channel == "macos_direct":
+                with self._dp_lock:
+                    wt_cnt = self._slots[key].wrong_target_count if key in self._slots else 0
+                next_mode, next_away_title, parked_reason, fatal_re = self._classify_macos_window_state(
+                    item.origin_win, item.shim_instance_id, fallback_id=item.fallback_id, wrong_target_count=wt_cnt
+                )
+                if fatal_re:
+                    status, emit_disarm_reason = "aborted", fatal_re
+
+            with self._dp_lock:
+                was_inflight, inflight_cancelled, inflight_reason = self._inflight_item is item, self._inflight_cancelled, self._inflight_cancel_reason
+                if was_inflight:
+                    self._inflight_item, self._inflight_key, self._inflight_cancelled, self._inflight_cancel_reason = None, None, False, ""
+                slot_fin = self._slots.get(key)
+                still_head = bool(slot_fin and slot_fin.items and slot_fin.items[0] is item)
+                if status == "pasted":
+                    if self._pop_head_locked(key, item) and key in self._slots:
+                        self._slots[key].wrong_target_count = 0
+                        self._slots[key].backoff_until = 0.0
+                        self._wake_immediate = True
+                        self._dp_cv.notify_all()
+                elif status == "wrong_target" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
+                    emit_wt = (slot_fin.wrong_target_count == 0) or (next_mode != slot_fin.mode) or (bool(parked_reason) and not (slot_fin.mode == "same_window_away" and not slot_fin.away_title))
+                    slot_fin.mode, slot_fin.away_title, slot_fin.wrong_target_count = next_mode, next_away_title, slot_fin.wrong_target_count + 1
+                    if emit_wt:
+                        reason_sfx = f", reason={parked_reason}" if parked_reason else ""
+                        wrong_target_log = (
+                            f"deferred_paste wrong_target (seq={item.seq_id}, target={_deferred_target_label(item.origin_win, channel)}, "
+                            f"retries={min(slot_fin.wrong_target_count, self.MAX_WRONG_TARGET_TITLE_RETRIES)}/{self.MAX_WRONG_TARGET_TITLE_RETRIES}, "
+                            f"mode={next_mode}, parked={'true' if parked_reason else 'false'}{reason_sfx})"
+                        )
+                elif status == "retry_backoff" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
+                    slot_fin.backoff_until = self._clock_fn() + self._send_input_backoff_sec
+                elif status not in ("retry_later", "retry_backoff") or inflight_cancelled or self._closed or self._is_expired(item):
+                    self._pop_head_locked(key, item)
+                    if (was_inflight or emit_disarm_reason) and not emit_disarm_reason:
+                        emit_disarm_reason = inflight_reason or ("expired" if self._is_expired(item) else "aborted")
+
+        if wrong_target_log:
+            self._log(wrong_target_log)
+        if emit_disarm_reason:
+            self._log(f"deferred_paste disarmed (seq={item.seq_id}, reason={emit_disarm_reason})")
+        if status == "pasted":
+            self._log(f"deferred_paste delivered (seq={item.seq_id}, target={_deferred_target_label(item.origin_win, channel)}, elapsed_ms={elapsed_ms})")
+            if self._on_pasted_after is not None:
+                try: self._on_pasted_after(item.seq_id, item.origin_win)
+                except Exception: pass
+
+    def _select_macos_slot_for_probe(
+        self, probe: DeferredProbeResult, mac_slots: list[tuple[TargetKey, _PendingItem, str, str]]
+    ) -> TargetKey | None:
+        """Pick at most one ready macOS slot matching ``probe`` (max 1 JXA/tmux resolution per tick)."""
+        cur_bundle, ready, leave_keys = probe.bundle_id.lower(), [], []
+        for k, head_item, mode, away_title in mac_slots:
+            if cur_bundle != head_item.origin_win.bundle_id.strip().lower() or probe.hwnd != head_item.origin_win.hwnd:
+                if mode == "same_window_away":
+                    leave_keys.append(k)
+            elif mode == "away" or (away_title and (cur_t := normalize_terminal_title_for_drift(probe.title)) and cur_t != away_title):
+                ready.append((k, head_item))
+        if leave_keys:
+            with self._dp_lock:
+                for lk in leave_keys:
+                    if (s := self._slots.get(lk)) is not None and s.mode == "same_window_away":
+                        s.mode, s.away_title = "away", ""
+        if len(ready) <= 1:
+            return ready[0][0] if ready else None
+        if (cur_hint := parse_window_title_hint(probe.title or "")) is not None:
+            cur_tok = cur_hint.session_token.strip().lower()
+            hit = next((k for k, h in ready if (oh := parse_window_title_hint(h.origin_win.title or "") or parse_window_title_hint(h.origin_win.raw_ax_title or "")) is not None and oh.session_token.strip().lower() == cur_tok), None)
+            if hit is not None:
+                return hit
+        if cur_norm := normalize_terminal_title_for_drift(probe.title or ""):
+            hit = next((k for k, h in ready if normalize_terminal_title_for_drift(h.origin_win.raw_ax_title or h.origin_win.title or "") == cur_norm), None)
+            if hit is not None:
+                return hit
+        return ready[0][0]
 
     def _worker_loop(self) -> None:
         while True:
-            expired_seq: int | None = None
+            expired_logs, shim_id, mac_slots_snap, win_slots_snap, probe_kw = [], 0, [], [], {}
+            probe_items: tuple[_PendingItem, ...] = ()
             with self._dp_lock:
-                while not self._closed and self._slot is None:
+                while not self._closed:
+                    expired_logs.extend(self._prune_expired_locked())
+                    if self._slots or expired_logs:
+                        break
                     self._dp_cv.wait()
                 if self._closed:
-                    return
-                slot = self._slot
-                assert slot is not None
-                if not self._is_expired(slot):
-                    self._dp_cv.wait(timeout=self._poll_interval_sec)
-                if self._closed:
-                    return
-                if self._slot is not slot or self._gen != slot.gen:
-                    continue
-                if self._is_expired(slot):
-                    self._slot = None; expired_seq = slot.seq_id
-                else:
-                    cur_mode, cur_away_title = slot.mode, slot.away_title
-                    orig_bundle, orig_hwnd = slot.origin_win.bundle_id.strip().lower(), slot.origin_win.hwnd
-            if expired_seq is not None:
-                self._log_disarmed(expired_seq, "expired")
+                    break
+                if self._slots:
+                    if self._wake_immediate:
+                        self._wake_immediate = False
+                    elif (min_rem := min((self._remaining_sec(it) for s in self._slots.values() for it in s.items), default=self._poll_interval_sec)) > 0.0:
+                        self._dp_cv.wait(timeout=min(self._poll_interval_sec, min_rem))
+                    if self._closed:
+                        break
+                    expired_logs.extend(self._prune_expired_locked())
+                    mac_hwnd_counts: dict[int, int] = {}
+                    for k, s in self._slots.items():
+                        if not s.items:
+                            continue
+                        head = s.items[0]
+                        shim_id = shim_id or head.shim_instance_id
+                        if s.channel == "win_clipboard":
+                            win_slots_snap.append((k, s.backoff_until))
+                        else:
+                            mac_slots_snap.append((k, head, s.mode, s.away_title))
+                            mac_hwnd_counts[head.origin_win.hwnd] = mac_hwnd_counts.get(head.origin_win.hwnd, 0) + 1
+                    if shim_id > 0:
+                        probe_items = tuple(
+                            it for s in self._slots.values() for it in s.items if it.shim_instance_id == shim_id
+                        )
+                    probe_kw = self._build_probe_kwargs(
+                        bundles=dict.fromkeys(b for _, h, _, _ in mac_slots_snap if (b := h.origin_win.bundle_id.strip().lower())),
+                        title_hwnds=dict.fromkeys(h.origin_win.hwnd for _, h, m, aw in mac_slots_snap if h.origin_win.hwnd > 0 and ((m == "same_window_away" and aw) or mac_hwnd_counts.get(h.origin_win.hwnd, 0) > 1)),
+                        win_hwnds=dict.fromkeys(self._slots[k].items[0].origin_win.hwnd for k, _ in win_slots_snap if self._slots[k].items[0].origin_win.hwnd > 0),
+                    )
+            self._log_disarmed_many(expired_logs)
+            if shim_id <= 0 or self._is_paused():
                 continue
-            probe = self._probe_slot(slot)
-            if (disarm_reason := self._probe_failure_reason(probe, slot)) is not None:
-                self._clear_slot_if_same(slot, reason=disarm_reason)
+            if (probe := self._safe_probe(shim_id, **probe_kw)) is None:
+                self._disarm_where(lambda it: it.shim_instance_id == shim_id and any(it is p for p in probe_items), "probe_failed")
                 continue
-            assert probe is not None
-            same_win = probe.bundle_id.lower() == orig_bundle and probe.hwnd == orig_hwnd
-            if cur_mode == "away":
-                if same_win:
-                    self._consume_and_deliver(slot, probe)
-            elif not same_win:
-                with self._dp_lock:
-                    if self._slot is slot and self._gen == slot.gen:
-                        slot.mode, slot.away_title = "away", ""
-            else:
-                cur_title = normalize_terminal_title_for_drift(probe.title)
-                if cur_away_title and cur_title and cur_title != cur_away_title:
-                    self._consume_and_deliver(slot, probe)
+            if probe.transient_busy:
+                continue
+            if probe.consumed_fallback_ids:
+                self.note_consumed_fallback_ids(probe.consumed_fallback_ids, shim_instance_id=shim_id)
+            for k, head, _, _ in mac_slots_snap:
+                if is_deferred_target_multi_instance(head.origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
+                    self._disarm_where(lambda it: any(it is p for p in probe_items), "multi_instance", only_key=k)
+            if self._is_paused():
+                continue
+            if not probe.key_count_available or probe.key_down_count is None:
+                self._disarm_where(lambda it: it.shim_instance_id == shim_id and any(it is p for p in probe_items), "key_count_unavailable")
+                continue
+            matched_key: TargetKey | None = None
+            if win_slots_snap:
+                now_mono = self._clock_fn()
+                clear_backoff_keys: list[TargetKey] = []
+                for wk, backoff_until in win_slots_snap:
+                    if windows_probe_matches_target_key(probe, wk):
+                        if matched_key is None and (backoff_until <= 0.0 or now_mono >= backoff_until):
+                            matched_key = wk
+                    elif backoff_until > 0.0:
+                        clear_backoff_keys.append(wk)
+                if clear_backoff_keys:
+                    with self._dp_lock:
+                        for ck in clear_backoff_keys:
+                            if (s := self._slots.get(ck)) is not None:
+                                s.backoff_until = 0.0
+            if matched_key is None and mac_slots_snap:
+                matched_key = self._select_macos_slot_for_probe(probe, mac_slots_snap)
+            if matched_key is not None:
+                self._attempt_deliver_slot(matched_key, probe, probe_items)
+
+
+DeferredPasteController = PendingDeliveryMailbox

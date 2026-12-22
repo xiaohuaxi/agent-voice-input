@@ -508,7 +508,7 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
                 return {"ok": True}
 
             plat._shim_rpc = _rpc_deadline_then_fb  # type: ignore[method-assign]
-            out = plat.deliver_text("写前超时不丢字", seq_id=1, origin_window=origin, fallback_clipboard_text="兜底保字全文")
+            out = plat.deliver_text("写前超时不丢字", seq_id=1, origin_window=origin)
             self.assertFalse(out.pasted)
             self.assertTrue(out.clipboard, "pre-write paste_deadline_exceeded must safely persist clipboard")
             self.assertEqual(out.reason, "paste_deadline_exceeded")
@@ -516,7 +516,7 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
             self.assertEqual(pbcopy_calls, [], "single pasteboard owner via shim force_clipboard_only, zero pbcopy")
             fb_rpcs = [r for r in rpc_log if r.get("cmd") == "paste_cmd_v" and r.get("force_clipboard_only")]
             self.assertEqual(len(fb_rpcs), 1)
-            self.assertEqual(fb_rpcs[0].get("text"), "兜底保字全文")
+            self.assertEqual(fb_rpcs[0].get("text"), "写前超时不丢字")
 
     def test_macos_tmux_paste_timeout_unknown_never_falls_through_to_cmd_v(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2223,7 +2223,6 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     "入参预算已耗尽",
                     origin_window=origin,
                     expected_fg=origin,
-                    fallback_clipboard_text=None,
                     is_beep_suppressed=lambda: True,
                     deadline=now[0] + 0.3,
                 )

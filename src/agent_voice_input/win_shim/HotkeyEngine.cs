@@ -1,8 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-public struct ShimEvent { public string Kind, Process, Title, Reason; public uint Vk, Scan; public bool Extended, IsDown, Tainted; public long Hwnd, RecGen; public ulong TsMs; public int GapMs, HoldMs; }
+public struct ShimEvent { public string Kind, Process, Title, Reason; public uint Vk, Scan; public bool Extended, IsDown, Tainted; public long Hwnd, RecGen; public ulong TsMs; public int GapMs, HoldMs, Pid; }
 
 public struct HotkeyAction {
     public string Kind;
@@ -279,6 +280,10 @@ public sealed class PowerResumeDebouncer {
     public const int WM_POWERBROADCAST = 0x0218;
     public const int PBT_APMRESUMESUSPEND = 0x0007;
     public const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+    public const int WM_WTSSESSION_CHANGE = 0x02B1;
+    public const int WTS_CONSOLE_DISCONNECT = 0x2;
+    public const int WTS_REMOTE_DISCONNECT = 0x4;
+    public const int WTS_SESSION_LOCK = 0x7;
     public const ulong DefaultDebounceMs = 2000UL;
 
     private readonly ulong _debounceMs;
@@ -294,6 +299,11 @@ public sealed class PowerResumeDebouncer {
         return val == PBT_APMRESUMEAUTOMATIC || val == PBT_APMRESUMESUSPEND;
     }
 
+    public static bool IsSessionInactiveWParam(IntPtr wParam) {
+        long val = wParam.ToInt64();
+        return val == WTS_SESSION_LOCK || val == WTS_CONSOLE_DISCONNECT || val == WTS_REMOTE_DISCONNECT;
+    }
+
     public bool ShouldEmit(ulong nowMs) {
         if (!_hasEmitted || nowMs < _lastEmitMs || (nowMs - _lastEmitMs) >= _debounceMs) {
             _hasEmitted = true;
@@ -305,6 +315,14 @@ public sealed class PowerResumeDebouncer {
 }
 
 internal sealed class PowerBroadcastWindow : NativeWindow {
+    private const int NOTIFY_FOR_THIS_SESSION = 0;
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSRegisterSessionNotification(IntPtr hWnd, int dwFlags);
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSUnRegisterSessionNotification(IntPtr hWnd);
+
+    private bool _wtsRegistered = false;
+
     public PowerBroadcastWindow() {
         CreateParams cp = new CreateParams();
         cp.Caption = "AviPowerMsgWin";
@@ -312,11 +330,28 @@ internal sealed class PowerBroadcastWindow : NativeWindow {
         cp.ExStyle = 0x08000080; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW (hidden top-level broadcast receiver)
         cp.Parent = IntPtr.Zero;
         CreateHandle(cp);
+        if (Handle != IntPtr.Zero) {
+            try {
+                _wtsRegistered = WTSRegisterSessionNotification(Handle, NOTIFY_FOR_THIS_SESSION);
+            } catch {
+                _wtsRegistered = false;
+            }
+        }
+    }
+
+    public override void DestroyHandle() {
+        if (_wtsRegistered && Handle != IntPtr.Zero) {
+            try { WTSUnRegisterSessionNotification(Handle); } catch { }
+            _wtsRegistered = false;
+        }
+        base.DestroyHandle();
     }
 
     protected override void WndProc(ref Message m) {
         if (m.Msg == PowerResumeDebouncer.WM_POWERBROADCAST && PowerResumeDebouncer.IsResumeWParam(m.WParam)) {
             VoiceWinShim.OnPowerResume(VoiceWinShim.GetTickCount64());
+        } else if (m.Msg == PowerResumeDebouncer.WM_WTSSESSION_CHANGE && PowerResumeDebouncer.IsSessionInactiveWParam(m.WParam)) {
+            VoiceWinShim.OnSessionInactive(VoiceWinShim.GetTickCount64());
         }
         base.WndProc(ref m);
     }

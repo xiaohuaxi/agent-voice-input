@@ -20,7 +20,7 @@ self.state (derived deterministically in _recompute_state_locked):
   recording   if _recording_active
   <bg_stage>  else head non-cancelled task stage ("recognizing" | "refining")
   recognizing else if _stopping_capture
-  idle        otherwise (clears _batch_unpasted_clips when _pipeline_tasks empty)
+  idle        otherwise
 ```
 
 ### Control IPC (`control.sock` / Windows `control.json`: newline JSON, 256 KB req / 1 MB resp)
@@ -102,7 +102,7 @@ self.state (derived deterministically in _recompute_state_locked):
    - `_can_commit_locked()` blocks until all earlier non-cancelled tasks have `commit_done = True`, preserving spoken dictation order.
 6. **Delivery (`_deliver_lock`) & Publish**:
    - Enforces `before_commit=task.cancel_token.try_commit` and consecutive clipboard paste settle windows (`WinShimPlatformBase` [`WslPlatform` / `WindowsPlatform`]: `1.2s`, `MacOSPlatform`: `1.2s`, `LinuxPlatform` X11: `1.2s` / Wayland: `0.0s`, fallback `DEFAULT_PASTE_SETTLE_SEC = 0.15s`; zero delay for direct Ghostty / `tmux` delivery).
-   - On macOS single-instance Ghostty / `tmux` `focus_changed` fallback with `delivery.deferred_paste_timeout_sec > 0`, optionally arms `DeferredPasteController` (`deferred_paste.py`: single leaf lock `_dp_lock`, lazy `avi-deferred-paste` thread, monotonic `_gen` captured at recording start, dual-clock timeout, one-shot delivery under non-blocking `_deliver_lock`).
+   - On `focus_changed` fallback with `delivery.deferred_paste_timeout_sec > 0` for eligible targets (macOS single-instance Ghostty/`tmux` or Windows/WSL2 terminals/dedicated SSH clients with non-generic title anchors), enqueues into `PendingDeliveryMailbox` (`deferred_paste.py`: independent leaf lock `_dp_lock + Condition`, lazy `avi-deferred-paste` thread, per-target `OrderedDict[TargetKey, _TargetSlot]` FIFO queues capped at 4 targets / 4 items per target / 8 total, dual-clock per-item TTL, `invalid_through_seq` global invalidation on `power_resume` / `session_inactive` / active `shim_disconnected` / `close()` / idle `cancel(None)`—with `JsonlShimMixin._shim_reader` emitting `shim_disconnected` on unexpected EOF regardless of PTT state and daemon scoping stale old-instance disconnects so newer shims are never wiped). If a target slot already has queued items when a newer utterance for the same target completes, the newer utterance forces `clipboard_only=True` and appends to the slot tail (`force_same_slot=True`) to preserve strict FIFO order without overtaking earlier queued items. Probing and delivery pause while recording/stopping (`is_paused_fn`), transient probe RPC timeouts (`transient_busy`) keep waiting slots intact under their original TTL, and delivery yields outside `_deliver_lock` during `1.2s` restore/busy windows (including Windows `send_input_partial` aborts).
    - Appends `diag.jsonl`, emits HUD diff, and spawns optional `[archive]`.
 - **WSL2 Audio Fallback**: Empty `pulse`/`winmm` or all-zero `pulse` capture invokes `platform.switch_to_fallback_audio()` (`switched_fallback=True`).
 
@@ -144,7 +144,7 @@ self.state (derived deterministically in _recompute_state_locked):
   ```
   - Outermost concurrency admission controls (may acquire `_lock` and other locks inside their critical sections): `_selftest_lock` (outermost serializer for `selftest_wav`), `_probe_sem` (`BoundedSemaphore(4)` bounding concurrent `probe_route`).
   - Standalone non-nested lock: `_oauth_keepalive_lock` (acquired sequentially, never nested with `_lock`).
-  - Leaf locks: `CancelToken._lock`, `task.stash_lock`, `DeferredPasteController._dp_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
+  - Leaf locks: `CancelToken._lock`, `task.stash_lock`, `PendingDeliveryMailbox._dp_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
 - **Pure HUD Diffing & Center-Alert Routing (`hud.py`)**:
   - `derive_main_hud()` computes desired main-layer state from locked daemon fields.
   - `plan_main_hud_transition()` emits minimal `HudCall` diffs so upper-slot toasts never overwrite active main pills.

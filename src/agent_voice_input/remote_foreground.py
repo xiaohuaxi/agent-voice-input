@@ -47,7 +47,7 @@ _ET_LONG_ARG_FLAGS = frozenset(
 _ET_NON_INTERACTIVE_FLAGS = frozenset({"--help", "--version", "--list", "--kill", "--no-terminal"})
 
 _HOST_TAG_RE = re.compile(r"\[@([A-Za-z0-9_][A-Za-z0-9._-]{0,63})\](?=$|[^0-9A-Za-z_])")
-_RAW_BRACKET_AT_RE = re.compile(r"\[@([^\]]{1,128})\]")
+_BRACKET_AT_START_RE = re.compile(r"\[@")
 _SSH_IDE_HOST_RE = re.compile(r"\[\s*SSH\s*:\s*([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\s*\]", re.IGNORECASE)
 _TAB_PREFIX_RE = re.compile(r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+")
 _ELEVATION_PREFIX_RE = re.compile(r"^(?:Administrator:\s+|管理员:\s*)", re.IGNORECASE)
@@ -194,22 +194,27 @@ def parse_window_host_tag(window_title: str) -> tuple[str | None, bool, bool]:
     """Extract ``[@<host_tag>]`` from ``window_title``.
 
     Returns ``(host_tag_low, is_ambiguous, has_malformed_bracket_at)``.
+    Any ``[@`` occurrence that is not a complete, well-formed ``[@host]`` tag
+    (including empty ``[@]``, truncated/unclosed ``[@host``, or trailing
+    unclosed tags after a valid tag) fails closed as malformed.
     """
     if not window_title or "[@" not in window_title:
         return None, False, False
     valid_tags: list[str] = []
-    for m in _HOST_TAG_RE.finditer(window_title):
-        tag = m.group(1).strip().lower().rstrip(".")
-        if tag and tag not in valid_tags:
+    has_malformed = False
+    for start_m in _BRACKET_AT_START_RE.finditer(window_title):
+        tag_m = _HOST_TAG_RE.match(window_title, start_m.start())
+        if tag_m is None:
+            has_malformed = True
+            continue
+        tag = tag_m.group(1).strip().lower().rstrip(".")
+        if tag not in valid_tags:
             valid_tags.append(tag)
-    raw_all = [m.group(1).strip() for m in _RAW_BRACKET_AT_RE.finditer(window_title)]
-    if raw_all and not valid_tags:
-        return None, False, True
-    if any(not _HOST_TAG_RE.fullmatch(f"[@{r}]") for r in raw_all):
-        return None, True, True
+    if has_malformed:
+        return None, bool(valid_tags), True
     if len(valid_tags) > 1:
         return None, True, False
-    return (valid_tags[0] if valid_tags else None), False, False
+    return valid_tags[0], False, False
 
 
 def strip_host_tags_from_title(window_title: str) -> str:
@@ -518,7 +523,7 @@ def extract_local_prompt_cwd(
     return None
 
 
-_STANDALONE_TRAILING_HOST_TAG_RE = re.compile(r"\s\[@[^\]]+\]\s*$")
+_STANDALONE_TRAILING_HOST_TAG_RE = re.compile(r"\s\[@[^\]]*(?:\]\s*)?$")
 _WIN_DRIVE_IN_TITLE_RE = re.compile(r"[A-Za-z]:[/\\]")
 
 

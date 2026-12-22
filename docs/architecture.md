@@ -69,7 +69,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `linux_hotkeys*.py` | Linux shortcuts (`linux_hotkeys`, `_common`, `_gnome` `gsettings`, `_kde` `kglobalaccel`). |
 | `app_scope.py` | Window classification (`all`/`coding`/`terminals`), remote-desktop yield, paste chords. |
 | `_tmux.py` | `tmux` server/socket discovery, pane/client snapshots, `load-buffer` / `paste-buffer`. |
-| `deferred_paste.py` | macOS deferred auto-paste controller for Ghostty / `tmux` on focus return (eligibility, polling, direct delivery). |
+| `deferred_paste.py` | Cross-platform per-target FIFO pending delivery mailbox (`PendingDeliveryMailbox`) for macOS Ghostty / `tmux` (zero-clipboard direct delivery) and Windows / WSL2 terminals + dedicated SSH clients (`no_fallback_write` auto-paste). |
 
 ### Context & Session Routing
 

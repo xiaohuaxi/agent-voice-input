@@ -41,7 +41,10 @@ from .config import (
     redact_secrets,
     validate_hotkey_for_platform,
 )
-from .deferred_paste import is_deferred_paste_eligible, is_deferred_target_multi_instance
+from .deferred_paste import (
+    is_deferred_paste_eligible,
+    is_deferred_target_multi_instance,
+)
 from .ffmpeg_recorder import FfmpegWavRecorder, stream_key_test_proc
 from .hud import resolve_ui_language
 from .platform_common import (
@@ -65,6 +68,9 @@ from .platform_common import (
     is_terminal_title_drifted,
     make_once_commit_guard,
     normalize_terminal_title_for_drift,
+    parse_consumed_fallback_ids,
+    parse_deferred_probe_reply,
+    parse_optional_int,
 )
 from .session_ctx import SessionTracker
 from .session_discovery import (
@@ -4304,7 +4310,7 @@ class MacOSPlatform(JsonlShimMixin):
 
     @staticmethod
     def _parse_optional_int(val: Any) -> int | None:
-        return val if (isinstance(val, int) and not isinstance(val, bool)) else None
+        return parse_optional_int(val)
 
     def _copy_via_shim_clip(
         self,
@@ -4312,10 +4318,10 @@ class MacOSPlatform(JsonlShimMixin):
         *,
         timeout_sec: float = MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
         deadline: float | None = None,
-    ) -> tuple[bool, str, int | None, int, int | None]:
+    ) -> tuple[bool, str, int | None, int, int | None, tuple[int, ...]]:
         budget = self._bounded_paste_clip_budget(timeout_sec, deadline)
         if budget is None:
-            return False, "paste_not_sent", None, 0, None
+            return False, "paste_not_sent", None, 0, None, ()
         eff_timeout, deadline_ms = budget
         req: dict[str, Any] = {
             "cmd": "paste_cmd_v",
@@ -4340,23 +4346,25 @@ class MacOSPlatform(JsonlShimMixin):
             )
         except _ShimWriteTimeout as exc:
             if exc.write_status == "not_sent":
-                return False, "paste_not_sent", None, 0, None
-            return False, "shim_paste_unconfirmed", None, 0, None
+                return False, "paste_not_sent", None, 0, None, ()
+            return False, "shim_paste_unconfirmed", None, 0, None, ()
         except BrokenPipeError:
-            return False, "paste_not_sent", None, 0, None
+            return False, "paste_not_sent", None, 0, None, ()
         except Exception:
-            return False, "shim_paste_unconfirmed", None, 0, None
+            return False, "shim_paste_unconfirmed", None, 0, None, ()
         if isinstance(res, dict) and res.get("ok") is True and bool(res.get("clipboard")):
-            cseq = self._parse_optional_int(res.get("clipboard_seq"))
-            pseq = self._parse_optional_int(res.get("paste_shortcut_seq"))
-            eff_sid = sent_shim_id if (cseq is not None and sent_shim_id > 0) else 0
-            eff_pseq = pseq if (eff_sid > 0 and pseq is not None and pseq >= 0) else None
-            return True, str(res.get("reason") or "clipboard_only"), (cseq if eff_sid > 0 else None), eff_sid, eff_pseq
+            cseq = parse_optional_int(res.get("clipboard_seq"))
+            pseq = parse_optional_int(res.get("paste_shortcut_seq"))
+            consumed = parse_consumed_fallback_ids(res.get("consumed_fallback_ids"))
+            eff_sid = sent_shim_id if (sent_shim_id > 0) else 0
+            eff_cseq = cseq if (eff_sid > 0 and cseq is not None and cseq > 0) else None
+            eff_pseq = pseq if (eff_cseq is not None and pseq is not None and pseq >= 0) else None
+            return True, str(res.get("reason") or "clipboard_only"), eff_cseq, (eff_sid if (eff_cseq is not None or consumed) else 0), eff_pseq, consumed
         if isinstance(res, dict) and res.get("reason"):
-            return False, str(res.get("reason")), None, 0, None
+            return False, str(res.get("reason")), None, 0, None, ()
         if res is None:
-            return False, "shim_paste_unconfirmed", None, 0, None
-        return False, "clipboard_failed", None, 0, None
+            return False, "shim_paste_unconfirmed", None, 0, None, ()
+        return False, "clipboard_failed", None, 0, None, ()
 
     def _deliver_cmd_v_via_shim_clip(
         self,
@@ -4364,7 +4372,6 @@ class MacOSPlatform(JsonlShimMixin):
         *,
         origin_window: ForegroundWindow | None,
         expected_fg: ForegroundWindow,
-        fallback_clipboard_text: str | None,
         is_beep_suppressed: Callable[[], bool],
         deadline: float | None = None,
     ) -> PasteOutcome:
@@ -4384,8 +4391,6 @@ class MacOSPlatform(JsonlShimMixin):
             "text": text,
             "deadline_ms": deadline_ms,
         }
-        if fallback_clipboard_text is not None and fallback_clipboard_text != text:
-            req["fallback_text"] = fallback_clipboard_text
         self._populate_paste_expectations(req, origin_window=origin_window, expected_fg=expected_fg)
         res: dict[str, Any] | None = None
         confirmed_not_sent = False
@@ -4417,10 +4422,9 @@ class MacOSPlatform(JsonlShimMixin):
             # persistent clipboard-only fallback without risking a duplicate Cmd+V.
             # Bound fallback by the shared post-hold deadline (and tighten Swift deadline_ms)
             # so Python never reports failure before Swift's native deadline expires.
-            fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
-            fb_ok, fb_reason, _, _, _ = self._copy_via_shim_clip(
-                fb_txt, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline=deadline
-            )
+            fb_ok, fb_reason, _, _, _, fb_consumed = (*self._copy_via_shim_clip(
+                text, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline=deadline
+            ), ())[:6]
             if fb_ok:
                 if not is_beep_suppressed():
                     self.beep("focus")
@@ -4430,6 +4434,7 @@ class MacOSPlatform(JsonlShimMixin):
                     "paste_not_sent",
                     cur_proc,
                     used_clipboard_paste=False,
+                    consumed_fallback_ids=fb_consumed,
                 )
             return PasteOutcome(
                 False,
@@ -4459,10 +4464,9 @@ class MacOSPlatform(JsonlShimMixin):
                 if raw_reason == "paste_deadline_exceeded":
                     # Swift confirmed deadline expired BEFORE writing clipboard or posting Cmd+V:
                     # safely persist fallback text via the single shim pasteboard owner so no text is lost.
-                    fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
-                    fb_ok, fb_reason, _, _, _ = self._copy_via_shim_clip(
-                        fb_txt, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline=deadline
-                    )
+                    fb_ok, fb_reason, _, _, _, fb_consumed = (*self._copy_via_shim_clip(
+                        text, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline=deadline
+                    ), ())[:6]
                     if fb_ok:
                         if not is_beep_suppressed():
                             self.beep("focus")
@@ -4472,6 +4476,7 @@ class MacOSPlatform(JsonlShimMixin):
                             "paste_deadline_exceeded",
                             eff_fg_proc,
                             used_clipboard_paste=False,
+                            consumed_fallback_ids=fb_consumed,
                         )
                     return PasteOutcome(
                         False,
@@ -4487,10 +4492,12 @@ class MacOSPlatform(JsonlShimMixin):
                 if raw_reason == "accessibility_denied"
                 else raw_reason
             )
-            cseq = self._parse_optional_int(res.get("clipboard_seq"))
-            pseq = self._parse_optional_int(res.get("paste_shortcut_seq"))
-            eff_sid = sent_shim_id if (cseq is not None and sent_shim_id > 0) else 0
-            eff_pseq = pseq if (eff_sid > 0 and pseq is not None and pseq >= 0) else None
+            cseq = parse_optional_int(res.get("clipboard_seq"))
+            pseq = parse_optional_int(res.get("paste_shortcut_seq"))
+            consumed = parse_consumed_fallback_ids(res.get("consumed_fallback_ids"))
+            eff_cseq = cseq if (sent_shim_id > 0 and cseq is not None and cseq > 0) else None
+            eff_sid = sent_shim_id if (sent_shim_id > 0 and (eff_cseq is not None or consumed)) else 0
+            eff_pseq = pseq if (eff_cseq is not None and pseq is not None and pseq >= 0) else None
             if not is_beep_suppressed():
                 self.beep("focus")
             return PasteOutcome(
@@ -4499,16 +4506,26 @@ class MacOSPlatform(JsonlShimMixin):
                 post_reason,
                 eff_fg_proc,
                 used_clipboard_paste=False,
-                clipboard_seq=(cseq if eff_sid > 0 else None),
+                clipboard_seq=eff_cseq,
                 shim_instance_id=eff_sid,
                 paste_shortcut_seq=eff_pseq,
+                consumed_fallback_ids=consumed,
             )
         if isinstance(res, dict) and res.get("reason") == "key_held" and not res.get("posted"):
             eff_fg_proc = str(res.get("fg_process")) if "fg_process" in res else cur_proc
             clip_ok = bool(res.get("clipboard"))
+            consumed = parse_consumed_fallback_ids(res.get("consumed_fallback_ids"))
             if clip_ok and not is_beep_suppressed():
                 self.beep("focus")
-            return PasteOutcome(False, clip_ok, "key_held", eff_fg_proc, used_clipboard_paste=False)
+            return PasteOutcome(
+                False,
+                clip_ok,
+                "key_held",
+                eff_fg_proc,
+                used_clipboard_paste=False,
+                shim_instance_id=sent_shim_id if consumed else 0,
+                consumed_fallback_ids=consumed,
+            )
         # RPC timed out or reply lost: NEVER send osascript Cmd+V and NEVER blind-overwrite clipboard via pbcopy;
         # return unconfirmed so daemon stashes WAV in failed/ for retry.
         return PasteOutcome(
@@ -4526,7 +4543,6 @@ class MacOSPlatform(JsonlShimMixin):
         target_hwnd: int = 0,
         *,
         origin_window: ForegroundWindow | None = None,
-        fallback_clipboard_text: str | None = None,
         suppress_beep: bool | Callable[[], bool] = False,
         is_cancelled: Callable[[], bool] | None = None,
         before_clipboard_write: Callable[[], None] | None = None,
@@ -4562,14 +4578,17 @@ class MacOSPlatform(JsonlShimMixin):
             _ensure_clipboard_settled()
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", fg_proc)
-            fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
             clip_seq: int | None = None
             clip_shim_id = 0
             clip_paste_seq: int | None = None
+            clip_consumed: tuple[int, ...] = ()
             if self._shim_supports_paste_clip():
-                clip_ok, clip_reason, clip_seq, clip_shim_id, clip_paste_seq = self._copy_via_shim_clip(fb_txt)
+                clip_ok, clip_reason, clip_seq, clip_shim_id, clip_paste_seq, clip_consumed = (
+                    *self._copy_via_shim_clip(text),
+                    (),
+                )[:6]
             else:
-                clip_ok = self._copy_to_clipboard(fb_txt)
+                clip_ok = self._copy_to_clipboard(text)
                 clip_reason = "clipboard_failed"
             if clip_ok and not silent_focus_beep and not _is_beep_suppressed():
                 self.beep("focus")
@@ -4582,6 +4601,7 @@ class MacOSPlatform(JsonlShimMixin):
                 clipboard_seq=clip_seq,
                 shim_instance_id=clip_shim_id,
                 paste_shortcut_seq=clip_paste_seq,
+                consumed_fallback_ids=clip_consumed,
             )
 
         def _direct_success(reason_ok: str, fg_proc: str) -> PasteOutcome:
@@ -4915,7 +4935,6 @@ class MacOSPlatform(JsonlShimMixin):
                 text,
                 origin_window=origin_window,
                 expected_fg=fg,
-                fallback_clipboard_text=fallback_clipboard_text,
                 is_beep_suppressed=_is_beep_suppressed,
                 deadline=post_hold_deadline,
             )
@@ -4933,63 +4952,77 @@ class MacOSPlatform(JsonlShimMixin):
             return PasteOutcome(True, True, "ok", eff_fg_proc, used_clipboard_paste=True)
         if post_reason in ("shim_paste_unconfirmed", "paste_deadline_exceeded"):
             # RPC timed out / reply lost / paste unconfirmed: NEVER perform a second pbcopy
-            # overwrite with A+B, and return clipboard=False so daemon stashes WAV in failed/.
+            # overwrite, and return clipboard=False so daemon stashes WAV in failed/.
             return PasteOutcome(False, False, post_reason, eff_fg_proc, used_clipboard_paste=False)
-        if fallback_clipboard_text is not None and fallback_clipboard_text != text:
-            clip_ok = self._copy_to_clipboard(fallback_clipboard_text)
-        if not clip_ok:
-            return PasteOutcome(False, False, "clipboard_failed", eff_fg_proc, used_clipboard_paste=False)
         if not _is_beep_suppressed():
             self.beep("focus")
         return PasteOutcome(False, True, post_reason, eff_fg_proc, used_clipboard_paste=False)
 
     def deferred_paste_probe(
-        self, shim_instance_id: int, *, want_bundle_id: str = "", want_title_for_hwnd: int = 0,
-        timeout_sec: float = 0.35, cancel_token: CancelToken | None = None,
+        self,
+        shim_instance_id: int,
+        *,
+        want_bundle_id: str = "",
+        want_bundle_ids: tuple[str, ...] | list[str] = (),
+        want_title_for_hwnd: int = 0,
+        want_title_for_hwnds: tuple[int, ...] | list[int] = (),
+        timeout_sec: float = 0.35,
+        cancel_token: CancelToken | None = None,
+        **_: Any,
     ) -> DeferredProbeResult | None:
-        if not self._shim_supports_deferred_paste():
-            return None
-        writer = self._get_live_writer_for_instance(shim_instance_id)
-        if writer is None:
-            return None
+        bundles: list[str] = []
+        for b in want_bundle_ids:
+            clean_b = (b or "").strip()
+            if clean_b and clean_b not in bundles:
+                bundles.append(clean_b)
+        if not bundles and (clean_single := (want_bundle_id or "").strip()):
+            bundles.append(clean_single)
+        title_hwnds: list[int] = []
+        for h in want_title_for_hwnds:
+            hi = int(h or 0)
+            if hi > 0 and hi not in title_hwnds:
+                title_hwnds.append(hi)
+        if not title_hwnds and int(want_title_for_hwnd or 0) > 0:
+            title_hwnds.append(int(want_title_for_hwnd))
         req: dict[str, Any] = {
             "cmd": "deferred_probe",
-            "want_bundle_id": (want_bundle_id or "").strip(),
-            "want_title_for_hwnd": max(0, int(want_title_for_hwnd or 0)),
+            "want_bundle_id": bundles[0] if len(bundles) == 1 else "",
+            "want_bundle_ids": bundles,
+            "want_title_for_hwnd": title_hwnds[0] if len(title_hwnds) == 1 else 0,
+            "want_title_for_hwnds": title_hwnds,
         }
-        try:
-            res = self._shim_rpc(req, timeout_sec=max(0.05, float(timeout_sec)), allow_retry=False, target_writer=writer, cancel_token=cancel_token)
-        except (OperationCancelled, Exception):
-            return None
-        if not isinstance(res, dict) or res.get("ok") is not True:
-            return None
-        raw_hwnd, raw_pid = self._parse_optional_int(res.get("hwnd")), self._parse_optional_int(res.get("app_pid"))
-        raw_paste_seq = self._parse_optional_int(res.get("paste_shortcut_seq"))
-        raw_inst = self._parse_optional_int(res.get("app_instances"))
-        return DeferredProbeResult(
-            bundle_id=str(res.get("bundle_id") or "").strip(),
-            app_pid=raw_pid if (raw_pid is not None and raw_pid > 0) else 0,
-            hwnd=raw_hwnd if (raw_hwnd is not None and raw_hwnd > 0) else 0,
-            title=str(res.get("title") or "").strip(),
-            clipboard_seq=self._parse_optional_int(res.get("clipboard_seq")),
-            mouse_buttons_down=bool(res.get("mouse_buttons_down")),
-            modifiers_down=bool(res.get("modifiers_down")),
-            key_down_count=self._parse_optional_int(res.get("key_down_count")),
-            key_count_available=bool(res.get("key_count_available") is True),
-            paste_shortcut_seq=raw_paste_seq if (raw_paste_seq is not None and raw_paste_seq >= 0) else 0,
-            app_instances=raw_inst if (raw_inst is not None and raw_inst >= 0) else 0,
+        res = self._shim_instance_rpc(
+            shim_instance_id,
+            req,
+            timeout_sec=timeout_sec,
+            cancel_token=cancel_token,
+            transient_on_timeout=True,
         )
+        if res is None:
+            return None
+        return parse_deferred_probe_reply(res)
 
     def deferred_paste_direct(
-        self, text: str, origin_win: ForegroundWindow, *, seq_id: int, expected_clipboard_seq: int,
-        shim_instance_id: int, expected_key_down_count: int | None = None,
+        self,
+        text: str,
+        origin_win: ForegroundWindow,
+        *,
+        seq_id: int,
+        expected_clipboard_seq: int = 0,
+        expected_fallback_id: int = 0,
+        clear_after_paste_if_fallback_id: int = 0,
+        shim_instance_id: int = 0,
+        expected_key_down_count: int | None = None,
         expected_paste_shortcut_seq: int | None = None,
         is_aborted: Callable[[], bool] | None = None,
         remaining_sec: float | None = None,
         pre_commit_check: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
         deadline: float | None = None,
+        **_: Any,
     ) -> str:
+        del expected_paste_shortcut_seq
+
         def _aborted() -> bool:
             if cancel_token is not None and cancel_token.is_cancelled():
                 return True
@@ -4998,6 +5031,9 @@ class MacOSPlatform(JsonlShimMixin):
             if pre_commit_check is not None and not pre_commit_check():
                 return True
             return False
+
+        eff_fb_id = expected_fallback_id if expected_fallback_id > 0 else max(0, int(expected_clipboard_seq or 0))
+        eff_clear_id = clear_after_paste_if_fallback_id if clear_after_paste_if_fallback_id > 0 else eff_fb_id
 
         orig_bundle = (origin_win.bundle_id or "").strip().lower()
         orig_surface, orig_pane, orig_sock = (origin_win.surface_id or "").strip(), (origin_win.tmux_pane or "").strip(), (origin_win.tmux_socket or "").strip()
@@ -5015,24 +5051,40 @@ class MacOSPlatform(JsonlShimMixin):
         orig_titles = (origin_win.title, origin_win.raw_ax_title)
         orig_hint = _extract_session_hint(*orig_titles)
 
-        def _final_probe_ok(*, want_title_for_hwnd: int = 0) -> DeferredProbeResult | None:
+        def _final_probe_ok(*, want_title_for_hwnd: int = 0) -> tuple[str, DeferredProbeResult | None]:
             if _aborted() or (rem := eff_dl - time.monotonic()) <= 0.05:
-                return None
+                return "aborted", None
             p = self.deferred_paste_probe(
                 shim_instance_id, want_bundle_id=orig_bundle, want_title_for_hwnd=want_title_for_hwnd,
                 timeout_sec=min(0.35, rem), cancel_token=cancel_token,
             )
-            if (p is None or not p.key_count_available or p.key_down_count is None
+            if p is None:
+                return "aborted", None
+            if p.transient_busy:
+                return ("aborted", None) if _aborted() else ("retry_later", None)
+            if (not p.key_count_available or p.key_down_count is None
                     or p.bundle_id.lower() != orig_bundle or p.hwnd != origin_win.hwnd
-                    or p.clipboard_seq != expected_clipboard_seq or p.mouse_buttons_down or p.modifiers_down):
-                return None
+                    or p.mouse_buttons_down or p.modifiers_down):
+                return "aborted", None
+            if eff_fb_id > 0 and eff_fb_id in p.consumed_fallback_ids:
+                return "aborted", None
             if expected_key_down_count is not None and p.key_down_count != expected_key_down_count:
-                return None
-            if expected_paste_shortcut_seq is not None and p.paste_shortcut_seq != expected_paste_shortcut_seq:
-                return None
+                return "aborted", None
             if is_deferred_target_multi_instance(origin_win, current_bundle_id=p.bundle_id, current_app_instances=p.app_instances):
-                return None
-            return p if (not _aborted()) and (time.monotonic() < eff_dl) else None
+                return "aborted", None
+            return ("ok", p) if (not _aborted()) and (time.monotonic() < eff_dl) else ("aborted", None)
+
+        def _maybe_clear_residual_clipboard() -> None:
+            if eff_clear_id > 0 and shim_instance_id > 0:
+                try:
+                    self.clear_clip_if_fallback_id(
+                        eff_clear_id,
+                        shim_instance_id=shim_instance_id,
+                        timeout_sec=0.35,
+                        cancel_token=cancel_token,
+                    )
+                except Exception:
+                    pass
 
         if orig_pane:
             if not (tmux_exe := self._resolve_tmux_exe()):
@@ -5070,21 +5122,36 @@ class MacOSPlatform(JsonlShimMixin):
             st, cur_sock, cur_pane = _verify_live_tmux_fg()
             if st == "wrong_target":
                 return "aborted" if (_aborted() or time.monotonic() >= eff_dl) else "wrong_target"
-            if st != "ok" or not _final_probe_ok():
+            if st != "ok":
                 return "aborted"
+            fp_st, _ = _final_probe_ok()
+            if fp_st != "ok":
+                return fp_st
             cmd_prefix, tmux_env = self._build_tmux_delivery_cmd_and_env(tmux_exe, socket_path=cur_sock, strip_tmux_env=True)
+            pre_paste_status = "aborted"
 
             def _pre_tmux_paste() -> bool:
+                nonlocal pre_paste_status
                 re_st, re_sock, re_pane = _verify_live_tmux_fg()
                 if re_st != "ok" or re_pane != cur_pane or not _same_tmux_server(cur_sock, re_sock):
+                    pre_paste_status = "aborted"
                     return False
-                return _final_probe_ok() is not None
+                re_fp_st, _ = _final_probe_ok()
+                if re_fp_st != "ok":
+                    pre_paste_status = re_fp_st
+                    return False
+                return True
 
             res = self._invoke_tmux_buffer_delivery(
                 cmd_prefix, text, seq_id=seq_id, target_pane=cur_pane, tmux_env=tmux_env,
                 deadline=eff_dl, pre_paste_check=_pre_tmux_paste,
             )
-            return "pasted" if res.ok else "aborted"
+            if res.ok:
+                _maybe_clear_residual_clipboard()
+                return "pasted"
+            if res.status == "aborted_before_paste" and pre_paste_status == "retry_later":
+                return "retry_later"
+            return "aborted"
 
         if orig_surface and is_ghostty_only:
             ghostty_live_title = ""
@@ -5100,10 +5167,11 @@ class MacOSPlatform(JsonlShimMixin):
                     need_ax_title = True
                 elif _has_conflicting_session_token(orig_titles, (ghostty_live_title,)):
                     return "aborted"
-            probe = _final_probe_ok(want_title_for_hwnd=origin_win.hwnd if need_ax_title else 0)
+            fp_st, probe = _final_probe_ok(want_title_for_hwnd=origin_win.hwnd if need_ax_title else 0)
+            if fp_st != "ok" or probe is None:
+                return fp_st if fp_st == "retry_later" else "aborted"
             if (
-                probe is None
-                or (need_ax_title and _has_conflicting_session_token(orig_titles, (ghostty_live_title, probe.title)))
+                (need_ax_title and _has_conflicting_session_token(orig_titles, (ghostty_live_title, probe.title)))
                 or (osa_to := step_timeout(cap_sec, eff_dl, min_sec=0.2)) is None
             ):
                 return "aborted"
@@ -5120,9 +5188,15 @@ class MacOSPlatform(JsonlShimMixin):
                 return "aborted"
             verdict = (p.stdout or "").strip()
             if verdict == "ok":
+                _maybe_clear_residual_clipboard()
                 return "pasted"
             if verdict == "focus_changed":
                 return "wrong_target"
             # "session_conflict", "not_frontmost", or unexpected output -> abort permanently.
             return "aborted"
         return "aborted"
+
+    def deferred_paste_deliver(
+        self, text: str, origin_win: ForegroundWindow, **kw: Any
+    ) -> tuple[str, bool]:
+        return self.deferred_paste_direct(text, origin_win, **kw), False

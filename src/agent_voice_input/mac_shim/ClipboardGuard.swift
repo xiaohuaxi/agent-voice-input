@@ -550,6 +550,7 @@ final class PasteboardGuard {
 
     enum ClipSnap {
         case clearOnly
+        case plainFallback(text: String, fallbackId: Int)
         case items([[(NSPasteboard.PasteboardType, Data)]])
     }
 
@@ -572,6 +573,11 @@ final class PasteboardGuard {
     private(set) var restorePending: Bool = false
     private var restoreGen: UInt64 = 0
     private var restoreWork: DispatchWorkItem?
+    private var currentFallbackId: Int = 0
+    private var currentFallbackSeq: Int = -1
+    private var currentFallbackText: String = ""
+    private var savedFallbackId: Int = 0
+    private var consumedFallbackIds: [Int] = []
 
     init(
         pasteboard: NSPasteboard? = nil,
@@ -613,6 +619,69 @@ final class PasteboardGuard {
         restoreWork = nil
         restorePending = false
         savedSnap = nil
+        savedFallbackId = 0
+    }
+
+    private func clearActiveFallbackTracking() {
+        currentFallbackId = 0
+        currentFallbackSeq = -1
+        currentFallbackText = ""
+    }
+
+    private func recordConsumedFallbackId(_ id: Int) {
+        guard id > 0 else { return }
+        if consumedFallbackIds.contains(id) { return }
+        consumedFallbackIds.append(id)
+        if consumedFallbackIds.count > 8 {
+            consumedFallbackIds.removeFirst(consumedFallbackIds.count - 8)
+        }
+    }
+
+    func recordPhysicalPasteShortcut() {
+        guard currentFallbackId > 0 else { return }
+        if pasteboardProvider().changeCount == currentFallbackSeq {
+            let consumedId = currentFallbackId
+            clearActiveFallbackTracking()
+            recordConsumedFallbackId(consumedId)
+        }
+    }
+
+    var activeFallbackId: Int {
+        guard currentFallbackId > 0 else { return 0 }
+        if pasteboardProvider().changeCount == currentFallbackSeq {
+            return currentFallbackId
+        }
+        clearActiveFallbackTracking()
+        return 0
+    }
+
+    func consumedFallbackIdsSnapshot() -> [Int] {
+        consumedFallbackIds
+    }
+
+    func clearIfFallbackIdMatches(_ targetFallbackId: Int) -> Bool {
+        guard targetFallbackId > 0 else { return false }
+        let pb = pasteboardProvider()
+        if currentFallbackId == targetFallbackId {
+            guard pb.changeCount == currentFallbackSeq else {
+                clearActiveFallbackTracking()
+                return false
+            }
+            _ = pb.clearContents()
+            clearActiveFallbackTracking()
+            return true
+        }
+        if restorePending,
+           writtenChangeCount >= 0,
+           pb.changeCount == writtenChangeCount,
+           case .plainFallback(_, let fbId)? = savedSnap,
+           fbId == targetFallbackId,
+           savedFallbackId == targetFallbackId {
+            savedSnap = .clearOnly
+            savedFallbackId = 0
+            return true
+        }
+        return false
     }
 
     static func classifyRawPasteboardItems(_ rawItems: [NSPasteboardItem]?) -> ReadOnlyCaptureOutcome? {
@@ -683,6 +752,7 @@ final class PasteboardGuard {
         afterWriteHook: (() -> Void)? = nil
     ) -> (written: Bool, ownedChangeCount: Int?) {
         cancelPendingRestore()
+        clearActiveFallbackTracking()
         writtenChangeCount = -1
         let pb = pasteboardProvider()
         let ownedCount = pb.clearContents()
@@ -692,6 +762,11 @@ final class PasteboardGuard {
         }
         afterWriteHook?()
         let verifiedSeq: Int? = (pb.changeCount == ownedCount) ? ownedCount : nil
+        if let seq = verifiedSeq, !text.isEmpty {
+            currentFallbackId = seq
+            currentFallbackSeq = seq
+            currentFallbackText = text
+        }
         return (true, verifiedSeq)
     }
 
@@ -717,6 +792,11 @@ final class PasteboardGuard {
         // Rapid-fire burst: clipboard still holds our own transient voice text; reuse savedSnap without IPC.
         if writtenChangeCount >= 0 && preChangeCount == writtenChangeCount {
             completion(preChangeCount, restorePending ? savedSnap : nil)
+            return
+        }
+        // Tracked plain-text fallback on clipboard: preserve cleanly without worker IPC or hidden restore markers.
+        if currentFallbackId > 0 && preChangeCount == currentFallbackSeq {
+            completion(preChangeCount, .plainFallback(text: currentFallbackText, fallbackId: currentFallbackId))
             return
         }
         if deadlineMonoMs > 0 && monotonicMs() >= deadlineMonoMs {
@@ -747,6 +827,7 @@ final class PasteboardGuard {
             return false
         }
         cancelPendingRestore()
+        clearActiveFallbackTracking()
         let pb = pasteboardProvider()
         let clearedChangeCount = pb.clearContents()
         guard pb.writeObjects([item]) else {
@@ -759,11 +840,17 @@ final class PasteboardGuard {
             // or let paste_cmd_v post Cmd+V over the user's newer clipboard item.
             writtenChangeCount = -1
             savedSnap = nil
+            savedFallbackId = 0
             restorePending = false
             return false
         }
         writtenChangeCount = clearedChangeCount
         savedSnap = snap
+        if case .plainFallback(_, let fbId)? = snap {
+            savedFallbackId = fbId
+        } else {
+            savedFallbackId = 0
+        }
         restorePending = (snap != nil)
         return true
     }
@@ -816,6 +903,15 @@ final class PasteboardGuard {
         case .clearOnly:
             _ = pb.clearContents()
             return true
+        case .plainFallback(let text, let fbId):
+            let ownedCount = pb.clearContents()
+            let wrote = text.isEmpty ? true : pb.setString(text, forType: .string)
+            if wrote && !text.isEmpty && fbId > 0 && pb.changeCount == ownedCount {
+                currentFallbackId = fbId
+                currentFallbackSeq = ownedCount
+                currentFallbackText = text
+            }
+            return wrote
         case .items(let itemList):
             let rebuilt = Self.buildRestoreItems(from: itemList)
             guard !rebuilt.isEmpty, pb.changeCount == expectedCc else {

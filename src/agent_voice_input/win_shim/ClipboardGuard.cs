@@ -14,7 +14,7 @@ public static partial class VoiceWinShim {
     private static bool _clipFormatsReady = false;
     private static uint _fmtExcludeMonitor = 0u, _fmtCanHistory = 0u, _fmtCanCloud = 0u, _fmtViewerIgnore = 0u, _fmtViewerIgnoreSpaced = 0u, _fmtAviTransient = 0u, _fmtAviRestored = 0u, _fmtPng = 0u, _fmtHtml = 0u, _fmtRtf = 0u;
 
-    private enum SnapKind { ClearOnly, Data, Unrestorable }
+    private enum SnapKind { ClearOnly, SensitiveClearOnly, Data, Unrestorable }
     private enum ClipReadStatus { Missing, Ok, Oversize }
 
     private sealed class ClipEntry {
@@ -24,12 +24,14 @@ public static partial class VoiceWinShim {
     }
 
     private sealed class ClipSnap {
-        public static readonly ClipSnap ClearOnly = new ClipSnap(SnapKind.ClearOnly, null);
-        public static readonly ClipSnap Unrestorable = new ClipSnap(SnapKind.Unrestorable, null);
+        public static readonly ClipSnap ClearOnly = new ClipSnap(SnapKind.ClearOnly, null, false);
+        public static readonly ClipSnap SensitiveClearOnly = new ClipSnap(SnapKind.SensitiveClearOnly, null, false);
+        public static readonly ClipSnap Unrestorable = new ClipSnap(SnapKind.Unrestorable, null, false);
         public readonly SnapKind Kind;
         public readonly List<ClipEntry> Entries;
-        private ClipSnap(SnapKind kind, List<ClipEntry> entries) { Kind = kind; Entries = entries; }
-        public static ClipSnap Data(List<ClipEntry> entries) { return new ClipSnap(SnapKind.Data, entries); }
+        public readonly bool IsPlainFallback;
+        private ClipSnap(SnapKind kind, List<ClipEntry> entries, bool isPlainFallback) { Kind = kind; Entries = entries; IsPlainFallback = isPlainFallback; }
+        public static ClipSnap Data(List<ClipEntry> entries, bool isPlainFallback = false) { return new ClipSnap(SnapKind.Data, entries, isPlainFallback); }
     }
 
     private sealed class ClipGuardState {
@@ -39,6 +41,11 @@ public static partial class VoiceWinShim {
         public ulong ExpectedToken = 0UL;
         public int RetryCount = 0;
         public bool RestorePending = false;
+        public uint CurrentFallbackId = 0u;
+        public uint CurrentFallbackSeq = 0u;
+        public uint SavedFallbackId = 0u;
+        public readonly uint[] ConsumedFallbackIds = new uint[8];
+        public int ConsumedFallbackCursor = 0;
     }
 
     private interface IClipStore {
@@ -191,11 +198,11 @@ public static partial class VoiceWinShim {
 
     private static ClipSnap CaptureOpenClip(IClipStore store, Func<bool> isDeadlineExceededFn = null) {
         if (store.IsEmptyWhenOpen()) return ClipSnap.ClearOnly;
-        if (store.FormatViewerIgnore != 0u && store.HasFormatWhenOpen(store.FormatViewerIgnore)) return ClipSnap.ClearOnly;
-        if (store.FormatViewerIgnoreSpaced != 0u && store.HasFormatWhenOpen(store.FormatViewerIgnoreSpaced)) return ClipSnap.ClearOnly;
+        if (store.FormatViewerIgnore != 0u && store.HasFormatWhenOpen(store.FormatViewerIgnore)) return ClipSnap.SensitiveClearOnly;
+        if (store.FormatViewerIgnoreSpaced != 0u && store.HasFormatWhenOpen(store.FormatViewerIgnoreSpaced)) return ClipSnap.SensitiveClearOnly;
         if (store.FormatAviTransient != 0u && store.HasFormatWhenOpen(store.FormatAviTransient)) return ClipSnap.Unrestorable;
         bool isOwnRestored = (store.FormatAviRestored != 0u) && store.HasFormatWhenOpen(store.FormatAviRestored);
-        if (!isOwnRestored && store.FormatExcludeMonitor != 0u && store.HasFormatWhenOpen(store.FormatExcludeMonitor)) return ClipSnap.ClearOnly;
+        if (!isOwnRestored && store.FormatExcludeMonitor != 0u && store.HasFormatWhenOpen(store.FormatExcludeMonitor)) return ClipSnap.SensitiveClearOnly;
         uint imgDibFmt = store.HasFormatWhenOpen(CF_DIBV5) ? CF_DIBV5 : CF_DIB;
         uint[] whitelist = new uint[] { CF_UNICODETEXT, store.FormatHtml, store.FormatRtf, store.FormatPng, imgDibFmt, CF_HDROP };
         List<ClipEntry> entries = new List<ClipEntry>(whitelist.Length);
@@ -224,12 +231,60 @@ public static partial class VoiceWinShim {
 
     private static void RestoreSnapDataWhenOpen(IClipStore store, ClipSnap snap) {
         if (snap == null || snap.Kind != SnapKind.Data || snap.Entries == null) return;
+        if (snap.IsPlainFallback) {
+            for (int i = 0; i < snap.Entries.Count; i++) {
+                ClipEntry e = snap.Entries[i];
+                if (e.Format == CF_UNICODETEXT) {
+                    store.SetFormatBytesWhenOpen(CF_UNICODETEXT, e.Data);
+                    break;
+                }
+            }
+            return;
+        }
         for (int i = 0; i < snap.Entries.Count; i++) {
             ClipEntry e = snap.Entries[i];
             store.SetFormatBytesWhenOpen(e.Format, e.Data);
         }
         WriteExcludeMarkersWhenOpen(store);
         if (store.FormatAviRestored != 0u) store.SetFormatBytesWhenOpen(store.FormatAviRestored, DwordZeroBytes);
+    }
+
+    private static void RecordConsumedFallbackIdCore(ClipGuardState st, uint id) {
+        if (id == 0u) return;
+        for (int i = 0; i < st.ConsumedFallbackIds.Length; i++) {
+            if (st.ConsumedFallbackIds[i] == id) return;
+        }
+        st.ConsumedFallbackIds[st.ConsumedFallbackCursor] = id;
+        st.ConsumedFallbackCursor = (st.ConsumedFallbackCursor + 1) % st.ConsumedFallbackIds.Length;
+    }
+
+    private static void RecordPhysicalPasteShortcutCore(ClipGuardState st, IClipStore store) {
+        if (st.CurrentFallbackId == 0u) return;
+        uint curSeq = store.SequenceNumber;
+        if (curSeq == st.CurrentFallbackSeq && store.IsOwnedBySelf()) {
+            RecordConsumedFallbackIdCore(st, st.CurrentFallbackId);
+            st.CurrentFallbackId = 0u;
+            st.CurrentFallbackSeq = 0u;
+        }
+    }
+
+    private static uint GetActiveFallbackIdCore(ClipGuardState st, IClipStore store) {
+        if (st.CurrentFallbackId == 0u) return 0u;
+        if (store.SequenceNumber == st.CurrentFallbackSeq && store.IsOwnedBySelf()) return st.CurrentFallbackId;
+        st.CurrentFallbackId = 0u;
+        st.CurrentFallbackSeq = 0u;
+        return 0u;
+    }
+
+    private static uint[] GetConsumedFallbackIdsSnapshotCore(ClipGuardState st) {
+        List<uint> ids = new List<uint>(st.ConsumedFallbackIds.Length);
+        int len = st.ConsumedFallbackIds.Length;
+        int start = st.ConsumedFallbackCursor;
+        for (int i = 0; i < len; i++) {
+            uint v = st.ConsumedFallbackIds[(start + i) % len];
+            if (v != 0u) ids.Add(v);
+        }
+        return ids.ToArray();
     }
 
     private static void CancelClipRestoreCore(ClipGuardState st, Action stopTimerFn) {
@@ -239,17 +294,29 @@ public static partial class VoiceWinShim {
         st.ExpectedToken = 0UL;
         st.RetryCount = 0;
         st.SavedClip = null;
+        st.SavedFallbackId = 0u;
     }
 
     private static void ArmPendingClipRestoreCore(ClipGuardState st, Action armTimerFn) {
         if (st.RestorePending && armTimerFn != null) armTimerFn();
     }
 
+    private static bool PromotePendingRestoreToClearOnlyCore(ClipGuardState st, uint targetFallbackId) {
+        if (targetFallbackId == 0u || !st.RestorePending || st.SavedClip == null) return false;
+        if (st.SavedClip.IsPlainFallback && st.SavedFallbackId == targetFallbackId) {
+            st.SavedClip = ClipSnap.ClearOnly;
+            st.SavedFallbackId = 0u;
+            return true;
+        }
+        return false;
+    }
+
     private static bool IsCurrentTransientClipOwnedCore(ClipGuardState st, IClipStore store) {
         return (st.ExpectedToken != 0UL) && (st.ExpectedSeq != 0u) && store.IsOwnedBySelf() && (store.SequenceNumber == st.ExpectedSeq);
     }
 
-    private static bool WriteClipTextCore(ClipGuardState st, IClipStore store, string text, bool transientForPaste, Action stopTimerFn, Func<bool> isDeadlineExceededFn, bool requireOwnedTransient, out string failReason) {
+    private static bool WriteClipTextCore(ClipGuardState st, IClipStore store, string text, bool transientForPaste, Action stopTimerFn, Func<bool> isDeadlineExceededFn, bool requireOwnedTransient, uint clearAfterPasteIfFallbackId, bool requireRestorableSnapshot, out uint verifiedPersistentSeq, out string failReason) {
+        verifiedPersistentSeq = 0u;
         failReason = "";
         if (isDeadlineExceededFn != null && isDeadlineExceededFn()) {
             failReason = "paste_deadline_exceeded";
@@ -266,6 +333,7 @@ public static partial class VoiceWinShim {
                 failReason = "clipboard_open_failed";
                 return false;
             }
+            bool wrotePersistOk = false;
             try {
                 if (isDeadlineExceededFn != null && isDeadlineExceededFn()) {
                     failReason = "paste_deadline_exceeded";
@@ -285,14 +353,27 @@ public static partial class VoiceWinShim {
                         RestoreSnapDataWhenOpen(store, st.SavedClip);
                     }
                     CancelClipRestoreCore(st, stopTimerFn);
+                    st.CurrentFallbackId = 0u;
+                    st.CurrentFallbackSeq = 0u;
                     failReason = "clipboard_set_failed";
                     return false;
                 }
                 CancelClipRestoreCore(st, stopTimerFn);
-                return true;
+                st.CurrentFallbackId = 0u;
+                st.CurrentFallbackSeq = 0u;
+                wrotePersistOk = true;
             } finally {
                 store.Close();
             }
+            if (wrotePersistOk && persistBytes != null) {
+                uint seqAfter = store.SequenceNumber;
+                if (seqAfter != 0u && store.IsOwnedBySelf() && store.SequenceNumber == seqAfter) {
+                    st.CurrentFallbackId = seqAfter;
+                    st.CurrentFallbackSeq = seqAfter;
+                    verifiedPersistentSeq = seqAfter;
+                }
+            }
+            return wrotePersistOk;
         }
         byte[] transientBytes = EncodeUnicodeClipBytes(text ?? "");
         bool preHung = store.IsOwnerHung();
@@ -301,19 +382,40 @@ public static partial class VoiceWinShim {
             return false;
         }
         ClipSnap nextSnap = null;
+        uint nextSavedFallbackId = 0u;
+        uint recoveredPlainFallbackId = 0u;
         ulong myToken = 0UL;
         bool wroteOk = false;
         bool clearedClip = false;
         try {
             try {
-                bool reuseExisting = st.RestorePending && (store.SequenceNumber == st.ExpectedSeq) && HasMatchingTransientTokenWhenOpen(store, st.ExpectedToken);
-                bool ownerHung = (!reuseExisting) && (preHung || store.IsOwnerHung());
-                nextSnap = reuseExisting ? st.SavedClip : (ownerHung ? ClipSnap.Unrestorable : CaptureOpenClip(store, isDeadlineExceededFn));
+                uint preSeq = store.SequenceNumber;
+                bool reuseExisting = st.RestorePending && (preSeq == st.ExpectedSeq) && HasMatchingTransientTokenWhenOpen(store, st.ExpectedToken);
+                if (reuseExisting) {
+                    nextSnap = st.SavedClip;
+                    nextSavedFallbackId = st.SavedFallbackId;
+                } else {
+                    if ((st.CurrentFallbackId != 0u) && (preSeq == st.CurrentFallbackSeq) && store.IsOwnedBySelf()) {
+                        byte[] fbBytes;
+                        if (store.ReadFormatBytesWhenOpen(CF_UNICODETEXT, MaxClipSnapshotBytes, out fbBytes) == ClipReadStatus.Ok && fbBytes != null && fbBytes.Length > 0) {
+                            nextSnap = ClipSnap.Data(new List<ClipEntry> { new ClipEntry(CF_UNICODETEXT, fbBytes) }, true);
+                            nextSavedFallbackId = st.CurrentFallbackId;
+                        }
+                    }
+                    if (nextSnap == null) {
+                        nextSnap = (preHung || store.IsOwnerHung()) ? ClipSnap.Unrestorable : CaptureOpenClip(store, isDeadlineExceededFn);
+                    }
+                }
             } catch {
                 nextSnap = ClipSnap.Unrestorable;
+                nextSavedFallbackId = 0u;
             }
             if (isDeadlineExceededFn != null && isDeadlineExceededFn()) {
                 failReason = "paste_deadline_exceeded";
+                return false;
+            }
+            if (requireRestorableSnapshot && (nextSnap == null || nextSnap.Kind == SnapKind.Unrestorable || nextSnap.Kind == SnapKind.SensitiveClearOnly)) {
+                failReason = "unrestorable_snapshot";
                 return false;
             }
             myToken = ++st.NextToken;
@@ -330,31 +432,50 @@ public static partial class VoiceWinShim {
                 wroteOk = true;
             } else {
                 RestoreSnapDataWhenOpen(store, nextSnap);
+                if (nextSnap != null && nextSnap.IsPlainFallback && nextSavedFallbackId != 0u) {
+                    recoveredPlainFallbackId = nextSavedFallbackId;
+                }
                 failReason = "clipboard_set_failed";
             }
         } finally {
             store.Close();
         }
         if (!wroteOk) {
-            if (clearedClip) CancelClipRestoreCore(st, stopTimerFn);
+            if (clearedClip) {
+                CancelClipRestoreCore(st, stopTimerFn);
+                st.CurrentFallbackId = 0u;
+                st.CurrentFallbackSeq = 0u;
+                if (recoveredPlainFallbackId != 0u) {
+                    uint recSeq = store.SequenceNumber;
+                    if (recSeq != 0u && store.IsOwnedBySelf() && store.SequenceNumber == recSeq) {
+                        st.CurrentFallbackId = recoveredPlainFallbackId;
+                        st.CurrentFallbackSeq = recSeq;
+                    }
+                }
+            }
             return false;
         }
+        st.CurrentFallbackId = 0u;
+        st.CurrentFallbackSeq = 0u;
         st.ExpectedToken = myToken;
         st.ExpectedSeq = store.SequenceNumber;
         st.RetryCount = 0;
         if (nextSnap != null && nextSnap.Kind != SnapKind.Unrestorable) {
             st.SavedClip = nextSnap;
+            st.SavedFallbackId = nextSavedFallbackId;
             st.RestorePending = true;
         } else {
             st.SavedClip = null;
+            st.SavedFallbackId = 0u;
             st.RestorePending = false;
         }
         return true;
     }
 
     private static bool WriteClipTextCore(ClipGuardState st, IClipStore store, string text, bool transientForPaste, Action stopTimerFn, Func<bool> isDeadlineExceededFn = null) {
+        uint ignoredSeq;
         string ignoredReason;
-        return WriteClipTextCore(st, store, text, transientForPaste, stopTimerFn, isDeadlineExceededFn, false, out ignoredReason);
+        return WriteClipTextCore(st, store, text, transientForPaste, stopTimerFn, isDeadlineExceededFn, false, 0u, false, out ignoredSeq, out ignoredReason);
     }
 
     private static void FlushClipRestoreCore(ClipGuardState st, IClipStore store, Action retryTimerFn, Action stopTimerFn) {
@@ -362,6 +483,7 @@ public static partial class VoiceWinShim {
         ClipSnap snap = st.SavedClip;
         uint expSeq = st.ExpectedSeq;
         ulong expTok = st.ExpectedToken;
+        uint savedFbId = st.SavedFallbackId;
         if (snap == null || snap.Kind == SnapKind.Unrestorable || store.SequenceNumber != expSeq) {
             CancelClipRestoreCore(st, stopTimerFn);
             return;
@@ -380,13 +502,24 @@ public static partial class VoiceWinShim {
             CancelClipRestoreCore(st, stopTimerFn);
             return;
         }
+        bool restoredPlainFallback = false;
         try {
             CancelClipRestoreCore(st, stopTimerFn);
             if (store.SequenceNumber != expSeq || !HasMatchingTransientTokenWhenOpen(store, expTok)) return;
             if (!store.EmptyWhenOpen()) return;
             RestoreSnapDataWhenOpen(store, snap);
+            if (snap.IsPlainFallback && savedFbId != 0u) {
+                restoredPlainFallback = true;
+            }
         } finally {
             store.Close();
+        }
+        if (restoredPlainFallback && savedFbId != 0u) {
+            uint restoredSeqAfter = store.SequenceNumber;
+            if (restoredSeqAfter != 0u && store.IsOwnedBySelf() && store.SequenceNumber == restoredSeqAfter) {
+                st.CurrentFallbackId = savedFbId;
+                st.CurrentFallbackSeq = restoredSeqAfter;
+            }
         }
     }
 
@@ -407,42 +540,20 @@ public static partial class VoiceWinShim {
         _clipRestoreTimer.Start();
     }
 
-    private static void ArmMainClipTimer() {
-        StartMainClipTimerMs(ClipRestoreDelayMs);
-    }
+    private static void ArmMainClipTimer() { StartMainClipTimerMs(ClipRestoreDelayMs); }
+    private static void ArmRetryClipTimer() { StartMainClipTimerMs(ClipRestoreRetryDelayMs); }
+    public static void RecordPhysicalPasteShortcut() { RecordPhysicalPasteShortcutCore(_clipState, _win32ClipStore); }
+    public static uint GetActiveFallbackId() { return GetActiveFallbackIdCore(_clipState, _win32ClipStore); }
+    public static uint[] GetConsumedFallbackIdsSnapshot() { return GetConsumedFallbackIdsSnapshotCore(_clipState); }
+    public static bool IsClipRestorePending() { return _clipState.RestorePending; }
+    public static bool PromotePendingRestoreToClearOnly(uint targetFallbackId) { return PromotePendingRestoreToClearOnlyCore(_clipState, targetFallbackId); }
+    public static void ArmPendingClipRestore() { ArmPendingClipRestoreCore(_clipState, ArmMainClipTimer); }
+    public static bool IsCurrentTransientClipOwned() { return IsCurrentTransientClipOwnedCore(_clipState, _win32ClipStore); }
+    public static void CancelPendingClipRestore() { CancelClipRestoreCore(_clipState, StopMainClipTimer); }
+    public static void FlushPendingClipRestore() { FlushClipRestoreCore(_clipState, _win32ClipStore, null, StopMainClipTimer); }
 
-    private static void ArmRetryClipTimer() {
-        StartMainClipTimerMs(ClipRestoreRetryDelayMs);
-    }
-
-    public static void ArmPendingClipRestore() {
-        ArmPendingClipRestoreCore(_clipState, ArmMainClipTimer);
-    }
-
-    public static bool IsCurrentTransientClipOwned() {
-        return IsCurrentTransientClipOwnedCore(_clipState, _win32ClipStore);
-    }
-
-    public static void CancelPendingClipRestore() {
-        CancelClipRestoreCore(_clipState, StopMainClipTimer);
-    }
-
-    public static bool WriteClipTextOnce(string text, bool transientForPaste) {
-        string ignoredReason;
-        return WriteClipTextCore(_clipState, _win32ClipStore, text, transientForPaste, StopMainClipTimer, null, false, out ignoredReason);
-    }
-
-    public static bool WriteClipTextOnce(string text, bool transientForPaste, long startTick, int deadlineMs) {
-        string ignoredReason;
-        return WriteClipTextOnce(text, transientForPaste, startTick, deadlineMs, false, out ignoredReason);
-    }
-
-    public static bool WriteClipTextOnce(string text, bool transientForPaste, long startTick, int deadlineMs, bool requireOwnedTransient, out string failReason) {
+    public static bool WriteClipTextOnce(string text, bool transientForPaste, long startTick, int deadlineMs, bool requireOwnedTransient, uint clearAfterPasteIfFallbackId, bool requireRestorableSnapshot, out uint verifiedPersistentSeq, out string failReason) {
         Func<bool> expiredFn = (deadlineMs > 0) ? (Func<bool>)(() => IsDeadlineExceeded(startTick, deadlineMs)) : null;
-        return WriteClipTextCore(_clipState, _win32ClipStore, text, transientForPaste, StopMainClipTimer, expiredFn, requireOwnedTransient, out failReason);
-    }
-
-    public static void FlushPendingClipRestore() {
-        FlushClipRestoreCore(_clipState, _win32ClipStore, null, StopMainClipTimer);
+        return WriteClipTextCore(_clipState, _win32ClipStore, text, transientForPaste, StopMainClipTimer, expiredFn, requireOwnedTransient, clearAfterPasteIfFallbackId, requireRestorableSnapshot, out verifiedPersistentSeq, out failReason);
     }
 }

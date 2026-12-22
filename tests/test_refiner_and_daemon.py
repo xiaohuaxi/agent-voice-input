@@ -656,13 +656,13 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
         self.assertIn("IsAnyPasteBlockingKeyDown", shim)
         self.assertIn("hotkey_held", shim)
         self.assertIn("force_clipboard_only", shim)
-        self.assertIn("Set-ClipboardSafe", shim)
-        self.assertIn("Set-ClipboardPersistent", shim)
-        self.assertIn("$clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true", shim)
+        self.assertIn("Set-ClipboardText", shim)
+        self.assertIn("Send-PasteFallbackReply", shim)
         self.assertIn("$sendReason = [VoiceWinShim]::ClassifySendInputResult($sentCount, $expectedCount)", shim)
-        self.assertIn('if ($clipOk) { $sendReason } else { [string]$clipRes.reason }', shim)
+        self.assertIn('if ($clipOk) { $reason } else { [string]$clipRes.reason }', shim)
         self.assertIn("send_input_sent = [int]$sentCount; send_input_expected = [int]$expectedCount; send_input_err = [int]$sendErr", shim)
         self.assertNotIn("$fbOk", shim)
+        self.assertNotIn("$fbTxt", shim)
         send_defs = re.findall(r"public static bool SendPasteChord\([^)]*\)\s*\{[^}]*\}", shim, re.S)
         self.assertGreaterEqual(len(send_defs), 2)
         for sd in send_defs:
@@ -1756,7 +1756,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
         def on_evt(msg: dict) -> None:
             events.append(msg)
-            evt_done.set()
+            if msg.get("event") == "toggle":
+                evt_done.set()
 
         plat = WslPlatform(Config(), env={}, shim_cmd_factory=factory)
         try:
@@ -1767,7 +1768,10 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertTrue(res.get("ok"))
             self.assertGreaterEqual(spawns[0], 2)
             self.assertTrue(evt_done.wait(timeout=3.0))
-            self.assertEqual(events[0]["hwnd"], 88)
+            toggle_evts = [m for m in events if m.get("event") == "toggle"]
+            self.assertTrue(toggle_evts)
+            self.assertEqual(toggle_evts[0]["hwnd"], 88)
+            self.assertTrue(any(m.get("event") == "shim_disconnected" for m in events))
             plat.hud("recording")
             ping = plat._shim_rpc({"cmd": "ping"}, timeout_sec=2.0)
             self.assertTrue(ping.get("ok"))
@@ -4683,19 +4687,17 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and daemon.last_result.get("seq_id") != r_nopaste["seq_id"]:
                     time.sleep(0.02)
-                # selftest_wav also must not touch _batch_unpasted_clips
+                # selftest_wav must not pollute clipboard history
                 st_wav = daemon.handle_control({"cmd": "selftest_wav", "wav_path": str(sample_wav)})
                 self.assertTrue(st_wav["ok"])
                 self.assertEqual(st_wav["final_text"], "第二段")
-                # Now finish real segment ("第三段" in seq? No, selftest consumed "第二段", so re-check: let's feed exact text)
-                # Wait: selftest_wav consumed "第二段" from asr_texts! Let's verify _batch_unpasted_clips still == ["第一段"]!
-                self.assertEqual(daemon._batch_unpasted_clips, ["第一段"])
+                self.assertEqual(plat.clipboard_history, ["第一段"])
             finally:
                 seg1_gate.set()
                 nopaste_gate.set()
                 daemon.close()
 
-        # Clean deterministic check of S1 focus_changed + S2 focus_changed -> S3 simulated paste -> Batch 2 idle reset
+        # Clean deterministic check of S1 focus_changed + S2 focus_changed (no cross-window "\n\n" concat!) -> S3 simulated paste -> Batch 2
         batch_texts = iter(["第一段", "第二段", "本段直接粘贴", "甲段", "乙段", "新一轮独立口述"])
 
         class _DetAsr(BaseAsrProvider):
@@ -4754,10 +4756,10 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and daemon2.last_result.get("seq_id") != r_b1_s2["seq_id"]:
                     time.sleep(0.02)
-                # S2 wrote "第一段\n\n第二段" directly in one shot — NEVER transiently "第二段"!
-                self.assertEqual(plat2.clipboard_history, ["第一段", "第一段\n\n第二段"])
+                # v0.27.14: clipboard always holds only the latest clean single utterance (zero "\n\n" concat).
+                self.assertEqual(plat2.clipboard_history, ["第一段", "第二段"])
 
-                # S3 pastes via simulated Ctrl+V (used_clipboard_paste=True): clipboard gets ONLY "本段直接粘贴" & clears batch!
+                # S3 pastes via simulated Ctrl+V (used_clipboard_paste=True): clipboard gets ONLY "本段直接粘贴".
                 plat2.mode = "paste_ok"
                 daemon2._last_trigger_ts = -1e9
                 r_b1_s3 = daemon2.handle_trigger("toggle")
@@ -4765,7 +4767,6 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 while time.monotonic() < deadline and daemon2.last_result.get("seq_id") != r_b1_s3["seq_id"]:
                     time.sleep(0.02)
                 self.assertEqual(plat2.clipboard_history[-1], "本段直接粘贴")
-                self.assertEqual(daemon2._batch_unpasted_clips, [])
                 self.assertEqual(daemon2.state, "idle")
 
                 # Batch 2: S4 ("甲段") + S5 ("乙段") focus_changed -> drains to idle -> Batch 3 ("新一轮独立口述")
@@ -4797,9 +4798,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and daemon2.last_result.get("seq_id") != r_b2_s5["seq_id"]:
                     time.sleep(0.02)
-                self.assertEqual(plat2.clipboard_history, ["甲段", "甲段\n\n乙段"])
+                self.assertEqual(plat2.clipboard_history, ["甲段", "乙段"])
                 self.assertEqual(daemon2.state, "idle")
-                self.assertEqual(daemon2._batch_unpasted_clips, [])
 
                 # New independent round after idle MUST NOT include "甲段" or "乙段"!
                 daemon2._last_trigger_ts = -1e9
@@ -4866,7 +4866,6 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             seq_id=10,
             target_hwnd=321,
             origin_window=origin,
-            fallback_clipboard_text="回退段\n\n按住右Ctrl松开后上屏",
             before_clipboard_write=lambda: before_clip_cnt.__setitem__(0, before_clip_cnt[0] + 1),
         )
         self.assertTrue(out.pasted)
@@ -4877,7 +4876,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         self.assertEqual([p.get("cmd") for p, _ in rpc_calls], ["key_state", "key_state", "key_state", "paste"])
         for payload, allow_retry in rpc_calls:
             self.assertFalse(allow_retry, "non-idempotent paste/key_state RPC must never set allow_retry=True")
-        self.assertEqual(rpc_calls[-1][0]["fallback_text"], "回退段\n\n按住右Ctrl松开后上屏")
+        self.assertEqual(rpc_calls[-1][0]["text"], "按住右Ctrl松开后上屏")
+        self.assertNotIn("fallback_text", rpc_calls[-1][0])
 
         # 2. Focus switched while hotkey was held -> upon key release single paste RPC returns focus_changed with clipboard=True
         ks_drift = iter([{"ok": True, "hotkey_held": True}, {"ok": True, "hotkey_held": False}])
@@ -4903,7 +4903,6 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             seq_id=11,
             target_hwnd=321,
             origin_window=origin,
-            fallback_clipboard_text="旧段\n\n松键时已切窗",
         )
         self.assertFalse(out_drift.pasted)
         self.assertTrue(out_drift.clipboard)
@@ -4937,7 +4936,6 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             seq_id=12,
             target_hwnd=321,
             origin_window=origin,
-            fallback_clipboard_text="前段\n\n超时兜底写剪贴板",
         )
         self.assertFalse(out_to.pasted)
         self.assertTrue(out_to.clipboard)
@@ -4945,7 +4943,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         paste_timeout_rpcs = [r for r in timeout_rpcs if r.get("cmd") == "paste"]
         self.assertEqual(len(paste_timeout_rpcs), 1)
         self.assertTrue(paste_timeout_rpcs[0].get("force_clipboard_only"))
-        self.assertEqual(paste_timeout_rpcs[0].get("fallback_text"), "前段\n\n超时兜底写剪贴板")
+        self.assertEqual(paste_timeout_rpcs[0].get("text"), "超时兜底写剪贴板")
+        self.assertNotIn("fallback_text", paste_timeout_rpcs[0])
 
         # 4. Single-owner contract: hotkey_held detected inside paste RPC is persistently copied by win_shim itself;
         #    Python MUST return immediately in 1 single paste RPC with ZERO second force_clipboard_only RPC!
@@ -4974,7 +4973,6 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             seq_id=13,
             target_hwnd=321,
             origin_window=origin,
-            fallback_clipboard_text="前段\n\n粘贴瞬间按住修饰键",
         )
         self.assertFalse(out_held_single.pasted)
         self.assertTrue(out_held_single.clipboard)
@@ -4983,7 +4981,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         paste_single = [r for r in single_rpc_calls if r.get("cmd") == "paste"]
         self.assertEqual(len(paste_single), 1)
         self.assertNotIn("force_clipboard_only", paste_single[0])
-        self.assertEqual(paste_single[0].get("fallback_text"), "前段\n\n粘贴瞬间按住修饰键")
+        self.assertEqual(paste_single[0].get("text"), "粘贴瞬间按住修饰键")
+        self.assertNotIn("fallback_text", paste_single[0])
 
         # 5. Post-send paste RPC timeout / unconfirmed reply -> NEVER sends second blind clipboard overwrite;
         #    returns shim_paste_unconfirmed so daemon stashes WAV in failed/ for retry.
@@ -10016,7 +10015,8 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             "CancelPendingClipRestore",
             "WriteClipTextOnce",
             "FlushPendingClipRestore",
-            "Set-ClipboardTransient",
+            "Set-ClipboardText",
+            "Send-PasteFallbackReply",
             "RunClipStateSelfCheck",
             '$Mode -eq "clip-self-check"',
             "MaxClipSnapshotBytes = 10 * 1024 * 1024",
@@ -10026,7 +10026,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             "deadline_ms",
             "store.HasFormatWhenOpen(CF_DIBV5) ? CF_DIBV5 : CF_DIB",
             "step8 read exception refused voice paste",
-            'reason = $(if ($clipOk) { "hotkey_held" } else { Get-ClipFailReason',
+            'if ($noFallbackWrite) { "input_held" } else { "hotkey_held" }',
+            "Test-WinPasteTargetMatch",
+            "deferred_probe",
         ):
             self.assertIn(required_tok, shim, msg=required_tok)
         for forbidden_tok in (
@@ -10034,6 +10036,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             "GetText",
             "QueueUserWorkItem",
             "$fbOk",
+            "$fbTxt",
             "Set-ClipboardTransient $fbTxt",
         ):
             self.assertNotIn(forbidden_tok, shim, msg=forbidden_tok)
@@ -10077,15 +10080,18 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         # - Pre-SendPasteChord ownership check rejects external clipboard changes with clipboard_changed without overwriting.
         # - ArmPendingClipRestore() is called ONLY after SendPasteChord returns $true.
         ps1_text = SHIM_SCRIPT.read_text(encoding="ascii")
+        fb_fn_block = ps1_text.split("function Send-PasteFallbackReply(", 1)[1].split("function Get-TitleHostTag(", 1)[0]
+        self.assertIn("$clipRes = Set-ClipboardText $txt $false $startTick $deadlineMs $fromTransient", fb_fn_block)
+        self.assertIn('if ($fromTransient -and (-not $clipOk) -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }', fb_fn_block)
         paste_block = ps1_text.split('elseif ($op -eq "paste") {', 1)[1].split('} elseif ($op -eq "rec_start") {', 1)[0]
-        post_transient_block = paste_block.split("Set-ClipboardTransient $txt $cmdEnqueuedTick $pasteDeadlineMs", 1)[1]
+        post_transient_block = paste_block.split("Set-ClipboardText $txt $true $cmdEnqueuedTick $pasteDeadlineMs", 1)[1]
         self.assertEqual(
-            post_transient_block.count("Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true"),
-            3,
+            post_transient_block.count("$noFallbackWrite $true $suppressBeep"),
+            2,
         )
         self.assertEqual(
-            post_transient_block.count('if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }'),
-            3,
+            paste_block.count("Send-PasteFallbackReply $seq $txt "),
+            4,
         )
         self.assertLess(
             post_transient_block.index("[VoiceWinShim]::IsCurrentTransientClipOwned()"),
@@ -10101,12 +10107,13 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         )[1].split("} elseif (", 1)[0]
         self.assertIn("[VoiceWinShim]::FlushPendingClipRestore()", dl_branch)
         self.assertIn('reason = "paste_deadline_exceeded"', dl_branch)
-        self.assertNotIn("Set-ClipboardPersistent", dl_branch)
-        own_branch = post_transient_block.split("IsCurrentTransientClipOwned()) {", 1)[1].split("} else {", 1)[0]
+        self.assertNotIn("Send-PasteFallbackReply", dl_branch)
+        self.assertNotIn("Set-ClipboardText", dl_branch)
+        own_branch = post_transient_block.split("} elseif (-not [VoiceWinShim]::IsCurrentTransientClipOwned()) {", 1)[1].split("} else {", 1)[0]
         self.assertIn("[VoiceWinShim]::CancelPendingClipRestore()", own_branch)
         self.assertIn('reason = "clipboard_changed"', own_branch)
-        self.assertNotIn("Set-ClipboardSafe", own_branch)
-        self.assertNotIn("Set-ClipboardPersistent", own_branch)
+        self.assertNotIn("Send-PasteFallbackReply", own_branch)
+        self.assertNotIn("Set-ClipboardText", own_branch)
         sent_true_branch = post_transient_block.split("if ($sent) {", 1)[1].split("} else {", 1)[0]
         self.assertIn("[VoiceWinShim]::ArmPendingClipRestore()", sent_true_branch)
         # Read-only cache directory CS0016 write failures must fall back to uncached Add-Type without masking real C# errors.

@@ -703,13 +703,18 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             plat_live = MacOSPlatform(Config(), env={"HOME": str(tmp)}, cache_dir=cache_dir, shim_cmd_factory=bridge_factory)
             try:
-                plat_live.start_event_listener(lambda m: (received.append(m), got_evt.set()))
+                plat_live.start_event_listener(
+                    lambda m: (received.append(m), got_evt.set() if m.get("event") == "toggle" else None)
+                )
                 self.assertEqual(spawns[0], 1)
-                # First HUD crashes gen=1; reader EOF schedules background respawn into gen=2 transparently
+                # First HUD crashes gen=1; reader EOF emits shim_disconnected and schedules background respawn into gen=2 transparently
                 plat_live.hud("recording")
                 self.assertTrue(got_evt.wait(timeout=3.0))
                 self.assertGreaterEqual(spawns[0], 2)
-                self.assertEqual(received[0]["bundle_id"], GHOSTTY_BUNDLE_ID)
+                toggle_evts = [m for m in received if m.get("event") == "toggle"]
+                self.assertTrue(toggle_evts)
+                self.assertEqual(toggle_evts[0]["bundle_id"], GHOSTTY_BUNDLE_ID)
+                self.assertTrue(any(m.get("event") == "shim_disconnected" for m in received))
                 self.assertFalse(plat_live._shim_disabled)
                 ping_after_late = plat_live._shim_rpc({"cmd": "ping"}, timeout_sec=2.0)
                 self.assertTrue(ping_after_late.get("ok"))
@@ -4471,7 +4476,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 while time.monotonic() < deadline and daemon.last_result.get("seq_id") != r_s1["seq_id"]:
                     time.sleep(0.02)
                 self.assertEqual(pbcopy_payloads, ["分屏A未贴第一段"])
-                self.assertEqual(daemon._batch_unpasted_clips, ["分屏A未贴第一段"])
 
                 # 3. Finish segment 2 on split B -> Ghostty 'input text' succeeds directly:
                 #    split B receives "分屏B直投第二段", and pbcopy is NOT called again!
@@ -4634,7 +4638,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "松键后CmdV粘贴",
                 seq_id=3,
                 origin_window=origin_iterm,
-                fallback_clipboard_text="回退\n\n松键后CmdV粘贴",
                 before_clipboard_write=lambda: settle_called.__setitem__(0, settle_called[0] + 1),
             )
             self.assertTrue(out_cv.pasted)
@@ -4667,16 +4670,15 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "松键前切到了浏览器",
                 seq_id=4,
                 origin_window=origin_iterm,
-                fallback_clipboard_text="前序未贴\n\n松键前切到了浏览器",
             )
             self.assertFalse(out_cv_drift.pasted)
             self.assertTrue(out_cv_drift.clipboard)
             self.assertFalse(out_cv_drift.used_clipboard_paste)
             self.assertEqual(out_cv_drift.reason, "focus_changed")
             self.assertEqual(cmd_v_count[0], 0)
-            self.assertEqual(pbcopy_payloads, ["前序未贴\n\n松键前切到了浏览器"])
+            self.assertEqual(pbcopy_payloads, ["松键前切到了浏览器"])
 
-            # 4. Hold timeout safety net -> writes fallback_clipboard_text without sending Cmd+V
+            # 4. Hold timeout safety net -> writes text persistently without sending Cmd+V
             pbcopy_payloads.clear()
             plat._paste_hold_timeout_sec = 0.08
             cur_app[:] = ["iTerm2", "com.googlecode.iterm2", "512", "claude [#abcd1234]"]
@@ -4685,16 +4687,15 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "长按超时回退",
                 seq_id=5,
                 origin_window=origin_iterm,
-                fallback_clipboard_text="历史段\n\n长按超时回退",
             )
             self.assertFalse(out_cv_to.pasted)
             self.assertTrue(out_cv_to.clipboard)
             self.assertEqual(out_cv_to.reason, "hotkey_held")
             self.assertEqual(cmd_v_count[0], 0)
-            self.assertEqual(pbcopy_payloads, ["历史段\n\n长按超时回退"])
+            self.assertEqual(pbcopy_payloads, ["长按超时回退"])
 
             # 5. Settle wait BEFORE key_state & focus check: focus drifting during before_clipboard_write
-            #    skips Cmd+V, writes fallback_clipboard_text once, and does NOT call before_clipboard_write twice!
+            #    skips Cmd+V, writes text once, and does NOT call before_clipboard_write twice!
             pbcopy_payloads.clear()
             key_rpc_calls.clear()
             cmd_v_count[0] = 0
@@ -4713,7 +4714,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "冷却等待期间切走窗口",
                 seq_id=6,
                 origin_window=origin_iterm,
-                fallback_clipboard_text="前段\n\n冷却等待期间切走窗口",
                 before_clipboard_write=settle_switches_focus,
             )
             self.assertFalse(out_settle_drift.pasted)
@@ -4721,7 +4721,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertEqual(out_settle_drift.reason, "focus_changed")
             self.assertEqual(cmd_v_count[0], 0)
             self.assertEqual(settle_invocations[0], 1)
-            self.assertEqual(pbcopy_payloads, ["前段\n\n冷却等待期间切走窗口"])
+            self.assertEqual(pbcopy_payloads, ["冷却等待期间切走窗口"])
 
             # 6. Transient key_state failures (None / ok:False / exception) NEVER prematurely release Cmd+V
             pbcopy_payloads.clear()
@@ -4756,34 +4756,32 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "key_state持续None超时回退",
                 seq_id=8,
                 origin_window=origin_iterm,
-                fallback_clipboard_text="前段\n\nkey_state持续None超时回退",
             )
             self.assertFalse(out_none_timeout.pasted)
             self.assertTrue(out_none_timeout.clipboard)
             self.assertEqual(out_none_timeout.reason, "hotkey_held")
             self.assertEqual(cmd_v_count[0], 0)
-            self.assertEqual(pbcopy_payloads, ["前段\n\nkey_state持续None超时回退"])
+            self.assertEqual(pbcopy_payloads, ["key_state持续None超时回退"])
 
-            # 7. First pbcopy succeeds, Cmd+V fails, AND fallback_clipboard_text restore pbcopy fails:
+            # 7. pbcopy fails on clipboard write:
             #    must report clipboard=False, reason="clipboard_failed" (never false 'copied'), and daemon saves failed audio!
             plat.beep = lambda kind: beeps.append(kind)  # type: ignore[method-assign]
             pbcopy_payloads.clear()
             beeps.clear()
             cmd_v_count[0] = 0
             cmd_v_rc[0] = 1
-            pbcopy_rcs[:] = [0, 1]
+            pbcopy_rcs[:] = [1]
             plat._paste_hold_timeout_sec = 1.0
             held_handler[0] = lambda: {"ok": True, "hotkey_held": False}
             out_restore_fail = plat.deliver_text(
-                "单段首写成功",
+                "单段首写失败",
                 seq_id=9,
                 origin_window=origin_iterm,
-                fallback_clipboard_text="前序回退\n\n单段首写成功",
             )
             self.assertFalse(out_restore_fail.pasted)
             self.assertFalse(out_restore_fail.clipboard)
             self.assertEqual(out_restore_fail.reason, "clipboard_failed")
-            self.assertEqual(beeps, [], "must not play focus beep when fallback clipboard restore failed")
+            self.assertEqual(beeps, [], "must not play focus beep when clipboard write failed")
 
             # Verify end-to-end with VoiceInputDaemon: emits 'error' (never 'copied') and stashes failed WAV!
             hud_seen: list[str] = []
@@ -4796,14 +4794,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"},
                 runtime_dir=rt_fail,
                 platform=plat,
-                asr_provider=_StubAsr("需回写组合但失败的本段"),
+                asr_provider=_StubAsr("需写板但失败的本段"),
                 refiner=create_refiner(Config(refiner=RefinerConfig(provider="off"))),
                 tracker=SessionTracker(home_dir=Path(td), env={"HOME": td}, runtime_dir=rt_fail, proc_root=Path(td) / "noproc"),
                 paste_settle_sec=0.0,
             )
             try:
-                daemon_rf._batch_unpasted_clips.append("前序未贴段")
-                pbcopy_rcs[:] = [0, 1]
+                pbcopy_rcs[:] = [1]
                 daemon_rf.handle_trigger("toggle", origin_iterm)
                 daemon_rf._last_trigger_ts = -1e9
                 r_rf = daemon_rf.handle_trigger("toggle")
@@ -4842,7 +4839,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "shim失效回退段",
                 seq_id=11,
                 origin_window=origin_iterm,
-                fallback_clipboard_text="前段\n\nshim失效回退段",
             )
             elapsed_disable = time.monotonic() - t_disable0
             self.assertFalse(out_shim_died.pasted)
@@ -4850,7 +4846,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertEqual(out_shim_died.reason, "focus_changed")
             self.assertEqual(cmd_v_count[0], 0, "must NEVER fire Cmd+V when managed shim disappears before confirming key release")
             self.assertLess(elapsed_disable, 1.0, "must fail over to clipboard immediately when shim becomes disabled")
-            self.assertEqual(pbcopy_payloads, ["前段\n\nshim失效回退段"])
+            self.assertEqual(pbcopy_payloads, ["shim失效回退段"])
 
             # 9. before_commit returning False aborts AFTER key_state release wait and BEFORE pbcopy / Cmd+V / Ghostty
             pbcopy_payloads.clear()
@@ -4933,7 +4929,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             "        continue\n"
             "    if op == 'paste_cmd_v':\n"
             "        txt = req.get('text', '')\n"
-            "        fb = req.get('fallback_text') or txt\n"
+            "        fb = txt\n"
             "        if req.get('force_clipboard_only'):\n"
             "            saved, pending = None, False\n"
             "            clip.update(kind='text', val=fb, transient=False, concealed=False, seq=clip['seq'] + 1)\n"
@@ -5045,14 +5041,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertTrue(plat.deliver_text("前一句正常", seq_id=5, origin_window=origin).pasted)
                 plat._shim_rpc({"cmd": "test_ctl", "act": "set_mode", "mode": "ax_denied"}, timeout_sec=2.0)
                 beeps.clear()
-                out_ax = plat.deliver_text("权限拒绝句", seq_id=6, origin_window=origin, fallback_clipboard_text="累积兜底全文")
+                out_ax = plat.deliver_text("权限拒绝句", seq_id=6, origin_window=origin)
                 self.assertFalse(out_ax.pasted)
                 self.assertTrue(out_ax.clipboard)
                 self.assertIn("accessibility_denied", out_ax.reason)
                 self.assertEqual(beeps, ["focus"])
                 self.assertEqual(pbcopy_writes, [])
                 st_ax = plat._shim_rpc({"cmd": "test_ctl", "act": "flush"}, timeout_sec=2.0) or {}
-                self.assertEqual(st_ax["clip"]["val"], "累积兜底全文")
+                self.assertEqual(st_ax["clip"]["val"], "权限拒绝句")
                 self.assertFalse(st_ax["clip"]["transient"])
 
                 # 5. Stale/expired shim paste_cmd_v reply OR None timeout NEVER fires osascript Cmd+V AND NEVER blind-writes pbcopy!
@@ -5066,7 +5062,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 )
                 beeps.clear()
                 pbcopy_writes.clear()
-                out_exp = plat.deliver_text("队列过期防迟贴", seq_id=7, origin_window=origin, fallback_clipboard_text="过期保留兜底")
+                out_exp = plat.deliver_text("队列过期防迟贴", seq_id=7, origin_window=origin)
                 self.assertFalse(out_exp.pasted)
                 self.assertFalse(out_exp.clipboard)
                 self.assertEqual(out_exp.reason, "shim_paste_unconfirmed")
@@ -5079,7 +5075,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     None if payload.get("cmd") == "paste_cmd_v" else orig_rpc(payload, timeout_sec=timeout_sec, **kw)
                 )
                 beeps.clear()
-                out_to = plat.deliver_text("超时防双贴", seq_id=8, origin_window=origin, fallback_clipboard_text="超时保留兜底")
+                out_to = plat.deliver_text("超时防双贴", seq_id=8, origin_window=origin)
                 self.assertFalse(out_to.pasted)
                 self.assertFalse(out_to.clipboard)
                 self.assertEqual(out_to.reason, "shim_paste_unconfirmed")
@@ -5088,21 +5084,21 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(beeps, [])
 
                 # 6. Python-detected focus drift with online paste_clip shim routes via force_clipboard_only=True
-                #    (cancels pending restore, persists fallback text, ZERO pbcopy subprocesses!).
+                #    (cancels pending restore, persists text, ZERO pbcopy subprocesses!).
                 plat._shim_rpc = orig_rpc  # type: ignore[method-assign]
                 plat._shim_rpc({"cmd": "test_ctl", "act": "user_copy", "kind": "png", "val": "IMG_BEFORE_PY_DRIFT"}, timeout_sec=2.0)
                 self.assertTrue(plat.deliver_text("漂移前一句", seq_id=9, origin_window=origin).pasted)
                 pbcopy_writes.clear()
                 beeps.clear()
                 drifted_origin = ForegroundWindow(hwnd=42, process="ChatGPT", title="Chat", bundle_id="com.openai.chat", pid=900, origin_drifted=True)
-                out_py_drift = plat.deliver_text("切窗仅写板", seq_id=10, origin_window=drifted_origin, fallback_clipboard_text="切窗单所有者兜底")
+                out_py_drift = plat.deliver_text("切窗仅写板", seq_id=10, origin_window=drifted_origin)
                 self.assertFalse(out_py_drift.pasted)
                 self.assertTrue(out_py_drift.clipboard)
                 self.assertEqual(out_py_drift.reason, "focus_changed")
                 self.assertEqual(pbcopy_writes, [])
                 self.assertEqual(beeps, ["focus"])
                 st_drift = plat._shim_rpc({"cmd": "test_ctl", "act": "flush"}, timeout_sec=2.0) or {}
-                self.assertEqual(st_drift["clip"]["val"], "切窗单所有者兜底")
+                self.assertEqual(st_drift["clip"]["val"], "切窗仅写板")
                 self.assertFalse(st_drift["clip"]["transient"])
                 self.assertFalse(st_drift["pending"])
 
@@ -5128,7 +5124,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         f"安全保板_{safe_reason}",
                         seq_id=seq_no,
                         origin_window=origin,
-                        fallback_clipboard_text="绝不覆盖用户原剪贴板",
                     )
                     self.assertFalse(out_safe.pasted)
                     self.assertFalse(out_safe.clipboard)
@@ -5161,7 +5156,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "切窗过期防覆盖",
                     seq_id=13,
                     origin_window=drifted_origin,
-                    fallback_clipboard_text="切窗过期兜底",
                 )
                 self.assertFalse(out_fb_exp.pasted)
                 self.assertFalse(out_fb_exp.clipboard)
@@ -5192,7 +5186,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "本句B",
                     seq_id=14,
                     origin_window=origin,
-                    fallback_clipboard_text="前句A\n\n本句B",
                 )
                 self.assertFalse(out_legacy_to.pasted)
                 self.assertFalse(out_legacy_to.clipboard)
@@ -5436,13 +5429,12 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "tap模式5秒超时回退",
                     seq_id=1,
                     origin_window=origin_iterm,
-                    fallback_clipboard_text="tap兜底文本",
                 )
                 self.assertFalse(out_tap_to.pasted)
                 self.assertTrue(out_tap_to.clipboard)
                 self.assertEqual(out_tap_to.reason, "hotkey_held")
                 self.assertAlmostEqual(fake_now[0] - 100.0, 5.0, delta=0.15)
-                self.assertEqual(pbcopy_payloads, ["tap兜底文本"])
+                self.assertEqual(pbcopy_payloads, ["tap模式5秒超时回退"])
 
                 # 3. PTT dynamic two-phase wait:
                 #    - First 0.04s startup race (not recording) is covered by idle_timeout=5.0s
@@ -5470,14 +5462,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "ptt录音后卡键回退",
                     seq_id=2,
                     origin_window=origin_iterm,
-                    fallback_clipboard_text="ptt兜底文本",
                 )
                 self.assertFalse(out_ptt_idle.pasted)
                 self.assertTrue(out_ptt_idle.clipboard)
                 self.assertEqual(out_ptt_idle.reason, "hotkey_held")
                 self.assertGreaterEqual(fake_now[0] - 200.0, 17.0)
                 self.assertLess(fake_now[0] - 200.0, 17.3)
-                self.assertEqual(pbcopy_payloads, ["ptt兜底文本"])
+                self.assertEqual(pbcopy_payloads, ["ptt录音后卡键回退"])
 
                 # 3b. PTT recording > 8s followed by clean release pastes successfully
                 pbcopy_payloads.clear()
@@ -5508,13 +5499,12 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "shim无响应4秒回退",
                     seq_id=4,
                     origin_window=origin_iterm,
-                    fallback_clipboard_text="无响应兜底文本",
                 )
                 self.assertFalse(out_unavail.pasted)
                 self.assertTrue(out_unavail.clipboard)
                 self.assertEqual(out_unavail.reason, "hotkey_held")
                 self.assertAlmostEqual(fake_now[0] - 400.0, 4.0, delta=0.15)
-                self.assertEqual(pbcopy_payloads, ["无响应兜底文本"])
+                self.assertEqual(pbcopy_payloads, ["shim无响应4秒回退"])
 
                 pbcopy_payloads.clear()
                 fake_now[0] = 500.0
@@ -5715,7 +5705,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "极窄窗口key_held直接降级剪贴板",
                     seq_id=9,
                     origin_window=origin_iterm,
-                    fallback_clipboard_text="key_held安全兜底",
                     is_cancelled=tok_narrow.is_cancelled,
                     before_commit=tok_narrow.try_commit,
                 )
@@ -5724,7 +5713,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(out_kh_degrade.reason, "key_held")
                 self.assertTrue(tok_narrow.is_committed())
                 self.assertEqual(paste_attempts_5c[0], 1, "must never retry paste_cmd_v after CancelToken is committed")
-                self.assertEqual(paste_reqs_5c[0].get("fallback_text"), "key_held安全兜底")
+                self.assertNotIn("fallback_text", paste_reqs_5c[0])
                 self.assertEqual(pbcopy_payloads, [])
 
                 # 5d. Fake clock expires right after waking from wait -> NEVER sends auto-paste; routes single force_clipboard_only RPC (0 pbcopy)
@@ -5769,13 +5758,12 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "醒来已超期禁止发粘贴RPC",
                     seq_id=10,
                     origin_window=origin_iterm,
-                    fallback_clipboard_text="超期不发粘贴兜底",
                 )
                 self.assertFalse(out_exp_wake.pasted)
                 self.assertTrue(out_exp_wake.clipboard)
                 self.assertEqual(out_exp_wake.reason, "hotkey_held")
                 self.assertEqual(paste_attempts_5d[0], 0)
-                self.assertEqual(clip_only_5d, ["超期不发粘贴兜底"])
+                self.assertEqual(clip_only_5d, ["醒来已超期禁止发粘贴RPC"])
                 self.assertEqual(pbcopy_payloads, [])
 
                 # 5e. Immediate key_state returns False at 4.9s (< 5.0s deadline), but the subsequent
@@ -5828,7 +5816,6 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "松键后二次焦点0.3s正常粘贴",
                     seq_id=11,
                     origin_window=origin_iterm,
-                    fallback_clipboard_text="不应触发兜底",
                 )
                 self.assertTrue(out_focus_ok.pasted)
                 self.assertEqual(out_focus_ok.reason, "ok")
@@ -5883,14 +5870,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     "焦点复核超3秒安全降级仅复制",
                     seq_id=12,
                     origin_window=origin_iterm,
-                    fallback_clipboard_text="焦点复核超期兜底",
                 )
                 self.assertFalse(out_focus_exp.pasted)
                 self.assertTrue(out_focus_exp.clipboard)
                 self.assertEqual(out_focus_exp.reason, "focus_changed")
                 self.assertEqual(paste_attempts_5e2[0], 0)
                 self.assertEqual(fg_calls_5e2[0], 2)
-                self.assertEqual(clip_only_5e2, ["焦点复核超期兜底"])
+                self.assertEqual(clip_only_5e2, ["焦点复核超3秒安全降级仅复制"])
                 self.assertEqual(pbcopy_payloads, [])
 
             # 6. Real _event_worker flush barrier on key_state == False (both [False] and [True, False]):
@@ -6074,14 +6060,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         "交替失败4秒回退",
                         seq_id=201,
                         origin_window=origin_iterm,
-                        fallback_clipboard_text="交替失败兜底",
                     )
                 self.assertFalse(out_alt.pasted)
                 self.assertTrue(out_alt.clipboard)
                 self.assertEqual(out_alt.reason, "hotkey_held")
                 self.assertEqual(paste_attempts[0], 0)
                 self.assertAlmostEqual(fake_now[0] - 100.0, 4.0, delta=0.15)
-                self.assertEqual(clip_only_payloads, ["交替失败兜底"])
+                self.assertEqual(clip_only_payloads, ["交替失败4秒回退"])
                 self.assertEqual(pbcopy_payloads, [])
 
                 # 2b. Once immediate=True DOES recover to False (at t=2.0s), unavail_since is cleared so a slow
@@ -6227,14 +6212,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         "本地对话文本",
                         seq_id=301,
                         origin_window=orig_codex,
-                        fallback_clipboard_text="安全剪贴板兜底",
                         same_window_verifier=lambda w: (verified_titles.append(w.title) or w.title == "Local Task"),
                     )
                 self.assertFalse(out_drift.pasted)
                 self.assertTrue(out_drift.clipboard)
                 self.assertEqual(out_drift.reason, "focus_changed")
                 self.assertEqual(paste_rpcs, [])
-                self.assertEqual([r.get("text") for r in clip_only_rpcs], ["安全剪贴板兜底"])
+                self.assertEqual([r.get("text") for r in clip_only_rpcs], ["本地对话文本"])
                 self.assertEqual(copied, [])
                 self.assertEqual(verified_titles, ["Local Task", "Cloud Chat"])
 
@@ -6273,14 +6257,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         "采样异常安全降级",
                         seq_id=303,
                         origin_window=orig_codex,
-                        fallback_clipboard_text="异常兜底文本",
                         same_window_verifier=lambda w: w.title == "Local Task",
                     )
                 self.assertFalse(out_err.pasted)
                 self.assertTrue(out_err.clipboard)
                 self.assertEqual(out_err.reason, "focus_changed")
                 self.assertEqual(paste_rpcs, [])
-                self.assertEqual([r.get("text") for r in clip_only_rpcs], ["异常兜底文本"])
+                self.assertEqual([r.get("text") for r in clip_only_rpcs], ["采样异常安全降级"])
                 self.assertEqual(copied, [])
             finally:
                 plat.close()
@@ -6858,13 +6841,12 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         "p2 text",
                         seq_id=32,
                         origin_window=origin_p2,
-                        fallback_clipboard_text="p2 fallback",
                     )
                 self.assertFalse(out_disc.pasted)
                 self.assertTrue(out_disc.clipboard)
                 self.assertEqual(out_disc.reason, "shim_unavailable")
                 self.assertEqual(osa_cmd_v_calls, [])
-                self.assertEqual(copied_p02, ["p2 fallback"])
+                self.assertEqual(copied_p02, ["p2 text"])
 
                 # Direct _post_cmd_v guard also refuses unguarded System Events Cmd+V for P2 fallback
                 with mock.patch.object(plat, "_has_managed_shim", return_value=False), mock.patch.object(
