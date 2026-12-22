@@ -281,6 +281,7 @@ private func dumpHudPreviewPngs(to dirPath: String) throws {
         ("03_center_no_mic_zh.png", "no_mic", "", true, 1440.0, false),
         ("04_center_mic_permission_zh.png", "mic_permission", "", true, 1440.0, false),
         ("05_center_initial_silence_zh.png", "initial_silence", "! 麦克风无输入信号，请检查静音/设备", true, 1440.0, false),
+        ("08_center_max_duration_warn_15s_zh.png", "max_duration_warn", "", true, 1440.0, false),
         (
             "06_center_long_truncated_zh.png",
             "wayland_scope_unsupported",
@@ -867,7 +868,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
             )
             cases += 1
 
-            for cst in ["max_duration", "initial_silence", "no_mic", "mic_permission", "queue_full", "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected", "mic_unavailable", "mic_no_stream"] {
+            for cst in ["max_duration", "max_duration_warn", "initial_silence", "no_mic", "mic_permission", "queue_full", "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected", "mic_unavailable", "mic_no_stream"] {
                 try renderAndVerifyStatus(
                     label: "mac_center_\(cst)_\(langTag)_s\(Int(spec.scale))",
                     state: cst,
@@ -1234,6 +1235,116 @@ private func runHudLayoutSelfCheck() throws -> Int {
             && axCtrl.debugToastVisible
             && axCtrl.debugToastAnchoredVisibleFrame == screen2,
         "center-iso fresh recording refreshes main anchor to screen1 despite solo centered toast on screen2"
+    )
+
+    // 8) Native last-15s centered countdown toast lifecycle (host monotonic clock, zero IPC storm):
+    //    - Decoupled from bottom-pill dynamic warnRemainSec: triggers only when maxDuration > 15 and remain <= 15
+    //    - Updates once per integer second down to 1s (clamped >=1s, no 0s flicker)
+    //    - Suppresses non-center toasts (clearMain=false) while allowing initial_silence preemption + recovery
+    //    - Dismisses immediately on early stop, allows cancelled (clearMain=true), seamlessly transitions to max_duration
+    try assertLayout(formatMaxDurationWarnText(15, zh: true) == "! 即将达最长时长，15s 后自动停止", "countdown copy zh 15s")
+    try assertLayout(formatMaxDurationWarnText(1, zh: false) == "! Max duration soon — stopping in 1s", "countdown copy en 1s")
+    try assertLayout(formatMaxDurationWarnText(0, zh: true) == "! 即将达最长时长，1s 后自动停止", "countdown copy clamp 0->1")
+
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recording", customText: "● 录音中… (按右 Ctrl 结束)", durationMs: 0, position: "bottom", maxDurationSec: 60, warnRemainSec: 15)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 44)
+    try assertLayout(!axCtrl.debugToastVisible, "countdown must stay hidden before warn window")
+
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 45)
+    let warnUpd15 = axCtrl.debugToastUpdateCount
+    try assertLayout(
+        axCtrl.debugToastVisible
+            && axCtrl.debugToastState == "max_duration_warn"
+            && axCtrl.debugLastToastPosition == "center"
+            && axCtrl.debugToastLastAutoHideMs == 15000
+            && axCtrl.debugToastLastText == formatMaxDurationWarnText(15, zh: true),
+        "countdown enters at 15s centered with 15000ms autoHide"
+    )
+    // Repeated frame within same integer second must NOT re-emit toast update
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 45)
+    try assertLayout(axCtrl.debugToastUpdateCount == warnUpd15, "countdown dedupes within same second")
+
+    // Non-center toast (clearMain=false) is suppressed while countdown is active
+    axCtrl.update(state: "copied", customText: "", durationMs: 0, position: "bottom", layer: "toast", clearMain: false)
+    try assertLayout(axCtrl.debugToastVisible && axCtrl.debugToastState == "max_duration_warn", "countdown suppresses non-center toast")
+
+    // Descending to 1s and clamping at >=1s when elapsed reaches maxDuration
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 59)
+    let warnUpd1 = axCtrl.debugToastUpdateCount
+    try assertLayout(axCtrl.debugToastLastText == formatMaxDurationWarnText(1, zh: true), "countdown reaches 1s")
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 60)
+    try assertLayout(axCtrl.debugToastUpdateCount == warnUpd1 && axCtrl.debugToastLastText == formatMaxDurationWarnText(1, zh: true), "countdown clamps >=1s without redundant redraw")
+
+    // initial_silence preempts countdown and is never clobbered by subsequent ticks; hide_toast allows recovery
+    axCtrl.update(state: "initial_silence", customText: "", durationMs: 0, position: "center", layer: "toast", clearMain: false)
+    try assertLayout(axCtrl.debugToastVisible && axCtrl.debugToastState == "initial_silence", "initial_silence preempts countdown")
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 59)
+    try assertLayout(axCtrl.debugToastVisible && axCtrl.debugToastState == "initial_silence", "countdown tick never clobbers initial_silence")
+    axCtrl.update(state: "hide_toast", customText: "", durationMs: 0)
+    try assertLayout(!axCtrl.debugToastVisible, "hide_toast clears initial_silence")
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 59)
+    try assertLayout(axCtrl.debugToastVisible && axCtrl.debugToastState == "max_duration_warn" && axCtrl.debugToastLastText == formatMaxDurationWarnText(1, zh: true), "countdown restores after initial_silence clears")
+
+    // Seamless transition to 5000ms centered max_duration followed by recognizing (clearToast=false)
+    axCtrl.update(state: "max_duration", customText: "", durationMs: 0, position: "center", layer: "toast", clearMain: false)
+    try assertLayout(axCtrl.debugToastVisible && axCtrl.debugToastState == "max_duration" && axCtrl.debugToastLastAutoHideMs == 5000, "max_duration replaces countdown in-place")
+    axCtrl.update(state: "recognizing", customText: "", durationMs: 0, position: "bottom", layer: "main", clearToast: false)
+    try assertLayout(axCtrl.debugMainVisible && axCtrl.debugToastVisible && axCtrl.debugToastState == "max_duration", "recognizing preserves max_duration after countdown")
+
+    // Early manual stop immediately dismisses active countdown
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recording", customText: "● Listening… (press Right Ctrl to end)", durationMs: 0, position: "bottom", maxDurationSec: 60, warnRemainSec: 15)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 50)
+    try assertLayout(axCtrl.debugToastVisible && axCtrl.debugToastState == "max_duration_warn" && axCtrl.debugToastLastText == formatMaxDurationWarnText(10, zh: false), "en countdown 10s")
+    axCtrl.update(state: "recognizing", customText: "", durationMs: 0, position: "bottom", layer: "main", clearToast: false)
+    try assertLayout(axCtrl.debugMainVisible && !axCtrl.debugToastVisible, "early stop dismisses active countdown")
+
+    // Cancel (clearMain=true) replaces active countdown cleanly
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recording", customText: "● 录音中… (按右 Ctrl 结束)", durationMs: 0, position: "bottom", maxDurationSec: 60, warnRemainSec: 15)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 50)
+    try assertLayout(axCtrl.debugToastVisible && axCtrl.debugToastState == "max_duration_warn", "countdown active before cancel")
+    axCtrl.update(state: "cancelled", customText: "", durationMs: 0, position: "bottom", layer: "toast", clearMain: true)
+    try assertLayout(!axCtrl.debugMainVisible && axCtrl.debugToastVisible && axCtrl.debugToastState == "cancelled", "cancel replaces active countdown")
+
+    // Short caps (maxDuration <= 15) never show centered countdown even with production bottom-pill warnRemainSec
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recording", customText: "● 录音中… (按右 Ctrl 结束)", durationMs: 0, position: "bottom", maxDurationSec: 10, warnRemainSec: 3)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 5)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 8)
+    try assertLayout(!axCtrl.debugToastVisible, "short cap 10s (warnRemain=3) suppresses centered countdown")
+
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recording", customText: "● 录音中… (按右 Ctrl 结束)", durationMs: 0, position: "bottom", maxDurationSec: 15, warnRemainSec: 5)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 10)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 12)
+    try assertLayout(!axCtrl.debugToastVisible, "boundary cap 15s (warnRemain=5) suppresses centered countdown")
+
+    // Medium cap (maxDuration=20, production bottom-pill warnRemain=6) still uses fixed 15s centered threshold
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recording", customText: "● 录音中… (按右 Ctrl 结束)", durationMs: 0, position: "bottom", maxDurationSec: 20, warnRemainSec: 6)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 4)
+    try assertLayout(!axCtrl.debugToastVisible, "medium cap 20s stays hidden at remain=16s")
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 5)
+    try assertLayout(
+        axCtrl.debugToastVisible
+            && axCtrl.debugToastState == "max_duration_warn"
+            && axCtrl.debugToastLastText == formatMaxDurationWarnText(15, zh: true),
+        "medium cap 20s (warnRemain=6) enters fixed 15s centered countdown at elapsed=5s"
+    )
+
+    // Medium cap (44.9s -> ceil 45s, production bottom-pill warnRemain=10) enters fixed 15s centered countdown at 30s
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recording", customText: "● 录音中… (按右 Ctrl 结束)", durationMs: 0, position: "bottom", maxDurationSec: 45, warnRemainSec: 10)
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 29)
+    try assertLayout(!axCtrl.debugToastVisible, "medium cap 45s stays hidden at remain=16s")
+    axCtrl.debugStepHeadlessRecording(elapsedSec: 30)
+    try assertLayout(
+        axCtrl.debugToastVisible
+            && axCtrl.debugToastState == "max_duration_warn"
+            && axCtrl.debugToastLastText == formatMaxDurationWarnText(15, zh: true),
+        "medium cap 45s (warnRemain=10) enters fixed 15s centered countdown at elapsed=30s"
     )
 
     return cases

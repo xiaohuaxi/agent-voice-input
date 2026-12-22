@@ -391,6 +391,18 @@ def invoke_silence_alert_callback(
         pass
 
 
+def invoke_max_duration_callback(
+    cb: Callable[..., Any] | None,
+    seq_id: int | None,
+) -> None:
+    if cb is None:
+        return
+    try:
+        cb(seq_id)
+    except Exception:
+        pass
+
+
 def invoke_same_window_verifier(
     verifier: Callable[..., bool] | None,
     cur_fg: ForegroundWindow,
@@ -938,6 +950,7 @@ class JsonlShimMixin:
     _shim_backoff_base: float = 0.5
     _shim_backoff_cap: float = 8.0
     _shim_respawn_delays: tuple[float, ...] = (0.3, 1.0, 2.0, 4.0, 8.0)
+    _hud_has_native_countdown_warn: bool = True
     cfg: Config
     env: dict[str, str]
 
@@ -989,7 +1002,14 @@ class JsonlShimMixin:
                 )
 
     _INTERNAL_SHIM_EVENTS: frozenset[str] = frozenset(
-        {"rec_lost", "rec_recovered", "rec_silent", "rec_audio_active", "audio_devices_changed"}
+        {
+            "rec_lost",
+            "rec_recovered",
+            "rec_silent",
+            "rec_audio_active",
+            "rec_max_duration",
+            "audio_devices_changed",
+        }
     )
 
     def _has_managed_shim(self) -> bool:
@@ -2128,11 +2148,10 @@ class JsonlShimMixin:
                 if st == "recording" and eff_layer == "main":
                     if bg_count > 0:
                         req["bg_count"] = int(bg_count)
-                    if self.cfg.audio.max_duration_sec > 0:
-                        req["max_duration_sec"] = max(1, int(round(self.cfg.audio.max_duration_sec)))
-                        req["warn_remain_sec"] = recording_countdown_warn_sec(
-                            self.cfg.audio.max_duration_sec
-                        )
+                    max_dur = float(self.cfg.audio.max_duration_sec)
+                    if math.isfinite(max_dur) and max_dur > 0:
+                        req["max_duration_sec"] = max(1, int(math.ceil(max_dur)))
+                        req["warn_remain_sec"] = recording_countdown_warn_sec(max_dur)
                 if not eff_text:
                     lang = resolve_ui_language(
                         self.cfg.ui.language,

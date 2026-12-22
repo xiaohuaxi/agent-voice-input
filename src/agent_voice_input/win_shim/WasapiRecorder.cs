@@ -260,6 +260,7 @@ public static partial class VoiceWinShim {
         public volatile float Level = 0f;
         public long LevelTick = 0L;
         public long RecGen = 0L;
+        public long MaxDurationMs = 0L;
         public bool WorkerDone = false;
         public bool Abandoned = false;
         public Thread Worker;
@@ -312,6 +313,19 @@ public static partial class VoiceWinShim {
     private static void EnqueueAudioEvent(string kind, string reason, int gapMs, long recGen) {
         EvtQueue.Enqueue(new ShimEvent { Kind = kind, Reason = reason ?? "", GapMs = gapMs, RecGen = recGen, TsMs = GetTickCount64() });
         if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static long ComputeMaxDurationMs(double maxDurationSec) {
+        if (double.IsNaN(maxDurationSec) || double.IsInfinity(maxDurationSec) || maxDurationSec <= 0.0) return 0L;
+        double ms = Math.Round(maxDurationSec * 1000.0);
+        if (ms < 1.0) return 1L;
+        if (ms > 31536000000.0) return 31536000000L;
+        return (long)ms;
+    }
+
+    public static bool ShouldEmitRecMaxDuration(long recStartTick, long nowTick, long maxDurationMs, bool alreadyFired) {
+        if (alreadyFired || maxDurationMs <= 0L) return false;
+        return ElapsedStopwatchMs(recStartTick, nowTick) >= maxDurationMs;
     }
 
     public static string ClassifyWasapiStartHr(int hr) {
@@ -618,9 +632,10 @@ public static partial class VoiceWinShim {
         if (disposeNow) sess.DisposeResources();
     }
 
-    private static RecSession LaunchWasapiRecSession(bool loopback, long recGen, int silencePeakThreshold = 104) {
+    private static RecSession LaunchWasapiRecSession(bool loopback, long recGen, int silencePeakThreshold = 104, double maxDurationSec = 0.0) {
         RecSession sess = new RecSession {
             RecGen = recGen,
+            MaxDurationMs = ComputeMaxDurationMs(maxDurationSec),
             InitEvt = new ManualResetEvent(false),
             StopEvt = new ManualResetEvent(false),
             Pcm = new MemoryStream(64000)
@@ -669,6 +684,8 @@ public static partial class VoiceWinShim {
                 try { ManualResetEvent ie = sess.InitEvt; if (ie != null) ie.Set(); } catch { }
                 sess.InitDone = true;
                 if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+                long recStartTick = Stopwatch.GetTimestamp();
+                bool maxDurFired = false;
                 int reopenCount = 0;
                 while (sess.Run && !sess.StopEvt.WaitOne(10)) {
                     bool gotFrames;
@@ -682,6 +699,10 @@ public static partial class VoiceWinShim {
                             if (sess.Run) EnqueueAudioEvent("rec_lost", sess.Err, 0, sess.RecGen);
                             break;
                         }
+                    }
+                    if (drainHr >= 0 && ShouldEmitRecMaxDuration(recStartTick, nowTick, sess.MaxDurationMs, maxDurFired) && sess.Run && !StdinClosed && !sess.StopEvt.WaitOne(0)) {
+                        maxDurFired = true;
+                        EnqueueAudioEvent("rec_max_duration", "", 0, sess.RecGen);
                     }
                     bool stalled = (!loopback) && (drainHr >= 0) && (ElapsedStopwatchMs(lastPacketTick, nowTick) > WasapiStallTimeoutMs);
                     if (drainHr < 0 || stalled) {
@@ -834,15 +855,19 @@ public static partial class VoiceWinShim {
     }
 
     public static void BeginStartRecording(bool loopback, long recGen, int seqId, out bool abortedPrev, out int abortedSeqId, out string abortedError) {
-        BeginStartRecording(loopback, recGen, seqId, 104, out abortedPrev, out abortedSeqId, out abortedError);
+        BeginStartRecording(loopback, recGen, seqId, 104, 0.0, out abortedPrev, out abortedSeqId, out abortedError);
     }
 
     public static void BeginStartRecording(bool loopback, long recGen, int seqId, int silencePeakThreshold, out bool abortedPrev, out int abortedSeqId, out string abortedError) {
+        BeginStartRecording(loopback, recGen, seqId, silencePeakThreshold, 0.0, out abortedPrev, out abortedSeqId, out abortedError);
+    }
+
+    public static void BeginStartRecording(bool loopback, long recGen, int seqId, int silencePeakThreshold, double maxDurationSec, out bool abortedPrev, out int abortedSeqId, out string abortedError) {
         abortedPrev = AbortPendingStartIfMatching(0L, out abortedSeqId, out abortedError);
         int dummyBytes; string dummyErr;
         StopRecording(0L, out dummyBytes, out dummyErr, false);
         ReleaseStoppedRecording(0L);
-        RecSession sess = LaunchWasapiRecSession(loopback, recGen, silencePeakThreshold);
+        RecSession sess = LaunchWasapiRecSession(loopback, recGen, silencePeakThreshold, maxDurationSec);
         PendingRecStart pending = new PendingRecStart {
             Session = sess,
             SeqId = seqId,

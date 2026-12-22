@@ -97,6 +97,10 @@ _STATIC_HUD_COPY: dict[str, tuple[str, str]] = {
         '✕ Wayland hotkey cannot check app scope; set scope="all" or use tmux hotkey',
     ),
     "capture_failed": ("✕ 录音失败，请重试", "✕ Recording failed, please retry"),
+    "max_duration_warn": (
+        "! 即将达最长时长，15s 后自动停止",
+        "! Max duration soon — stopping in 15s",
+    ),
     "max_duration": (
         "! 已达最长时长，已自动停止录音",
         "! Max duration reached — recording stopped",
@@ -185,6 +189,7 @@ CENTER_HUD_STATES: frozenset[str] = frozenset(
         "capture_failed",
         "mic_disconnected",
         "initial_silence",
+        "max_duration_warn",
         "max_duration",
     }
 )
@@ -204,6 +209,7 @@ HUD_STATE_DURATIONS_MS: dict[str, int] = {
     "config_drift": 4500,
     "wayland_scope_unsupported": 4500,
     "capture_failed": 4000,
+    "max_duration_warn": 15000,
     "max_duration": 5000,
     "audio_recovered": 2400,
     "partial_asr": 5000,
@@ -546,13 +552,23 @@ def format_recording_duration(elapsed_sec: int | float) -> str:
     return f"{m}m {s:02d}s"
 
 
+CENTER_COUNTDOWN_WARN_SEC: int = 15
+
+
 def recording_countdown_warn_sec(max_duration_sec: float) -> int:
-    """Return countdown warning threshold in seconds before ``max_duration_sec`` (`0` when disabled)."""
+    """Return bottom-pill dynamic countdown threshold in seconds before ``max_duration_sec`` (`0` when disabled)."""
     if not math.isfinite(max_duration_sec) or max_duration_sec <= 0:
         return 0
     if max_duration_sec >= 45:
         return 15
     return max(1, min(10, int(max_duration_sec // 3) or 1))
+
+
+def center_countdown_warn_sec(max_duration_sec: float) -> int:
+    """Return fixed centered countdown alert threshold (`15` when ``max_duration_sec > 15``, else `0`)."""
+    if not math.isfinite(max_duration_sec) or max_duration_sec <= float(CENTER_COUNTDOWN_WARN_SEC):
+        return 0
+    return CENTER_COUNTDOWN_WARN_SEC
 
 
 def format_countdown_hint(remain_sec: int, lang: str = "en") -> str:
@@ -561,6 +577,14 @@ def format_countdown_hint(remain_sec: int, lang: str = "en") -> str:
     if (lang or "en").strip().lower() == "zh":
         return f"({r}s 后自动完成)"
     return f"(auto-finish in {r}s)"
+
+
+def format_max_duration_warn_hud_text(remain_sec: int, lang: str = "en") -> str:
+    """Format bilingual centered countdown warning copy near maximum recording duration."""
+    r = max(1, int(remain_sec))
+    if (lang or "en").strip().lower() == "zh":
+        return f"! 即将达最长时长，{r}s 后自动停止"
+    return f"! Max duration soon — stopping in {r}s"
 
 
 def format_hold_cancel_hint(lang: str = "en") -> str:
@@ -789,6 +813,7 @@ def plan_main_hud_transition(
 
 __all__ = [
     "CANCELLABLE_HUD_STATES",
+    "CENTER_COUNTDOWN_WARN_SEC",
     "CENTER_HUD_STATES",
     "DEFAULT_ERROR_HUD_DURATION_MS",
     "HOLD_CANCEL_HINT_COPY",
@@ -805,6 +830,7 @@ __all__ = [
     "TOO_SHORT_HUD_COPY",
     "VALID_UI_LANGUAGES",
     "VALID_UI_POSITIONS",
+    "center_countdown_warn_sec",
     "default_hud_duration_ms",
     "derive_main_hud",
     "format_asr_error_hud_text",
@@ -817,6 +843,7 @@ __all__ = [
     "format_hotkey_label",
     "format_hud_text",
     "format_initial_silence_hud_text",
+    "format_max_duration_warn_hud_text",
     "format_missing_asr_key_hud_text",
     "format_recording_duration",
     "format_refiner_fallback_hud_text",

@@ -1602,7 +1602,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 self.assertIsNone(daemon._max_dur_timer)
                 self.assertTrue(daemon.last_result.get("ok"))
                 self.assertEqual(plat.deliveries[-1][0], "十分钟自动结束并正常转写")
-                self.assertEqual(plat.huds, ["recording", "recognizing", "max_duration", "done"])
+                # v0.27.15: max_duration toast emits before recognizing so active max_duration_warn transitions in-place without flicker
+                self.assertEqual(plat.huds, ["recording", "max_duration", "recognizing", "done"])
 
                 # 2. Stale expected_seq_id when idle (same seq_id!) MUST NOT toggle a new recording
                 stale_idle = daemon.handle_trigger("toggle", expected_seq_id=seq_auto)

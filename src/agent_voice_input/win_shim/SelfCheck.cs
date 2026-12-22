@@ -1027,7 +1027,7 @@ public static partial class VoiceWinShim {
 
                 // Centered alert capsules across all 4 DPI scales, negative-coordinate secondary screen, narrow workspace, and truncation
                 string[] centerStates = new string[] {
-                    "max_duration", "initial_silence", "no_mic", "mic_permission", "queue_full",
+                    "max_duration", "max_duration_warn", "initial_silence", "no_mic", "mic_permission", "queue_full",
                     "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected",
                     "mic_unavailable", "mic_no_stream"
                 };
@@ -1250,6 +1250,117 @@ public static partial class VoiceWinShim {
             UpdateHud("recording", "", 0, "bottom", 60, 15, "", null, false, 0);
             if (!_hud.IsShown || _hud.AnchoredWorkArea != mon1 || _hud.AnchoredDpi != 96 || !_toastHud.IsShown || _toastHud.AnchoredWorkArea != mon2)
                 throw new InvalidOperationException("single-slot check: center-iso fresh recording trapped by solo centered toast on mon2");
+            UpdateHud("hide_all", "", 0);
+
+            // 8) Native last-15s centered countdown toast lifecycle (host clock, zero IPC storm)
+            if (FormatMaxDurationWarnText(15, true) != "! \u5373\u5C06\u8FBE\u6700\u957F\u65F6\u957F\uFF0C15s \u540E\u81EA\u52A8\u505C\u6B62")
+                throw new InvalidOperationException("countdown check: zh 15s copy mismatch");
+            if (FormatMaxDurationWarnText(1, false) != "! Max duration soon \u2014 stopping in 1s")
+                throw new InvalidOperationException("countdown check: en 1s copy mismatch");
+            if (FormatMaxDurationWarnText(0, true) != "! \u5373\u5C06\u8FBE\u6700\u957F\u65F6\u957F\uFF0C1s \u540E\u81EA\u52A8\u505C\u6B62")
+                throw new InvalidOperationException("countdown check: clamp 0->1 mismatch");
+
+            UpdateHud("recording", "\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", 0, "bottom", 60, 15, "", null, true, 0);
+            _hud.StepTestRecordingFrame(0.3f, 44L, true);
+            if (_toastHud != null && _toastHud.IsShown)
+                throw new InvalidOperationException("countdown check: fired before warn window");
+
+            _hud.StepTestRecordingFrame(0.3f, 45L, true);
+            if (_toastHud == null || !_toastHud.IsShown || !_toastHud.IsCenteredToast || _toastHud.CurrentStateName != "max_duration_warn" || _toastHud.LastAutoHideMs != 15000 || _toastHud.CurrentText != FormatMaxDurationWarnText(15, true))
+                throw new InvalidOperationException("countdown check: failed to enter 15s centered countdown");
+            int warnUpd15 = _toastHud.ShowUpdateCount;
+            _hud.StepTestRecordingFrame(0.3f, 45L, true);
+            if (_toastHud.ShowUpdateCount != warnUpd15)
+                throw new InvalidOperationException("countdown check: redundant redraw within same integer second");
+
+            // Non-center toast (clearMain=false) is suppressed during active countdown
+            UpdateHud("copied", "", 0, "bottom", 0, 0, "toast", false, null, 0);
+            if (!_toastHud.IsShown || _toastHud.CurrentStateName != "max_duration_warn")
+                throw new InvalidOperationException("countdown check: non-center toast clobbered countdown");
+
+            // Descending to 1s and clamping >=1s at elapsed >= maxDuration
+            _hud.StepTestRecordingFrame(0.3f, 59L, true);
+            int warnUpd1 = _toastHud.ShowUpdateCount;
+            if (_toastHud.CurrentText != FormatMaxDurationWarnText(1, true))
+                throw new InvalidOperationException("countdown check: 1s text mismatch");
+            _hud.StepTestRecordingFrame(0.3f, 60L, true);
+            if (_toastHud.ShowUpdateCount != warnUpd1 || _toastHud.CurrentText != FormatMaxDurationWarnText(1, true))
+                throw new InvalidOperationException("countdown check: failed to clamp >=1s without extra redraw");
+
+            // initial_silence preempts countdown and is never clobbered; hide_toast restores countdown
+            UpdateHud("initial_silence", "", 0, "center", 0, 0, "toast", false, null, 0);
+            if (!_toastHud.IsShown || _toastHud.CurrentStateName != "initial_silence")
+                throw new InvalidOperationException("countdown check: initial_silence failed to preempt countdown");
+            _hud.StepTestRecordingFrame(0.3f, 59L, true);
+            if (!_toastHud.IsShown || _toastHud.CurrentStateName != "initial_silence")
+                throw new InvalidOperationException("countdown check: countdown tick clobbered initial_silence");
+            UpdateHud("hide_toast", "", 0);
+            if (_toastHud.IsShown)
+                throw new InvalidOperationException("countdown check: hide_toast failed to clear initial_silence");
+            _hud.StepTestRecordingFrame(0.3f, 59L, true);
+            if (!_toastHud.IsShown || _toastHud.CurrentStateName != "max_duration_warn" || _toastHud.CurrentText != FormatMaxDurationWarnText(1, true))
+                throw new InvalidOperationException("countdown check: countdown failed to restore after hide_toast");
+
+            // Seamless transition to 5000ms centered max_duration followed by recognizing (clearToast=false)
+            UpdateHud("max_duration", "", 0, "center", 0, 0, "toast", false, null, 0);
+            if (!_toastHud.IsShown || _toastHud.CurrentStateName != "max_duration" || _toastHud.LastAutoHideMs != 5000)
+                throw new InvalidOperationException("countdown check: max_duration failed to replace countdown");
+            UpdateHud("recognizing", "", 0, "bottom", 0, 0, "main", null, false, 0);
+            if (!_hud.IsShown || !_toastHud.IsShown || _toastHud.CurrentStateName != "max_duration")
+                throw new InvalidOperationException("countdown check: recognizing failed to preserve max_duration");
+
+            // Early manual stop immediately dismisses active countdown
+            UpdateHud("hide_all", "", 0);
+            UpdateHud("recording", "\u25CF Listening\u2026 (press Right Ctrl to end)", 0, "bottom", 60, 15, "", null, true, 0);
+            _hud.StepTestRecordingFrame(0.3f, 50L, true);
+            if (!_toastHud.IsShown || _toastHud.CurrentStateName != "max_duration_warn" || _toastHud.CurrentText != FormatMaxDurationWarnText(10, false))
+                throw new InvalidOperationException("countdown check: en 10s countdown failed");
+            UpdateHud("recognizing", "", 0, "bottom", 0, 0, "main", null, false, 0);
+            if (!_hud.IsShown || _toastHud.IsShown)
+                throw new InvalidOperationException("countdown check: early stop failed to dismiss countdown");
+
+            // Cancel (clearMain=true) replaces active countdown cleanly
+            UpdateHud("hide_all", "", 0);
+            UpdateHud("recording", "\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", 0, "bottom", 60, 15, "", null, true, 0);
+            _hud.StepTestRecordingFrame(0.3f, 50L, true);
+            UpdateHud("cancelled", "", 0, "bottom", 0, 0, "toast", true, null, 0);
+            if (_hud.IsShown || !_toastHud.IsShown || _toastHud.CurrentStateName != "cancelled")
+                throw new InvalidOperationException("countdown check: cancel failed to replace countdown");
+
+            // Short caps (maxDuration <= 15) never show centered countdown even with production bottom-pill warnRemainSec
+            UpdateHud("hide_all", "", 0);
+            UpdateHud("recording", "\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", 0, "bottom", 10, 3, "", null, true, 0);
+            _hud.StepTestRecordingFrame(0.3f, 5L, true);
+            _hud.StepTestRecordingFrame(0.3f, 8L, true);
+            if (_toastHud.IsShown)
+                throw new InvalidOperationException("countdown check: short cap 10s (warnRemain=3) showed countdown");
+
+            UpdateHud("hide_all", "", 0);
+            UpdateHud("recording", "\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", 0, "bottom", 15, 5, "", null, true, 0);
+            _hud.StepTestRecordingFrame(0.3f, 10L, true);
+            _hud.StepTestRecordingFrame(0.3f, 12L, true);
+            if (_toastHud.IsShown)
+                throw new InvalidOperationException("countdown check: boundary cap 15s (warnRemain=5) showed countdown");
+
+            // Medium cap (20s, production bottom-pill warnRemain=6) uses fixed 15s centered threshold
+            UpdateHud("hide_all", "", 0);
+            UpdateHud("recording", "\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", 0, "bottom", 20, 6, "", null, true, 0);
+            _hud.StepTestRecordingFrame(0.3f, 4L, true);
+            if (_toastHud.IsShown)
+                throw new InvalidOperationException("countdown check: medium cap 20s fired at remain=16s");
+            _hud.StepTestRecordingFrame(0.3f, 5L, true);
+            if (!_toastHud.IsShown || _toastHud.CurrentStateName != "max_duration_warn" || _toastHud.CurrentText != FormatMaxDurationWarnText(15, true))
+                throw new InvalidOperationException("countdown check: medium cap 20s failed to enter fixed 15s centered countdown");
+
+            // Medium cap (44.9s -> ceil 45s, production bottom-pill warnRemain=10) uses fixed 15s centered threshold
+            UpdateHud("hide_all", "", 0);
+            UpdateHud("recording", "\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", 0, "bottom", 45, 10, "", null, true, 0);
+            _hud.StepTestRecordingFrame(0.3f, 29L, true);
+            if (_toastHud.IsShown)
+                throw new InvalidOperationException("countdown check: medium cap 45s fired at remain=16s");
+            _hud.StepTestRecordingFrame(0.3f, 30L, true);
+            if (!_toastHud.IsShown || _toastHud.CurrentStateName != "max_duration_warn" || _toastHud.CurrentText != FormatMaxDurationWarnText(15, true))
+                throw new InvalidOperationException("countdown check: medium cap 45s failed to enter fixed 15s centered countdown");
             UpdateHud("hide_all", "", 0);
         } finally {
             _headlessHudMode = false;
@@ -1723,6 +1834,20 @@ public static partial class VoiceWinShim {
         byte[] wav = BuildPcm16MonoWav(loud, 640, 16000);
         if (wav == null || wav.Length != 44 + 640 || Encoding.ASCII.GetString(wav, 0, 4) != "RIFF" || Encoding.ASCII.GetString(wav, 8, 4) != "WAVE")
             throw new InvalidOperationException("BuildPcm16MonoWav header mismatch");
+
+        if (ComputeMaxDurationMs(0.0) != 0L || ComputeMaxDurationMs(-5.0) != 0L || ComputeMaxDurationMs(double.NaN) != 0L || ComputeMaxDurationMs(double.PositiveInfinity) != 0L)
+            throw new InvalidOperationException("ComputeMaxDurationMs disabled/invalid mismatch");
+        if (ComputeMaxDurationMs(600.0) != 600000L || ComputeMaxDurationMs(0.05) != 50L)
+            throw new InvalidOperationException("ComputeMaxDurationMs valid mismatch");
+        long swFreq = System.Diagnostics.Stopwatch.Frequency;
+        if (ShouldEmitRecMaxDuration(1000L, 1000L + swFreq * 60L, 0L, false))
+            throw new InvalidOperationException("ShouldEmitRecMaxDuration must stay false when disabled");
+        if (ShouldEmitRecMaxDuration(1000L, 1000L + swFreq * 59L, 60000L, false))
+            throw new InvalidOperationException("ShouldEmitRecMaxDuration fired early at 59s");
+        if (!ShouldEmitRecMaxDuration(1000L, 1000L + swFreq * 60L, 60000L, false))
+            throw new InvalidOperationException("ShouldEmitRecMaxDuration did not fire at 60s");
+        if (ShouldEmitRecMaxDuration(1000L, 1000L + swFreq * 61L, 60000L, true))
+            throw new InvalidOperationException("ShouldEmitRecMaxDuration fired twice");
 
         RunClipStateSelfCheck();
         RunStoppedRecSlotSelfCheck();

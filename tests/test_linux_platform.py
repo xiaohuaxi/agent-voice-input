@@ -7432,7 +7432,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 self.assertTrue(clear_calls, f"expected @a(ai) [] clear call: {store_emp.calls}")
 
     def test_scenario5_linux_center_hud_urgency_close_and_standalone_alert_protection(self) -> None:
-        """Scenario 5: Linux maps all 12 CENTER_HUD_STATES to urgency=('byte', 2) (non-center
+        """Scenario 5: Linux maps all 13 CENTER_HUD_STATES to urgency=('byte', 2) (non-center
         stays urgency=1), initial_silence uses expire_ms=0 and CloseNotification on hide_toast,
         and during active center protection (initial_silence / max_duration) all 5
         RETRYABLE_FAILURE_HUD_STATES route to standalone alert with clear_toast=False without
@@ -7472,7 +7472,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
         finally:
             plat_cmd.close()
 
-        # 2. Verify all 12 CENTER_HUD_STATES emit urgency=2, non-center emits urgency=1,
+        # 2. Verify all 13 CENTER_HUD_STATES emit urgency=2, non-center emits urgency=1,
         #    and initial_silence uses expire_ms=0 + exact CloseNotification on hide_toast.
         notify_log: list[dict[str, Any]] = []
         close_log: list[int] = []
@@ -7529,6 +7529,13 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         plat.hud("hide_toast")
                         self.assertTrue(close_ev.wait(timeout=3.0))
                         self.assertEqual(close_log[-1], silence_nid)
+                    elif st == "max_duration_warn":
+                        self.assertEqual(notify_log[-1]["expire_ms"], 15000)
+                        warn_nid = notify_log[-1]["nid"]
+                        close_ev.clear()
+                        plat.hud("hide_toast")
+                        self.assertTrue(close_ev.wait(timeout=3.0))
+                        self.assertEqual(close_log[-1], warn_nid)
 
                 for normal_st in ("recording", "done", "copied", "empty", "audio_recovered", "error"):
                     notify_ev.clear()
@@ -7691,6 +7698,117 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     )
                 finally:
                     daemon.close()
+
+    def test_max_duration_warn_replace_failure_and_backoff_do_not_linger_forever(self) -> None:
+        """P2-3 regression: Linux max_duration_warn uses finite expire_ms (15000ms), and if the final
+        max_duration replacement Notify fails or is skipped during D-Bus backoff, a bounded post-backoff
+        auto-close timer closes the stale countdown notification instead of leaving it pinned forever."""
+        notify_calls: list[dict[str, Any]] = []
+        close_calls: list[int] = []
+        notify_ev = threading.Event()
+        close_ev = threading.Event()
+        fail_next_notify = [False]
+        next_nid = [77]
+
+        def _fake_notify(
+            *,
+            replaces_id: int,
+            summary: str,
+            expire_ms: int,
+            transient: bool = True,
+            urgency: int = 1,
+        ) -> tuple[bool, int | None]:
+            notify_calls.append(
+                {
+                    "replaces_id": replaces_id,
+                    "summary": summary,
+                    "expire_ms": expire_ms,
+                    "transient": transient,
+                    "urgency": urgency,
+                }
+            )
+            notify_ev.set()
+            if fail_next_notify[0]:
+                fail_next_notify[0] = False
+                return False, None
+            nid = next_nid[0]
+            next_nid[0] += 1
+            return True, nid
+
+        def _fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            close_calls.append(notify_id)
+            close_ev.set()
+            return True
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        with (
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=_fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=_fake_close),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+            mock.patch("agent_voice_input.platform_linux.HUD_BACKOFF_INITIAL_SEC", 0.05),
+        ):
+            try:
+                # 1) Emit max_duration_warn -> nid=77 with finite 15000ms expire_ms and active auto-close timer
+                notify_ev.clear()
+                plat.hud("max_duration_warn", duration_ms=15000, layer="toast", clear_main=False)
+                self.assertTrue(notify_ev.wait(timeout=3.0))
+                self.assertEqual(notify_calls[-1]["expire_ms"], 15000)
+                self.assertEqual(notify_calls[-1]["urgency"], 2)
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 77 and "toast" in plat._hud_timers:
+                            break
+                    time.sleep(0.005)
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 77)
+                    self.assertIn("toast", plat._hud_timers)
+
+                # 2) Final max_duration replacement Notify FAILS -> enters backoff AND schedules bounded
+                #    post-backoff close of stale nid=77 so it never lingers forever!
+                fail_next_notify[0] = True
+                notify_ev.clear()
+                close_ev.clear()
+                plat.hud("max_duration", clear_main=False)
+                self.assertTrue(notify_ev.wait(timeout=3.0))
+                self.assertEqual(notify_calls[-1]["replaces_id"], 77)
+                self.assertTrue(
+                    close_ev.wait(timeout=3.0),
+                    "stale max_duration_warn nid=77 was never closed after failed replacement Notify",
+                )
+                self.assertIn(77, close_calls)
+                dl2 = time.monotonic() + 2.0
+                while time.monotonic() < dl2:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 0:
+                            break
+                    time.sleep(0.005)
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 0)
+
+                # 3) Replacement arriving while ALREADY in backoff also schedules post-backoff cleanup of stale nid=78
+                notify_ev.clear()
+                plat.hud("max_duration_warn", duration_ms=15000, layer="toast", clear_main=False)
+                self.assertTrue(notify_ev.wait(timeout=3.0))
+                dl3 = time.monotonic() + 2.0
+                while time.monotonic() < dl3:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 78:
+                            break
+                    time.sleep(0.005)
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 78)
+                plat._record_hud_failure()
+                close_ev.clear()
+                plat.hud("max_duration", clear_main=False)
+                self.assertTrue(
+                    close_ev.wait(timeout=3.0),
+                    "stale max_duration_warn nid=78 was never closed after backoff-skipped replacement",
+                )
+                self.assertIn(78, close_calls)
+            finally:
+                plat.close()
 
 
 if __name__ == "__main__":

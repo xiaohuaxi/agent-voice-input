@@ -145,6 +145,7 @@ from .hud import (
     MainHudState,
     RETRYABLE_FAILURE_HUD_STATES,
     _classify_upstream_error,
+    center_countdown_warn_sec,
     default_hud_duration_ms,
     derive_main_hud,
     format_asr_error_hud_text,
@@ -153,6 +154,7 @@ from .hud import (
     format_deferred_pasted_hud_text,
     format_hud_text,
     format_initial_silence_hud_text,
+    format_max_duration_warn_hud_text,
     format_missing_asr_key_hud_text,
     format_refiner_fallback_hud_text,
     format_starting_mic_hud_text,
@@ -673,6 +675,7 @@ class VoiceInputDaemon:
         self._clipboard_busy_until: float = -1e9
         self._last_main_hud: MainHudState = MainHudState()
         self._initial_silence_toast_seq: int | None = None
+        self._max_dur_warn_toast_seq: int | None = None
         self._active_center_toast_until: float = 0.0
         self._origin_win, self.last_result, self._srv_sock = ForegroundWindow(), {}, None
         self._ctrl_server: ControlServer | None = None
@@ -692,6 +695,7 @@ class VoiceInputDaemon:
         self._auto_stop_seq, self._auto_stop_ts, self._auto_stop_absorbed = -1, -1e9, False
         self._auto_stop_start_ts: float = -1e9
         self._max_dur_timer: threading.Timer | None = None
+        self._max_dur_warn_timer: threading.Timer | None = None
         self._archive_threads: set[threading.Thread] = set()
         self._deliver_lock = threading.Lock()
         plat_cls = type(self.platform).__name__
@@ -733,6 +737,8 @@ class VoiceInputDaemon:
             rec_setter(self._on_recorder_recovered)
         if (sil_setter := getattr(self.platform, "set_silence_alert_callback", None)) is not None:
             sil_setter(self._on_initial_silence_state)
+        if (max_dur_setter := getattr(self.platform, "set_max_duration_callback", None)) is not None:
+            max_dur_setter(self._on_max_duration_timeout_async)
         try:
             prune_stale_session_registry(self.runtime_dir, proc_root=self.tracker.proc_root)
         except Exception:
@@ -1784,8 +1790,11 @@ class VoiceInputDaemon:
     def _cancel_max_duration_timer(self) -> None:
         with self._lock:
             t, self._max_dur_timer = self._max_dur_timer, None
+            wt, self._max_dur_warn_timer = self._max_dur_warn_timer, None
         if t is not None:
             t.cancel()
+        if wt is not None:
+            wt.cancel()
 
     def _arm_max_duration_timer(self, seq_id: int) -> None:
         max_sec = float(self.cfg.audio.max_duration_sec)
@@ -1793,23 +1802,74 @@ class VoiceInputDaemon:
             return
         t = threading.Timer(max_sec, self._on_max_duration_timeout_async, args=(seq_id,))
         t.daemon = True
+        wt: threading.Timer | None = None
+        if not getattr(self.platform, "_hud_has_native_countdown_warn", False):
+            warn_sec = center_countdown_warn_sec(max_sec)
+            if warn_sec > 0:
+                wt = threading.Timer(
+                    max_sec - float(warn_sec),
+                    self._on_max_duration_warn_timeout,
+                    args=(seq_id, warn_sec),
+                )
+                wt.daemon = True
         start_it = False
         with self._lock:
             old, self._max_dur_timer = self._max_dur_timer, None
+            old_w, self._max_dur_warn_timer = self._max_dur_warn_timer, None
             if not self._stop_evt.is_set() and self._recording_active and self._recording_seq_id == seq_id:
                 self._max_dur_timer = t
+                self._max_dur_warn_timer = wt
                 start_it = True
         if old is not None:
             old.cancel()
+        if old_w is not None:
+            old_w.cancel()
         if start_it:
             t.start()
+            if wt is not None:
+                wt.start()
 
-    def _on_max_duration_timeout_async(self, seq_id: int) -> None:
+    def _on_max_duration_warn_timeout(self, seq_id: int, remain_sec: int) -> None:
         if self._stop_evt.is_set():
             return
+        with self._hud_lock:
+            with self._lock:
+                if (
+                    self._stop_evt.is_set()
+                    or not self._recording_active
+                    or self._recording_seq_id != seq_id
+                    or self._cur_silent_hud
+                    or self._capture_phase != "live"
+                ):
+                    return
+                self._max_dur_warn_timer = None
+            if self._initial_silence_toast_seq is not None:
+                return
+            lang = _resolve_effective_ui_language(
+                self.cfg, env=self.env, platform=self.platform
+            )
+            msg = format_max_duration_warn_hud_text(remain_sec, lang=lang)
+            warn_dur_ms = max(1000, int(remain_sec) * 1000)
+            self._emit_hud_calls_unlocked(
+                [("max_duration_warn", msg, warn_dur_ms, "toast", False, None, 0)]
+            )
+            if not self._stop_evt.is_set() and getattr(self.platform, "hud", None) is not None:
+                self._max_dur_warn_toast_seq = seq_id
+
+    def _on_max_duration_timeout_async(self, seq_id: int | None) -> None:
+        if seq_id is None or self._stop_evt.is_set():
+            return
+        old_t: threading.Timer | None = None
+        old_w: threading.Timer | None = None
         with self._lock:
             if self._stop_evt.is_set() or not self._recording_active or self._recording_seq_id != seq_id:
                 return
+            old_t, self._max_dur_timer = self._max_dur_timer, None
+            old_w, self._max_dur_warn_timer = self._max_dur_warn_timer, None
+        if old_t is not None:
+            old_t.cancel()
+        if old_w is not None:
+            old_w.cancel()
         self._enqueue_trigger_cmd(
             "toggle",
             expected_seq_id=seq_id,
@@ -1964,6 +2024,7 @@ class VoiceInputDaemon:
             self._active_center_toast_until = 0.0
         return (
             self._initial_silence_toast_seq is not None
+            or self._max_dur_warn_toast_seq is not None
             or self._active_center_toast_until > now
         )
 
@@ -1990,6 +2051,7 @@ class VoiceInputDaemon:
             if eff_layer == "control":
                 if st_low in ("hide_toast", "hide_all") or clr_t_n is True:
                     self._initial_silence_toast_seq = None
+                    self._max_dur_warn_toast_seq = None
                     self._active_center_toast_until = 0.0
                 elif center_protected and clr_t_n is None:
                     clr_t_n = False
@@ -2007,6 +2069,7 @@ class VoiceInputDaemon:
             if eff_layer == "main":
                 if st_low == "recording" and clr_t_n is not False:
                     self._initial_silence_toast_seq = None
+                    self._max_dur_warn_toast_seq = None
                     self._active_center_toast_until = 0.0
                 elif center_protected:
                     clr_t_n = False
@@ -2028,10 +2091,14 @@ class VoiceInputDaemon:
                         self._invoke_platform_hud_unlocked("hide", clear_toast=False)
                     continue
                 if st_low == "initial_silence":
+                    self._max_dur_warn_toast_seq = None
+                    self._active_center_toast_until = 0.0
+                elif st_low == "max_duration_warn":
                     self._active_center_toast_until = 0.0
                 else:
                     eff_dur_ms = dur_n if dur_n > 0 else default_hud_duration_ms(st_low)
                     self._initial_silence_toast_seq = None
+                    self._max_dur_warn_toast_seq = None
                     self._active_center_toast_until = (
                         now + eff_dur_ms / 1000.0 if eff_dur_ms > 0 else 0.0
                     )
@@ -2182,6 +2249,7 @@ class VoiceInputDaemon:
         *,
         allow_during_shutdown: bool = False,
         clear_timed: bool = False,
+        keep_max_dur_warn: bool = False,
     ) -> None:
         with self._hud_lock:
             now = self.clock_fn()
@@ -2196,7 +2264,14 @@ class VoiceInputDaemon:
             )
             if matched_silence:
                 self._initial_silence_toast_seq = None
-            if not matched_silence and not had_timed:
+            matched_warn = (
+                not keep_max_dur_warn
+                and self._max_dur_warn_toast_seq is not None
+                and (seq_id is None or self._max_dur_warn_toast_seq == seq_id)
+            )
+            if matched_warn:
+                self._max_dur_warn_toast_seq = None
+            if not matched_silence and not matched_warn and not had_timed:
                 return
             if allow_during_shutdown:
                 self._invoke_platform_hud_unlocked("hide_toast")
@@ -2290,6 +2365,10 @@ class VoiceInputDaemon:
         self._cancel_max_duration_timer()
         self._cancel_startup_hud_timer()
         self._dismiss_initial_silence_toast(cur_seq)
+        # Exit the recording main HUD slot before potentially blocking stop_recording(drain=False)
+        # so native host-clock countdown toasts (macOS/Windows) dismiss immediately.
+        if not self._stop_evt.is_set() and not eff_silent:
+            self._sync_hud()
         stop_perm_exc: MicrophoneUnavailableError | None = None
         try:
             raw_wav, src_used = self.platform.stop_recording(drain=False)
@@ -3392,7 +3471,8 @@ class VoiceInputDaemon:
         if origin_tok is not None:
             origin_tok.cancel("cancelled")
         self._cancel_remote_prefetch(seq_id=eff_seq)
-        self.platform.cancel_recording()
+        # Exit the recording main HUD slot before potentially blocking cancel_recording()
+        # so native host-clock countdown toasts (macOS/Windows) dismiss immediately.
         if not eff_silent:
             resume_state = self._sync_hud(
                 clear_toast_on_main_enter=True,
@@ -3402,6 +3482,9 @@ class VoiceInputDaemon:
             self.platform.beep("error")
         elif not started_silent:
             resume_state = self._sync_hud(skip_if_capture_busy=True)
+        self.platform.cancel_recording()
+        with self._lock:
+            resume_state = self._recompute_state_locked()
         return resume_state
 
     def _finish_rejected_trigger_on_lane(
@@ -3692,6 +3775,7 @@ class VoiceInputDaemon:
                 eff_silent=eff_silent,
                 eff_loopback=eff_loopback,
             )
+            self._arm_max_duration_timer(cur_seq)
             if origin_probe is None:
                 origin_probe = _start_origin_probe()
             if origin_probe.is_ready and (win_ready := origin_probe.peek()) is not None:
@@ -3722,7 +3806,6 @@ class VoiceInputDaemon:
                             pass
                 finally:
                     self._release_pinned_refiner(prep_ref)
-            self._arm_max_duration_timer(cur_seq)
             return {"ok": True, "state": "recording", "seq_id": cur_seq}
         except OperationCancelled:
             return self._finish_aborted_startup(
@@ -3788,16 +3871,17 @@ class VoiceInputDaemon:
     ) -> dict[str, Any]:
         self._cancel_max_duration_timer()
         self._cancel_startup_hud_timer()
-        self._dismiss_initial_silence_toast(cur_seq)
-        stop_rec_lost = False
-        if not self._stop_evt.is_set() and (not eff_silent or not started_silent):
-            self._sync_hud()
-        if (
+        is_max_dur_stop = (
             stop_reason == "max_duration"
             and not eff_silent
             and not self._stop_evt.is_set()
-        ):
+        )
+        self._dismiss_initial_silence_toast(cur_seq, keep_max_dur_warn=is_max_dur_stop)
+        stop_rec_lost = False
+        if is_max_dur_stop:
             self._hud("max_duration", clear_main=False)
+        if not self._stop_evt.is_set() and (not eff_silent or not started_silent):
+            self._sync_hud()
 
         def _mark_auto_stop_done() -> None:
             if expected_seq_id is None:

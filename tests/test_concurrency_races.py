@@ -1686,7 +1686,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
         cls.speech_wav = _build_voiced_wav(0.36)
 
     def test_normal_stop_calls_stop_recording_before_hud_and_slow_hud_does_not_block_locks(self) -> None:
-        """1) Normal ptt_stop/cancel stops capture BEFORE HUD; non-blocking bridge HUD never stalls _trigger_lock."""
+        """1) Normal ptt_stop/cancel exits recording main HUD BEFORE blocking capture cleanup; non-blocking bridge HUD never stalls _trigger_lock."""
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
             empty_proc = Path(td) / "empty_proc"
@@ -1812,30 +1812,35 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     f"hud:recognizing must precede stop_recording on normal stop, got {call_order}",
                 )
 
-                # 1b. Subsequent ptt_start + handle_cancel + ptt_cancel stay responsive and cancel_recording precedes HUD.
+                # 1b. Subsequent ptt_start + handle_cancel + ptt_cancel stay responsive on a full HUD pipe,
+                #     and exit the recording main HUD slot BEFORE cancel_recording() so native countdown toasts dismiss immediately.
                 t_next0 = time.monotonic()
                 self.assertTrue(daemon.handle_trigger("ptt_start", win)["ok"])
                 self.assertLess(time.monotonic() - t_next0, 1.5)
                 call_order.clear()
+                t_cancel0 = time.monotonic()
                 self.assertTrue(daemon.handle_cancel()["ok"])
+                self.assertLess(time.monotonic() - t_cancel0, 1.5)
                 self.assertIn("cancel_recording", call_order)
                 self.assertIn("hud:cancelled", call_order)
                 self.assertLess(
-                    call_order.index("cancel_recording"),
                     call_order.index("hud:cancelled"),
-                    f"cancel_recording must precede HUD in handle_cancel, got {call_order}",
+                    call_order.index("cancel_recording"),
+                    f"hud:cancelled must precede cancel_recording in handle_cancel, got {call_order}",
                 )
 
                 self.assertTrue(daemon.handle_trigger("ptt_start", win)["ok"])
                 call_order.clear()
+                t_ptt_cancel0 = time.monotonic()
                 self.assertTrue(daemon.handle_trigger("ptt_cancel", win)["ok"])
+                self.assertLess(time.monotonic() - t_ptt_cancel0, 1.5)
                 self.assertIn("cancel_recording", call_order)
                 self.assertTrue(any(c.startswith("hud:") for c in call_order))
                 first_hud_idx = next(i for i, c in enumerate(call_order) if c.startswith("hud:"))
                 self.assertLess(
-                    call_order.index("cancel_recording"),
                     first_hud_idx,
-                    f"cancel_recording must precede HUD in ptt_cancel, got {call_order}",
+                    call_order.index("cancel_recording"),
+                    f"recording main HUD exit must precede cancel_recording in ptt_cancel, got {call_order}",
                 )
             finally:
                 daemon.close()

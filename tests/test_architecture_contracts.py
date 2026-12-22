@@ -1648,10 +1648,11 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
             "capture_failed",
             "mic_disconnected",
             "initial_silence",
+            "max_duration_warn",
             "max_duration",
         }
         self.assertEqual(set(hud_mod.CENTER_HUD_STATES), expected_center)
-        self.assertEqual(len(hud_mod.CENTER_HUD_STATES), 12)
+        self.assertEqual(len(hud_mod.CENTER_HUD_STATES), 13)
         for st in expected_center:
             self.assertTrue(hud_mod.is_center_hud_state(st), st)
             self.assertEqual(hud_mod.hud_layer_for_state(st), "toast", st)
@@ -1682,12 +1683,21 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
         self.assertIn("toastUsesOwnAnchor", self.mac_swift)
         self.assertIn("toastAnchoredVisibleFrame", self.mac_swift)
         self.assertIn("if isCenteredToastPosition(lastToastPosition)", self.mac_swift)
+        self.assertIn("func formatMaxDurationWarnText(", self.mac_swift)
+        self.assertIn('case "max_duration_warn":', self.mac_swift)
+        self.assertIn("syncCenterCountdownToast(", self.mac_swift)
 
-        # Windows C# centered toast anchor isolation & font rebuild contracts
+        # Windows C# centered toast anchor isolation, native countdown & host-clock rec_max_duration contracts
         self.assertIn("IsCenteredToast", self.win_ps1)
         self.assertIn("if (IsCenteredToast) return;", self.win_ps1)
         self.assertIn("&& !_toastHud.IsCenteredToast", self.win_ps1)
         self.assertIn("EnsureFontsFor(", self.win_ps1)
+        self.assertIn("FormatMaxDurationWarnText(", self.win_ps1)
+        self.assertIn('st == "max_duration_warn"', self.win_ps1)
+        self.assertIn("SyncCenterCountdownToast(", self.win_ps1)
+        self.assertIn("rec_max_duration", self.win_ps1)
+        self.assertIn("ShouldEmitRecMaxDuration(", self.win_ps1)
+        self.assertIn("max_duration_sec", self.win_ps1)
 
         # win_shim.ps1 passes cmdObj.position straight through to UpdateHud without whitelist override,
         # and win_shim.ps1 + all win_shim/*.cs are strictly 7-bit ASCII without UTF-8 BOM.

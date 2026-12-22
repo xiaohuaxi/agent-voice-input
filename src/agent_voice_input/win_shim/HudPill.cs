@@ -133,10 +133,37 @@ public sealed class HudPillForm : Form {
         }
     }
 
-    public void StepTestRecordingFrame(float rawLevel, long elapsedSec) {
+    private const int CenterCountdownWarnSec = 15;
+
+    private void SyncWaveCountdownToast(bool headlessNoShow) {
+        if (_isToast) return;
+        if (!_isWaveRecording || !_shown) {
+            VoiceWinShim.DismissCenterCountdownToastIfActive();
+            return;
+        }
+        if (_maxDurationSec > CenterCountdownWarnSec) {
+            long elapsedSec = GetEffectiveElapsedSec();
+            long rem = Math.Max(0L, (long)_maxDurationSec - elapsedSec);
+            if (rem <= (long)CenterCountdownWarnSec) {
+                bool zhHint = (_text.Length > 0) ? HasCjk(_text) : _cjkFont;
+                VoiceWinShim.SyncCenterCountdownToast(true, (int)rem, zhHint, headlessNoShow);
+                return;
+            }
+        }
+        VoiceWinShim.SyncCenterCountdownToast(false, 0, _cjkFont, headlessNoShow);
+    }
+
+    public void StepTestRecordingFrame(float rawLevel, long elapsedSec, bool headlessNoShow = false) {
         _elapsedOverrideSec = elapsedSec;
         StepWaveEnvelope(rawLevel);
-        RenderPill(false);
+        if (headlessNoShow) {
+            int dx, dy; HudLayoutMetrics dm;
+            Rectangle wa = (_anchoredWorkArea.Width > 0 && _anchoredWorkArea.Height > 0) ? _anchoredWorkArea : new Rectangle(0, 0, 1920, 1080);
+            using (Bitmap tmp = BuildPillPArgbBitmap(wa, out dx, out dy, out dm)) { }
+        } else {
+            RenderPill(false);
+        }
+        SyncWaveCountdownToast(headlessNoShow);
     }
 
     private static bool HasCjk(string s) {
@@ -384,6 +411,7 @@ public sealed class HudPillForm : Form {
             if (!_isWaveRecording || IsDisposed) { _animTimer.Stop(); return; }
             StepWaveEnvelope(VoiceWinShim.GetLiveAudioLevel());
             RenderPill(false);
+            SyncWaveCountdownToast(false);
         };
     }
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -395,10 +423,13 @@ public sealed class HudPillForm : Form {
         base.WndProc(ref m);
     }
     public void HideNoActivate() {
+        bool wasMain = !_isToast;
         _hideTimer.Stop(); _animTimer.Stop(); _isWaveRecording = false; _shown = false; _holdPreview = false;
         _stateName = ""; _lastRenderedHint = "";
         _maxDurationSec = 0; _warnRemainSec = 0; _bgCount = 0;
         if (IsHandleCreated) ShowWindow(Handle, 0);
+        if (wasMain) VoiceWinShim.DismissCenterCountdownToastIfActive();
+        else VoiceWinShim.ResetCenterCountdownCache();
     }
     public void SetHoldCancelPreview(bool active, bool headlessNoShow = false) {
         bool target = active && CanShowHoldCancelPreview;
@@ -444,10 +475,13 @@ public sealed class HudPillForm : Form {
                 RenderPill(true);
                 if (!_animTimer.Enabled) _animTimer.Start();
             }
+            SyncWaveCountdownToast(headlessNoShow);
         } else {
+            bool wasWave = _isWaveRecording;
             _animTimer.Stop();
             _isWaveRecording = false;
             _maxDurationSec = 0; _warnRemainSec = 0;
+            if (wasWave && !_isToast) VoiceWinShim.DismissCenterCountdownToastIfActive();
             if (headlessNoShow) {
                 int dx, dy; HudLayoutMetrics dm;
                 using (Bitmap tmp = BuildPillPArgbBitmap(_anchoredWorkArea, out dx, out dy, out dm)) { _shown = true; }
@@ -861,6 +895,51 @@ public static partial class VoiceWinShim {
     private static int _headlessDefaultDpi = 96;
     private static string _hotkeyLabel = "\u53F3 Ctrl";
     private static System.Windows.Forms.Timer _holdPreviewSafetyTimer = null;
+    private static int _lastCountdownWarnRemain = -1;
+
+    internal static void ResetCenterCountdownCache() {
+        _lastCountdownWarnRemain = -1;
+    }
+
+    public static void DismissCenterCountdownToastIfActive() {
+        _lastCountdownWarnRemain = -1;
+        if (_toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown
+            && string.Equals(_toastHud.CurrentStateName, "max_duration_warn", StringComparison.OrdinalIgnoreCase)) {
+            _toastHud.HideNoActivate();
+        }
+    }
+
+    public static void SyncCenterCountdownToast(bool active, int remainSec, bool zh, bool headlessNoShow) {
+        if (!active) {
+            DismissCenterCountdownToastIfActive();
+            return;
+        }
+        bool toastShown = (_toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown);
+        bool isOwnWarn = toastShown && string.Equals(_toastHud.CurrentStateName, "max_duration_warn", StringComparison.OrdinalIgnoreCase);
+        if (toastShown && !isOwnWarn && _toastHud.IsCenteredToast) {
+            return;
+        }
+        int displayRemain = (remainSec < 1) ? 1 : remainSec;
+        if (isOwnWarn && _lastCountdownWarnRemain == displayRemain) {
+            return;
+        }
+        _lastCountdownWarnRemain = displayRemain;
+        string txt = FormatMaxDurationWarnText(displayRemain, zh);
+        string unusedTxt, iconKind; Color bg, ic, mc, hc, bd; int ms; bool waveMode;
+        ResolveHudVisualStyle("max_duration_warn", zh, txt, true, out unusedTxt, out bg, out ic, out mc, out hc, out bd, out ms, out waveMode, out iconKind);
+        if (_toastHud == null || _toastHud.IsDisposed) _toastHud = new HudPillForm(true);
+        Rectangle? wa = null;
+        int dpi = 0;
+        if (isOwnWarn && _toastHud.AnchoredWorkArea.Width > 0) {
+            wa = _toastHud.AnchoredWorkArea;
+            dpi = _toastHud.AnchoredDpi;
+        } else if (headlessNoShow && _headlessDefaultWa.Width > 0 && _headlessDefaultWa.Height > 0) {
+            wa = _headlessDefaultWa;
+            dpi = _headlessDefaultDpi;
+        }
+        IntPtr fg = headlessNoShow ? IntPtr.Zero : GetForegroundWindow();
+        _toastHud.ShowStatus(txt, bg, ic, mc, hc, bd, ms, fg, "center", false, iconKind, 0, 0, wa, dpi, 0, headlessNoShow, "max_duration_warn");
+    }
 
     public static int GetMainSlotHeight(int fallbackPx) {
         if (_hud != null && !_hud.IsDisposed && _hud.IsShown && _hud.Visible) {
@@ -978,6 +1057,14 @@ public static partial class VoiceWinShim {
         return zh ? ("(" + tpl + "s \u540E\u81EA\u52A8\u5B8C\u6210)") : ("(auto-finish in " + tpl + "s)");
     }
 
+    public static string FormatMaxDurationWarnText(int remainSec, bool zh) {
+        int r = (remainSec < 1) ? 1 : remainSec;
+        string rs = r.ToString(CultureInfo.InvariantCulture);
+        return zh
+            ? ("! \u5373\u5C06\u8FBE\u6700\u957F\u65F6\u957F\uFF0C" + rs + "s \u540E\u81EA\u52A8\u505C\u6B62")
+            : ("! Max duration soon \u2014 stopping in " + rs + "s");
+    }
+
     public static bool IsCancellableMainHudState(string st) {
         string s = (st ?? "").Trim().ToLowerInvariant();
         return s == "recording" || s == "recognizing" || s == "processing" || s == "refining";
@@ -1056,6 +1143,9 @@ public static partial class VoiceWinShim {
         } else if (st == "mic_no_stream") {
             txt = zh ? "! \u9EA6\u514B\u98CE\u65E0\u97F3\u9891\u6D41\uFF0C\u8BF7\u68C0\u67E5\u8033\u673A/\u8BBE\u5907" : "! No mic audio stream, check headset";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 4500; iconKind = "warning";
+        } else if (st == "max_duration_warn") {
+            txt = FormatMaxDurationWarnText(15, zh);
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 15000; iconKind = "warning";
         } else if (st == "max_duration") {
             txt = zh ? "! \u5DF2\u8FBE\u6700\u957F\u65F6\u957F\uFF0C\u5DF2\u81EA\u52A8\u505C\u6B62\u5F55\u97F3" : "! Max duration reached \u2014 recording stopped";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 5000; iconKind = "warning";
@@ -1226,6 +1316,19 @@ public static partial class VoiceWinShim {
                 Rectangle? anchorWa = null;
                 int anchorDpi = 0;
                 bool isCenteredToast = string.Equals((position ?? "").Trim(), "center", StringComparison.OrdinalIgnoreCase);
+                bool activeWaveCountdown = (
+                    !isCenteredToast
+                    && clearMain != true
+                    && _hud != null && !_hud.IsDisposed && _hud.IsShown && _hud.IsWaveRecording
+                    && _toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown
+                    && string.Equals(_toastHud.CurrentStateName, "max_duration_warn", StringComparison.OrdinalIgnoreCase)
+                );
+                if (activeWaveCountdown) {
+                    return;
+                }
+                if (!string.Equals(st, "max_duration_warn", StringComparison.OrdinalIgnoreCase)) {
+                    _lastCountdownWarnRemain = -1;
+                }
                 bool refreshAnchor = isCenteredToast || ((clearMain == true) && IsTerminalFailureToastState(st));
                 if (!refreshAnchor && _hud != null && !_hud.IsDisposed && _hud.IsShown && _hud.AnchoredWorkArea.Width > 0) {
                     anchorWa = _hud.AnchoredWorkArea;

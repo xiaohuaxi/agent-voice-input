@@ -47,6 +47,7 @@ from .platform_common import (
     effective_paste_hold_timeout_sec,
     foreground_identity_matches,
     idle_paste_hold_timeout_sec,
+    invoke_max_duration_callback,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
     invoke_same_window_verifier,
@@ -438,9 +439,11 @@ class WinShimPlatformBase(JsonlShimMixin):
         self._pending_winmm_lost_reason = ""
         self._pending_winmm_recovered_gaps: list[int] = []
         self._pending_winmm_silence_state = ""
+        self._pending_winmm_max_duration = False
         self._recorder_lost_cb: Callable[..., Any] | None = None
         self._recorder_recovered_cb: Callable[..., Any] | None = None
         self._silence_alert_cb: Callable[..., Any] | None = None
+        self._max_duration_cb: Callable[..., Any] | None = None
         self._paste_hold_timeout_sec: float | None = None
         self._rec_stop_timeout_sec: float = 15.0
         self._init_shim_bridge()
@@ -599,6 +602,9 @@ class WinShimPlatformBase(JsonlShimMixin):
     def set_silence_alert_callback(self, cb: Callable[..., Any] | None) -> None:
         self._silence_alert_cb = cb
 
+    def set_max_duration_callback(self, cb: Callable[..., Any] | None) -> None:
+        self._max_duration_cb = cb
+
     @staticmethod
     def _parse_event_rec_gen(msg: Mapping[str, Any]) -> int:
         raw = msg.get("rec_gen")
@@ -685,6 +691,22 @@ class WinShimPlatformBase(JsonlShimMixin):
                     self._pending_winmm_silence_state = ""
             if should_fire_act:
                 invoke_silence_alert_callback(self._silence_alert_cb, act_seq, "active")
+        elif ev == "rec_max_duration":
+            ev_gen = self._parse_event_rec_gen(msg)
+            if ev_gen <= 0:
+                return
+            should_fire_max = False
+            max_seq: int | None = None
+            with self._winmm_state_lock:
+                if ev_gen != self._winmm_gen:
+                    return
+                if self._rec_mode == "winmm":
+                    should_fire_max = True
+                    max_seq = self._active_seq_id
+                elif self._winmm_starting:
+                    self._pending_winmm_max_duration = True
+            if should_fire_max:
+                invoke_max_duration_callback(self._max_duration_cb, max_seq)
 
     # ------------------------------------------------------------------
     # Bridge launch, foreground queries, and beep
@@ -866,6 +888,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                 self._pending_winmm_lost_reason = ""
                 self._pending_winmm_recovered_gaps.clear()
                 self._pending_winmm_silence_state = ""
+                self._pending_winmm_max_duration = False
             floor_db = float(self.cfg.audio.floor_dbfs)
             req: dict[str, Any] = {
                 "cmd": "rec_start",
@@ -873,6 +896,9 @@ class WinShimPlatformBase(JsonlShimMixin):
                 "floor_dbfs": floor_db,
                 "silence_peak_threshold": silence_peak_threshold(floor_db),
             }
+            max_dur = float(self.cfg.audio.max_duration_sec)
+            if max_dur > 0.0:
+                req["max_duration_sec"] = max_dur
             if eff_loopback:
                 req["loopback"] = True
 
@@ -927,6 +953,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                         self._pending_winmm_lost_reason = ""
                         self._pending_winmm_recovered_gaps.clear()
                         self._pending_winmm_silence_state = ""
+                        self._pending_winmm_max_duration = False
                 if should_discard_cancel and discard_writer is not None:
                     self._enqueue_wasapi_discard(my_gen, discard_writer)
                 raise
@@ -954,6 +981,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                         self._pending_winmm_lost_reason = ""
                         self._pending_winmm_recovered_gaps.clear()
                         self._pending_winmm_silence_state = ""
+                        self._pending_winmm_max_duration = False
                         if (
                             not cancelled_err
                             and not self._closed
@@ -982,6 +1010,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                 early_lost = ""
                 early_gaps: list[int] = []
                 early_silence = ""
+                early_max_dur = False
                 stale_ok = False
                 cancelled_ok = False
                 with self._winmm_state_lock:
@@ -996,6 +1025,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                             self._pending_winmm_lost_reason = ""
                             self._pending_winmm_recovered_gaps.clear()
                             self._pending_winmm_silence_state = ""
+                            self._pending_winmm_max_duration = False
                     else:
                         self._winmm_starting = False
                         self._winmm_rpc_dispatched = False
@@ -1007,6 +1037,8 @@ class WinShimPlatformBase(JsonlShimMixin):
                         self._pending_winmm_recovered_gaps.clear()
                         early_silence = self._pending_winmm_silence_state
                         self._pending_winmm_silence_state = ""
+                        early_max_dur = self._pending_winmm_max_duration
+                        self._pending_winmm_max_duration = False
                 if stale_ok:
                     discard_ok_writer = sent_writer_ref[0] or target_writer
                     if not self._closed and discard_ok_writer is not None:
@@ -1028,6 +1060,8 @@ class WinShimPlatformBase(JsonlShimMixin):
                             invoke_recorder_lost_callback(self._recorder_lost_cb, seq_id)
                         except Exception:
                             pass
+                elif early_max_dur:
+                    invoke_max_duration_callback(self._max_duration_cb, seq_id)
                 return
             with self._winmm_state_lock:
                 if self._winmm_gen == my_gen:
@@ -1038,6 +1072,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                     self._pending_winmm_lost_reason = ""
                     self._pending_winmm_recovered_gaps.clear()
                     self._pending_winmm_silence_state = ""
+                    self._pending_winmm_max_duration = False
             if cancel_token is not None and cancel_token.is_cancelled():
                 cancel_token.checkpoint()
             err = str(res.get("rec_error") or "winmm rec_start failed")
@@ -1092,6 +1127,7 @@ class WinShimPlatformBase(JsonlShimMixin):
             self._pending_winmm_lost_reason = ""
             self._pending_winmm_recovered_gaps.clear()
             self._pending_winmm_silence_state = ""
+            self._pending_winmm_max_duration = False
             mode, self._rec_mode = self._rec_mode, ""
         self._stop_level_streamer()
         drain_sec = self.cfg.audio.effective_tail_drain_sec(macos=False) if (drain and mode) else 0.0
@@ -1191,6 +1227,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                     self._pending_winmm_lost_reason = ""
                     self._pending_winmm_recovered_gaps.clear()
                     self._pending_winmm_silence_state = ""
+                    self._pending_winmm_max_duration = False
                     self._rec_mode = ""
                 elif orig_writer is not None and self._rec_writer is not orig_writer:
                     reap_writer = orig_writer

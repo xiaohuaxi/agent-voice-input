@@ -37,6 +37,7 @@ from agent_voice_input.hud import (  # noqa: E402
     INITIAL_SILENCE_ALL_ZERO_HUD_COPY,
     INITIAL_SILENCE_LOW_LEVEL_HUD_COPY,
     format_initial_silence_hud_text,
+    format_max_duration_warn_hud_text,
 )
 from agent_voice_input.inline_hotwords import (  # noqa: E402
     InlineHotwordOp,
@@ -47,10 +48,12 @@ from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.platform_common import (  # noqa: E402
     ForegroundWindow,
     PasteOutcome,
+    invoke_max_duration_callback,
     invoke_silence_alert_callback,
 )
 from agent_voice_input.platform_linux import LinuxPlatform  # noqa: E402
 from agent_voice_input.platform_macos import MacOSPlatform  # noqa: E402
+from agent_voice_input.platform_win_shim import WinShimPlatformBase  # noqa: E402
 from agent_voice_input.platform_wsl import WslPlatform  # noqa: E402
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
@@ -77,6 +80,7 @@ class _FakeDaemonPlatform:
         self.silence_cb = None
         self.wav_bytes = wav_bytes
         self.recording = False
+        self.last_seq_id: int | None = None
         self.last_audio_error = ""
         self._last_stop_recorder_lost = False
         if support_silence_cb:
@@ -93,7 +97,8 @@ class _FakeDaemonPlatform:
         return True
 
     def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token=None) -> None:
-        del runtime_dir, loopback, seq_id, cancel_token
+        del runtime_dir, loopback, cancel_token
+        self.last_seq_id = seq_id
         self.recording = True
 
     def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
@@ -1576,6 +1581,602 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 daemon.close()
 
 
+class TestHostClockAndCountdownAlert(unittest.TestCase):
+    """v0.27.15: Windows host-clock rec_max_duration, early timer arming, and last-15s centered countdown."""
+
+    def test_invoke_max_duration_callback_safe(self) -> None:
+        seen: list[int | None] = []
+        invoke_max_duration_callback(None, 7)
+        invoke_max_duration_callback(lambda sid: seen.append(sid), 7)
+        self.assertEqual(seen, [7])
+        # Exceptions must be swallowed rather than crashing reader thread
+        def _boom(_sid: int | None) -> None:
+            raise RuntimeError("boom")
+
+        invoke_max_duration_callback(_boom, 8)
+
+    def test_win_shim_rec_start_passes_max_duration_and_real_jsonl_event_loop_dispatch(self) -> None:
+        import io
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(audio=AudioConfig(max_duration_sec=120.0, tail_drain_sec=0.0))
+            # Use cross-platform WinShimPlatformBase so this test runs cleanly on native Windows CI
+            # without touching POSIX-only WslPlatform._pulse_env() / os.getuid().
+            plat = WinShimPlatformBase(
+                cfg,
+                env={"HOME": td},
+                shim_cmd_factory=lambda: ["true"],
+                use_wasapi=True,
+            )
+            fired: list[int | None] = []
+            fired_evt = threading.Event()
+            lock_held_during_cb: list[bool] = []
+            normal_events: list[dict[str, object]] = []
+
+            def _cb(sid: int | None) -> None:
+                fired.append(sid)
+                # Must be invoked outside _winmm_state_lock to avoid lock-order deadlocks
+                acquired = plat._winmm_state_lock.acquire(blocking=False)
+                if acquired:
+                    plat._winmm_state_lock.release()
+                lock_held_during_cb.append(not acquired)
+                fired_evt.set()
+
+            plat.set_max_duration_callback(_cb)
+            sent_payloads: list[dict[str, object]] = []
+
+            def _fake_rpc(payload: dict[str, object], **_kw: object) -> dict[str, object]:
+                sent_payloads.append(dict(payload))
+                if payload.get("cmd") == "rec_start":
+                    return {"ok": True, "rec_gen": payload["rec_gen"]}
+                return {"ok": True, "wav_b64": ""}
+
+            class _FakeStdoutProc:
+                def __init__(self, lines: list[dict[str, object]]) -> None:
+                    raw = "".join(json.dumps(item) + "\n" for item in lines)
+                    self.stdout = io.StringIO(raw)
+                    self.stdin = None
+                    self.stderr = None
+
+                def poll(self) -> int | None:
+                    return None
+
+            try:
+                fake_writer = mock.Mock()
+                with (
+                    mock.patch.object(plat, "_ensure_shim", return_value=True),
+                    mock.patch.object(plat, "_current_shim_writer", return_value=fake_writer),
+                    mock.patch.object(plat, "_shim_rpc", side_effect=_fake_rpc),
+                ):
+                    plat.start_recording(Path(td), seq_id=42)
+                self.assertEqual(sent_payloads[0]["cmd"], "rec_start")
+                self.assertEqual(sent_payloads[0]["max_duration_sec"], 120.0)
+                active_gen = int(sent_payloads[0]["rec_gen"])
+
+                # 1) End-to-end through real _shim_reader() -> _event_q -> _event_loop() with hotkey listener attached:
+                #    - stale/bad rec_gen ignored (never reaches _cb or normal _on_event)
+                #    - matching active_gen routes to _cb (outside lock) and NEVER leaks to normal _on_event
+                plat._on_event = lambda msg: normal_events.append(dict(msg))
+                proc1 = _FakeStdoutProc(
+                    [
+                        {"event": "rec_max_duration", "rec_gen": 0},
+                        {"event": "rec_max_duration", "rec_gen": active_gen + 99},
+                        {"event": "rec_max_duration", "rec_gen": "bad"},
+                        {"event": "rec_max_duration", "rec_gen": active_gen},
+                    ]
+                )
+                plat._shim = proc1  # type: ignore[assignment]
+                plat._shim_reader(proc1)  # type: ignore[arg-type]
+                self.assertTrue(plat._flush_shim_events(timeout_sec=2.0))
+                self.assertTrue(fired_evt.wait(timeout=2.0))
+                self.assertEqual(fired, [42])
+                self.assertEqual(lock_held_during_cb, [False])
+                # EOF on mock stdout emits only shim_disconnected; rec_max_duration never leaks to _on_event
+                self.assertEqual(
+                    [e for e in normal_events if e.get("event") != "shim_disconnected"],
+                    [],
+                )
+
+                # 2) End-to-end through real _shim_reader() -> _event_loop() when _on_event is None (no hotkey listener):
+                #    _INTERNAL_SHIM_EVENTS ensures rec_max_duration is still accepted and routed!
+                fired.clear()
+                fired_evt.clear()
+                plat._on_event = None
+                proc2 = _FakeStdoutProc(
+                    [
+                        {"event": "rec_max_duration", "rec_gen": active_gen - 1},
+                        {"event": "rec_max_duration", "rec_gen": active_gen},
+                    ]
+                )
+                plat._shim = proc2  # type: ignore[assignment]
+                plat._shim_reader(proc2)  # type: ignore[arg-type]
+                self.assertTrue(plat._flush_shim_events(timeout_sec=2.0))
+                self.assertTrue(fired_evt.wait(timeout=2.0))
+                self.assertEqual(fired, [42])
+
+                # 3) Early rec_max_duration arriving while _winmm_starting is buffered and flushed after rec_start returns
+                fired.clear()
+                sent_payloads.clear()
+
+                def _fake_rpc_early(payload: dict[str, object], **_kw: object) -> dict[str, object]:
+                    sent_payloads.append(dict(payload))
+                    if payload.get("cmd") == "rec_start":
+                        g = int(payload["rec_gen"])
+                        plat._on_shim_internal_event({"event": "rec_max_duration", "rec_gen": g})
+                        self.assertEqual(fired, [])  # buffered while _winmm_starting=True
+                        return {"ok": True, "rec_gen": g}
+                    return {"ok": True}
+
+                with (
+                    mock.patch.object(plat, "_ensure_shim", return_value=True),
+                    mock.patch.object(plat, "_current_shim_writer", return_value=fake_writer),
+                    mock.patch.object(plat, "_shim_rpc", side_effect=_fake_rpc_early),
+                ):
+                    plat.cancel_recording()
+                    plat.start_recording(Path(td), seq_id=43)
+                self.assertEqual(fired, [43])
+            finally:
+                plat._shim = None
+                plat.close()
+
+    def test_daemon_arms_max_duration_timer_before_origin_probe_and_hot_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plat = _FakeDaemonPlatform(support_silence_cb=True)
+            rt = Path(td) / "rt"
+            rt.mkdir(exist_ok=True)
+            empty_proc = Path(td) / "proc"
+            empty_proc.mkdir(exist_ok=True)
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0, max_duration_sec=60.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "DASHSCOPE_API_KEY": "sk-test-key"},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_DummyAsr(),
+                tracker=SessionTracker(env={"HOME": td}, runtime_dir=rt, proc_root=empty_proc),
+                paste_settle_sec=0.0,
+            )
+            order: list[str] = []
+            orig_arm = daemon._arm_max_duration_timer
+            orig_hot_reload = daemon._maybe_hot_reload_oauth_refiner
+            orig_prep = daemon.refiner.prepare_session
+
+            def _spy_arm(seq_id: int) -> None:
+                order.append("arm_timer")
+                orig_arm(seq_id)
+
+            def _spy_hot_reload(*args: object, **kwargs: object) -> None:
+                order.append("oauth_hot_reload")
+                orig_hot_reload(*args, **kwargs)
+
+            def _spy_prep(*args: object, **kwargs: object) -> None:
+                order.append("prepare_session")
+                orig_prep(*args, **kwargs)
+
+            try:
+                with (
+                    mock.patch.object(daemon, "_arm_max_duration_timer", side_effect=_spy_arm),
+                    mock.patch.object(daemon, "_maybe_hot_reload_oauth_refiner", side_effect=_spy_hot_reload),
+                    mock.patch.object(daemon.refiner, "prepare_session", side_effect=_spy_prep),
+                ):
+                    r = daemon.handle_trigger("toggle")
+                    self.assertTrue(r["ok"], r)
+                self.assertIn("arm_timer", order)
+                self.assertIn("oauth_hot_reload", order)
+                self.assertLess(order.index("arm_timer"), order.index("oauth_hot_reload"))
+                if "prepare_session" in order:
+                    self.assertLess(order.index("arm_timer"), order.index("prepare_session"))
+                daemon.handle_cancel(silent_hud=True)
+            finally:
+                daemon.close()
+
+    def test_daemon_host_clock_max_duration_callback_races_stop_once_and_gen_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plat = _FakeDaemonPlatform(support_silence_cb=True)
+            max_dur_cb_holder: list[object] = []
+            plat.set_max_duration_callback = lambda cb: max_dur_cb_holder.append(cb)
+            stop_entered = threading.Event()
+            release_stop = threading.Event()
+            release_stop.set()
+            stop_calls: list[int | None] = []
+            orig_stop = plat.stop_recording
+
+            def _counted_stop(*, drain: bool = True) -> tuple[bytes, str]:
+                stop_calls.append(plat.last_seq_id)
+                stop_entered.set()
+                release_stop.wait(timeout=3.0)
+                return orig_stop(drain=drain)
+
+            plat.stop_recording = _counted_stop  # type: ignore[method-assign]
+            rt = Path(td) / "rt"
+            rt.mkdir(exist_ok=True)
+            empty_proc = Path(td) / "proc"
+            empty_proc.mkdir(exist_ok=True)
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0, max_duration_sec=60.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "DASHSCOPE_API_KEY": "sk-test-key"},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_DummyAsr(),
+                tracker=SessionTracker(env={"HOME": td}, runtime_dir=rt, proc_root=empty_proc),
+                paste_settle_sec=0.0,
+            )
+            try:
+                self.assertEqual(len(max_dur_cb_holder), 1)
+                cb = max_dur_cb_holder[0]
+                assert callable(cb)
+
+                # 1) Concurrent race: host-clock rec_max_duration + Python fallback timeout both fire on seq1
+                r1 = daemon.handle_trigger("toggle")
+                self.assertTrue(r1["ok"], r1)
+                seq1 = int(r1["seq_id"])
+                self.assertIsNotNone(daemon._max_dur_timer)
+                plat.hud_calls.clear()
+
+                # None / stale seq_id ignored without stopping live recording
+                cb(None)
+                cb(seq1 + 99)
+                self.assertTrue(plat.recording)
+                self.assertEqual(stop_calls, [])
+
+                # Gate stop_recording so both host-clock cb and Python fallback race while stop is in flight
+                stop_entered.clear()
+                release_stop.clear()
+                cb(seq1)
+                self.assertTrue(stop_entered.wait(timeout=3.0))
+                daemon._on_max_duration_timeout_async(seq1)
+                cb(seq1)
+                release_stop.set()
+
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and daemon.last_result.get("seq_id") != seq1:
+                    time.sleep(0.01)
+                self.assertFalse(plat.recording)
+                self.assertEqual(stop_calls, [seq1])
+                self.assertIsNone(daemon._max_dur_timer)
+                self.assertIsNone(daemon._max_dur_warn_timer)
+                self.assertEqual([c[0] for c in plat.hud_calls].count("max_duration"), 1)
+
+                # 2) Manual stop wins race before delayed host-clock rec_max_duration arrives for seq2
+                daemon._auto_stop_ts = -1e9
+                r2 = daemon.handle_trigger("toggle")
+                self.assertTrue(r2["ok"], r2)
+                seq2 = int(r2["seq_id"])
+                plat.hud_calls.clear()
+                stop_entered.clear()
+                release_stop.clear()
+                manual_res_box: list[dict[str, object]] = []
+                th_manual = threading.Thread(
+                    target=lambda: manual_res_box.append(daemon.handle_trigger("toggle")),
+                    daemon=True,
+                )
+                th_manual.start()
+                self.assertTrue(stop_entered.wait(timeout=3.0))
+                # Late host-clock callback arrives while manual stop is in flight
+                cb(seq2)
+                release_stop.set()
+                th_manual.join(timeout=3.0)
+                self.assertEqual(len(manual_res_box), 1)
+                self.assertTrue(manual_res_box[0]["ok"])
+                dl2 = time.monotonic() + 3.0
+                while time.monotonic() < dl2 and daemon.last_result.get("seq_id") != seq2:
+                    time.sleep(0.01)
+                self.assertEqual(stop_calls, [seq1, seq2])
+                self.assertNotIn("max_duration", [c[0] for c in plat.hud_calls])
+
+                # 3) Stale seq2 arrives AFTER fresh seq3 has already started -> MUST NOT stop seq3
+                r3 = daemon.handle_trigger("toggle")
+                self.assertTrue(r3["ok"], r3)
+                seq3 = int(r3["seq_id"])
+                cb(seq2)
+                daemon._on_max_duration_timeout_async(seq2)
+                # Flush capture lane with a no-op stale trigger
+                stale_r = daemon.handle_trigger("toggle", expected_seq_id=seq2)
+                self.assertEqual(stale_r.get("ignored"), "stale_seq")
+                self.assertTrue(plat.recording)
+                self.assertEqual(daemon._recording_seq_id, seq3)
+                self.assertEqual(stop_calls, [seq1, seq2])
+                daemon.handle_cancel(silent_hud=True)
+            finally:
+                release_stop.set()
+                daemon.close()
+
+    def test_blocking_cancel_and_recorder_lost_exit_recording_main_hud_before_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plat = _FakeDaemonPlatform(support_silence_cb=True)
+            plat._hud_has_native_countdown_warn = True
+            rt = Path(td) / "rt"
+            rt.mkdir(exist_ok=True)
+            empty_proc = Path(td) / "proc"
+            empty_proc.mkdir(exist_ok=True)
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0, max_duration_sec=60.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "DASHSCOPE_API_KEY": "sk-test-key"},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_DummyAsr(),
+                tracker=SessionTracker(env={"HOME": td}, runtime_dir=rt, proc_root=empty_proc),
+                paste_settle_sec=0.0,
+            )
+            cancel_entered = threading.Event()
+            release_cancel = threading.Event()
+            stop_entered = threading.Event()
+            release_stop = threading.Event()
+            orig_cancel = plat.cancel_recording
+            orig_stop = plat.stop_recording
+
+            def _blocked_cancel() -> None:
+                cancel_entered.set()
+                release_cancel.wait(timeout=3.0)
+                orig_cancel()
+
+            def _blocked_stop(*, drain: bool = True) -> tuple[bytes, str]:
+                stop_entered.set()
+                release_stop.wait(timeout=3.0)
+                return orig_stop(drain=drain)
+
+            try:
+                # 1) Blocking cancel_recording(): recording main HUD must ALREADY have exited before cancel_recording blocks
+                plat.cancel_recording = _blocked_cancel  # type: ignore[method-assign]
+                r1 = daemon.handle_trigger("toggle")
+                self.assertTrue(r1["ok"], r1)
+                plat.hud_calls.clear()
+
+                cancel_res: list[dict[str, object]] = []
+                th_c = threading.Thread(
+                    target=lambda: cancel_res.append(daemon.handle_cancel(silent_hud=False)),
+                    daemon=True,
+                )
+                th_c.start()
+                self.assertTrue(cancel_entered.wait(timeout=3.0))
+                # BEFORE releasing blocking cancel_recording(), cancelled (clear_main=True) must already be emitted!
+                self.assertTrue(
+                    any(
+                        st == "cancelled" and kw.get("clear_main") is True
+                        for st, kw in plat.hud_calls
+                    ),
+                    f"main HUD did not exit before blocking cancel_recording(): {plat.hud_calls}",
+                )
+                release_cancel.set()
+                th_c.join(timeout=3.0)
+                self.assertEqual(len(cancel_res), 1)
+                self.assertTrue(cancel_res[0]["ok"])
+
+                # 2) Blocking stop_recording(drain=False) on recorder_lost: main HUD exits recording before stop blocks
+                plat.cancel_recording = orig_cancel  # type: ignore[method-assign]
+                plat.stop_recording = _blocked_stop  # type: ignore[method-assign]
+                r2 = daemon.handle_trigger("toggle")
+                self.assertTrue(r2["ok"], r2)
+                seq2 = int(r2["seq_id"])
+                plat.hud_calls.clear()
+
+                lost_th = threading.Thread(
+                    target=lambda: daemon._on_recorder_lost(seq_id=seq2),
+                    daemon=True,
+                )
+                lost_th.start()
+                self.assertTrue(stop_entered.wait(timeout=3.0))
+                self.assertIn(
+                    "recognizing",
+                    [st for st, _ in plat.hud_calls],
+                    f"main HUD did not exit recording before blocking recorder_lost stop_recording(): {plat.hud_calls}",
+                )
+                release_stop.set()
+                lost_th.join(timeout=3.0)
+            finally:
+                release_cancel.set()
+                release_stop.set()
+                daemon.close()
+
+    def test_non_native_countdown_warn_lifecycle_and_native_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Non-native platform (e.g. Linux, _hud_has_native_countdown_warn=False) arms single one-shot warn timer
+            plat = _FakeDaemonPlatform(support_silence_cb=True)
+            plat._hud_has_native_countdown_warn = False
+            rt = Path(td) / "rt1"
+            rt.mkdir(exist_ok=True)
+            empty_proc = Path(td) / "proc1"
+            empty_proc.mkdir(exist_ok=True)
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0, max_duration_sec=60.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "DASHSCOPE_API_KEY": "sk-test-key"},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_DummyAsr(),
+                tracker=SessionTracker(env={"HOME": td}, runtime_dir=rt, proc_root=empty_proc),
+                paste_settle_sec=0.0,
+            )
+            tracked_warn_timers: list[threading.Timer] = []
+
+            def _cancel_real_warn_timer(d: VoiceInputDaemon) -> threading.Timer:
+                wt = d._max_dur_warn_timer
+                self.assertIsNotNone(wt)
+                assert wt is not None
+                tracked_warn_timers.append(wt)
+                wt.cancel()
+                wt.join(timeout=1.0)
+                return wt
+
+            try:
+                r1 = daemon.handle_trigger("toggle")
+                seq1 = int(r1["seq_id"])
+                wt1 = _cancel_real_warn_timer(daemon)
+                self.assertAlmostEqual(wt1.interval, 45.0, places=3)
+                plat.hud_calls.clear()
+
+                # Stale seq ignored
+                daemon._on_max_duration_warn_timeout(seq1 + 5, 15)
+                self.assertEqual(plat.hud_calls, [])
+
+                # Active seq emits single centered max_duration_warn with finite 15000ms duration
+                daemon._on_max_duration_warn_timeout(seq1, 15)
+                self.assertEqual([c[0] for c in plat.hud_calls], ["max_duration_warn"])
+                self.assertEqual(plat.hud_calls[0][1]["text"], format_max_duration_warn_hud_text(15, "zh"))
+                self.assertEqual(plat.hud_calls[0][1]["duration_ms"], 15000)
+                self.assertEqual(plat.hud_calls[0][1]["layer"], "toast")
+                self.assertIs(plat.hud_calls[0][1]["clear_main"], False)
+
+                # Non-center toast suppressed while max_duration_warn is active
+                daemon._hud("copied", text="copied", layer="toast", clear_main=False)
+                self.assertEqual([c[0] for c in plat.hud_calls], ["max_duration_warn"])
+
+                # Seamless transition to max_duration on timeout: NO hide_toast blink before max_duration!
+                plat.hud_calls.clear()
+                daemon._on_max_duration_timeout(seq1)
+                states_after_timeout = [c[0] for c in plat.hud_calls]
+                self.assertIn("max_duration", states_after_timeout)
+                self.assertNotIn("hide_toast", states_after_timeout)
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl and daemon.last_result.get("seq_id") != seq1:
+                    time.sleep(0.005)
+                daemon._auto_stop_ts = -1e9
+
+                # Early manual stop dismisses active max_duration_warn via hide_toast
+                r2 = daemon.handle_trigger("toggle")
+                seq2 = int(r2["seq_id"])
+                _cancel_real_warn_timer(daemon)
+                plat.hud_calls.clear()
+                daemon._on_max_duration_warn_timeout(seq2, 15)
+                self.assertEqual([c[0] for c in plat.hud_calls], ["max_duration_warn"])
+                daemon.handle_trigger("toggle")
+                self.assertIn("hide_toast", [c[0] for c in plat.hud_calls])
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl and daemon.last_result.get("seq_id") != seq2:
+                    time.sleep(0.005)
+
+                # Active initial_silence is NOT clobbered by max_duration_warn
+                r3 = daemon.handle_trigger("toggle")
+                seq3 = int(r3["seq_id"])
+                _cancel_real_warn_timer(daemon)
+                plat.hud_calls.clear()
+                plat.silence_cb(seq3, "all_zero")
+                self.assertEqual([c[0] for c in plat.hud_calls], ["initial_silence"])
+                daemon._on_max_duration_warn_timeout(seq3, 15)
+                self.assertEqual([c[0] for c in plat.hud_calls], ["initial_silence"])
+                daemon.handle_cancel(silent_hud=True)
+            finally:
+                daemon.close()
+                for wt in tracked_warn_timers:
+                    self.assertFalse(wt.is_alive(), "warn timer leaked past test cleanup")
+
+            # 2) Native countdown platform (macOS/Windows/WSL, _hud_has_native_countdown_warn=True) does NOT arm Python warn timer
+            plat_native = _FakeDaemonPlatform(support_silence_cb=True)
+            plat_native._hud_has_native_countdown_warn = True
+            rt2 = Path(td) / "rt2"
+            rt2.mkdir(exist_ok=True)
+            daemon_native = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "DASHSCOPE_API_KEY": "sk-test-key"},
+                runtime_dir=rt2,
+                platform=plat_native,
+                asr_provider=_DummyAsr(),
+                tracker=SessionTracker(env={"HOME": td}, runtime_dir=rt2, proc_root=empty_proc),
+                paste_settle_sec=0.0,
+            )
+            try:
+                r_nat = daemon_native.handle_trigger("toggle")
+                self.assertTrue(r_nat["ok"], r_nat)
+                self.assertIsNotNone(daemon_native._max_dur_timer)
+                self.assertIsNone(daemon_native._max_dur_warn_timer)
+                daemon_native.handle_cancel(silent_hud=True)
+            finally:
+                daemon_native.close()
+
+            # 3) Short caps (max_duration_sec <= 15: 10s, 15s) skip warn timer; > 15s (15.1s, 20s, 44.9s, 60.5s) arm at cap - 15s
+            class _RecordingTimer:
+                def __init__(self, interval: float, function, args=None, kwargs=None) -> None:
+                    self.interval = float(interval)
+                    self.function = function
+                    self.args = tuple(args or ())
+                    self.kwargs = dict(kwargs or {})
+                    self.daemon = False
+                    self.start_calls = 0
+                    self.cancel_calls = 0
+
+                def start(self) -> None:
+                    self.start_calls += 1
+
+                def cancel(self) -> None:
+                    self.cancel_calls += 1
+
+            with mock.patch("agent_voice_input.daemon.threading.Timer", _RecordingTimer):
+                for idx, (cap_sec, exp_delay) in enumerate(
+                    [(10.0, None), (15.0, None), (15.1, 0.1), (20.0, 5.0), (44.9, 29.9), (60.5, 45.5)]
+                ):
+                    cfg_cap = Config(
+                        asr=AsrConfig(provider="dashscope"),
+                        refiner=RefinerConfig(provider="off", include_git_status=False),
+                        audio=AudioConfig(beep=False, tail_drain_sec=0.0, max_duration_sec=cap_sec),
+                        hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                        ui=UiConfig(language="en"),
+                    )
+                    rt_cap = Path(td) / f"rt_cap_{idx}"
+                    rt_cap.mkdir(exist_ok=True)
+                    daemon_cap = VoiceInputDaemon(
+                        cfg_cap,
+                        env={"HOME": td, "DASHSCOPE_API_KEY": "sk-test-key"},
+                        runtime_dir=rt_cap,
+                        platform=plat,
+                        asr_provider=_DummyAsr(),
+                        tracker=SessionTracker(env={"HOME": td}, runtime_dir=rt_cap, proc_root=empty_proc),
+                        paste_settle_sec=0.0,
+                    )
+                    try:
+                        r_cap = daemon_cap.handle_trigger("toggle")
+                        self.assertTrue(r_cap["ok"], r_cap)
+                        t_cap = daemon_cap._max_dur_timer
+                        self.assertIsInstance(t_cap, _RecordingTimer)
+                        assert isinstance(t_cap, _RecordingTimer)
+                        self.assertAlmostEqual(t_cap.interval, cap_sec, places=3)
+                        self.assertEqual(t_cap.start_calls, 1)
+                        self.assertEqual(t_cap.cancel_calls, 0)
+
+                        wt_cap = daemon_cap._max_dur_warn_timer
+                        if exp_delay is None:
+                            self.assertIsNone(wt_cap, f"cap={cap_sec} must skip centered warn timer")
+                        else:
+                            self.assertIsInstance(wt_cap, _RecordingTimer, f"cap={cap_sec} must arm fixed-15s centered warn timer")
+                            assert isinstance(wt_cap, _RecordingTimer)
+                            self.assertAlmostEqual(wt_cap.interval, exp_delay, places=3)
+                            self.assertEqual(wt_cap.start_calls, 1)
+                            self.assertEqual(wt_cap.cancel_calls, 0)
+
+                        daemon_cap.handle_cancel(silent_hud=True)
+                        self.assertEqual(t_cap.cancel_calls, 1)
+                        if wt_cap is not None:
+                            self.assertEqual(wt_cap.cancel_calls, 1)
+                    finally:
+                        daemon_cap.close()
+
+
 class TestWinShimAsciiAndProtocol(unittest.TestCase):
     def test_win_shim_files_are_strictly_7bit_ascii(self) -> None:
         pkg_dir = Path(__file__).resolve().parents[1] / "src" / "agent_voice_input"
@@ -1593,6 +2194,8 @@ class TestWinShimAsciiAndProtocol(unittest.TestCase):
         ps_text = (pkg_dir / "win_shim.ps1").read_text(encoding="ascii")
         self.assertIn('event = "rec_silent"', ps_text)
         self.assertIn('event = "rec_audio_active"', ps_text)
+        self.assertIn('event = "rec_max_duration"', ps_text)
+        self.assertIn("max_duration_sec", ps_text)
         self.assertIn("silence_peak_threshold", ps_text)
         self.assertIn("ComputeSilencePeakThreshold", ps_text)
 

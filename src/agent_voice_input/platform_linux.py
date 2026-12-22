@@ -2985,6 +2985,28 @@ class LinuxPlatform:
         self._hud_backoff_sec = 0.0
         self._hud_backoff_until = 0.0
 
+    def _schedule_stale_toast_cleanup_on_replace_fail(
+        self, notify_item: dict[str, Any], replaces_id: int
+    ) -> None:
+        """Keep a bounded post-backoff close timer when replacing an existing toast fails or backs off."""
+        if str(notify_item.get("slot") or "") != "toast" or replaces_id <= 0:
+            return
+        gen = int(notify_item.get("gen") or 0)
+        with self._hud_cv:
+            if (
+                self._hud_stop
+                or self._closed
+                or self._hud_toast_id != replaces_id
+                or self._hud_toast_gen != gen
+                or self._hud_pending_toast is not None
+                or "toast" in self._hud_timers
+            ):
+                return
+            backoff_rem_ms = int(
+                math.ceil(max(0.0, self._hud_backoff_until - time.monotonic()) * 1000.0)
+            )
+            self._schedule_hud_auto_close_locked("toast", gen, max(50, backoff_rem_ms + 50))
+
     def _hud_worker_loop(self) -> None:
         while True:
             close_item: tuple[str, int, int] | None = None
@@ -3071,6 +3093,7 @@ class LinuxPlatform:
 
             now = time.monotonic()
             if now < self._hud_backoff_until:
+                self._schedule_stale_toast_cleanup_on_replace_fail(notify_item, replaces_id)
                 continue
 
             slot = str(notify_item["slot"])
@@ -3099,6 +3122,7 @@ class LinuxPlatform:
             self._hud_last_send_ts = time.monotonic()
             if not ok:
                 self._record_hud_failure()
+                self._schedule_stale_toast_cleanup_on_replace_fail(notify_item, replaces_id)
                 continue
             self._record_hud_success()
 

@@ -255,6 +255,8 @@ final class HudPillController {
     private var toastUpdateCount: Int = 0
     private var toastLastText: String = ""
     private var toastLastAutoHideMs: Int = 0
+    private var currentToastState: String = ""
+    private var lastCountdownWarnRemain: Int = -1
 
     var canShowHoldCancelPreview: Bool { isMainVisible && isCancellableMainHudState(currentMainState) }
     var debugMainVisible: Bool { isMainVisible }
@@ -273,6 +275,7 @@ final class HudPillController {
     var debugToastUpdateCount: Int { toastUpdateCount }
     var debugToastLastText: String { toastLastText }
     var debugToastLastAutoHideMs: Int { toastLastAutoHideMs }
+    var debugToastState: String { currentToastState }
     var debugAnchoredVisibleFrame: NSRect { anchoredVisibleFrame }
     var debugAnchoredScale: CGFloat { anchoredScale }
     var debugAnchorSessionGen: UInt64 { anchorSessionGen }
@@ -585,6 +588,53 @@ final class HudPillController {
             animTimer = nil
         }
         isWaveRecording = false
+        dismissCenterCountdownToastIfActive()
+    }
+
+    private static let centerCountdownWarnSec: Int = 15
+
+    private func dismissCenterCountdownToastIfActive() {
+        lastCountdownWarnRemain = -1
+        if isToastVisible && currentToastState == "max_duration_warn" {
+            hideToast()
+        }
+    }
+
+    private func syncCenterCountdownToast(elapsedSec: Int) {
+        guard isWaveRecording && isMainVisible else {
+            dismissCenterCountdownToastIfActive()
+            return
+        }
+        if maxDurationSec > Self.centerCountdownWarnSec {
+            let remainSec = max(0, maxDurationSec - elapsedSec)
+            if remainSec <= Self.centerCountdownWarnSec {
+                if isToastVisible && currentToastState != "max_duration_warn" && isCenteredToastPosition(lastToastPosition) {
+                    return
+                }
+                let displayRemain = max(1, remainSec)
+                if isToastVisible && currentToastState == "max_duration_warn" && lastCountdownWarnRemain == displayRemain {
+                    return
+                }
+                lastCountdownWarnRemain = displayRemain
+                let style = resolveHudVisualStyle(state: "max_duration_warn", explicitLayer: "toast", zh: recZhHint)
+                let text = formatMaxDurationWarnText(displayRemain, zh: recZhHint)
+                updateToast(
+                    stateName: "max_duration_warn",
+                    style: style,
+                    customText: text,
+                    durationMs: 0,
+                    position: "center",
+                    forceRefreshAnchor: false
+                )
+                return
+            }
+        }
+        dismissCenterCountdownToastIfActive()
+    }
+
+    func debugStepHeadlessRecording(elapsedSec: Int) {
+        guard headless && isWaveRecording && isMainVisible else { return }
+        syncCenterCountdownToast(elapsedSec: max(0, elapsedSec))
     }
 
     private func startWaveTimerIfNeeded() {
@@ -641,6 +691,9 @@ final class HudPillController {
         }
         waveView?.barNorms = stepWaveEnvelope(currentLiveLevel())
         layoutWavePill(forceFrame: false)
+        let now = monotonicMs()
+        let elapsedSec = Int((now >= recStartMs ? (now - recStartMs) : 0) / 1000)
+        syncCenterCountdownToast(elapsedSec: elapsedSec)
     }
 
     private func layoutWavePill(forceFrame: Bool, screenMetrics: (scale: CGFloat, visibleFrame: NSRect)? = nil) {
@@ -929,6 +982,8 @@ final class HudPillController {
     func hideToast() {
         toastHideWorkItem?.cancel(); toastHideWorkItem = nil
         isToastVisible = false
+        currentToastState = ""
+        lastCountdownWarnRemain = -1
         toastUsesOwnAnchor = false
         toastAnchoredVisibleFrame = .zero
         lastToastPosition = "bottom"
@@ -1045,6 +1100,9 @@ final class HudPillController {
             }
             layoutWavePill(forceFrame: true, screenMetrics: preResolvedMetrics)
             isMainVisible = true
+            let nowStart = monotonicMs()
+            let elapsedStart = Int((nowStart >= recStartMs ? (nowStart - recStartMs) : 0) / 1000)
+            syncCenterCountdownToast(elapsedSec: elapsedStart)
             panel.orderFrontRegardless()
             startWaveTimerIfNeeded()
         } else {
@@ -1079,6 +1137,7 @@ final class HudPillController {
     }
 
     private func updateToast(
+        stateName: String,
         style: HudVisualStyle,
         customText: String,
         durationMs: Int,
@@ -1091,6 +1150,16 @@ final class HudPillController {
         let normPos = normalizeHudToastPosition(position)
         let isCentered = isCenteredToastPosition(normPos)
         let prevUsedOwnAnchor = toastUsesOwnAnchor
+        let reuseCountdownAnchor = isCentered
+            && stateName == "max_duration_warn"
+            && isToastVisible
+            && currentToastState == "max_duration_warn"
+            && toastUsesOwnAnchor
+            && toastAnchoredVisibleFrame.width > 0.0
+        if stateName != "max_duration_warn" {
+            lastCountdownWarnRemain = -1
+        }
+        currentToastState = stateName
         lastToastPosition = normPos
         ensureToastSlot()
         toastUpdateCount += 1
@@ -1100,11 +1169,16 @@ final class HudPillController {
         let scale: CGFloat
         let vf: NSRect
         if isCentered {
-            let m = queryCenteredToastScreenMetrics()
-            scale = m.scale
-            vf = m.visibleFrame
-            toastAnchoredScale = scale
-            toastAnchoredVisibleFrame = vf
+            if reuseCountdownAnchor {
+                scale = toastAnchoredScale
+                vf = toastAnchoredVisibleFrame
+            } else {
+                let m = queryCenteredToastScreenMetrics()
+                scale = m.scale
+                vf = m.visibleFrame
+                toastAnchoredScale = scale
+                toastAnchoredVisibleFrame = vf
+            }
             toastUsesOwnAnchor = true
         } else {
             toastUsesOwnAnchor = false
@@ -1280,8 +1354,13 @@ final class HudPillController {
                 preserveHoldPreview: preserveHoldPreview
             )
         } else {
+            let isCenteredIncoming = isCenteredToastPosition(position)
+            if !isCenteredIncoming && clearMain != true && isWaveRecording && isToastVisible && currentToastState == "max_duration_warn" {
+                return
+            }
             let reanchorTerminalFailure = (clearMain == true) && isTerminalFailureToastState(st)
             updateToast(
+                stateName: st,
                 style: style,
                 customText: customText,
                 durationMs: durationMs,

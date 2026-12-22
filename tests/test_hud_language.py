@@ -27,14 +27,17 @@ from agent_voice_input.config import (  # noqa: E402
     redact_secrets,
 )
 from agent_voice_input.hud import (  # noqa: E402
+    CENTER_COUNTDOWN_WARN_SEC,
     CENTER_HUD_STATES,
     DEFAULT_ERROR_HUD_DURATION_MS,
     HUD_STATE_DURATIONS_MS,
+    center_countdown_warn_sec,
     default_hud_duration_ms,
     format_bg_count_badge,
     format_countdown_hint,
     format_hotkey_label,
     format_hud_text,
+    format_max_duration_warn_hud_text,
     format_recording_duration,
     hud_layer_for_state,
     is_center_hud_state,
@@ -1749,6 +1752,100 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 self.assertEqual(beeps, ["error"])
             finally:
                 daemon.close()
+
+    def test_max_duration_warn_hud_copy_and_contract(self) -> None:
+        self.assertTrue(is_center_hud_state("max_duration_warn"))
+        self.assertEqual(hud_layer_for_state("max_duration_warn"), "toast")
+        self.assertEqual(default_hud_duration_ms("max_duration_warn"), CENTER_COUNTDOWN_WARN_SEC * 1000)
+        self.assertEqual(
+            format_max_duration_warn_hud_text(15, "zh"),
+            "! 即将达最长时长，15s 后自动停止",
+        )
+        self.assertEqual(
+            format_max_duration_warn_hud_text(1, "en"),
+            "! Max duration soon — stopping in 1s",
+        )
+        # Remaining <= 0 clamps cleanly to 1s
+        self.assertEqual(
+            format_max_duration_warn_hud_text(0, "zh"),
+            "! 即将达最长时长，1s 后自动停止",
+        )
+        self.assertEqual(
+            format_max_duration_warn_hud_text(-3, "en"),
+            "! Max duration soon — stopping in 1s",
+        )
+        self.assertEqual(
+            format_hud_text("max_duration_warn", lang="zh"),
+            "! 即将达最长时长，15s 后自动停止",
+        )
+        self.assertEqual(
+            format_hud_text("max_duration_warn", lang="en"),
+            "! Max duration soon — stopping in 15s",
+        )
+
+    def test_center_countdown_warn_decoupled_from_bottom_pill_and_ceil_alignment(self) -> None:
+        from agent_voice_input.config import AudioConfig
+        from agent_voice_input.platform_win_shim import WinShimPlatformBase
+
+        # Fixed 15s centered countdown threshold: disabled for <= 15s, fixed 15s for > 15s
+        self.assertEqual(center_countdown_warn_sec(float("nan")), 0)
+        self.assertEqual(center_countdown_warn_sec(float("inf")), 0)
+        self.assertEqual(center_countdown_warn_sec(0.0), 0)
+        self.assertEqual(center_countdown_warn_sec(1.4), 0)
+        self.assertEqual(center_countdown_warn_sec(10.0), 0)
+        self.assertEqual(center_countdown_warn_sec(15.0), 0)
+        self.assertEqual(center_countdown_warn_sec(15.1), 15)
+        self.assertEqual(center_countdown_warn_sec(20.0), 15)
+        self.assertEqual(center_countdown_warn_sec(44.9), 15)
+        self.assertEqual(center_countdown_warn_sec(45.0), 15)
+        self.assertEqual(center_countdown_warn_sec(60.5), 15)
+        self.assertEqual(center_countdown_warn_sec(600.0), 15)
+
+        # Verify production HUD payload generation keeps bottom-pill dynamic warn_remain_sec
+        # while forwarding math.ceil(max_duration_sec) so native > 15 matches Python > 15.0!
+        cases = [
+            (10.0, 10, 3, False),
+            (15.0, 15, 5, False),
+            (15.1, 16, 5, True),
+            (20.0, 20, 6, True),
+            (44.9, 45, 10, True),
+            (45.0, 45, 15, True),
+            (60.5, 61, 15, True),
+        ]
+        for cap_sec, exp_max_int, exp_bottom_warn, exp_center_enabled in cases:
+            plat = WinShimPlatformBase(
+                Config(audio=AudioConfig(max_duration_sec=cap_sec)),
+                env={"LANG": "zh_CN.UTF-8"},
+                shim_cmd_factory=lambda: ["true"],
+                use_wasapi=True,
+            )
+            sent: list[dict[str, object]] = []
+            try:
+                with (
+                    mock.patch.object(plat, "_has_managed_shim", return_value=True),
+                    mock.patch.object(plat, "_ready_shim_writer", return_value=object()),
+                    mock.patch.object(
+                        plat,
+                        "_enqueue_shim_async",
+                        side_effect=lambda req, **_kw: sent.append(dict(req)),
+                    ),
+                ):
+                    plat.hud("recording")
+                self.assertEqual(len(sent), 1, f"cap={cap_sec}")
+                self.assertEqual(sent[0]["max_duration_sec"], exp_max_int, f"cap={cap_sec}")
+                self.assertEqual(sent[0]["warn_remain_sec"], exp_bottom_warn, f"cap={cap_sec}")
+                self.assertEqual(
+                    int(sent[0]["max_duration_sec"]) > CENTER_COUNTDOWN_WARN_SEC,
+                    exp_center_enabled,
+                    f"cap={cap_sec}",
+                )
+                self.assertEqual(
+                    center_countdown_warn_sec(cap_sec) > 0,
+                    exp_center_enabled,
+                    f"cap={cap_sec}",
+                )
+            finally:
+                plat.close()
 
 
 if __name__ == "__main__":

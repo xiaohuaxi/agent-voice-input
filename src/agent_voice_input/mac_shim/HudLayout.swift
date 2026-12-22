@@ -468,6 +468,19 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             autoHideMs: 4500,
             iconKind: "warning"
         )
+    case "max_duration_warn":
+        return HudVisualStyle(
+            layer: layer,
+            defaultText: formatMaxDurationWarnText(15, zh: zh),
+            bg: toastBg,
+            border: amberBorder,
+            borderWidth: 1.0,
+            icon: amberIcon,
+            mainText: toastMainText,
+            hintText: toastHintText,
+            autoHideMs: 15000,
+            iconKind: "warning"
+        )
     case "max_duration":
         return HudVisualStyle(
             layer: layer,
@@ -768,6 +781,11 @@ func formatCountdownHint(_ remainSec: Int, zh: Bool) -> String {
 func countdownHintSlotTemplate(_ remainSec: Int, zh: Bool) -> String {
     let tpl = (remainSec >= 10) ? "88" : "8"
     return zh ? "(\(tpl)s 后自动完成)" : "(auto-finish in \(tpl)s)"
+}
+
+func formatMaxDurationWarnText(_ remainSec: Int, zh: Bool) -> String {
+    let r = max(1, remainSec)
+    return zh ? "! 即将达最长时长，\(r)s 后自动停止" : "! Max duration soon — stopping in \(r)s"
 }
 
 func containsCjkScalar(_ s: String) -> Bool {
