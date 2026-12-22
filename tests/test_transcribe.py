@@ -555,6 +555,11 @@ class TestBoundedAudioDecode(unittest.TestCase):
                 self.assertIn("-protocol_whitelist", cmd)
                 self.assertEqual(cmd[cmd.index("-protocol_whitelist") + 1], "pipe")
                 self.assertEqual(cmd[cmd.index("-f") + 1], demuxer)
+                if fmt == "webm_opus":
+                    self.assertIn("-fflags", cmd)
+                    self.assertEqual(cmd[cmd.index("-fflags") + 1], "+noparse")
+                else:
+                    self.assertNotIn("-fflags", cmd)
                 self.assertIn("-map", cmd)
                 self.assertIn("-vn", cmd)
                 self.assertIn("-sn", cmd)
@@ -975,8 +980,19 @@ class TestBoundedAudioDecode(unittest.TestCase):
                 input=wav_4s, check=True, capture_output=True,
             )
             frag_bytes = frag_mp4.read_bytes()
+            # Corrupt Opus packet header inside an otherwise intact WebM SimpleBlock must still fail
+            # even with -fflags +noparse (the Opus decoder validates every packet header itself).
+            corrupt_opus_webm = bytearray(enc_4s["webm_opus"])
+            cl_pos = corrupt_opus_webm.find(b"\x1f\x43\xb6\x75")
+            sb_pos = corrupt_opus_webm.find(b"\xa3", cl_pos)
+            self.assertGreater(sb_pos, cl_pos)
+            hdr_pos = sb_pos + 1 + (1 if (corrupt_opus_webm[sb_pos + 1] & 0x80) else 2) + 4
+            corrupt_opus_webm[hdr_pos] = 0x03  # RFC 6716 code=3 (arbitrary frame count)
+            corrupt_opus_webm[hdr_pos + 1] = 0x00  # invalid 0-frame count
+
             corrupt_cases = (
                 ("webm_opus", enc_4s["webm_opus"][: len(enc_4s["webm_opus"]) // 2]),
+                ("webm_opus", bytes(corrupt_opus_webm)),
                 ("ogg_opus", enc_4s["ogg_opus"][:2000] + enc_4s["ogg_opus"][2500:]),
                 ("mp3", enc_4s["mp3"][:2000] + enc_4s["mp3"][2500:]),
                 ("mp4_aac", frag_bytes[: len(frag_bytes) // 2]),

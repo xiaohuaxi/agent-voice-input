@@ -2306,8 +2306,17 @@ def decode_audio_bytes_to_wav(
         raise AudioError(str(exc), code="ffmpeg_unavailable") from None
 
     safe_env = _os_compat.filter_child_env(os.environ if env is None else env, allowed_keys=_SAFE_FFMPEG_ENV_KEYS)
+    # Matroska/WebM blocks already frame complete single Opus packets; skipping AVCodecParser
+    # avoids an FFmpeg 8.0.x opus_parser EOF-flush bug that emits a spurious stderr error
+    # ("[opus @ ...] Error parsing Opus packet header.") on valid streams while keeping the
+    # opus decoder's own per-packet validation and strict stderr rejection intact.
+    input_args: tuple[str, ...] = (
+        ("-fflags", "+noparse", "-f", demuxer, "-i", "pipe:0")
+        if fmt == "webm_opus"
+        else ("-f", demuxer, "-i", "pipe:0")
+    )
     pcm = _run_bounded_ffmpeg_decode(
-        exe, whitelist="pipe", input_args=("-f", demuxer, "-i", "pipe:0"),
+        exe, whitelist="pipe", input_args=input_args,
         max_pcm_bytes=max_pcm_bytes, step_deadline=step_deadline, safe_env=safe_env,
         stdin_bytes=raw, eff_cancelled=eff_cancelled, cancel_token=cancel_token,
         clock_fn=clock_fn,
