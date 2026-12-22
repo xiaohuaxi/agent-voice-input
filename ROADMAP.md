@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.27.14`（2026-12-22；在 `v0.27.13` 基础上统一落地跨平台按目标窗口/标签页分槽的内存 FIFO 待投递信箱 `PendingDeliveryMailbox`，彻底消除跨窗 `"A\n\nB"` 剪贴板拼接，新增 WSL2/Windows 一等支持（含 Windows Terminal 多标签锚定、专用 SSH 客户端与锁屏清仓）、物理粘贴精准归属去重与条件残留清理（严守 `1.2s` 恢复窗口与密码管理器防误清）、录音/停录暂停探针、瞬态探针超时保槽、非 PTT 断连围栏与零注入退避，并补齐跨窗并发用户旅程回归与双端原生自检；此前 `v0.27.0`–`v0.27.13` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.27.15`（2026-12-22；在 `v0.27.14` 基础上落地 Windows/WSL2 录音端宿主机同源时钟自动停录与全平台开麦即时挂起定时器、最后 15 秒屏幕正中醒目倒计时提醒（底部主胶囊不变，与死麦告警互斥、早停/取消立消、到 0 无缝切 5 秒自动停录告警、Linux 单次有限过期通知防残留），并隔离离线单测误调宿主 `osascript` 导致的偶发超时；此前 `v0.27.0`–`v0.27.14` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 

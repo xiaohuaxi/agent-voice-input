@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.15] - 2026-12-22
+
+### Added
+- **Host-clock auto-stop and centered last-15s countdown alert**:
+  - Armed the daemon max-duration auto-stop timer immediately upon entering `recording` across all platforms (ahead of foreground probes, OAuth hot-reload, and session preparation) to minimize startup clock drift, and forwarded `max_duration_sec` to `WasapiRecorder.cs` on Windows / WSL2 so the Windows host monotonic clock (`Stopwatch`) fires a single `rec_max_duration` event (gated by `rec_gen` and `seq_id`) that cancels the Python fallback timer and eliminates cross-clock drift.
+  - Added a centered `max_duration_warn` countdown alert (`CENTER_COUNTDOWN_WARN_SEC = 15s`, independent of the bottom recording pill which remains unchanged) across macOS (`HudPanel.swift` / `HudLayout.swift`), Windows / WSL2 (`HudPill.cs`), and Linux (`platform_linux.py`): mutually exclusive with `initial_silence` dead-mic alerts, dismissed immediately on early stop or cancel, seamlessly transitioning into the `5000 ms` centered `max_duration` auto-stop alert at zero, and emitted on Linux as a single finite-expiry (`expire_ms`) D-Bus Critical notification to prevent stale desktop notifications or per-second notification spam.
+
+### Fixed
+- **Isolated offline Ghostty JXA unit tests from host `osascript`**:
+  - Removed host `osascript` subprocess execution from `tests/test_deferred_paste.py` so offline test runs remain deterministic and never hit spurious host AppleScript timeouts.
+
 ## [0.27.14] - 2026-12-22
 
 ### Added
