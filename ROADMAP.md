@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.27.15`（2026-12-22；在 `v0.27.14` 基础上落地 Windows/WSL2 录音端宿主机同源时钟自动停录与全平台开麦即时挂起定时器、最后 15 秒屏幕正中醒目倒计时提醒（底部主胶囊不变，与死麦告警互斥、早停/取消立消、到 0 无缝切 5 秒自动停录告警、Linux 单次有限过期通知防残留），并隔离离线单测误调宿主 `osascript` 导致的偶发超时；此前 `v0.27.0`–`v0.27.14` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.27.16`（2026-12-22；在 `v0.27.15` 基础上新增无状态程序化音频转写 CLI `agent-voice-input transcribe --json` 与 Python API `transcribe_audio()`，支持 5 种格式有界解码、流式 WAV 与非 faststart MP4 私有临时文件回退、跨渠道共享绝对 `deadline`、OAuth/订阅优先精修与独立 `0700` 运行目录及 `allow_fast=False`，并严格执行非 `--config` 全局参数显式拒绝与零桌面副作用隔离；此前 `v0.27.0`–`v0.27.15` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
@@ -384,6 +384,10 @@
   - **高价值卫生清理（Wave 3 · 主干已收口）**：将剩余重定向断言迁至活路径 `urllib_http_transport` / `_execute_keepalive` 后删除零生产引用死类 `http_transport._SameOriginSafeRedirectHandler`；`win_shim/NativeBridge.cs` `Process.GetProcessById(pid)` 补齐 C# 5 块级 `using` 释放；`daemon_pipeline.py` 自定义 `deliver_fn` 路径将 `cancel_token.try_commit()` 移至 `same_window_verifier` 之后、`deliver_fn` 之前并补齐事件同步取消竞态单测。
 - **既有技术债观察（条件触发 · 按需择机收口）**：
   - `session_ctx.py` 既有 Darwin/Linux 显式标题 `ps` 超时处理与 `stale_hint_fallthrough` 语义边界，留待后续大路由重构时统一梳理。
+  - **`v0.27.14 → v0.27.16` 健康体检非阻断技术债（D-01 / D-02 / D-03，条件触发按需收口）**：
+    - **D-01**：`transcribe.py` 精修阶段抽离独立生命周期 helper，收口本地 CLI 独立运行目录建拆与超时/取消收敛，避免主流程继续横向变胖。
+    - **D-02**：`audio_proc.py` 合并 MP3 编码与有界解码共用同一 FFmpeg 管道生命周期封装（进程树启停、取消回调、读写线程与超时清理）。
+    - **D-03**：`platform_linux.py` 通知服务退避期保留显式关闭意图，待服务恢复后按通知 ID + 代次补关，避免退避窗口内早停/取消遗留旧桌面通知。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

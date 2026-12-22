@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.16] - 2026-12-22
+
+### Added
+- **Stateless programmatic audio transcription (`agent-voice-input transcribe --json` & `transcribe_audio()`)**:
+  - Added the stateless `transcribe` subcommand (`agent-voice-input transcribe --json`, reading a single versioned JSON request from `stdin` and writing a single structured JSON response to `stdout`) and Python API (`from agent_voice_input.transcribe import transcribe_audio`), supporting optional per-request two-stage ASR overrides (`asr={"provider":"<name>","model":"<id>"}`), optional Stage 2 refinement, caller-supplied `vocabulary_hints`, and `request_id` secret redaction.
+  - Added bounded 5-format audio decoding (`wav`, `ogg_opus`, `mp3`, `mp4_aac`, `webm_opus`) in `audio_proc.py` with container magic-byte verification, streaming/unbounded RIFF WAV size support, and automatic private (`0600`) seekable temp-file fallback when non-faststart `mp4_aac` pipe decoding fails or yields empty PCM.
+  - Propagated a shared cross-provider monotonic `deadline` across pre-compression, HTTP/SDK ASR, and Stage 2 refinement; enforced subscription/OAuth-first refiner routing (`chatgpt` OAuth → `codex-cli` → paid API Key) with isolated per-request `0700` runtime directories for local CLI refiners and `allow_fast=False` (never enabling `fast`/`priority` service tiers programmatically).
+  - Enforced strict stateless isolation and early CLI validation: early lazy dispatch in `cli.py` accepts only `--config` and explicitly rejects other global override flags before reading `stdin`, decoding audio, or touching the network; programmatic requests never touch desktop state, `[archive]`, `[refiner.general_history]`, `failed/`, `diag.jsonl`, or `hotwords/personal.txt`.
+
 ## [0.27.15] - 2026-12-22
 
 ### Added
