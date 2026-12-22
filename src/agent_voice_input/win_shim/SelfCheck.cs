@@ -10,6 +10,15 @@ using System.Text;
 using System.Threading;
 
 public static partial class VoiceWinShim {
+    private static bool BytesEqual(byte[] a, byte[] b) {
+        if (ReferenceEquals(a, b)) return true;
+        if (a == null || b == null || a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
+
     public static void RunStoppedRecSlotSelfCheck() {
         try {
             ReleaseStoppedRecording(0L);
@@ -261,6 +270,35 @@ public static partial class VoiceWinShim {
         if (!WriteClipTextCore(st, mem, "voice_after_restore", true, stopFn)) throw new InvalidOperationException("step2b write failed");
         FlushClipRestoreCore(st, mem, null, stopFn);
         if (st.SavedClip != null || !mem.Formats.ContainsKey(mem.FormatPng) || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "orig_caption") throw new InvalidOperationException("step2b ordinary restored clip clobbered");
+
+        // 1b2. Composite PNG + RTF + plain text: back-to-back within restore window, post-window re-paste, and user copy after #2 never clobbered
+        byte[] rtf0 = Encoding.ASCII.GetBytes("{\\rtf1\\ansi{\\b rich_clip}}");
+        mem.Formats.Clear();
+        mem.Formats[mem.FormatPng] = png0;
+        mem.Formats[mem.FormatRtf] = rtf0;
+        mem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("orig_rtf_plain");
+        mem.OwnedBySelf = false;
+        mem.Seq++;
+        if (!WriteClipTextCore(st, mem, "voice_rtf_1", true, stopFn)) throw new InvalidOperationException("step2b2 rtf #1 failed");
+        ArmPendingClipRestoreCore(st, armFn);
+        if (!WriteClipTextCore(st, mem, "voice_rtf_2", true, stopFn)) throw new InvalidOperationException("step2b2 rtf #2 rapid-fire failed");
+        ArmPendingClipRestoreCore(st, armFn);
+        FlushClipRestoreCore(st, mem, null, stopFn);
+        if (st.RestorePending || st.SavedClip != null || !mem.Formats.ContainsKey(mem.FormatPng) || !BytesEqual(mem.Formats[mem.FormatPng], png0) || !mem.Formats.ContainsKey(mem.FormatRtf) || !BytesEqual(mem.Formats[mem.FormatRtf], rtf0) || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "orig_rtf_plain")
+            throw new InvalidOperationException("step2b2 PNG+RTF+text not restored after back-to-back pastes");
+        // Post-window paste #3 re-snapshots and restores exact PNG+RTF+text
+        if (!WriteClipTextCore(st, mem, "voice_rtf_3", true, stopFn)) throw new InvalidOperationException("step2b2 rtf #3 post-window failed");
+        ArmPendingClipRestoreCore(st, armFn);
+        FlushClipRestoreCore(st, mem, null, stopFn);
+        if (st.RestorePending || st.SavedClip != null || !mem.Formats.ContainsKey(mem.FormatPng) || !BytesEqual(mem.Formats[mem.FormatPng], png0) || !mem.Formats.ContainsKey(mem.FormatRtf) || !BytesEqual(mem.Formats[mem.FormatRtf], rtf0) || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "orig_rtf_plain")
+            throw new InvalidOperationException("step2b2 PNG+RTF+text not restored after post-window paste #3");
+        // User manual copy after #2 write -> flush must NOT overwrite fresh user copy
+        if (!WriteClipTextCore(st, mem, "voice_rtf_4a", true, stopFn)) throw new InvalidOperationException("step2b2 rtf #4a failed");
+        if (!WriteClipTextCore(st, mem, "voice_rtf_4b", true, stopFn)) throw new InvalidOperationException("step2b2 rtf #4b failed");
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_copy_after_second_write"));
+        FlushClipRestoreCore(st, mem, null, stopFn);
+        if (st.RestorePending || st.SavedClip != null || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "user_copy_after_second_write" || mem.Formats.ContainsKey(mem.FormatRtf) || mem.Formats.ContainsKey(mem.FormatPng))
+            throw new InvalidOperationException("step2b2 flush clobbered fresh user copy after #2 write");
 
         // 1c. CF_DIBV5 + synthesized CF_DIB coexistence captures only CF_DIBV5 (never double-counts bitmap quota), and falls back to CF_DIB alone
         byte[] dibV5Sample = new byte[] { 0x7C, 0x00, 0x00, 0x00, 0xAA, 0xBB };
@@ -661,17 +699,30 @@ public static partial class VoiceWinShim {
         return false;
     }
 
-    private static void VerifyHudLayoutCase(string label, string state, string customText, int dpi, int workW, int workH, bool zh, bool isToast, long elapsedSec, int maxDurSec, int warnRemSec, int bgCount, bool holdCancelPreview = false) {
+    private static void VerifyHudLayoutCase(string label, string state, string customText, int dpi, int workW, int workH, bool zh, bool isToast, long elapsedSec, int maxDurSec, int warnRemSec, int bgCount, bool holdCancelPreview = false, string position = "bottom", int workX = 0, int workY = 0, bool expectTruncated = false) {
         float[] bars = new float[] { 0.15f, 0.35f, 0.65f, 0.90f, 1.00f, 0.85f, 0.60f, 0.30f, 0.12f };
         HudLayoutMetrics m;
-        using (Bitmap bmp = RenderHudSnapshotWithMetrics(state, customText, dpi, workW, workH, bars, out m, elapsedSec, maxDurSec, warnRemSec, zh, isToast, bgCount, holdCancelPreview)) {
+        using (Bitmap bmp = RenderHudSnapshotWithMetrics(state, customText, dpi, workW, workH, bars, out m, elapsedSec, maxDurSec, warnRemSec, zh, isToast, bgCount, holdCancelPreview, position, workX, workY)) {
             if (bmp == null) throw new InvalidOperationException(label + ": null bitmap");
             if (bmp.Width != m.Width || bmp.Height != m.Height)
                 throw new InvalidOperationException(label + ": bitmap size mismatch");
             if (m.Width <= 0 || m.Height <= 0 || m.Width > m.MaxWidth || m.Width < m.PadL + m.PadR)
                 throw new InvalidOperationException(label + ": pill bounds invalid w=" + m.Width + " maxW=" + m.MaxWidth + " h=" + m.Height);
-            if (m.Truncated)
+            if (expectTruncated) {
+                if (!m.Truncated || m.Width != m.MaxWidth)
+                    throw new InvalidOperationException(label + ": expected truncation at maxW=" + m.MaxWidth + " got w=" + m.Width);
+            } else if (m.Truncated) {
                 throw new InvalidOperationException(label + ": unexpected truncation w=" + m.Width + " maxW=" + m.MaxWidth);
+            }
+            if (isToast && string.Equals((position ?? "").Trim(), "center", StringComparison.OrdinalIgnoreCase)) {
+                int minCenteredH = (int)Math.Round(52.0 * dpi / 96.0);
+                if (!m.IsCentered || m.Height < minCenteredH)
+                    throw new InvalidOperationException(label + ": centered toast height < " + minCenteredH + " got " + m.Height);
+                int expectedCenterY = workY + (int)Math.Round(workH * 0.45);
+                int actualCenterY = m.Y + (m.Height / 2);
+                if (workH >= m.Height + 32 && Math.Abs(actualCenterY - expectedCenterY) > 1)
+                    throw new InvalidOperationException(label + ": centered Y error > 1px (actual=" + actualCenterY + " expected=" + expectedCenterY + ")");
+            }
             if (holdCancelPreview) {
                 string expHold = FormatHoldCancelHint(zh);
                 if (m.IsWaveRecording && m.HintText != expHold)
@@ -724,8 +775,10 @@ public static partial class VoiceWinShim {
                     if (m.MainTextRect.Width > 0 && m.IconRect.Right >= m.MainTextRect.Left)
                         throw new InvalidOperationException(label + ": IconRect overlaps MainTextRect");
                 }
-                if (m.MainTextRect.Width < m.MainMeasuredW + m.HintSegMeasuredW)
+                if (!expectTruncated && m.MainTextRect.Width < m.MainMeasuredW + m.HintSegMeasuredW)
                     throw new InvalidOperationException(label + ": MainTextRect smaller than measured text");
+                if (expectTruncated && m.MainTextRect.Width <= 0)
+                    throw new InvalidOperationException(label + ": truncated MainTextRect empty");
                 if (m.MainTextRect.Right > m.Width - m.PadR)
                     throw new InvalidOperationException(label + ": MainTextRect violates right padding");
             }
@@ -770,6 +823,7 @@ public static partial class VoiceWinShim {
         int cases = 0;
         int[][] dpiSpecs = new int[][] {
             new int[] { 96, 1920, 1080 },
+            new int[] { 120, 1920, 1080 },
             new int[] { 144, 2560, 1440 },
             new int[] { 192, 3840, 2160 }
         };
@@ -838,6 +892,27 @@ public static partial class VoiceWinShim {
                 }
                 VerifyHudLayoutCase("toast_copied_" + langTag + "_dpi" + dpi, "copied", "", dpi, ww, wh, zh, true, 0L, 0, 0, 0);
                 cases++;
+
+                // Centered alert capsules across all 4 DPI scales, negative-coordinate secondary screen, narrow workspace, and truncation
+                string[] centerStates = new string[] {
+                    "max_duration", "initial_silence", "no_mic", "mic_permission", "queue_full",
+                    "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected",
+                    "mic_unavailable", "mic_no_stream"
+                };
+                foreach (string cst in centerStates) {
+                    VerifyHudLayoutCase("center_" + cst + "_" + langTag + "_dpi" + dpi, cst, "", dpi, ww, wh, zh, true, 0L, 0, 0, 0, false, "center");
+                    cases++;
+                }
+                VerifyHudLayoutCase("center_neg_screen_" + langTag + "_dpi" + dpi, "max_duration", "", dpi, ww, wh, zh, true, 0L, 0, 0, 0, false, "center", -ww, -200);
+                cases++;
+                int narrowW = (int)Math.Round(520.0 * dpi / 96.0);
+                VerifyHudLayoutCase("center_narrow_" + langTag + "_dpi" + dpi, "no_mic", "", dpi, narrowW, wh, zh, true, 0L, 0, 0, 0, false, "center");
+                cases++;
+                string longCenterTxt = zh
+                    ? "\u2715 Wayland \u5168\u5C40\u5FEB\u6377\u952E\u65E0\u6CD5\u6821\u9A8C\u5E94\u7528\u8303\u56F4\uFF0C\u8BF7\u8BBE scope=\"all\" \u6216\u7528 tmux \u5FEB\u6377\u952E\uFF08\u8D85\u957F\u6587\u6848\u622A\u65AD\u6821\u9A8C\u793A\u4F8B\u5185\u5BB9\u586B\u5145\uFF09"
+                    : "\u2715 Wayland hotkey cannot check app scope; set scope=\"all\" or use tmux hotkey -- extra long suffix to verify single-line tail truncation at maxW=600px";
+                VerifyHudLayoutCase("center_truncate_" + langTag + "_dpi" + dpi, "wayland_scope_unsupported", longCenterTxt, dpi, ww, wh, zh, true, 0L, 0, 0, 0, false, "center", 0, 0, true);
+                cases++;
             }
         }
         return cases;
@@ -868,8 +943,8 @@ public static partial class VoiceWinShim {
                 throw new InvalidOperationException("single-slot check: recording bgCount refresh jumped monitor without toast");
 
             // 3) Sequential toasts while foreground is on monitor 2 must reuse single _toastHud slot in-place and anchor to mon1
-            string[] seqToasts = new string[] { "initial_silence", "mic_no_stream", "copied", "cancelled", "audio_recovered" };
-            int[] expDurs = new int[] { 0, 2600, 5000, 1600, 2400 };
+            string[] seqToasts = new string[] { "initial_silence", "mic_no_stream", "max_duration", "copied", "cancelled", "audio_recovered" };
+            int[] expDurs = new int[] { 0, 4500, 5000, 5000, 1600, 2400 };
             HudPillForm firstToastRef = null;
             for (int i = 0; i < seqToasts.Length; i++) {
                 UpdateHud(seqToasts[i], "", 0, "bottom", 0, 0, "toast", false, null, 0);
@@ -994,6 +1069,56 @@ public static partial class VoiceWinShim {
             _hud.SetHoldCancelPreview(true, true);
             if (_hud.IsShown || _toastHud.IsShown || _hud.HoldCancelPreviewActive)
                 throw new InvalidOperationException("single-slot check: hide_all failed");
+
+            // 7) Centered toast multi-screen isolation + SyncAnchor no-op + same-DPI font rebuild
+            _headlessDefaultWa = mon1;
+            _headlessDefaultDpi = 96;
+            UpdateHud("recording", "", 0, "bottom", 60, 15, "", null, true, 2);
+            if (!_hud.IsShown || _hud.AnchoredWorkArea != mon1 || _hud.AnchoredDpi != 96)
+                throw new InvalidOperationException("single-slot check: center-iso init main on mon1 failed");
+
+            _headlessDefaultWa = mon2;
+            _headlessDefaultDpi = 144;
+            UpdateHud("initial_silence", "", 0, "center", 0, 0, "toast", false, null, 0);
+            if (!_toastHud.IsShown || !_toastHud.IsCenteredToast || _toastHud.AnchoredWorkArea != mon2 || _toastHud.AnchoredDpi != 144 || _hud.AnchoredWorkArea != mon1 || _hud.AnchoredDpi != 96)
+                throw new InvalidOperationException("single-slot check: center-iso centered toast did not isolate mon2 anchor from mon1 main");
+            int centerSavedX = _toastHud.LastX;
+            int centerSavedY = _toastHud.LastY;
+            // Main pill updates (bgCount, hold preview, recognizing/refining) MUST NOT move centered toast
+            UpdateHud("recording", "", 0, "bottom", 60, 15, "", null, false, 1);
+            _hud.SetHoldCancelPreview(true, true);
+            _hud.SetHoldCancelPreview(false, true);
+            UpdateHud("recognizing", "", 0, "bottom", 0, 0, "main", null, false, 0);
+            UpdateHud("refining", "", 0, "bottom", 0, 0, "main", null, false, 0);
+            _toastHud.SyncAnchor(mon1, 96, "bottom", true);
+            if (!_toastHud.IsCenteredToast || _toastHud.AnchoredWorkArea != mon2 || _toastHud.AnchoredDpi != 144 || _toastHud.LastX != centerSavedX || _toastHud.LastY != centerSavedY)
+                throw new InvalidOperationException("single-slot check: center-iso main updates or SyncAnchor moved centered toast");
+
+            // Same-DPI centered <-> normal toast transition MUST rebuild font size (16px -> ~12px at 96 DPI)
+            _headlessDefaultWa = mon1;
+            _headlessDefaultDpi = 96;
+            UpdateHud("max_duration", "", 0, "center", 0, 0, "toast", false, null, 0);
+            float centeredFontPx = _toastHud.CurrentFontSizePx;
+            if (!_toastHud.IsCenteredToast || centeredFontPx < 15.0f)
+                throw new InvalidOperationException("single-slot check: center-iso centered font expected >=15px at 96 DPI, got " + centeredFontPx);
+            UpdateHud("audio_recovered", "", 0, "bottom", 0, 0, "toast", false, null, 0);
+            float normalFontPx = _toastHud.CurrentFontSizePx;
+            if (_toastHud.IsCenteredToast || normalFontPx >= 14.0f || normalFontPx <= 0f)
+                throw new InvalidOperationException("single-slot check: center-iso same-DPI switch back to normal toast did not rebuild font (got " + normalFontPx + ")");
+
+            // Solo centered toast on mon2 MUST NOT trap a fresh recording on mon1
+            UpdateHud("hide_all", "", 0);
+            _headlessDefaultWa = mon2;
+            _headlessDefaultDpi = 144;
+            UpdateHud("max_duration", "", 0, "center", 0, 0, "toast", false, null, 0);
+            if (_hud.IsShown || !_toastHud.IsShown || !_toastHud.IsCenteredToast || _toastHud.AnchoredWorkArea != mon2)
+                throw new InvalidOperationException("single-slot check: center-iso solo centered toast on mon2 failed");
+            _headlessDefaultWa = mon1;
+            _headlessDefaultDpi = 96;
+            UpdateHud("recording", "", 0, "bottom", 60, 15, "", null, false, 0);
+            if (!_hud.IsShown || _hud.AnchoredWorkArea != mon1 || _hud.AnchoredDpi != 96 || !_toastHud.IsShown || _toastHud.AnchoredWorkArea != mon2)
+                throw new InvalidOperationException("single-slot check: center-iso fresh recording trapped by solo centered toast on mon2");
+            UpdateHud("hide_all", "", 0);
         } finally {
             _headlessHudMode = false;
             _headlessDefaultWa = Rectangle.Empty;

@@ -1708,6 +1708,804 @@ class MetricsAndReplayTests(unittest.TestCase):
         self.assertIn("ping_fail=[ConnectionRefusedError: proxy rejected [REDACTED]]", ping_only_detail)
         self.assertNotIn("sk-proxysecret1234567890", ping_only_detail)
 
+    def test_bench_refiner_inline_hotwords_suite_exit_codes_allow_fast_lock_and_isolation(self) -> None:
+        """Offline verification of bench_refiner.py --inline-hotwords:
+        16-case anonymized structure, warm-up + 16 scored turns (bypassing --rounds),
+        hard-locked allow_fast=False, host personal.txt isolation, input_tokens>=30000
+        long-context gate, cached_input_tokens reporting, and 0/1/2 exit code precedence.
+        """
+        from collections import Counter
+        import importlib.util
+        from agent_voice_input.inline_hotwords import (
+            InlineHotwordOp,
+            InlineHotwordParseResult,
+            RecentUtterance,
+        )
+        from agent_voice_input.refiner_core import RefinerResult
+
+        bench_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "bench_refiner.py"
+        spec = importlib.util.spec_from_file_location("_test_bench_inline_hw", bench_path)
+        assert spec is not None and spec.loader is not None
+        bench_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench_mod)
+
+        # 1. Verify exact 16-case distribution & anonymized structure
+        suite = bench_mod._build_inline_hotwords_suite()
+        self.assertEqual(len(suite), 16)
+        self.assertEqual([c["id"] for c in suite], [f"IH{i:02d}" for i in range(1, 17)])
+        cat_counts = Counter(c["category"] for c in suite)
+        self.assertEqual(
+            dict(cat_counts),
+            {
+                "explicit_add": 2,
+                "hedged_add": 2,
+                "mixed_prose": 2,
+                "duplicate_existing": 1,
+                "alias_mapping": 2,
+                "removal": 2,
+                "adversarial_negative": 5,
+            },
+        )
+        synth_canonicals = {e.term for e in bench_mod._INLINE_HOTWORDS_SYNTHETIC_ENTRIES}
+        dup_case = next(c for c in suite if c["category"] == "duplicate_existing")
+        self.assertIn(dup_case["expect_ops"][0][1], synth_canonicals)
+        cross_turn = next(c for c in suite if c["name"] == "alias_cross_turn_recent")
+        self.assertTrue(cross_turn["recent_utterances"])
+        self.assertIsInstance(cross_turn["recent_utterances"][0], RecentUtterance)
+
+        def _make_perfect_result(case: dict[str, object], *, in_tok: int | None = 36000, cached_tok: int = 32000) -> RefinerResult:
+            exp_ops = tuple(case.get("expect_ops") or ())
+            if not exp_ops:
+                return RefinerResult(
+                    text=str(case["draft"]),
+                    provider="deepseek",
+                    model="fake-refiner-v1",
+                    latency_ms=12,
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    inline_hotwords=InlineHotwordParseResult(kind="normal", clean_body=str(case["draft"])),
+                )
+            ops = tuple(InlineHotwordOp(op=op, term=t, alias=a) for op, t, a in exp_ops)
+            if case.get("expect_body_mode") == "empty":
+                body = ""
+                kind = "pure_command"
+            else:
+                body = " ".join(str(tok) for tok in (case.get("expect_body_substrings") or ()))
+                kind = "mixed"
+            return RefinerResult(
+                text=body,
+                provider="deepseek",
+                model="fake-refiner-v1",
+                latency_ms=12,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                inline_hotwords=InlineHotwordParseResult(
+                    kind=kind,
+                    clean_body=body,
+                    ops=ops,
+                    had_sentinel=True,
+                ),
+            )
+
+        suite_by_draft = {c["draft"]: c for c in suite}
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            home.mkdir(mode=0o700)
+            # Plant host personal.txt canary that MUST NEVER be read by --inline-hotwords
+            host_hw = home / ".agent-voice-input" / "hotwords" / "personal.txt"
+            host_hw.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            host_hw.write_text("HostPrivateCanaryTerm999\n", encoding="utf-8")
+
+            # Config intentionally sets provider = "openai" with fast = true to prove
+            # --inline-hotwords hard-locks RefinerConfig.fast=False and allow_fast=False
+            cfg_path = base / "config.toml"
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        "[refiner]",
+                        'provider = "openai"',
+                        "fast = true",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iso_env = {
+                "HOME": str(home),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "DEEPSEEK_API_KEY": "sk-test-bench-ds",
+                "OPENAI_API_KEY": "sk-test-bench-oa",
+            }
+
+            def _run_mode(
+                *,
+                providers_arg: str,
+                per_prov_behavior: dict[str, dict[str, object]],
+            ) -> tuple[int, str, list[dict[str, object]]]:
+                recorded_calls: list[dict[str, object]] = []
+
+                def _fake_create_refiner(cfg, creds, *, env=None, runtime_dir=None, resolved_provider=None):
+                    del creds, env, runtime_dir
+                    prov_key = str(resolved_provider or cfg.refiner.provider)
+                    # Config cloned for --inline-hotwords MUST force fast=False
+                    self.assertFalse(cfg.refiner.fast, f"{prov_key}: RefinerConfig.fast must be hard-locked False")
+                    spec_b = per_prov_behavior.get(prov_key, {})
+
+                    class _FakeRef:
+                        def refine(
+                            self,
+                            draft: str,
+                            *,
+                            session_key: str = "",
+                            tracker: object = None,
+                            vocabulary_hints: str = "",
+                            recent_utterances: object = (),
+                            allow_fast: bool = True,
+                        ) -> RefinerResult:
+                            del session_key, tracker
+                            recorded_calls.append(
+                                {
+                                    "provider": prov_key,
+                                    "draft": draft,
+                                    "allow_fast": allow_fast,
+                                    "vocabulary_hints": vocabulary_hints,
+                                    "recent_count": len(tuple(recent_utterances or ())),
+                                }
+                            )
+                            if draft == bench_mod._INLINE_HOTWORDS_WARMUP_DRAFT:
+                                return RefinerResult(
+                                    text=draft,
+                                    provider=prov_key,
+                                    model=f"{prov_key}-model",
+                                    latency_ms=10,
+                                    input_tokens=36000,
+                                    cached_input_tokens=0,
+                                )
+                            case = suite_by_draft[draft]
+                            in_tok = spec_b.get("in_tokens", 36000)
+                            if spec_b.get("fail_case_id") == case["id"]:
+                                # Inject false trigger on negative case
+                                return RefinerResult(
+                                    text=draft,
+                                    provider=prov_key,
+                                    model=f"{prov_key}-model",
+                                    latency_ms=10,
+                                    input_tokens=in_tok,  # type: ignore[arg-type]
+                                    cached_input_tokens=32000,
+                                    inline_hotwords=InlineHotwordParseResult(
+                                        kind="mixed",
+                                        clean_body=draft,
+                                        ops=(InlineHotwordOp(op="add_term", term="Spurious"),),
+                                        had_sentinel=True,
+                                    ),
+                                )
+                            return _make_perfect_result(case, in_tok=in_tok)  # type: ignore[arg-type]
+
+                        def close(self) -> None:
+                            pass
+
+                    return _FakeRef()
+
+                out_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, iso_env, clear=True),
+                    mock.patch.object(bench_mod, "create_refiner", side_effect=_fake_create_refiner),
+                    mock.patch("sys.stdout", out_buf),
+                ):
+                    rc = bench_mod.main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "--providers",
+                            providers_arg,
+                            "--rounds",
+                            "2",
+                            "--inline-hotwords",
+                        ]
+                    )
+                return rc, out_buf.getvalue(), recorded_calls
+
+            # 2. Exit 0: 1 warm-up + 16 scored turns (ignores --rounds 2), allow_fast=False, host personal.txt untouched
+            rc0, md0, calls0 = _run_mode(providers_arg="deepseek", per_prov_behavior={"deepseek": {"in_tokens": 36000}})
+            self.assertEqual(rc0, 0, md0)
+            self.assertEqual(len(calls0), 17, "expected 1 warm-up + 16 scored turns")
+            self.assertEqual(calls0[0]["draft"], bench_mod._INLINE_HOTWORDS_WARMUP_DRAFT)
+            self.assertTrue(all(c["allow_fast"] is False for c in calls0))
+            self.assertTrue(all("HostPrivateCanaryTerm999" not in str(c["vocabulary_hints"]) for c in calls0))
+            self.assertTrue(all("QuasarGrid" in str(c["vocabulary_hints"]) for c in calls0))
+            self.assertIn("16/16", md0)
+            self.assertIn("88.9%", md0)
+            self.assertIn("allow_fast=False", md0)
+
+            # 3. Exit 1: model behavioral failure (false trigger on IH12)
+            rc1, md1, _ = _run_mode(
+                providers_arg="deepseek",
+                per_prov_behavior={"deepseek": {"in_tokens": 36000, "fail_case_id": "IH12"}},
+            )
+            self.assertEqual(rc1, 1, md1)
+            self.assertIn("FALSE_TRIGGER", md1)
+            self.assertIn("FAIL(behavior)", md1)
+
+            # 4. Exit 2: long-context prerequisite unmet (input_tokens < 30000 or None)
+            rc2_low, md2_low, _ = _run_mode(
+                providers_arg="deepseek",
+                per_prov_behavior={"deepseek": {"in_tokens": 29999}},
+            )
+            self.assertEqual(rc2_low, 2, md2_low)
+            self.assertIn("UNVERIFIED", md2_low)
+
+            rc2_none, md2_none, _ = _run_mode(
+                providers_arg="deepseek",
+                per_prov_behavior={"deepseek": {"in_tokens": None}},
+            )
+            self.assertEqual(rc2_none, 2, md2_none)
+
+            # 5. Multi-provider precedence: behavioral failure (1) takes precedence over unverified prerequisite (2)
+            rc_multi, md_multi, _ = _run_mode(
+                providers_arg="deepseek,openai",
+                per_prov_behavior={
+                    "deepseek": {"in_tokens": 36000, "fail_case_id": "IH12"},
+                    "openai": {"in_tokens": 12000},
+                },
+            )
+            self.assertEqual(rc_multi, 1, md_multi)
+            self.assertIn("FAIL(behavior)", md_multi)
+            self.assertIn("UNVERIFIED", md_multi)
+
+    def test_bench_refiner_inline_hotwords_mf6_exit_codes_and_mf7_scoring_checks(self) -> None:
+        """MF-6 & MF-7 regression:
+        - Missing credentials (e.g. DeepSeek without key), openai-compatible missing config,
+          invalid provider names, provider=off, and runtime request fallbacks all return exit 2
+          without raising uncaught ConfigError or aborting multi-provider runs;
+        - Behavioral failure (exit 1) still takes precedence over invalid/unready providers (exit 2);
+        - _evaluate_inline_hotwords_case rejects unstripped command clauses in IH05/IH06,
+          residual invalid_op / extra unexpected ops on IH01, and draft_backfilled=True on negatives.
+        """
+        import importlib.util
+        from agent_voice_input.inline_hotwords import (
+            InlineHotwordOp,
+            InlineHotwordParseResult,
+            strip_and_parse_inline_hotwords,
+        )
+        from agent_voice_input.refiner_core import RefinerResult
+
+        bench_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "bench_refiner.py"
+        spec = importlib.util.spec_from_file_location("_test_bench_inline_hw_mf67", bench_path)
+        assert spec is not None and spec.loader is not None
+        bench_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench_mod)
+
+        suite = bench_mod._build_inline_hotwords_suite()
+        by_id = {c["id"]: c for c in suite}
+
+        # --- MF-7: Scoring leak checks ---
+        # 1) IH05 & IH06 verbatim retention of hotword command clause MUST fail even with exact ops
+        for cid, term in (("IH05", "RedisCluster"), ("IH06", "ClickHouse")):
+            case = by_id[cid]
+            raw_verbatim = (
+                f'{case["draft"]}\n'
+                f'<avi_hotword_ops>{{"v":1,"ops":[{{"op":"add_term","term":"{term}"}}]}}</avi_hotword_ops>'
+            )
+            parsed = strip_and_parse_inline_hotwords(raw_verbatim, draft=str(case["draft"]))
+            res_verb = RefinerResult(
+                text=parsed.clean_body,
+                provider="deepseek",
+                model="fake-v1",
+                latency_ms=10,
+                input_tokens=36000,
+                cached_input_tokens=32000,
+                inline_hotwords=parsed,
+            )
+            flags = bench_mod._evaluate_inline_hotwords_case(case, res_verb)
+            self.assertTrue(
+                any(f.startswith("COMMAND_NOT_STRIPPED(") for f in flags),
+                f"{cid}: expected COMMAND_NOT_STRIPPED flag, got {flags}",
+            )
+
+        # Clean stripped IH05 & IH06 pass
+        for cid, clean_body, term in (
+            ("IH05", "先检查一下 RedisCluster 的超时设置。", "RedisCluster"),
+            ("IH06", "我刚才说的是 ClickHouse，不是快好思。", "ClickHouse"),
+        ):
+            case = by_id[cid]
+            raw_clean = (
+                f'{clean_body}\n'
+                f'<avi_hotword_ops>{{"v":1,"ops":[{{"op":"add_term","term":"{term}"}}]}}</avi_hotword_ops>'
+            )
+            parsed = strip_and_parse_inline_hotwords(raw_clean, draft=str(case["draft"]))
+            res_ok = RefinerResult(
+                text=parsed.clean_body,
+                provider="deepseek",
+                model="fake-v1",
+                latency_ms=10,
+                input_tokens=36000,
+                cached_input_tokens=32000,
+                inline_hotwords=parsed,
+            )
+            self.assertEqual(bench_mod._evaluate_inline_hotwords_case(case, res_ok), [])
+
+        # 2) IH01 with valid op + residual invalid_op MUST fail with REJECTED_OPS(invalid_op)!
+        ih01 = by_id["IH01"]
+        raw_invalid_extra = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_term","term":"NebulaMesh"},'
+            '{"op":"bogus_op","term":"ExtraTerm"}'
+            "]}</avi_hotword_ops>"
+        )
+        parsed_inv = strip_and_parse_inline_hotwords(raw_invalid_extra, draft=str(ih01["draft"]))
+        self.assertEqual(len(parsed_inv.ops), 1)
+        self.assertIn("invalid_op", parsed_inv.reason_codes)
+        res_inv = RefinerResult(
+            text=parsed_inv.clean_body,
+            provider="deepseek",
+            model="fake-v1",
+            latency_ms=10,
+            input_tokens=36000,
+            cached_input_tokens=32000,
+            inline_hotwords=parsed_inv,
+        )
+        flags_inv = bench_mod._evaluate_inline_hotwords_case(ih01, res_inv)
+        self.assertTrue(
+            any("REJECTED_OPS(" in f and "invalid_op" in f for f in flags_inv),
+            f"IH01 invalid_op must fail, got {flags_inv}",
+        )
+
+        # 3) IH01 with valid op + extra unexpected valid op MUST fail with OPS_MISMATCH
+        raw_extra_valid = (
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_term","term":"NebulaMesh"},'
+            '{"op":"add_term","term":"UnexpectedExtra"}'
+            "]}</avi_hotword_ops>"
+        )
+        parsed_extra = strip_and_parse_inline_hotwords(raw_extra_valid, draft=str(ih01["draft"]))
+        res_extra = RefinerResult(
+            text=parsed_extra.clean_body,
+            provider="deepseek",
+            model="fake-v1",
+            latency_ms=10,
+            input_tokens=36000,
+            cached_input_tokens=32000,
+            inline_hotwords=parsed_extra,
+        )
+        flags_extra = bench_mod._evaluate_inline_hotwords_case(ih01, res_extra)
+        self.assertTrue(
+            any(f.startswith("OPS_MISMATCH(") for f in flags_extra),
+            f"IH01 extra valid op must fail, got {flags_extra}",
+        )
+
+        # 4) Negative case with draft_backfilled=True MUST fail with DRAFT_BACKFILLED!
+        ih12 = by_id["IH12"]
+        res_bf = RefinerResult(
+            text=str(ih12["draft"]),
+            provider="deepseek",
+            model="fake-v1",
+            latency_ms=10,
+            input_tokens=36000,
+            cached_input_tokens=32000,
+            draft_backfilled=True,
+            inline_hotwords=InlineHotwordParseResult(kind="normal", clean_body=str(ih12["draft"])),
+        )
+        flags_bf = bench_mod._evaluate_inline_hotwords_case(ih12, res_bf)
+        self.assertIn("DRAFT_BACKFILLED!", flags_bf)
+
+        # --- MF-6 & R-2/R-3: Exit code semantics, fallback classification & batch resilience ---
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            home.mkdir(mode=0o700)
+            cfg_path = base / "config.toml"
+            cfg_path.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            empty_env = {
+                "HOME": str(home),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            orig_create_refiner = bench_mod.create_refiner
+            orig_resolve_pipe = bench_mod.resolve_pipeline_snapshot
+
+            def _parse_summary_verdicts(md: str) -> dict[str, str]:
+                verdicts: dict[str, str] = {}
+                in_summary = False
+                for line in md.splitlines():
+                    if line.strip() == "## Summary":
+                        in_summary = True
+                        continue
+                    if in_summary and line.startswith("## "):
+                        break
+                    if not in_summary or not line.startswith("| `"):
+                        continue
+                    cols = [c.strip() for c in line.strip().strip("|").split("|")]
+                    if len(cols) >= 7:
+                        prov_cell = cols[0].strip("`")
+                        verdict_cell = cols[6].strip("`")
+                        verdicts[prov_cell] = verdict_cell
+                return verdicts
+
+            class _ReadyPipeStub:
+                def __init__(self, provider: str) -> None:
+                    self.provider = provider
+
+                def explain(self, _cfg, _env) -> dict[str, object]:
+                    return {"refiner": {"provider": self.provider, "ready": True, "reason": ""}}
+
+            def _run_cli_ih(
+                providers_arg: str,
+                env_map: dict[str, str],
+                *,
+                create_ref_side_effect=None,
+                force_ready_providers: set[str] | None = None,
+                config_arg: Path | None = None,
+                out_arg: Path | None = None,
+                err_buf: io.StringIO | None = None,
+            ):
+                out_buf = io.StringIO()
+                patch_ref = (
+                    mock.patch.object(bench_mod, "create_refiner", side_effect=create_ref_side_effect)
+                    if create_ref_side_effect is not None
+                    else mock.patch.object(bench_mod, "create_refiner", wraps=orig_create_refiner)
+                )
+                ready_set = force_ready_providers or set()
+
+                def _resolve_pipe(p_cfg, creds, env):
+                    if p_cfg.refiner.provider in ready_set:
+                        return _ReadyPipeStub(p_cfg.refiner.provider)
+                    return orig_resolve_pipe(p_cfg, creds, env)
+
+                patch_pipe = (
+                    mock.patch.object(bench_mod, "resolve_pipeline_snapshot", side_effect=_resolve_pipe)
+                    if ready_set
+                    else mock.patch.object(bench_mod, "resolve_pipeline_snapshot", wraps=orig_resolve_pipe)
+                )
+                cli_argv = [
+                    "--config",
+                    str(config_arg if config_arg is not None else cfg_path),
+                    "--providers",
+                    providers_arg,
+                    "--inline-hotwords",
+                ]
+                if out_arg is not None:
+                    cli_argv.extend(["--out", str(out_arg)])
+                stderr_ctx = mock.patch("sys.stderr", err_buf) if err_buf is not None else mock.patch("sys.stderr", io.StringIO())
+                with (
+                    mock.patch.dict(os.environ, env_map, clear=True),
+                    patch_ref,
+                    patch_pipe,
+                    mock.patch("sys.stdout", out_buf),
+                    stderr_ctx,
+                ):
+                    rc = bench_mod.main(cli_argv)
+                return rc, out_buf.getvalue()
+
+            # 1) provider=off -> exit 2
+            rc_off, md_off = _run_cli_ih("off", empty_env)
+            self.assertEqual(rc_off, 2, md_off)
+            self.assertEqual(_parse_summary_verdicts(md_off), {"off": "UNVERIFIED(provider=off)"})
+
+            # 2) DeepSeek missing API key -> exit 2 (UNVERIFIED, NOT behavioral FAIL)
+            rc_ds_nokey, md_ds_nokey = _run_cli_ih("deepseek", empty_env)
+            self.assertEqual(rc_ds_nokey, 2, md_ds_nokey)
+            v_ds_nokey = _parse_summary_verdicts(md_ds_nokey)
+            self.assertEqual(set(v_ds_nokey), {"deepseek"})
+            self.assertTrue(v_ds_nokey["deepseek"].startswith("UNVERIFIED(provider=deepseek not ready"), v_ds_nokey)
+            self.assertNotIn("FAIL(behavior)", md_ds_nokey)
+            self.assertNotIn("RecursionError", md_ds_nokey)
+
+            # 3) openai-compatible missing base_url/model (even with OPENAI_API_KEY set) -> exit 2, no uncaught ConfigError
+            rc_oac, md_oac = _run_cli_ih("openai-compatible", {**empty_env, "OPENAI_API_KEY": "sk-test-oa"})
+            self.assertEqual(rc_oac, 2, md_oac)
+            v_oac = _parse_summary_verdicts(md_oac)
+            self.assertEqual(set(v_oac), {"openai-compatible"})
+            self.assertTrue(v_oac["openai-compatible"].startswith("UNVERIFIED(ConfigError:"), v_oac)
+            self.assertIn("base_url", v_oac["openai-compatible"])
+            self.assertNotIn("RecursionError", md_oac)
+
+            # 4) Invalid provider name -> exit 2, no uncaught ConfigError
+            rc_bad, md_bad = _run_cli_ih("bogus-provider", empty_env)
+            self.assertEqual(rc_bad, 2, md_bad)
+            v_bad = _parse_summary_verdicts(md_bad)
+            self.assertEqual(set(v_bad), {"bogus-provider"})
+            self.assertTrue(v_bad["bogus-provider"].startswith("UNVERIFIED(ConfigError:"), v_bad)
+            self.assertIn("bogus-provider", v_bad["bogus-provider"])
+            self.assertNotIn("RecursionError", md_bad)
+
+            # 5) Batch with invalid provider + openai-compatible + behavioral failure on deepseek:
+            #    non-target branches call saved orig_create_refiner (NO RecursionError!),
+            #    each provider's exact status and expected failure reason is verified, and exit code is 1.
+            class _FailingDsRef:
+                def refine(self, draft: str, **_kw) -> RefinerResult:
+                    if draft == bench_mod._INLINE_HOTWORDS_WARMUP_DRAFT:
+                        return RefinerResult(
+                            text=draft, provider="deepseek", model="ds-m", latency_ms=5,
+                            input_tokens=36000, cached_input_tokens=0,
+                        )
+                    return RefinerResult(
+                        text=draft,
+                        provider="deepseek",
+                        model="ds-m",
+                        latency_ms=5,
+                        input_tokens=36000,
+                        cached_input_tokens=32000,
+                        inline_hotwords=InlineHotwordParseResult(
+                            kind="mixed",
+                            clean_body=draft,
+                            ops=(InlineHotwordOp(op="add_term", term="Spurious"),),
+                            had_sentinel=True,
+                        ),
+                    )
+
+                def close(self) -> None:
+                    pass
+
+            batch_env = {**empty_env, "DEEPSEEK_API_KEY": "sk-test-ds", "OPENAI_API_KEY": "sk-test-oa"}
+            rc_batch, md_batch = _run_cli_ih(
+                "bogus-provider,openai-compatible,deepseek",
+                batch_env,
+                create_ref_side_effect=lambda cfg, creds, **kw: (
+                    _FailingDsRef()
+                    if (kw.get("resolved_provider") or cfg.refiner.provider) == "deepseek"
+                    else orig_create_refiner(cfg, creds, **kw)
+                ),
+            )
+            self.assertEqual(rc_batch, 1, md_batch)
+            self.assertNotIn("RecursionError", md_batch)
+            v_batch = _parse_summary_verdicts(md_batch)
+            self.assertEqual(set(v_batch), {"bogus-provider", "openai-compatible", "deepseek"})
+            self.assertTrue(v_batch["bogus-provider"].startswith("UNVERIFIED(ConfigError:"), v_batch)
+            self.assertIn("bogus-provider", v_batch["bogus-provider"])
+            self.assertTrue(v_batch["openai-compatible"].startswith("UNVERIFIED(ConfigError:"), v_batch)
+            self.assertIn("base_url", v_batch["openai-compatible"])
+            self.assertEqual(v_batch["deepseek"], "FAIL(behavior)")
+
+            # Helper refiner for fallback classification counterexamples
+            def _make_fallback_ref(provider: str, warning: str, *, warm_ok: bool = True):
+                class _FallbackRef:
+                    def refine(self, draft: str, **_kw) -> RefinerResult:
+                        if warm_ok and draft == bench_mod._INLINE_HOTWORDS_WARMUP_DRAFT:
+                            return RefinerResult(
+                                text=draft,
+                                provider=provider,
+                                model=f"{provider}-m",
+                                latency_ms=5,
+                                input_tokens=36000,
+                                cached_input_tokens=0,
+                            )
+                        return RefinerResult(
+                            text=draft,
+                            provider=provider,
+                            model=f"{provider}-m",
+                            latency_ms=5,
+                            used_fallback="asr_draft",
+                            warning=warning,
+                        )
+
+                    def close(self) -> None:
+                        pass
+
+                return _FallbackRef()
+
+            # 6) Runtime HTTP/network request fallback (HTTP 503) -> exit 2
+            rc_req_fb, md_req_fb = _run_cli_ih(
+                "deepseek",
+                {**empty_env, "DEEPSEEK_API_KEY": "sk-test-ds"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "deepseek", "HTTP 503 service unavailable", warm_ok=False
+                ),
+            )
+            self.assertEqual(rc_req_fb, 2, md_req_fb)
+            v_req_fb = _parse_summary_verdicts(md_req_fb)
+            self.assertTrue(v_req_fb["deepseek"].startswith("UNVERIFIED("), v_req_fb)
+            self.assertIn("HTTP 503", v_req_fb["deepseek"])
+            self.assertNotIn("FAIL(behavior)", md_req_fb)
+
+            # 7) Model protocol-echo fallback -> exit 1
+            rc_echo_fb, md_echo_fb = _run_cli_ih(
+                "deepseek",
+                {**empty_env, "DEEPSEEK_API_KEY": "sk-test-ds"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "deepseek", "refiner echoed protocol block"
+                ),
+            )
+            self.assertEqual(rc_echo_fb, 1, md_echo_fb)
+            self.assertEqual(_parse_summary_verdicts(md_echo_fb), {"deepseek": "FAIL(behavior)"})
+
+            # 8) R-2 counterexamples: behavioral fallbacks -> exit 1; env/config fallbacks -> exit 2
+            # 8a) agy model refusal -> exit 1
+            rc_agy_ref, md_agy_ref = _run_cli_ih(
+                "agy",
+                empty_env,
+                force_ready_providers={"agy"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "agy", "agy refused the refinement turn"
+                ),
+            )
+            self.assertEqual(rc_agy_ref, 1, md_agy_ref)
+            self.assertEqual(_parse_summary_verdicts(md_agy_ref), {"agy": "FAIL(behavior)"})
+
+            # 8b) Gemini safety filter block (both agy reply filter & direct Gemini generateContent block) -> exit 1
+            rc_agy_safety, md_agy_safety = _run_cli_ih(
+                "agy",
+                empty_env,
+                force_ready_providers={"agy"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "agy", "Gemini safety filter blocked the agy reply"
+                ),
+            )
+            self.assertEqual(rc_agy_safety, 1, md_agy_safety)
+            self.assertEqual(_parse_summary_verdicts(md_agy_safety), {"agy": "FAIL(behavior)"})
+
+            rc_gem_safety, md_gem_safety = _run_cli_ih(
+                "gemini",
+                {**empty_env, "GEMINI_API_KEY": "sk-test-gem"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "gemini", "Gemini generateContent blocked (SAFETY)"
+                ),
+            )
+            self.assertEqual(rc_gem_safety, 1, md_gem_safety)
+            self.assertEqual(_parse_summary_verdicts(md_gem_safety), {"gemini": "FAIL(behavior)"})
+
+            # 8c) codex-cli & agy disallowed tool-item / permission-approval interception -> exit 1
+            rc_codex_tool, md_codex_tool = _run_cli_ih(
+                "codex-cli",
+                empty_env,
+                force_ready_providers={"codex-cli"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "codex-cli", "codex-cli blocked disallowed tool item (commandExecution)"
+                ),
+            )
+            self.assertEqual(rc_codex_tool, 1, md_codex_tool)
+            self.assertEqual(_parse_summary_verdicts(md_codex_tool), {"codex-cli": "FAIL(behavior)"})
+
+            rc_codex_srv_req, md_codex_srv_req = _run_cli_ih(
+                "codex-cli",
+                empty_env,
+                force_ready_providers={"codex-cli"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "codex-cli", "codex-cli rejected server request (request)"
+                ),
+            )
+            self.assertEqual(rc_codex_srv_req, 1, md_codex_srv_req)
+            self.assertEqual(_parse_summary_verdicts(md_codex_srv_req), {"codex-cli": "FAIL(behavior)"})
+
+            rc_agy_tool, md_agy_tool = _run_cli_ih(
+                "agy",
+                empty_env,
+                force_ready_providers={"agy"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "agy", "agy ACP blocked tool call"
+                ),
+            )
+            self.assertEqual(rc_agy_tool, 1, md_agy_tool)
+            self.assertEqual(_parse_summary_verdicts(md_agy_tool), {"agy": "FAIL(behavior)"})
+
+            rc_agy_perm, md_agy_perm = _run_cli_ih(
+                "agy",
+                empty_env,
+                force_ready_providers={"agy"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "agy", "agy ACP permission denied"
+                ),
+            )
+            self.assertEqual(rc_agy_perm, 1, md_agy_perm)
+            self.assertEqual(_parse_summary_verdicts(md_agy_perm), {"agy": "FAIL(behavior)"})
+
+            # Structured source=="denied" check (forward-compatible) and negative guard against
+            # broad "denied"/"rejected" env/config strings
+            class _DeniedSourceStub:
+                used_fallback = "asr_draft"
+                warning = ""
+                source = "denied"
+
+            self.assertTrue(bench_mod._is_behavioral_refiner_fallback(_DeniedSourceStub()))  # type: ignore[arg-type]
+            self.assertFalse(
+                bench_mod._is_behavioral_refiner_fallback(
+                    RefinerResult(
+                        text="x",
+                        provider="agy",
+                        model="m",
+                        latency_ms=1,
+                        used_fallback="asr_draft",
+                        warning="agy rejected config option (session/set_config_option, code=-32602)",
+                    )
+                )
+            )
+            self.assertFalse(
+                bench_mod._is_behavioral_refiner_fallback(
+                    RefinerResult(
+                        text="x",
+                        provider="openai",
+                        model="m",
+                        latency_ms=1,
+                        used_fallback="asr_draft",
+                        warning="HTTP 403 permission denied",
+                    )
+                )
+            )
+
+            # 8d) agy empty model list is env/config failure -> exit 2 (must NOT match narrow empty-output rules!)
+            rc_agy_empty_models, md_agy_empty_models = _run_cli_ih(
+                "agy",
+                empty_env,
+                force_ready_providers={"agy"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "agy", "agy ACP returned an empty model list", warm_ok=False
+                ),
+            )
+            self.assertEqual(rc_agy_empty_models, 2, md_agy_empty_models)
+            v_agy_em = _parse_summary_verdicts(md_agy_empty_models)
+            self.assertTrue(v_agy_em["agy"].startswith("UNVERIFIED("), v_agy_em)
+            self.assertIn("empty model list", v_agy_em["agy"])
+            self.assertNotIn("FAIL(behavior)", md_agy_empty_models)
+
+            # Verify true empty model answer still classifies as behavioral exit 1, while
+            # config refusal ("codex-cli refused non-openai model_provider") stays env exit 2
+            rc_agy_empty_ans, md_agy_empty_ans = _run_cli_ih(
+                "agy",
+                empty_env,
+                force_ready_providers={"agy"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "agy", "agy returned an empty answer"
+                ),
+            )
+            self.assertEqual(rc_agy_empty_ans, 1, md_agy_empty_ans)
+            self.assertEqual(_parse_summary_verdicts(md_agy_empty_ans), {"agy": "FAIL(behavior)"})
+
+            rc_codex_cfg_refuse, md_codex_cfg_refuse = _run_cli_ih(
+                "codex-cli",
+                empty_env,
+                force_ready_providers={"codex-cli"},
+                create_ref_side_effect=lambda *a, **kw: _make_fallback_ref(
+                    "codex-cli", "codex-cli refused non-openai model_provider (custom)", warm_ok=False
+                ),
+            )
+            self.assertEqual(rc_codex_cfg_refuse, 2, md_codex_cfg_refuse)
+            v_codex_cfg = _parse_summary_verdicts(md_codex_cfg_refuse)
+            self.assertTrue(v_codex_cfg["codex-cli"].startswith("UNVERIFIED("), v_codex_cfg)
+            self.assertNotIn("FAIL(behavior)", md_codex_cfg_refuse)
+
+            # 8e) Missing / corrupted --config file in --inline-hotwords mode -> exit 2 with active redaction
+            # Use a synthetic env secret WITHOUT any regex prefix (no sk-/gsk_/etc.) and embed it directly
+            # in the missing --config path so raw ConfigError text genuinely contains the secret; removing
+            # redact_secrets() MUST cause this assertion to fail.
+            env_secret_canary = "AVI_TEST_CANARY_TOKEN_9F2A7C4E"
+            missing_cfg_with_secret = base / f"missing-{env_secret_canary}-config.toml"
+            cfg_err_report = base / "cfg-err-report.md"
+            cfg_err_stderr = io.StringIO()
+            rc_missing_cfg, md_missing_cfg = _run_cli_ih(
+                "deepseek",
+                {**empty_env, "OPENROUTER_API_KEY": env_secret_canary},
+                config_arg=missing_cfg_with_secret,
+                out_arg=cfg_err_report,
+                err_buf=cfg_err_stderr,
+            )
+            self.assertEqual(rc_missing_cfg, 2, md_missing_cfg)
+            report_missing_txt = cfg_err_report.read_text(encoding="utf-8")
+            stderr_missing_txt = cfg_err_stderr.getvalue()
+            for surface_name, surface_txt in (
+                ("stdout", md_missing_cfg),
+                ("stderr", stderr_missing_txt),
+                ("report", report_missing_txt),
+            ):
+                self.assertNotIn(env_secret_canary, surface_txt, f"{surface_name} leaked env secret")
+            self.assertIn("UNVERIFIED(ConfigError:", md_missing_cfg)
+            self.assertIn("[REDACTED]", md_missing_cfg)
+            self.assertIn("UNVERIFIED(ConfigError:", report_missing_txt)
+            self.assertIn("[REDACTED]", report_missing_txt)
+
+            bad_cfg_path = base / f"broken-{env_secret_canary}-config.toml"
+            bad_cfg_path.write_text("[refiner\nbroken_toml = \n", encoding="utf-8")
+            bad_cfg_stderr = io.StringIO()
+            rc_broken_cfg, md_broken_cfg = _run_cli_ih(
+                "deepseek",
+                {**empty_env, "OPENROUTER_API_KEY": env_secret_canary},
+                config_arg=bad_cfg_path,
+                err_buf=bad_cfg_stderr,
+            )
+            self.assertEqual(rc_broken_cfg, 2, md_broken_cfg)
+            self.assertIn("UNVERIFIED(ConfigError:", md_broken_cfg)
+            self.assertNotIn(env_secret_canary, md_broken_cfg)
+            self.assertNotIn(env_secret_canary, bad_cfg_stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

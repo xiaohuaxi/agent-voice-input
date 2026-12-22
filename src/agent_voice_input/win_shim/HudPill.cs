@@ -7,8 +7,9 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 public struct HudLayoutMetrics {
-    public int Width, Height, MaxWidth, PadL, PadR, Dpi;
-    public bool IsToast, IsWaveRecording, Truncated, IsCountdownWarning;
+    public int X, Y, Width, Height, MaxWidth, PadL, PadR, Dpi;
+    public bool IsToast, IsCentered, IsWaveRecording, Truncated, IsCountdownWarning;
+    public float FontSizePx;
     public int BgCount;
     public Rectangle DurRect, WaveRect, HintRect, BadgeRect, IconRect, MainTextRect;
     public int DurMeasuredW, DurSlotW, HintMeasuredW, HintSlotW, BadgeMeasuredW, BadgeSlotW, MainMeasuredW, HintSegMeasuredW;
@@ -53,8 +54,8 @@ public sealed class HudPillForm : Form {
     private static readonly Color WarnBadgeTextColor = Color.FromArgb(255, 254, 243, 199);
     private static readonly float[] BellWeight = new float[] { 1.00f, 0.92f, 0.78f, 0.58f, 0.40f };
     private readonly bool _isToast;
-    private Font _font, _badgeFont;
-    private bool _ownsFont, _ownsBadgeFont, _cjkFont;
+    private Font _font, _hintFont, _badgeFont;
+    private bool _ownsFont, _ownsHintFont, _ownsBadgeFont, _cjkFont, _centeredFont;
     private int _dpi = 96;
     private readonly System.Windows.Forms.Timer _hideTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer _animTimer = new System.Windows.Forms.Timer();
@@ -74,6 +75,8 @@ public sealed class HudPillForm : Form {
     private int _showUpdates = 0;
 
     public bool IsToast { get { return _isToast; } }
+    public bool IsCenteredToast { get { return _isToast && string.Equals((_position ?? "").Trim(), "center", StringComparison.OrdinalIgnoreCase); } }
+    public float CurrentFontSizePx { get { return (_font != null) ? _font.Size : 0f; } }
     public bool IsShown { get { return _shown; } }
     public string CurrentText { get { return _text; } }
     public string CurrentStateName { get { return _stateName; } }
@@ -142,11 +145,51 @@ public sealed class HudPillForm : Form {
         return false;
     }
 
-    private static Font CreateHudFont(bool preferCjk, int dpi, bool isToast, out bool owns) {
+    private static Font CreateHudFont(bool preferCjk, int dpi, bool isToast, bool isCentered, out bool owns) {
+        if (isToast && isCentered) {
+            float centerPx = Math.Max(14f, (float)Math.Round(16.0f * dpi / 96.0f));
+            string[] centerFams = preferCjk
+                ? new string[] { "Microsoft YaHei UI", "Segoe UI Semibold", "Segoe UI" }
+                : new string[] { "Segoe UI Semibold", "Segoe UI", "Microsoft YaHei UI" };
+            foreach (string n in centerFams) {
+                try {
+                    using (FontFamily ff = new FontFamily(n)) {
+                        FontStyle st = FontStyle.Regular;
+                        if (!preferCjk && string.Equals(n, "Segoe UI", StringComparison.OrdinalIgnoreCase) && ff.IsStyleAvailable(FontStyle.Bold)) {
+                            st = FontStyle.Bold;
+                        } else if (!ff.IsStyleAvailable(FontStyle.Regular)) {
+                            st = FontStyle.Bold;
+                        }
+                        owns = true;
+                        return new Font(ff, centerPx, st, GraphicsUnit.Pixel);
+                    }
+                } catch { }
+            }
+            try { owns = true; return new Font(FontFamily.GenericSansSerif, centerPx, FontStyle.Regular, GraphicsUnit.Pixel); }
+            catch { owns = false; return SystemFonts.DefaultFont; }
+        }
         float pxSize = isToast
             ? Math.Max(11f, (float)Math.Round(12.25f * dpi / 96.0f))
             : Math.Max(12f, (float)Math.Round(13.0f * dpi / 96.0f));
         string[] fams = (isToast || preferCjk)
+            ? new string[] { "Microsoft YaHei UI", "Segoe UI" }
+            : new string[] { "Segoe UI", "Microsoft YaHei UI" };
+        foreach (string n in fams) {
+            try {
+                using (FontFamily ff = new FontFamily(n)) {
+                    FontStyle st = ff.IsStyleAvailable(FontStyle.Regular) ? FontStyle.Regular : FontStyle.Bold;
+                    owns = true;
+                    return new Font(ff, pxSize, st, GraphicsUnit.Pixel);
+                }
+            } catch { }
+        }
+        try { owns = true; return new Font(FontFamily.GenericSansSerif, pxSize, FontStyle.Regular, GraphicsUnit.Pixel); }
+        catch { owns = false; return SystemFonts.DefaultFont; }
+    }
+
+    private static Font CreateCenteredHintFont(bool preferCjk, int dpi, out bool owns) {
+        float pxSize = Math.Max(14f, (float)Math.Round(16.0f * dpi / 96.0f));
+        string[] fams = preferCjk
             ? new string[] { "Microsoft YaHei UI", "Segoe UI" }
             : new string[] { "Segoe UI", "Microsoft YaHei UI" };
         foreach (string n in fams) {
@@ -186,12 +229,22 @@ public sealed class HudPillForm : Form {
         catch { owns = false; return SystemFonts.DefaultFont; }
     }
 
-    private void EnsureFontsFor(bool wantCjk, int dpi) {
+    private void EnsureFontsFor(bool wantCjk, int dpi, bool wantCentered) {
+        bool effCentered = _isToast && wantCentered;
         bool dpiChanged = (dpi != _dpi);
-        if (_font == null || wantCjk != _cjkFont || dpiChanged) {
+        bool styleChanged = (wantCjk != _cjkFont) || dpiChanged || (effCentered != _centeredFont);
+        if (_font == null || styleChanged) {
             if (_ownsFont && _font != null) _font.Dispose();
-            _cjkFont = wantCjk; _dpi = dpi;
-            _font = CreateHudFont(_cjkFont, _dpi, _isToast, out _ownsFont);
+            _cjkFont = wantCjk; _dpi = dpi; _centeredFont = effCentered;
+            _font = CreateHudFont(_cjkFont, _dpi, _isToast, _centeredFont, out _ownsFont);
+        }
+        if (effCentered && (_hintFont == null || styleChanged)) {
+            if (_ownsHintFont && _hintFont != null) _hintFont.Dispose();
+            _hintFont = CreateCenteredHintFont(_cjkFont, _dpi, out _ownsHintFont);
+        } else if (!effCentered && _hintFont != null) {
+            if (_ownsHintFont) _hintFont.Dispose();
+            _hintFont = null;
+            _ownsHintFont = false;
         }
         if (_badgeFont == null || dpiChanged) {
             if (_ownsBadgeFont && _badgeFont != null) _badgeFont.Dispose();
@@ -289,19 +342,20 @@ public sealed class HudPillForm : Form {
                 }
             } else if (kind == "warning") {
                 float cx = x + box * 0.5f;
-                float strokeW = Math.Max(1.5f, 1.8f * dpiScale);
+                float strokeW = Math.Max(1.5f, Math.Max(1.8f * dpiScale, box * 0.13f));
                 using (Pen p = new Pen(color, strokeW)) {
                     p.StartCap = LineCap.Round;
                     p.EndCap = LineCap.Round;
-                    g.DrawLine(p, cx, y + box * 0.15f, cx, y + box * 0.52f);
+                    g.DrawLine(p, cx, y + box * 0.15f, cx, y + box * 0.54f);
                 }
-                float dotD = Math.Max(2.0f, 2.1f * dpiScale);
+                float dotD = Math.Max(2.0f, Math.Max(2.1f * dpiScale, box * 0.17f));
                 using (SolidBrush b = new SolidBrush(color)) {
-                    g.FillEllipse(b, cx - dotD * 0.5f, y + box * 0.80f - dotD * 0.5f, dotD, dotD);
+                    g.FillEllipse(b, cx - dotD * 0.5f, y + box * 0.81f - dotD * 0.5f, dotD, dotD);
                 }
             } else {
-                float ins = 1.8f * dpiScale;
-                using (Pen p = new Pen(color, 1.8f * dpiScale)) {
+                float ins = Math.Max(1.8f * dpiScale, box * 0.18f);
+                float strokeW = Math.Max(1.5f, Math.Max(1.8f * dpiScale, box * 0.13f));
+                using (Pen p = new Pen(color, strokeW)) {
                     p.StartCap = LineCap.Round;
                     p.EndCap = LineCap.Round;
                     g.DrawLine(p, x + ins, y + ins, x + box - ins, y + box - ins);
@@ -318,7 +372,8 @@ public sealed class HudPillForm : Form {
         _isToast = isToast;
         _cjkFont = VoiceWinShim.GetHostUiCulture().StartsWith("zh", StringComparison.OrdinalIgnoreCase);
         _dpi = VoiceWinShim.GetTargetDpi(IntPtr.Zero);
-        _font = CreateHudFont(_cjkFont, _dpi, _isToast, out _ownsFont);
+        _centeredFont = false;
+        _font = CreateHudFont(_cjkFont, _dpi, _isToast, false, out _ownsFont);
         _badgeFont = CreateBadgeFont(_dpi, out _ownsBadgeFont);
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual;
@@ -371,7 +426,7 @@ public sealed class HudPillForm : Form {
         _anchoredWorkArea = (workAreaOverride.HasValue && workAreaOverride.Value.Width > 0 && workAreaOverride.Value.Height > 0)
             ? workAreaOverride.Value
             : VoiceWinShim.GetTargetWorkArea(fgHwnd);
-        EnsureFontsFor(HasCjk(_text), dpi);
+        EnsureFontsFor(HasCjk(_text), dpi, IsCenteredToast);
         if (waveMode && !_isToast) {
             _maxDurationSec = (maxDurationSec > 0) ? maxDurationSec : 0;
             _warnRemainSec = (_maxDurationSec > 0) ? ((warnRemainSec > 0) ? warnRemainSec : VoiceWinShim.RecordingCountdownWarnSec(_maxDurationSec)) : 0;
@@ -404,11 +459,12 @@ public sealed class HudPillForm : Form {
     }
 
     public void SyncAnchor(Rectangle workArea, int dpi, string position, bool headlessNoShow = false) {
+        if (IsCenteredToast) return;
         if (!_shown || IsDisposed || workArea.Width <= 0 || workArea.Height <= 0) return;
         _anchoredWorkArea = workArea;
         if (!string.IsNullOrEmpty(position)) _position = position;
         if (dpi > 0 && dpi != _dpi) {
-            EnsureFontsFor(_cjkFont, dpi);
+            EnsureFontsFor(_cjkFont, dpi, false);
         }
         if (headlessNoShow) {
             int dx, dy; HudLayoutMetrics dm;
@@ -438,7 +494,7 @@ public sealed class HudPillForm : Form {
             for (int i = 0; i < n; i++) _barNorms[i] = barNormsOverride[i];
         }
         int clampedDpi = (dpi < 96) ? 96 : ((dpi > 480) ? 480 : dpi);
-        EnsureFontsFor(HasCjk(_text), clampedDpi);
+        EnsureFontsFor(HasCjk(_text), clampedDpi, IsCenteredToast);
         int dummyX, dummyY;
         return BuildPillPArgbBitmap(workArea, out dummyX, out dummyY, out layout);
     }
@@ -446,10 +502,15 @@ public sealed class HudPillForm : Form {
     private Bitmap BuildPillPArgbBitmap(Rectangle wa, out int x, out int y, out HudLayoutMetrics layout) {
         string iconSeg, mainSeg, hintSeg; bool spBeforeHint;
         VoiceWinShim.SplitHudSegments(_text, out iconSeg, out mainSeg, out hintSeg, out spBeforeHint);
-        int padL = _isToast ? ScalePx(12) : ScalePx(15);
-        int padR = _isToast ? ScalePx(12) : ((_isWaveRecording && _bgCount > 0) ? ScalePx(10) : ScalePx(15));
-        int minW = _isToast ? ScalePx(56) : ScalePx(64);
-        int maxW = Math.Max(minW, Math.Min(ScalePx(680), wa.Width - ScalePx(24)));
+        bool isCentered = IsCenteredToast;
+        int padL = isCentered ? ScalePx(20) : (_isToast ? ScalePx(12) : ScalePx(15));
+        int padR = isCentered ? ScalePx(24) : (_isToast ? ScalePx(12) : ((_isWaveRecording && _bgCount > 0) ? ScalePx(10) : ScalePx(15)));
+        int maxW = isCentered
+            ? Math.Max(ScalePx(64), Math.Min(ScalePx(600), wa.Width - ScalePx(48)))
+            : Math.Max(_isToast ? ScalePx(56) : ScalePx(64), Math.Min(ScalePx(680), wa.Width - ScalePx(24)));
+        int minW = isCentered
+            ? Math.Min(ScalePx(220), maxW)
+            : (_isToast ? ScalePx(56) : ScalePx(64));
 
         float dpiScale = _dpi / 96.0f;
         int textDy = _cjkFont ? -Math.Max(1, (int)Math.Round(0.5f * dpiScale)) : -ScalePx(1);
@@ -464,6 +525,7 @@ public sealed class HudPillForm : Form {
         Color effBg = _bgColor, effBorder = _borderColor, effMain = _mainColor, effHintCol = _hintColor;
         Color effWaveActive = RecWaveActiveColor, effWaveQuiet = RecWaveQuietColor;
         Color effBadgeBg = RecBadgeBgColor, effBadgeBorder = RecBadgeBorderColor, effBadgeText = RecBadgeTextColor;
+        Font hintDrawFont = (isCentered && _hintFont != null) ? _hintFont : _font;
 
         if (_isWaveRecording) {
             long elapsedSec = GetEffectiveElapsedSec();
@@ -540,10 +602,14 @@ public sealed class HudPillForm : Form {
                 effHintCol = WarnHintColor;
                 effHint = hintSeg;
             }
-            iconBox = (iconSeg.Length > 0 || (_isToast && !string.IsNullOrEmpty(_iconKind))) ? ScalePx(11) : 0;
+            iconBox = (iconSeg.Length > 0 || (_isToast && !string.IsNullOrEmpty(_iconKind)))
+                ? (isCentered ? ScalePx(18) : ScalePx(11))
+                : 0;
             mainSz = (mainSeg.Length > 0) ? TextRenderer.MeasureText(mainSeg, _font, new Size(int.MaxValue, int.MaxValue), MeasureFlags) : Size.Empty;
-            hintSz = (hintSeg.Length > 0) ? TextRenderer.MeasureText(hintSeg, _font, new Size(int.MaxValue, int.MaxValue), MeasureFlags) : Size.Empty;
-            iconGap = (iconBox > 0 && (mainSeg.Length > 0 || hintSeg.Length > 0)) ? ScalePx(6) : 0;
+            hintSz = (hintSeg.Length > 0) ? TextRenderer.MeasureText(hintSeg, hintDrawFont, new Size(int.MaxValue, int.MaxValue), MeasureFlags) : Size.Empty;
+            iconGap = (iconBox > 0 && (mainSeg.Length > 0 || hintSeg.Length > 0))
+                ? (isCentered ? ScalePx(10) : ScalePx(6))
+                : 0;
             hintGap = (hintSeg.Length > 0 && mainSeg.Length > 0) ? ScalePx(spBeforeHint ? 4 : 2) : 0;
             totalTextW = iconBox + iconGap + mainSz.Width + hintGap + hintSz.Width;
             textH = Math.Max(iconBox, Math.Max(mainSz.Height, hintSz.Height));
@@ -554,10 +620,20 @@ public sealed class HudPillForm : Form {
         int rawW = Math.Max(minW, totalTextW + padL + padR);
         bool truncated = rawW > maxW;
         int w = Math.Min(maxW, rawW);
-        int h = _isToast ? Math.Max(ScalePx(30), textH + ScalePx(10)) : Math.Max(ScalePx(34), textH + ScalePx(14));
+        int h = isCentered
+            ? Math.Max(ScalePx(52), textH + ScalePx(24))
+            : (_isToast ? Math.Max(ScalePx(30), textH + ScalePx(10)) : Math.Max(ScalePx(34), textH + ScalePx(14)));
         bool isTop = string.Equals((_position ?? "").Trim(), "top", StringComparison.OrdinalIgnoreCase);
         x = wa.Left + (wa.Width - w) / 2;
-        if (_isToast) {
+        if (isCentered) {
+            int minY = wa.Top + ScalePx(8);
+            int maxY = Math.Max(minY, wa.Bottom - h - ScalePx(8));
+            int rawY = wa.Top + (int)Math.Round(wa.Height * 0.45 - h / 2.0);
+            y = Math.Max(minY, Math.Min(maxY, rawY));
+            effBorder = (_iconKind == "warning")
+                ? Color.FromArgb(204, 251, 191, 36)
+                : Color.FromArgb(209, 248, 113, 113);
+        } else if (_isToast) {
             int mainSlotH = VoiceWinShim.GetMainSlotHeight(ScalePx(34));
             y = isTop
                 ? (wa.Top + ScalePx(36) + mainSlotH + ScalePx(8))
@@ -567,8 +643,9 @@ public sealed class HudPillForm : Form {
         }
 
         layout = new HudLayoutMetrics {
-            Width = w, Height = h, MaxWidth = maxW, PadL = padL, PadR = padR, Dpi = _dpi,
-            IsToast = _isToast, IsWaveRecording = _isWaveRecording, Truncated = truncated, IsCountdownWarning = isWarn,
+            X = x, Y = y, Width = w, Height = h, MaxWidth = maxW, PadL = padL, PadR = padR, Dpi = _dpi,
+            IsToast = _isToast, IsCentered = isCentered, IsWaveRecording = _isWaveRecording, Truncated = truncated, IsCountdownWarning = isWarn,
+            FontSizePx = (_font != null) ? _font.Size : 0f,
             BgCount = _bgCount,
             DurMeasuredW = durMeasuredW, DurSlotW = slotW,
             HintMeasuredW = hintMeasuredW, HintSlotW = hintSlotW,
@@ -673,7 +750,7 @@ public sealed class HudPillForm : Form {
                         textTotalSpan += mainSz.Width;
                     }
                     if (hintSeg.Length > 0) {
-                        TextRenderer.DrawText(g, hintSeg, _font, new Rectangle(curX, textDy, hintSz.Width + bleed, h), effHintCol, SegDrawFlags);
+                        TextRenderer.DrawText(g, hintSeg, hintDrawFont, new Rectangle(curX, textDy, hintSz.Width + bleed, h), effHintCol, SegDrawFlags);
                         textTotalSpan += ((mainSeg.Length > 0) ? hintGap : 0) + hintSz.Width;
                     }
                     if (textTotalSpan > 0) {
@@ -682,7 +759,7 @@ public sealed class HudPillForm : Form {
                 }
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                float penW = Math.Max(1.0f, 1.0f * dpiScale);
+                float penW = isCentered ? Math.Max(1.5f, 1.5f * dpiScale) : Math.Max(1.0f, 1.0f * dpiScale);
                 float inset = penW * 0.5f + 0.5f;
                 using (GraphicsPath borderPath = BuildCapsulePath(inset, inset, Math.Max(4f, w - inset * 2.0f), Math.Max(4f, h - inset * 2.0f)))
                 using (Pen borderPen = new Pen(effBorder, penW)) {
@@ -693,8 +770,9 @@ public sealed class HudPillForm : Form {
                 gm.Clear(Color.FromArgb(0, 0, 0, 0));
                 gm.SmoothingMode = SmoothingMode.AntiAlias;
                 gm.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                Color maskCol = isCentered ? Color.FromArgb(244, 255, 255, 255) : Color.FromArgb(242, 255, 255, 255);
                 using (GraphicsPath maskPath = BuildCapsulePath(0.5f, 0.5f, Math.Max(4f, w - 1.0f), Math.Max(4f, h - 1.0f)))
-                using (SolidBrush maskBrush = new SolidBrush(Color.FromArgb(242, 255, 255, 255))) {
+                using (SolidBrush maskBrush = new SolidBrush(maskCol)) {
                     gm.FillPath(maskBrush, maskPath);
                 }
             }
@@ -768,6 +846,7 @@ public sealed class HudPillForm : Form {
             _hideTimer.Dispose();
             _animTimer.Dispose();
             if (_ownsFont && _font != null) _font.Dispose();
+            if (_ownsHintFont && _hintFont != null) _hintFont.Dispose();
             if (_ownsBadgeFont && _badgeFont != null) _badgeFont.Dispose();
         }
         base.Dispose(disposing);
@@ -967,16 +1046,19 @@ public static partial class VoiceWinShim {
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 1600; iconKind = "empty_ring";
         } else if (st == "mic_unavailable") {
             txt = zh ? "! \u9EA6\u514B\u98CE\u6682\u5FD9\uFF0C\u8BF7\u518D\u8BD5\u4E00\u6B21" : "! Microphone busy, try again";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 2600; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 4000; iconKind = "warning";
         } else if (st == "queue_full") {
             txt = zh ? "! \u5F85\u5904\u7406\u961F\u5217\u5DF2\u6EE1\uFF0C\u8BF7\u7A0D\u5019" : "! Dictation queue full, please wait";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 2600; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 3600; iconKind = "warning";
         } else if (st == "initial_silence") {
             txt = zh ? "! \u5C1A\u672A\u68C0\u6D4B\u5230\u58F0\u97F3\uFF0C\u8BF7\u786E\u8BA4\u9EA6\u514B\u98CE" : "! No speech detected yet \u2014 check mic";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 0; iconKind = "warning";
         } else if (st == "mic_no_stream") {
             txt = zh ? "! \u9EA6\u514B\u98CE\u65E0\u97F3\u9891\u6D41\uFF0C\u8BF7\u68C0\u67E5\u8033\u673A/\u8BBE\u5907" : "! No mic audio stream, check headset";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 2600; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 4500; iconKind = "warning";
+        } else if (st == "max_duration") {
+            txt = zh ? "! \u5DF2\u8FBE\u6700\u957F\u65F6\u957F\uFF0C\u5DF2\u81EA\u52A8\u505C\u6B62\u5F55\u97F3" : "! Max duration reached \u2014 recording stopped";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 5000; iconKind = "warning";
         } else if (st == "audio_recovered") {
             txt = zh ? "! \u9EA6\u514B\u98CE\u77ED\u6682\u4E2D\u65AD\uFF0C\u5DF2\u81EA\u52A8\u6062\u590D" : "! Mic briefly interrupted, resumed";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 2400; iconKind = "warning";
@@ -1009,13 +1091,25 @@ public static partial class VoiceWinShim {
             bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 5000; iconKind = "cross";
         } else if (st == "no_mic") {
             txt = zh ? "\u2715 \u65E0\u53EF\u7528\u9EA6\u514B\u98CE" : "\u2715 No microphone found";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 2200; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4000; iconKind = "cross";
         } else if (st == "mic_permission") {
             txt = zh ? "\u2715 \u9EA6\u514B\u98CE\u6743\u9650\u672A\u5F00\u542F" : "\u2715 Microphone access denied";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 3200; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4500; iconKind = "cross";
         } else if (st == "mic_disconnected") {
             txt = zh ? "\u2715 \u9EA6\u514B\u98CE\u5DF2\u65AD\u5F00" : "\u2715 Microphone disconnected";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 2200; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4500; iconKind = "cross";
+        } else if (st == "missing_asr_key") {
+            txt = zh ? "\u2715 \u672A\u914D\u8BED\u97F3 Key\uFF0C\u8BF7\u914D\u7F6E .env" : "\u2715 Missing ASR API key";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4500; iconKind = "cross";
+        } else if (st == "config_drift") {
+            txt = zh ? "\u2715 \u914D\u7F6E\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u8FD0\u884C restart" : "\u2715 Config updated \u2014 run restart";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4500; iconKind = "cross";
+        } else if (st == "wayland_scope_unsupported") {
+            txt = zh ? "\u2715 Wayland \u5168\u5C40\u5FEB\u6377\u952E\u65E0\u6CD5\u6821\u9A8C\u5E94\u7528\u8303\u56F4\uFF0C\u8BF7\u8BBE scope=\"all\" \u6216\u7528 tmux \u5FEB\u6377\u952E" : "\u2715 Wayland hotkey cannot check app scope; set scope=\"all\" or use tmux hotkey";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4500; iconKind = "cross";
+        } else if (st == "capture_failed") {
+            txt = zh ? "\u2715 \u5F55\u97F3\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5" : "\u2715 Recording failed, please retry";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4000; iconKind = "cross";
         } else if (st == "paste_failed") {
             txt = zh ? "\u2715 \u586B\u5165\u5931\u8D25" : "\u2715 Failed to insert text";
             bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 2600; iconKind = "cross";
@@ -1048,12 +1142,12 @@ public static partial class VoiceWinShim {
         return RenderHudSnapshotWithMetrics(state, customText, dpi, workWidth, workHeight, barNorms, out unused, elapsedSec, maxDurationSec, warnRemainSec, zh, isToast, bgCount);
     }
 
-    public static Bitmap RenderHudSnapshotWithMetrics(string state, string customText, int dpi, int workWidth, int workHeight, float[] barNorms, out HudLayoutMetrics layout, long elapsedSec = 0L, int maxDurationSec = 0, int warnRemainSec = 0, bool zh = true, bool isToast = false, int bgCount = 0, bool holdCancelPreview = false) {
+    public static Bitmap RenderHudSnapshotWithMetrics(string state, string customText, int dpi, int workWidth, int workHeight, float[] barNorms, out HudLayoutMetrics layout, long elapsedSec = 0L, int maxDurationSec = 0, int warnRemainSec = 0, bool zh = true, bool isToast = false, int bgCount = 0, bool holdCancelPreview = false, string position = "bottom", int workX = 0, int workY = 0) {
         string st = (state ?? "error").Trim().ToLowerInvariant();
         string txt, iconKind; Color bg, ic, mc, hc, bd; int ms; bool waveMode;
         ResolveHudVisualStyle(st, zh, customText, isToast, out txt, out bg, out ic, out mc, out hc, out bd, out ms, out waveMode, out iconKind);
         using (HudPillForm f = new HudPillForm(isToast)) {
-            return f.RenderOffscreenBitmapWithMetrics(txt, bg, ic, mc, hc, bd, dpi, new Rectangle(0, 0, workWidth, workHeight), waveMode, iconKind, barNorms, elapsedSec, maxDurationSec, warnRemainSec, out layout, "bottom", bgCount, holdCancelPreview, st);
+            return f.RenderOffscreenBitmapWithMetrics(txt, bg, ic, mc, hc, bd, dpi, new Rectangle(workX, workY, workWidth, workHeight), waveMode, iconKind, barNorms, elapsedSec, maxDurationSec, warnRemainSec, out layout, position, bgCount, holdCancelPreview, st);
         }
     }
 
@@ -1116,7 +1210,7 @@ public static partial class VoiceWinShim {
                 if ((st != "recording" || inPlaceRecordingUpdate) && _hud.IsShown && _hud.AnchoredWorkArea.Width > 0) {
                     inheritWa = _hud.AnchoredWorkArea;
                     inheritDpi = _hud.AnchoredDpi;
-                } else if (!shouldClearToast && _toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown && _toastHud.AnchoredWorkArea.Width > 0) {
+                } else if (!shouldClearToast && _toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown && !_toastHud.IsCenteredToast && _toastHud.AnchoredWorkArea.Width > 0) {
                     inheritWa = _toastHud.AnchoredWorkArea;
                     inheritDpi = _toastHud.AnchoredDpi;
                 } else if (headless && _headlessDefaultWa.Width > 0 && _headlessDefaultWa.Height > 0) {
@@ -1125,17 +1219,18 @@ public static partial class VoiceWinShim {
                 }
                 bool keepHoldPreview = (_hotkeyEngine != null && _hotkeyEngine.HoldHintShown && !_hotkeyEngine.HoldFired && IsCancellableMainHudState(st));
                 _hud.ShowStatus(txt, bg, ic, mc, hc, bd, ms, fg, position, waveMode, iconKind, maxDurationSec, warnRemainSec, inheritWa, inheritDpi, bgCount, headless, st, keepHoldPreview);
-                if (!shouldClearToast && _toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown) {
+                if (!shouldClearToast && _toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown && !_toastHud.IsCenteredToast) {
                     _toastHud.SyncAnchor(_hud.AnchoredWorkArea, _hud.AnchoredDpi, position, headless);
                 }
             } else {
                 Rectangle? anchorWa = null;
                 int anchorDpi = 0;
-                bool reanchorTerminalFailure = (clearMain == true) && IsTerminalFailureToastState(st);
-                if (!reanchorTerminalFailure && _hud != null && !_hud.IsDisposed && _hud.IsShown && _hud.AnchoredWorkArea.Width > 0) {
+                bool isCenteredToast = string.Equals((position ?? "").Trim(), "center", StringComparison.OrdinalIgnoreCase);
+                bool refreshAnchor = isCenteredToast || ((clearMain == true) && IsTerminalFailureToastState(st));
+                if (!refreshAnchor && _hud != null && !_hud.IsDisposed && _hud.IsShown && _hud.AnchoredWorkArea.Width > 0) {
                     anchorWa = _hud.AnchoredWorkArea;
                     anchorDpi = _hud.AnchoredDpi;
-                } else if (!reanchorTerminalFailure && _toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown && _toastHud.AnchoredWorkArea.Width > 0) {
+                } else if (!refreshAnchor && _toastHud != null && !_toastHud.IsDisposed && _toastHud.IsShown && !_toastHud.IsCenteredToast && _toastHud.AnchoredWorkArea.Width > 0) {
                     anchorWa = _toastHud.AnchoredWorkArea;
                     anchorDpi = _toastHud.AnchoredDpi;
                 } else if (headless && _headlessDefaultWa.Width > 0 && _headlessDefaultWa.Height > 0) {

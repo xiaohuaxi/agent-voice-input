@@ -2914,7 +2914,7 @@ class TestLinuxDaemonIpcAndDesktopHotkey(unittest.TestCase):
                 res = d.handle_control({"cmd": "toggle", "desktop_hotkey": True})
                 self.assertEqual(res.get("ignored"), "wayland_scope_unsupported")
                 self.assertTrue(hud_calls)
-                self.assertEqual(hud_calls[-1][0][0], "error")
+                self.assertEqual(hud_calls[-1][0][0], "wayland_scope_unsupported")
 
                 # Advance clock past 350ms debounce floor.
                 clock_now[0] += 0.50
@@ -3097,7 +3097,8 @@ class TestLinuxHudAndBeep(unittest.TestCase):
         step_evt = threading.Event()
         next_id = iter([301, 301, 302])
 
-        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int) -> tuple[bool, int | None]:
+        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int, urgency: int = 1) -> tuple[bool, int | None]:
+            del urgency
             nid = next(next_id, 302)
             events.append(("notify", (replaces_id, summary, expire_ms, nid)))
             step_evt.set()
@@ -3155,7 +3156,7 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 kind, payload = events[-1]
                 self.assertEqual(kind, "notify")
                 self.assertEqual(payload[0], 301)
-                self.assertEqual(payload[2], 2600)
+                self.assertEqual(payload[2], 4500)
 
                 # 3) Re-emitting initial_silence cancels prior toast auto-close timer and hide_toast closes it via CloseNotification
                 step_evt.clear()
@@ -3195,7 +3196,8 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 close_backoff_checked.set()
             return val
 
-        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int) -> tuple[bool, int | None]:
+        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int, urgency: int = 1) -> tuple[bool, int | None]:
+            del urgency
             nid = 401 if replaces_id == 0 else replaces_id
             events.append(("notify", (replaces_id, summary, expire_ms, nid)))
             notify_evt.set()
@@ -3275,8 +3277,8 @@ class TestLinuxHudAndBeep(unittest.TestCase):
         notify_evt = threading.Event()
         closed_calls: list[tuple[int, float]] = []
 
-        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int) -> tuple[bool, int | None]:
-            del replaces_id, summary, expire_ms
+        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int, urgency: int = 1) -> tuple[bool, int | None]:
+            del replaces_id, summary, expire_ms, urgency
             notify_evt.set()
             return True, 501
 
@@ -3331,8 +3333,8 @@ class TestLinuxHudAndBeep(unittest.TestCase):
         close_calls: list[int] = []
         close_should_succeed = [False]
 
-        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int) -> tuple[bool, int | None]:
-            del replaces_id, summary, expire_ms
+        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int, urgency: int = 1) -> tuple[bool, int | None]:
+            del replaces_id, summary, expire_ms, urgency
             notify_entered.set()
             allow_notify_return.wait(timeout=2.0)
             return True, 601
@@ -7505,6 +7507,267 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     a for m, a in store_emp.calls if m == "setForeignShortcutKeys" and "@a(ai) []" in a[1]
                 ]
                 self.assertTrue(clear_calls, f"expected @a(ai) [] clear call: {store_emp.calls}")
+
+    def test_scenario5_linux_center_hud_urgency_close_and_standalone_alert_protection(self) -> None:
+        """Scenario 5: Linux maps all 12 CENTER_HUD_STATES to urgency=('byte', 2) (non-center
+        stays urgency=1), initial_silence uses expire_ms=0 and CloseNotification on hide_toast,
+        and during active center protection (initial_silence / max_duration) all 5
+        RETRYABLE_FAILURE_HUD_STATES route to standalone alert with clear_toast=False without
+        bumping _hud_toast_gen, clearing pending toast, cancelling toast timer, or closing the
+        active centered toast.
+        """
+        from agent_voice_input.config import AsrConfig, AudioConfig, HotkeyConfig, RefinerConfig
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.hud import CENTER_HUD_STATES, RETRYABLE_FAILURE_HUD_STATES
+        from agent_voice_input.session_ctx import SessionTracker
+
+        # 1. Verify _run_gdbus_notify encodes urgency=('byte', 2) vs ('byte', 1) on the real gdbus argv
+        plat_cmd = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        captured_cmds: list[list[str]] = []
+
+        def _fake_subproc_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            captured_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "(uint32 701,)\n", "")
+
+        try:
+            with (
+                mock.patch.object(plat_cmd, "_which", return_value="/usr/bin/gdbus"),
+                mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=_fake_subproc_run),
+            ):
+                ok_u2, nid_u2 = plat_cmd._run_gdbus_notify(
+                    replaces_id=0, summary="center alert", expire_ms=4000, urgency=2
+                )
+                ok_u1, nid_u1 = plat_cmd._run_gdbus_notify(
+                    replaces_id=0, summary="normal toast", expire_ms=2200, urgency=1
+                )
+            self.assertTrue(ok_u2)
+            self.assertEqual(nid_u2, 701)
+            self.assertTrue(ok_u1)
+            self.assertEqual(nid_u1, 701)
+            self.assertIn("'urgency': <byte 2>", " ".join(captured_cmds[0]))
+            self.assertIn("'urgency': <byte 1>", " ".join(captured_cmds[1]))
+        finally:
+            plat_cmd.close()
+
+        # 2. Verify all 12 CENTER_HUD_STATES emit urgency=2, non-center emits urgency=1,
+        #    and initial_silence uses expire_ms=0 + exact CloseNotification on hide_toast.
+        notify_log: list[dict[str, Any]] = []
+        close_log: list[int] = []
+        notify_ev = threading.Event()
+        close_ev = threading.Event()
+        next_id = [800]
+
+        def _fake_notify(
+            *,
+            replaces_id: int,
+            summary: str,
+            expire_ms: int,
+            transient: bool = True,
+            urgency: int = 1,
+        ) -> tuple[bool, int | None]:
+            next_id[0] += 1
+            nid = replaces_id if replaces_id > 0 else next_id[0]
+            notify_log.append(
+                {
+                    "replaces_id": replaces_id,
+                    "summary": summary,
+                    "expire_ms": expire_ms,
+                    "transient": transient,
+                    "urgency": urgency,
+                    "nid": nid,
+                }
+            )
+            notify_ev.set()
+            return True, nid
+
+        def _fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            close_log.append(notify_id)
+            close_ev.set()
+            return True
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        with (
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=_fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=_fake_close),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                for st in sorted(CENTER_HUD_STATES):
+                    notify_ev.clear()
+                    plat.hud(st, clear_main=False)
+                    self.assertTrue(notify_ev.wait(timeout=3.0), f"center state {st} did not notify")
+                    self.assertEqual(notify_log[-1]["urgency"], 2, f"{st} must use urgency=2")
+                    self.assertTrue(notify_log[-1]["transient"], f"{st} must stay on transient toast slot")
+                    if st == "initial_silence":
+                        self.assertEqual(notify_log[-1]["expire_ms"], 0)
+                        silence_nid = notify_log[-1]["nid"]
+                        close_ev.clear()
+                        plat.hud("hide_toast")
+                        self.assertTrue(close_ev.wait(timeout=3.0))
+                        self.assertEqual(close_log[-1], silence_nid)
+
+                for normal_st in ("recording", "done", "copied", "empty", "audio_recovered", "error"):
+                    notify_ev.clear()
+                    plat.hud(normal_st, clear_main=False)
+                    self.assertTrue(notify_ev.wait(timeout=3.0), f"normal state {normal_st} did not notify")
+                    self.assertEqual(notify_log[-1]["urgency"], 1, f"{normal_st} must keep urgency=1")
+            finally:
+                plat.close()
+
+        # 3. Daemon + LinuxPlatform: during active initial_silence AND timed max_duration protection,
+        #    all 5 RETRYABLE_FAILURE_HUD_STATES route to standalone alert (transient=False) with
+        #    clear_toast=False, preserving _hud_toast_gen, _hud_pending_toast, toast timer, and
+        #    never closing the active centered toast!
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rt = base / "rt"
+            rt.mkdir(mode=0o700)
+            now_box = [500.0]
+            env = {"HOME": str(base), "DASHSCOPE_API_KEY": "sk-test-key", **_WAYLAND_ENV}
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            lplat = platform_linux.LinuxPlatform(cfg, env=env)
+            self.assertTrue(getattr(lplat, "_hud_has_standalone_failure_slot", False))
+
+            alert_notify_log: list[dict[str, Any]] = []
+            alert_close_log: list[int] = []
+            ev_n = threading.Event()
+            gate_armed = [False]
+            in_notify_ev = threading.Event()
+            release_notify_ev = threading.Event()
+            release_notify_ev.set()
+
+            def _notify_2(
+                *,
+                replaces_id: int,
+                summary: str,
+                expire_ms: int,
+                transient: bool = True,
+                urgency: int = 1,
+            ) -> tuple[bool, int | None]:
+                if gate_armed[0]:
+                    gate_armed[0] = False
+                    in_notify_ev.set()
+                    release_notify_ev.wait(timeout=5.0)
+                next_id[0] += 1
+                nid = replaces_id if replaces_id > 0 else next_id[0]
+                alert_notify_log.append(
+                    {
+                        "replaces_id": replaces_id,
+                        "summary": summary,
+                        "expire_ms": expire_ms,
+                        "transient": transient,
+                        "urgency": urgency,
+                        "nid": nid,
+                    }
+                )
+                ev_n.set()
+                return True, nid
+
+            def _close_2(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+                del timeout_sec
+                alert_close_log.append(notify_id)
+                return True
+
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=lplat,
+                tracker=SessionTracker(home_dir=base, runtime_dir=rt, proc_root=None, env=env),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            with (
+                mock.patch.object(lplat, "_run_gdbus_notify", side_effect=_notify_2),
+                mock.patch.object(lplat, "_run_gdbus_close", side_effect=_close_2),
+                mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+            ):
+                try:
+                    # Activate timed center protection: max_duration (5000ms) -> arms toast auto-close timer
+                    ev_n.clear()
+                    daemon._hud("max_duration", clear_main=False)
+                    self.assertTrue(ev_n.wait(timeout=3.0))
+                    self.assertEqual(alert_notify_log[-1]["urgency"], 2)
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl:
+                        with lplat._hud_cv:
+                            if lplat._hud_toast_id > 0 and "toast" in lplat._hud_timers:
+                                break
+                        time.sleep(0.005)
+                    with lplat._hud_cv:
+                        saved_toast_id = lplat._hud_toast_id
+                        saved_toast_gen = lplat._hud_toast_gen
+                        saved_timer = lplat._hud_timers.get("toast")
+                        self.assertGreater(saved_toast_id, 0)
+                        self.assertIsNotNone(saved_timer)
+
+                    # Emit all 5 RETRYABLE_FAILURE_HUD_STATES during active max_duration protection
+                    for rf_st in sorted(RETRYABLE_FAILURE_HUD_STATES):
+                        ev_n.clear()
+                        daemon._hud(rf_st, clear_main=False)
+                        self.assertTrue(ev_n.wait(timeout=3.0), f"{rf_st} did not emit standalone alert")
+                        rec = alert_notify_log[-1]
+                        self.assertFalse(rec["transient"], f"{rf_st} must use standalone persistent alert")
+                        self.assertEqual(rec["replaces_id"], 0)
+
+                    # Verify active centered toast was untouched (gen, id, timer intact, zero CloseNotification)
+                    with lplat._hud_cv:
+                        self.assertEqual(lplat._hud_toast_id, saved_toast_id)
+                        self.assertEqual(lplat._hud_toast_gen, saved_toast_gen)
+                        self.assertIs(lplat._hud_timers.get("toast"), saved_timer)
+                    self.assertNotIn(saved_toast_id, alert_close_log)
+
+                    # Also verify a real pending (not-yet-sent) centered toast enqueued via hud()
+                    # is preserved intact when a standalone failure alert arrives with clear_toast=False.
+                    in_notify_ev.clear()
+                    release_notify_ev.clear()
+                    gate_armed[0] = True
+                    try:
+                        # Park the worker deterministically inside _notify_2 while we enqueue both items.
+                        lplat.hud("recognizing", clear_main=False, clear_toast=False)
+                        self.assertTrue(in_notify_ev.wait(timeout=3.0), "worker did not enter gated notify")
+                        base_count = len(alert_notify_log)
+
+                        lplat.hud("initial_silence", clear_main=False)
+                        with lplat._hud_cv:
+                            pending_before = lplat._hud_pending_toast
+                            gen_before_pending = lplat._hud_toast_gen
+                            self.assertIsNotNone(pending_before)
+                            assert pending_before is not None
+                            self.assertEqual(pending_before["slot"], "toast")
+                            self.assertEqual(pending_before["state"], "initial_silence")
+                            self.assertEqual(pending_before["gen"], gen_before_pending)
+
+                        lplat.hud("error_retry", clear_main=False, clear_toast=False)
+                        with lplat._hud_cv:
+                            self.assertEqual(lplat._hud_toast_gen, gen_before_pending)
+                            self.assertIs(lplat._hud_pending_toast, pending_before)
+                            self.assertTrue(
+                                any(item["state"] == "error_retry" for item in lplat._hud_pending_alerts)
+                            )
+                    finally:
+                        release_notify_ev.set()
+
+                    # Wait for gated main + standalone alert + pending centered toast to drain cleanly.
+                    dl_drain = time.monotonic() + 3.0
+                    while time.monotonic() < dl_drain:
+                        if len(alert_notify_log) >= base_count + 3:
+                            break
+                        time.sleep(0.005)
+                    self.assertGreaterEqual(len(alert_notify_log), base_count + 3)
+                    drained = alert_notify_log[base_count:]
+                    self.assertTrue(any(r["transient"] is False and r["replaces_id"] == 0 for r in drained))
+                    self.assertTrue(
+                        any(r["transient"] is True and r["urgency"] == 2 and r["expire_ms"] == 0 for r in drained)
+                    )
+                finally:
+                    daemon.close()
 
 
 if __name__ == "__main__":

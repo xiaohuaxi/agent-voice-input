@@ -41,6 +41,7 @@ from agent_voice_input.config import (  # noqa: E402
     AsrConfig,
     AudioConfig,
     Config,
+    GeneralHistoryConfig,
     HotkeyConfig,
     RefinerConfig,
 )
@@ -48,6 +49,7 @@ from agent_voice_input.daemon import (  # noqa: E402
     VoiceInputDaemon,
     read_diag_history,
 )
+from agent_voice_input.hud import is_center_hud_state  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input._remote_probe import encode_claude_project_dir  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
@@ -251,13 +253,22 @@ class _LoopbackTwoStageServer:
 class _RecordingDeliveryPlatform:
     """Offline platform double returning non-canonical 48 kHz stereo WAV and recording deliveries."""
 
+    _TERMINAL_PROCS = frozenset({"windowsterminal.exe", "windowsterminal", "ghostty", "wezterm", "iterm2", "terminal"})
+
     def __init__(self, raw_wav: bytes, window: ForegroundWindow) -> None:
         self._raw_wav = raw_wav
         self._window = window
         self.fail_delivery = False
         self.deliveries: list[str] = []
+        self.pasted_deliveries: list[tuple[str, str]] = []
+        self.clipboard_deliveries: list[tuple[str, str]] = []
+        self.hud_calls: list[tuple[str, dict[str, Any]]] = []
         self.last_audio_error = ""
         self._lock = threading.Lock()
+
+    def set_current_window(self, window: ForegroundWindow) -> None:
+        with self._lock:
+            self._window = window
 
     def set_recorder_lost_callback(self, cb: Callable[..., Any] | None) -> None:
         del cb
@@ -269,14 +280,18 @@ class _RecordingDeliveryPlatform:
         del on_hotkey_event
 
     def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
-        del window
-        return True
+        proc = (window.process or "").strip().lower()
+        return proc in self._TERMINAL_PROCS
 
     def get_foreground_window(self) -> ForegroundWindow:
-        return self._window
+        with self._lock:
+            return self._window
 
     def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
-        return hint if (hint and hint.process) else self._window
+        if hint and hint.process:
+            return hint
+        with self._lock:
+            return self._window
 
     def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
         del runtime_dir, loopback, seq_id
@@ -299,7 +314,20 @@ class _RecordingDeliveryPlatform:
         clear_toast: bool | None = None,
         bg_count: int = 0,
     ) -> None:
-        del state, text, duration_ms, layer, clear_main, clear_toast, bg_count
+        with self._lock:
+            self.hud_calls.append(
+                (
+                    state,
+                    {
+                        "text": text,
+                        "duration_ms": duration_ms,
+                        "layer": layer,
+                        "clear_main": clear_main,
+                        "clear_toast": clear_toast,
+                        "bg_count": bg_count,
+                    },
+                )
+            )
 
     def beep(self, kind: str) -> None:
         del kind
@@ -319,20 +347,34 @@ class _RecordingDeliveryPlatform:
         same_window_verifier: object = None,
         clipboard_only: bool = False,
     ) -> PasteOutcome:
-        del seq_id, target_hwnd, origin_window, fallback_clipboard_text, suppress_beep
+        del seq_id, target_hwnd, fallback_clipboard_text, suppress_beep, same_window_verifier
         if is_cancelled is not None and is_cancelled():
             return PasteOutcome(False, False, "cancelled", "")
         if before_clipboard_write is not None:
             before_clipboard_write()
         if before_commit is not None and not before_commit():
             return PasteOutcome(False, False, "cancelled", "")
+        with self._lock:
+            cur_win = self._window
         if self.fail_delivery:
-            return PasteOutcome(False, False, "paste_failed", self._window.process, used_clipboard_paste=False)
+            return PasteOutcome(False, False, "paste_failed", cur_win.process, used_clipboard_paste=False)
         with self._lock:
             self.deliveries.append(text)
         if clipboard_only:
-            return PasteOutcome(False, True, "clipboard_only", self._window.process, used_clipboard_paste=False)
-        return PasteOutcome(True, True, "pasted", self._window.process, used_clipboard_paste=True)
+            with self._lock:
+                self.clipboard_deliveries.append((text, "clipboard_only"))
+            return PasteOutcome(False, True, "clipboard_only", cur_win.process, used_clipboard_paste=False)
+        if origin_window is not None and origin_window.hwnd > 0 and cur_win.hwnd > 0:
+            if (
+                origin_window.hwnd != cur_win.hwnd
+                or (origin_window.process or "").lower() != (cur_win.process or "").lower()
+            ):
+                with self._lock:
+                    self.clipboard_deliveries.append((text, "focus_changed"))
+                return PasteOutcome(False, True, "focus_changed", cur_win.process, used_clipboard_paste=False)
+        with self._lock:
+            self.pasted_deliveries.append((text, cur_win.process))
+        return PasteOutcome(True, True, "pasted", cur_win.process, used_clipboard_paste=True)
 
     def close(self, *, deadline: float | None = None) -> None:
         pass
@@ -646,6 +688,225 @@ class FullPipelineLoopbackE2ETests(unittest.TestCase):
             self.assertEqual(paste_out_buf.getvalue(), "")
             hist_after = read_diag_history(rt_dir, limit=10)
             self.assertEqual(hist_after[-1]["delivery_status"], "pasted")
+        finally:
+            if daemon is not None:
+                daemon.close()
+            server.close()
+            shutil.rmtree(base_dir, ignore_errors=True)
+
+    def test_scenario6_and_7_interleaved_agent_general_isolation_and_mid_recording_window_switch(self) -> None:
+        """Scenarios 6 & 7:
+        - Scenario 6: Single VoiceInputDaemon + real loopback HTTP + real SessionTracker runs
+          4 interleaved rounds: Terminal(agent) -> GUI(general) -> Terminal(agent) -> GUI(general),
+          verifying mode classification, general_history isolation, RecentUtteranceBuffer bucket
+          isolation, and session vs personal hotwords isolation.
+        - Scenario 7: Single dictation starting in Terminal and switching to GUI mid-recording
+          locks origin_window to Terminal, avoids mis-pasting into GUI, degrades cleanly to edge
+          copied HUD (not centered), and does not leak into general_history.
+        """
+        _ff_bin, _git_bin = self._require_ffmpeg_and_git()
+
+        base_dir = Path(tempfile.mkdtemp(prefix="avi-s67-", dir="/tmp"))
+        os.chmod(base_dir, 0o700)
+        home_dir = base_dir / "home"
+        rt_dir = base_dir / "rt"
+        repo_dir = home_dir / "work" / "agent-repo"
+        empty_proc = base_dir / "empty_proc"
+        for d in (home_dir, rt_dir, repo_dir, empty_proc):
+            d.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+        server = _LoopbackTwoStageServer()
+        daemon: VoiceInputDaemon | None = None
+        try:
+            real_repo = str(repo_dir.resolve())
+            sid = "66666666-7777-4888-8999-000000000000"
+            _write_large_claude_jsonl(home_dir, sid, real_repo)
+
+            hw_file = home_dir / ".agent-voice-input" / "hotwords" / "personal.txt"
+            hw_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            hw_file.write_text("!PersonalTermAlpha\nGlobalVocabBeta\n", encoding="utf-8")
+            os.chmod(hw_file, 0o600)
+
+            raw_48k = _make_noncanonical_48k_stereo_wav()
+            iso_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home_dir),
+                "XDG_RUNTIME_DIR": str(rt_dir),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                "DISPLAY": ":99",
+            }
+            cfg = Config(
+                hotkey=HotkeyConfig(key="RControl", trigger_mode="tap_toggle", debounce_ms=0, scope="all"),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                asr=AsrConfig(
+                    provider="openai-compatible",
+                    api="audio-transcriptions",
+                    base_url=server.base_url,
+                    model="whisper-loopback",
+                    max_retries=0,
+                ),
+                refiner=RefinerConfig(
+                    provider="openai-compatible",
+                    api="responses",
+                    base_url=server.base_url,
+                    model="refiner-loopback-sse",
+                    max_retries=0,
+                    include_git_status=False,
+                    general_history=GeneralHistoryConfig(enabled=True, persist="off"),
+                ),
+            )
+            term_win = ForegroundWindow(
+                hwnd=701,
+                process="WindowsTerminal.exe",
+                title=f"claude · {repo_dir.name} [#{sid[:8]}]",
+                cwd=real_repo,
+            )
+            gui_win = ForegroundWindow(
+                hwnd=802,
+                process="Notes",
+                bundle_id="com.apple.Notes",
+                title="Meeting Notes",
+            )
+            plat = _RecordingDeliveryPlatform(raw_48k, term_win)
+            tracker = SessionTracker(env=iso_env, runtime_dir=rt_dir, proc_root=empty_proc)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=iso_env,
+                runtime_dir=rt_dir,
+                platform=plat,
+                tracker=tracker,
+                paste_settle_sec=0.0,
+            )
+
+            # Event-driven wait helper (post-state-publish via _publish_utterance_outcome)
+            seq_events: dict[int, threading.Event] = {i: threading.Event() for i in range(1, 7)}
+            orig_pub = daemon._publish_utterance_outcome
+
+            def _spy_pub(task: Any, st: Any, outcome: Any) -> None:
+                try:
+                    return orig_pub(task, st, outcome)
+                finally:
+                    ev = seq_events.get(int(task.seq_id))
+                    if ev is not None:
+                        ev.set()
+
+            daemon._publish_utterance_outcome = _spy_pub  # type: ignore[method-assign]
+
+            def _run_round(seq_num: int, win: ForegroundWindow, draft: str, refined: str) -> dict[str, Any]:
+                plat.set_current_window(win)
+                server.asr_text = draft
+                server.refined_deltas = [refined]
+                self.assertTrue(daemon.handle_trigger("toggle")["ok"])
+                self.assertTrue(daemon.handle_trigger("toggle")["ok"])
+                self.assertTrue(seq_events[seq_num].wait(timeout=8.0), f"round {seq_num} timed out")
+                with daemon._lock:
+                    return dict(daemon.last_result)
+
+            # --- Scenario 6: 4 rounds Terminal(agent) -> GUI(general) -> Terminal(agent) -> GUI(general) ---
+            lr1 = _run_round(1, term_win, "agent turn one kv cache", "AgentTurnOne KVCacheScheduler")
+            lr2 = _run_round(2, gui_win, "gui turn one lunch plan", "GuiTurnOne LunchPlan")
+            lr3 = _run_round(3, term_win, "agent turn two trace", "AgentTurnTwo OpenTelemetry")
+            lr4 = _run_round(4, gui_win, "gui turn two follow up", "GuiTurnTwo FollowUp")
+
+            self.assertEqual((lr1["mode"], lr2["mode"], lr3["mode"], lr4["mode"]), ("agent", "general", "agent", "general"))
+            self.assertEqual(
+                [p[1] for p in plat.pasted_deliveries],
+                ["WindowsTerminal.exe", "Notes", "WindowsTerminal.exe", "Notes"],
+            )
+
+            self.assertEqual(len(server.refiner_requests), 4)
+            req1, req2, req3, req4 = server.refiner_requests
+
+            def _all_input_text(req_obj: dict[str, Any]) -> str:
+                return "\n".join(m["content"][0]["text"] for m in req_obj["input"])
+
+            def _dev_input_text(req_obj: dict[str, Any]) -> str:
+                return "\n".join(
+                    m["content"][0]["text"]
+                    for m in req_obj["input"]
+                    if m.get("role") == "developer"
+                )
+
+            def _user_text(req_obj: dict[str, Any]) -> str:
+                return req_obj["input"][-1]["content"][0]["text"]
+
+            # Agent rounds (1 & 3) bind Claude <session_reference_log> and NEVER see GUI general_history
+            for ag_req in (req1, req3):
+                ag_dev = _dev_input_text(ag_req)
+                ag_txt = _all_input_text(ag_req)
+                self.assertIn("<session_reference_log", ag_dev)
+                self.assertIn("KVCacheScheduler", ag_dev)
+                self.assertIn("PersonalTermAlpha", ag_dev)
+                self.assertNotIn("GuiTurnOne", ag_txt)
+
+            # General rounds (2 & 4) NEVER leak Claude <session_reference_log> or session-only hotwords
+            for gen_req in (req2, req4):
+                gen_dev = _dev_input_text(gen_req)
+                gen_txt = _all_input_text(gen_req)
+                self.assertNotIn("<session_reference_log", gen_dev)
+                self.assertNotIn("KVCacheScheduler", gen_txt)
+                self.assertIn("PersonalTermAlpha", gen_dev)
+                self.assertNotIn("AgentTurnOne", gen_txt)
+                self.assertNotIn("AgentTurnTwo", gen_txt)
+
+            # Stage 1 ASR prompts: agent rounds get session hotwords, general rounds do NOT
+            self.assertIn("KVCacheScheduler", server.asr_requests[0]["prompt"])
+            self.assertNotIn("KVCacheScheduler", server.asr_requests[1]["prompt"])
+            self.assertIn("PersonalTermAlpha", server.asr_requests[1]["prompt"])
+
+            # General history & RecentUtteranceBuffer isolation:
+            # Round 3 (Terminal) sees Round 1 (Agent) in <recent_dictation>, NEVER Round 2 (GUI)
+            self.assertIn("AgentTurnOne", _user_text(req3))
+            self.assertNotIn("GuiTurnOne", _user_text(req3))
+            # Round 4 (GUI) sees Round 2 (GUI) in general history / <recent_dictation>, NEVER Round 1/3 (Agent)
+            self.assertIn("GuiTurnOne", _all_input_text(req4))
+            self.assertNotIn("AgentTurnOne", _all_input_text(req4))
+            self.assertNotIn("AgentTurnTwo", _all_input_text(req4))
+
+            # Verify general_history store itself only holds GUI turns (zero Agent turns)
+            assert daemon.general_history is not None
+            all_gh_chunks = "\n".join(
+                daemon.general_history.snapshot(process=gui_win.process, bundle_id=gui_win.bundle_id)
+            )
+            self.assertIn("GuiTurnOne", all_gh_chunks)
+            self.assertIn("GuiTurnTwo", all_gh_chunks)
+            self.assertNotIn("AgentTurnOne", all_gh_chunks)
+            self.assertNotIn("AgentTurnTwo", all_gh_chunks)
+
+            # --- Scenario 7: Start in Terminal -> switch foreground to GUI mid-recording -> stop ---
+            plat.set_current_window(term_win)
+            plat.hud_calls.clear()
+            plat.clipboard_deliveries.clear()
+            pasted_before_s7 = len(plat.pasted_deliveries)
+            server.asr_text = "mid switch terminal dictation"
+            server.refined_deltas = ["MidSwitch TerminalDictation"]
+
+            self.assertTrue(daemon.handle_trigger("toggle")["ok"])
+            # User switches to GUI Notes window while still recording
+            plat.set_current_window(gui_win)
+            self.assertTrue(daemon.handle_trigger("toggle")["ok"])
+            self.assertTrue(seq_events[5].wait(timeout=8.0), "Scenario 7 round timed out")
+            with daemon._hud_lock:
+                pass
+            with daemon._lock:
+                lr5 = dict(daemon.last_result)
+
+            # Origin remained locked to Terminal (agent mode, bound Claude session)
+            self.assertEqual(lr5["mode"], "agent")
+            self.assertGreaterEqual(int(lr5["ctx_chunks"]), 2)
+            # Zero mis-paste into GUI; cleanly degraded to clipboard copy with edge 'copied' HUD
+            self.assertEqual(len(plat.pasted_deliveries), pasted_before_s7)
+            self.assertEqual(plat.clipboard_deliveries, [("MidSwitch TerminalDictation", "focus_changed")])
+            self.assertEqual(lr5["delivery_status"], "copied")
+            self.assertEqual(lr5["paste_reason"], "focus_changed")
+            hud_states_s7 = [c[0] for c in plat.hud_calls]
+            self.assertIn("copied", hud_states_s7)
+            self.assertFalse(any(is_center_hud_state(st) for st in hud_states_s7), f"unexpected center HUD: {hud_states_s7}")
+            # Must NOT pollute GUI general_history
+            all_gh_after = "\n".join(
+                daemon.general_history.snapshot(process=gui_win.process, bundle_id=gui_win.bundle_id)
+            )
+            self.assertNotIn("MidSwitch", all_gh_after)
         finally:
             if daemon is not None:
                 daemon.close()

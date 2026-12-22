@@ -3453,7 +3453,7 @@ def classify_skipped_commit_hud(
     eff_sr = skipped_reason
     if skipped_reason in ("too_short", "silence", "empty_audio"):
         if recorder_lost:
-            hud_st, hud_dur_ms, beep_k = "mic_disconnected", 2200, ""
+            hud_st, hud_dur_ms, beep_k = "mic_disconnected", 0, ""
             eff_sr = "mic_disconnected"
         else:
             # Preserve eff_sr ("too_short" vs "silence"/"empty_audio") so daemon HUD renders
@@ -3461,13 +3461,13 @@ def classify_skipped_commit_hud(
             hud_st, beep_k = "empty", "error"
     elif skipped_reason == "mic_no_stream":
         if recorder_lost:
-            hud_st, hud_dur_ms, beep_k = "mic_disconnected", 2200, ""
+            hud_st, hud_dur_ms, beep_k = "mic_disconnected", 0, ""
             eff_sr = "mic_disconnected"
         else:
             hud_st, beep_k = "mic_no_stream", "error"
     elif skipped_reason == "empty_asr":
         if recorder_lost:
-            hud_st, hud_dur_ms, beep_k = "mic_disconnected", 2200, ""
+            hud_st, hud_dur_ms, beep_k = "mic_disconnected", 0, ""
             eff_sr = "mic_disconnected"
         else:
             hud_st = "asr_empty_retry" if saved_audio else "asr_empty"
@@ -3731,8 +3731,8 @@ def classify_capture_error(
     err = redact_fn(exc)
     is_mic_err = isinstance(exc, (NoMicrophoneError, MicrophoneUnavailableError))
     err_reason = str(getattr(exc, "reason_code", "no_mic")) if is_mic_err else ""
-    err_hud_state = str(getattr(exc, "hud_state", "no_mic")) if is_mic_err else "error"
-    err_hud_dur = 2200 if err_hud_state == "no_mic" else 0
+    err_hud_state = str(getattr(exc, "hud_state", "no_mic")) if is_mic_err else "capture_failed"
+    err_hud_dur = 0
     err_hud_text = (
         format_asr_error_hud_text(err, saved_for_retry=False, lang=lang)
         if (not is_mic_err and "ffmpeg binary not found" in err.lower())

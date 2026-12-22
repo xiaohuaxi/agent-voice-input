@@ -90,6 +90,348 @@ private func regionHasDistinctForeground(
     return false
 }
 
+private func writeBitmapAsPng(_ rep: NSBitmapImageRep, to url: URL) throws {
+    guard let pngData = rep.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "SelfCheck", code: 40, userInfo: [NSLocalizedDescriptionKey: "failed to encode PNG for \(url.lastPathComponent)"])
+    }
+    try pngData.write(to: url, options: .atomic)
+}
+
+private func renderStatusPillBitmap(
+    label: String,
+    state: String,
+    customText: String,
+    explicitLayer: String,
+    zh: Bool,
+    visibleW: CGFloat,
+    visibleH: CGFloat,
+    visibleOriginX: CGFloat,
+    visibleOriginY: CGFloat,
+    scale: CGFloat,
+    position: String,
+    holdCancelPreview: Bool,
+    expectTruncated: Bool
+) throws -> (rep: NSBitmapImageRep, geom: HudStatusLayoutGeometry, frame: NSRect) {
+    func assertLayout(_ cond: Bool, _ msg: String) throws {
+        if !cond {
+            throw NSError(domain: "SelfCheck", code: 10, userInfo: [NSLocalizedDescriptionKey: "HUD layout check failed: \(msg)"])
+        }
+    }
+    func measureCell(_ attr: NSAttributedString) -> NSSize {
+        let raw = attr.size()
+        return NSSize(width: ceil(raw.width) + 4.0, height: ceil(raw.height))
+    }
+
+    let style = resolveHudVisualStyle(state: state, explicitLayer: explicitLayer, zh: zh)
+    let isToast = (style.layer == "toast")
+    let normPos = isToast ? normalizeHudToastPosition(position) : normalizeHudPosition(position)
+    let isCentered = isToast && isCenteredToastPosition(normPos)
+    let rawTxt = customText.isEmpty ? style.defaultText : customText
+    let baseSeg = splitHudSegments(rawTxt)
+    let effHold = holdCancelPreview && !isToast && isCancellableMainHudState(state)
+    let seg = effHold
+        ? HudSegments(icon: baseSeg.icon, main: baseSeg.main, hint: "(\(formatHoldCancelHint(zh: zh)))", hasSpaceBeforeHint: true)
+        : baseSeg
+    let hintCol = effHold ? rgba(251, 191, 36, 1.0) : style.hintText.nsColor
+    let effIconKind = HudPillController.resolveIconKind(stateKind: style.iconKind, iconSeg: seg.icon)
+    let hasIcon = isToast ? !effIconKind.isEmpty : (!seg.icon.isEmpty || !style.iconKind.isEmpty)
+    let bodyTxt = isToast ? stripLeadingHudSymbol(rawTxt) : (seg.main + (seg.hint.isEmpty ? "" : ((seg.hasSpaceBeforeHint ? " " : "") + seg.hint)))
+    let hasBody = !bodyTxt.isEmpty
+    let mainFont = isCentered ? HudPillController.centeredToastFont : (isToast ? HudPillController.toastFont : HudPillController.hudFont)
+    let hintFont = isCentered ? HudPillController.centeredToastHintFont : mainFont
+    let para = NSMutableParagraphStyle()
+    para.alignment = hasIcon ? .left : .center
+    para.lineBreakMode = .byTruncatingTail
+    let attr = NSMutableAttributedString()
+    if isToast && seg.hint.isEmpty {
+        if !bodyTxt.isEmpty {
+            attr.append(NSAttributedString(string: bodyTxt, attributes: [.font: mainFont, .foregroundColor: style.mainText.nsColor, .paragraphStyle: para]))
+        }
+    } else {
+        if !seg.main.isEmpty {
+            attr.append(NSAttributedString(string: seg.main, attributes: [.font: mainFont, .foregroundColor: style.mainText.nsColor, .paragraphStyle: para]))
+        }
+        if !seg.hint.isEmpty {
+            let prefixSpace = (seg.hasSpaceBeforeHint && attr.length > 0) ? " " : ""
+            attr.append(NSAttributedString(string: prefixSpace + seg.hint, attributes: [.font: hintFont, .foregroundColor: hintCol, .paragraphStyle: para]))
+        }
+    }
+    let measured = hasBody ? measureCell(attr) : NSSize(width: 0.0, height: isCentered ? 20.0 : (isToast ? 17.0 : 18.0))
+    let geom = computeStatusHudLayout(
+        isToast: isToast,
+        hasIcon: hasIcon,
+        hasBody: hasBody,
+        textW: measured.width,
+        textH: measured.height,
+        visibleWidth: visibleW,
+        scale: scale,
+        isCentered: isCentered
+    )
+    let pillX = snapToPixel(visibleOriginX + (visibleW - geom.pillW) / 2.0, scale: scale)
+    let pillY = isToast
+        ? computeHudToastY(visibleMinY: visibleOriginY, visibleMaxY: visibleOriginY + visibleH, mainH: 36.0, toastH: geom.pillH, position: normPos, scale: scale)
+        : computeHudPillY(visibleMinY: visibleOriginY, visibleMaxY: visibleOriginY + visibleH, pillH: geom.pillH, position: normPos)
+    let pillFrame = NSRect(x: pillX, y: pillY, width: geom.pillW, height: geom.pillH)
+
+    try assertLayout(geom.pillW > 0.0 && geom.pillW <= geom.maxW && geom.pillH > 0.0 && geom.pillW >= geom.padL + geom.padR, "\(label): bounds invalid")
+    if expectTruncated {
+        try assertLayout(geom.truncated && abs(geom.pillW - geom.maxW) <= 1.0, "\(label): expected truncation at maxW=\(geom.maxW) got pillW=\(geom.pillW)")
+    } else {
+        try assertLayout(!geom.truncated, "\(label): unexpected truncation pillW=\(geom.pillW) maxW=\(geom.maxW)")
+    }
+    if isCentered {
+        try assertLayout(geom.pillH >= 52.0, "\(label): centered toast height < 52 (\(geom.pillH))")
+        let expectedCenterY = visibleOriginY + visibleH - visibleH * 0.45
+        let actualCenterY = pillFrame.midY
+        if visibleH >= geom.pillH + 32.0 {
+            try assertLayout(abs(actualCenterY - expectedCenterY) <= 1.0, "\(label): centered Y error > 1px (got \(actualCenterY), expected \(expectedCenterY))")
+        }
+    }
+    if hasIcon {
+        try assertLayout(geom.iconFrame.minX >= geom.padL - 0.5, "\(label): iconFrame left padding")
+        if hasBody {
+            try assertLayout(geom.iconFrame.maxX < geom.labelFrame.minX, "\(label): iconFrame overlaps labelFrame")
+        }
+    }
+    if hasBody {
+        if !expectTruncated {
+            try assertLayout(geom.labelFrame.width >= measured.width - 0.5, "\(label): labelFrame smaller than measured text")
+        } else {
+            try assertLayout(geom.labelFrame.width > 0.0, "\(label): truncated labelFrame empty")
+        }
+        try assertLayout(geom.labelFrame.maxX <= geom.pillW - geom.padR + 0.5, "\(label): labelFrame right padding")
+    }
+
+    let pxW = Int(round(geom.pillW * scale))
+    let pxH = Int(round(geom.pillH * scale))
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: pxW,
+        pixelsHigh: pxH,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+        throw NSError(domain: "SelfCheck", code: 13, userInfo: [NSLocalizedDescriptionKey: "\(label): failed to allocate status offscreen bitmap"])
+    }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = ctx
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    ctx.cgContext.scaleBy(x: scale, y: scale)
+    ctx.cgContext.clear(CGRect(x: 0.0, y: 0.0, width: geom.pillW, height: geom.pillH))
+
+    let effBorder = isCentered ? effectiveCenteredToastBorder(style: style) : (style.border, style.borderWidth)
+    let strokeInset = effBorder.1 * 0.5
+    let capsule = NSBezierPath(
+        roundedRect: NSRect(x: strokeInset, y: strokeInset, width: geom.pillW - effBorder.1, height: geom.pillH - effBorder.1),
+        xRadius: (geom.pillH - effBorder.1) / 2.0,
+        yRadius: (geom.pillH - effBorder.1) / 2.0
+    )
+    style.bg.nsColor.setFill()
+    capsule.fill()
+    effBorder.0.nsColor.setStroke()
+    capsule.lineWidth = effBorder.1
+    capsule.stroke()
+
+    if hasIcon {
+        drawStatusIcon(
+            kind: effIconKind,
+            color: style.icon.nsColor,
+            bounds: geom.iconFrame,
+            box: isCentered ? StatusIconView.centeredToastBoxSize : (isToast ? StatusIconView.toastBoxSize : StatusIconView.mainBoxSize),
+            isFlipped: false
+        )
+    }
+    if hasBody {
+        let drawRect = NSRect(x: geom.labelFrame.minX + 2.0, y: geom.labelFrame.minY, width: max(1.0, geom.labelFrame.width - 2.0), height: geom.labelFrame.height)
+        attr.draw(with: drawRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+    ctx.flushGraphics()
+
+    guard let data = rep.bitmapData else {
+        throw NSError(domain: "SelfCheck", code: 14, userInfo: [NSLocalizedDescriptionKey: "\(label): missing status bitmapData"])
+    }
+    let bpr = rep.bytesPerRow
+    let spp = rep.samplesPerPixel
+    try assertLayout(data[3] == 0, "\(label): status top-left corner alpha not 0")
+    let bgX = max(3, min(pxW - 4, Int(round(geom.padL * 0.5 * scale))))
+    let bgIdx = (pxH / 2) * bpr + bgX * spp
+    try assertLayout(Int(data[bgIdx + 3]) >= 180, "\(label): status interior pixel transparent")
+    let bgR = Int(data[bgIdx]), bgG = Int(data[bgIdx + 1]), bgB = Int(data[bgIdx + 2])
+    if hasIcon {
+        try assertLayout(regionHasDistinctForeground(data: data, bpr: bpr, spp: spp, pxW: pxW, pxH: pxH, rect: geom.iconFrame, scale: scale, bgR: bgR, bgG: bgG, bgB: bgB), "\(label): iconFrame blank")
+    }
+    if hasBody {
+        try assertLayout(regionHasDistinctForeground(data: data, bpr: bpr, spp: spp, pxW: pxW, pxH: pxH, rect: geom.labelFrame, scale: scale, bgR: bgR, bgG: bgG, bgB: bgB), "\(label): labelFrame blank")
+    }
+    return (rep, geom, pillFrame)
+}
+
+private func dumpHudPreviewPngs(to dirPath: String) throws {
+    let dirUrl = URL(fileURLWithPath: dirPath, isDirectory: true)
+    try FileManager.default.createDirectory(at: dirUrl, withIntermediateDirectories: true)
+
+    let specs: [(file: String, state: String, customText: String, zh: Bool, visibleW: CGFloat, expectTruncated: Bool)] = [
+        ("01_center_max_duration_zh.png", "max_duration", "", true, 1440.0, false),
+        ("02_center_max_duration_en.png", "max_duration", "", false, 1440.0, false),
+        ("03_center_no_mic_zh.png", "no_mic", "", true, 1440.0, false),
+        ("04_center_mic_permission_zh.png", "mic_permission", "", true, 1440.0, false),
+        ("05_center_initial_silence_zh.png", "initial_silence", "! 麦克风无输入信号，请检查静音/设备", true, 1440.0, false),
+        (
+            "06_center_long_truncated_zh.png",
+            "wayland_scope_unsupported",
+            "✕ Wayland 全局快捷键无法校验应用范围，请设 scope=\"all\" 或用 tmux 快捷键（这是一段用于验收单行尾部省略号截断效果的超长中文告警提示文案示例）",
+            true,
+            1440.0,
+            true
+        ),
+    ]
+
+    var centerMaxZh: (rep: NSBitmapImageRep, geom: HudStatusLayoutGeometry, frame: NSRect)? = nil
+    for sp in specs {
+        let rendered = try renderStatusPillBitmap(
+            label: "dump_\(sp.file)",
+            state: sp.state,
+            customText: sp.customText,
+            explicitLayer: "toast",
+            zh: sp.zh,
+            visibleW: sp.visibleW,
+            visibleH: 900.0,
+            visibleOriginX: 0.0,
+            visibleOriginY: 0.0,
+            scale: 2.0,
+            position: "center",
+            holdCancelPreview: false,
+            expectTruncated: sp.expectTruncated
+        )
+        try writeBitmapAsPng(rendered.rep, to: dirUrl.appendingPathComponent(sp.file))
+        if sp.file == "01_center_max_duration_zh.png" {
+            centerMaxZh = rendered
+        }
+    }
+
+    // Composite 1440x900 desktop workspace preview showing actual 45% placement + bottom main pill
+    let canvasW: CGFloat = 1440.0
+    let canvasH: CGFloat = 900.0
+    let menuBarH: CGFloat = 28.0
+    let dockH: CGFloat = 56.0
+    let visibleOriginY: CGFloat = dockH
+    let visibleH: CGFloat = canvasH - menuBarH - dockH
+    let centerRendered = try renderStatusPillBitmap(
+        label: "dump_workspace_center",
+        state: "max_duration",
+        customText: "",
+        explicitLayer: "toast",
+        zh: true,
+        visibleW: canvasW,
+        visibleH: visibleH,
+        visibleOriginX: 0.0,
+        visibleOriginY: visibleOriginY,
+        scale: 2.0,
+        position: "center",
+        holdCancelPreview: false,
+        expectTruncated: false
+    )
+    let mainRendered = try renderStatusPillBitmap(
+        label: "dump_workspace_main",
+        state: "recognizing",
+        customText: "",
+        explicitLayer: "main",
+        zh: true,
+        visibleW: canvasW,
+        visibleH: visibleH,
+        visibleOriginX: 0.0,
+        visibleOriginY: visibleOriginY,
+        scale: 2.0,
+        position: "bottom",
+        holdCancelPreview: false,
+        expectTruncated: false
+    )
+    _ = centerMaxZh
+
+    guard let wsRep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: Int(canvasW),
+        pixelsHigh: Int(canvasH),
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ), let wsCtx = NSGraphicsContext(bitmapImageRep: wsRep) else {
+        throw NSError(domain: "SelfCheck", code: 41, userInfo: [NSLocalizedDescriptionKey: "failed to allocate workspace preview bitmap"])
+    }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = wsCtx
+    defer { NSGraphicsContext.restoreGraphicsState() }
+
+    // Dark desktop background with simulated terminal editor window
+    rgba(22, 24, 30, 1.0).setFill()
+    NSRect(x: 0.0, y: 0.0, width: canvasW, height: canvasH).fill()
+
+    // Simulated top menu bar
+    rgba(34, 36, 44, 1.0).setFill()
+    NSRect(x: 0.0, y: canvasH - menuBarH, width: canvasW, height: menuBarH).fill()
+
+    // Simulated editor/terminal window frame in workspace
+    let winRect = NSRect(x: 120.0, y: dockH + 36.0, width: canvasW - 240.0, height: visibleH - 72.0)
+    let winPath = NSBezierPath(roundedRect: winRect, xRadius: 12.0, yRadius: 12.0)
+    rgba(30, 33, 41, 1.0).setFill()
+    winPath.fill()
+    rgba(64, 70, 84, 0.7).setStroke()
+    winPath.lineWidth = 1.0
+    winPath.stroke()
+
+    // Subtle simulated dock strip
+    let dockRect = NSRect(x: (canvasW - 520.0) * 0.5, y: 8.0, width: 520.0, height: dockH - 14.0)
+    let dockPath = NSBezierPath(roundedRect: dockRect, xRadius: 14.0, yRadius: 14.0)
+    rgba(44, 48, 58, 0.85).setFill()
+    dockPath.fill()
+
+    // Subtle 45% vertical reference line (dashed) for proportion inspection
+    let guideY = visibleOriginY + visibleH - visibleH * 0.45
+    let guide = NSBezierPath()
+    guide.move(to: NSPoint(x: 0.0, y: guideY))
+    guide.line(to: NSPoint(x: canvasW, y: guideY))
+    guide.setLineDash([6.0, 6.0], count: 2, phase: 0.0)
+    rgba(251, 191, 36, 0.22).setStroke()
+    guide.lineWidth = 1.0
+    guide.stroke()
+
+    // Draw subtle drop shadow behind centered capsule (approximating NSPanel hasShadow=true)
+    if let centerCg = centerRendered.rep.cgImage {
+        wsCtx.cgContext.saveGState()
+        wsCtx.cgContext.setShadow(offset: CGSize(width: 0.0, height: -8.0), blur: 20.0, color: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.55).cgColor)
+        wsCtx.cgContext.draw(centerCg, in: centerRendered.frame)
+        wsCtx.cgContext.restoreGState()
+    }
+    if let mainCg = mainRendered.rep.cgImage {
+        wsCtx.cgContext.saveGState()
+        wsCtx.cgContext.setShadow(offset: CGSize(width: 0.0, height: -4.0), blur: 10.0, color: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45).cgColor)
+        wsCtx.cgContext.draw(mainCg, in: mainRendered.frame)
+        wsCtx.cgContext.restoreGState()
+    }
+
+    // Small footer annotation in top-left of menu bar
+    let note = NSAttributedString(
+        string: "1440x900 Workspace Preview  |  VisibleH=\(Int(visibleH))  |  Center Pill Y=\(Int(centerRendered.frame.origin.y)) (45% line=\(Int(guideY)))",
+        attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: 11.0, weight: .regular),
+            .foregroundColor: rgba(180, 186, 200, 0.9),
+        ]
+    )
+    note.draw(at: NSPoint(x: 16.0, y: canvasH - menuBarH + 6.0))
+    wsCtx.flushGraphics()
+
+    try writeBitmapAsPng(wsRep, to: dirUrl.appendingPathComponent("07_workspace_1440x900_preview.png"))
+}
+
 private func runHudLayoutSelfCheck() throws -> Int {
     func assertLayout(_ cond: Bool, _ msg: String) throws {
         if !cond {
@@ -299,120 +641,28 @@ private func runHudLayoutSelfCheck() throws -> Int {
         zh: Bool,
         visibleW: CGFloat,
         scale: CGFloat,
-        holdCancelPreview: Bool = false
+        holdCancelPreview: Bool = false,
+        position: String = "bottom",
+        visibleH: CGFloat = 900.0,
+        visibleOriginX: CGFloat = 0.0,
+        visibleOriginY: CGFloat = 0.0,
+        expectTruncated: Bool = false
     ) throws {
-        let style = resolveHudVisualStyle(state: state, explicitLayer: explicitLayer, zh: zh)
-        let isToast = (style.layer == "toast")
-        let rawTxt = customText.isEmpty ? style.defaultText : customText
-        let baseSeg = splitHudSegments(rawTxt)
-        let effHold = holdCancelPreview && !isToast && isCancellableMainHudState(state)
-        let seg = effHold
-            ? HudSegments(icon: baseSeg.icon, main: baseSeg.main, hint: "(\(formatHoldCancelHint(zh: zh)))", hasSpaceBeforeHint: true)
-            : baseSeg
-        let hintCol = effHold ? rgba(251, 191, 36, 1.0) : style.hintText.nsColor
-        let effIconKind = HudPillController.resolveIconKind(stateKind: style.iconKind, iconSeg: seg.icon)
-        let hasIcon = isToast ? !effIconKind.isEmpty : (!seg.icon.isEmpty || !style.iconKind.isEmpty)
-        let bodyTxt = isToast ? stripLeadingHudSymbol(rawTxt) : (seg.main + (seg.hint.isEmpty ? "" : ((seg.hasSpaceBeforeHint ? " " : "") + seg.hint)))
-        let hasBody = !bodyTxt.isEmpty
-        let font = isToast ? HudPillController.toastFont : HudPillController.hudFont
-        let para = NSMutableParagraphStyle()
-        para.alignment = hasIcon ? .left : .center
-        let attr = NSMutableAttributedString()
-        if isToast && seg.hint.isEmpty {
-            if !bodyTxt.isEmpty {
-                attr.append(NSAttributedString(string: bodyTxt, attributes: [.font: font, .foregroundColor: style.mainText.nsColor, .paragraphStyle: para]))
-            }
-        } else {
-            if !seg.main.isEmpty {
-                attr.append(NSAttributedString(string: seg.main, attributes: [.font: font, .foregroundColor: style.mainText.nsColor, .paragraphStyle: para]))
-            }
-            if !seg.hint.isEmpty {
-                let prefixSpace = (seg.hasSpaceBeforeHint && attr.length > 0) ? " " : ""
-                attr.append(NSAttributedString(string: prefixSpace + seg.hint, attributes: [.font: font, .foregroundColor: hintCol, .paragraphStyle: para]))
-            }
-        }
-        let measured = hasBody ? measureCell(attr) : NSSize(width: 0.0, height: isToast ? 17.0 : 18.0)
-        let geom = computeStatusHudLayout(
-            isToast: isToast,
-            hasIcon: hasIcon,
-            hasBody: hasBody,
-            textW: measured.width,
-            textH: measured.height,
-            visibleWidth: visibleW,
-            scale: scale
+        _ = try renderStatusPillBitmap(
+            label: label,
+            state: state,
+            customText: customText,
+            explicitLayer: explicitLayer,
+            zh: zh,
+            visibleW: visibleW,
+            visibleH: visibleH,
+            visibleOriginX: visibleOriginX,
+            visibleOriginY: visibleOriginY,
+            scale: scale,
+            position: position,
+            holdCancelPreview: holdCancelPreview,
+            expectTruncated: expectTruncated
         )
-        try assertLayout(geom.pillW > 0.0 && geom.pillW <= geom.maxW && geom.pillH > 0.0 && geom.pillW >= geom.padL + geom.padR, "\(label): bounds invalid")
-        try assertLayout(!geom.truncated, "\(label): unexpected truncation pillW=\(geom.pillW) maxW=\(geom.maxW)")
-        if hasIcon {
-            try assertLayout(geom.iconFrame.minX >= geom.padL - 0.5, "\(label): iconFrame left padding")
-            if hasBody {
-                try assertLayout(geom.iconFrame.maxX < geom.labelFrame.minX, "\(label): iconFrame overlaps labelFrame")
-            }
-        }
-        if hasBody {
-            try assertLayout(geom.labelFrame.width >= measured.width - 0.5, "\(label): labelFrame smaller than measured text")
-            try assertLayout(geom.labelFrame.maxX <= geom.pillW - geom.padR + 0.5, "\(label): labelFrame right padding")
-        }
-
-        let pxW = Int(round(geom.pillW * scale))
-        let pxH = Int(round(geom.pillH * scale))
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pxW,
-            pixelsHigh: pxH,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
-            throw NSError(domain: "SelfCheck", code: 13, userInfo: [NSLocalizedDescriptionKey: "\(label): failed to allocate status offscreen bitmap"])
-        }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        defer { NSGraphicsContext.restoreGraphicsState() }
-        ctx.cgContext.scaleBy(x: scale, y: scale)
-        ctx.cgContext.clear(CGRect(x: 0.0, y: 0.0, width: geom.pillW, height: geom.pillH))
-
-        let capsule = NSBezierPath(roundedRect: NSRect(x: 0.5, y: 0.5, width: geom.pillW - 1.0, height: geom.pillH - 1.0), xRadius: (geom.pillH - 1.0) / 2.0, yRadius: (geom.pillH - 1.0) / 2.0)
-        style.bg.nsColor.setFill()
-        capsule.fill()
-        style.border.nsColor.setStroke()
-        capsule.lineWidth = style.borderWidth
-        capsule.stroke()
-
-        if hasIcon {
-            drawStatusIcon(
-                kind: effIconKind,
-                color: style.icon.nsColor,
-                bounds: geom.iconFrame,
-                box: isToast ? StatusIconView.toastBoxSize : StatusIconView.mainBoxSize,
-                isFlipped: false
-            )
-        }
-        if hasBody {
-            attr.draw(in: NSRect(x: geom.labelFrame.minX + 2.0, y: geom.labelFrame.minY, width: max(1.0, geom.labelFrame.width - 2.0), height: geom.labelFrame.height))
-        }
-        ctx.flushGraphics()
-
-        guard let data = rep.bitmapData else {
-            throw NSError(domain: "SelfCheck", code: 14, userInfo: [NSLocalizedDescriptionKey: "\(label): missing status bitmapData"])
-        }
-        let bpr = rep.bytesPerRow
-        let spp = rep.samplesPerPixel
-        try assertLayout(data[3] == 0, "\(label): status top-left corner alpha not 0")
-        let bgX = max(3, min(pxW - 4, Int(round(geom.padL * 0.5 * scale))))
-        let bgIdx = (pxH / 2) * bpr + bgX * spp
-        try assertLayout(Int(data[bgIdx + 3]) >= 180, "\(label): status interior pixel transparent")
-        let bgR = Int(data[bgIdx]), bgG = Int(data[bgIdx + 1]), bgB = Int(data[bgIdx + 2])
-        if hasIcon {
-            try assertLayout(regionHasDistinctForeground(data: data, bpr: bpr, spp: spp, pxW: pxW, pxH: pxH, rect: geom.iconFrame, scale: scale, bgR: bgR, bgG: bgG, bgB: bgB), "\(label): iconFrame blank")
-        }
-        if hasBody {
-            try assertLayout(regionHasDistinctForeground(data: data, bpr: bpr, spp: spp, pxW: pxW, pxH: pxH, rect: geom.labelFrame, scale: scale, bgR: bgR, bgG: bgG, bgB: bgB), "\(label): labelFrame blank")
-        }
     }
 
     var cases = 0
@@ -616,6 +866,63 @@ private func runHudLayoutSelfCheck() throws -> Int {
                 scale: spec.scale
             )
             cases += 1
+
+            for cst in ["max_duration", "initial_silence", "no_mic", "mic_permission", "queue_full", "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected", "mic_unavailable", "mic_no_stream"] {
+                try renderAndVerifyStatus(
+                    label: "mac_center_\(cst)_\(langTag)_s\(Int(spec.scale))",
+                    state: cst,
+                    customText: "",
+                    explicitLayer: "toast",
+                    zh: zh,
+                    visibleW: spec.width,
+                    scale: spec.scale,
+                    position: "center",
+                    visibleH: 900.0
+                )
+                cases += 1
+            }
+            // Negative-coordinate secondary screen + narrow workspace + overlong truncation check
+            try renderAndVerifyStatus(
+                label: "mac_center_neg_screen_\(langTag)_s\(Int(spec.scale))",
+                state: "max_duration",
+                customText: "",
+                explicitLayer: "toast",
+                zh: zh,
+                visibleW: 1280.0,
+                scale: spec.scale,
+                position: "center",
+                visibleH: 800.0,
+                visibleOriginX: -1280.0,
+                visibleOriginY: -100.0
+            )
+            cases += 1
+            try renderAndVerifyStatus(
+                label: "mac_center_narrow_\(langTag)_s\(Int(spec.scale))",
+                state: "no_mic",
+                customText: "",
+                explicitLayer: "toast",
+                zh: zh,
+                visibleW: 520.0,
+                scale: spec.scale,
+                position: "center",
+                visibleH: 720.0
+            )
+            cases += 1
+            try renderAndVerifyStatus(
+                label: "mac_center_truncate_\(langTag)_s\(Int(spec.scale))",
+                state: "wayland_scope_unsupported",
+                customText: zh
+                    ? "✕ Wayland 全局快捷键无法校验应用范围，请设 scope=\"all\" 或用 tmux 快捷键（这是一段用于验收单行尾部省略号截断效果的超长中文告警提示文案示例）"
+                    : "✕ Wayland hotkey cannot check app scope; set scope=\"all\" or use tmux hotkey — extra long suffix to verify single-line tail truncation at maxW=600pt",
+                explicitLayer: "toast",
+                zh: zh,
+                visibleW: spec.width,
+                scale: spec.scale,
+                position: "center",
+                visibleH: 900.0,
+                expectTruncated: true
+            )
+            cases += 1
         }
     }
 
@@ -624,7 +931,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
     defer { ctrl.close() }
     ctrl.update(state: "recording", customText: "", durationMs: 0, bgCount: 2)
     try assertLayout(ctrl.debugMainVisible && ctrl.debugMainBgCount == 2 && !ctrl.debugToastVisible && ctrl.debugToastSlotCount == 0, "slot init recording bg=2")
-    for (idx, (tst, expMs)) in [("initial_silence", 0), ("mic_no_stream", 2600), ("copied", 5000), ("cancelled", 1600), ("audio_recovered", 2400)].enumerated() {
+    for (idx, (tst, expMs)) in [("initial_silence", 0), ("mic_no_stream", 4500), ("max_duration", 5000), ("copied", 5000), ("cancelled", 1600), ("audio_recovered", 2400)].enumerated() {
         ctrl.update(state: tst, customText: "", durationMs: 0, layer: "toast", clearMain: false)
         try assertLayout(
             ctrl.debugToastSlotCount == 1
@@ -649,7 +956,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
     ctrl.update(state: "hide_toast", customText: "", durationMs: 0)
     try assertLayout(!ctrl.debugToastVisible && ctrl.debugToastSlotCount == 1, "slot hide_toast clears persistent initial_silence")
     ctrl.update(state: "mic_no_stream", customText: "", durationMs: 0, layer: "toast", clearMain: false)
-    try assertLayout(ctrl.debugToastVisible && ctrl.debugToastLastAutoHideMs == 2600 && ctrl.debugToastSlotCount == 1, "slot re-show toast reuses single slot")
+    try assertLayout(ctrl.debugToastVisible && ctrl.debugToastLastAutoHideMs == 4500 && ctrl.debugToastSlotCount == 1, "slot re-show toast reuses single slot")
     ctrl.update(state: "recording", customText: "", durationMs: 0, clearToast: nil, bgCount: 0)
     try assertLayout(ctrl.debugMainVisible && !ctrl.debugToastVisible, "slot fresh recording default clearToast clears toast")
 
@@ -846,10 +1153,93 @@ private func runHudLayoutSelfCheck() throws -> Int {
     )
     try assertLayout(!afterHideApplied && !axCtrl.debugToastVisible, "ax-guard rejects correction after hideToast")
 
+    // 7) Centered toast multi-screen anchor isolation:
+    //    - Main pill stays anchored on screen1 while centered toast opens on foreground screen2.
+    //    - Main pill updates (bgCount, hold preview, recognizing/refining, AX anchor correction) MUST NOT
+    //      move the centered toast or overwrite its position/frame.
+    //    - Switching back to a normal bottom toast restores regular anchor semantics.
+    //    - Fresh recording on screen1 while centered toast is visible on screen2 refreshes main anchor to screen1.
+    activeScreen = (2.0, screen1)
+    activeWin = (100, 10)
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    axCtrl.update(state: "recording", customText: "", durationMs: 0, position: "bottom", bgCount: 2)
+    let mainGenBeforeCenter = axCtrl.debugAnchorSessionGen
+    try assertLayout(axCtrl.debugAnchoredVisibleFrame == screen1 && axCtrl.debugAnchoredScale == 2.0, "center-iso init main on screen1")
+
+    activeScreen = (1.0, screen2)
+    activeWin = (200, 20)
+    axCtrl.update(state: "initial_silence", customText: "", durationMs: 0, position: "center", layer: "toast", clearMain: false)
+    let centerFrameInitial = axCtrl.debugToastFrame
+    try assertLayout(
+        axCtrl.debugMainVisible
+            && axCtrl.debugToastVisible
+            && axCtrl.debugToastUsesOwnAnchor
+            && axCtrl.debugLastToastPosition == "center"
+            && axCtrl.debugToastAnchoredVisibleFrame == screen2
+            && axCtrl.debugToastAnchoredScale == 1.0
+            && axCtrl.debugAnchoredVisibleFrame == screen1
+            && axCtrl.debugAnchoredScale == 2.0
+            && axCtrl.debugAnchorSessionGen == mainGenBeforeCenter
+            && centerFrameInitial.height >= 52.0
+            && abs(centerFrameInitial.midY - (screen2.maxY - screen2.height * 0.45)) <= 1.0,
+        "center-iso centered toast uses own screen2 anchor without touching main screen1 anchor"
+    )
+
+    // Main pill bgCount update + hold preview + state transitions MUST NOT move centered toast
+    axCtrl.update(state: "recording", customText: "", durationMs: 0, position: "bottom", clearToast: false, bgCount: 1)
+    axCtrl.setHoldCancelPreview(true)
+    axCtrl.setHoldCancelPreview(false)
+    axCtrl.update(state: "recognizing", customText: "", durationMs: 0, position: "bottom", layer: "main", clearToast: false)
+    axCtrl.update(state: "refining", customText: "", durationMs: 0, position: "bottom", layer: "main", clearToast: false)
+    // Main AX correction on screen1 must also leave centered toast untouched on screen2
+    let screen1Refined = NSRect(x: 0.0, y: 24.0, width: 1440.0, height: 876.0)
+    _ = axCtrl.debugApplyHeadlessAxAnchorCorrection(
+        sessionGen: mainGenBeforeCenter,
+        pid: 100,
+        windowId: 10,
+        livePid: 100,
+        liveWindowId: 10,
+        correctedScale: 2.0,
+        correctedFrame: screen1Refined
+    )
+    try assertLayout(
+        axCtrl.debugToastUsesOwnAnchor
+            && axCtrl.debugLastToastPosition == "center"
+            && axCtrl.debugToastAnchoredVisibleFrame == screen2
+            && axCtrl.debugToastFrame == centerFrameInitial,
+        "center-iso main updates & AX correction leave centered toast immovable on screen2"
+    )
+
+    // Returning to normal bottom toast restores regular anchor semantics
+    axCtrl.update(state: "audio_recovered", customText: "", durationMs: 0, position: "bottom", layer: "toast", clearMain: false)
+    try assertLayout(
+        !axCtrl.debugToastUsesOwnAnchor
+            && axCtrl.debugLastToastPosition == "bottom"
+            && axCtrl.debugToastAnchoredVisibleFrame == screen1Refined
+            && axCtrl.debugToastFrame.height < 52.0,
+        "center-iso switching back to bottom toast restores regular anchor and size"
+    )
+
+    // Centered toast visible alone on screen2 MUST NOT block fresh recording on screen1 from refreshing main anchor
+    axCtrl.update(state: "hide_all", customText: "", durationMs: 0)
+    activeScreen = (1.0, screen2)
+    axCtrl.update(state: "max_duration", customText: "", durationMs: 0, position: "center", layer: "toast", clearMain: false)
+    try assertLayout(!axCtrl.debugMainVisible && axCtrl.debugToastVisible && axCtrl.debugToastUsesOwnAnchor && axCtrl.debugToastAnchoredVisibleFrame == screen2, "center-iso solo centered toast on screen2")
+    activeScreen = (2.0, screen1)
+    axCtrl.update(state: "recording", customText: "", durationMs: 0, position: "bottom", clearToast: false, bgCount: 0)
+    try assertLayout(
+        axCtrl.debugMainVisible
+            && axCtrl.debugAnchoredVisibleFrame == screen1
+            && axCtrl.debugAnchoredScale == 2.0
+            && axCtrl.debugToastVisible
+            && axCtrl.debugToastAnchoredVisibleFrame == screen2,
+        "center-iso fresh recording refreshes main anchor to screen1 despite solo centered toast on screen2"
+    )
+
     return cases
 }
 
-func runSelfCheck() -> Int32 {
+func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
     func check(_ cond: Bool, _ msg: String) throws {
         if !cond { throw NSError(domain: "SelfCheck", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
     }
@@ -1094,6 +1484,10 @@ func runSelfCheck() -> Int32 {
         try check(computeHudToastY(visibleMinY: 50.0, visibleMaxY: 900.0, mainH: 36.0, toastH: 32.0, position: "bottom") == 102.0, "HUD bottom toastY")
         try check(computeHudToastY(visibleMinY: 50.0, visibleMaxY: 900.0, mainH: 0.0, toastH: 32.0, position: "") == 102.0, "HUD bottom toastY min mainH")
         try check(computeHudToastY(visibleMinY: 50.0, visibleMaxY: 900.0, mainH: 36.0, toastH: 32.0, position: " TOP ") == 810.0, "HUD top toastY")
+        try check(normalizeHudPosition("center") == "bottom", "main pill normalizeHudPosition rejects center")
+        try check(normalizeHudToastPosition(" CENTER ") == "center" && isCenteredToastPosition("center") && !isCenteredToastPosition("bottom"), "toast position center normalization")
+        let centeredY = computeHudToastY(visibleMinY: 0.0, visibleMaxY: 900.0, mainH: 36.0, toastH: 52.0, position: "center", scale: 2.0)
+        try check(abs((centeredY + 26.0) - (900.0 - 900.0 * 0.45)) <= 0.5, "HUD centered toastY 45% placement")
 
         // Multi-screen HUD selection self-check (CG top-left -> AppKit bottom-left coordinate conversion + fallbacks)
         do {
@@ -1259,7 +1653,7 @@ func runSelfCheck() -> Int32 {
         try check(
             stNoStream.layer == "toast"
                 && stNoStream.iconKind == "warning"
-                && stNoStream.autoHideMs == 2600
+                && stNoStream.autoHideMs == 4500
                 && stNoStream.bg == stBusy.bg
                 && stNoStream.border == stBusy.border
                 && stNoStream.defaultText == "! 麦克风无音频流，请检查耳机/设备",
@@ -1268,8 +1662,18 @@ func runSelfCheck() -> Int32 {
         try check(stRecov.layer == "toast" && stRecov.iconKind == "warning" && stRecov.bg == stBusy.bg && stRecov.border == stBusy.border, "style audio_recovered")
         try check(stEmpty.layer == "toast" && stEmpty.iconKind == "empty_ring" && stEmpty.border == stBusy.border, "style empty")
         try check(stCancelled.layer == "toast" && stCancelled.iconKind == "empty_ring" && stCancelled.autoHideMs == 1600 && stCancelled.defaultText == "○ 已取消", "style cancelled")
-        try check(stNoMic.layer == "toast" && stNoMic.iconKind == "cross" && stNoMic.bg == stBusy.bg && stNoMic.border != stBusy.border, "style no_mic")
-        try check(stPerm.layer == "toast" && stPerm.iconKind == "cross" && stPerm.autoHideMs == 3200, "style mic_permission")
+        try check(stNoMic.layer == "toast" && stNoMic.iconKind == "cross" && stNoMic.autoHideMs == 4000 && stNoMic.bg == stBusy.bg && stNoMic.border != stBusy.border, "style no_mic")
+        try check(stPerm.layer == "toast" && stPerm.iconKind == "cross" && stPerm.autoHideMs == 4500, "style mic_permission")
+        let stMaxDur = resolveHudVisualStyle(state: "max_duration", zh: true)
+        let stMissingKey = resolveHudVisualStyle(state: "missing_asr_key", zh: true)
+        let stCfgDrift = resolveHudVisualStyle(state: "config_drift", zh: true)
+        let stWlScope = resolveHudVisualStyle(state: "wayland_scope_unsupported", zh: true)
+        let stCapFail = resolveHudVisualStyle(state: "capture_failed", zh: true)
+        try check(stMaxDur.layer == "toast" && stMaxDur.iconKind == "warning" && stMaxDur.autoHideMs == 5000, "style max_duration")
+        try check(stMissingKey.layer == "toast" && stMissingKey.iconKind == "cross" && stMissingKey.autoHideMs == 4500, "style missing_asr_key")
+        try check(stCfgDrift.layer == "toast" && stCfgDrift.iconKind == "cross" && stCfgDrift.autoHideMs == 4500, "style config_drift")
+        try check(stWlScope.layer == "toast" && stWlScope.iconKind == "cross" && stWlScope.autoHideMs == 4500, "style wayland_scope_unsupported")
+        try check(stCapFail.layer == "toast" && stCapFail.iconKind == "cross" && stCapFail.autoHideMs == 4000, "style capture_failed")
         try check(stPaste.layer == "toast" && stPaste.iconKind == "cross" && stPaste.autoHideMs == 2600 && stPaste.border == stNoMic.border, "style paste_failed")
         for retrySt in ["error_retry", "asr_empty_retry", "paste_failed_retry", "partial_asr", "partial_asr_copied"] {
             let rs = resolveHudVisualStyle(state: retrySt, zh: true)
@@ -1421,6 +1825,45 @@ func runSelfCheck() -> Int32 {
             try check(pbg.flushPendingRestore(), "pb flush returned true")
             try check(!pbg.restorePending, "pb flushed idle")
             try check(testPb.data(forType: .png) == samplePng && testPb.data(forType: .html) == sampleHtml && testPb.string(forType: .string) == "orig_caption", "pb restored composite Image0")
+
+            // 1b) Composite PNG + RTF + plain text: back-to-back within restore window, post-window paste, and user copy after #2 never clobbered
+            let sampleRtf = Data("{\\rtf1\\ansi{\\b rich_clip}}".utf8)
+            testPb.clearContents()
+            let rtfItem = NSPasteboardItem()
+            _ = rtfItem.setData(samplePng, forType: .png)
+            _ = rtfItem.setData(sampleRtf, forType: .rtf)
+            _ = rtfItem.setString("orig_rtf_plain", forType: .string)
+            try check(testPb.writeObjects([rtfItem]), "pb seed PNG+RTF+text composite")
+            try check(try linearPasteSync(pbg, "voice_rtf_1", armTimer: true), "pb PNG+RTF+text transient #1")
+            try check(pbg.restorePending && testPb.string(forType: .string) == "voice_rtf_1", "pb PNG+RTF+text #1 armed")
+            try check(try linearPasteSync(pbg, "voice_rtf_2", armTimer: true), "pb PNG+RTF+text back-to-back #2 within restore window")
+            try check(pbg.restorePending && testPb.string(forType: .string) == "voice_rtf_2", "pb PNG+RTF+text #2 armed")
+            let rtfWait1 = Date().addingTimeInterval(0.5)
+            while pbg.restorePending && Date() < rtfWait1 {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+            }
+            try check(!pbg.restorePending && testPb.data(forType: .png) == samplePng && testPb.data(forType: .rtf) == sampleRtf && testPb.string(forType: .string) == "orig_rtf_plain", "pb PNG+RTF+text restored intact after back-to-back window")
+            // Outside restore window: subsequent paste #3 re-snapshots and restores exact PNG+RTF+text
+            try check(try linearPasteSync(pbg, "voice_rtf_3", armTimer: true), "pb PNG+RTF+text post-window #3")
+            let rtfWait2 = Date().addingTimeInterval(0.5)
+            while pbg.restorePending && Date() < rtfWait2 {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+            }
+            try check(!pbg.restorePending && testPb.data(forType: .png) == samplePng && testPb.data(forType: .rtf) == sampleRtf && testPb.string(forType: .string) == "orig_rtf_plain", "pb PNG+RTF+text restored intact after post-window paste #3")
+            // User copies fresh content after #2 transient write -> flush must NOT overwrite fresh user copy
+            try check(try linearPasteSync(pbg, "voice_rtf_4a", armTimer: false), "pb PNG+RTF+text #4a")
+            try check(try linearPasteSync(pbg, "voice_rtf_4b", armTimer: false), "pb PNG+RTF+text #4b")
+            testPb.clearContents()
+            try check(testPb.setString("user_new_copy_after_second_write", forType: .string), "pb simulate user copy after #2 write")
+            _ = pbg.flushPendingRestore()
+            try check(!pbg.restorePending && testPb.string(forType: .string) == "user_new_copy_after_second_write" && testPb.data(forType: .rtf) == nil && testPb.data(forType: .png) == nil, "pb flush after user copy never clobbered fresh copy")
+            // Restore samplePng + orig_caption seed for step 2
+            testPb.clearContents()
+            let reseedItem = NSPasteboardItem()
+            _ = reseedItem.setData(samplePng, forType: .png)
+            _ = reseedItem.setData(sampleHtml, forType: .html)
+            _ = reseedItem.setString("orig_caption", forType: .string)
+            try check(testPb.writeObjects([reseedItem]), "pb reseed composite before step 2")
 
             // 2) Timer restore succeeds when untouched, and ABORTS if clipboard changes before timer expires
             try check(try linearPasteSync(pbg, "voice_timer_ok", armTimer: true), "pb timer ok write")
@@ -1871,6 +2314,9 @@ func runSelfCheck() -> Int32 {
 
         let hudLayoutCases = try runHudLayoutSelfCheck()
         let pasteGuardChecks = try runPasteGuardSelfCheck()
+        if let dumpDir = dumpHudPngDir, !dumpDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try dumpHudPreviewPngs(to: dumpDir)
+        }
 
         #if arch(arm64)
         let archName = "arm64"

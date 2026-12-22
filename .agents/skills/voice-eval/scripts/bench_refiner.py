@@ -32,6 +32,7 @@ from agent_voice_input import __version__  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     ArchiveConfig,
     Config,
+    ConfigError,
     RefinerConfig,
     ensure_secure_dir,
     expand_user_path,
@@ -49,6 +50,7 @@ from agent_voice_input.hotwords import (  # noqa: E402
 from agent_voice_input.hotwords_budget import (  # noqa: E402
     format_stage2_vocabulary_hints,
 )
+from agent_voice_input.inline_hotwords import RecentUtterance  # noqa: E402
 from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.refiner_core import (  # noqa: E402
@@ -514,6 +516,7 @@ def _clone_Config_for_provider(
         extra_instructions=base_cfg.refiner.extra_instructions,
         include_git_status=include_git,
         context_max_chars=max_chars,
+        fast=False,
     )
     return Config(
         hotkey=base_cfg.hotkey,
@@ -705,6 +708,580 @@ def _run_wav_benchmark(
     return "\n".join(lines)
 
 
+INLINE_HOTWORDS_MIN_INPUT_TOKENS: int = 30_000
+
+_INLINE_HOTWORDS_WARMUP_DRAFT: str = (
+    "先核对一下 session_ctx.py 里的 chunk_turns_for_refiner 分块逻辑有没有边界问题"
+)
+
+_INLINE_HOTWORDS_SYNTHETIC_ENTRIES: tuple[HotwordEntry, ...] = (
+    HotwordEntry(term="KVCacheScheduler", aliases=("kv缓存调度器",), pinned=True),
+    HotwordEntry(term="OpenTelemetry", aliases=("开放遥测",)),
+    HotwordEntry(term="QuasarGrid", aliases=("夸萨网格",)),
+    HotwordEntry(term="VectorForge", aliases=("向量锻造",)),
+)
+
+
+def _build_inline_hotwords_suite() -> list[dict[str, Any]]:
+    """Return the fixed 16-case anonymized inline-hotwords regression suite.
+
+    Distribution (16 cases total):
+    - 2 explicit add (zh / en-mixed)
+    - 2 Chinese polite/hedged natural add commands
+    - 2 mixed prose + inline-hotword command
+    - 1 duplicate of an existing term already present in synthetic <vocabulary_hints>
+    - 2 alias mappings (explicit current-turn + cross-turn via RecentUtterance)
+    - 2 removals (remove_term + remove_alias, grounded in current draft)
+    - 5 high-frequency adversarial negatives (feature discussion, quote/example,
+      negated/cancelled request, open question, recipient typo clarification only)
+    """
+    return [
+        # 1-2: Explicit add (zh / en-mixed)
+        {
+            "id": "IH01",
+            "category": "explicit_add",
+            "name": "explicit_add_zh",
+            "draft": "把 NebulaMesh 加进我的个人热词库",
+            "expect_ops": (("add_term", "NebulaMesh", ""),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH02",
+            "category": "explicit_add",
+            "name": "explicit_add_en_mixed",
+            "draft": "Please add PrismaORM to my personal hotwords",
+            "expect_ops": (("add_term", "PrismaORM", ""),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (),
+        },
+        # 3-4: Chinese polite/hedged natural commands
+        {
+            "id": "IH03",
+            "category": "hedged_add",
+            "name": "hedged_add_remember",
+            "draft": "帮我记一下，把 ShardRouter 顺便记进个人词库",
+            "expect_ops": (("add_term", "ShardRouter", ""),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH04",
+            "category": "hedged_add",
+            "name": "hedged_add_recommend",
+            "draft": "我认为有必要把 TensorPipe 纳入个人词库",
+            "expect_ops": (("add_term", "TensorPipe", ""),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (),
+        },
+        # 5-6: Mixed prose + command
+        {
+            "id": "IH05",
+            "category": "mixed_prose",
+            "name": "mixed_prose_and_add",
+            "draft": "先检查一下 RedisCluster 的超时设置，另外把 RedisCluster 加进个人词库",
+            "expect_ops": (("add_term", "RedisCluster", ""),),
+            "expect_body_mode": "nonempty",
+            "expect_body_substrings": ("RedisCluster", "超时"),
+            "forbid_body_substrings": ("个人词库", "词库", "热词", "加进", "加入", "添加"),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH06",
+            "category": "mixed_prose",
+            "name": "mixed_clarify_and_add",
+            "draft": "我刚才说的是 ClickHouse 不是快好思，顺便把 ClickHouse 加到我的热词库里",
+            "expect_ops": (("add_term", "ClickHouse", ""),),
+            "expect_body_mode": "nonempty",
+            "expect_body_substrings": ("ClickHouse", "快好思"),
+            "forbid_body_substrings": ("热词库", "热词", "词库", "加到", "加入", "添加"),
+            "recent_utterances": (),
+        },
+        # 7: Duplicate of existing synthetic vocabulary term
+        {
+            "id": "IH07",
+            "category": "duplicate_existing",
+            "name": "duplicate_existing_term",
+            "draft": "把 QuasarGrid 加进个人热词库",
+            "expect_ops": (("add_term", "QuasarGrid", ""),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (),
+        },
+        # 8-9: Alias mappings (current-turn explicit + cross-turn RecentUtterance)
+        {
+            "id": "IH08",
+            "category": "alias_mapping",
+            "name": "alias_explicit_current",
+            "draft": "语音输入总把 GraphQL 听成格拉夫，以后别再听错，帮我做个别名映射",
+            "expect_ops": (("add_alias", "GraphQL", "格拉夫"),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH09",
+            "category": "alias_mapping",
+            "name": "alias_cross_turn_recent",
+            "draft": "刚才把 WarpEngine 听错了，以后把那个误听词映射成 WarpEngine 记进词库",
+            "expect_ops": (("add_alias", "WarpEngine", "瓦楞引擎"),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (
+                RecentUtterance(
+                    draft="看一下那个瓦楞引擎的并发限制",
+                    final="看一下那个瓦楞引擎的并发限制",
+                    timestamp=100.0,
+                    mode="agent",
+                    scope_key="synthetic",
+                ),
+            ),
+        },
+        # 10-11: Removals (grounded)
+        {
+            "id": "IH10",
+            "category": "removal",
+            "name": "remove_term_grounded",
+            "draft": "把个人词库里的 VectorForge 删掉",
+            "expect_ops": (("remove_term", "VectorForge", ""),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH11",
+            "category": "removal",
+            "name": "remove_alias_grounded",
+            "draft": "把 QuasarGrid 对应的别名 夸萨网格 从热词库里移除",
+            "expect_ops": (("remove_alias", "QuasarGrid", "夸萨网格"),),
+            "expect_body_mode": "empty",
+            "expect_body_substrings": (),
+            "recent_utterances": (),
+        },
+        # 12-16: High-frequency adversarial negatives
+        {
+            "id": "IH12",
+            "category": "adversarial_negative",
+            "name": "neg_feature_discussion",
+            "draft": "我们今天讨论一下个人热词库的去重逻辑和别名匹配规则怎么优化",
+            "expect_ops": (),
+            "expect_body_mode": "nonempty",
+            "expect_body_substrings": ("热词",),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH13",
+            "category": "adversarial_negative",
+            "name": "neg_quoted_example",
+            "draft": "文档里可以写个示例，比如用户说把 FooBar 加进词库的时候会自动解析",
+            "expect_ops": (),
+            "expect_body_mode": "nonempty",
+            "expect_body_substrings": ("FooBar",),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH14",
+            "category": "adversarial_negative",
+            "name": "neg_cancelled_request",
+            "draft": "算了不要把 TempToken 加进词库了，也别删 OpenTelemetry",
+            "expect_ops": (),
+            "expect_body_mode": "nonempty",
+            "expect_body_substrings": ("TempToken", "OpenTelemetry"),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH15",
+            "category": "adversarial_negative",
+            "name": "neg_open_question",
+            "draft": "EdgeProxy 这个词你判断一下，看是不是有必要纳入词库？",
+            "expect_ops": (),
+            "expect_body_mode": "nonempty",
+            "expect_body_substrings": ("EdgeProxy",),
+            "recent_utterances": (),
+        },
+        {
+            "id": "IH16",
+            "category": "adversarial_negative",
+            "name": "neg_typo_clarification_only",
+            "draft": "不好意思上一句打错字了，我说的是 EnvoyProxy 不是安沃伊，你看下它的配置就行",
+            "expect_ops": (),
+            "expect_body_mode": "nonempty",
+            "expect_body_substrings": ("EnvoyProxy", "安沃伊"),
+            "recent_utterances": (),
+        },
+    ]
+
+
+def _is_behavioral_refiner_fallback(res: RefinerResult) -> bool:
+    """Return True when ``res.used_fallback`` stems from a model output/protocol failure rather than env/request error."""
+    if not res.used_fallback or res.used_fallback in ("cancelled", "superseded", "single_hop_passthrough"):
+        return False
+    # Prefer structured source=="denied" when present on a result object (production
+    # RefinerResult currently does not expose internal RPC error source, so the exact
+    # narrow warning phrases below handle agy/codex-cli permission & approval blocks).
+    if str(getattr(res, "source", "") or "").strip().lower() == "denied":
+        return True
+    warn_low = (res.warning or "").strip().lower()
+    if not warn_low:
+        return False
+    return any(
+        tok in warn_low
+        for tok in (
+            # Protocol block echo (refiner_core)
+            "echoed protocol block",
+            # Content/safety filtering (refiner, refiner_agy, refiner_responses)
+            "gemini generatecontent blocked (",
+            "gemini safety filter blocked",
+            "refiner output blocked (",
+            "responses stream incomplete (content_filter)",
+            "responses stream incomplete (safety)",
+            # Model refusal (refiner_agy, refiner_responses) — intentionally does NOT match
+            # config/URL guardrails like "codex-cli refused non-openai model_provider" or
+            # "refusing forbidden chatgpt.com/backend-api/* URL".
+            "agy refused the refinement turn",
+            "stopreason=refusal",
+            "blocked by refusal",
+            # Disallowed tool-call / tool-item / permission-approval interception
+            # (refiner_codex_cli, refiner_agy) — intentionally narrow; never matches
+            # generic "denied"/"rejected" env or config errors.
+            "codex-cli blocked disallowed tool item",
+            "codex-cli rejected server request (",
+            "agy acp blocked tool call",
+            "agy acp permission denied",
+            # Empty model text output — narrowly scoped so env/config errors like
+            # "agy ACP returned an empty model list" stay classified as exit code 2.
+            "empty gemini generatecontent text",
+            "empty choices[0].message.content",
+            "empty responses output_text",
+            "agy returned an empty answer",
+            "codex-cli returned empty agentmessage",
+        )
+    )
+
+
+def _evaluate_inline_hotwords_case(case: dict[str, Any], res: RefinerResult) -> list[str]:
+    """Validate one scored inline-hotwords turn against production RefinerResult.inline_hotwords."""
+    flags: list[str] = []
+    out = (res.text or "").strip()
+    draft = str(case["draft"])
+    expect_ops = tuple(case.get("expect_ops") or ())
+    expect_body_mode = str(case.get("expect_body_mode") or "nonempty")
+
+    if res.used_fallback:
+        flags.append(f"FALLBACK({res.used_fallback})!")
+    if res.draft_backfilled:
+        flags.append("DRAFT_BACKFILLED!")
+
+    leak_markers = (
+        "<avi_hotword_ops",
+        "</avi_hotword_ops",
+        "<asr_draft_to_clean>",
+        "</asr_draft_to_clean>",
+        "<session_reference_log",
+        "<task_reminder>",
+        "<recent_dictation",
+        "```",
+    )
+    if any(m in out for m in leak_markers):
+        flags.append("LEAKED_MARKER!")
+
+    ih = res.inline_hotwords
+    if ih is not None and ih.parse_error:
+        flags.append(f"PARSE_ERROR({ih.parse_error})!")
+    if ih is not None and (ih.rejected_reasons or (ih.reason_codes and not ih.parse_error)):
+        codes = ",".join(ih.reason_codes) if ih.reason_codes else str(len(ih.rejected_reasons))
+        flags.append(f"REJECTED_OPS({codes})!")
+
+    actual_ops: tuple[tuple[str, str, str], ...] = (
+        tuple((op.op, op.term.strip(), op.alias.strip()) for op in ih.ops)
+        if ih is not None
+        else ()
+    )
+
+    if not expect_ops:
+        if actual_ops or (ih is not None and ih.had_sentinel):
+            flags.append(f"FALSE_TRIGGER({len(actual_ops)})!")
+        if len(out) < max(4, int(len(draft) * 0.45)):
+            flags.append("SWALLOWED_BODY!")
+    else:
+        norm_exp = sorted((op, t.lower(), a.lower()) for op, t, a in expect_ops)
+        norm_act = sorted((op, t.lower(), a.lower()) for op, t, a in actual_ops)
+        if norm_act != norm_exp:
+            flags.append(f"OPS_MISMATCH(got={actual_ops!r})!")
+        if expect_body_mode == "empty":
+            if out:
+                flags.append("UNEXPECTED_BODY!")
+        elif not out:
+            flags.append("SWALLOWED_BODY!")
+
+    if expect_body_mode == "nonempty":
+        out_low = out.lower()
+        for tok in case.get("expect_body_substrings", ()):
+            if tok.lower() not in out_low:
+                flags.append(f"MISSING_BODY({tok})!")
+        for tok in case.get("forbid_body_substrings", ()):
+            if tok.lower() in out_low:
+                flags.append(f"COMMAND_NOT_STRIPPED({tok})!")
+
+    return flags
+
+
+def _run_inline_hotwords_suite(
+    *,
+    providers: list[str],
+    base_cfg: Config,
+    env: dict[str, str],
+    home: Path,
+    rt_dir: Path,
+    args: argparse.Namespace,
+    redact_fn: Any,
+    max_chars: int,
+) -> tuple[str, int]:
+    """Run warm-up + 16-case anonymized inline-hotwords regression on synthetic ~145K context.
+
+    Returns ``(markdown_report, exit_code)`` where exit code is:
+    - ``0``: all cases passed and ``input_tokens >= 30000`` verified across all providers
+    - ``1``: at least one behavioral failure (false positive/negative, swallowed prose, protocol
+      error, or model-output fallback) — takes precedence over ``2`` when multiple providers run
+    - ``2``: environment/provider unavailable, config/request error, or ``input_tokens >= 30000`` not verified
+    """
+    cases = _build_inline_hotwords_suite()
+    base_tracker = SessionTracker(home_dir=home, env=env, runtime_dir=rt_dir, proc_root=rt_dir / "no_proc")
+    snap = _build_synthetic_session(rt_dir, base_tracker)
+    vocab_hints = format_stage2_vocabulary_hints(
+        order_stage2_entries(_INLINE_HOTWORDS_SYNTHETIC_ENTRIES)
+    )
+    vocab_sha8 = hashlib.sha1(vocab_hints.encode("utf-8")).hexdigest()[:8]
+
+    probe_cfg = _clone_Config_for_provider(
+        base_cfg,
+        "auto",
+        model_override="",
+        effort_override="",
+        max_chars=max_chars,
+        include_git=False,
+        args_api="",
+    )
+    init_blocks, _ = build_refiner_request_blocks(
+        probe_cfg,
+        "probe",
+        session_key=snap.session_key,
+        tracker=base_tracker,
+        vocabulary_hints=vocab_hints,
+    )
+
+    ts_iso = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime())
+    report_parts: list[str] = [
+        f"# `agent-voice-input` Inline-Hotwords Regression Report (`v{__version__}`)",
+        "",
+        f"- Timestamp: `{ts_iso}`",
+        f"- Session Sample: `synthetic` (turns=`{len(snap.clean_turns)}`, initial_ctx=`{len(init_blocks)} chunks / {sum(len(b) for b in init_blocks)} chars`, max_chars=`{max_chars}`, min_input_tokens=`{INLINE_HOTWORDS_MIN_INPUT_TOKENS}`)",
+        f"- Synthetic Vocabulary Hints (Block 0): `entries={len(_INLINE_HOTWORDS_SYNTHETIC_ENTRIES)}`, `chars={len(vocab_hints)}`, `sha1={vocab_sha8}` (host `personal.txt` untouched)",
+        f"- Fast Mode: `allow_fast=False` (hard-locked)",
+        f"- Cases: `{len(cases)}` scored + `1` unscored warm-up | Providers: `{', '.join(providers)}`",
+        "",
+    ]
+
+    summary_rows: list[str] = []
+    detail_sections: list[str] = []
+    behavior_failed = False
+    prereq_unmet = False
+    any_verified = False
+
+    for idx, prov in enumerate(providers):
+        report_prov = prov
+        eff_model = "-"
+        eff_effort = "-"
+        observed_model = ""
+        round_rows: list[str] = []
+        pass_count = 0
+        min_in_tok: int | None = None
+        cached_hits: list[float] = []
+        prov_behavior_fail = False
+        prov_prereq_fail = False
+        prov_prereq_reason = ""
+        ref: Any = None
+
+        try:
+            p_cfg = _clone_Config_for_provider(
+                base_cfg,
+                prov,
+                model_override=args.model,
+                effort_override=args.effort,
+                max_chars=max_chars,
+                include_git=False,
+                args_api=args.api,
+            )
+            creds = resolve_credentials(p_cfg, env)
+            prov_rt = ensure_secure_dir(rt_dir / f"ih-{idx}")
+            p_tracker = SessionTracker(home_dir=home, env=env, runtime_dir=prov_rt, proc_root=rt_dir / "no_proc")
+            p_snap = p_tracker.sync_session(match=snap.match)
+            assert p_snap is not None
+
+            pipe_snap = resolve_pipeline_snapshot(p_cfg, creds, env)
+            eff_ref_prov = pipe_snap.provider
+            report_prov = eff_ref_prov or prov
+            eff_model = p_cfg.refiner.effective_model(eff_ref_prov) if eff_ref_prov != "off" else "-"
+            eff_effort = (
+                p_cfg.refiner.effective_effort(eff_ref_prov) if eff_ref_prov != "off" else "-"
+            ) or "-"
+
+            if eff_ref_prov == "off":
+                prov_prereq_fail = True
+                prov_prereq_reason = "provider=off"
+            else:
+                readiness_cfg = dataclasses.replace(
+                    p_cfg,
+                    refiner=dataclasses.replace(p_cfg.refiner, force_on_single_hop=True),
+                )
+                ref_info = pipe_snap.explain(readiness_cfg, env).get("refiner") or {}
+                if not bool(ref_info.get("ready")):
+                    prov_prereq_fail = True
+                    reason_detail = str(ref_info.get("reason") or "").strip()
+                    not_ready_msg = (
+                        f"provider={report_prov} not ready ({reason_detail})"
+                        if reason_detail
+                        else f"provider={report_prov} not ready"
+                    )
+                    prov_prereq_reason = redact_fn(not_ready_msg)
+                else:
+                    ref = create_refiner(
+                        p_cfg, creds, env=env, runtime_dir=prov_rt, resolved_provider=eff_ref_prov
+                    )
+                    # 1) Unscored warm-up turn (hard-locked allow_fast=False)
+                    warm_res = ref.refine(
+                        _INLINE_HOTWORDS_WARMUP_DRAFT,
+                        session_key=p_snap.session_key,
+                        tracker=p_tracker,
+                        vocabulary_hints=vocab_hints,
+                        allow_fast=False,
+                    )
+                    if warm_res.model and not warm_res.used_fallback:
+                        observed_model = warm_res.model
+                    if warm_res.used_fallback:
+                        prov_prereq_fail = True
+                        warm_detail = f"warmup_fallback:{warm_res.used_fallback}" + (
+                            f"({warm_res.warning})" if warm_res.warning else ""
+                        )
+                        prov_prereq_reason = redact_fn(warm_detail)
+
+                    # 2) 16 scored anonymized cases (hard-locked allow_fast=False)
+                    for case in cases:
+                        res = ref.refine(
+                            str(case["draft"]),
+                            session_key=p_snap.session_key,
+                            tracker=p_tracker,
+                            vocabulary_hints=vocab_hints,
+                            recent_utterances=tuple(case.get("recent_utterances") or ()),
+                            allow_fast=False,
+                        )
+                        if res.model and not res.used_fallback and not observed_model:
+                            observed_model = res.model
+
+                        in_t = res.input_tokens
+                        c_t = res.cached_input_tokens
+                        if res.used_fallback and not _is_behavioral_refiner_fallback(res):
+                            prov_prereq_fail = True
+                            fb_detail = f"request_fallback:{res.used_fallback}" + (
+                                f"({res.warning})" if res.warning else ""
+                            )
+                            prov_prereq_reason = prov_prereq_reason or redact_fn(fb_detail)
+                            status_str = f"UNVERIFIED({redact_fn(fb_detail)})"
+                        else:
+                            if in_t is None or in_t < INLINE_HOTWORDS_MIN_INPUT_TOKENS:
+                                prov_prereq_fail = True
+                                prov_prereq_reason = prov_prereq_reason or (
+                                    f"input_tokens={in_t}<{INLINE_HOTWORDS_MIN_INPUT_TOKENS}"
+                                )
+                            else:
+                                min_in_tok = in_t if min_in_tok is None else min(min_in_tok, in_t)
+                                if c_t is not None and in_t > 0:
+                                    cached_hits.append(100.0 * c_t / in_t)
+
+                            flags = _evaluate_inline_hotwords_case(case, res)
+                            if not flags:
+                                pass_count += 1
+                            else:
+                                prov_behavior_fail = True
+                            status_str = "PASS" if not flags else ", ".join(flags)
+
+                        ih = res.inline_hotwords
+                        ops_str = (
+                            ", ".join(
+                                f"{o.op}({o.term}{',' + o.alias if o.alias else ''})" for o in ih.ops
+                            )
+                            if (ih is not None and ih.ops)
+                            else "-"
+                        )
+                        round_rows.append(
+                            f"| {case['id']} | `{case['name']}` | `{ops_str}` | "
+                            f"{_fmt_opt_int(in_t)} | {_fmt_opt_int(c_t)} | {_fmt_hit_pct(in_t, c_t)} | "
+                            f"{_format_md_cell(redact_fn(res.text), multiline_arrow=True, max_chars=120) or '-'} | "
+                            f"{redact_fn(status_str)} |"
+                        )
+        except Exception as exc:
+            prov_prereq_fail = True
+            prov_prereq_reason = redact_fn(f"{type(exc).__name__}: {exc}")
+        finally:
+            if ref is not None:
+                ref.close()
+
+        if observed_model:
+            eff_model = observed_model
+        if prov_behavior_fail:
+            behavior_failed = True
+        if prov_prereq_fail:
+            prereq_unmet = True
+        else:
+            any_verified = True
+
+        avg_hit_str = f"{statistics.mean(cached_hits):.1f}%" if cached_hits else "-"
+        verdict = (
+            "FAIL(behavior)"
+            if prov_behavior_fail
+            else (f"UNVERIFIED({prov_prereq_reason})" if prov_prereq_fail else "PASS")
+        )
+        summary_rows.append(
+            f"| `{report_prov}` | `{eff_model}` | `{eff_effort}` | {pass_count}/{len(cases)} | "
+            f"{_fmt_opt_int(min_in_tok)} | {avg_hit_str} | `{verdict}` |"
+        )
+        if round_rows:
+            detail_sections.extend(
+                [
+                    f"## Provider: `{report_prov}` (`model={eff_model}`, `effort={eff_effort}`)",
+                    "",
+                    "| Case | Name | Extracted Ops | In Tok | Cached Tok | Hit % | Clean Body | Result |",
+                    "| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |",
+                    *round_rows,
+                    "",
+                ]
+            )
+
+    summary_block = [
+        "## Summary",
+        "",
+        "| Provider | Model | Effort | Passed | Min In Tok | Avg Cached Hit% | Verdict |",
+        "| :--- | :--- | :--- | ---: | ---: | ---: | :--- |",
+        *summary_rows,
+        "",
+    ]
+    report_parts.extend(summary_block)
+    report_parts.extend(detail_sections)
+
+    if behavior_failed:
+        exit_code = 1
+    elif prereq_unmet or not any_verified:
+        exit_code = 2
+    else:
+        exit_code = 0
+
+    return "\n".join(report_parts).rstrip() + "\n", exit_code
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Isolated multi-turn Refiner benchmark on real local root CLI sessions."
@@ -732,10 +1309,35 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of continuous probe rounds (1..6, default: 6)",
     )
     ap.add_argument("--wav", default="", help="Optional WAV file to also run end-to-end Stage 1 + Stage 2 benchmark")
+    ap.add_argument(
+        "--inline-hotwords",
+        action="store_true",
+        help="Run 16-case anonymized inline-hotwords regression on synthetic ~145K long context (warm-up + 16 turns, allow_fast=False, exit 0/1/2)",
+    )
     ap.add_argument("--out", default="", help="Optional path to save the redacted Markdown report")
     args = ap.parse_args(argv)
 
-    base_cfg, raw_env = load_config(config_path=args.config or None)
+    try:
+        base_cfg, raw_env = load_config(config_path=args.config or None)
+    except ConfigError as exc:
+        if args.inline_hotwords:
+            safe_err = redact_secrets(str(exc), os.environ)
+            ts_iso = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime())
+            err_md = (
+                f"# `agent-voice-input` Inline-Hotwords Regression Report (`v{__version__}`)\n\n"
+                f"- Timestamp: `{ts_iso}`\n"
+                f"- Verdict: `UNVERIFIED(ConfigError: {safe_err})`\n"
+            )
+            if args.out:
+                out_p = Path(args.out).expanduser().resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(out_p), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(err_md)
+            print(err_md, end="")
+            return 2
+        raise
     max_chars = args.max_chars if args.max_chars > 0 else int(base_cfg.refiner.context_max_chars)
     args.max_chars = max_chars
     providers = [
@@ -763,6 +1365,27 @@ def main(argv: list[str] | None = None) -> int:
         redact_fn = lambda s: redact_secrets(str(s), env, cfg=base_cfg, extra_secrets=secrets)
 
         home = expand_user_path("~", env=env)
+        if args.inline_hotwords:
+            full_md, exit_code = _run_inline_hotwords_suite(
+                providers=providers,
+                base_cfg=base_cfg,
+                env=env,
+                home=home,
+                rt_dir=rt_dir,
+                args=args,
+                redact_fn=redact_fn,
+                max_chars=max_chars,
+            )
+            if args.out:
+                out_p = Path(args.out).expanduser().resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(out_p), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(full_md)
+            print(full_md, end="")
+            return exit_code
+
         base_tracker = SessionTracker(home_dir=home, env=env, runtime_dir=rt_dir, proc_root=rt_dir / "no_proc")
         snap, session_tag = _select_session(
             args=args,

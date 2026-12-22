@@ -27,6 +27,7 @@ from agent_voice_input.config import (  # noqa: E402
     redact_secrets,
 )
 from agent_voice_input.hud import (  # noqa: E402
+    CENTER_HUD_STATES,
     DEFAULT_ERROR_HUD_DURATION_MS,
     HUD_STATE_DURATIONS_MS,
     default_hud_duration_ms,
@@ -36,6 +37,7 @@ from agent_voice_input.hud import (  # noqa: E402
     format_hud_text,
     format_recording_duration,
     hud_layer_for_state,
+    is_center_hud_state,
     is_toast_hud_state,
     is_zh_locale,
     pcm16le_rms_level,
@@ -256,11 +258,17 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(HUD_STATE_DURATIONS_MS["done"], 900)
         self.assertEqual(HUD_STATE_DURATIONS_MS["copied"], 5000)
         self.assertEqual(HUD_STATE_DURATIONS_MS["empty"], 2200)
-        self.assertEqual(HUD_STATE_DURATIONS_MS["no_mic"], 2200)
-        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_unavailable"], 2600)
-        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_no_stream"], 2600)
-        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_permission"], 3200)
-        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_disconnected"], 2200)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["no_mic"], 4000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_unavailable"], 4000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["queue_full"], 3600)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_no_stream"], 4500)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_permission"], 4500)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_disconnected"], 4500)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["missing_asr_key"], 4500)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["config_drift"], 4500)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["wayland_scope_unsupported"], 4500)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["capture_failed"], 4000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["max_duration"], 5000)
         self.assertEqual(HUD_STATE_DURATIONS_MS["audio_recovered"], 2400)
         self.assertEqual(HUD_STATE_DURATIONS_MS["paste_failed"], 2600)
         self.assertEqual(HUD_STATE_DURATIONS_MS["error"], 2600)
@@ -269,11 +277,17 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(default_hud_duration_ms(" DONE "), 900)
         self.assertEqual(default_hud_duration_ms("copied"), 5000)
         self.assertEqual(default_hud_duration_ms("empty"), 2200)
-        self.assertEqual(default_hud_duration_ms("no_mic"), 2200)
-        self.assertEqual(default_hud_duration_ms("mic_unavailable"), 2600)
-        self.assertEqual(default_hud_duration_ms("mic_no_stream"), 2600)
-        self.assertEqual(default_hud_duration_ms("mic_permission"), 3200)
-        self.assertEqual(default_hud_duration_ms("mic_disconnected"), 2200)
+        self.assertEqual(default_hud_duration_ms("no_mic"), 4000)
+        self.assertEqual(default_hud_duration_ms("mic_unavailable"), 4000)
+        self.assertEqual(default_hud_duration_ms("queue_full"), 3600)
+        self.assertEqual(default_hud_duration_ms("mic_no_stream"), 4500)
+        self.assertEqual(default_hud_duration_ms("mic_permission"), 4500)
+        self.assertEqual(default_hud_duration_ms("mic_disconnected"), 4500)
+        self.assertEqual(default_hud_duration_ms("missing_asr_key"), 4500)
+        self.assertEqual(default_hud_duration_ms("config_drift"), 4500)
+        self.assertEqual(default_hud_duration_ms("wayland_scope_unsupported"), 4500)
+        self.assertEqual(default_hud_duration_ms("capture_failed"), 4000)
+        self.assertEqual(default_hud_duration_ms("max_duration"), 5000)
         self.assertEqual(default_hud_duration_ms("audio_recovered"), 2400)
         self.assertEqual(default_hud_duration_ms("paste_failed"), 2600)
         self.assertEqual(default_hud_duration_ms("error"), 2600)
@@ -877,22 +891,25 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
 
                 # 7, 8, 9: mic_unavailable / mic_permission / paste_failed toast states with clear_main=True
                 self.assertEqual(reqs[7]["layer"], "toast")
+                self.assertEqual(reqs[7]["position"], "center")
                 self.assertIs(reqs[7]["clear_main"], True)
-                self.assertEqual(reqs[7]["duration_ms"], 2600)
+                self.assertEqual(reqs[7]["duration_ms"], 4000)
                 self.assertEqual(
                     reqs[7]["text"],
                     "! 麦克风暂忙，请再试一次" if is_zh else "! Microphone busy, try again",
                 )
 
                 self.assertEqual(reqs[8]["layer"], "toast")
+                self.assertEqual(reqs[8]["position"], "center")
                 self.assertIs(reqs[8]["clear_main"], True)
-                self.assertEqual(reqs[8]["duration_ms"], 3200)
+                self.assertEqual(reqs[8]["duration_ms"], 4500)
                 self.assertEqual(
                     reqs[8]["text"],
                     "✕ 麦克风权限未开启" if is_zh else "✕ Microphone access denied",
                 )
 
                 self.assertEqual(reqs[9]["layer"], "toast")
+                self.assertEqual(reqs[9]["position"], "bottom")
                 self.assertIs(reqs[9]["clear_main"], True)
                 self.assertEqual(reqs[9]["duration_ms"], 2600)
                 self.assertEqual(
@@ -997,7 +1014,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(hud_layer_for_state("initial_silence"), "toast")
         self.assertEqual(format_hud_text("mic_no_stream", "zh"), "! 麦克风无音频流，请检查耳机/设备")
         self.assertEqual(format_hud_text("mic_no_stream", "en"), "! No mic audio stream, check headset")
-        self.assertEqual(default_hud_duration_ms("mic_no_stream"), 2600)
+        self.assertEqual(default_hud_duration_ms("mic_no_stream"), 4500)
         self.assertTrue(is_toast_hud_state("mic_no_stream"))
         self.assertEqual(hud_layer_for_state("mic_no_stream"), "toast")
         for esc_lit, state_key in (
@@ -1016,7 +1033,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 bytes(esc_lit, "ascii").decode("unicode_escape"),
                 format_hud_text(state_key, "zh"),
             )
-        for dur_decl in ("ms = 900;", "ms = 1600;", "ms = 2200;", "ms = 2400;", "ms = 2600;", "ms = 3200;", "ms = 5000;"):
+        for dur_decl in ("ms = 900;", "ms = 1600;", "ms = 2200;", "ms = 2400;", "ms = 2600;", "ms = 3200;", "ms = 3600;", "ms = 4000;", "ms = 4500;", "ms = 5000;"):
             self.assertIn(dur_decl, shim)
 
         # COM [PreserveSig] vtable integrity + WASAPI disconnect & seamless recovery contracts
@@ -1571,6 +1588,167 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 wplat.close()
             wsl_msgs = [json.loads(ln) for ln in wsl_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertTrue(any(m.get("cmd") == "hud_level" and m.get("level", 0.0) > 0.65 for m in wsl_msgs))
+
+    @unittest.skipIf(os.name == "nt", "POSIX-only: JsonlShimMixin centered HUD RPC")
+    def test_scenario3_center_hud_routing_ui_position_rejection_and_beep_contract(self) -> None:
+        """Scenario 3: All 12 CENTER_HUD_STATES route to position='center' via JsonlShimMixin,
+        ui.position still rejects 'center', regular/background states never center, queue_full
+        emits a single beep('error'), and initial_silence emits zero beeps.
+        """
+        from agent_voice_input.config import AsrConfig, AudioConfig, RefinerConfig
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.session_ctx import SessionTracker
+
+        # 1. ui.position continues to reject "center" in normalize_ui_position and load_config
+        self.assertEqual(set(VALID_UI_POSITIONS), {"bottom", "top"})
+        with self.assertRaises(ConfigError):
+            normalize_ui_position("center")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            bad_cfg = tmp_dir / "bad_center.toml"
+            bad_cfg.write_text('[ui]\nposition = "center"\n', encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(config_path=str(bad_cfg), env={"HOME": str(tmp_dir)})
+
+            # 2. JsonlShimMixin.hud() routes all 12 CENTER_HUD_STATES to position='center'
+            #    even when ui.position='top', while non-center states keep 'top'
+            log_path = tmp_dir / "center-routing.jsonl"
+            plat = MacOSPlatform(
+                Config(ui=UiConfig(language="zh", position="top")),
+                env={"HOME": str(tmp_dir), "LANG": "zh_CN.UTF-8"},
+                cache_dir=tmp_dir / "cache",
+                shim_cmd_factory=lambda: [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    _MOCK_HUD_SHIM,
+                    "zh-Hans-CN",
+                    str(log_path),
+                ],
+            )
+            non_center_states = (
+                "recording",
+                "recognizing",
+                "refining",
+                "done",
+                "copied",
+                "cancelled",
+                "empty",
+                "audio_recovered",
+                "refiner_fallback",
+                "error",
+                "error_retry",
+                "asr_empty_retry",
+                "paste_failed_retry",
+                "partial_asr",
+            )
+            try:
+                plat.start_event_listener(lambda _e: None)
+                for st in sorted(CENTER_HUD_STATES):
+                    self.assertTrue(is_center_hud_state(st), st)
+                    plat.hud(st)
+                for st in non_center_states:
+                    self.assertFalse(is_center_hud_state(st), st)
+                    plat.hud(st)
+            finally:
+                plat.close()
+
+            cmds = [
+                json.loads(ln)
+                for ln in log_path.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and json.loads(ln).get("cmd") == "hud"
+            ]
+            by_state = {c["state"]: c for c in cmds}
+            for st in sorted(CENTER_HUD_STATES):
+                self.assertEqual(by_state[st]["position"], "center", f"{st} must route to center")
+                self.assertEqual(by_state[st]["layer"], "toast", f"{st} must use toast layer")
+            for st in non_center_states:
+                self.assertEqual(by_state[st]["position"], "top", f"{st} must not route to center")
+
+            # 3. Daemon beep contract: queue_full emits single beep('error'), initial_silence emits zero beeps
+            beeps: list[str] = []
+            huds: list[str] = []
+            silence_cb_holder: list[object] = []
+
+            class _BeepCheckPlatform:
+                last_audio_error = ""
+
+                def set_silence_alert_callback(self, cb: object) -> None:
+                    silence_cb_holder.append(cb)
+
+                def get_foreground_window(self) -> ForegroundWindow:
+                    return ForegroundWindow(hwnd=1, process="Ghostty", title="term")
+
+                def is_allowed_terminal(self, win: ForegroundWindow) -> bool:
+                    del win
+                    return True
+
+                def start_recording(self, rt: Path, **kw: object) -> None:
+                    del rt, kw
+
+                def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+                    del drain
+                    return b"", "fake"
+
+                def cancel_recording(self) -> None:
+                    pass
+
+                def hud(self, state: str, **kw: object) -> None:
+                    del kw
+                    huds.append(state)
+
+                def beep(self, kind: str) -> None:
+                    beeps.append(kind)
+
+                def close(self, *, deadline: float | None = None) -> None:
+                    del deadline
+
+            rt_dir = tmp_dir / "rt"
+            rt_dir.mkdir(mode=0o700)
+            empty_proc = tmp_dir / "proc"
+            empty_proc.mkdir(mode=0o700)
+            d_env = {"HOME": str(tmp_dir), "DASHSCOPE_API_KEY": "sk-test-key"}
+            d_cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=True, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                d_cfg,
+                env=d_env,
+                runtime_dir=rt_dir,
+                platform=_BeepCheckPlatform(),
+                tracker=SessionTracker(env=d_env, runtime_dir=rt_dir, proc_root=empty_proc),
+                paste_settle_sec=0.0,
+            )
+            try:
+                # initial_silence triggers zero beeps even with audio.beep=True
+                r_start = daemon.handle_trigger("toggle")
+                self.assertTrue(r_start["ok"])
+                seq_rec = int(r_start["seq_id"])
+                beeps.clear()
+                huds.clear()
+                cb = silence_cb_holder[0]
+                assert callable(cb)
+                cb(seq_rec, "all_zero")
+                self.assertEqual(huds, ["initial_silence"])
+                self.assertEqual(beeps, [])
+                daemon.handle_cancel(silent_hud=True)
+
+                # queue_full emits queue_full HUD and exactly one beep("error")
+                beeps.clear()
+                huds.clear()
+                resp_qf = daemon._finish_rejected_trigger_on_lane(
+                    mode="queue_full", cur_state="processing", cur_seq=seq_rec, eff_silent=False
+                )
+                self.assertFalse(resp_qf["ok"])
+                self.assertEqual(resp_qf["ignored"], "queue_full")
+                self.assertEqual(huds, ["queue_full"])
+                self.assertEqual(beeps, ["error"])
+            finally:
+                daemon.close()
 
 
 if __name__ == "__main__":

@@ -776,7 +776,7 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             lambda e: str(e),
             lang="zh",
         )
-        self.assertEqual(st_ff, "error")
+        self.assertEqual(st_ff, "capture_failed")
         self.assertEqual(txt_ff, "✕ 缺少 ffmpeg")
 
         _, _, st_mic, _, txt_mic = classify_capture_error(
@@ -806,7 +806,7 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             try:
                 res_ff = d_ff.handle_trigger("toggle")
                 self.assertFalse(res_ff["ok"])
-                err_huds = [c for c in plat_ff.hud_calls if c[0] == "error"]
+                err_huds = [c for c in plat_ff.hud_calls if c[0] == "capture_failed"]
                 self.assertTrue(err_huds)
                 self.assertEqual(err_huds[-1][1], "✕ 缺少 ffmpeg")
             finally:

@@ -56,6 +56,7 @@ from .hud import (
     default_hud_duration_ms,
     format_hud_text,
     hud_layer_for_state,
+    is_center_hud_state,
     resolve_ui_language,
 )
 from .linux_env import (
@@ -845,6 +846,7 @@ class LinuxPlatform:
     """Native Linux desktop host adapter (GNOME Wayland / X11 + PulseAudio/PipeWire-Pulse)."""
 
     _concurrent_origin_resolve: bool = False
+    _hud_has_standalone_failure_slot: bool = True
 
     def __init__(
         self,
@@ -2862,12 +2864,13 @@ class LinuxPlatform:
             )
             if is_standalone_failure:
                 safe_summary = redact_secrets(eff_text, self.env, cfg=self.cfg)
-                # Close any active transient toast before emitting the independent persistent failure alert.
-                self._hud_toast_gen += 1
-                self._hud_pending_toast = None
-                self._cancel_hud_timer_locked("toast")
-                if self._hud_toast_id > 0:
-                    self._enqueue_hud_close_locked("toast", self._hud_toast_gen, self._hud_toast_id)
+                if clear_toast is not False:
+                    # Close any active transient toast before emitting the independent persistent failure alert.
+                    self._hud_toast_gen += 1
+                    self._hud_pending_toast = None
+                    self._cancel_hud_timer_locked("toast")
+                    if self._hud_toast_id > 0:
+                        self._enqueue_hud_close_locked("toast", self._hud_toast_gen, self._hud_toast_id)
                 if len(self._hud_pending_alerts) >= 8:
                     self._hud_pending_alerts.pop(0)
                 self._hud_pending_alerts.append(
@@ -2886,6 +2889,7 @@ class LinuxPlatform:
                     "state": st,
                     "summary": eff_text,
                     "expire_ms": int(eff_dur),
+                    "urgency": 2 if (eff_layer == "toast" and is_center_hud_state(st)) else 1,
                     "enqueued_ts": time.monotonic(),
                 }
                 if eff_layer == "main":
@@ -2909,12 +2913,14 @@ class LinuxPlatform:
         summary: str,
         expire_ms: int,
         transient: bool = True,
+        urgency: int = 1,
     ) -> tuple[bool, int | None]:
         gdbus_bin = self._which("gdbus")
         if not gdbus_bin:
             return False, None
+        eff_urgency = max(0, min(2, int(urgency)))
         hints = format_gvariant_hints_dict(
-            {"transient": bool(transient), "urgency": ("byte", 1), "category": "device"}
+            {"transient": bool(transient), "urgency": ("byte", eff_urgency), "category": "device"}
         )
         cmd = [
             gdbus_bin,
@@ -3096,11 +3102,20 @@ class LinuxPlatform:
                     transient=False,
                 )
             else:
-                ok, new_id = self._run_gdbus_notify(
-                    replaces_id=replaces_id,
-                    summary=str(notify_item["summary"]),
-                    expire_ms=int(notify_item["expire_ms"]),
-                )
+                urg = int(notify_item.get("urgency", 1))
+                if urg != 1:
+                    ok, new_id = self._run_gdbus_notify(
+                        replaces_id=replaces_id,
+                        summary=str(notify_item["summary"]),
+                        expire_ms=int(notify_item["expire_ms"]),
+                        urgency=urg,
+                    )
+                else:
+                    ok, new_id = self._run_gdbus_notify(
+                        replaces_id=replaces_id,
+                        summary=str(notify_item["summary"]),
+                        expire_ms=int(notify_item["expire_ms"]),
+                    )
             self._hud_last_send_ts = time.monotonic()
             if not ok:
                 self._record_hud_failure()

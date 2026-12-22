@@ -75,7 +75,7 @@ func drawStatusIcon(
     case "warning":
         let cx = ox + box * 0.5
         let stem = NSBezierPath()
-        stem.lineWidth = 2.0
+        stem.lineWidth = max(2.0, box * 0.13)
         stem.lineCapStyle = .round
         stem.move(to: NSPoint(x: cx, y: py(0.15)))
         stem.line(to: NSPoint(x: cx, y: py(0.56)))
@@ -86,9 +86,9 @@ func drawStatusIcon(
         iconColor.setFill()
         NSBezierPath(ovalIn: dotRect).fill()
     default:
-        let ins = max(1.8, box * 0.16)
+        let ins = max(1.8, box * 0.18)
         let p = NSBezierPath()
-        p.lineWidth = 2.0
+        p.lineWidth = max(2.0, box * 0.13)
         p.lineCapStyle = .round
         p.move(to: NSPoint(x: ox + ins, y: oy + ins))
         p.line(to: NSPoint(x: ox + box - ins, y: oy + box - ins))
@@ -102,6 +102,7 @@ func drawStatusIcon(
 final class StatusIconView: NSView {
     static let mainBoxSize: CGFloat = 13.0
     static let toastBoxSize: CGFloat = 12.0
+    static let centeredToastBoxSize: CGFloat = 18.0
     static let boxSize: CGFloat = mainBoxSize
 
     override var isFlipped: Bool { true }
@@ -181,6 +182,8 @@ final class HudPillController {
     static let hudFont = NSFont.systemFont(ofSize: 13.5, weight: .regular)
     static let monoDurFont = NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .regular)
     static let toastFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+    static let centeredToastFont = NSFont.systemFont(ofSize: 16.0, weight: .semibold)
+    static let centeredToastHintFont = NSFont.systemFont(ofSize: 16.0, weight: .regular)
     static let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
     private static let bellWeight: [CGFloat] = [1.00, 0.92, 0.78, 0.58, 0.40]
 
@@ -210,8 +213,12 @@ final class HudPillController {
     private var anchorSessionGen: UInt64 = 0
     private var anchoredWindowPid: Int = 0
     private var anchoredWindowId: Int = 0
+    private var toastAnchoredScale: CGFloat = 2.0
+    private var toastAnchoredVisibleFrame: NSRect = .zero
+    private var toastUsesOwnAnchor: Bool = false
     private var lastToastPosition: String = "bottom"
     private var currentToastSize: NSSize = NSSize(width: 120.0, height: 32.0)
+    private var currentToastFrame: NSRect = .zero
     private var isWaveRecording = false
     private var recStartMs: UInt64 = 0
     private var liveLevel: CGFloat = 0.0
@@ -269,6 +276,11 @@ final class HudPillController {
     var debugAnchoredVisibleFrame: NSRect { anchoredVisibleFrame }
     var debugAnchoredScale: CGFloat { anchoredScale }
     var debugAnchorSessionGen: UInt64 { anchorSessionGen }
+    var debugToastAnchoredVisibleFrame: NSRect { toastUsesOwnAnchor ? toastAnchoredVisibleFrame : anchoredVisibleFrame }
+    var debugToastAnchoredScale: CGFloat { toastUsesOwnAnchor ? toastAnchoredScale : anchoredScale }
+    var debugToastUsesOwnAnchor: Bool { toastUsesOwnAnchor }
+    var debugLastToastPosition: String { lastToastPosition }
+    var debugToastFrame: NSRect { currentToastFrame }
     var debugHeadlessScreenProvider: (() -> (scale: CGFloat, visibleFrame: NSRect))? = nil
     var debugHeadlessAnchorWindowProvider: (() -> (pid: Int, windowId: Int))? = nil
 
@@ -423,7 +435,7 @@ final class HudPillController {
         livePid: Int,
         liveWindowId: Int
     ) -> Bool {
-        guard isMainVisible || isToastVisible else { return false }
+        guard isMainVisible || (isToastVisible && !toastUsesOwnAnchor) else { return false }
         guard pid > 0, windowId > 0 else { return false }
         guard anchorSessionGen == sessionGen, anchoredWindowPid == pid, anchoredWindowId == windowId else { return false }
         return livePid == pid && liveWindowId == windowId
@@ -527,8 +539,23 @@ final class HudPillController {
         return pickScreenMetrics(screens: screens, focusedFrame: focusedFrame)
     }
 
+    private func queryCenteredToastScreenMetrics() -> (scale: CGFloat, visibleFrame: NSRect) {
+        if headless {
+            if let provider = debugHeadlessScreenProvider {
+                return provider()
+            }
+            return (2.0, NSRect(x: 0.0, y: 0.0, width: 1440.0, height: 900.0))
+        }
+        let screens = NSScreen.screens
+        if screens.count <= 1 {
+            return pickScreenMetrics(screens: screens, focusedFrame: nil)
+        }
+        let match = queryFrontmostWindowCgMatch(useAxFrameCache: false)
+        return pickScreenMetrics(screens: screens, focusedFrame: match?.frame)
+    }
+
     private func resolveAnchoredScreenMetrics(refresh: Bool, bypassAxCache: Bool = false) -> (scale: CGFloat, visibleFrame: NSRect) {
-        if refresh || anchoredVisibleFrame.width <= 0.0 || (!isMainVisible && !isToastVisible) {
+        if refresh || anchoredVisibleFrame.width <= 0.0 || (!isMainVisible && !(isToastVisible && !toastUsesOwnAnchor)) {
             let (s, vf) = activeScreenMetrics(bypassAxCache: bypassAxCache)
             anchoredScale = s
             anchoredVisibleFrame = vf
@@ -537,16 +564,18 @@ final class HudPillController {
     }
 
     private func syncToastToAnchor(position: String? = nil) {
-        guard isToastVisible, let toastPanel = toastPanel, anchoredVisibleFrame.width > 0.0 else { return }
-        if let pos = position, !pos.isEmpty { lastToastPosition = pos }
+        if isCenteredToastPosition(lastToastPosition) { return }
+        guard isToastVisible, anchoredVisibleFrame.width > 0.0 else { return }
+        if let pos = position, !pos.isEmpty { lastToastPosition = normalizeHudToastPosition(pos) }
         let vf = anchoredVisibleFrame
         let scale = anchoredScale
         let toastW = currentToastSize.width
         let toastH = currentToastSize.height
         let toastX = snapToPixel(vf.midX - toastW / 2.0, scale: scale)
         let mainSlotH: CGFloat = isMainVisible ? max(36.0, currentMainPillH) : 36.0
-        let toastY = computeHudToastY(visibleMinY: vf.minY, visibleMaxY: vf.maxY, mainH: mainSlotH, toastH: toastH, position: lastToastPosition)
-        toastPanel.setFrame(NSRect(x: toastX, y: toastY, width: toastW, height: toastH), display: false)
+        let toastY = computeHudToastY(visibleMinY: vf.minY, visibleMaxY: vf.maxY, mainH: mainSlotH, toastH: toastH, position: lastToastPosition, scale: scale)
+        currentToastFrame = NSRect(x: toastX, y: toastY, width: toastW, height: toastH)
+        toastPanel?.setFrame(currentToastFrame, display: false)
     }
 
     private func stopWaveTimer() {
@@ -773,7 +802,7 @@ final class HudPillController {
         isMainVisible = false
         currentMainPillH = 36.0
         panel?.orderOut(nil)
-        if !isToastVisible {
+        if !(isToastVisible && !toastUsesOwnAnchor) {
             anchorSessionGen &+= 1
             anchoredWindowPid = 0
             anchoredWindowId = 0
@@ -900,6 +929,10 @@ final class HudPillController {
     func hideToast() {
         toastHideWorkItem?.cancel(); toastHideWorkItem = nil
         isToastVisible = false
+        toastUsesOwnAnchor = false
+        toastAnchoredVisibleFrame = .zero
+        lastToastPosition = "bottom"
+        currentToastFrame = .zero
         toastPanel?.orderOut(nil)
         if !isMainVisible {
             anchorSessionGen &+= 1
@@ -968,7 +1001,7 @@ final class HudPillController {
                 self.maxDurationSec = max(0, maxDurationSec)
                 self.warnRemainSec = (self.maxDurationSec > 0) ? (warnRemainSec > 0 ? warnRemainSec : recordingCountdownWarnSec(self.maxDurationSec)) : 0
                 if !isWaveRecording {
-                    _ = resolveAnchoredScreenMetrics(refresh: !isToastVisible)
+                    _ = resolveAnchoredScreenMetrics(refresh: !(isToastVisible && !toastUsesOwnAnchor))
                     isWaveRecording = true
                     recStartMs = monotonicMs()
                 }
@@ -979,6 +1012,7 @@ final class HudPillController {
                 _ = resolveAnchoredScreenMetrics(refresh: false)
             }
             isMainVisible = true
+            syncToastToAnchor(position: position)
             return
         }
 
@@ -994,7 +1028,7 @@ final class HudPillController {
             self.warnRemainSec = (self.maxDurationSec > 0) ? (warnRemainSec > 0 ? warnRemainSec : recordingCountdownWarnSec(self.maxDurationSec)) : 0
             var preResolvedMetrics: (scale: CGFloat, visibleFrame: NSRect)? = nil
             if !isWaveRecording {
-                preResolvedMetrics = resolveAnchoredScreenMetrics(refresh: !isToastVisible)
+                preResolvedMetrics = resolveAnchoredScreenMetrics(refresh: !(isToastVisible && !toastUsesOwnAnchor))
                 isWaveRecording = true
                 recStartMs = monotonicMs()
                 smoothLevel = 0.0
@@ -1054,33 +1088,48 @@ final class HudPillController {
         toastHideWorkItem?.cancel(); toastHideWorkItem = nil
         let rawTxt = customText.isEmpty ? style.defaultText : customText
         let autoHideMs = (durationMs > 0) ? durationMs : style.autoHideMs
-        let shouldRefreshAnchor = forceRefreshAnchor || !(isMainVisible || isToastVisible)
+        let normPos = normalizeHudToastPosition(position)
+        let isCentered = isCenteredToastPosition(normPos)
+        let prevUsedOwnAnchor = toastUsesOwnAnchor
+        lastToastPosition = normPos
         ensureToastSlot()
         toastUpdateCount += 1
         toastLastText = rawTxt
         toastLastAutoHideMs = autoHideMs
-        if headless {
-            _ = resolveAnchoredScreenMetrics(refresh: shouldRefreshAnchor, bypassAxCache: forceRefreshAnchor)
-            isToastVisible = true
-            return
+
+        let scale: CGFloat
+        let vf: NSRect
+        if isCentered {
+            let m = queryCenteredToastScreenMetrics()
+            scale = m.scale
+            vf = m.visibleFrame
+            toastAnchoredScale = scale
+            toastAnchoredVisibleFrame = vf
+            toastUsesOwnAnchor = true
+        } else {
+            toastUsesOwnAnchor = false
+            let shouldRefreshAnchor = forceRefreshAnchor || !(isMainVisible || (isToastVisible && !prevUsedOwnAnchor))
+            let m = resolveAnchoredScreenMetrics(refresh: shouldRefreshAnchor, bypassAxCache: forceRefreshAnchor)
+            scale = m.scale
+            vf = m.visibleFrame
         }
-        guard let toastPanel = toastPanel, let toastBgView = toastBgView,
-              let toastIconView = toastIconView, let toastLabel = toastLabel else { return }
 
         let bodyTxt = stripLeadingHudSymbol(rawTxt)
         let seg = splitHudSegments(rawTxt)
         let effIconKind = Self.resolveIconKind(stateKind: style.iconKind, iconSeg: seg.icon)
         let hasIcon = !effIconKind.isEmpty
         let hasBody = !bodyTxt.isEmpty
+        let mainFont = isCentered ? Self.centeredToastFont : Self.toastFont
+        let hintFont = isCentered ? Self.centeredToastHintFont : Self.toastFont
 
         let para = NSMutableParagraphStyle()
         para.alignment = hasIcon ? .left : .center
         para.lineBreakMode = .byTruncatingTail
+        let attr = NSMutableAttributedString()
         if !seg.hint.isEmpty {
-            let attr = NSMutableAttributedString()
             if !seg.main.isEmpty {
                 attr.append(NSAttributedString(string: seg.main, attributes: [
-                    .font: Self.toastFont,
+                    .font: mainFont,
                     .foregroundColor: style.mainText.nsColor,
                     .paragraphStyle: para,
                 ]))
@@ -1090,23 +1139,48 @@ final class HudPillController {
             }
             let prefixSpace = (seg.hasSpaceBeforeHint && attr.length > 0) ? " " : ""
             attr.append(NSAttributedString(string: prefixSpace + seg.hint, attributes: [
-                .font: Self.toastFont,
+                .font: hintFont,
                 .foregroundColor: style.hintText.nsColor,
                 .paragraphStyle: para,
             ]))
-            toastLabel.attributedStringValue = attr
-        } else {
-            toastLabel.attributedStringValue = NSAttributedString(string: bodyTxt, attributes: [
-                .font: Self.toastFont,
+        } else if !bodyTxt.isEmpty {
+            attr.append(NSAttributedString(string: bodyTxt, attributes: [
+                .font: mainFont,
                 .foregroundColor: style.mainText.nsColor,
                 .paragraphStyle: para,
-            ])
+            ]))
         }
+
+        if headless {
+            let measured = hasBody
+                ? NSSize(width: ceil(attr.size().width) + 4.0, height: ceil(attr.size().height))
+                : NSSize(width: 0.0, height: isCentered ? 20.0 : 17.0)
+            let geom = computeStatusHudLayout(
+                isToast: true,
+                hasIcon: hasIcon,
+                hasBody: hasBody,
+                textW: measured.width,
+                textH: measured.height,
+                visibleWidth: vf.width,
+                scale: scale,
+                isCentered: isCentered
+            )
+            let toastX = snapToPixel(vf.midX - geom.pillW / 2.0, scale: scale)
+            let mainSlotH: CGFloat = (isMainVisible && !forceRefreshAnchor && !isCentered) ? max(36.0, currentMainPillH) : 36.0
+            let toastY = computeHudToastY(visibleMinY: vf.minY, visibleMaxY: vf.maxY, mainH: mainSlotH, toastH: geom.pillH, position: normPos, scale: scale)
+            currentToastSize = NSSize(width: geom.pillW, height: geom.pillH)
+            currentToastFrame = NSRect(x: toastX, y: toastY, width: geom.pillW, height: geom.pillH)
+            isToastVisible = true
+            return
+        }
+        guard let toastPanel = toastPanel, let toastBgView = toastBgView,
+              let toastIconView = toastIconView, let toastLabel = toastLabel else { return }
+
+        toastLabel.attributedStringValue = attr
         toastLabel.sizeToFit()
         toastLabel.isHidden = !hasBody
 
-        let textSize = hasBody ? toastLabel.frame.size : NSSize(width: 0, height: 17)
-        let (scale, vf) = resolveAnchoredScreenMetrics(refresh: shouldRefreshAnchor, bypassAxCache: forceRefreshAnchor)
+        let textSize = hasBody ? toastLabel.frame.size : NSSize(width: 0, height: isCentered ? 20 : 17)
         let geom = computeStatusHudLayout(
             isToast: true,
             hasIcon: hasIcon,
@@ -1114,26 +1188,29 @@ final class HudPillController {
             textW: textSize.width,
             textH: textSize.height,
             visibleWidth: vf.width,
-            scale: scale
+            scale: scale,
+            isCentered: isCentered
         )
         let toastW = geom.pillW
         let toastH = geom.pillH
         let toastX = snapToPixel(vf.midX - toastW / 2.0, scale: scale)
-        let mainSlotH: CGFloat = (isMainVisible && !forceRefreshAnchor) ? max(36.0, currentMainPillH) : 36.0
-        let toastY = computeHudToastY(visibleMinY: vf.minY, visibleMaxY: vf.maxY, mainH: mainSlotH, toastH: toastH, position: position)
-        lastToastPosition = position
+        let mainSlotH: CGFloat = (isMainVisible && !forceRefreshAnchor && !isCentered) ? max(36.0, currentMainPillH) : 36.0
+        let toastY = computeHudToastY(visibleMinY: vf.minY, visibleMaxY: vf.maxY, mainH: mainSlotH, toastH: toastH, position: normPos, scale: scale)
         currentToastSize = NSSize(width: toastW, height: toastH)
+        currentToastFrame = NSRect(x: toastX, y: toastY, width: toastW, height: toastH)
 
-        toastPanel.setFrame(NSRect(x: toastX, y: toastY, width: toastW, height: toastH), display: false)
+        let effBorder = isCentered ? effectiveCenteredToastBorder(style: style) : (style.border, style.borderWidth)
+
+        toastPanel.setFrame(currentToastFrame, display: false)
         toastBgView.frame = NSRect(x: 0, y: 0, width: toastW, height: toastH)
         toastBgView.layer?.contentsScale = scale
         toastBgView.layer?.cornerRadius = toastH / 2.0
         toastBgView.layer?.backgroundColor = style.bg.nsColor.cgColor
-        toastBgView.layer?.borderColor = style.border.nsColor.cgColor
-        toastBgView.layer?.borderWidth = style.borderWidth
+        toastBgView.layer?.borderColor = effBorder.0.nsColor.cgColor
+        toastBgView.layer?.borderWidth = effBorder.1
 
         if hasIcon {
-            toastIconView.configuredSize = StatusIconView.toastBoxSize
+            toastIconView.configuredSize = isCentered ? StatusIconView.centeredToastBoxSize : StatusIconView.toastBoxSize
             toastIconView.iconKind = effIconKind
             toastIconView.iconColor = style.icon.nsColor
             toastIconView.frame = alignSubviewRect(geom.iconFrame, in: toastBgView, scale: scale)

@@ -1671,7 +1671,7 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
                 self.assertFalse(res["ok"])
                 self.assertEqual(daemon.state, "idle")
                 self.assertEqual(events[0], "hud:recognizing")
-                self.assertEqual(hud_calls[-1][0], "error")
+                self.assertEqual(hud_calls[-1][0], "capture_failed")
                 self.assertTrue(hud_calls[-1][1].get("clear_main"))
                 self.assertFalse(daemon._main_hud_visible)
             finally:

@@ -90,6 +90,17 @@ _STATIC_HUD_COPY: dict[str, tuple[str, str]] = {
     "mic_no_stream": ("! 麦克风无音频流，请检查耳机/设备", "! No mic audio stream, check headset"),
     "mic_permission": ("✕ 麦克风权限未开启", "✕ Microphone access denied"),
     "mic_disconnected": ("✕ 麦克风已断开", "✕ Microphone disconnected"),
+    "missing_asr_key": ("✕ 未配语音 Key，请配置 .env", "✕ Missing ASR API key"),
+    "config_drift": ("✕ 配置已更新，请运行 restart", "✕ Config updated — run restart"),
+    "wayland_scope_unsupported": (
+        '✕ Wayland 全局快捷键无法校验应用范围，请设 scope="all" 或用 tmux 快捷键',
+        '✕ Wayland hotkey cannot check app scope; set scope="all" or use tmux hotkey',
+    ),
+    "capture_failed": ("✕ 录音失败，请重试", "✕ Recording failed, please retry"),
+    "max_duration": (
+        "! 已达最长时长，已自动停止录音",
+        "! Max duration reached — recording stopped",
+    ),
     "audio_recovered": ("! 麦克风短暂中断，已自动恢复", "! Mic briefly interrupted, resumed"),
     "partial_asr": ("! 部分语音未识别，可重试", "! Partial speech missed, retry available"),
     "partial_asr_unsaved": ("! 部分语音未识别", "! Partial speech missed"),
@@ -161,17 +172,39 @@ TERMINAL_FAILURE_HUD_STATES: frozenset[str] = frozenset(
     }
 )
 
+CENTER_HUD_STATES: frozenset[str] = frozenset(
+    {
+        "no_mic",
+        "mic_permission",
+        "mic_unavailable",
+        "mic_no_stream",
+        "queue_full",
+        "missing_asr_key",
+        "config_drift",
+        "wayland_scope_unsupported",
+        "capture_failed",
+        "mic_disconnected",
+        "initial_silence",
+        "max_duration",
+    }
+)
+
 HUD_STATE_DURATIONS_MS: dict[str, int] = {
     "done": 900,
     "copied": 5000,
     "cancelled": 1600,
     "empty": 2200,
-    "no_mic": 2200,
-    "mic_unavailable": 2600,
-    "queue_full": 2600,
-    "mic_no_stream": 2600,
-    "mic_permission": 3200,
-    "mic_disconnected": 2200,
+    "no_mic": 4000,
+    "mic_unavailable": 4000,
+    "queue_full": 3600,
+    "mic_no_stream": 4500,
+    "mic_permission": 4500,
+    "mic_disconnected": 4500,
+    "missing_asr_key": 4500,
+    "config_drift": 4500,
+    "wayland_scope_unsupported": 4500,
+    "capture_failed": 4000,
+    "max_duration": 5000,
     "audio_recovered": 2400,
     "partial_asr": 5000,
     "partial_asr_unsaved": 3200,
@@ -202,6 +235,11 @@ def hud_layer_for_state(state: str) -> str:
 def is_toast_hud_state(state: str) -> bool:
     """Return True when ``state`` renders in the upper toast capsule above the main HUD slot."""
     return hud_layer_for_state(state) == "toast"
+
+
+def is_center_hud_state(state: str) -> bool:
+    """Return True when ``state`` renders as a centered high-salience alert capsule."""
+    return (state or "").strip().lower() in CENTER_HUD_STATES
 
 
 def default_hud_duration_ms(state: str) -> int:
@@ -751,6 +789,7 @@ def plan_main_hud_transition(
 
 __all__ = [
     "CANCELLABLE_HUD_STATES",
+    "CENTER_HUD_STATES",
     "DEFAULT_ERROR_HUD_DURATION_MS",
     "HOLD_CANCEL_HINT_COPY",
     "HUD_STATE_DURATIONS_MS",
@@ -785,6 +824,7 @@ __all__ = [
     "format_tap_mode_hint_hud_text",
     "format_too_short_hud_text",
     "hud_layer_for_state",
+    "is_center_hud_state",
     "is_toast_hud_state",
     "is_zh_locale",
     "normalize_ui_language",

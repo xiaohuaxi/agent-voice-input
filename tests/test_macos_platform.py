@@ -3046,7 +3046,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertEqual(daemon_lost_perm.state, "idle")
                 self.assertEqual(daemon_lost_perm.last_result.get("skipped_reason"), "mic_disconnected")
-                self.assertEqual(lost_perm_huds[-1], ("mic_disconnected", 2200, {"clear_main": True}))
+                self.assertEqual(lost_perm_huds[-1], ("mic_disconnected", 0, {"clear_main": True}))
 
                 # 6c. CoreAudio audio_devices_changed event setting coreaudio_device_disconnected also preserves mic_disconnected!
                 lost_perm_st["mic_auth"] = "not_determined"
@@ -3082,7 +3082,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertEqual(daemon_lost_perm.state, "idle")
                 self.assertEqual(daemon_lost_perm.last_result.get("skipped_reason"), "mic_disconnected")
-                self.assertEqual(lost_perm_huds[-1], ("mic_disconnected", 2200, {"clear_main": True}))
+                self.assertEqual(lost_perm_huds[-1], ("mic_disconnected", 0, {"clear_main": True}))
 
                 # 6d. If valid voiced speech (gate.passed) was already captured before denied + exit, rescue still delivers!
                 exit_6d_gate = tmp / "exit_6d.gate"

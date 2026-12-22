@@ -27,6 +27,7 @@ from .hud import (
     default_hud_duration_ms,
     format_hud_text,
     hud_layer_for_state,
+    is_center_hud_state,
     recording_countdown_warn_sec,
     resolve_ui_language,
 )
@@ -1977,7 +1978,11 @@ class JsonlShimMixin:
                 exp_layer = (layer or "").strip().lower()
                 eff_layer = exp_layer if exp_layer in ("main", "toast") else base_layer
                 req["layer"] = eff_layer
-                req["position"] = normalize_ui_position(self.cfg.ui.position)
+                req["position"] = (
+                    "center"
+                    if (eff_layer == "toast" and is_center_hud_state(st))
+                    else normalize_ui_position(self.cfg.ui.position)
+                )
                 if st == "recording" and eff_layer == "main":
                     if bg_count > 0:
                         req["bg_count"] = int(bg_count)

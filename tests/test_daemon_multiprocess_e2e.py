@@ -951,6 +951,794 @@ if _SYNC:
                         pass
             shutil.rmtree(base_dir, ignore_errors=True)
 
+    def test_scenario8_and_9_failed_restart_cli_retry_and_busy_restart_guards(self) -> None:
+        """Scenarios 8 & 9:
+        - Scenario 8: Real daemon #1 fails delivery -> stashes 0600 WAV in failed/ -> real
+          restart spawns new PID daemon #2 -> external real CLI `retry --list` & `retry 1`
+          recovers delivery while daemon #2 PID stays unchanged and does not duplicate delivery.
+        - Scenario 9: Real daemon running -> during active recording `cli restart` (no --force)
+          returns exit code 1 and keeps recording valid -> during blocked Stage 2 refinement
+          `cli restart` prints `waiting up to`, blocks until Stage 2 finishes, seamlessly swaps
+          to new PID, and delivers the in-flight utterance exactly once.
+        """
+        base_dir = Path(tempfile.mkdtemp(prefix="avi-s89-", dir="/tmp"))
+        os.chmod(base_dir, 0o700)
+        home_dir = base_dir / "home"
+        cfg_home = home_dir / ".config"
+        cache_home = base_dir / "cache"
+        rt_dir = base_dir / "rt"
+        sync_dir = base_dir / "sync"
+        harness_dir = base_dir / "harness"
+        for d in (home_dir, cfg_home, cache_home, rt_dir, sync_dir, harness_dir):
+            d.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+        cfg_dir = cfg_home / "agent-voice-input"
+        cfg_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        cfg_file = cfg_dir / "config.toml"
+        cfg_file.write_text(
+            "\n".join(
+                [
+                    "[hotkey]",
+                    'key = "RControl"',
+                    'trigger_mode = "tap_toggle"',
+                    "debounce_ms = 0",
+                    "",
+                    "[audio]",
+                    "beep = false",
+                    "tail_drain_sec = 0.0",
+                    "",
+                    "[asr]",
+                    'provider = "dashscope"',
+                    "",
+                    "[refiner]",
+                    'provider = "deepseek"',
+                    "include_git_status = false",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(cfg_file, 0o600)
+
+        sitecustomize_src = '''\
+import json, math, os, sys, threading, time, warnings
+from pathlib import Path
+
+_SYNC = os.environ.get("_AVI_S89_SYNC_DIR", "").strip()
+if _SYNC:
+    if "daemon" in sys.argv:
+        warnings.simplefilter("error", ResourceWarning)
+    from agent_voice_input import daemon as _daemon_mod
+    from agent_voice_input import daemon_pipeline as _dp_mod
+    from agent_voice_input import refiner as _ref_mod
+    from agent_voice_input.asr_base import BaseAsrProvider
+    from agent_voice_input.audio_proc import pack_pcm16_mono_wav
+    from agent_voice_input.llm_common import AsrResult
+    from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
+    from agent_voice_input.refiner_core import BaseRefiner, RefinerResult
+
+    _SYNC_PATH = Path(_SYNC)
+
+    def _mk_wav():
+        sr = 16000
+        samples = [int(11000 * math.sin(2.0 * math.pi * 240.0 * i / sr)) for i in range(int(sr * 0.36))]
+        return pack_pcm16_mono_wav(samples, sample_rate=sr)
+
+    _VOICED = _mk_wav()
+
+    def _touch(name, txt="1"):
+        tmp = _SYNC_PATH / f".{name}.tmp.{os.getpid()}"
+        tmp.write_text(txt, encoding="utf-8")
+        os.replace(tmp, _SYNC_PATH / name)
+
+    class _S89Platform:
+        def __init__(self):
+            self.last_audio_error = ""
+            self.last_shim_error = ""
+            self._rec_active = False
+            self._lock = threading.Lock()
+
+        def is_shim_ok(self):
+            return True
+
+        def set_recorder_lost_callback(self, cb):
+            del cb
+
+        def set_recorder_recovered_callback(self, cb):
+            del cb
+
+        def start_event_listener(self, on_hotkey_event, *, stop_evt=None):
+            del on_hotkey_event, stop_evt
+
+        def is_allowed_terminal(self, window):
+            del window
+            return True
+
+        def get_foreground_window(self):
+            return ForegroundWindow(hwnd=511, process="WindowsTerminal.exe", title="codex")
+
+        def resolve_foreground_window(self, hint=None):
+            return hint if (hint and hint.process) else self.get_foreground_window()
+
+        def probe_standalone_foreground_window(self, **_kw):
+            return self.get_foreground_window()
+
+        def start_recording(self, runtime_dir, *, loopback=False, seq_id=None, cancel_token=None):
+            del runtime_dir, loopback, seq_id, cancel_token
+            self._rec_active = True
+
+        def stop_recording(self, *, drain=True):
+            del drain
+            self._rec_active = False
+            return _VOICED, "s89_mic"
+
+        def cancel_recording(self):
+            self._rec_active = False
+
+        def hud(self, state, text="", duration_ms=0, *, layer=None, clear_main=None, clear_toast=None, bg_count=0):
+            del state, text, duration_ms, layer, clear_main, clear_toast, bg_count
+
+        def beep(self, kind):
+            del kind
+
+        def deliver_text(self, text, seq_id, target_hwnd=0, *, clipboard_only=False, **kwargs):
+            del target_hwnd, kwargs
+            if (_SYNC_PATH / "fail_delivery").exists():
+                return PasteOutcome(False, False, "clipboard_failed", "WindowsTerminal.exe", used_clipboard_paste=False)
+            rec = json.dumps({"pid": os.getpid(), "seq_id": seq_id, "text": text, "clipboard_only": bool(clipboard_only)}, ensure_ascii=False) + "\\n"
+            with self._lock:
+                with (_SYNC_PATH / "deliveries.jsonl").open("a", encoding="utf-8") as fh:
+                    fh.write(rec)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            if clipboard_only:
+                return PasteOutcome(False, True, "clipboard_only", "WindowsTerminal.exe", used_clipboard_paste=False)
+            return PasteOutcome(True, True, "pasted", "WindowsTerminal.exe", used_clipboard_paste=True)
+
+        def close(self, *, deadline=None):
+            del deadline
+
+    class _S89Asr(BaseAsrProvider):
+        provider_name = "dashscope"
+
+        def __init__(self):
+            self._n = 0
+
+        def transcribe(self, wav_bytes, context=None, *, is_cancelled=None, cancel_token=None):
+            del wav_bytes, context, is_cancelled, cancel_token
+            self._n += 1
+            return AsrResult(text=f"asr-{os.getpid()}-{self._n}", provider="dashscope", model="s89-asr", latency_ms=1)
+
+    class _S89Refiner(BaseRefiner):
+        provider_name = "deepseek"
+
+        def __init__(self):
+            self._n = 0
+
+        def refine(self, asr, **kwargs):
+            del kwargs
+            raw = getattr(asr, "text", str(asr))
+            self._n += 1
+            hold_f = _SYNC_PATH / "hold_stage2"
+            rel_f = _SYNC_PATH / "release_stage2"
+            if hold_f.exists():
+                _touch("stage2_blocked", raw)
+                dl = time.monotonic() + 12.0
+                while time.monotonic() < dl and not rel_f.exists():
+                    time.sleep(0.01)
+            return RefinerResult(f"refined:{raw}", "deepseek", "s89-refiner", 2, "")
+
+        def close(self):
+            pass
+
+    def _fake_create_platform(cfg, *, env=None):
+        del cfg, env
+        return _S89Platform()
+
+    def _fake_create_asr(cfg, creds, *, env=None, resolved_provider=None):
+        del cfg, creds, env, resolved_provider
+        return _S89Asr()
+
+    def _fake_create_refiner(cfg, creds=None, *, env=None, runtime_dir=None, resolved_provider=None):
+        del cfg, creds, env, runtime_dir, resolved_provider
+        return _S89Refiner()
+
+    _daemon_mod.create_platform = _fake_create_platform
+    _daemon_mod.create_asr_provider = _fake_create_asr
+    _dp_mod.create_asr_provider = _fake_create_asr
+    _daemon_mod.create_refiner = _fake_create_refiner
+    _dp_mod.create_refiner = _fake_create_refiner
+    _ref_mod.create_refiner = _fake_create_refiner
+
+    from agent_voice_input import cli_ping as _cli_ping_mod
+    _cli_ping_mod._run_startup_preflight_ping = lambda **_kwargs: []
+
+    if sys.platform == "darwin":
+        from agent_voice_input import platform_macos as _mac_mod
+        _mac_mod.compile_mac_shim = lambda **kwargs: (None, "")
+    elif sys.platform == "linux":
+        from agent_voice_input import platform_linux as _linux_mod
+        _linux_mod._is_local_x11_socket_reachable = lambda _p: True
+        _linux_mod._probe_x11_display_auth = lambda _e, **_kw: ("ok", "")
+'''
+        (harness_dir / "sitecustomize.py").write_text(sitecustomize_src, encoding="utf-8")
+
+        base_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home_dir),
+            "XDG_CONFIG_HOME": str(cfg_home),
+            "XDG_CACHE_HOME": str(cache_home),
+            "XDG_RUNTIME_DIR": str(rt_dir),
+            "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+            "DASHSCOPE_API_KEY": "sk-s89-test-asr",
+            "DEEPSEEK_API_KEY": "sk-s89-test-ref",
+            "DISPLAY": ":99",
+            "PYTHONPATH": f"{SRC_ROOT}{os.pathsep}{harness_dir}",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONWARNINGS": "error::ResourceWarning",
+            "_AVI_S89_SYNC_DIR": str(sync_dir),
+        }
+
+        def _cli_cmd(*cli_args: str) -> tuple[list[str], dict[str, str]]:
+            run_env = dict(base_env)
+            warn_flags = ["-W", "error::ResourceWarning"]
+            if cli_args and cli_args[0] in ("start", "restart"):
+                run_env.pop("PYTHONWARNINGS", None)
+                warn_flags.extend(["-W", "ignore:subprocess :ResourceWarning"])
+            return [sys.executable, *warn_flags, "-m", "agent_voice_input.cli", *cli_args], run_env
+
+        def _run_cli(*cli_args: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+            cmd, run_env = _cli_cmd(*cli_args)
+            return subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=run_env,
+                timeout=timeout,
+                check=False,
+            )
+
+        def _pid_alive(pid: int) -> bool:
+            if pid <= 0:
+                return False
+            try:
+                os.kill(pid, 0)
+                return True
+            except OSError:
+                return False
+
+        spawned_pids: set[int] = set()
+        rst_proc: subprocess.Popen[str] | None = None
+        try:
+            # --- Scenario 8: Failed delivery -> 0600 WAV -> restart -> external `cli retry --list` & `retry 1` ---
+            p_start = _run_cli("start", "--config", str(cfg_file))
+            self.assertEqual(p_start.returncode, 0, f"start failed: {p_start.stdout!r} {p_start.stderr!r}")
+            st1 = probe_daemon_status(rt_dir, timeout_sec=3.0)
+            self.assertTrue(st1.get("ok"), st1)
+            pid1 = int(st1["pid"])
+            spawned_pids.add(pid1)
+
+            # Force delivery failure on daemon #1 -> atomic 0600 WAV stashed in failed/
+            _touch_marker(sync_dir, "fail_delivery")
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_start"}, timeout_sec=4.0).get("ok"))
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_stop"}, timeout_sec=4.0).get("ok"))
+            self._wait_daemon_idle(rt_dir)
+            dl_stash = time.monotonic() + 4.0
+            failed_wavs: list[Path] = []
+            while time.monotonic() < dl_stash:
+                failed_wavs = list_failed_audios(rt_dir)
+                if failed_wavs:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(len(failed_wavs), 1)
+            self.assertEqual(stat.S_IMODE(failed_wavs[0].stat().st_mode), 0o600)
+            st1_after_fail = probe_daemon_status(rt_dir, timeout_sec=3.0)
+            self.assertEqual(
+                (st1_after_fail.get("last_result") or {}).get("paste_reason"),
+                "clipboard_failed",
+                st1_after_fail,
+            )
+            self.assertEqual(self._read_deliveries(sync_dir), [])
+
+            # Restart into daemon #2 (new PID) and restore delivery
+            (sync_dir / "fail_delivery").unlink(missing_ok=True)
+            p_rst1 = _run_cli("restart", "--config", str(cfg_file))
+            self.assertEqual(p_rst1.returncode, 0, f"restart1 failed: {p_rst1.stdout!r} {p_rst1.stderr!r}")
+            st2 = probe_daemon_status(rt_dir, timeout_sec=3.0)
+            self.assertTrue(st2.get("ok"), st2)
+            pid2 = int(st2["pid"])
+            spawned_pids.add(pid2)
+            self.assertNotEqual(pid2, pid1)
+
+            # External CLI `retry --list` & `retry 1` while daemon #2 stays online unchanged
+            p_rlist = _run_cli("retry", "--list", "--config", str(cfg_file))
+            self.assertEqual(p_rlist.returncode, 0, p_rlist.stderr)
+            self.assertIn(failed_wavs[0].name, p_rlist.stdout)
+
+            p_r1 = _run_cli("retry", "1", "--config", str(cfg_file))
+            self.assertEqual(p_r1.returncode, 0, f"retry 1 failed: {p_r1.stdout!r} {p_r1.stderr!r}")
+            delivs_after_retry = self._read_deliveries(sync_dir)
+            self.assertEqual(len(delivs_after_retry), 1, f"expected single retry delivery, got {delivs_after_retry}")
+            self.assertTrue(delivs_after_retry[0]["clipboard_only"])
+            self.assertNotEqual(delivs_after_retry[0]["pid"], pid2)
+
+            st2_after = probe_daemon_status(rt_dir, timeout_sec=3.0)
+            self.assertTrue(st2_after.get("ok"))
+            self.assertEqual(st2_after["pid"], pid2, "daemon #2 PID must remain unchanged during external retry")
+
+            # --- Scenario 9A: `cli restart` during active recording (without --force) refuses with rc=1 ---
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_start"}, timeout_sec=4.0).get("ok"))
+            p_rst_rec = _run_cli("restart", "--config", str(cfg_file))
+            self.assertEqual(p_rst_rec.returncode, 1, f"restart during recording must return 1: {p_rst_rec.stderr!r}")
+            st_during_rec = probe_daemon_status(rt_dir, timeout_sec=3.0)
+            self.assertEqual(st_during_rec["pid"], pid2)
+            self.assertEqual(st_during_rec["state"], "recording")
+
+            # Active recording finishes and delivers cleanly
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_stop"}, timeout_sec=4.0).get("ok"))
+            self._wait_daemon_idle(rt_dir)
+            delivs_after_rec = self._read_deliveries(sync_dir)
+            self.assertEqual(len(delivs_after_rec), 2)
+            self.assertEqual(delivs_after_rec[-1]["pid"], pid2)
+
+            # --- Scenario 9B: `cli restart` during blocked Stage 2 prints `waiting up to`, drains, swaps PID ---
+            _touch_marker(sync_dir, "hold_stage2")
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_start"}, timeout_sec=4.0).get("ok"))
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_stop"}, timeout_sec=4.0).get("ok"))
+            self.assertTrue(_wait_file(sync_dir / "stage2_blocked", timeout=6.0), "Stage 2 did not block")
+
+            rst_cmd, rst_env = _cli_cmd("restart", "--config", str(cfg_file))
+            rst_proc = subprocess.Popen(
+                rst_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=rst_env,
+            )
+            waiting_seen = threading.Event()
+            stderr_lines: list[str] = []
+            stdout_chunks: list[str] = []
+
+            def _read_rst_stderr() -> None:
+                assert rst_proc is not None and rst_proc.stderr is not None
+                for ln in rst_proc.stderr:
+                    stderr_lines.append(ln)
+                    if "waiting up to" in ln:
+                        waiting_seen.set()
+
+            def _read_rst_stdout() -> None:
+                assert rst_proc is not None and rst_proc.stdout is not None
+                stdout_chunks.append(rst_proc.stdout.read())
+
+            t_err = threading.Thread(target=_read_rst_stderr, daemon=True)
+            t_out = threading.Thread(target=_read_rst_stdout, daemon=True)
+            t_err.start()
+            t_out.start()
+            self.assertTrue(waiting_seen.wait(timeout=8.0), f"restart did not print waiting up to: {stderr_lines!r}")
+            self.assertIsNone(rst_proc.poll(), "restart exited prematurely while Stage 2 was blocked")
+            self.assertTrue(_pid_alive(pid2))
+
+            # Release Stage 2 -> restart completes seamlessly with new PID and single delivery
+            _touch_marker(sync_dir, "release_stage2")
+            rc_rst2 = rst_proc.wait(timeout=15.0)
+            t_out.join(timeout=3.0)
+            t_err.join(timeout=3.0)
+            rst_out = "".join(stdout_chunks)
+            self._reap_proc(rst_proc)
+            rst_proc = None
+            self.assertEqual(rc_rst2, 0, f"restart after Stage 2 drain failed: out={rst_out!r} err={''.join(stderr_lines)!r}")
+
+            st3 = probe_daemon_status(rt_dir, timeout_sec=3.0)
+            self.assertTrue(st3.get("ok"), st3)
+            pid3 = int(st3["pid"])
+            spawned_pids.add(pid3)
+            self.assertNotEqual(pid3, pid2)
+            self.assertEqual(st3["state"], "idle")
+
+            # Verify the drained Stage 2 utterance was delivered exactly once (total deliveries = 3)
+            delivs_final = self._read_deliveries(sync_dir)
+            self.assertEqual(len(delivs_final), 3, f"expected exactly 3 deliveries total, got {delivs_final}")
+            self.assertEqual(delivs_final[-1]["pid"], pid2)
+
+            p_stop = _run_cli("stop", "--config", str(cfg_file))
+            self.assertEqual(p_stop.returncode, 0, p_stop.stderr)
+        finally:
+            self._reap_proc(rst_proc)
+            pid_file = rt_dir / "daemon.pid"
+            if pid_file.is_file():
+                try:
+                    spawned_pids.add(int(pid_file.read_text(encoding="utf-8").strip()))
+                except (OSError, ValueError):
+                    pass
+            for pid in sorted(p for p in spawned_pids if p > 0):
+                if _pid_alive(pid):
+                    try:
+                        os.kill(pid, 15)
+                    except OSError:
+                        pass
+            dl = time.monotonic() + 4.0
+            while time.monotonic() < dl and any(_pid_alive(p) for p in spawned_pids if p > 0):
+                time.sleep(0.02)
+            for pid in sorted(p for p in spawned_pids if p > 0):
+                if _pid_alive(pid):
+                    try:
+                        os.kill(pid, 9)
+                    except OSError:
+                        pass
+            shutil.rmtree(base_dir, ignore_errors=True)
+
+    @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform JsonlShimMixin subprocess respawn E2E")
+    def test_scenario10_jsonl_shim_eof_crash_during_ptt_respawns_and_recovers_full_dictation(self) -> None:
+        """Scenario 10: Real JsonlShimMixin + controllable crashing child fake shim subprocess:
+        active PTT recording with initial_silence -> abrupt shim EOF crash -> shim_disconnected
+        tears down recording & clears old initial_silence ownership -> auto-respawns new shim ->
+        subsequent hotkey dictation and paste RPC recover end-to-end.
+        """
+        from agent_voice_input.platform_wsl import WslPlatform
+
+        base_dir = Path(tempfile.mkdtemp(prefix="avi-s10-", dir="/tmp"))
+        os.chmod(base_dir, 0o700)
+        home_dir = base_dir / "home"
+        rt_dir = base_dir / "rt"
+        sync_dir = base_dir / "sync"
+        for d in (home_dir, rt_dir, sync_dir):
+            d.mkdir(mode=0o700, exist_ok=True)
+
+        fake_shim_script = base_dir / "fake_crash_shim.py"
+        fake_shim_script.write_text(
+            '''\
+import json, os, sys, threading, time
+from pathlib import Path
+
+sync_dir = Path(sys.argv[1])
+inst_counter = sync_dir / "inst_counter.txt"
+try:
+    inst_num = int(inst_counter.read_text(encoding="utf-8").strip()) + 1
+except Exception:
+    inst_num = 1
+inst_counter.write_text(str(inst_num), encoding="utf-8")
+
+def _emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+def _touch(name, txt="1"):
+    tmp = sync_dir / f".{name}.tmp.{os.getpid()}"
+    tmp.write_text(txt, encoding="utf-8")
+    os.replace(tmp, sync_dir / name)
+
+_emit({"event": "ready", "ui_culture": "zh-CN"})
+_touch(f"shim_ready_{inst_num}", str(os.getpid()))
+
+stop_ev = threading.Event()
+
+def _driver():
+    if inst_num == 1:
+        dl = time.monotonic() + 8.0
+        while not stop_ev.is_set() and time.monotonic() < dl:
+            if (sync_dir / "send_ptt_start_1").exists():
+                _emit({
+                    "event": "ptt_start",
+                    "hwnd": 901,
+                    "process": "WindowsTerminal.exe",
+                    "title": "codex",
+                })
+                _touch("ptt_sent_1")
+                break
+            time.sleep(0.01)
+        dl2 = time.monotonic() + 8.0
+        while not stop_ev.is_set() and time.monotonic() < dl2:
+            if (sync_dir / "crash_shim_1").exists():
+                os._exit(2)
+            time.sleep(0.01)
+    elif inst_num == 2:
+        sent_s = False
+        sent_e = False
+        dl = time.monotonic() + 8.0
+        while not stop_ev.is_set() and time.monotonic() < dl:
+            if not sent_s and (sync_dir / "send_toggle_start_2").exists():
+                _emit({
+                    "event": "toggle",
+                    "hwnd": 901,
+                    "process": "WindowsTerminal.exe",
+                    "title": "codex",
+                })
+                sent_s = True
+                _touch("toggle_start_sent_2")
+            if sent_s and not sent_e and (sync_dir / "send_toggle_stop_2").exists():
+                _emit({
+                    "event": "toggle",
+                    "hwnd": 901,
+                    "process": "WindowsTerminal.exe",
+                    "title": "codex",
+                })
+                sent_e = True
+                _touch("toggle_stop_sent_2")
+                break
+            time.sleep(0.01)
+
+t_drv = threading.Thread(target=_driver, daemon=True)
+t_drv.start()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    cmd = req.get("cmd")
+    seq_id = int(req.get("seq_id") or 0)
+    if cmd == "quit":
+        stop_ev.set()
+        break
+    if cmd == "hud":
+        with (sync_dir / "hud_cmds.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"inst": inst_num, "state": req.get("state"), "position": req.get("position")}, ensure_ascii=False) + "\\n")
+            fh.flush()
+    if seq_id > 0:
+        if cmd == "fg_window":
+            _emit({
+                "type": "reply",
+                "reply": "fg_window",
+                "seq_id": seq_id,
+                "ok": True,
+                "hwnd": 901,
+                "process": "WindowsTerminal.exe",
+                "title": "codex",
+            })
+        elif cmd == "paste":
+            paste_text = str(req.get("text") or "")
+            fail_marker = sync_dir / "fail_paste_prefix"
+            fail_prefix = fail_marker.read_text(encoding="utf-8").strip() if fail_marker.is_file() else ""
+            if fail_prefix and paste_text.startswith(fail_prefix):
+                _emit({
+                    "type": "reply",
+                    "reply": "paste",
+                    "seq_id": seq_id,
+                    "ok": True,
+                    "pasted": False,
+                    "clipboard": False,
+                    "reason": "shim_paste_unconfirmed",
+                    "fg_process": "WindowsTerminal.exe",
+                })
+            else:
+                with (sync_dir / "pasted.jsonl").open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"inst": inst_num, "text": paste_text}, ensure_ascii=False) + "\\n")
+                    fh.flush()
+                _emit({
+                    "type": "reply",
+                    "reply": "paste",
+                    "seq_id": seq_id,
+                    "ok": True,
+                    "pasted": True,
+                    "clipboard": True,
+                    "reason": "ok",
+                    "fg_process": "WindowsTerminal.exe",
+                })
+        else:
+            _emit({"type": "reply", "reply": cmd, "seq_id": seq_id, "ok": True})
+''',
+            encoding="utf-8",
+        )
+
+        def _assert_seq2_recovered_delivery(
+            published_by_seq: dict[int, dict[str, Any]],
+            seq2: int,
+            pasted_recs: list[dict[str, Any]],
+        ) -> None:
+            self.assertIn(seq2, published_by_seq, f"seq2={seq2} outcome was never published")
+            pub2 = published_by_seq[seq2]
+            summary2 = pub2["summary"]
+            self.assertEqual(summary2.get("seq_id"), seq2, f"unexpected seq_id in summary2: {summary2!r}")
+            self.assertIs(summary2.get("ok"), True, f"seq2 delivery did not succeed: {summary2!r}")
+            self.assertEqual(
+                summary2.get("delivery_status"),
+                "pasted",
+                f"seq2 delivery_status must be 'pasted', got {summary2!r}",
+            )
+            self.assertIs(summary2.get("pasted"), True, f"seq2 summary.pasted must be True: {summary2!r}")
+            expected_text = str(pub2.get("refined_text") or "")
+            self.assertEqual(
+                expected_text,
+                f"refined-{seq2}:draft-{seq2}",
+                f"unexpected refined text bound to seq2={seq2}: {expected_text!r}",
+            )
+            self.assertTrue(
+                any(r["inst"] == 2 and r["text"] == expected_text for r in pasted_recs),
+                f"expected exact seq2 text {expected_text!r} pasted on respawned shim #2, got {pasted_recs!r}",
+            )
+
+        def _run_scenario10(*, fail_second_paste: bool) -> tuple[int, dict[int, dict[str, Any]], list[dict[str, Any]]]:
+            run_tag = "fail2" if fail_second_paste else "ok2"
+            run_home = home_dir / run_tag
+            run_rt = rt_dir / run_tag
+            run_sync = sync_dir / run_tag
+            for d in (run_home, run_rt, run_sync):
+                d.mkdir(mode=0o700, exist_ok=True)
+            if fail_second_paste:
+                _touch_marker(run_sync, "fail_paste_prefix", "refined-2:")
+
+            env = {
+                "HOME": str(run_home),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "DASHSCOPE_API_KEY": "sk-s10-asr",
+                "DEEPSEEK_API_KEY": "sk-s10-ref",
+            }
+            cfg = Config(
+                hotkey=HotkeyConfig(key="RControl", trigger_mode="tap_toggle", debounce_ms=0, scope="all"),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="deepseek", include_git_status=False),
+            )
+            speech_wav = _make_voiced_wav()
+            plat = WslPlatform(
+                cfg,
+                env=env,
+                shim_cmd_factory=lambda: [sys.executable, "-u", str(fake_shim_script), str(run_sync)],
+            )
+            # Keep real JsonlShimMixin respawn thread while shortening test backoff delay
+            plat._shim_respawn_delays = (0.02, 0.05, 0.1)
+            plat._shim_backoff_base = 0.02
+
+            rec_ready_ev = threading.Event()
+            rec_seq_box: list[int] = []
+            hud_seen: list[str] = []
+            hide_toast_ev = threading.Event()
+            orig_hud = plat.hud
+
+            def _spy_hud(state: str, *args: Any, **kwargs: Any) -> None:
+                hud_seen.append(state)
+                try:
+                    orig_hud(state, *args, **kwargs)
+                finally:
+                    if state == "recording":
+                        rec_ready_ev.set()
+                    elif state == "hide_toast":
+                        hide_toast_ev.set()
+
+            plat.hud = _spy_hud  # type: ignore[method-assign]
+            plat.start_recording = lambda _rt, *, loopback=False, seq_id=None, cancel_token=None: (  # type: ignore[method-assign]
+                rec_seq_box.append(int(seq_id or 0)),
+            )
+            plat.stop_recording = lambda *, drain=True: (speech_wav, "s10_mic")  # type: ignore[method-assign]
+            plat.cancel_recording = lambda **_kw: None  # type: ignore[method-assign]
+
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=run_rt,
+                platform=plat,
+                asr_provider=_ScriptedAsr(),
+                refiner=_ScriptedRefiner(run_sync),
+                tracker=SessionTracker(env=env, runtime_dir=run_rt, proc_root=run_sync / "empty_proc"),
+                paste_settle_sec=0.0,
+            )
+            pub_cv = threading.Condition()
+            published_by_seq: dict[int, dict[str, Any]] = {}
+            orig_pub = daemon._publish_utterance_outcome
+
+            def _spy_pub(task: Any, st: Any, outcome: Any) -> None:
+                # Only record and notify AFTER orig_pub returns cleanly (never blind finally-set).
+                orig_pub(task, st, outcome)
+                rec = {
+                    "seq_id": int(task.seq_id),
+                    "summary": dict(outcome[0]),
+                    "hud_st": outcome[1],
+                    "refined_text": str(st.ref_res.text) if getattr(st, "ref_res", None) is not None else "",
+                }
+                with pub_cv:
+                    published_by_seq[int(task.seq_id)] = rec
+                    pub_cv.notify_all()
+
+            daemon._publish_utterance_outcome = _spy_pub  # type: ignore[method-assign]
+            try:
+                plat.start_event_listener(daemon._on_platform_event, stop_evt=daemon._stop_evt)
+                self.assertTrue(_wait_file(run_sync / "shim_ready_1", timeout=6.0), "shim #1 did not start")
+
+                # 1. Shim #1 starts active PTT recording
+                rec_ready_ev.clear()
+                _touch_marker(run_sync, "send_ptt_start_1")
+                self.assertTrue(
+                    rec_ready_ev.wait(timeout=6.0),
+                    "PTT recording HUD did not enter active recording state",
+                )
+                seq1 = rec_seq_box[0]
+                self.assertEqual(seq1, 1)
+                with daemon._lock:
+                    self.assertTrue(daemon._recording_active)
+                    self.assertEqual(daemon._recording_seq_id, seq1)
+                    self.assertEqual(daemon._capture_phase, "live")
+                    self.assertEqual(daemon._last_main_hud.state, "recording")
+
+                # Raise active initial_silence alert owned by seq1
+                assert plat._silence_alert_cb is not None
+                plat._silence_alert_cb(seq1, "all_zero")
+                self.assertEqual(daemon._initial_silence_toast_seq, seq1)
+                self.assertIn("initial_silence", hud_seen)
+
+                # 2. Crash shim #1 abruptly with EOF -> shim_disconnected closes PTT & clears initial_silence
+                hide_toast_ev.clear()
+                _touch_marker(run_sync, "crash_shim_1")
+                self.assertTrue(hide_toast_ev.wait(timeout=6.0), "shim crash did not dismiss initial_silence via hide_toast")
+                dl_disc = time.monotonic() + 5.0
+                while time.monotonic() < dl_disc:
+                    with daemon._lock:
+                        if not daemon._recording_active:
+                            break
+                    time.sleep(0.01)
+                self.assertFalse(daemon._recording_active)
+                self.assertIsNone(daemon._initial_silence_toast_seq)
+
+                # 3. Wait for real JsonlShimMixin auto-respawn of shim #2
+                self.assertTrue(_wait_file(run_sync / "shim_ready_2", timeout=6.0), "shim #2 did not auto-respawn")
+                dl_ok = time.monotonic() + 5.0
+                while time.monotonic() < dl_ok and not plat.is_shim_ok():
+                    time.sleep(0.01)
+                self.assertTrue(plat.is_shim_ok())
+
+                # Clear auto-stop absorption timestamp so next hotkey starts immediately
+                with daemon._lock:
+                    daemon._auto_stop_ts = -1e9
+
+                # 4. Next hotkey dictation over respawned shim #2
+                rec_ready_ev.clear()
+                _touch_marker(run_sync, "send_toggle_start_2")
+                self.assertTrue(
+                    rec_ready_ev.wait(timeout=6.0),
+                    "respawned shim #2 did not enter active recording state",
+                )
+                with daemon._lock:
+                    self.assertTrue(daemon._recording_active)
+                    seq2 = int(daemon._recording_seq_id)
+                    self.assertEqual(seq2, 2)
+                    self.assertEqual(daemon._capture_phase, "live")
+                    self.assertEqual(daemon._last_main_hud.state, "recording")
+                _touch_marker(run_sync, "send_toggle_stop_2")
+
+                dl_pub = time.monotonic() + 6.0
+                with pub_cv:
+                    while seq2 not in published_by_seq:
+                        rem = dl_pub - time.monotonic()
+                        if rem <= 0:
+                            break
+                        pub_cv.wait(timeout=rem)
+                self.assertIn(seq2, published_by_seq, "respawned shim #2 dictation did not publish")
+
+                pasted_log = run_sync / "pasted.jsonl"
+                pasted_recs = (
+                    [json.loads(ln) for ln in pasted_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    if pasted_log.is_file()
+                    else []
+                )
+                return seq2, dict(published_by_seq), pasted_recs
+            finally:
+                daemon.close()
+
+        try:
+            # Positive case: seq2 must itself succeed (ok=True, delivery_status='pasted') and deliver exact seq2 text.
+            seq2_ok, pub_ok, pasted_ok = _run_scenario10(fail_second_paste=False)
+            _assert_seq2_recovered_delivery(pub_ok, seq2_ok, pasted_ok)
+
+            # Negative counterexample (R-1 anti-false-green guard):
+            # Even if utterance #1's leftover audio succeeds on respawned shim #2 ("refined-1:draft-1"),
+            # forcing utterance #2's paste to return shim_paste_unconfirmed MUST record ok=False for seq2
+            # and MUST be rejected by _assert_seq2_recovered_delivery (cannot pass via seq1 or blind finally).
+            seq2_fail, pub_fail, pasted_fail = _run_scenario10(fail_second_paste=True)
+            self.assertIn(seq2_fail, pub_fail)
+            self.assertIs(pub_fail[seq2_fail]["summary"].get("ok"), False, pub_fail[seq2_fail])
+            self.assertNotEqual(pub_fail[seq2_fail]["summary"].get("delivery_status"), "pasted", pub_fail[seq2_fail])
+            self.assertFalse(
+                any(r["text"] == f"refined-{seq2_fail}:draft-{seq2_fail}" for r in pasted_fail),
+                f"failed seq2 must not appear in pasted.jsonl: {pasted_fail!r}",
+            )
+            with self.assertRaises(AssertionError):
+                _assert_seq2_recovered_delivery(pub_fail, seq2_fail, pasted_fail)
+        finally:
+            shutil.rmtree(base_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     if len(sys.argv) >= 4 and sys.argv[1] == "--child":

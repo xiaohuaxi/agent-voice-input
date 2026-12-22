@@ -2348,7 +2348,7 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
             self.assertIn(token, mac_txt)
         # Ensure self-check exits BEFORE registering NSWorkspace.didWakeNotification (headless safety)
         self.assertLess(
-            mac_txt.index('if mode == "self-check" { Foundation.exit(runSelfCheck()) }'),
+            mac_txt.index('if mode == "self-check" { Foundation.exit(runSelfCheck('),
             mac_txt.index("NSWorkspace.didWakeNotification"),
         )
         # Ensure macOS wake observer checks debounce BEFORE resetting hotkey engine

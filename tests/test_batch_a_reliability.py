@@ -36,6 +36,7 @@ from agent_voice_input.config import (  # noqa: E402
     AudioConfig,
     Config,
     ConfigError,
+    GeneralHistoryConfig,
     HotkeyConfig,
     RefinerConfig,
 )
@@ -69,6 +70,7 @@ from agent_voice_input.hud import (  # noqa: E402
     is_toast_hud_state,
 )
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
+from agent_voice_input.platform_macos import MacOSPlatform  # noqa: E402
 from agent_voice_input.platform_wsl import WslPlatform  # noqa: E402
 from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
@@ -1593,6 +1595,190 @@ class TestA5UnifiedDeliveryHudAndDiagnoseContract(unittest.TestCase):
             self.assertEqual(len(diag_lines), 1)
             self.assertNotIn(secret, diag_lines[0]["saved_audio"])
             self.assertIn("[REDACTED]", diag_lines[0]["saved_audio"])
+
+    def test_scenario11_transient_clipboard_ownership_loss_macos_and_wsl_failed_stash_and_retry(self) -> None:
+        """Scenario 11: Parameterized real MacOSPlatform (clipboard_failed) and WslPlatform
+        (clipboard_changed) adapter responses inside VoiceInputDaemon closed loop:
+        - emits paste_failed_retry HUD;
+        - skips general_history (does not pollute with undelivered text);
+        - performs ZERO second fallback clipboard write RPC;
+        - atomically stashes 0600 WAV in failed/ and recovers cleanly via retry.
+        """
+        import stat
+
+        for plat_kind, shim_reason, fg_win in (
+            (
+                "macos",
+                "clipboard_failed",
+                ForegroundWindow(hwnd=401, process="Notes", bundle_id="com.apple.Notes", title="Draft"),
+            ),
+            (
+                "wsl",
+                "clipboard_changed",
+                ForegroundWindow(hwnd=402, process="Notepad.exe", title="Draft - Notepad"),
+            ),
+        ):
+            if plat_kind == "wsl" and os.name == "nt":
+                with self.subTest(platform=plat_kind):
+                    self.skipTest("WslPlatform requires POSIX os.getuid()")
+                continue
+            with self.subTest(platform=plat_kind), tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                rt = base / "rt"
+                rt.mkdir(mode=0o700)
+                home = base / "home"
+                home.mkdir(mode=0o700)
+                cache_dir = base / "cache"
+                cache_dir.mkdir(mode=0o700)
+                env = {
+                    "HOME": str(home),
+                    "PATH": "",
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                    "DASHSCOPE_API_KEY": "sk-test-key",
+                }
+                cfg = Config(
+                    hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                    audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                    asr=AsrConfig(provider="dashscope"),
+                    refiner=RefinerConfig(
+                        provider="off",
+                        include_git_status=False,
+                        general_history=GeneralHistoryConfig(enabled=True, persist="off"),
+                    ),
+                )
+                wav_data = _voiced_wav(0.6)
+                rpc_calls: list[dict[str, object]] = []
+                hud_states: list[str] = []
+
+                if plat_kind == "macos":
+                    plat: MacOSPlatform | WslPlatform = MacOSPlatform(cfg, env=env, cache_dir=cache_dir)
+                    plat._shim_caps = {"paste_clip", "key_state_immediate"}
+                    plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                    plat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+                    plat.get_foreground_window = lambda **_kw: fg_win  # type: ignore[method-assign]
+                    plat.resolve_foreground_window = lambda hint=None, **_kw: hint if (hint and hint.process) else fg_win  # type: ignore[method-assign]
+                    plat._query_frontmost_probe = lambda **_kw: None  # type: ignore[method-assign]
+
+                    def _mac_rpc(payload: dict[str, object], **_kw: object) -> dict[str, object]:
+                        rpc_calls.append(dict(payload))
+                        if payload.get("cmd") == "key_state":
+                            return {"ok": True, "hotkey_held": False}
+                        if payload.get("cmd") == "paste_cmd_v":
+                            return {
+                                "ok": True,
+                                "posted": False,
+                                "clipboard": False,
+                                "reason": shim_reason,
+                                "fg_process": fg_win.process,
+                            }
+                        return {"ok": True}
+
+                    plat._shim_rpc = _mac_rpc  # type: ignore[method-assign]
+                else:
+                    plat = WslPlatform(cfg, env=env)
+                    plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                    plat.get_foreground_window = lambda **_kw: fg_win  # type: ignore[method-assign]
+                    plat.resolve_foreground_window = lambda hint=None, **_kw: hint if (hint and hint.process) else fg_win  # type: ignore[method-assign]
+
+                    def _wsl_dispatch(req: dict[str, object], **_kw: object) -> dict[str, object]:
+                        rpc_calls.append(dict(req))
+                        return {
+                            "ok": True,
+                            "pasted": False,
+                            "clipboard": False,
+                            "reason": shim_reason,
+                            "fg_process": fg_win.process,
+                        }
+
+                    plat._dispatch_paste_rpc = _wsl_dispatch  # type: ignore[method-assign]
+                    plat._shim_rpc = lambda payload, **_kw: (rpc_calls.append(dict(payload)), {"ok": True})[1]  # type: ignore[method-assign]
+
+                plat.start_recording = lambda _rt, **_kw: None  # type: ignore[method-assign]
+                plat.stop_recording = lambda *, drain=True: (wav_data, f"{plat_kind}_mic")  # type: ignore[method-assign]
+                plat.cancel_recording = lambda **_kw: None  # type: ignore[method-assign]
+                plat.hud = lambda state, **_kw: hud_states.append(state)  # type: ignore[method-assign]
+                plat.beep = lambda _kind: None  # type: ignore[method-assign]
+
+                done_ev = threading.Event()
+                daemon = VoiceInputDaemon(
+                    cfg,
+                    env=env,
+                    runtime_dir=rt,
+                    platform=plat,
+                    asr_provider=_SequenceAsr(["瞬态剪贴板竞争失败文本"]),
+                    refiner=create_refiner(cfg),
+                    tracker=_isolated_tracker(base),
+                    paste_settle_sec=0.0,
+                )
+                orig_pub = daemon._publish_utterance_outcome
+
+                def _spy_pub(task, st, outcome):
+                    try:
+                        return orig_pub(task, st, outcome)
+                    finally:
+                        done_ev.set()
+
+                daemon._publish_utterance_outcome = _spy_pub  # type: ignore[method-assign]
+                try:
+                    self.assertTrue(daemon.handle_trigger("toggle", fg_win)["ok"])
+                    self.assertTrue(daemon.handle_trigger("toggle", fg_win)["ok"])
+                    self.assertTrue(done_ev.wait(timeout=5.0), f"{plat_kind}: utterance did not publish")
+                    with daemon._hud_lock:
+                        pass
+                    with daemon._lock:
+                        last = dict(daemon.last_result)
+
+                    self.assertFalse(last["ok"], last)
+                    self.assertEqual(last["mode"], "general")
+                    self.assertEqual(last["delivery_status"], "undelivered_recoverable")
+                    self.assertEqual(last["paste_reason"], shim_reason)
+                    self.assertEqual(hud_states[-1], "paste_failed_retry")
+
+                    # Verify ZERO second fallback clipboard write RPC was issued after transient ownership loss
+                    clip_rpcs = [
+                        r
+                        for r in rpc_calls
+                        if r.get("cmd") in ("paste_cmd_v", "paste_clip", "copy_clip", "paste", "clipboard")
+                    ]
+                    self.assertEqual(
+                        len(clip_rpcs),
+                        1,
+                        f"{plat_kind}: expected exactly 1 paste RPC without second overwrite, got {clip_rpcs}",
+                    )
+
+                    # Verify general_history was NOT polluted with undelivered text
+                    assert daemon.general_history is not None
+                    self.assertTrue(daemon.general_history.is_empty())
+                    self.assertEqual(
+                        daemon.general_history.snapshot(process=fg_win.process, bundle_id=fg_win.bundle_id),
+                        (),
+                    )
+
+                    # Verify 0600 WAV stashed in failed/ and cleanly recoverable via retry
+                    failed_wavs = list_failed_audios(rt)
+                    self.assertEqual(len(failed_wavs), 1)
+                    if os.name != "nt":
+                        self.assertEqual(stat.S_IMODE(failed_wavs[0].stat().st_mode), 0o600)
+
+                    recovered: list[str] = []
+                    res_retry = run_pipeline_once(
+                        failed_wavs[0],
+                        cfg=cfg,
+                        tracker=_isolated_tracker(base),
+                        asr_provider=_SequenceAsr(["瞬态剪贴板竞争失败文本"]),
+                        refiner=create_refiner(cfg),
+                        deliver_fn=lambda txt, _win: (
+                            recovered.append(txt),
+                            PasteOutcome(False, True, "clipboard_only", fg_win.process, False),
+                        )[1],
+                        audio_source="retry",
+                        runtime_dir=rt,
+                        env=env,
+                    )
+                    self.assertTrue(res_retry.ok)
+                    self.assertEqual(recovered, ["瞬态剪贴板竞争失败文本"])
+                finally:
+                    daemon.close()
 
 
 if __name__ == "__main__":

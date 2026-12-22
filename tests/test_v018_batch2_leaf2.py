@@ -215,7 +215,7 @@ class TestB1StartAxTipHudAndDoctor(unittest.TestCase):
         self.assertIn("retry", format_hud_text("error_retry", "en").lower())
         self.assertIn("按键按住", format_copied_hud_text("hotkey_held", "zh"))
         self.assertIn("held", format_copied_hud_text("hotkey_held", "en").lower())
-        self.assertEqual(HUD_STATE_DURATIONS_MS["queue_full"], 2600)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["queue_full"], 3600)
         self.assertEqual(HUD_STATE_DURATIONS_MS["error_retry"], 5000)
 
         # 2. Stage 1 failure with stashed audio -> HUD state "error_retry"; without stashed audio -> "error"

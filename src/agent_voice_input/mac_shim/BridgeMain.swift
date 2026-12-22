@@ -261,6 +261,7 @@ struct MacShimMain {
         signal(SIGPIPE, SIG_IGN)
         var (mode, hotkey, triggerMode, tapMaxMs, holdCancelMs, holdHintMs, debounceMs, seconds) = ("bridge", "RControl", "tap_toggle", 500, 800, 250, 180, 10)
         var pasteboardNameArg: String? = nil
+        var dumpHudPngDir: String? = nil
         var providerDelayMs = 2000
         var providerText = "stalled_promise_data"
         let args = CommandLine.arguments
@@ -282,6 +283,7 @@ struct MacShimMain {
             case "--debounce-ms", "-debouncems": if let v = nextVal, let n = Int(v) { debounceMs = n; i += 2 } else { i += 1 }
             case "--seconds", "-seconds": if let v = nextVal, let n = Int(v) { seconds = max(1, n); i += 2 } else { i += 1 }
             case "--pasteboard-name", "-pasteboardname": if let v = nextVal { pasteboardNameArg = v; i += 2 } else { i += 1 }
+            case "--dump-hud-png": if let v = nextVal { dumpHudPngDir = v; i += 2 } else { i += 1 }
             case "--delay-ms": if let v = nextVal, let n = Int(v) { providerDelayMs = max(0, n); i += 2 } else { i += 1 }
             case "--text": if let v = nextVal { providerText = v; i += 2 } else { i += 1 }
             default: i += 1
@@ -292,7 +294,7 @@ struct MacShimMain {
         if mode == "self-check-promise-provider" {
             Foundation.exit(runSelfCheckPromiseProvider(pasteboardName: pasteboardNameArg ?? "", delayMs: providerDelayMs, text: providerText))
         }
-        if mode == "self-check" { Foundation.exit(runSelfCheck()) }
+        if mode == "self-check" { Foundation.exit(runSelfCheck(dumpHudPngDir: dumpHudPngDir)) }
 
         let spec: TargetKeySpec
         do { spec = try resolveTargetKey(hotkey) } catch {

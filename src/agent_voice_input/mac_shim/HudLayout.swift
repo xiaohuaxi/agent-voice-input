@@ -38,6 +38,17 @@ func normalizeHudPosition(_ position: String) -> String {
     return pos == "top" ? "top" : "bottom"
 }
 
+func normalizeHudToastPosition(_ position: String) -> String {
+    let pos = position.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if pos == "center" { return "center" }
+    if pos == "top" { return "top" }
+    return "bottom"
+}
+
+func isCenteredToastPosition(_ position: String) -> Bool {
+    normalizeHudToastPosition(position) == "center"
+}
+
 func computeHudPillY(visibleMinY: CGFloat, visibleMaxY: CGFloat, pillH: CGFloat, position: String) -> CGFloat {
     if normalizeHudPosition(position) == "top" {
         return round(visibleMaxY - pillH - 14.0)
@@ -45,12 +56,32 @@ func computeHudPillY(visibleMinY: CGFloat, visibleMaxY: CGFloat, pillH: CGFloat,
     return round(visibleMinY + 8.0)
 }
 
-func computeHudToastY(visibleMinY: CGFloat, visibleMaxY: CGFloat, mainH: CGFloat, toastH: CGFloat, position: String) -> CGFloat {
+func computeHudCenteredToastY(visibleMinY: CGFloat, visibleMaxY: CGFloat, toastH: CGFloat, scale: CGFloat = 2.0) -> CGFloat {
+    let visibleH = max(0.0, visibleMaxY - visibleMinY)
+    let rawY = visibleMaxY - visibleH * 0.45 - toastH / 2.0
+    let minY = visibleMinY + 8.0
+    let maxY = max(minY, visibleMaxY - toastH - 8.0)
+    let clamped = min(maxY, max(minY, rawY))
+    return snapToPixel(clamped, scale: scale)
+}
+
+func computeHudToastY(visibleMinY: CGFloat, visibleMaxY: CGFloat, mainH: CGFloat, toastH: CGFloat, position: String, scale: CGFloat = 2.0) -> CGFloat {
+    let norm = normalizeHudToastPosition(position)
+    if norm == "center" {
+        return computeHudCenteredToastY(visibleMinY: visibleMinY, visibleMaxY: visibleMaxY, toastH: toastH, scale: scale)
+    }
     let effMainH = max(36.0, mainH)
-    if normalizeHudPosition(position) == "top" {
+    if norm == "top" {
         return round(visibleMaxY - 14.0 - effMainH - 8.0 - toastH)
     }
     return round(visibleMinY + 8.0 + effMainH + 8.0)
+}
+
+func effectiveCenteredToastBorder(style: HudVisualStyle) -> (color: HudRgba, width: CGFloat) {
+    if style.iconKind == "warning" {
+        return (HudRgba(r: 251.0 / 255.0, g: 191.0 / 255.0, b: 36.0 / 255.0, a: 0.80), 1.5)
+    }
+    return (HudRgba(r: 248.0 / 255.0, g: 113.0 / 255.0, b: 113.0 / 255.0, a: 0.82), 1.5)
 }
 
 struct CgWindowCandidate {
@@ -395,7 +426,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 2600,
+            autoHideMs: 4000,
             iconKind: "warning"
         )
     case "queue_full":
@@ -408,7 +439,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 2600,
+            autoHideMs: 3600,
             iconKind: "warning"
         )
     case "initial_silence":
@@ -434,7 +465,20 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 2600,
+            autoHideMs: 4500,
+            iconKind: "warning"
+        )
+    case "max_duration":
+        return HudVisualStyle(
+            layer: layer,
+            defaultText: zh ? "! 已达最长时长，已自动停止录音" : "! Max duration reached — recording stopped",
+            bg: toastBg,
+            border: amberBorder,
+            borderWidth: 1.0,
+            icon: amberIcon,
+            mainText: toastMainText,
+            hintText: toastHintText,
+            autoHideMs: 5000,
             iconKind: "warning"
         )
     case "audio_recovered":
@@ -577,7 +621,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 2200,
+            autoHideMs: 4000,
             iconKind: "cross"
         )
     case "mic_permission":
@@ -590,7 +634,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 3200,
+            autoHideMs: 4500,
             iconKind: "cross"
         )
     case "mic_disconnected":
@@ -603,7 +647,61 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 2200,
+            autoHideMs: 4500,
+            iconKind: "cross"
+        )
+    case "missing_asr_key":
+        return HudVisualStyle(
+            layer: layer,
+            defaultText: zh ? "✕ 未配语音 Key，请配置 .env" : "✕ Missing ASR API key",
+            bg: toastBg,
+            border: coralBorder,
+            borderWidth: 1.0,
+            icon: coralIcon,
+            mainText: toastMainText,
+            hintText: toastHintText,
+            autoHideMs: 4500,
+            iconKind: "cross"
+        )
+    case "config_drift":
+        return HudVisualStyle(
+            layer: layer,
+            defaultText: zh ? "✕ 配置已更新，请运行 restart" : "✕ Config updated — run restart",
+            bg: toastBg,
+            border: coralBorder,
+            borderWidth: 1.0,
+            icon: coralIcon,
+            mainText: toastMainText,
+            hintText: toastHintText,
+            autoHideMs: 4500,
+            iconKind: "cross"
+        )
+    case "wayland_scope_unsupported":
+        return HudVisualStyle(
+            layer: layer,
+            defaultText: zh
+                ? "✕ Wayland 全局快捷键无法校验应用范围，请设 scope=\"all\" 或用 tmux 快捷键"
+                : "✕ Wayland hotkey cannot check app scope; set scope=\"all\" or use tmux hotkey",
+            bg: toastBg,
+            border: coralBorder,
+            borderWidth: 1.0,
+            icon: coralIcon,
+            mainText: toastMainText,
+            hintText: toastHintText,
+            autoHideMs: 4500,
+            iconKind: "cross"
+        )
+    case "capture_failed":
+        return HudVisualStyle(
+            layer: layer,
+            defaultText: zh ? "✕ 录音失败，请重试" : "✕ Recording failed, please retry",
+            bg: toastBg,
+            border: coralBorder,
+            borderWidth: 1.0,
+            icon: coralIcon,
+            mainText: toastMainText,
+            hintText: toastHintText,
+            autoHideMs: 4000,
             iconKind: "cross"
         )
     case "paste_failed":
@@ -797,17 +895,26 @@ func computeStatusHudLayout(
     textW: CGFloat,
     textH: CGFloat,
     visibleWidth: CGFloat,
-    scale: CGFloat
+    scale: CGFloat,
+    isCentered: Bool = false
 ) -> HudStatusLayoutGeometry {
+    let centered = isToast && isCentered
     let ceilTextW = hasBody ? ceil(textW) : 0.0
-    let iconBox: CGFloat = hasIcon ? (isToast ? StatusIconView.toastBoxSize : StatusIconView.mainBoxSize) : 0.0
-    let iconGap: CGFloat = (hasIcon && hasBody) ? (isToast ? 6.5 : 7.0) : 0.0
-    let padL: CGFloat = isToast ? 14.0 : 16.0
-    let padR: CGFloat = isToast ? 14.0 : 16.0
+    let iconBox: CGFloat = hasIcon
+        ? (centered ? StatusIconView.centeredToastBoxSize : (isToast ? StatusIconView.toastBoxSize : StatusIconView.mainBoxSize))
+        : 0.0
+    let iconGap: CGFloat = (hasIcon && hasBody) ? (centered ? 10.0 : (isToast ? 6.5 : 7.0)) : 0.0
+    let padL: CGFloat = centered ? 20.0 : (isToast ? 14.0 : 16.0)
+    let padR: CGFloat = centered ? 24.0 : (isToast ? 14.0 : 16.0)
     let contentW = iconBox + iconGap + ceilTextW
-    let pillH: CGFloat = isToast ? max(32.0, ceil(textH) + 10.0) : max(36.0, ceil(textH) + 12.0)
-    let maxW = max(64.0, min(680.0, visibleWidth - 24.0))
-    let rawW: CGFloat = max(64.0, snapToPixel(ceil(contentW) + padL + padR, scale: scale))
+    let pillH: CGFloat = centered
+        ? max(52.0, ceil(textH) + 24.0)
+        : (isToast ? max(32.0, ceil(textH) + 10.0) : max(36.0, ceil(textH) + 12.0))
+    let maxW: CGFloat = centered
+        ? max(64.0, min(600.0, visibleWidth - 48.0))
+        : max(64.0, min(680.0, visibleWidth - 24.0))
+    let minW: CGFloat = centered ? min(220.0, maxW) : 64.0
+    let rawW: CGFloat = max(minW, snapToPixel(ceil(contentW) + padL + padR, scale: scale))
     let truncated = rawW > maxW
     let pillW: CGFloat = min(maxW, rawW)
 

@@ -18,9 +18,23 @@ from agent_voice_input.app_scope import GHOSTTY_BUNDLE_ID
 from agent_voice_input.asr_providers import AsrResult
 from agent_voice_input.audio_proc import AudioGateResult
 from agent_voice_input.cancel import CancelToken, OperationCancelled, wait_event
-from agent_voice_input.config import Config
+from agent_voice_input.config import (
+    AsrConfig,
+    AudioConfig,
+    Config,
+    DEFAULT_LINUX_TAIL_DRAIN_SEC,
+    DEFAULT_MACOS_TAIL_DRAIN_SEC,
+    DEFAULT_WSL_TAIL_DRAIN_SEC,
+    HotkeyConfig,
+    RefinerConfig,
+)
 from agent_voice_input.daemon import VoiceInputDaemon
-from agent_voice_input.hud import STARTING_MIC_HUD_COPY, format_starting_mic_hud_text
+from agent_voice_input.hud import (
+    CENTER_HUD_STATES,
+    STARTING_MIC_HUD_COPY,
+    default_hud_duration_ms,
+    format_starting_mic_hud_text,
+)
 from agent_voice_input.platform_common import (
     ForegroundWindow,
     JsonlShimMixin,
@@ -2217,6 +2231,370 @@ class TestCaptureLaneB1(unittest.TestCase):
                 self.assertEqual(sampled5.pid, 901)
             finally:
                 d5.close()
+
+    def test_scenario4_max_duration_center_alert_immediate_protection_and_negatives(self) -> None:
+        """Scenario 4: Explicit stop_reason='max_duration' dismisses active initial_silence,
+        emits 5000ms centered max_duration immediately in stopping phase (before stop_recording
+        finishes), protects against fast background done/copied/empty within 5s, expires after
+        5s on fake clock, clears immediately on new recording start, and never false-triggers on
+        shim_disconnected PTT or stale expected_seq_id.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            now_box = [100.0]
+
+            for completion_variant in ("done", "copied", "empty"):
+                with self.subTest(completion_variant=completion_variant):
+                    now_box[0] = 100.0
+                    rt = base / f"rt-{completion_variant}"
+                    rt.mkdir(mode=0o700, exist_ok=True)
+                    stop_entered = threading.Event()
+                    stop_release = threading.Event()
+                    done_ev = threading.Event()
+
+                    class _MaxDurPlatform(_FakeB1Platform):
+                        def __init__(self) -> None:
+                            super().__init__()
+                            if completion_variant == "empty":
+                                self.wav_bytes = b""
+                            self.silence_cb: Any = None
+
+                        def set_silence_alert_callback(self, cb: Any) -> None:
+                            self.silence_cb = cb
+
+                        def deliver_text(
+                            self,
+                            text: str,
+                            *,
+                            origin_window: ForegroundWindow | None = None,
+                            **_kw: Any,
+                        ) -> PasteOutcome:
+                            with self._delivery_cond:
+                                self.deliveries.append((text, origin_window))
+                                self._delivery_cond.notify_all()
+                            if completion_variant == "copied":
+                                return PasteOutcome(pasted=False, clipboard=True, reason="focus_changed")
+                            return PasteOutcome(pasted=True, clipboard=True, reason="ok")
+
+                    plat = _MaxDurPlatform()
+
+                    def _blocking_stop() -> None:
+                        stop_entered.set()
+                        if not stop_release.wait(timeout=5.0):
+                            raise RuntimeError("timed out waiting for stop_release")
+
+                    plat._stop_hook = _blocking_stop
+                    cfg = Config(
+                        asr=AsrConfig(provider="dashscope"),
+                        refiner=RefinerConfig(provider="off", include_git_status=False),
+                        audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                        hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                    )
+                    env = {"HOME": str(base), "DASHSCOPE_API_KEY": "sk-test-key"}
+                    d = VoiceInputDaemon(
+                        cfg,
+                        env=env,
+                        runtime_dir=rt,
+                        platform=plat,
+                        asr_provider=_StaticASR(),
+                        refiner=_PassRefiner(),
+                        tracker=SessionTracker(home_dir=base, runtime_dir=rt, proc_root=None, env=env),
+                        clock_fn=lambda: now_box[0],
+                        paste_settle_sec=0.0,
+                    )
+                    orig_pub = d._publish_utterance_outcome
+
+                    def _spy_pub(task: Any, st: Any, outcome: Any) -> None:
+                        try:
+                            return orig_pub(task, st, outcome)
+                        finally:
+                            if task.seq_id == 1:
+                                done_ev.set()
+
+                    d._publish_utterance_outcome = _spy_pub  # type: ignore[method-assign]
+                    try:
+                        self.assertIn("max_duration", CENTER_HUD_STATES)
+                        self.assertEqual(default_hud_duration_ms("max_duration"), 5000)
+
+                        r_start = d.handle_trigger("toggle")
+                        self.assertTrue(r_start["ok"], r_start)
+                        seq1 = int(r_start["seq_id"])
+
+                        # Activate persistent initial_silence first
+                        plat.hud_calls.clear()
+                        plat.silence_cb(seq1, "all_zero")
+                        self.assertEqual([c[0] for c in plat.hud_calls], ["initial_silence"])
+
+                        # Trigger max_duration timeout in worker thread (blocks inside stop_recording)
+                        plat.hud_calls.clear()
+                        t_max = threading.Thread(target=d._on_max_duration_timeout, args=(seq1,))
+                        t_max.start()
+                        self.assertTrue(stop_entered.wait(timeout=5.0), "stop_recording did not start")
+
+                        # BEFORE stop_recording returns: initial_silence was dismissed and max_duration
+                        # was ALREADY emitted immediately on entering stopping!
+                        states_during_stop = [c[0] for c in plat.hud_calls]
+                        self.assertIn("hide_toast", states_during_stop)
+                        self.assertIn("max_duration", states_during_stop)
+                        self.assertLess(
+                            states_during_stop.index("hide_toast"),
+                            states_during_stop.index("max_duration"),
+                        )
+
+                        # Release stop_recording -> background finishes at t+1.5s (inside 5s window)
+                        now_box[0] = 101.5
+                        plat.hud_calls.clear()
+                        stop_release.set()
+                        t_max.join(timeout=5.0)
+                        self.assertFalse(t_max.is_alive())
+                        self.assertTrue(done_ev.wait(timeout=5.0), "utterance did not finish publishing")
+                        with d._hud_lock:
+                            pass
+
+                        post_calls = list(plat.hud_calls)
+                        post_states = [c[0] for c in post_calls]
+                        if completion_variant == "done":
+                            # Main-slot done preserves clear_toast=False under active max_duration
+                            done_calls = [kw for st_n, kw in post_calls if st_n == "done"]
+                            self.assertTrue(done_calls, f"expected main done HUD, got {post_calls}")
+                            for kw in done_calls:
+                                self.assertIs(kw.get("clear_toast"), False)
+                        elif completion_variant == "copied":
+                            # Main-slot copied keeps clear_toast=False (never clobbers centered max_duration),
+                            # and toast-layer copied is suppressed during the 5s protection window
+                            copied_calls = [kw for st_n, kw in post_calls if st_n == "copied"]
+                            self.assertTrue(copied_calls, f"expected main copied HUD, got {post_calls}")
+                            for kw in copied_calls:
+                                self.assertIs(kw.get("clear_toast"), False)
+                            plat.hud_calls.clear()
+                            d._hud("copied", text="bg copied", layer="toast", clear_main=False)
+                            self.assertEqual(plat.hud_calls, [])
+                        elif completion_variant == "empty":
+                            self.assertNotIn("empty", post_states)
+                            # Suppressed clear_main=True toast degrades to hide(clear_toast=False)
+                            hide_calls = [kw for st_n, kw in post_calls if st_n == "hide"]
+                            self.assertTrue(hide_calls, f"expected degraded hide, got {post_calls}")
+                            for kw in hide_calls:
+                                self.assertIs(kw.get("clear_toast"), False)
+
+                        # Advance fake clock past 5.0s window -> protection expires and normal toasts pass
+                        now_box[0] = 105.1
+                        plat.hud_calls.clear()
+                        d._hud("empty", clear_main=False)
+                        self.assertEqual([c[0] for c in plat.hud_calls], ["empty"])
+                    finally:
+                        stop_release.set()
+                        d.close()
+
+            # Subcase B: Actively starting a new recording before 5s expires clears max_duration
+            #            immediately; shim_disconnected PTT & stale expected_seq_id NEVER emit max_duration.
+            now_box[0] = 200.0
+            rt_b = base / "rt-neg"
+            rt_b.mkdir(mode=0o700, exist_ok=True)
+            plat_b = _FakeB1Platform()
+            cfg_b = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            env_b = {"HOME": str(base), "DASHSCOPE_API_KEY": "sk-test-key"}
+            d_b = VoiceInputDaemon(
+                cfg_b,
+                env=env_b,
+                runtime_dir=rt_b,
+                platform=plat_b,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                tracker=SessionTracker(home_dir=base, runtime_dir=rt_b, proc_root=None, env=env_b),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            try:
+                # 1) Trigger max_duration at t=200.0 -> protected until 205.0
+                seq_m = int(d_b.handle_trigger("toggle")["seq_id"])
+                plat_b.hud_calls.clear()
+                d_b._on_max_duration_timeout(seq_m)
+                self.assertIn("max_duration", [c[0] for c in plat_b.hud_calls])
+                self.assertGreater(d_b._active_center_toast_until, now_box[0])
+
+                # Advance to t=202.0 (past 1.5s auto-stop absorption, still inside 5s center protection)
+                # New recording clears timed center protection immediately!
+                now_box[0] = 202.0
+                plat_b.hud_calls.clear()
+                r_new = d_b.handle_trigger("toggle")
+                self.assertTrue(r_new["ok"], r_new)
+                seq_new = int(r_new["seq_id"])
+                self.assertEqual(d_b._active_center_toast_until, 0.0)
+                rec_calls = [kw for st_n, kw in plat_b.hud_calls if st_n == "recording"]
+                self.assertTrue(rec_calls)
+                self.assertIsNot(rec_calls[0].get("clear_toast"), False)
+
+                # 2) Stale max_duration timeout (wrong seq_id) does NOT stop live recording or emit max_duration
+                plat_b.hud_calls.clear()
+                d_b._on_max_duration_timeout(seq_new + 99)
+                self.assertNotIn("max_duration", [c[0] for c in plat_b.hud_calls])
+                self.assertTrue(plat_b.is_recording)
+                d_b.handle_cancel(silent_hud=True)
+
+                # 3) shim_disconnected PTT auto-stop (uses expected_seq_id without stop_reason="max_duration")
+                #    MUST NOT emit max_duration!
+                now_box[0] = 210.0
+                r_ptt = d_b.handle_trigger("ptt_start", from_hotkey=True, shim_instance_id=55)
+                self.assertTrue(r_ptt["ok"], r_ptt)
+                plat_b.hud_calls.clear()
+                d_b._handle_shim_disconnected({"_shim_instance_id": 55}, wait=True)
+                self.assertNotIn("max_duration", [c[0] for c in plat_b.hud_calls])
+                self.assertFalse(plat_b.is_recording)
+            finally:
+                d_b.close()
+
+    def test_scenario12_debounce_180ms_boundaries_and_tail_drain_arrival_ts_interleaving(self) -> None:
+        """Scenario 12: Zero-baseline controllable clock_fn + blocked stop_recording() verifies
+        default debounce_ms=180 (179/180/181ms arrival boundaries), explicit tail_drain_sec=0.18
+        and platform defaults (0.20s macOS/Linux, 0.65s WSL), and arrival_ts arbitration for
+        triggers queued during active stop drain without wedging capture state.
+        """
+        # 1. Verify platform default tail_drain_sec and explicit 0.18s override
+        default_audio = AudioConfig()
+        self.assertEqual(default_audio.effective_tail_drain_sec(platform="darwin"), DEFAULT_MACOS_TAIL_DRAIN_SEC)
+        self.assertEqual(default_audio.effective_tail_drain_sec(platform="linux"), DEFAULT_LINUX_TAIL_DRAIN_SEC)
+        self.assertEqual(default_audio.effective_tail_drain_sec(platform="wsl"), DEFAULT_WSL_TAIL_DRAIN_SEC)
+        self.assertAlmostEqual(DEFAULT_MACOS_TAIL_DRAIN_SEC, 0.20)
+        self.assertAlmostEqual(DEFAULT_LINUX_TAIL_DRAIN_SEC, 0.20)
+        self.assertAlmostEqual(DEFAULT_WSL_TAIL_DRAIN_SEC, 0.65)
+
+        explicit_audio = AudioConfig(tail_drain_sec=0.18)
+        self.assertAlmostEqual(explicit_audio.effective_tail_drain_sec(platform="darwin"), 0.18)
+        self.assertAlmostEqual(explicit_audio.effective_tail_drain_sec(platform="wsl"), 0.18)
+        self.assertEqual(HotkeyConfig().debounce_ms, 180)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            now_box = [0.0]
+            plat = _FakeB1Platform()
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.18),
+                hotkey=HotkeyConfig(debounce_ms=180, scope="all"),
+            )
+            env = {"HOME": str(base), "DASHSCOPE_API_KEY": "sk-test-key"}
+            rt = base / "rt"
+            rt.mkdir(mode=0o700)
+            d = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                tracker=SessionTracker(home_dir=base, runtime_dir=rt, proc_root=None, env=env),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            try:
+                # 2. Exact 179ms / 180ms / 181ms debounce boundaries on zero-baseline clock
+                now_box[0] = 0.000
+                r_s1 = d.handle_trigger("toggle")
+                self.assertTrue(r_s1["ok"], r_s1)
+                self.assertEqual(r_s1["state"], "recording")
+
+                now_box[0] = 0.179
+                r_deb = d.handle_trigger("toggle")
+                self.assertFalse(r_deb["ok"])
+                self.assertEqual(r_deb.get("ignored"), "debounced")
+                self.assertTrue(plat.is_recording)
+
+                now_box[0] = 0.180
+                r_e1 = d.handle_trigger("toggle")
+                self.assertTrue(r_e1["ok"], r_e1)
+                self.assertFalse(plat.is_recording)
+
+                now_box[0] = 2.000
+                r_s2 = d.handle_trigger("toggle")
+                self.assertTrue(r_s2["ok"], r_s2)
+                now_box[0] = 2.181
+                r_e2 = d.handle_trigger("toggle")
+                self.assertTrue(r_e2["ok"], r_e2)
+                self.assertFalse(plat.is_recording)
+
+                # 3. Blocked stop_recording() interleaving: queued trigger is judged by enqueue
+                #    arrival_ts (179ms -> debounced even when executed at +200ms; 181ms -> accepted
+                #    and cleanly starts next recording without wedging state).
+                for delta_ms, expect_ok in ((179, False), (181, True)):
+                    with self.subTest(queued_arrival_delta_ms=delta_ms):
+                        base_t = 50.000 if delta_ms == 179 else 80.000
+                        now_box[0] = base_t
+                        plat._stop_hook = None
+                        r_start = d.handle_trigger("toggle")
+                        self.assertTrue(r_start["ok"], r_start)
+
+                        stop_entered = threading.Event()
+                        stop_release = threading.Event()
+
+                        def _block_stop() -> None:
+                            stop_entered.set()
+                            if not stop_release.wait(timeout=5.0):
+                                raise RuntimeError("timed out waiting for stop_release")
+
+                        plat._stop_hook = _block_stop
+                        stop_result: dict[str, Any] = {}
+                        queued_result: dict[str, Any] = {}
+                        queued_enqueued = threading.Event()
+
+                        # Enqueue stop at base_t + 0.500
+                        now_box[0] = base_t + 0.500
+                        t_stop = threading.Thread(
+                            target=lambda: stop_result.update(d.handle_trigger("toggle"))
+                        )
+                        t_stop.start()
+                        self.assertTrue(stop_entered.wait(timeout=5.0))
+
+                        # While stop_recording() is blocked (simulating 0.18s tail drain), enqueue
+                        # next toggle at base_t + 0.500 + delta_ms/1000
+                        now_box[0] = base_t + 0.500 + (delta_ms / 1000.0)
+
+                        class _NotifyDeque(type(d._capture_q)):  # type: ignore[misc]
+                            def append(self, x: Any) -> None:
+                                super().append(x)
+                                queued_enqueued.set()
+
+                        orig_q = d._capture_q
+                        with d._capture_cv:
+                            d._capture_q = _NotifyDeque(orig_q)
+
+                        t_queued = threading.Thread(
+                            target=lambda: queued_result.update(d.handle_trigger("toggle"))
+                        )
+                        t_queued.start()
+                        self.assertTrue(queued_enqueued.wait(timeout=5.0))
+                        with d._capture_cv:
+                            d._capture_q = type(orig_q)(d._capture_q)
+
+                        # Advance clock past drain & debounce (base_t + 0.700 = +200ms) BEFORE releasing stop!
+                        now_box[0] = base_t + 0.700
+                        stop_release.set()
+                        t_stop.join(timeout=5.0)
+                        t_queued.join(timeout=5.0)
+                        self.assertFalse(t_stop.is_alive())
+                        self.assertFalse(t_queued.is_alive())
+                        self.assertTrue(stop_result.get("ok"), stop_result)
+
+                        if expect_ok:
+                            self.assertTrue(queued_result.get("ok"), queued_result)
+                            self.assertEqual(queued_result.get("state"), "recording")
+                            self.assertTrue(plat.is_recording)
+                            plat._stop_hook = None
+                            d.handle_cancel(silent_hud=True)
+                            self.assertFalse(plat.is_recording)
+                        else:
+                            self.assertFalse(queued_result.get("ok"), queued_result)
+                            self.assertEqual(queued_result.get("ignored"), "debounced")
+                            self.assertFalse(plat.is_recording)
+            finally:
+                plat._stop_hook = None
+                d.close()
 
 
 if __name__ == "__main__":

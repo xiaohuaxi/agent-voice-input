@@ -1602,7 +1602,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 self.assertIsNone(daemon._max_dur_timer)
                 self.assertTrue(daemon.last_result.get("ok"))
                 self.assertEqual(plat.deliveries[-1][0], "十分钟自动结束并正常转写")
-                self.assertEqual(plat.huds, ["recording", "recognizing", "done"])
+                self.assertEqual(plat.huds, ["recording", "recognizing", "max_duration", "done"])
 
                 # 2. Stale expected_seq_id when idle (same seq_id!) MUST NOT toggle a new recording
                 stale_idle = daemon.handle_trigger("toggle", expected_seq_id=seq_auto)
@@ -1665,7 +1665,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertEqual(daemon.state, "idle")
                 self.assertEqual(daemon.last_result.get("skipped_reason"), "silence")
-                self.assertEqual(plat.huds[-1], "empty")
+                self.assertIn("max_duration", plat.huds)
+                self.assertEqual(plat.huds[-1], "hide")
                 self.assertIsNone(daemon._max_dur_timer)
             finally:
                 daemon.close()
@@ -3307,7 +3308,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 self.assertEqual(daemon.state, "idle")
                 self.assertEqual(daemon.last_result.get("skipped_reason"), "no_mic")
                 self.assertIn("Audio device not found", daemon.last_result.get("error", ""))
-                self.assertEqual(hud_events[-1], ("no_mic", 2200))
+                self.assertEqual(hud_events[-1], ("no_mic", 0))
                 self.assertEqual(beeps, ["error"])  # never played 'start'!
             finally:
                 daemon.close()
@@ -3363,23 +3364,23 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 short_drop_gate.write_text("go", encoding="utf-8")
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and (
-                    daemon_short.state != "idle" or ("mic_disconnected", 2200) not in hud_short or not beep_short
+                    daemon_short.state != "idle" or ("mic_disconnected", 0) not in hud_short or not beep_short
                 ):
                     time.sleep(0.02)
                 self.assertEqual(daemon_short.state, "idle")
                 self.assertIsNone(daemon_short._max_dur_timer)
                 self.assertEqual(daemon_short.last_result.get("skipped_reason"), "mic_disconnected")
-                self.assertEqual(hud_short[-1], ("mic_disconnected", 2200))
+                self.assertEqual(hud_short[-1], ("mic_disconnected", 0))
                 self.assertEqual(beep_short.count("error"), 1)
                 # Racing max-duration watchdog callback for the disconnected seq_id must exit cleanly without
                 # emitting stale HUD updates OR consuming _recorder_lost_stop_absorbed!
                 daemon_short._on_max_duration_timeout(int(r_short_start["seq_id"]))
-                self.assertEqual(hud_short[-1], ("mic_disconnected", 2200))
+                self.assertEqual(hud_short[-1], ("mic_disconnected", 0))
                 # User's instinctive 'stop' tap right after disconnect is absorbed once without wiping mic_disconnected HUD
                 daemon_short._last_trigger_ts = -1e9
                 r_abs = daemon_short.handle_trigger("toggle", ForegroundWindow(0, "Ghostty", "agy", "com.mitchellh.ghostty"))
                 self.assertEqual(r_abs.get("ignored"), "already_stopped")
-                self.assertEqual(hud_short[-1], ("mic_disconnected", 2200))
+                self.assertEqual(hud_short[-1], ("mic_disconnected", 0))
             finally:
                 daemon_short.close()
 
@@ -3689,7 +3690,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                         "mic_permission",
                         0,
                     ),
-                    (NoMicrophoneError("mic unplugged on stop"), "no_mic", "no_mic", 2200),
+                    (NoMicrophoneError("mic unplugged on stop"), "no_mic", "no_mic", 0),
                 ):
                     daemon._last_trigger_ts = -1e9
                     self.assertTrue(daemon.handle_trigger("toggle")["ok"])
@@ -8048,7 +8049,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 self.assertEqual([c.get("state") for c in hud_a], ["mic_no_stream"])
                 self.assertEqual(hud_a[0].get("layer"), "toast")
                 self.assertIs(hud_a[0].get("clear_main"), True)
-                self.assertEqual(hud_a[0].get("duration_ms"), 2600)
+                self.assertEqual(hud_a[0].get("duration_ms"), 4500)
                 self.assertEqual(hud_a[0].get("text"), "! 麦克风无音频流，请检查耳机/设备")
                 self.assertEqual(beep_a, ["error"])
                 self.assertEqual(st_a.get("rec_cmds"), ["rec_start"])
@@ -9894,6 +9895,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td)
+            now_box = [100.0]
             plat = _ErrStopPlat()
             daemon = VoiceInputDaemon(
                 Config(refiner=RefinerConfig(provider="codex")),
@@ -9903,6 +9905,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 asr_provider=_NoopAsr(),
                 refiner=_NoopRefiner(),
                 tracker=_isolated_tracker(rt),
+                clock_fn=lambda: now_box[0],
                 paste_settle_sec=0.0,
             )
             try:
@@ -9961,6 +9964,8 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 )
 
                 # 2. Cancelling extra_vis while vis_task & silent_task remain must keep vis_task main pill
+                # Advance past Step 1's 4.5s centered mic_unavailable protection window before testing cancel toast.
+                now_box[0] = 110.0
                 plat.hud_log.clear()
                 r_can = daemon.handle_cancel(seq_id=103)
                 self.assertTrue(r_can["ok"])

@@ -1635,6 +1635,77 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
         self.assertIn("hotkey_fsm_checks", self.win_ps1)
         self.assertIn("hotkey_fsm_checks", self.mac_swift)
 
+    def test_center_hud_states_contract_and_win_shim_ascii_passthrough(self) -> None:
+        expected_center = {
+            "no_mic",
+            "mic_permission",
+            "mic_unavailable",
+            "mic_no_stream",
+            "queue_full",
+            "missing_asr_key",
+            "config_drift",
+            "wayland_scope_unsupported",
+            "capture_failed",
+            "mic_disconnected",
+            "initial_silence",
+            "max_duration",
+        }
+        self.assertEqual(set(hud_mod.CENTER_HUD_STATES), expected_center)
+        self.assertEqual(len(hud_mod.CENTER_HUD_STATES), 12)
+        for st in expected_center:
+            self.assertTrue(hud_mod.is_center_hud_state(st), st)
+            self.assertEqual(hud_mod.hud_layer_for_state(st), "toast", st)
+        for non_center in (
+            "recording",
+            "recognizing",
+            "processing",
+            "refining",
+            "done",
+            "copied",
+            "cancelled",
+            "empty",
+            "audio_recovered",
+            "refiner_fallback",
+            "error",
+            "error_retry",
+            "asr_empty",
+            "asr_empty_retry",
+            "paste_failed",
+            "paste_failed_retry",
+            "partial_asr",
+        ):
+            self.assertFalse(hud_mod.is_center_hud_state(non_center), non_center)
+
+        # macOS Swift centered toast anchor isolation & position normalization contracts
+        self.assertIn("func normalizeHudToastPosition(", self.mac_swift)
+        self.assertIn("func isCenteredToastPosition(", self.mac_swift)
+        self.assertIn("toastUsesOwnAnchor", self.mac_swift)
+        self.assertIn("toastAnchoredVisibleFrame", self.mac_swift)
+        self.assertIn("if isCenteredToastPosition(lastToastPosition)", self.mac_swift)
+
+        # Windows C# centered toast anchor isolation & font rebuild contracts
+        self.assertIn("IsCenteredToast", self.win_ps1)
+        self.assertIn("if (IsCenteredToast) return;", self.win_ps1)
+        self.assertIn("&& !_toastHud.IsCenteredToast", self.win_ps1)
+        self.assertIn("EnsureFontsFor(", self.win_ps1)
+
+        # win_shim.ps1 passes cmdObj.position straight through to UpdateHud without whitelist override,
+        # and win_shim.ps1 + all win_shim/*.cs are strictly 7-bit ASCII without UTF-8 BOM.
+        pkg_dir = Path(__file__).resolve().parents[1] / "src" / "agent_voice_input"
+        ps1_path = pkg_dir / "win_shim.ps1"
+        ps1_raw = ps1_path.read_bytes()
+        self.assertFalse(ps1_raw.startswith(b"\xef\xbb\xbf"), "win_shim.ps1 must not have UTF-8 BOM")
+        ps1_text = ps1_raw.decode("ascii")
+        self.assertIn("[VoiceWinShim]::UpdateHud(", ps1_text)
+        self.assertIn("[string]$cmdObj.position", ps1_text)
+        cs_files = sorted((pkg_dir / "win_shim").glob("*.cs"))
+        self.assertGreater(len(cs_files), 0)
+        for path in (ps1_path, *cs_files):
+            raw = path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{path.name} must not have UTF-8 BOM")
+            bad = [(i, b) for i, b in enumerate(raw) if b >= 0x80]
+            self.assertEqual(bad, [], f"{path.name} contains non-ASCII bytes: {bad[:5]}")
+
 
 class TestProviderCompletenessContracts(unittest.TestCase):
     def test_asr_providers_complete_across_models_credentials_and_factory(self) -> None:
