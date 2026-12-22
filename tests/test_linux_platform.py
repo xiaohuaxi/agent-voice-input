@@ -1055,6 +1055,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
             def _read_user_copy(*args, **kwargs):
                 del args, kwargs
+                if not plat._clip_restore_inflight:
+                    return b"speech"
                 read_called_evt.set()
                 return b"user newly copied text"
 
@@ -1091,14 +1093,18 @@ class TestLinuxDelivery(unittest.TestCase):
                 mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=fake_write),
                 mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run_xdotool),
-                mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes") as mock_r,
+                mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    return_value=b"speech",
+                ) as mock_r,
             ):
                 out_nobk = plat.deliver_text("speech", seq_id=4, origin_window=gui_win)
                 self.assertTrue(out_nobk.pasted)
                 self.assertTrue(out_nobk.used_clipboard_paste)
                 self.assertEqual(plat.async_clipboard_restore_sec, 0.0)
                 self.assertEqual(plat._last_clipboard_paste_mono, 0.0)
-                mock_r.assert_not_called()
+                self.assertIsNone(plat._clip_restore_timer)
+                mock_r.assert_called_once()
                 self.assertEqual(writes, [(b"speech", "UTF8_STRING")])
 
             # E) Modifier held past budget -> hotkey_held clipboard fallback.
@@ -1298,8 +1304,13 @@ class TestLinuxDelivery(unittest.TestCase):
         writes1: list[tuple[bytes, str]] = []
         read_evt1 = threading.Event()
 
+        read_calls1 = [0]
+
         def _read_none(*args, **kwargs):
             del args, kwargs
+            read_calls1[0] += 1
+            if read_calls1[0] == 1:
+                return b"speech1"
             read_evt1.set()
             return None
 
@@ -1510,6 +1521,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
         def _read5(*args, **kwargs):
             del args, kwargs
+            if not plat5._clip_restore_inflight:
+                return b"speech-inflight"
             order_log.append("restore_read_start")
             return b"speech-inflight"
 
@@ -1649,6 +1662,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
         def _boom(*args, **kwargs):
             del args, kwargs
+            if not plat7._clip_restore_inflight:
+                return b"speech-7"
             boom_evt.set()
             raise RuntimeError("simulated xclip crash")
 
@@ -1682,6 +1697,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
         def _slow_read_a(*args, **kwargs):
             del args, kwargs
+            if not plat_a._clip_restore_inflight:
+                return b"u1-a"
             in_read_a.set()
             release_a.wait(timeout=2.0)
             return b"u1-a"
@@ -1726,6 +1743,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
         def _slow_read_b(*args, **kwargs):
             del args, kwargs
+            if not plat_b._clip_restore_inflight:
+                return b"u1-b"
             in_read_b.set()
             release_b.wait(timeout=2.0)
             return b"u1-b"
@@ -1780,6 +1799,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
         def _slow_read(*args, **kwargs):
             del args, kwargs
+            if not plat._clip_restore_inflight:
+                return b"speech-before-close"
             in_read.set()
             release_read.wait(timeout=2.0)
             return b"speech-before-close"
@@ -1832,6 +1853,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
         def _slow_read(*args, **kwargs):
             del args, kwargs
+            if not plat._clip_restore_inflight:
+                return b"speech-in-read"
             in_read.set()
             release_read.wait(timeout=2.0)
             return b"speech-in-read"
@@ -1906,6 +1929,8 @@ class TestLinuxDelivery(unittest.TestCase):
 
         def _flush_read(*args, **kwargs):
             del args, kwargs
+            if not plat._clip_restore_inflight:
+                return b"speech-flush"
             order_log.append("flush_read_start")
             self.assertFalse(plat._clip_restore_pending)
             self.assertTrue(plat._clip_restore_inflight)
@@ -2078,7 +2103,10 @@ class TestLinuxDelivery(unittest.TestCase):
             mock.patch.object(plat, "_backup_x11_clipboard", side_effect=_backup),
             mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_write),
             mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
-            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", return_value=None),
+            mock.patch(
+                "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                side_effect=[b"u1", None, b"u2"],
+            ),
         ):
             try:
                 self.assertTrue(plat.deliver_text("u1", seq_id=1, origin_window=gui_win).pasted)
@@ -2320,7 +2348,7 @@ class TestLinuxDelivery(unittest.TestCase):
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_record_write),
                 mock.patch(
                     "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
-                    return_value=b"user copied after switch",
+                    side_effect=[b"second", b"user copied after switch"],
                 ),
                 mock.patch.object(plat, "beep") as m_beep,
                 mock.patch(
@@ -2368,7 +2396,7 @@ class TestLinuxDelivery(unittest.TestCase):
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_record_write),
                 mock.patch(
                     "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
-                    return_value=None,
+                    side_effect=[b"second", None],
                 ),
                 mock.patch.object(plat, "beep") as m_beep,
                 mock.patch(
@@ -2414,7 +2442,7 @@ class TestLinuxDelivery(unittest.TestCase):
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_record_write),
                 mock.patch(
                     "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
-                    return_value=b"user copied after switch",
+                    side_effect=[b"speech", b"user copied after switch"],
                 ),
                 mock.patch.object(plat, "beep") as m_beep,
                 mock.patch(
@@ -2445,7 +2473,7 @@ class TestLinuxDelivery(unittest.TestCase):
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
                 mock.patch(
                     "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
-                    return_value=None,
+                    side_effect=[b"speech", None],
                 ),
                 mock.patch.object(plat, "beep") as m_beep_fallback,
                 mock.patch(
@@ -2466,6 +2494,381 @@ class TestLinuxDelivery(unittest.TestCase):
             m_beep_fallback.assert_called_once_with("focus")
         finally:
             plat.close()
+
+    def test_x11_pre_paste_clipboard_changed_stops_xdotool_preserves_copy_and_skips_restore(self) -> None:
+        """Same-window X11 paste must verify clipboard ownership before xdotool key and never paste user's new copy."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        term_win = ForegroundWindow(hwnd=0x111, process="konsole", bundle_id="org.kde.konsole", title="repo")
+        writes: list[bytes] = []
+        clip_state = [b"old clipboard"]
+
+        def _record_write(
+            data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4
+        ) -> bool:
+            del target, deadline, cap_sec
+            writes.append(data)
+            # Simulate user copying fresh text immediately after speech write, before pre-paste readback.
+            clip_state[0] = b"user fresh copy"
+            return True
+
+        try:
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x111),
+                mock.patch.object(plat, "_query_x11_window_title", return_value="repo"),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old clipboard")),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_record_write),
+                mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    side_effect=lambda *a, **kw: clip_state[0],
+                ) as m_read,
+                mock.patch.object(plat, "beep") as m_beep,
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=AssertionError("xdotool must NOT run after concurrent clipboard overwrite"),
+                ),
+            ):
+                out = plat.deliver_text("dictated speech", seq_id=207, origin_window=term_win)
+
+            self.assertFalse(out.pasted)
+            self.assertFalse(out.clipboard)
+            self.assertFalse(out.used_clipboard_paste)
+            self.assertEqual(out.reason, "clipboard_changed")
+            self.assertEqual(out.fg_process, "konsole")
+            self.assertEqual(writes, [b"dictated speech"])
+            self.assertEqual(clip_state[0], b"user fresh copy")
+            self.assertIsNone(plat._clip_restore_timer)
+            self.assertEqual(m_read.call_count, 1)
+            m_beep.assert_not_called()
+
+            # R1 fail-closed: if pre-paste readback returns None (e.g. user copied image/non-UTF8 causing
+            # `xclip -o -t UTF8_STRING` failure, or timeout), abort paste without overwriting clipboard or restoring.
+            writes_none: list[bytes] = []
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x111),
+                mock.patch.object(plat, "_query_x11_window_title", return_value="repo"),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old clipboard")),
+                mock.patch.object(
+                    plat,
+                    "_write_x11_clipboard_bytes",
+                    side_effect=lambda data, **kw: (writes_none.append(data), True)[1],
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    return_value=None,
+                ),
+                mock.patch.object(plat, "beep") as m_beep_none,
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=AssertionError("xdotool must NOT run when pre-paste readback returns None"),
+                ),
+            ):
+                out_none = plat.deliver_text("dictated speech", seq_id=208, origin_window=term_win)
+
+            self.assertFalse(out_none.pasted)
+            self.assertFalse(out_none.clipboard)
+            self.assertFalse(out_none.used_clipboard_paste)
+            self.assertEqual(out_none.reason, "clipboard_changed")
+            self.assertEqual(writes_none, [b"dictated speech"])
+            self.assertIsNone(plat._clip_restore_timer)
+            m_beep_none.assert_not_called()
+        finally:
+            plat.close()
+
+    def test_x11_pre_paste_oversized_streaming_clipboard_aborts_paste(self) -> None:
+        """M1 regression: real streaming xclip readback >4096B returns _X11_CLIPBOARD_TOO_LARGE and aborts paste."""
+        with tempfile.TemporaryDirectory(prefix="avi-x11-m1-") as td:
+            payload_file = Path(td) / "clip.bin"
+            fake_xclip = Path(td) / "xclip"
+            fake_xclip.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "data = open(os.environ['AVI_FAKE_CLIP_FILE'], 'rb').read()\n"
+                "try:\n"
+                "    sys.stdout.buffer.write(data)\n"
+                "    sys.stdout.buffer.flush()\n"
+                "except BrokenPipeError:\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            fake_xclip.chmod(0o755)
+            env = {**_X11_ENV, "AVI_FAKE_CLIP_FILE": str(payload_file)}
+            plat = platform_linux.LinuxPlatform(Config(), env=env)
+            term_win = ForegroundWindow(hwnd=0x111, process="konsole", bundle_id="org.kde.konsole", title="repo")
+
+            try:
+                # Direct streaming helper check: default returns None, sentinel returns _X11_CLIPBOARD_TOO_LARGE.
+                payload_file.write_bytes(b"X" * 4097)
+                self.assertIsNone(
+                    platform_linux._read_x11_clipboard_bytes(
+                        str(fake_xclip), "UTF8_STRING", env=env, timeout_sec=1.0, max_bytes=4096
+                    )
+                )
+                self.assertIs(
+                    platform_linux._read_x11_clipboard_bytes(
+                        str(fake_xclip),
+                        "UTF8_STRING",
+                        env=env,
+                        timeout_sec=1.0,
+                        max_bytes=4096,
+                        oversized_sentinel=platform_linux._X11_CLIPBOARD_TOO_LARGE,
+                    ),
+                    platform_linux._X11_CLIPBOARD_TOO_LARGE,
+                )
+
+                # End-to-end deliver_text with REAL _read_x11_clipboard_bytes for 0B, 4096B, 4097B, 8000B user copies.
+                for new_clip in (b"", b"Z" * 4096, b"Z" * 4097, b"Z" * 8000):
+                    payload_file.write_bytes(new_clip)
+                    with (
+                        mock.patch.object(
+                            plat, "_which", side_effect=lambda n: str(fake_xclip) if n == "xclip" else f"/usr/bin/{n}"
+                        ),
+                        mock.patch.object(plat, "_query_x11_active_xid", return_value=0x111),
+                        mock.patch.object(plat, "_query_x11_window_title", return_value="repo"),
+                        mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                        mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old")),
+                        mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                        mock.patch.object(plat, "beep") as m_beep,
+                        mock.patch(
+                            "agent_voice_input.platform_linux.subprocess.run",
+                            side_effect=AssertionError(f"xdotool must NOT run for len={len(new_clip)}"),
+                        ),
+                    ):
+                        out = plat.deliver_text("short speech", seq_id=2071, origin_window=term_win)
+                    self.assertFalse(out.pasted, msg=f"len={len(new_clip)}")
+                    self.assertFalse(out.clipboard, msg=f"len={len(new_clip)}")
+                    self.assertFalse(out.used_clipboard_paste, msg=f"len={len(new_clip)}")
+                    self.assertEqual(out.reason, "clipboard_changed", msg=f"len={len(new_clip)}")
+                    self.assertIsNone(plat._clip_restore_timer)
+                    m_beep.assert_not_called()
+
+                # Matching speech still pastes normally via real _read_x11_clipboard_bytes.
+                payload_file.write_bytes(b"short speech")
+                xdotool_cmds: list[list[str]] = []
+                with (
+                    mock.patch.object(
+                        plat, "_which", side_effect=lambda n: str(fake_xclip) if n == "xclip" else f"/usr/bin/{n}"
+                    ),
+                    mock.patch.object(plat, "_query_x11_active_xid", return_value=0x111),
+                    mock.patch.object(plat, "_query_x11_window_title", return_value="repo"),
+                    mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                    mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                    mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                    mock.patch(
+                        "agent_voice_input.platform_linux.subprocess.run",
+                        side_effect=lambda cmd, **kw: (xdotool_cmds.append(list(cmd)), _cp(""))[1],
+                    ),
+                ):
+                    out_ok = plat.deliver_text("short speech", seq_id=2072, origin_window=term_win)
+                self.assertTrue(out_ok.pasted)
+                self.assertEqual(out_ok.reason, "ok")
+                self.assertEqual(xdotool_cmds, [["/usr/bin/xdotool", "key", "ctrl+shift+v"]])
+            finally:
+                plat.close()
+
+    def test_x11_pre_paste_readback_precedes_final_focus_and_modifier_checks(self) -> None:
+        """M2 regression: blocking clipboard readback runs BEFORE final title/XID/modifier checks."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        term_win = ForegroundWindow(hwnd=0x111, process="konsole", bundle_id="org.kde.konsole", title="tab-a")
+        try:
+            # 1) Happy path verifies exact ordering: write -> read_clip -> title -> xid -> mod -> xdotool.
+            events: list[str] = []
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", side_effect=lambda **kw: (events.append("xid"), 0x111)[1]),
+                mock.patch.object(plat, "_query_x11_window_title", side_effect=lambda *a, **kw: (events.append("title"), "tab-a")[1]),
+                mock.patch.object(plat, "_is_x11_modifier_held", side_effect=lambda: (events.append("mod"), False)[1]),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(
+                    plat, "_write_x11_clipboard_bytes", side_effect=lambda *a, **kw: (events.append("write"), True)[1]
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    side_effect=lambda *a, **kw: (events.append("read_clip"), b"hello")[1],
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (events.append("xdotool"), _cp(""))[1],
+                ),
+            ):
+                out_ok = plat.deliver_text("hello", seq_id=2080, origin_window=term_win)
+            self.assertTrue(out_ok.pasted)
+            write_idx = events.index("write")
+            self.assertEqual(
+                events[write_idx:],
+                ["write", "read_clip", "title", "xid", "mod", "xdotool"],
+            )
+
+            # 2) Window switch, tab title change, or modifier press DURING clipboard readback must block xdotool.
+            for scenario, expected_reason in (
+                ("switch_xid", "focus_changed"),
+                ("change_title", "focus_changed"),
+                ("press_mod", "hotkey_held"),
+            ):
+                state = {"xid": 0x111, "title": "tab-a", "mod": False, "reads": 0}
+
+                def _read_mutating_state(*args, **kwargs):
+                    del args, kwargs
+                    state["reads"] += 1
+                    if state["reads"] == 1:
+                        if scenario == "switch_xid":
+                            state["xid"] = 0x999
+                        elif scenario == "change_title":
+                            state["title"] = "tab-b"
+                        elif scenario == "press_mod":
+                            state["mod"] = True
+                    return b"hello"
+
+                with (
+                    mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                    mock.patch.object(plat, "_query_x11_active_xid", side_effect=lambda **kw: state["xid"]),
+                    mock.patch.object(plat, "_query_x11_window_title", side_effect=lambda *a, **kw: state["title"]),
+                    mock.patch.object(plat, "_is_x11_modifier_held", side_effect=lambda: state["mod"]),
+                    mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old")),
+                    mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                    mock.patch(
+                        "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                        side_effect=_read_mutating_state,
+                    ),
+                    mock.patch.object(plat, "beep"),
+                    mock.patch(
+                        "agent_voice_input.platform_linux.subprocess.run",
+                        side_effect=AssertionError(f"xdotool must NOT run on {scenario}"),
+                    ),
+                ):
+                    out_blk = plat.deliver_text("hello", seq_id=2081, origin_window=term_win)
+                self.assertFalse(out_blk.pasted, msg=scenario)
+                self.assertTrue(out_blk.clipboard, msg=scenario)
+                self.assertEqual(out_blk.reason, expected_reason, msg=scenario)
+        finally:
+            plat.close()
+
+    def test_x11_dedicated_ssh_client_title_drift_guard_keeps_ctrl_v(self) -> None:
+        """Dedicated SSH clients (e.g. Termius/SecureCRT) on X11 enforce title drift without expanding Ctrl+Shift+V."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        ssh_origin = ForegroundWindow(hwnd=0x444, process="termius", bundle_id="termius", title="prod")
+        self.assertFalse(plat.is_allowed_terminal(ssh_origin))
+        try:
+            # 1) Same-window remote tab switch (prod -> dev) -> focus_changed, zero xdotool
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x444),
+                mock.patch.object(plat, "_query_x11_window_title", return_value="dev"),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_write_persistent_clipboard", return_value=True) as m_clip,
+                mock.patch.object(plat, "beep"),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=AssertionError("xdotool must NOT run after SSH tab switch"),
+                ),
+            ):
+                out_drift = plat.deliver_text("rm -rf /tmp/demo", seq_id=209, origin_window=ssh_origin)
+            self.assertFalse(out_drift.pasted)
+            self.assertTrue(out_drift.clipboard)
+            self.assertEqual(out_drift.reason, "focus_changed")
+            m_clip.assert_called_once()
+
+            # 2) Same tab (prod -> ⠙ prod) -> succeeds with ctrl+v (not ctrl+shift+v)
+            xdotool_cmds: list[list[str]] = []
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x444),
+                mock.patch.object(plat, "_query_x11_window_title", return_value="\u2819 prod"),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    return_value=b"ls -la",
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (xdotool_cmds.append(list(cmd)), _cp(""))[1],
+                ),
+            ):
+                out_ok = plat.deliver_text("ls -la", seq_id=210, origin_window=ssh_origin)
+            self.assertTrue(out_ok.pasted)
+            self.assertEqual(xdotool_cmds, [["/usr/bin/xdotool", "key", "ctrl+v"]])
+        finally:
+            plat.close()
+
+    def test_pipeline_clipboard_changed_skips_general_history_and_stashes_audio(self) -> None:
+        """m4: real finalize_commit_slot_outcome invokes stash_fn once, skips general_history, and sets HUD for stash ok/fail."""
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.config import GeneralHistoryConfig
+        from agent_voice_input.daemon_pipeline import (
+            _Stage1State,
+            build_pipeline_summary,
+            finalize_commit_slot_outcome,
+        )
+        from agent_voice_input.general_history import GeneralHistoryStore
+        from agent_voice_input.llm_common import AsrResult
+        from agent_voice_input.refiner_core import RefinerResult
+
+        class _Task:
+            def __init__(self, seq_id: int) -> None:
+                self.seq_id = seq_id
+                self.audio_source = "pulse"
+                self.no_paste = False
+                self.recorder_lost = False
+                self.cancel_token = CancelToken()
+
+        paste_out = PasteOutcome(False, False, "clipboard_changed", "konsole", used_clipboard_paste=False)
+        for seq_id, stashed_path, expected_hud in (
+            (301, "/tmp/fake_stashed.wav", "paste_failed_retry"),
+            (302, "", "paste_failed"),
+        ):
+            gh = GeneralHistoryStore(GeneralHistoryConfig(enabled=True))
+            st = _Stage1State(
+                t_total0=time.monotonic(),
+                win=ForegroundWindow(hwnd=0x222, process="code", bundle_id="code"),
+                eff_mode="general",
+                asr_res=AsrResult(text="hello", provider="mock", model="m", latency_ms=10),
+            )
+            ref_res = RefinerResult(text="hello", provider="openai", model="m", latency_ms=10)
+            stash_calls = [0]
+            captured_res: list[Any] = []
+
+            def _stash() -> str:
+                stash_calls[0] += 1
+                return stashed_path
+
+            def _summarize(res: Any, sid: int = seq_id) -> dict[str, Any]:
+                captured_res.append(res)
+                return build_pipeline_summary(sid, res)
+
+            outcome = finalize_commit_slot_outcome(
+                task=_Task(seq_id),
+                st=st,
+                slot_exc=None,
+                stage2_ref_res=ref_res,
+                stop_evt=threading.Event(),
+                platform=object(),
+                tracker=None,
+                env={},
+                asr_provider=None,
+                refiner=None,
+                redact_fn=lambda exc: str(exc),
+                summarize_fn=_summarize,
+                stash_fn=_stash,
+                deliver_fn=lambda t, txt, w, v: paste_out,
+                general_history=gh,
+                refiner_provider="openai",
+            )
+            self.assertIsNotNone(outcome)
+            assert outcome is not None
+            summary, hud_st, _hud_dur, beep_k = outcome
+            self.assertEqual(stash_calls[0], 1, msg=f"seq={seq_id}")
+            self.assertFalse(summary["ok"], msg=f"seq={seq_id}")
+            self.assertEqual(summary["skipped_reason"], "clipboard_changed", msg=f"seq={seq_id}")
+            self.assertEqual(len(captured_res), 1, msg=f"seq={seq_id}")
+            self.assertEqual(captured_res[0].saved_audio, stashed_path, msg=f"seq={seq_id}")
+            self.assertEqual(hud_st, expected_hud, msg=f"seq={seq_id}")
+            self.assertEqual(beep_k, "error", msg=f"seq={seq_id}")
+            self.assertEqual(gh.snapshot(process="code", bundle_id="code"), (), msg=f"seq={seq_id}")
 
 
 # ---------------------------------------------------------------------------
@@ -3923,6 +4326,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
                 mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", return_value=b"hello"),
                 mock.patch(
                     "agent_voice_input.platform_linux.subprocess.run",
                     side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
@@ -3941,6 +4345,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
                 mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", return_value=b"hello"),
                 mock.patch(
                     "agent_voice_input.platform_linux.subprocess.run",
                     side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
@@ -3988,6 +4393,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
                 mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", return_value=b"hello"),
                 mock.patch(
                     "agent_voice_input.platform_linux.subprocess.run",
                     side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
@@ -4039,6 +4445,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
                 mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", return_value=b"hello"),
                 mock.patch(
                     "agent_voice_input.platform_linux.subprocess.run",
                     side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],

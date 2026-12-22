@@ -441,6 +441,17 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
             if scenario == "empty_always" or (scenario == "empty_on_prompt2" and prompt_idx == 2):
                 _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
                 continue
+            if (
+                (scenario == "unclosed_hotword_on_prompt1" and prompt_idx == 1)
+                or (scenario == "unclosed_hotword_on_prompt2" and prompt_idx == 2)
+            ):
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": '<avi_hotword_ops>{{"v":1,"ops":['}}}}}},
+                }})
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+                continue
 
             # Extract draft from <asr_draft_to_clean>
             marker_s = "<asr_draft_to_clean>\\n"
@@ -4738,6 +4749,77 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertIn("...", msg_p)
             finally:
                 ref.close()
+
+    def test_draft_backfilled_skips_session_commit_and_forces_fresh_session(self) -> None:
+        """Unclosed hotword protocol backfill (draft_backfilled=True) must never commit conversation_id or reuse polluted session."""
+        # 1) Cold turn 1 triggers draft_backfilled=True -> thread_state stays empty, worker reaped, turn 2 cold-starts fresh CID.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="unclosed_hotword_on_prompt1")
+            cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False))
+            ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+            try:
+                r1 = ref.refine("把 Kestrel 加进词库", session_key="sess-backfill-1")
+                self.assertEqual(r1.used_fallback, "")
+                self.assertTrue(r1.draft_backfilled)
+                self.assertEqual(r1.text, "把 Kestrel 加进词库")
+                # Session state must NOT be committed and polluted worker must NOT be kept alive.
+                st1 = ref._get_thread_state(("sess-backfill-1", "agent"))
+                self.assertEqual(st1.conversation_id, "")
+                self.assertIsNone(ref._worker)
+
+                r2 = ref.refine("第二句正常精修", session_key="sess-backfill-1")
+                self.assertEqual(r2.used_fallback, "")
+                self.assertFalse(r2.draft_backfilled)
+                self.assertIn("第二句正常精修", r2.text)
+                st2 = ref._get_thread_state(("sess-backfill-1", "agent"))
+                self.assertTrue(bool(st2.conversation_id))
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            methods = [e["method"] for e in rpcs]
+            self.assertEqual(methods.count("session/new"), 2)
+            self.assertEqual(methods.count("session/resume"), 0)
+            prompt_sids = [e["params"]["sessionId"] for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(prompt_sids), 2)
+            self.assertNotEqual(prompt_sids[0], prompt_sids[1])
+
+        # 2) Hot turn 2 triggers draft_backfilled=True after clean turn 1 -> clears committed CID; turn 3 cold-starts fresh CID.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="unclosed_hotword_on_prompt2")
+            cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False))
+            ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+            try:
+                r1 = ref.refine("第一句正常精修", session_key="sess-backfill-hot")
+                self.assertEqual(r1.used_fallback, "")
+                self.assertFalse(r1.draft_backfilled)
+                cid1 = ref._get_thread_state(("sess-backfill-hot", "agent")).conversation_id
+                self.assertTrue(bool(cid1))
+
+                r2 = ref.refine("第二句未闭合热词", session_key="sess-backfill-hot")
+                self.assertEqual(r2.used_fallback, "")
+                self.assertTrue(r2.draft_backfilled)
+                self.assertEqual(r2.text, "第二句未闭合热词")
+                self.assertEqual(ref._get_thread_state(("sess-backfill-hot", "agent")).conversation_id, "")
+                self.assertIsNone(ref._worker)
+
+                r3 = ref.refine("第三句恢复干净会话", session_key="sess-backfill-hot")
+                self.assertEqual(r3.used_fallback, "")
+                self.assertFalse(r3.draft_backfilled)
+                cid3 = ref._get_thread_state(("sess-backfill-hot", "agent")).conversation_id
+                self.assertTrue(bool(cid3))
+                self.assertNotEqual(cid3, cid1)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            methods = [e["method"] for e in rpcs]
+            self.assertEqual(methods.count("session/new"), 2)
+            self.assertEqual(methods.count("session/resume"), 0)
+            prompt_sids = [e["params"]["sessionId"] for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(prompt_sids), 3)
+            self.assertEqual(prompt_sids[0], prompt_sids[1])
+            self.assertNotEqual(prompt_sids[2], prompt_sids[0])
 
 
 if __name__ == "__main__":

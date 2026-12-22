@@ -842,15 +842,33 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                 if kw.get("sys_prompt_appended_out") is not None:
                     kw["sys_prompt_appended_out"][0] = True
                 if len(acp_calls) == 1:
-                    # Attempt to use alias from dropped <recent_dictation> -> must be rejected!
+                    # Attempt to use alias from dropped <recent_dictation> alongside a valid body:
+                    # ungrounded op is rejected while non-empty body avoids draft_backfilled so CID commits.
                     return (
-                        _ops_tag({"op": "add_alias", "term": "PyTorch", "alias": "派托吃"}),
+                        "把刚才那个词加进词库。\n"
+                        + _ops_tag({"op": "add_alias", "term": "PyTorch", "alias": "派托吃"}),
                         "cid-global-1",
                         "gemini-4-hydrogen",
                         (1000, 0, 20, 0),
                         0,
                     )
-                return "第二轮热续聊", "cid-global-1", "gemini-4-hydrogen", (200, 180, 10, 0), 0
+                if len(acp_calls) == 2:
+                    return "第二轮热续聊", "cid-global-1", "gemini-4-hydrogen", (200, 180, 10, 0), 0
+                if len(acp_calls) == 3:
+                    return (
+                        _ops_tag({"op": "add_alias", "term": "PyTorch", "alias": "派托吃"}),
+                        "cid-global-backfill",
+                        "gemini-4-hydrogen",
+                        (1000, 0, 20, 0),
+                        0,
+                    )
+                return (
+                    "超长静态历史精修正文",
+                    "cid-global-headcut",
+                    "gemini-4-hydrogen",
+                    (1000, 0, 20, 0),
+                    0,
+                )
 
             ref = AgyRefiner(cfg, env=env, runtime_dir=rt)
             try:
@@ -867,8 +885,8 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                     # Turn 1 dropped <recent_dictation> only -> static history intact -> CID committed!
                     self.assertNotIn('<recent_dictation read_only="true">', acp_calls[0]["prompt_text"])
                     self.assertIn(hist_blk, acp_calls[0]["prompt_text"])
-                    self.assertEqual(r1.text, draft_1)
-                    self.assertTrue(r1.draft_backfilled)
+                    self.assertEqual(r1.text, "把刚才那个词加进词库。")
+                    self.assertFalse(r1.draft_backfilled)
                     assert r1.inline_hotwords is not None
                     self.assertEqual(r1.inline_hotwords.ops, ())
                     self.assertTrue(any("ungrounded alias" in s for s in r1.inline_hotwords.rejected_reasons))
@@ -886,16 +904,33 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                     self.assertEqual(r2.text, "第二轮热续聊")
                     self.assertEqual(acp_calls[1]["conversation_id"], "cid-global-1")
 
-                    # Contrast: when static history itself is head-cut (>175KB even without recent),
-                    # CID MUST NOT be committed.
+                    # Contrast 1: when empty body + rejected op triggers draft_backfilled=True,
+                    # CID MUST NOT be committed (aligned with CodexCliRefiner).
+                    ref._threads.clear()
+                    r_bf = ref.refine(
+                        draft_1,
+                        mode="general",
+                        general_history=(raw_hist,),
+                        recent_utterances=recent,
+                    )
+                    self.assertEqual(r_bf.text, draft_1)
+                    self.assertTrue(r_bf.draft_backfilled)
+                    st_bf = ref._threads.get(("avi-general:global", "general"))
+                    self.assertEqual(st_bf.conversation_id if st_bf else "", "")
+
+                    # Contrast 2: when static history itself is head-cut (>175KB even without recent),
+                    # CID MUST NOT be committed even when the model returns a normal non-empty body
+                    # (draft_backfilled=False).
                     oversized_raw = f"[12-19 10:00 WeChat] {'h' * (_AGY_MAX_PROMPT_BYTES + 2000)}"
                     ref._threads.clear()
-                    _ = ref.refine(
+                    r_cut = ref.refine(
                         "超长静态历史",
                         mode="general",
                         general_history=(oversized_raw,),
                         recent_utterances=recent,
                     )
+                    self.assertEqual(r_cut.text, "超长静态历史精修正文")
+                    self.assertFalse(r_cut.draft_backfilled)
                     st_cut = ref._threads.get(("avi-general:global", "general"))
                     self.assertEqual(st_cut.conversation_id if st_cut else "", "")
             finally:

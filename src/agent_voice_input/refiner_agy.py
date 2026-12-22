@@ -2395,6 +2395,7 @@ class AgyRefiner(BaseRefiner):
                 res = replace(res, lock_wait_ms=lock_wait_ms)
             succeeded = (
                 not res.used_fallback
+                and not res.draft_backfilled
                 and not self._closed
                 and not (eff_cancelled is not None and eff_cancelled())
                 and self.clock_fn() <= overall_deadline + 1e-9

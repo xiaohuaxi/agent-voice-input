@@ -315,6 +315,7 @@
 16. **切窗期间识别失败的事后可见性提醒（第一层主干已落地 · `6a265c9` · 重型第二层已按复杂度评估砍掉）**：
     - **第一层（主干已落地 · `6a265c9`）**：① 将精确 5 个可重试失败态（`error_retry`、`asr_empty_retry`、`paste_failed_retry`、`partial_asr`、`partial_asr_copied`）在 Python / macOS / Windows 三端统一延长至 `5000 ms`（对齐切窗 `copied` 时长，不可重试态与 `refiner_fallback` 保持原值）；② 修复 macOS `HudPanel.swift` 与 Windows `HudPill.cs` 双屏终结失败重锚——仅在 `clearMain == true` 的终结失败 toast 上显式绕过主 HUD 与旧 toast 双来源锚点继承、重锚至当前前台屏幕，严格保留并发录音/精修（`clearMain == false`）的同屏锚定保护；③ Linux `platform_linux.py` 将上述 5 个可重试失败态改为独立非瞬态桌面通知（`'transient': <false>`、`replaces_id = 0`、脱离 `_hud_toast_id` 替换与 `CloseNotification` 自动/停机关闭生命周期、固定脱敏错误文案），争取在通知中心留痕且天然覆盖 Wayland/X11。
     - **第二层（已按复杂度评估砍掉，不引入）**：经跨家族冷审复核，独立跨线程前窗轮询补弹状态机受限于独立 CLI `retry` 不经守护进程、Windows 无等价锁屏通知及并发代次/延迟粘贴争用，暂不引入第二层轮询状态机（若用户切离时间远超 5 秒，仍可通过 `agent-voice-input status` / `retry` 找回已暂存的 `failed/` 录音）。
+17. **跨窗并发续录与按目标窗口内存待投递信箱（独立专项 · 待共议）**：针对切窗并发续录场景，探索以按目标窗口索引的内存待投递信箱替代全局 `_batch_unpasted_clips` 跨窗拼接，切回原目标窗口时自动完成投递并清理剪贴板，同时避免向剪贴板正文塞入任何元信息而污染用户手动粘贴。
 
 #### 近期架构复评与技术债跟踪
 
@@ -381,7 +382,6 @@
   - **高价值卫生清理（Wave 3 · 主干已收口）**：将剩余重定向断言迁至活路径 `urllib_http_transport` / `_execute_keepalive` 后删除零生产引用死类 `http_transport._SameOriginSafeRedirectHandler`；`win_shim/NativeBridge.cs` `Process.GetProcessById(pid)` 补齐 C# 5 块级 `using` 释放；`daemon_pipeline.py` 自定义 `deliver_fn` 路径将 `cancel_token.try_commit()` 移至 `same_window_verifier` 之后、`deliver_fn` 之前并补齐事件同步取消竞态单测。
 - **既有技术债观察（条件触发 · 按需择机收口）**：
   - `session_ctx.py` 既有 Darwin/Linux 显式标题 `ps` 超时处理与 `stale_hint_fallthrough` 语义边界，留待后续大路由重构时统一梳理。
-  - `refiner_agy.py` 提交会话线程水位（`succeeded` 判定）前缺少 `and not res.draft_backfilled` 校验（对照 `CodexCliRefiner` 已有保护），遇到截断或异常回填时可能继续复用已污染热线程，待后续 `refiner_agy.py` 专项收口。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

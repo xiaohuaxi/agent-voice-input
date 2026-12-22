@@ -83,6 +83,7 @@ def cap_inline_hotword_reasons(
     reasons: Sequence[Any] | None,
     *,
     limit: int = INLINE_HOTWORD_REASONS_MAX_ITEMS,
+    redact_fn: Callable[[str], str] | None = None,
 ) -> tuple[str, ...]:
     """Return up to ``limit`` whitelisted, deduplicated inline-hotword reason codes in order."""
     if not reasons or limit <= 0:
@@ -100,6 +101,7 @@ def cap_inline_hotword_reasons(
             and tag not in seen
             and tag in INLINE_HOTWORD_REASON_CODES
             and INLINE_HOTWORD_REASON_RE.fullmatch(tag)
+            and (redact_fn is None or redact_fn(tag) == tag)
         ):
             seen.add(tag)
             out.append(tag)

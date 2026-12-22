@@ -45,7 +45,6 @@ from .control_ipc import (
     read_diag_history,
 )
 from .inline_hotwords import (
-    INLINE_HOTWORD_REASONS_MAX_ITEMS,
     INLINE_HOTWORD_REASON_CODES,
     INLINE_HOTWORD_REASON_RE,
     cap_inline_hotword_reasons,
@@ -489,23 +488,9 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
         if clean_reasons:
             clean["asr_retry_reasons"] = clean_reasons
     if "inline_hotword_reasons" in rec and isinstance(rec["inline_hotword_reasons"], (list, tuple)):
-        clean_hw_reasons: list[str] = []
-        seen_hw_reasons: set[str] = set()
-        for raw_reason in rec["inline_hotword_reasons"]:
-            if len(clean_hw_reasons) >= INLINE_HOTWORD_REASONS_MAX_ITEMS:
-                break
-            if not isinstance(raw_reason, str):
-                continue
-            tag = raw_reason.strip()
-            if (
-                tag
-                and tag not in seen_hw_reasons
-                and tag in INLINE_HOTWORD_REASON_CODES
-                and INLINE_HOTWORD_REASON_RE.fullmatch(tag)
-                and redact_fn(tag) == tag
-            ):
-                seen_hw_reasons.add(tag)
-                clean_hw_reasons.append(tag)
+        clean_hw_reasons = list(
+            cap_inline_hotword_reasons(rec["inline_hotword_reasons"], redact_fn=redact_fn)
+        )
         if clean_hw_reasons:
             clean["inline_hotword_reasons"] = clean_hw_reasons
     return clean

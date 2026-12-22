@@ -1811,6 +1811,19 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertEqual(_read_clip(), "empty_title_refused_4")
         self.assertEqual(out_t_path.read_text(encoding="utf-8"), "")
 
+        # 5. Same XID dedicated SSH client tab switch (prod -> dev) -> focus_changed, zero paste
+        _clear_entry()
+        _set_title("prod")
+        ssh_origin = ForegroundWindow(hwnd=xid_t, process="termius", bundle_id="termius", title="prod")
+        self.assertFalse(plat.is_allowed_terminal(ssh_origin))
+        _set_title("dev")
+        res_ssh = plat.deliver_text("ssh_tab_refused_5", seq_id=105, origin_window=ssh_origin)
+        self.assertFalse(res_ssh.pasted)
+        self.assertTrue(res_ssh.clipboard)
+        self.assertEqual(res_ssh.reason, "focus_changed")
+        self.assertEqual(_read_clip(), "ssh_tab_refused_5")
+        self.assertEqual(out_t_path.read_text(encoding="utf-8"), "")
+
     # ------------------------------------------------------------------
     # Scenario 3: Real Wayland wl-copy / wl-paste no-hang + manual_paste
     # ------------------------------------------------------------------

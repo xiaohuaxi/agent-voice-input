@@ -44,6 +44,7 @@ from ._tmux import (
 from .app_scope import (
     LINUX_TERMINALS,
     LINUX_TERMINAL_CLASS_IDS,
+    is_dedicated_ssh_client_window,
     is_linux_no_ctrl_shift_v_terminal,
     is_linux_terminal_window,
 )
@@ -458,6 +459,9 @@ def _write_clipboard_fork_safe(
         return False
 
 
+_X11_CLIPBOARD_TOO_LARGE: object = object()
+
+
 def _read_x11_clipboard_bytes(
     xclip_bin: str,
     target: str,
@@ -465,7 +469,8 @@ def _read_x11_clipboard_bytes(
     env: Mapping[str, str],
     timeout_sec: float,
     max_bytes: int,
-) -> bytes | None:
+    oversized_sentinel: object | None = None,
+) -> bytes | object | None:
     """Read X11 clipboard target streaming up to ``max_bytes + 1`` and aborting immediately if oversized."""
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -523,7 +528,7 @@ def _read_x11_clipboard_bytes(
             buf.extend(chunk)
             if len(buf) > limit:
                 _kill_and_reap()
-                return None
+                return oversized_sentinel
         try:
             proc.stdout.close()
         except OSError:
@@ -2486,9 +2491,13 @@ class LinuxPlatform:
                 return _fallback_clipboard("manual_paste", orig_proc)
 
             is_term = origin_window is not None and self.is_allowed_terminal(origin_window)
+            is_title_guarded_term = is_term or (
+                origin_window is not None
+                and is_dedicated_ssh_client_window(origin_window, is_windows=False)
+            )
             orig_term_title = (
                 (origin_window.title or "").strip()
-                if (is_term and origin_window is not None)
+                if (is_title_guarded_term and origin_window is not None)
                 else ""
             )
             verified_desktop_title: str | None = None
@@ -2512,7 +2521,7 @@ class LinuxPlatform:
                     return _fallback_clipboard("focus_changed", cur_fg.process or orig_proc)
                 if orig_term_title and _x11_terminal_title_drifted(orig_term_title, cur_fg.title):
                     return _fallback_clipboard("focus_changed", cur_fg.process or orig_proc)
-                if not is_term:
+                if not is_title_guarded_term:
                     verified_desktop_title = cur_fg.title
             elif _x11_tab_title_drifted():
                 return _fallback_clipboard("focus_changed", orig_proc)
@@ -2557,7 +2566,7 @@ class LinuxPlatform:
             pending_snap = self._snapshot_pending_x11_restore(deadline=eff_deadline)
             if pending_snap is not None:
                 pending_gen, pending_text_bytes, pending_backup = pending_snap
-                cur_utf8: bytes | None = None
+                cur_utf8: bytes | object | None = None
                 t_chk = _step_timeout(0.25, eff_deadline, reserve_sec=0.5)
                 if t_chk is not None:
                     cur_utf8 = _read_x11_clipboard_bytes(
@@ -2566,6 +2575,7 @@ class LinuxPlatform:
                         env=self.env,
                         timeout_sec=t_chk,
                         max_bytes=max(len(pending_text_bytes) + 64, 4096),
+                        oversized_sentinel=_X11_CLIPBOARD_TOO_LARGE,
                     )
                 if cur_utf8 == pending_text_bytes:
                     backup = pending_backup
@@ -2606,7 +2616,7 @@ class LinuxPlatform:
 
             text_bytes = text.encode("utf-8")
 
-            def _read_current_x11_text() -> bytes | None:
+            def _read_current_x11_text() -> bytes | object | None:
                 t_chk = _step_timeout(0.25, eff_deadline, reserve_sec=0.1)
                 if t_chk is None:
                     return None
@@ -2616,6 +2626,7 @@ class LinuxPlatform:
                     env=self.env,
                     timeout_sec=t_chk,
                     max_bytes=max(len(text_bytes) + 64, 4096),
+                    oversized_sentinel=_X11_CLIPBOARD_TOO_LARGE,
                 )
 
             def _finish_post_write_fallback(reason_if_ok: str) -> PasteOutcome:
@@ -2663,8 +2674,15 @@ class LinuxPlatform:
                     False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
                 )
 
-            # Post-write focus & modifier recheck: check terminal tab title FIRST, then active XID,
-            # then modifier state immediately before sending synthetic paste chord to minimize TOCTOU.
+            # Deliberate design exception: X11 has no atomic selection+focus+keystroke primitive; readback stays before focus/modifier rechecks so a 250ms read cannot widen the focus-drift window, leaving a brief, non-atomic X11 platform race window (see ROADMAP.md).
+            cur_clip = _read_current_x11_text()
+            if cur_clip != text_bytes:
+                return PasteOutcome(
+                    False, False, "clipboard_changed", orig_proc, used_clipboard_paste=False
+                )
+
+            # Post-write focus & modifier recheck immediately before sending synthetic paste chord:
+            # check terminal/SSH tab title FIRST, then active XID, then modifier state.
             if _x11_tab_title_drifted() or (
                 self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15) != expected_xid
             ):

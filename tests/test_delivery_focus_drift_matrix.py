@@ -458,6 +458,79 @@ class TestMacOSFocusDriftAndExpectationsMatrix(unittest.TestCase):
             )
         )
 
+    def test_dedicated_ssh_clients_enable_title_guard_and_paste_expectations(self) -> None:
+        ssh_clients = (
+            ("Termius", "com.termius-dmg.mac"),
+            ("SecureCRT", "com.vandyke.SecureCRT"),
+            ("WindTerm", "com.kingtoolbox.windterm"),
+            ("Royal TSX", "com.lemonmojo.royaltsx.app"),
+            ("Blink", "sh.blink.blinkshell"),
+        )
+        for proc, bid in ssh_clients:
+            with self.subTest(proc=proc, bid=bid):
+                orig = ForegroundWindow(
+                    hwnd=410,
+                    process=proc,
+                    bundle_id=bid,
+                    title="[1/2] \u280b prod",
+                    raw_ax_title="[1/2] \u280b prod",
+                )
+                self.assertFalse(self.plat.is_allowed_terminal(orig))
+                # Same-window remote tab switch (prod -> dev) -> intercepted
+                cur_dev = ForegroundWindow(
+                    hwnd=410,
+                    process=proc,
+                    bundle_id=bid,
+                    title="[2/2] \u280b dev",
+                    raw_ax_title="[2/2] \u280b dev",
+                )
+                self.assertTrue(self.plat._is_focus_drifted(orig, cur_dev))
+                # Empty current title -> fail-closed
+                cur_empty = ForegroundWindow(
+                    hwnd=410, process=proc, bundle_id=bid, title="", raw_ax_title=""
+                )
+                self.assertTrue(self.plat._is_focus_drifted(orig, cur_empty))
+                # Same tab with spinner variation -> allowed
+                cur_spin = ForegroundWindow(
+                    hwnd=410,
+                    process=proc,
+                    bundle_id=bid,
+                    title="[1/2] \u2819 prod",
+                    raw_ax_title="[1/2] \u2819 prod",
+                )
+                self.assertFalse(self.plat._is_focus_drifted(orig, cur_spin))
+                # Untitled origin -> allowed
+                orig_empty = ForegroundWindow(
+                    hwnd=410, process=proc, bundle_id=bid, title="", raw_ax_title=""
+                )
+                self.assertFalse(self.plat._is_focus_drifted(orig_empty, cur_dev))
+
+                # _populate_paste_expectations emits normalized expect_title (even when raw_ax_title is omitted)
+                req_title: dict[str, object] = {}
+                self.plat._populate_paste_expectations(
+                    req_title,
+                    origin_window=ForegroundWindow(hwnd=410, process=proc, bundle_id=bid, title="[1/2] \u280b prod"),
+                    expected_fg=None,
+                )
+                self.assertEqual(req_title.get("expect_title"), "[1/2] prod")
+                self.assertNotIn("expect_session_token", req_title)
+
+                # Tokenized SSH title emits expect_session_token exclusively
+                req_tok: dict[str, object] = {}
+                self.plat._populate_paste_expectations(
+                    req_tok,
+                    origin_window=ForegroundWindow(
+                        hwnd=410,
+                        process=proc,
+                        bundle_id=bid,
+                        title="prod [codex:#A1B2C3D4]",
+                        raw_ax_title="prod [codex:#A1B2C3D4]",
+                    ),
+                    expected_fg=None,
+                )
+                self.assertEqual(req_tok.get("expect_session_token"), "a1b2c3d4")
+                self.assertNotIn("expect_title", req_tok)
+
 
 class TestWindowsAndWsl2FocusDriftMatrix(unittest.TestCase):
     """Windows/WSL2 SSH clients, explicit shell index preservation, and expect_desktop_title boundaries."""
@@ -765,6 +838,58 @@ class TestLinuxX11FocusDriftAndTmuxTriggerMatrix(unittest.TestCase):
         self.assertEqual(win.tmux_pane, "%7")
         self.assertEqual(win.tmux_socket, "/virtual/tmux/default")
         self.assertFalse(x11_probe_called)
+
+    def test_dedicated_ssh_clients_enable_x11_title_guard_without_ctrl_shift_v(self) -> None:
+        from unittest import mock
+
+        plat = LinuxPlatform(Config(), env={"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"})
+        try:
+            for proc in ("termius", "securecrt", "windterm", "electerm", "royalts"):
+                with self.subTest(proc=proc):
+                    orig = ForegroundWindow(hwnd=0x555, process=proc, bundle_id=proc, title="prod")
+                    self.assertFalse(plat.is_allowed_terminal(orig))
+                    with (
+                        mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                        mock.patch.object(plat, "_query_x11_active_xid", return_value=0x555),
+                        mock.patch.object(plat, "_query_x11_window_title", return_value="dev"),
+                        mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                        mock.patch.object(plat, "_write_persistent_clipboard", return_value=True),
+                        mock.patch.object(plat, "beep"),
+                        mock.patch(
+                            "agent_voice_input.platform_linux.subprocess.run",
+                            side_effect=AssertionError("xdotool must not fire on SSH tab switch"),
+                        ),
+                    ):
+                        res = plat.deliver_text("ssh msg", seq_id=1, origin_window=orig)
+                    self.assertFalse(res.pasted)
+                    self.assertTrue(res.clipboard)
+                    self.assertEqual(res.reason, "focus_changed")
+
+            # Same-tab SSH client still uses ctrl+v (not ctrl+shift+v)
+            cmds: list[list[str]] = []
+            cp_ok = mock.Mock(returncode=0)
+            orig_termius = ForegroundWindow(hwnd=0x555, process="termius", bundle_id="termius", title="prod")
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x555),
+                mock.patch.object(plat, "_query_x11_window_title", return_value="prod"),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    return_value=b"ssh msg",
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (cmds.append(list(cmd)), cp_ok)[1],
+                ),
+            ):
+                res_ok = plat.deliver_text("ssh msg", seq_id=2, origin_window=orig_termius)
+            self.assertTrue(res_ok.pasted)
+            self.assertEqual(cmds, [["/usr/bin/xdotool", "key", "ctrl+v"]])
+        finally:
+            plat.close()
 
 
 class TestDeferredPasteSharedNormalizationConsistency(unittest.TestCase):

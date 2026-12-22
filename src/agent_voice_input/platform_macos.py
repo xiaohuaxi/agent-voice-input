@@ -28,6 +28,7 @@ from .app_scope import (
     MACOS_TERMINAL_BUNDLE_IDS,
     MACOS_TERMINALS,
     is_claude_desktop_window,
+    is_dedicated_ssh_client_window,
 )
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .config import (
@@ -278,8 +279,7 @@ tell application id "com.mitchellh.ghostty"
     return tid & sep & tname & sep & ttty & sep & tcwd & sep & (tpid as text) & sep & isFront
 end tell"""
 
-_GHOSTTY_INPUT_SCRIPT = """\
-ObjC.import("Foundation");
+_GHOSTTY_INPUT_SCRIPT = r"""ObjC.import("Foundation");
 function readUtf8Stdin() {
     var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
     if (!data || Number(data.length) === 0) return "";
@@ -288,20 +288,67 @@ function readUtf8Stdin() {
     var unwrapped = ObjC.unwrap(text);
     return typeof unwrapped === "string" ? unwrapped : "";
 }
+function extractTitleSessionToken(title) {
+    if (typeof title !== "string") return "";
+    var trimmed = title.trim();
+    if (!trimmed) return "";
+    var body = trimmed;
+    while (body) {
+        var nxt = body.replace(/^(?:\[\d+\/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+/, "").trim();
+        nxt = nxt.replace(/^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)/i, "").trim();
+        if (nxt === body) break;
+        body = nxt;
+    }
+    if (body && /^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[\/\\]|~(?:[\/\\]|$)|[\/\\]{2})|[A-Za-z]:[\/\\])/i.test(body)) {
+        return "";
+    }
+    var clean = trimmed.indexOf("[@") !== -1 ? trimmed.replace(/\s*\[@[^\]]*\]/g, "").trim() : trimmed;
+    if (!clean) return "";
+    var res = [
+        /\[(?:agy|claude|codex):#?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8,36})\]/gi,
+        /\[[#\u00a7]([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{6,36})\](?=$|[^0-9A-Za-z_])/g,
+        /(?:^|[^0-9a-fA-F\/\\-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=$|[^0-9a-fA-F\/\\-])/g
+    ];
+    for (var i = 0; i < res.length; i++) {
+        var re = res[i];
+        var m = null;
+        var lastTok = "";
+        while ((m = re.exec(clean)) !== null) {
+            lastTok = m[1];
+        }
+        if (lastTok) return lastTok.toLowerCase();
+    }
+    return "";
+}
 function run(argv) {
     var targetId = (argv && argv.length > 0) ? String(argv[0]) : "";
+    var expectedToken = (argv && argv.length > 1) ? String(argv[1]).trim().toLowerCase() : "";
     var pasteText = readUtf8Stdin();
     var app = Application("com.mitchellh.ghostty");
     if (!app.running() || !app.frontmost()) return "not_frontmost";
     if (app.windows.length === 0) return "focus_changed";
+    var curTerm = null;
     var curId = "";
     try {
-        curId = app.frontWindow().selectedTab().focusedTerminal().id();
+        curTerm = app.frontWindow().selectedTab().focusedTerminal();
+        curId = curTerm.id();
     } catch (e) {
         if (e && (e.errorNumber === -1743 || String(e).indexOf("-1743") !== -1)) throw e;
         return "focus_changed";
     }
     if (!targetId || curId !== targetId) return "focus_changed";
+    if (expectedToken) {
+        var curName = "";
+        try {
+            var rawName = curTerm.name();
+            if (rawName !== null && rawName !== undefined) curName = String(rawName);
+        } catch (e) {
+            if (e && (e.errorNumber === -1743 || String(e).indexOf("-1743") !== -1)) throw e;
+            curName = "";
+        }
+        var curToken = extractTitleSessionToken(curName);
+        if (curToken && curToken !== expectedToken) return "session_conflict";
+    }
     app.inputText(pasteText, { to: app.terminals.byId(targetId) });
     return "ok";
 }"""
@@ -1746,8 +1793,17 @@ class MacOSPlatform(JsonlShimMixin):
                     app_name = app_name or "Terminal"
                     bundle_id = bundle_id or APPLE_TERMINAL_BUNDLE_ID
                 raw_ax_title = str(r.get("ax_title") or "").strip()
-                if not raw_ax_title and "ax_title" not in r and is_macos_terminal_window(app_name, bundle_id) and (
-                    not is_ghostty_app(app_name, bundle_id) or app_instances >= 2
+                if (
+                    not raw_ax_title
+                    and "ax_title" not in r
+                    and (
+                        is_macos_terminal_window(app_name, bundle_id)
+                        or is_dedicated_ssh_client_window(
+                            ForegroundWindow(0, app_name, shim_title, bundle_id),
+                            is_macos=True,
+                        )
+                    )
+                    and (not is_ghostty_app(app_name, bundle_id) or app_instances >= 2)
                 ):
                     raw_ax_title = shim_title
                 return _FrontmostProbeResult(
@@ -3605,6 +3661,7 @@ class MacOSPlatform(JsonlShimMixin):
                 return True
         if (
             not self.is_allowed_terminal(origin)
+            and not is_dedicated_ssh_client_window(origin, is_macos=True)
             and (origin.process or origin.bundle_id)
             and origin.hwnd > 0
             and current.hwnd > 0
@@ -4061,34 +4118,21 @@ class MacOSPlatform(JsonlShimMixin):
 
         if is_cancelled is not None and is_cancelled():
             return PasteOutcome(False, False, "cancelled", "Ghostty")
-        if (
-            origin_window is not None
-            and _extract_session_hint(origin_window.title, origin_window.raw_ax_title) is not None
-        ):
-            g_verdict, g_info = self._query_ghostty_terminal_ex(deadline=deadline)
-            if is_cancelled is not None and is_cancelled():
-                return PasteOutcome(False, False, "cancelled", "Ghostty")
-            if g_verdict == "not_frontmost":
-                cur_proc = _query_not_frontmost_process()
-                if is_cancelled is not None and is_cancelled():
-                    return PasteOutcome(False, False, "cancelled", "Ghostty")
-                return on_fallback("focus_changed", cur_proc)
-            if g_info is not None and (
-                g_info[0] != surface_id
-                or _has_conflicting_session_token(
-                    (origin_window.title, origin_window.raw_ax_title), (g_info[1],)
-                )
-            ):
-                return on_fallback("focus_changed", "Ghostty")
+        orig_hint = (
+            _extract_session_hint(origin_window.title, origin_window.raw_ax_title)
+            if origin_window is not None
+            else None
+        )
         osa_to = _remaining_fg_timeout(2.5, deadline)
         if osa_to is None:
             return on_fallback("osascript_unavailable", "Ghostty")
-        if is_cancelled is not None and is_cancelled():
-            return PasteOutcome(False, False, "cancelled", "Ghostty")
         if before_commit is not None and not before_commit():
             return PasteOutcome(False, False, "cancelled", "Ghostty")
+        osa_args = ["-e", _GHOSTTY_INPUT_SCRIPT, "--", surface_id]
+        if orig_hint is not None:
+            osa_args.append(orig_hint.session_token.lower())
         p = self._run_osascript(
-            ["-e", _GHOSTTY_INPUT_SCRIPT, "--", surface_id],
+            osa_args,
             language="JavaScript",
             input_text=text,
             timeout=osa_to,
@@ -4101,6 +4145,8 @@ class MacOSPlatform(JsonlShimMixin):
         verdict = p.stdout.strip()
         if verdict == "ok":
             return on_direct_success("ok", "Ghostty")
+        # Both "focus_changed" (surface switch / no window) and "session_conflict" (same-surface
+        # token drift) map to focus_changed fallback on the Ghostty process.
         cur_proc = _query_not_frontmost_process() if verdict == "not_frontmost" else "Ghostty"
         return on_fallback("focus_changed", cur_proc)
 
@@ -4142,7 +4188,10 @@ class MacOSPlatform(JsonlShimMixin):
             if (origin_window is not None and (origin_window.process or origin_window.bundle_id))
             else expected_fg
         )
-        if target_win is None or not self.is_allowed_terminal(target_win):
+        is_ssh_client = target_win is not None and is_dedicated_ssh_client_window(
+            target_win, is_macos=True
+        )
+        if target_win is None or not (self.is_allowed_terminal(target_win) or is_ssh_client):
             return
         has_surface = bool(
             (origin_window is not None and (origin_window.surface_id or "").strip())
@@ -4162,6 +4211,11 @@ class MacOSPlatform(JsonlShimMixin):
             (origin_window.raw_ax_title if origin_window is not None else "")
             or (expected_fg.raw_ax_title if expected_fg is not None else "")
         ).strip()
+        if not raw_ax and is_ssh_client:
+            raw_ax = (
+                (origin_window.title if origin_window is not None else "")
+                or (expected_fg.title if expected_fg is not None else "")
+            ).strip()
         if not raw_ax:
             return
         ax_hint = parse_window_title_hint(raw_ax)
@@ -5053,8 +5107,11 @@ class MacOSPlatform(JsonlShimMixin):
                 or (osa_to := step_timeout(cap_sec, eff_dl, min_sec=0.2)) is None
             ):
                 return "aborted"
+            osa_args = ["-e", _GHOSTTY_INPUT_SCRIPT, "--", orig_surface]
+            if orig_hint is not None:
+                osa_args.append(orig_hint.session_token.lower())
             p = self._run_osascript(
-                ["-e", _GHOSTTY_INPUT_SCRIPT, "--", orig_surface],
+                osa_args,
                 language="JavaScript",
                 input_text=text,
                 timeout=osa_to,
@@ -5066,5 +5123,6 @@ class MacOSPlatform(JsonlShimMixin):
                 return "pasted"
             if verdict == "focus_changed":
                 return "wrong_target"
+            # "session_conflict", "not_frontmost", or unexpected output -> abort permanently.
             return "aborted"
         return "aborted"

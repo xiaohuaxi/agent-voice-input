@@ -565,6 +565,35 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             lambda s: s,
         )
         self.assertNotIn("inline_hotword_reasons", san_empty)
+        # Additional redact_fn guard runs BEFORE truncation to 8 items (9 valid codes with #1 redacted -> 8 remain)
+        san_redacted_hw = _sanitize_diag_record(
+            {
+                "delivery_status": "inline_command",
+                "inline_hotword_reasons": ["secret_blocked", "ungrounded", "secret_blocked"],
+            },
+            lambda s: "[REDACTED]" if s == "secret_blocked" else s,
+        )
+        self.assertEqual(san_redacted_hw["inline_hotword_reasons"], ["ungrounded"])
+
+        nine_valid = [
+            "secret_blocked",
+            "ungrounded",
+            "short_ascii_alias",
+            "protected",
+            "suppressed",
+            "duplicate",
+            "conflict",
+            "max_aliases",
+            "invalid_op",
+        ]
+        san_nine_redacted = _sanitize_diag_record(
+            {
+                "delivery_status": "inline_command",
+                "inline_hotword_reasons": nine_valid,
+            },
+            lambda s: "[REDACTED]" if s == "secret_blocked" else s,
+        )
+        self.assertEqual(san_nine_redacted["inline_hotword_reasons"], nine_valid[1:])
 
     def test_diag_and_transcripts_producer_consumer_roundtrip(self) -> None:
         from agent_voice_input.audio_proc import AudioGateResult, append_transcript_record

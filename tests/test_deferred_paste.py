@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,7 @@ from agent_voice_input.platform_common import (
     ForegroundWindow,
     PasteOutcome,
 )
-from agent_voice_input.platform_macos import MacOSPlatform
+from agent_voice_input.platform_macos import _GHOSTTY_INPUT_SCRIPT, MacOSPlatform
 from agent_voice_input.refiner_core import NoopRefiner
 
 
@@ -2071,10 +2072,132 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
                 "pasted",
             )
             m_osa_ok.assert_called_once()
+            self.assertEqual(
+                m_osa_ok.call_args.args[0],
+                ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-uuid-1", "aaaa1111"],
+            )
             self.assertEqual(m_osa_ok.call_args.kwargs["language"], "JavaScript")
             self.assertEqual(m_osa_ok.call_args.kwargs["input_text"], "same ghostty session")
             self.assertNotIn("same ghostty session", m_osa_ok.call_args.args[0])
             self.assertEqual(m_probe_ok.call_args.kwargs["want_title_for_hwnd"], 0)
+
+        # 2d) M3 regression: pre-query still saw session A, then same surface switched to session B before JXA ->
+        #     deferred_paste_direct passes expected token to JXA; "session_conflict" -> "aborted",
+        #     while surface mismatch ("focus_changed") -> "wrong_target" (preserves retry slot).
+        with mock.patch.object(
+            plat, "_query_ghostty_terminal_ex",
+            return_value=("ok_front", ("surf-uuid-1", "codex [#aaaa1111]", "/dev/ttys001", "/tmp", 123)),
+        ), mock.patch.object(plat, "deferred_paste_probe", return_value=g_probe), mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "session_conflict\n", "")
+        ) as m_osa_conflict:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "late switch on same surface", orig_ghostty, seq_id=151, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "aborted",
+            )
+            self.assertEqual(
+                m_osa_conflict.call_args.args[0],
+                ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-uuid-1", "aaaa1111"],
+            )
+
+        with mock.patch.object(
+            plat, "_query_ghostty_terminal_ex",
+            return_value=("ok_front", ("surf-uuid-1", "codex [#aaaa1111]", "/dev/ttys001", "/tmp", 123)),
+        ), mock.patch.object(plat, "deferred_paste_probe", return_value=g_probe), mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "focus_changed\n", "")
+        ) as m_osa_surface:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "late switch to other surface", orig_ghostty, seq_id=152, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "wrong_target",
+            )
+            self.assertEqual(
+                m_osa_surface.call_args.args[0],
+                ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-uuid-1", "aaaa1111"],
+            )
+
+        # Untagged Ghostty origin omits argv[1]
+        orig_untagged = _ghostty_win(title="zsh", raw_ax_title="zsh")
+        with mock.patch.object(plat, "deferred_paste_probe", return_value=g_probe), mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "ok\n", "")
+        ) as m_osa_untagged:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "untagged surface", orig_untagged, seq_id=153, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "pasted",
+            )
+            self.assertEqual(
+                m_osa_untagged.call_args.args[0],
+                ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-uuid-1"],
+            )
+
+        # Real macOS JXA stub verification for M3: pre-query saw A, JXA sees B on same surface -> zero inputText & aborted
+        osa_bin = shutil.which("osascript")
+        if sys.platform == "darwin" and osa_bin:
+            def _run_real_stubbed_jxa(args, *, language="AppleScript", input_text=None, timeout=1.0):
+                del timeout
+                self.assertEqual(language, "JavaScript")
+                idx = args.index("--")
+                script_src = args[args.index("-e") + 1]
+                jxa_argv = args[idx + 1 :]
+                wrapper = (
+                    "function run(argv) {\n"
+                    "    var __captured = [];\n"
+                    "    var __fakeApplication = function(bid) {\n"
+                    "        return {\n"
+                    "            running: function() { return true; },\n"
+                    "            frontmost: function() { return true; },\n"
+                    "            windows: [{}],\n"
+                    "            frontWindow: function() {\n"
+                    "                return { selectedTab: function() { return { focusedTerminal: function() {\n"
+                    '                    return { id: function() { return "surf-uuid-1"; }, name: function() { return "codex [#bbbb2222]"; } };\n'
+                    "                } }; } };\n"
+                    "            },\n"
+                    "            terminals: { byId: function(id) { return { __id: id }; } },\n"
+                    "            inputText: function(txt, opts) { __captured.push(txt); }\n"
+                    "        };\n"
+                    "    };\n"
+                    "    var __v = (function(Application) {\n"
+                    f"{script_src}\n"
+                    "        return run(argv);\n"
+                    "    })(__fakeApplication);\n"
+                    '    if (__captured.length > 0) return "INJECTED:" + __v;\n'
+                    "    return __v;\n"
+                    "}\n"
+                )
+                cp = subprocess.run(
+                    [osa_bin, "-l", "JavaScript", "-e", wrapper, "--", *jxa_argv],
+                    input=input_text or "",
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(cp.returncode, 0, msg=f"real JXA failed: {cp.stderr!r}")
+                self.assertEqual((cp.stdout or "").rstrip("\r\n"), "session_conflict")
+                return cp
+
+            with mock.patch.object(
+                plat, "_query_ghostty_terminal_ex",
+                return_value=("ok_front", ("surf-uuid-1", "codex [#aaaa1111]", "/dev/ttys001", "/tmp", 123)),
+            ), mock.patch.object(plat, "deferred_paste_probe", return_value=g_probe), mock.patch.object(
+                plat, "_run_osascript", side_effect=_run_real_stubbed_jxa
+            ) as m_osa_real:
+                self.assertEqual(
+                    plat.deferred_paste_direct(
+                        "for session A only", orig_ghostty, seq_id=154, expected_clipboard_seq=42,
+                        shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                    ),
+                    "aborted",
+                )
+                m_osa_real.assert_called_once()
 
     def test_deferred_paste_direct_ghostty_ax_title_session_token_fallback_aborts(self) -> None:
         """Astra R4 P0: Ghostty terminal name stays 'shell'; AXTitle session token drift [#aaaa1111] -> [#bbbb2222] must abort."""
@@ -2113,16 +2236,25 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         with (
             mock.patch.object(
                 plat, "_query_ghostty_terminal_ex",
-                return_value=("ok_front", ("surf-uuid-1", "claude [#bbbb2222]", "/dev/ttys001", "/tmp", 123)),
+                side_effect=AssertionError("deliver_text must NOT pre-query Ghostty separately"),
             ),
             mock.patch.object(
                 plat, "_copy_via_shim_clip",
                 return_value=(True, "clipboard_only", 88, 7, 3),
             ),
-            mock.patch.object(plat, "_run_osascript", side_effect=AssertionError("must not direct-paste on conflict")),
+            mock.patch.object(
+                plat, "_run_osascript",
+                return_value=subprocess.CompletedProcess(["osascript"], 0, "focus_changed\n", ""),
+            ) as m_osa_deliver,
             mock.patch.object(plat, "beep"),
         ):
             out = plat.deliver_text("for session A", seq_id=20, origin_window=orig_ghostty)
+
+        m_osa_deliver.assert_called_once()
+        self.assertEqual(
+            m_osa_deliver.call_args.args[0],
+            ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-uuid-1", "aaaa1111"],
+        )
 
         self.assertFalse(out.pasted)
         self.assertTrue(out.clipboard)

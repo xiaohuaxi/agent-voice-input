@@ -331,7 +331,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     self.assertIsInstance(input, str)
                     self.assertNotIn("do shell script", script)
                     self.assertNotIn("第二行", script)
-                    self.assertEqual(cmd[5:], ["--", "surf-origin-1"])
+                    self.assertEqual(cmd[5:], ["--", "surf-origin-1", "aaaaaaaa"])
                     if input:
                         self.assertTrue(all(input not in tok for tok in cmd))
                         self.assertNotIn(input, str(env or {}))
@@ -343,15 +343,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(stdin, subprocess.DEVNULL)
                 self.assertNotIn("-l", cmd)
                 if script == _GHOSTTY_QUERY_SCRIPT:
-                    if verdict_box[0] == "denied":
-                        return subprocess.CompletedProcess(
-                            cmd, 1, "", "execution error: Not authorized to send Apple events to Ghostty. (-1743)"
-                        )
-                    is_front = "0" if verdict_box[0] == "not_frontmost" else "1"
-                    out = _APPLE_SEP.join(
-                        ["surf-origin-1", "claude [#aaaaaaaa]", "/dev/ttys004", "/tmp/work", "500", is_front]
-                    )
-                    return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
+                    raise AssertionError("_deliver_to_ghostty_surface must NOT run a separate _GHOSTTY_QUERY_SCRIPT")
                 if 'tell application "System Events"' in script:
                     out = _APPLE_SEP.join([frontmost_app_box[0], "com.apple.Safari", "400", "Apple"])
                     return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
@@ -373,15 +365,17 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat = MacOSPlatform(cfg, env={"HOME": td}, cache_dir=Path(td) / "cache")
             plat.beep = lambda kind: beeps.append(kind)  # type: ignore[method-assign]
 
-            # Case 1: Same Ghostty surface -> direct input text succeeds via JXA stdin without argv/env exposure or clipboard touch
+            # Case 1: Same Ghostty surface -> single JXA invocation via stdin without argv/env exposure or clipboard touch
+            osa_before_ok = len(osa_invocations)
             out_ok = plat.deliver_text(tricky_text, seq_id=1, origin_window=origin)
             self.assertTrue(out_ok.pasted)
             self.assertFalse(out_ok.clipboard)
             self.assertEqual(out_ok.reason, "ok")
             self.assertEqual(out_ok.fg_process, "Ghostty")
+            self.assertEqual(len(osa_invocations) - osa_before_ok, 1)
             last_cmd, last_stdin, last_input, last_env = osa_invocations[-1]
             self.assertEqual(last_cmd[1:3], ["-l", "JavaScript"])
-            self.assertEqual(last_cmd[5:], ["--", "surf-origin-1"])
+            self.assertEqual(last_cmd[5:], ["--", "surf-origin-1", "aaaaaaaa"])
             self.assertIsNone(last_stdin)
             self.assertEqual(last_input, tricky_text)
             self.assertTrue(all(tricky_text not in tok and "第二行" not in tok for tok in last_cmd))
@@ -397,7 +391,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             # Case 2: User switched split or tab inside Ghostty -> focus_changed, keeps clipboard, plays focus cue
             verdict_box[0] = "focus_changed"
+            osa_before_split = len(osa_invocations)
             out_split_drift = plat.deliver_text("切分屏后的文本", seq_id=2, origin_window=origin)
+            self.assertEqual(len(osa_invocations) - osa_before_split, 1)
             self.assertFalse(out_split_drift.pasted)
             self.assertTrue(out_split_drift.clipboard)
             self.assertEqual(out_split_drift.reason, "focus_changed")
@@ -423,7 +419,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertTrue(out_denied.clipboard)
             self.assertIn("automation_denied", out_denied.reason)
             self.assertNotIn("未授权文本", out_denied.reason)
-            # Only pre-query (1) + single JXA input attempt (1); NEVER falls back to argv or retries inputText!
+            # Exactly one osascript attempt (single JXA invocation); NEVER pre-queries, falls back to argv, or retries inputText!
+            self.assertEqual(len(osa_invocations) - osa_before_denied, 1)
             jxa_denied_calls = [c for c in osa_invocations[osa_before_denied:] if "-l" in c[0]]
             self.assertEqual(len(jxa_denied_calls), 1)
 
@@ -7872,53 +7869,65 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td))
             try:
                 orig_token = ForegroundWindow(
-                    101, "Ghostty", "claude [#aaaa1111]", GHOSTTY_BUNDLE_ID,
+                    101, "Ghostty", "claude [#AAAA1111]", GHOSTTY_BUNDLE_ID,
                     surface_id="surf-1", tty="/dev/ttys001", pid=500, app_instances=1,
-                    raw_ax_title="claude [#aaaa1111]",
+                    raw_ax_title="claude [#AAAA1111]",
                 )
                 orig_ax_only = ForegroundWindow(
                     101, "Ghostty", "shell", GHOSTTY_BUNDLE_ID,
                     surface_id="surf-1", tty="/dev/ttys001", pid=500, app_instances=1,
-                    raw_ax_title="codex [#aaaa1111]",
+                    raw_ax_title="codex [codex:#AAbb1122] [@devbox]",
                 )
                 orig_plain = ForegroundWindow(
                     101, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID,
                     surface_id="surf-1", tty="/dev/ttys001", pid=500, app_instances=1,
                 )
 
-                # 1) Same surface_id + same token -> proceeds to _GHOSTTY_INPUT_SCRIPT & succeeds
-                with (
-                    mock.patch.object(
-                        plat, "_query_ghostty_terminal_ex",
-                        return_value=("ok_front", ("surf-1", "claude [#aaaa1111] ✻", "/dev/ttys001", td, 500)),
-                    ) as m_q_same,
-                    mock.patch.object(
-                        plat, "_run_osascript",
-                        return_value=subprocess.CompletedProcess(["osascript"], 0, "ok\n", ""),
-                    ) as m_in_same,
+                # 1) Tagged origin (title or raw_ax_title) -> ZERO _query_ghostty_terminal_ex calls,
+                #    ONLY 1 osascript call with lowercase expected_token passed as argv[1]
+                for orig_case, expected_tok in (
+                    (orig_token, "aaaa1111"),
+                    (orig_ax_only, "aabb1122"),
                 ):
-                    out_same = plat.deliver_text("same session", seq_id=1, origin_window=orig_token)
-                self.assertTrue(out_same.pasted)
-                self.assertEqual(out_same.reason, "ok")
-                m_q_same.assert_called_once()
-                m_in_same.assert_called_once()
-                self.assertEqual(m_in_same.call_args.kwargs["language"], "JavaScript")
-                self.assertEqual(m_in_same.call_args.kwargs["input_text"], "same session")
-                self.assertNotIn("same session", m_in_same.call_args.args[0])
+                    with (
+                        mock.patch.object(
+                            plat, "_query_ghostty_terminal_ex",
+                            side_effect=AssertionError("must NOT pre-query Ghostty separately"),
+                        ),
+                        mock.patch.object(
+                            plat, "_run_osascript",
+                            return_value=subprocess.CompletedProcess(["osascript"], 0, "ok\n", ""),
+                        ) as m_in_same,
+                    ):
+                        out_same = plat.deliver_text("same session", seq_id=1, origin_window=orig_case)
+                    self.assertTrue(out_same.pasted)
+                    self.assertEqual(out_same.reason, "ok")
+                    m_in_same.assert_called_once()
+                    self.assertEqual(
+                        m_in_same.call_args.args[0],
+                        ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-1", expected_tok],
+                    )
+                    self.assertEqual(m_in_same.call_args.kwargs["language"], "JavaScript")
+                    self.assertEqual(m_in_same.call_args.kwargs["input_text"], "same session")
+                    self.assertNotIn("same session", m_in_same.call_args.args[0])
 
-                # 2) Same surface_id + A->B different token (both title and raw_ax_title origin) ->
-                #    blocks with focus_changed, falls back to clipboard, NEVER runs _GHOSTTY_INPUT_SCRIPT
-                for orig_case in (orig_token, orig_ax_only):
+                # 2) Single JXA reports session_conflict or focus_changed ->
+                #    falls back to clipboard with fg_process='Ghostty' in 1 osascript call
+                for orig_case, expected_tok, jxa_verdict in (
+                    (orig_token, "aaaa1111", "session_conflict\n"),
+                    (orig_ax_only, "aabb1122", "session_conflict\n"),
+                    (orig_token, "aaaa1111", "focus_changed\n"),
+                ):
                     copied: list[str] = []
                     with (
                         mock.patch.object(
                             plat, "_query_ghostty_terminal_ex",
-                            return_value=("ok_front", ("surf-1", "claude [#bbbb2222]", "/dev/ttys001", td, 500)),
+                            side_effect=AssertionError("must NOT pre-query Ghostty separately"),
                         ),
                         mock.patch.object(
                             plat, "_run_osascript",
-                            side_effect=AssertionError("must NOT invoke _GHOSTTY_INPUT_SCRIPT on token conflict"),
-                        ),
+                            return_value=subprocess.CompletedProcess(["osascript"], 0, jxa_verdict, ""),
+                        ) as m_in_diff,
                         mock.patch.object(plat, "_copy_to_clipboard", side_effect=lambda t: (copied.append(t), True)[1]),
                         mock.patch.object(plat, "beep"),
                     ):
@@ -7928,54 +7937,42 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     self.assertEqual(out_diff.reason, "focus_changed")
                     self.assertEqual(out_diff.fg_process, "Ghostty")
                     self.assertEqual(copied, ["for session A"])
+                    m_in_diff.assert_called_once()
+                    self.assertEqual(
+                        m_in_diff.call_args.args[0],
+                        ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-1", expected_tok],
+                    )
 
-                # 3) Single-sided missing token (live title has no token) -> passes through to _GHOSTTY_INPUT_SCRIPT
+                # 3) Atomic JXA reports not_frontmost -> resolves real frontmost process (e.g. Safari)
+                #    and falls back to clipboard
+                copied_nf: list[str] = []
                 with (
                     mock.patch.object(
                         plat, "_query_ghostty_terminal_ex",
-                        return_value=("ok_front", ("surf-1", "zsh", "/dev/ttys001", td, 500)),
+                        side_effect=AssertionError("must NOT pre-query Ghostty separately"),
                     ),
                     mock.patch.object(
                         plat, "_run_osascript",
-                        return_value=subprocess.CompletedProcess(["osascript"], 0, "ok\n", ""),
-                    ) as m_in_untagged,
+                        return_value=subprocess.CompletedProcess(["osascript"], 0, "not_frontmost\n", ""),
+                    ) as m_in_nf,
+                    mock.patch.object(
+                        plat, "_query_frontmost_process_and_title",
+                        return_value=("Safari", "com.apple.Safari", "Apple", 400),
+                    ) as m_front,
+                    mock.patch.object(plat, "_copy_to_clipboard", side_effect=lambda t: (copied_nf.append(t), True)[1]),
+                    mock.patch.object(plat, "beep"),
                 ):
-                    out_untagged = plat.deliver_text("untagged live", seq_id=3, origin_window=orig_token)
-                self.assertTrue(out_untagged.pasted)
-                m_in_untagged.assert_called_once()
+                    out_nf = plat.deliver_text("drifted", seq_id=4, origin_window=orig_token)
+                self.assertFalse(out_nf.pasted)
+                self.assertTrue(out_nf.clipboard)
+                self.assertEqual(out_nf.reason, "focus_changed")
+                self.assertEqual(out_nf.fg_process, "Safari")
+                self.assertEqual(copied_nf, ["drifted"])
+                m_in_nf.assert_called_once()
+                m_front.assert_called_once()
 
-                # 4) Query returns not_frontmost (reports real frontmost process e.g. Safari) OR surface_id changed ->
-                #    immediately blocks without _GHOSTTY_INPUT_SCRIPT
-                for pre_res, expected_fg_proc in (
-                    (("not_frontmost", None), "Safari"),
-                    (("ok_front", ("surf-2", "claude [#aaaa1111]", "/dev/ttys002", td, 501)), "Ghostty"),
-                ):
-                    copied_nf: list[str] = []
-                    with (
-                        mock.patch.object(plat, "_query_ghostty_terminal_ex", return_value=pre_res),
-                        mock.patch.object(
-                            plat, "_query_frontmost_process_and_title",
-                            return_value=("Safari", "com.apple.Safari", "Apple", 400),
-                        ) as m_front,
-                        mock.patch.object(
-                            plat, "_run_osascript",
-                            side_effect=AssertionError("must NOT invoke _GHOSTTY_INPUT_SCRIPT"),
-                        ),
-                        mock.patch.object(plat, "_copy_to_clipboard", side_effect=lambda t: (copied_nf.append(t), True)[1]),
-                        mock.patch.object(plat, "beep"),
-                    ):
-                        out_nf = plat.deliver_text("drifted", seq_id=4, origin_window=orig_token)
-                    self.assertFalse(out_nf.pasted)
-                    self.assertTrue(out_nf.clipboard)
-                    self.assertEqual(out_nf.reason, "focus_changed")
-                    self.assertEqual(out_nf.fg_process, expected_fg_proc)
-                    self.assertEqual(copied_nf, ["drifted"])
-                    if pre_res[0] == "not_frontmost":
-                        m_front.assert_called_once()
-                    else:
-                        m_front.assert_not_called()
-
-                # 5) origin_window without token -> ZERO calls to _query_ghostty_terminal_ex
+                # 4) origin_window without token -> ZERO calls to _query_ghostty_terminal_ex,
+                #    single osascript call WITHOUT argv[1]
                 with (
                     mock.patch.object(
                         plat, "_query_ghostty_terminal_ex",
@@ -7989,23 +7986,20 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     out_plain = plat.deliver_text("plain shell", seq_id=5, origin_window=orig_plain)
                 self.assertTrue(out_plain.pasted)
                 m_in_plain.assert_called_once()
+                self.assertEqual(
+                    m_in_plain.call_args.args[0],
+                    ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-1"],
+                )
 
-                # 6) Cancellation triggered during _query_ghostty_terminal_ex (with real CancelToken + try_commit):
-                #    returns cancelled, neither pastes nor writes clipboard nor misreports focus_changed
+                # 5) Pre-commit cancellation (via CancelToken) -> returns cancelled, zero osascript/clipboard calls
                 tok = CancelToken()
-
-                def _query_then_cancel(*, deadline=None):
-                    del deadline
-                    self.assertTrue(tok.cancel("user_cancelled"), "cancel_token must not be committed before precheck completes")
-                    return "ok_front", ("surf-1", "claude [#bbbb2222]", "/dev/ttys001", td, 500)
-
+                self.assertTrue(tok.cancel("user_cancelled"))
                 with (
-                    mock.patch.object(plat, "_query_ghostty_terminal_ex", side_effect=_query_then_cancel),
                     mock.patch.object(plat, "_run_osascript", side_effect=AssertionError("must not paste when cancelled")),
                     mock.patch.object(plat, "_copy_to_clipboard", side_effect=AssertionError("must not copy when cancelled")),
                 ):
                     out_cancel = plat.deliver_text(
-                        "cancelled mid-check",
+                        "cancelled pre-check",
                         seq_id=6,
                         origin_window=orig_token,
                         is_cancelled=tok.is_cancelled,
@@ -8015,36 +8009,35 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertFalse(out_cancel.clipboard)
                 self.assertEqual(out_cancel.reason, "cancelled")
 
-                # 6b) Cancellation triggered during not_frontmost frontmost-process lookup ->
-                #     returns cancelled and NEVER triggers on_fallback / clipboard write
-                tok_nf = CancelToken()
+                # 5b) Cancellation racing at before_commit boundary -> returns cancelled without osascript
+                tok_commit = CancelToken()
 
-                def _front_then_cancel(*, deadline=None):
-                    del deadline
-                    self.assertTrue(tok_nf.cancel("user_cancelled"))
-                    return "Safari", "com.apple.Safari", "Apple", 400
+                def _cancel_on_commit() -> bool:
+                    self.assertTrue(tok_commit.cancel("user_cancelled"))
+                    return tok_commit.try_commit()
 
                 with (
-                    mock.patch.object(plat, "_query_ghostty_terminal_ex", return_value=("not_frontmost", None)),
-                    mock.patch.object(plat, "_query_frontmost_process_and_title", side_effect=_front_then_cancel),
                     mock.patch.object(plat, "_run_osascript", side_effect=AssertionError("must not paste when cancelled")),
                     mock.patch.object(plat, "_copy_to_clipboard", side_effect=AssertionError("must not copy when cancelled")),
                 ):
-                    out_cancel_nf = plat.deliver_text(
-                        "cancelled mid-frontmost-lookup",
+                    out_cancel_commit = plat.deliver_text(
+                        "cancelled at commit",
                         seq_id=61,
                         origin_window=orig_token,
-                        is_cancelled=tok_nf.is_cancelled,
-                        before_commit=tok_nf.try_commit,
+                        is_cancelled=tok_commit.is_cancelled,
+                        before_commit=_cancel_on_commit,
                     )
-                self.assertFalse(out_cancel_nf.pasted)
-                self.assertFalse(out_cancel_nf.clipboard)
-                self.assertEqual(out_cancel_nf.reason, "cancelled")
+                self.assertFalse(out_cancel_commit.pasted)
+                self.assertFalse(out_cancel_commit.clipboard)
+                self.assertEqual(out_cancel_commit.reason, "cancelled")
 
-                # 7) Permission denied / query error ("unavailable", None) -> falls through to _GHOSTTY_INPUT_SCRIPT
+                # 6) Permission denied (-1743) -> single osascript attempt, falls back to clipboard
                 copied_err: list[str] = []
                 with (
-                    mock.patch.object(plat, "_query_ghostty_terminal_ex", return_value=("unavailable", None)),
+                    mock.patch.object(
+                        plat, "_query_ghostty_terminal_ex",
+                        side_effect=AssertionError("must NOT pre-query Ghostty separately"),
+                    ),
                     mock.patch.object(
                         plat, "_run_osascript",
                         return_value=subprocess.CompletedProcess(
@@ -9430,11 +9423,20 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertEqual(cp_comp.returncode, 0, cp_comp.stderr)
             self.assertTrue(compiled.is_file())
 
-        def _run_stubbed_jxa(mode: str, target_id: str, payload: str) -> subprocess.CompletedProcess[str]:
+        def _run_stubbed_jxa(
+            mode: str,
+            target_id: str,
+            payload: str,
+            *,
+            expected_token: str | None = None,
+            cur_name: str = "",
+        ) -> subprocess.CompletedProcess[str]:
             wrapper = (
                 "function run(argv) {\n"
                 "    var __captured = [];\n"
+                "    var __nameCalls = 0;\n"
                 f"    var __mode = {json.dumps(mode)};\n"
+                f"    var __curName = {json.dumps(cur_name)};\n"
                 "    var __fakeApplication = function(bid) {\n"
                 "        return {\n"
                 '            running: function() { return __mode !== "not_running"; },\n'
@@ -9455,7 +9457,24 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "                    selectedTab: function() {\n"
                 "                        return {\n"
                 "                            focusedTerminal: function() {\n"
-                '                                return { id: function() { return __mode === "other_surface" ? "surf-other" : "surf-42"; } };\n'
+                "                                return {\n"
+                '                                    id: function() { return __mode === "other_surface" ? "surf-other" : "surf-42"; },\n'
+                "                                    name: function() {\n"
+                "                                        __nameCalls += 1;\n"
+                '                                        if (__mode === "name_denied") {\n'
+                '                                            var e3 = new Error("Not authorized to send Apple events to Ghostty. (-1743)");\n'
+                "                                            e3.errorNumber = -1743;\n"
+                "                                            throw e3;\n"
+                "                                        }\n"
+                '                                        if (__mode === "name_err") {\n'
+                '                                            var e4 = new Error("Transient name read error.");\n'
+                "                                            e4.errorNumber = -1728;\n"
+                "                                            throw e4;\n"
+                "                                        }\n"
+                '                                        if (__mode === "name_null") return null;\n'
+                "                                        return __curName;\n"
+                "                                    }\n"
+                "                                };\n"
                 "                            }\n"
                 "                        };\n"
                 "                    }\n"
@@ -9469,11 +9488,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 f"{_GHOSTTY_INPUT_SCRIPT}\n"
                 "        return run(argv);\n"
                 "    })(__fakeApplication);\n"
-                "    return JSON.stringify({verdict: __verdict, captured: __captured});\n"
+                "    return JSON.stringify({verdict: __verdict, captured: __captured, nameCalls: __nameCalls});\n"
                 "}\n"
             )
+            cmd = [osa_bin, "-l", "JavaScript", "-e", wrapper, "--", target_id]
+            if expected_token is not None:
+                cmd.append(expected_token)
             return subprocess.run(
-                [osa_bin, "-l", "JavaScript", "-e", wrapper, "--", target_id],
+                cmd,
                 input=payload,
                 capture_output=True,
                 text=True,
@@ -9484,26 +9506,158 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             )
 
         tricky_utf8 = '中文测试 "double" \'single\' \\backslash\\\nline2\r\nline3\t🚀'
-        for mode, tid, payload, exp_rc, exp_verdict, exp_cap in (
-            ("ok", "surf-42", tricky_utf8, 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}]),
-            ("ok", "surf-42", "", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": "", "to": "surf-42"}]),
-            ("not_running", "surf-42", tricky_utf8, 0, "not_frontmost", []),
-            ("not_frontmost", "surf-42", tricky_utf8, 0, "not_frontmost", []),
-            ("no_window", "surf-42", tricky_utf8, 0, "focus_changed", []),
-            ("other_surface", "surf-42", tricky_utf8, 0, "focus_changed", []),
-            ("lookup_err", "surf-42", tricky_utf8, 0, "focus_changed", []),
-            ("ok", "", tricky_utf8, 0, "focus_changed", []),
-            ("denied", "surf-42", tricky_utf8, 1, None, None),
+        for mode, tid, payload, exp_tok, cname, exp_rc, exp_verdict, exp_cap, exp_name_calls in (
+            ("ok", "surf-42", tricky_utf8, None, "claude [#bbbb2222]", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}], 0),
+            ("ok", "surf-42", "", None, "", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": "", "to": "surf-42"}], 0),
+            ("not_running", "surf-42", tricky_utf8, "aaaa1111", "", 0, "not_frontmost", [], 0),
+            ("not_frontmost", "surf-42", tricky_utf8, "aaaa1111", "", 0, "not_frontmost", [], 0),
+            ("no_window", "surf-42", tricky_utf8, "aaaa1111", "", 0, "focus_changed", [], 0),
+            ("other_surface", "surf-42", tricky_utf8, "aaaa1111", "claude [#aaaa1111]", 0, "focus_changed", [], 0),
+            ("lookup_err", "surf-42", tricky_utf8, "aaaa1111", "", 0, "focus_changed", [], 0),
+            ("ok", "", tricky_utf8, "aaaa1111", "claude [#aaaa1111]", 0, "focus_changed", [], 0),
+            ("denied", "surf-42", tricky_utf8, "aaaa1111", "", 1, None, None, 0),
+            # Token guard branches on verified exact surface_id:
+            ("ok", "surf-42", tricky_utf8, "aaaa1111", "claude · ~/repo [#AAAA1111] ✻ [@devbox]", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}], 1),
+            ("ok", "surf-42", tricky_utf8, "aaaa1111", "claude · ~/repo [#bbbb2222] [@devbox]", 0, "session_conflict", [], 1),
+            ("ok", "surf-42", tricky_utf8, "aaaa1111", "zsh", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}], 1),
+            ("ok", "surf-42", tricky_utf8, "aaaa1111", "", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}], 1),
+            ("name_null", "surf-42", tricky_utf8, "aaaa1111", "", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}], 1),
+            ("name_err", "surf-42", tricky_utf8, "aaaa1111", "", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}], 1),
+            ("name_denied", "surf-42", tricky_utf8, "aaaa1111", "", 1, None, None, 1),
+            # Explicit Windows shell title & path bare UUID veto -> curToken="" -> not mistaken for conflict
+            ("ok", "surf-42", tricky_utf8, "aaaa1111", "pwsh | C:/work/[#bbbb2222]", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}], 1),
+            ("ok", "surf-42", tricky_utf8, "aaaa1111", "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}], 1),
         ):
-            cp = _run_stubbed_jxa(mode, tid, payload)
-            self.assertEqual(cp.returncode, exp_rc, f"mode={mode}: {cp.stderr}")
+            cp = _run_stubbed_jxa(mode, tid, payload, expected_token=exp_tok, cur_name=cname)
+            self.assertEqual(cp.returncode, exp_rc, f"mode={mode} tok={exp_tok} cname={cname!r}: {cp.stderr}")
             if exp_rc == 0:
                 parsed = json.loads(cp.stdout)
-                self.assertEqual(parsed["verdict"], exp_verdict, f"mode={mode}: {parsed}")
-                self.assertEqual(parsed["captured"], exp_cap, f"mode={mode}: {parsed}")
+                self.assertEqual(parsed["verdict"], exp_verdict, f"mode={mode} tok={exp_tok} cname={cname!r}: {parsed}")
+                self.assertEqual(parsed["captured"], exp_cap, f"mode={mode} tok={exp_tok} cname={cname!r}: {parsed}")
+                self.assertEqual(parsed["nameCalls"], exp_name_calls, f"mode={mode} tok={exp_tok}: {parsed}")
             else:
                 self.assertIn("-1743", cp.stderr)
                 self.assertNotIn("中文测试", cp.stderr)
+
+        # 2b. Pure JS differential parity check via real `osascript -l JavaScript` (zero Ghostty GUI / keystrokes):
+        #     Verify _GHOSTTY_INPUT_SCRIPT's extractTitleSessionToken matches Python parse_window_title_hint across supported title formats.
+        from agent_voice_input.session_model import parse_window_title_hint
+
+        diff_titles: list[str] = [
+            "",
+            "   \t\n  ",
+            "feat/codex-config",
+            "[1/2] zsh",
+            "short [#12345]",
+            "short [claude:1234567]",
+            "claude [#123456]x",
+            "claude [#123456] [@dev]foo",
+            "claude [#123456] 中文",
+            "claude [claude:#DEADBEEF]",
+            "codex [codex:12345678]",
+            "agy [agy:#a1b2c3d4]",
+            "CLAUDE [CLAUDE:#12345678-1111-2222-3333-444444444444]",
+            "agy · ~/repo [#a1b2c3d4]",
+            "claude [§AbCdEf] [@devbox]",
+            "codex [#1a2b3c][@devbox]",
+            "claude [#12345678-1111-2222-3333-444444444444] [@prod]",
+            "codex 12345678-1111-2222-3333-444444444444",
+            "0196ABCD-1111-4222-8333-444444444444 - codex [@gpu]",
+            "old [#11112222] new [#33334444]",
+            "old [claude:#11112222] new [codex:#33334444]",
+            "11111111-1111-1111-1111-111111111111 22222222-2222-2222-2222-222222222222",
+            "12345678-1111-2222-3333-444444444444 [#aabbccdd] [claude:#DEADBEEF]",
+            "12345678-1111-2222-3333-444444444444 [#aabbccdd]",
+            "[#11112222] [@host1] [#33334444] [@host2]",
+            "[@onlyhost]",
+            # Bare UUIDs adjacent to POSIX/Windows path separators are excluded
+            "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444",
+            "[2/2] root@box:/mnt/12345678-1111-4222-8333-444444444444",
+            r"C:\mnt\12345678-1111-4222-8333-444444444444",
+            r"dev@win:C:\work\12345678-1111-4222-8333-444444444444",
+            "~/12345678-1111-4222-8333-444444444444/sub",
+            "12345678-1111-4222-8333-444444444444/sub",
+            r"12345678-1111-4222-8333-444444444444\sub",
+            "a12345678-1111-4222-8333-444444444444",
+            "12345678-1111-4222-8333-444444444444-extra",
+            "dev@box:/mnt/12345678-1111-4222-8333-444444444444 [codex:#a1b2c3d4]",
+            "dev@box:/mnt/12345678-1111-4222-8333-444444444444 [#a1b2c3d4]",
+            # Explicit Windows shell titles veto token extraction
+            "pwsh | C:/work/[#12345678]",
+            "pwsh · ~/work/[#12345678]",
+            "[1/2] Administrator: pwsh | C:/work/[#12345678]",
+            r"管理员: powershell | C:\work\[claude:#12345678]",
+            "0:0.1* ● 管理员:PS C:\\work\\[#12345678]",
+            "cmd | C:/work/12345678-1234-1234-1234-1234567890ab",
+            "PS ~/work/12345678-1111-4222-8333-444444444444",
+            "PS ~/work/[#12345678]",
+            "PS ~",
+            "PS ~foo [#12345678]",
+            r"PS C:\work\[#12345678]",
+            r"PS \\server\share\[#12345678]",
+            "PS //server/share/[#12345678]",
+            r"C:\work\[#12345678]",
+            "C:/work/[#12345678]",
+        ]
+        conflict_pairs: list[tuple[str, str]] = [
+            ("claude [#aaaa1111]", "claude [#AAAA1111] [@devbox]"),
+            ("claude [#aaaa1111]", "claude [#bbbb2222]"),
+            ("claude [claude:#DEADBEEF]", "codex [#deadbeef]"),
+            ("claude [claude:#DEADBEEF]", "codex [#cafebabe]"),
+            ("claude [#aaaa1111]", "zsh"),
+            ("claude [#aaaa1111]", "pwsh | C:/work/[#bbbb2222]"),
+            ("claude [#aaaa1111]", "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444"),
+            ("codex 11111111-1111-1111-1111-111111111111", "codex 22222222-2222-2222-2222-222222222222"),
+            ("codex 11111111-1111-1111-1111-111111111111", "codex 11111111-1111-1111-1111-111111111111 [@box]"),
+            ("zsh", "claude [#bbbb2222]"),
+        ]
+        diff_harness = (
+            "function run(argv) {\n"
+            f"    var __titles = {json.dumps(diff_titles)};\n"
+            f"    var __pairs = {json.dumps(conflict_pairs)};\n"
+            "    var __extract = (function() {\n"
+            f"{_GHOSTTY_INPUT_SCRIPT}\n"
+            "        return extractTitleSessionToken;\n"
+            "    })();\n"
+            "    var __toks = [];\n"
+            "    for (var i = 0; i < __titles.length; i++) __toks.push(__extract(__titles[i]));\n"
+            "    var __conflicts = [];\n"
+            "    for (var j = 0; j < __pairs.length; j++) {\n"
+            "        var oTok = __extract(__pairs[j][0]);\n"
+            "        var cTok = __extract(__pairs[j][1]);\n"
+            "        __conflicts.push(Boolean(oTok && cTok && cTok !== oTok));\n"
+            "    }\n"
+            "    return JSON.stringify({tokens: __toks, conflicts: __conflicts});\n"
+            "}\n"
+        )
+        cp_diff = subprocess.run(
+            [osa_bin, "-l", "JavaScript", "-e", diff_harness],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(cp_diff.returncode, 0, cp_diff.stderr)
+        diff_res = json.loads(cp_diff.stdout)
+        py_tokens = [
+            (h.session_token.lower() if (h := parse_window_title_hint(t)) is not None else "")
+            for t in diff_titles
+        ]
+        self.assertEqual(len(diff_res["tokens"]), len(diff_titles))
+        for title, jxa_tok, py_tok in zip(diff_titles, diff_res["tokens"], py_tokens):
+            self.assertEqual(
+                jxa_tok,
+                py_tok,
+                msg=f"JXA extractTitleSessionToken diverged from Python parse_window_title_hint for {title!r}: jxa={jxa_tok!r} py={py_tok!r}",
+            )
+        py_conflicts = [
+            _has_conflicting_session_token(orig_t, cur_t)
+            for orig_t, cur_t in conflict_pairs
+        ]
+        self.assertEqual(diff_res["conflicts"], py_conflicts)
 
         # 3. _summarize_osascript_error only extracts trailing negative OSStatus code, NEVER parenthesized numbers from echoed speech
         self.assertEqual(
@@ -10192,6 +10346,90 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertIn("normalizeTerminalTitleForDrift", swift_src)
                 self.assertIn("extractTitleSessionToken", swift_src)
                 self.assertIn("matchesPasteTitleExpectation", swift_src)
+            finally:
+                plat.close()
+
+    def test_macos_dedicated_ssh_client_title_drift_and_paste_guard(self) -> None:
+        """macOS dedicated SSH clients (e.g. Termius) enforce title drift and emit expect_title/expect_session_token without expanding MACOS_TERMINALS."""
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(
+                Config(),
+                env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none", "TMUX": "/tmp/tmux-1000/default,1,0"},
+                cache_dir=Path(td) / "c_ssh_guard",
+            )
+            try:
+                orig_prod = ForegroundWindow(
+                    hwnd=501,
+                    process="Termius",
+                    title="prod",
+                    bundle_id="com.termius-dmg.mac",
+                    raw_ax_title="prod",
+                )
+                cur_dev = ForegroundWindow(
+                    hwnd=501,
+                    process="Termius",
+                    title="dev",
+                    bundle_id="com.termius-dmg.mac",
+                    raw_ax_title="dev",
+                )
+                self.assertFalse(plat.is_allowed_terminal(orig_prod))
+                self.assertTrue(plat._is_focus_drifted(orig_prod, cur_dev))
+
+                plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                plat._shim_caps = frozenset({"paste_clip"})
+                plat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+                plat.beep = lambda kind: None  # type: ignore[method-assign]
+                seen_rpcs: list[dict[str, Any]] = []
+
+                def _fake_rpc(payload: dict[str, Any], *a: Any, **kw: Any) -> dict[str, Any]:
+                    del a, kw
+                    if payload.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    seen_rpcs.append(dict(payload))
+                    if payload.get("force_clipboard_only") is True:
+                        return {"ok": True, "clipboard": True, "clipboard_seq": 10}
+                    return {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Termius"}
+
+                plat._shim_rpc = _fake_rpc  # type: ignore[method-assign]
+                with (
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=cur_dev),
+                    mock.patch.object(
+                        plat, "_invoke_tmux_buffer_delivery", side_effect=AssertionError("SSH client must never use local tmux")
+                    ),
+                ):
+                    out_drift = plat.deliver_text("cmd for prod", seq_id=80, origin_window=orig_prod)
+                self.assertFalse(out_drift.pasted)
+                self.assertTrue(out_drift.clipboard)
+                self.assertEqual(out_drift.reason, "focus_changed")
+                self.assertEqual(len(seen_rpcs), 1)
+                self.assertTrue(seen_rpcs[0].get("force_clipboard_only"))
+
+                # Same tab -> sends paste_clip with expect_title="prod" and skips local $TMUX
+                seen_rpcs.clear()
+                with (
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig_prod),
+                    mock.patch.object(
+                        plat, "_invoke_tmux_buffer_delivery", side_effect=AssertionError("SSH client must never use local tmux")
+                    ),
+                ):
+                    out_ok = plat.deliver_text("cmd for prod", seq_id=81, origin_window=orig_prod)
+                self.assertTrue(out_ok.pasted)
+                self.assertEqual(len(seen_rpcs), 1)
+                self.assertEqual(seen_rpcs[0].get("expect_title"), "prod")
+                self.assertNotIn("expect_session_token", seen_rpcs[0])
+
+                # Legacy shim fg_window reply missing ax_title still populates raw_ax_title for dedicated SSH clients
+                plat._shim_rpc = lambda payload, *a, **kw: {  # type: ignore[method-assign]
+                    "ok": True,
+                    "process": "Termius",
+                    "bundle_id": "com.termius-dmg.mac",
+                    "title": "prod",
+                    "pid": 777,
+                    "hwnd": 501,
+                    "ax_trusted": True,
+                }
+                probe = plat._query_frontmost_probe(shim_only=True)
+                self.assertEqual(probe.raw_ax_title, "prod")
             finally:
                 plat.close()
 
