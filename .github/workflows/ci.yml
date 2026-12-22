@@ -182,9 +182,9 @@ jobs:
             ok=0
             for attempt in 1 2 3; do
               echo "apt-get attempt ${attempt}/3 (download timeout=120s): ${pkgs[*]}"
-              if timeout -k 10s 60s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+              if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a timeout -k 10s 60s \
                    apt-get "${apt_opts[@]}" update \
-                 && timeout -k 10s 120s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                 && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a timeout -k 10s 120s \
                    apt-get "${apt_opts[@]}" install -y --no-install-recommends --download-only "${pkgs[@]}"; then
                 sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
                   apt-get install -y --no-install-recommends "${pkgs[@]}"
@@ -582,9 +582,9 @@ jobs:
           ok=0
           for attempt in 1 2 3; do
             echo "apt-get desktop stack attempt ${attempt}/3 (download timeout=150s)"
-            if timeout -k 10s 60s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+            if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a timeout -k 10s 60s \
                  apt-get "${apt_opts[@]}" update \
-               && timeout -k 10s 150s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+               && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a timeout -k 10s 150s \
                  apt-get "${apt_opts[@]}" install -y --no-install-recommends --download-only "${pkgs[@]}"; then
               sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
                 apt-get install -y --no-install-recommends "${pkgs[@]}"
