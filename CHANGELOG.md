@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.13] - 2026-12-22
+
+### Added
+- **Center-screen high-salience alert HUD with single-toast protection**:
+  - Defined 12 `CENTER_HUD_STATES` (`no_mic`, `mic_permission`, `mic_unavailable`, `mic_no_stream`, `queue_full`, `missing_asr_key`, `config_drift`, `wayland_scope_unsupported`, `capture_failed`, `mic_disconnected`, `initial_silence`, `max_duration`) rendered as larger centered alert capsules at 45% workspace height on macOS (`HudPanel.swift` / `HudLayout.swift`, with independent multi-screen toast anchor isolation and optional `--dump-hud-png` headless preview export) and Windows (`HudPill.cs`, with per-monitor DPI scaling and fresh foreground monitor/DPI sampling), and escalated to D-Bus Critical (`urgency=2`) on Linux (`platform_linux.py`) while keeping `ui.position` scoped to `"bottom" | "top"`.
+  - Added single-toast protection under `_hud_lock` (`daemon.py`) so active centered alerts (including persistent `initial_silence` dead-mic warnings and timed critical alerts) are never clobbered by background completions, main-slot refreshes, deferred-paste notifications, or stale `mic_no_stream` updates, while still closing main pills cleanly and forwarding Linux retryable failures to their standalone non-transient alert slot.
+  - Added an immediate `5000 ms` centered `max_duration` toast on auto-stop (`stop_reason="max_duration"`, decoupled from `shim_disconnected` PTT stops) and an explicit `beep("error")` audio cue on `queue_full`.
+- **12 high-density user-journey scenario tests, native compound clipboard self-checks, and inline-hotwords benchmark regression mode**:
+  - Added 12 user-journey regression tests across daemon, capture lane, pipeline, Linux/macOS/Windows bridges, clipboard ownership loss + `failed/` retry, busy-restart guards, and JSONL shim crash recovery.
+  - Extended macOS `mac_shim/SelfCheck.swift` and Windows `win_shim/SelfCheck.cs` with byte-for-byte compound clipboard (`PNG + RTF + plain text`) restore and user-copy preservation checks across rapid-fire and post-window pastes.
+  - Added `--inline-hotwords` regression suite mode to `.agents/skills/voice-eval/scripts/bench_refiner.py` with unit coverage in `tests/test_eval_recordings.py`.
+
 ## [0.27.12] - 2026-12-22
 
 ### Changed
