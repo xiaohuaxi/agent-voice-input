@@ -174,10 +174,33 @@ agent-voice-input diagnose [--last N] [--hours H] [--json]           # Latency p
 agent-voice-input retry --list                                       # Stashed clips (default copies to clipboard; --paste / retry 1 --dry-run)
 agent-voice-input hotwords list|check|add|remove|path                # Manage personal.txt glossary
 agent-voice-input once --duration 4 --dry-run                        # Test pipeline without pasting
+agent-voice-input transcribe --json                                  # Stateless programmatic JSON transcription from stdin
 agent-voice-input integrate [--status] [--dry-run] [--json]          # Optional multi-window hooks
 agent-voice-input install-service|uninstall-service|service-status   # Native Windows zero-UAC autostart
 agent-voice-input key-test                                           # Inspect raw key scancodes
 ```
+
+<details>
+<summary>Programmatic transcription contract (<code>transcribe --json</code> &amp; Python API)</summary>
+
+- **CLI flags**: Accepts only `--config` (and `--json`); explicitly rejects other top-level override flags (`--asr`, `--refiner`, `--hotkey`, etc.) with `error_code="invalid_request"` and exit code `2` before reading stdin, decoding, or making any network calls.
+- **Minimal stdin request & stdout single-line JSON response**:
+  ```json
+  {"schema_version":1,"request_id":"req-1","audio_format":"webm_opus","audio_base64":"<raw-base64>","refine":false,"hotwords":["Kubernetes"],"context":"Optional Stage 2 hint","timeout_ms":15000}
+  ```
+  ```json
+  {"schema_version":1,"request_id":"req-1","ok":true,"text":"...","raw_text":"...","refined":false,"provider":"dashscope","model":"qwen3-asr-flash","refiner_provider":"","refiner_model":"","refine_fallback":false,"refine_error":null,"skipped_reason":null,"audio_duration_ms":1200,"latency_ms":420,"timings_ms":{"decode":8,"gate":2,"asr":410,"refine":0},"error_code":null,"error_message":""}
+  ```
+- **Optional `asr` override, formats & limits**: Optional `"asr":{"provider":"<name>","model":"<id>"}` (both non-empty strings; single-hop multimodal ASR is unsupported and returns `unsupported_asr_mode`). Supports `wav`, `webm_opus`, `mp4_aac`, `ogg_opus`, `mp3` (for `mp4_aac`, if pipe decoding fails or yields empty PCM, retries via a private seekable temporary file); max `6 MiB` stdin JSON, `4 MiB` decoded audio, `60 s` duration, `500` chars `context`, `1000` `hotwords`, `64` chars `request_id`, `1000..60000 ms` `timeout_ms`.
+- **Python API**:
+  ```python
+  from agent_voice_input.transcribe import transcribe_audio
+  res = transcribe_audio(audio_bytes, "webm_opus", refine=False, hotwords=["Kubernetes"])
+  ```
+- **Exit codes**: `0` (`ok=true`), `1` (runtime error, timeout, or cancellation), `2` (invalid request / unsupported format / decode failure / too long), `3` (gated clip: `skipped_reason` = `too_short` | `silence` | `steady_noise`).
+- **Refinement fallback & `context` scope**: When `refine=true`, Stage 2 errors/timeouts return `ok=true`, `refine_fallback=true`, `refine_error`, and preserve Stage 1 `raw_text` (external cancellation always returns `ok=false`, `error_code="cancelled"`, exit `1`). `context` is read-only spelling guidance sent **only to Stage 2 refinement** (never to Stage 1 ASR; dropped when `refine=false`).
+
+</details>
 
 - **Hotwords & upgrade/uninstall**: Edit `~/.agent-voice-input/hotwords/personal.txt` (`%LOCALAPPDATA%\agent-voice-input\hotwords\personal.txt` on native Windows, via `hotwords add Term --pin --alias ...`, or by voice to add/remove terms and aliases during Stage 2 text refinement when `[hotwords] inline_commands = true` — inactive in single-hop multimodal or `refiner = "off"`) for instant hot-reload (pinned `!` and `# keep` entries remain protected from voice whole-term deletion — individual aliases can still be removed — and `suppress.txt` blocks re-adding rejected terms). Upgrade: `uv tool upgrade agent-voice-input && agent-voice-input restart` (PowerShell 5.1: run `uv tool upgrade agent-voice-input`, then `if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`). Uninstall *(keeps config & hotwords)*: `agent-voice-input stop && uv tool uninstall agent-voice-input` on macOS/Linux/WSL 2, or run `uninstall.ps1` (stops daemon, removes `HKCU\...\Run` autostart, and uninstalls package; pass `-Purge` to delete default AVI data directories — custom `AGENT_VOICE_INPUT_HOME` paths must be removed manually) on native Windows — full cleanup in the [User Guide](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md#auto-start-upgrade-uninstall--file-locations).
 

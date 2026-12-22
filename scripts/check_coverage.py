@@ -91,6 +91,7 @@ TIER_2_MODULES: tuple[str, ...] = (
     "integrate",
     "_tmux",
     "audio_proc",
+    "transcribe",
 )
 
 TIER_3_MODULES: tuple[str, ...] = (

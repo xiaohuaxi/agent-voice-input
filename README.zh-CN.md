@@ -181,10 +181,33 @@ agent-voice-input diagnose [--last N] [--hours H] [--json]           # 延迟 p5
 agent-voice-input retry --list                                       # 暂存录音（默认写剪贴板；--paste / retry 1 --dry-run）
 agent-voice-input hotwords list|check|add|remove|path                # 管理 personal.txt 热词与别名
 agent-voice-input once --duration 4 --dry-run                        # 单次录音测试（不粘贴上屏）
+agent-voice-input transcribe --json                                  # 无桌面状态的程序化 stdin JSON 语音转写
 agent-voice-input integrate [--status] [--dry-run] [--json]          # 按需配置多窗口 CLI 钩子
 agent-voice-input install-service|uninstall-service|service-status   # 原生 Windows 零 UAC 开机自启
 agent-voice-input key-test                                           # 测试按键扫描码与修饰键捕获
 ```
+
+<details>
+<summary>程序化语音转写接口说明（<code>transcribe --json</code> 与 Python API）</summary>
+
+- **CLI 参数边界**：仅接受 `--config` 与 `--json`，显式拒绝其余顶层覆盖参数（如 `--asr`、`--refiner`、`--hotkey` 等）；冲突时在读取 stdin、解码或发起任何网络调用前直接返回 `error_code="invalid_request"` 与退出码 `2`。
+- **最小 stdin 请求与 stdout 单行 JSON 响应**：
+  ```json
+  {"schema_version":1,"request_id":"req-1","audio_format":"webm_opus","audio_base64":"<raw-base64>","refine":false,"hotwords":["Kubernetes"],"context":"可选二阶段场景参考","timeout_ms":15000}
+  ```
+  ```json
+  {"schema_version":1,"request_id":"req-1","ok":true,"text":"...","raw_text":"...","refined":false,"provider":"dashscope","model":"qwen3-asr-flash","refiner_provider":"","refiner_model":"","refine_fallback":false,"refine_error":null,"skipped_reason":null,"audio_duration_ms":1200,"latency_ms":420,"timings_ms":{"decode":8,"gate":2,"asr":410,"refine":0},"error_code":null,"error_message":""}
+  ```
+- **可选 `asr` 覆盖、格式与上限**：可选 `"asr":{"provider":"<渠道>","model":"<模型>"}`（两字段均须为非空字符串；不支持单跳多模态 ASR，返回 `unsupported_asr_mode`）。支持 `wav`、`webm_opus`、`mp4_aac`、`ogg_opus`、`mp3` 5 种格式（`mp4_aac` 在管道解码失败或返回空 PCM 时回退至私有可寻址临时文件重解码）；上限 `6 MiB` stdin JSON、`4 MiB` 解码前音频、`60 s` 音频时长、`500` 字 `context`、`1000` 条 `hotwords`、`64` 字 `request_id`、`1000..60000 ms` `timeout_ms`。
+- **Python API**：
+  ```python
+  from agent_voice_input.transcribe import transcribe_audio
+  res = transcribe_audio(audio_bytes, "webm_opus", refine=False, hotwords=["Kubernetes"])
+  ```
+- **4 档退出码**：`0`（`ok=true` 成功）、`1`（运行期错误、超时或取消）、`2`（请求非法 / 格式不支持 / 解码失败 / 超时长）、`3`（静音/过短/稳态噪声门控跳过，`skipped_reason` 非空）。
+- **精修降级与 `context` 作用域**：`refine=true` 时二阶段失败或超时会返回 `ok=true`、`refine_fallback=true` 与 `refine_error` 并保留一阶段 `raw_text`（外部取消始终优先，返回 `ok=false`、`error_code="cancelled"` 与退出码 `1`）；`context` 仅作为只读拼写参考送往二阶段精修，绝不进入一阶段 ASR（`refine=false` 时直接丢弃）。
+
+</details>
 
 - **热词与升级/卸载**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（原生 Windows 位于 `%LOCALAPPDATA%\agent-voice-input\hotwords\personal.txt`，或运行 `hotwords add 词条 --pin --alias ...`，也可在开启 `[hotwords] inline_commands = true` 时直接语音增删词条与误听别名——仅二阶段文本精修生效，单跳多模态或 `refiner = "off"` 不触发；置顶 `!` 与 `# keep` 词条受保护防整词误删（仍可单删误听别名）、`suppress.txt` 拦截已拒收词条）即时热加载。升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`（PowerShell 5.1 请先运行 `uv tool upgrade agent-voice-input`，再执行 `if ($LASTEXITCODE -eq 0) { agent-voice-input restart }`）。卸载 *（保留配置与热词）*：macOS/Linux/WSL 2 运行 `agent-voice-input stop && uv tool uninstall agent-voice-input`；原生 Windows 运行 `uninstall.ps1`（依次停服、清理 `HKCU\...\Run` 自启项并卸载包；传 `-Purge` 仅清理默认 AVI 数据目录，自定义 `AGENT_VOICE_INPUT_HOME` 路径需手工删除）—— 彻底清理清单见[使用指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)。
 

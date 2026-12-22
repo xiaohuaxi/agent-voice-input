@@ -46,7 +46,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `daemon_pipeline.py` | `run_pipeline_once`, Stage 1/2 wiring, chunked ASR, `_OriginWindowProbe`, selftest/probe. |
 | `cancel.py` | `CancelToken` (`ACTIVE -> CANCELLED \| COMMITTED`), `OperationCancelled`, deadlines. |
 | `control_ipc.py` | Local control IPC (POSIX `AF_UNIX` `control.sock`; Windows `127.0.0.1:0` loopback TCP + 64-hex token in `control.json`), `daemon.lock`/`daemon.pid`, `build_id`/`config_sig` drift, `diag.jsonl`. |
-| `audio_proc.py` | 16k WAV decode, silence/noise gates, VAD trim, pause chunking, `failed/`, `[archive]`. |
+| `audio_proc.py` | 16k WAV decode, bounded multi-format decode (`decode_audio_bytes_to_wav`), silence/noise gates, VAD trim, pause chunking, `failed/`, `[archive]`. |
 | `ffmpeg_recorder.py` | `FfmpegWavRecorder`, stall watchdog, `InitialSilenceMonitor`, startup error taxonomy. |
 | `hud.py` | HUD layers (`control`/`main`/`toast`), bilingual copy, pure `derive_main_hud` diffing. |
 | `diagnose.py` | Read-only live health, `diag.jsonl` allowlist & anomaly flags, redacted log tail. |
@@ -112,7 +112,8 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `inline_hotwords.py` | Deterministic core for multilingual AI-native voice-managed personal hotwords (TTL recent-utterance ring buffer with boundary-safe truncation, strict single-trailing-sentinel & grounding validation, anti-swallow fallback, bounded-lock CAS updates). |
 | `config.py`, `config_toml.py` | `config.toml` loader (vendored `py_zerokit.toml` / `tomli`), `CREDENTIAL_ENV_ORDER`, `redact_secrets`. |
 | `_entry.py`, `__init__.py` | Pre-import Python 3.10+ guard, POSIX-only fast `control.sock` IPC (`toggle`/`cancel`; Windows falls back to standard CLI), timeout constants. |
-| `cli.py`, `cli_common.py` | Top-level CLI parser/dispatch and shared formatting/path/credential helpers. |
+| `cli.py`, `cli_common.py` | Top-level CLI parser/dispatch (including early lazy `transcribe --json` dispatch, which accepts only `--config` and explicitly rejects other global override flags before stdin/decode/network) and shared formatting/path/credential helpers. |
+| `transcribe.py` | Stateless programmatic audio transcription (`from agent_voice_input.transcribe import transcribe_audio` & `transcribe --json` CLI; optional `asr={"provider":"<name>","model":"<id>"}` two-stage override; never writes desktop state, archive, general history, failed queue, or diagnostic logs, and never reads `personal.txt`; only `mp4_aac` seekable temp-file fallback when pipe decoding fails or returns empty PCM, isolated `0700` per-request temp workdirs for local CLI refiners, or OAuth token refresh may touch controlled private temp/auth files). |
 | `cli_{run,setup,auth,doctor,ping,hotwords,service}.py` | Subcommands (`start`/`stop`/`restart`/`once`/`retry`, `init`/`integrate`/`hotkey`, `auth login\|status\|logout`, `doctor`, `ping`, `hotwords`, `install-service`/`uninstall-service`/`service-status`). |
 
 ## Global Invariants & Non-Goals

@@ -17,8 +17,10 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -27,7 +29,7 @@ import wave
 from . import __version__
 from . import _os_compat
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
-from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
+from .cancel import CancelToken, OperationCancelled, combine_cancel_check as _combine_cancel_check
 from .config import (
     UTTERANCE_ID_RE,
     AudioConfig,
@@ -58,6 +60,10 @@ _FAILED_LABEL_CLEAN_RE = re.compile(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+")
 
 class AudioError(RuntimeError):
     """Raised when audio decoding or ffmpeg conversion fails."""
+
+    def __init__(self, message: str, *, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -416,7 +422,7 @@ def _try_extract_fast_16k_mono_pcm(raw_bytes: bytes) -> bytes | None:
                 arr.byteswap()
                 pcm = arr.tobytes()
             return pcm
-    except (wave.Error, EOFError):
+    except (wave.Error, EOFError, struct.error, RuntimeError):
         return None
 
 
@@ -537,6 +543,9 @@ def encode_wav_to_mp3_bytes(
         return None
     try:
         exe = resolve_ffmpeg_bin(ffmpeg_bin, env=env)
+        safe_env = _os_compat.filter_child_env(
+            os.environ if env is None else env, allowed_keys=_SAFE_FFMPEG_ENV_KEYS
+        )
         tree = _os_compat.spawn_process_tree(
             [
                 exe,
@@ -565,6 +574,7 @@ def encode_wav_to_mp3_bytes(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=dict(safe_env),
         )
     except Exception:
         return None
@@ -1833,3 +1843,481 @@ def wait_recording_archives(
                 th.join(timeout=wait_s)
             except Exception:
                 break
+
+
+DECODE_MAX_INPUT_BYTES = 4 * 1024 * 1024  # 4 MiB decoded audio payload cap
+DECODE_MAX_DURATION_SEC = 60.0
+DECODE_DEFAULT_TIMEOUT_SEC = 5.0
+_DECODE_AUDIO_DEMUXERS: dict[str, str] = {
+    "wav": "wav",
+    "webm_opus": "webm",
+    "mp4_aac": "mov",
+    "ogg_opus": "ogg",
+    "mp3": "mp3",
+}
+SUPPORTED_AUDIO_FORMATS: frozenset[str] = frozenset(_DECODE_AUDIO_DEMUXERS)
+_SAFE_FFMPEG_ENV_KEYS: tuple[str, ...] = (
+    "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "TZ",
+    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+)
+
+
+def _try_fast_decode_wav_bounded(raw_bytes: bytes, max_pcm_bytes: int) -> bytes | None:
+    """Fast-path canonical 16 kHz mono s16le WAV extraction with strict RIFF/fmt/data checks."""
+    end = len(raw_bytes)
+    if end < 44 or raw_bytes[:4] != b"RIFF" or raw_bytes[8:12] != b"WAVE":
+        raise AudioError("invalid WAV header", code="audio_decode_failed")
+    riff_size = struct.unpack_from("<I", raw_bytes, 4)[0]
+    is_streaming_riff = riff_size == 0xFFFFFFFF
+    if is_streaming_riff:
+        scan_end = end
+    else:
+        if riff_size < 4:
+            raise AudioError("truncated or malformed WAV RIFF header", code="audio_decode_failed")
+        scan_end = 8 + riff_size
+        if scan_end > end:
+            raise AudioError("truncated or malformed WAV RIFF header", code="audio_decode_failed")
+        if scan_end < end:
+            # Allow only a single RIFF even-alignment zero pad byte when riff_size is odd.
+            if not ((riff_size & 1) and scan_end + 1 == end and raw_bytes[scan_end] == 0):
+                raise AudioError("trailing bytes after WAV RIFF payload", code="audio_decode_failed")
+
+    pos = 12
+    fmt_seen = False
+    fmt_canonical = False
+    data_count = 0
+    streaming_wav = is_streaming_riff
+    pcm_span: tuple[int, int] | None = None
+    while pos < scan_end:
+        if pos + 8 > scan_end:
+            raise AudioError("truncated trailing WAV chunk header", code="audio_decode_failed")
+        chunk_id = raw_bytes[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", raw_bytes, pos + 4)[0]
+        data_start = pos + 8
+        if chunk_id == b"RIFF":
+            raise AudioError("concatenated WAV RIFF payload is not supported", code="audio_decode_failed")
+        if chunk_id == b"data" and chunk_size == 0xFFFFFFFF:
+            if data_count > 0:
+                raise AudioError("multiple WAV data chunks are not supported", code="audio_decode_failed")
+            if data_start >= scan_end:
+                raise AudioError("empty WAV audio payload", code="audio_decode_failed")
+            data_count = 1
+            streaming_wav = True
+            pcm_span = (data_start, scan_end)
+            break
+        if chunk_size == 0xFFFFFFFF:
+            raise AudioError("truncated or malformed WAV chunk", code="audio_decode_failed")
+        data_end = data_start + chunk_size
+        if data_end > scan_end:
+            raise AudioError("truncated or malformed WAV chunk", code="audio_decode_failed")
+        if chunk_id == b"fmt ":
+            if fmt_seen:
+                raise AudioError("duplicate WAV fmt chunk", code="audio_decode_failed")
+            if chunk_size < 16:
+                raise AudioError("truncated WAV fmt chunk", code="audio_decode_failed")
+            w_fmt, n_ch, sr, _avg_bps, block_align, bits = struct.unpack_from("<HHIIHH", raw_bytes, data_start)
+            fmt_seen = True
+            if w_fmt == 1:
+                if n_ch == 0 or sr == 0 or bits not in (8, 16, 24, 32) or block_align != n_ch * (bits // 8):
+                    raise AudioError("invalid WAV PCM format fields", code="audio_decode_failed")
+                fmt_canonical = (
+                    n_ch == TARGET_CHANNELS
+                    and sr == TARGET_SAMPLE_RATE
+                    and bits == TARGET_SAMPLE_WIDTH * 8
+                    and block_align == TARGET_CHANNELS * TARGET_SAMPLE_WIDTH
+                )
+            elif n_ch == 0 or sr == 0:
+                raise AudioError("invalid WAV format fields", code="audio_decode_failed")
+        elif chunk_id == b"data":
+            data_count += 1
+            if data_count > 1:
+                raise AudioError("multiple WAV data chunks are not supported", code="audio_decode_failed")
+            pcm_span = (data_start, data_end)
+        pad = chunk_size & 1
+        pos = (data_end + 1) if (pad and data_end < scan_end) else data_end
+
+    if not fmt_seen or pcm_span is None:
+        raise AudioError("missing WAV fmt or data chunk", code="audio_decode_failed")
+    pcm_start, pcm_end = pcm_span
+    pcm_len = pcm_end - pcm_start
+    if pcm_len == 0:
+        raise AudioError("empty WAV audio payload", code="audio_decode_failed")
+    if streaming_wav or not fmt_canonical:
+        return None  # Valid streaming, non-PCM, or non-canonical WAV; decode via bounded ffmpeg
+    if pcm_len % TARGET_SAMPLE_WIDTH != 0:
+        raise AudioError("unaligned WAV PCM sample data", code="audio_decode_failed")
+    if pcm_len > max_pcm_bytes:
+        raise AudioError("decoded audio exceeds duration limit", code="audio_too_long")
+    return pack_pcm16_mono_wav(raw_bytes[pcm_start:pcm_end], sample_rate=TARGET_SAMPLE_RATE)
+
+
+def _run_bounded_ffmpeg_decode(
+    exe: str,
+    *,
+    whitelist: str,
+    input_args: Sequence[str],
+    max_pcm_bytes: int,
+    step_deadline: float,
+    safe_env: Mapping[str, str],
+    stdin_bytes: bytes | None = None,
+    pass_fds: tuple[int, ...] = (),
+    eff_cancelled: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> bytes | None:
+    """Run bounded ffmpeg decoding into 16k mono s16le PCM; returns None on decode error."""
+    if eff_cancelled is not None and eff_cancelled():
+        raise OperationCancelled("cancelled")
+    if step_deadline - clock_fn() <= 0.0:
+        raise AudioError("audio decode timed out", code="timeout")
+    cmd = [
+        exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-err_detect", "explode",
+        "-protocol_whitelist", whitelist, *input_args,
+        "-map", "0:a:0", "-vn", "-sn", "-dn",
+        "-ac", str(TARGET_CHANNELS), "-ar", str(TARGET_SAMPLE_RATE),
+        "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
+    ]
+    popen_kw: dict[str, Any] = {
+        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": dict(safe_env),
+    }
+    if pass_fds:
+        popen_kw["pass_fds"] = pass_fds
+    try:
+        tree = _os_compat.spawn_process_tree(cmd, popen_fn=subprocess.Popen, **popen_kw)
+    except FileNotFoundError:
+        raise AudioError("ffmpeg binary not found", code="ffmpeg_unavailable") from None
+    except OSError as exc:
+        raise AudioError(f"failed to start ffmpeg: {exc}", code="audio_decode_failed") from None
+
+    proc = tree.proc
+    stdin_pipe, stdout_pipe, stderr_pipe = proc.stdin, proc.stdout, getattr(proc, "stderr", None)
+    proc_lock = threading.Lock()
+    done = too_long = timed_out = stdout_err = stderr_err = stderr_has_error = False
+    stdin_ok = stdin_bytes is None
+    total_out = 0
+    aborted_evt, wake_evt = threading.Event(), threading.Event()
+    chunks: list[bytes] = []
+    started: list[threading.Thread] = []
+    t_in: threading.Thread | None = None
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
+
+    def _abort_tree() -> None:
+        aborted_evt.set()
+        wake_evt.set()
+        with proc_lock:
+            if not done:
+                tree.terminate(hard=True)
+
+    def _feed_stdin() -> None:
+        nonlocal stdin_ok
+        if stdin_pipe is None or stdin_bytes is None:  # pragma: no cover - guarded by caller
+            return
+        wrote_all = False
+        try:
+            view = memoryview(stdin_bytes)
+            for off in range(0, len(view), 65536):
+                if aborted_evt.is_set():
+                    break
+                stdin_pipe.write(view[off : off + 65536])
+            else:
+                if not aborted_evt.is_set():
+                    stdin_pipe.flush()
+                    wrote_all = True
+        except (OSError, ValueError):
+            pass
+        finally:
+            close_ok = False
+            try:
+                stdin_pipe.close()
+                close_ok = True
+            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
+                pass
+            if wrote_all and close_ok and not aborted_evt.is_set():
+                stdin_ok = True
+            wake_evt.set()
+
+    def _drain_stdout() -> None:
+        nonlocal total_out, too_long, stdout_err
+        if stdout_pipe is None:  # pragma: no cover - PIPE always attached by Popen
+            return
+        try:
+            while buf := stdout_pipe.read(65536):
+                total_out += len(buf)
+                if total_out > max_pcm_bytes:
+                    too_long = True
+                    _abort_tree()
+                    break
+                chunks.append(buf)
+        except (OSError, ValueError):
+            stdout_err = True
+        finally:
+            try:
+                stdout_pipe.close()
+            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
+                pass
+            wake_evt.set()
+
+    def _drain_stderr() -> None:
+        nonlocal stderr_err, stderr_has_error
+        if stderr_pipe is None:  # pragma: no cover - PIPE always attached by Popen
+            return
+        try:
+            # Drain to EOF without retaining or echoing raw stderr bytes.
+            while buf := stderr_pipe.read(4096):
+                if not stderr_has_error and buf.strip():
+                    stderr_has_error = True
+        except (OSError, ValueError):
+            stderr_err = True
+        finally:
+            try:
+                stderr_pipe.close()
+            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
+                pass
+            wake_evt.set()
+
+    cancel_ctx = cancel_token.on_cancel(_abort_tree) if cancel_token is not None else contextlib.nullcontext()
+    try:
+        if stdin_bytes is not None:
+            t_in = threading.Thread(target=_feed_stdin, name="avi-dec-stdin", daemon=True)
+            t_in.start()
+            started.append(t_in)
+        t_out = threading.Thread(target=_drain_stdout, name="avi-dec-stdout", daemon=True)
+        t_out.start()
+        started.append(t_out)
+        if stderr_pipe is not None:
+            t_err = threading.Thread(target=_drain_stderr, name="avi-dec-stderr", daemon=True)
+            t_err.start()
+            started.append(t_err)
+        with cancel_ctx:
+            while True:
+                wake_evt.clear()
+                if eff_cancelled is not None and eff_cancelled():
+                    _abort_tree()
+                    break
+                if too_long or aborted_evt.is_set():
+                    break
+                if (
+                    (t_in is None or not t_in.is_alive())
+                    and not t_out.is_alive()
+                    and (t_err is None or not t_err.is_alive())
+                ):
+                    with proc_lock:
+                        if proc.poll() is not None:
+                            done = True
+                            break
+                rem = step_deadline - clock_fn()
+                if rem <= 0.0:
+                    timed_out = True
+                    _abort_tree()
+                    break
+                wake_evt.wait(timeout=min(0.05, rem))
+    finally:
+        with proc_lock:
+            if not done:
+                aborted_evt.set()
+                tree.terminate(hard=True)
+                done = True
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child timeout
+            pass
+        for th in started:
+            th.join(timeout=1.0)
+        for pipe, th in ((stdin_pipe, t_in), (stdout_pipe, t_out), (stderr_pipe, t_err)):
+            if pipe is not None and (th is None or th not in started or not th.is_alive()):
+                try:
+                    pipe.close()
+                except (OSError, ValueError):  # pragma: no cover - already closed
+                    pass
+        tree.close()
+
+    if eff_cancelled is not None and eff_cancelled():
+        raise OperationCancelled("cancelled")
+    if too_long:
+        raise AudioError("decoded audio exceeds duration limit", code="audio_too_long")
+    if timed_out:
+        raise AudioError("audio decode timed out", code="timeout")
+    if not stdin_ok or stdout_err or stderr_err or stderr_has_error or proc.returncode != 0:
+        return None
+    pcm = b"".join(chunks)
+    if not pcm or len(pcm) % TARGET_SAMPLE_WIDTH != 0:
+        return None
+    return pcm
+
+
+def _remove_private_temp_dir(
+    tmp_dir: str,
+    tmp_path: str,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> OSError | None:
+    """Remove a private temporary audio file and directory with bounded retries for transient locks."""
+    last_err: OSError | None = None
+    for attempt in range(5):
+        last_err = None
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            except PermissionError as exc:
+                last_err = exc
+            except OSError as exc:
+                last_err = exc
+        if last_err is None:
+            try:
+                os.rmdir(tmp_dir)
+                return None
+            except FileNotFoundError:
+                return None
+            except PermissionError as exc:
+                last_err = exc
+            except OSError as exc:
+                last_err = exc
+        if attempt < 4:
+            sleep_fn(0.02 * (attempt + 1))
+    return last_err
+
+
+def _decode_mp4_via_seekable_temp(
+    exe: str,
+    raw_bytes: bytes,
+    *,
+    max_pcm_bytes: int,
+    step_deadline: float,
+    safe_env: Mapping[str, str],
+    eff_cancelled: Callable[[], bool] | None,
+    cancel_token: CancelToken | None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes | None:
+    """Seekable temp-file fallback when mp4_aac pipe decoding fails or returns empty PCM (e.g. non-faststart MP4)."""
+    common_kw: dict[str, Any] = {
+        "max_pcm_bytes": max_pcm_bytes,
+        "step_deadline": step_deadline,
+        "safe_env": safe_env,
+        "eff_cancelled": eff_cancelled,
+        "cancel_token": cancel_token,
+        "clock_fn": clock_fn,
+    }
+    if os.name == "posix":
+        try:
+            with tempfile.TemporaryFile() as tf:
+                tf.write(raw_bytes)
+                tf.flush()
+                tf.seek(0)
+                fd = tf.fileno()
+                pcm = _run_bounded_ffmpeg_decode(
+                    exe, whitelist="pipe,fd", input_args=("-fd", str(fd), "-f", "mov", "-i", "fd:"),
+                    pass_fds=(fd,), **common_kw,
+                )
+                if pcm is not None:
+                    return pcm
+                dev_fd_path = f"/dev/fd/{fd}"
+                if os.path.exists(dev_fd_path) and step_deadline - clock_fn() > 0.05:
+                    tf.seek(0)
+                    return _run_bounded_ffmpeg_decode(
+                        exe, whitelist="pipe,file", input_args=("-f", "mov", "-i", dev_fd_path),
+                        pass_fds=(fd,), **common_kw,
+                    )
+                return None
+        except OSError:
+            raise AudioError("failed to prepare temporary audio file", code="audio_decode_failed") from None
+
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="avi-mp4-")
+    except OSError:
+        raise AudioError("failed to prepare temporary audio file", code="audio_decode_failed") from None
+    tmp_path = os.path.join(tmp_dir, "input.mp4")
+    cleanup_err: OSError | None = None
+    pcm_out: bytes | None = None
+    try:
+        try:
+            _os_compat.chmod_private(tmp_dir, 0o700, is_dir=True)
+            with open(tmp_path, "wb") as ntf:
+                ntf.write(raw_bytes)
+                ntf.flush()
+            _os_compat.chmod_private(tmp_path, 0o600, is_dir=False)
+        except OSError:
+            raise AudioError("failed to prepare temporary audio file", code="audio_decode_failed") from None
+        pcm_out = _run_bounded_ffmpeg_decode(
+            exe, whitelist="pipe,file", input_args=("-f", "mov", "-i", tmp_path), **common_kw
+        )
+    finally:
+        cleanup_err = _remove_private_temp_dir(tmp_dir, tmp_path, sleep_fn=sleep_fn)
+    if cleanup_err is not None:
+        raise AudioError("failed to clean up temporary audio file", code="audio_decode_failed") from None
+    return pcm_out
+
+
+def decode_audio_bytes_to_wav(
+    audio_bytes: bytes | bytearray | memoryview,
+    audio_format: str,
+    *,
+    max_input_bytes: int = DECODE_MAX_INPUT_BYTES,
+    max_duration_sec: float = DECODE_MAX_DURATION_SEC,
+    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    timeout_sec: float = DECODE_DEFAULT_TIMEOUT_SEC,
+    deadline: float | None = None,
+    env: Mapping[str, str] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    """Decode bounded audio bytes (wav/webm_opus/mp4_aac/ogg_opus/mp3) into canonical 16k mono PCM WAV."""
+    eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+    if eff_cancelled is not None and eff_cancelled():
+        raise OperationCancelled("cancelled")
+
+    fmt = (audio_format or "").strip().lower()
+    demuxer = _DECODE_AUDIO_DEMUXERS.get(fmt)
+    if demuxer is None:
+        raise AudioError(f"unsupported audio_format: {audio_format!r}", code="unsupported_audio_format")
+
+    raw = bytes(audio_bytes)
+    if not raw:
+        raise AudioError("empty audio payload", code="audio_decode_failed")
+    if len(raw) > max_input_bytes:
+        raise AudioError("audio payload exceeds byte limit", code="payload_too_large")
+
+    now = clock_fn()
+    step_deadline = now + max(0.05, float(timeout_sec))
+    if deadline is not None:
+        if deadline <= now:
+            raise AudioError("audio decode timed out", code="timeout")
+        step_deadline = min(step_deadline, deadline)
+
+    max_pcm_bytes = max(TARGET_SAMPLE_WIDTH, int(round(float(max_duration_sec) * TARGET_SAMPLE_RATE)) * TARGET_SAMPLE_WIDTH)
+    if fmt == "wav":
+        fast_wav = _try_fast_decode_wav_bounded(raw, max_pcm_bytes)
+        if fast_wav is not None:
+            if deadline is not None and clock_fn() >= deadline:
+                raise AudioError("audio decode timed out", code="timeout")
+            return fast_wav
+
+    try:
+        exe = resolve_ffmpeg_bin(ffmpeg_bin, env=env)
+    except AudioError as exc:
+        raise AudioError(str(exc), code="ffmpeg_unavailable") from None
+
+    safe_env = _os_compat.filter_child_env(os.environ if env is None else env, allowed_keys=_SAFE_FFMPEG_ENV_KEYS)
+    pcm = _run_bounded_ffmpeg_decode(
+        exe, whitelist="pipe", input_args=("-f", demuxer, "-i", "pipe:0"),
+        max_pcm_bytes=max_pcm_bytes, step_deadline=step_deadline, safe_env=safe_env,
+        stdin_bytes=raw, eff_cancelled=eff_cancelled, cancel_token=cancel_token,
+        clock_fn=clock_fn,
+    )
+    if pcm is None and fmt == "mp4_aac":
+        pcm = _decode_mp4_via_seekable_temp(
+            exe, raw, max_pcm_bytes=max_pcm_bytes, step_deadline=step_deadline,
+            safe_env=safe_env, eff_cancelled=eff_cancelled, cancel_token=cancel_token,
+            clock_fn=clock_fn, sleep_fn=sleep_fn,
+        )
+    if not pcm:
+        raise AudioError(f"failed to decode {fmt} audio payload", code="audio_decode_failed")
+    return pack_pcm16_mono_wav(pcm, sample_rate=TARGET_SAMPLE_RATE)

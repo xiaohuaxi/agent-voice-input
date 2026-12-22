@@ -357,6 +357,9 @@ class AsrProvidersTests(unittest.TestCase):
                 sleep_fn=fake_sleep,
             )
         self.assertIn("timed out", str(ctx.exception))
+        self.assertEqual(ctx.exception.retry_kind, "never")
+        self.assertEqual(ctx.exception.retry_reason, "")
+        self.assertFalse(ctx.exception.request_sent)
         self.assertEqual(calls, ["submit"])
         # Total elapsed strictly bounded at 15.0s!
         self.assertAlmostEqual(now_box[0] - 100.0, 15.0, places=3)

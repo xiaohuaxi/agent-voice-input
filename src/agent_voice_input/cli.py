@@ -1,4 +1,4 @@
-"""CLI entrypoint for agent-voice-input (init, auth, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, hotwords, doctor, diagnose, key-test, install-service, uninstall-service, service-status, session-hook)."""
+"""CLI entrypoint for agent-voice-input (init, auth, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, transcribe, hotwords, doctor, diagnose, key-test, install-service, uninstall-service, service-status, session-hook)."""
 from __future__ import annotations
 
 import argparse, json, locale, math, os, shlex, socket, sys
@@ -10,6 +10,19 @@ from . import FAST_IPC_TIMEOUTS, __version__
 
 if TYPE_CHECKING:
     from .config import Config, ProviderCredentials
+
+
+_COMMON_OVERRIDE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("hotkey", "hotkey.key", "--hotkey"),
+    ("asr", "asr.provider", "--asr"),
+    ("asr_model", "asr.model", "--asr-model"),
+    ("asr_api", "asr.api", "--asr-api"),
+    ("asr_effort", "asr.effort", "--asr-effort"),
+    ("refiner", "refiner.provider", "--refiner"),
+    ("refiner_model", "refiner.model", "--refiner-model"),
+    ("refiner_api", "refiner.api", "--refiner-api"),
+    ("effort", "refiner.effort", "--refiner-effort"),
+)
 
 
 def _add_common_flags(p: argparse.ArgumentParser, *, is_sub: bool = False) -> None:
@@ -678,6 +691,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hook.add_argument("--quiet", action="store_true", help="Suppress JSON '{}' stdout (e.g. when called from statusline)")
     p_rctx = sub.add_parser("remote-ctx", help="Execute local read-only remote session probe from stdin JSON")
     p_rctx.add_argument("--raw-json", action="store_true", help="Emit plain UTF-8 JSON instead of framed gzip")
+    p_tr = sub.add_parser(
+        "transcribe",
+        help="Stateless programmatic audio transcription from stdin JSON (zero desktop state)",
+    )
+    p_tr.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Path to config.toml or config.json",
+    )
+    p_tr.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Read one JSON request from stdin and emit one JSON response to stdout",
+    )
     return parser
 
 
@@ -1250,6 +1278,19 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.buffer.write(pack_probe_stdout(resp_obj))
         sys.stdout.buffer.flush()
         return 0
+    if args.subcmd == "transcribe":
+        from .transcribe import cmd_transcribe
+
+        unsupported_flags = tuple(
+            flag
+            for attr, _cfg_key, flag in _COMMON_OVERRIDE_SPECS
+            if getattr(args, attr, None) is not None
+        )
+        return cmd_transcribe(
+            as_json=bool(getattr(args, "as_json", False)),
+            config_path=getattr(args, "config", None),
+            unsupported_flags=unsupported_flags,
+        )
 
     from contextlib import ExitStack
     from .config import (
@@ -1321,19 +1362,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {redact_secrets(str(exc), eff_env)}", file=sys.stderr)
             return 1
     ov = {
-        k: getattr(args, a)
-        for a, k in (
-            ("hotkey", "hotkey.key"),
-            ("asr", "asr.provider"),
-            ("asr_model", "asr.model"),
-            ("asr_api", "asr.api"),
-            ("asr_effort", "asr.effort"),
-            ("refiner", "refiner.provider"),
-            ("refiner_model", "refiner.model"),
-            ("refiner_api", "refiner.api"),
-            ("effort", "refiner.effort"),
-        )
-        if getattr(args, a, None)
+        cfg_key: getattr(args, attr)
+        for attr, cfg_key, _flag in _COMMON_OVERRIDE_SPECS
+        if getattr(args, attr, None)
     }
     cfg: Config | None = None
     env: dict[str, str] | None = None

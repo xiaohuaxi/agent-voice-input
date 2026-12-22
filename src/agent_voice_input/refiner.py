@@ -739,6 +739,9 @@ def resolve_pipeline_snapshot(
     env: Mapping[str, str] | None = None,
     *,
     oauth_status: Mapping[str, Any] | None = None,
+    codex_timeout_sec: float | None = None,
+    codex_deadline: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> PipelineSnapshot:
     """Resolve credentials, ChatGPT OAuth status, codex-cli probe, and refiner provider in one pass."""
     from .refiner_codex_cli import resolve_codex_cli_status
@@ -751,9 +754,42 @@ def resolve_pipeline_snapshot(
         if oauth_status is not None
         else _config_mod.inspect_chatgpt_oauth_status(env=env)
     )
-    codex_status = resolve_codex_cli_status(
-        cfg, env=env, oauth_status=resolved_oauth
-    )
+    if codex_deadline is not None:
+        prov_cfg = _config_mod.normalize_refiner_provider(cfg.refiner.provider)
+        needs_probe = prov_cfg == "codex-cli" or (
+            prov_cfg == "auto"
+            and _config_mod.needs_codex_cli_auto_probe(cfg, env, resolved_oauth)
+        )
+        if not needs_probe:
+            codex_status = None
+        else:
+            rem_codex = codex_deadline - clock_fn()
+            if rem_codex < 0.05:
+                codex_status = {
+                    "state": "error",
+                    "bin": "",
+                    "reason": "codex CLI probe timed out before start",
+                }
+            else:
+                eff_codex_timeout = (
+                    min(float(codex_timeout_sec), rem_codex)
+                    if codex_timeout_sec is not None
+                    else rem_codex
+                )
+                codex_status = resolve_codex_cli_status(
+                    cfg,
+                    env=env,
+                    oauth_status=resolved_oauth,
+                    timeout_sec=eff_codex_timeout,
+                )
+    else:
+        codex_status = (
+            resolve_codex_cli_status(
+                cfg, env=env, oauth_status=resolved_oauth, timeout_sec=codex_timeout_sec
+            )
+            if codex_timeout_sec is not None
+            else resolve_codex_cli_status(cfg, env=env, oauth_status=resolved_oauth)
+        )
     provider = _config_mod.select_refiner_provider(
         cfg,
         resolved_creds,

@@ -868,6 +868,28 @@ class BaseAsrProvider:
         redacted = redact_secrets(raw_text, self.env, cfg=self.cfg, extra_secrets=secrets)
         return redacted[:limit]
 
+    def _resolve_deadline(
+        self,
+        eff_timeout: float,
+        deadline: float | None,
+        *,
+        stage: str,
+        extra_secrets: Sequence[str] = (),
+    ) -> tuple[float, float]:
+        """Return ``(now, eff_deadline)`` enforcing an optional caller-supplied absolute deadline."""
+        now = self.clock_fn()
+        if deadline is not None:
+            if now >= deadline:
+                raise self._fail(
+                    f"{self.provider_name} {stage} timed out before request",
+                    extra_secrets=extra_secrets,
+                    retry_kind="never",
+                    retry_reason="budget_timeout",
+                    request_sent=False,
+                )
+            return now, min(deadline, now + eff_timeout)
+        return now, now + eff_timeout
+
     def _resolve_custom_or_vendor_key(
         self, vendor_item: CredentialItem | None, missing_hint: str
     ) -> CredentialItem:

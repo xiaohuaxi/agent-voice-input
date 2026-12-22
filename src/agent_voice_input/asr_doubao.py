@@ -132,6 +132,7 @@ def _build_doubao_corpus_context(ctx: AsrContext) -> str | None:
 
 class DoubaoAsrProvider(BaseAsrProvider):
     provider_name = "doubao"
+    supports_deadline = True
 
     def _resolve_auth(self) -> tuple[str | None, str, tuple[str, ...]]:
         key_item = self._resolve_custom_or_vendor_key(
@@ -227,11 +228,19 @@ class DoubaoAsrProvider(BaseAsrProvider):
         *,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
     ) -> AsrResult:
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
         model = self.cfg.asr.effective_model("doubao")
         if not wav_bytes:
             return AsrResult(text="", provider=self.provider_name, model=model, latency_ms=0)
+        if deadline is not None and self.clock_fn() >= deadline:
+            raise self._fail(
+                "Doubao ASR timed out before request preparation",
+                retry_kind="never",
+                retry_reason="budget_timeout",
+                request_sent=False,
+            )
 
         app_id, api_key, secrets = self._resolve_auth()
         base_url = _resolve_doubao_base_url(self.cfg.asr.base_url)
@@ -267,8 +276,9 @@ class DoubaoAsrProvider(BaseAsrProvider):
         auth_hdrs = self._auth_headers(app_id, api_key)
 
         eff_timeout = float(self.cfg.asr.timeout_sec)
-        t0 = self.clock_fn()
-        deadline = t0 + eff_timeout
+        t0, eff_deadline = self._resolve_deadline(
+            eff_timeout, deadline, stage="transcribe", extra_secrets=secrets
+        )
         slot_errors: list[str] = []
         retries_box = [0]
         retry_reasons_box: list[str] = []
@@ -283,7 +293,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                             auth_hdrs,
                             rid,
                             body_bytes,
-                            deadline,
+                            eff_deadline,
                             secrets,
                             budget_sec=eff_timeout,
                             pacer_key=pacer_key,
@@ -299,7 +309,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                             rid,
                             body_bytes,
                             t0,
-                            deadline,
+                            eff_deadline,
                             secrets,
                             budget_sec=eff_timeout,
                             pacer_key=pacer_key,

@@ -182,6 +182,7 @@ def _resolve_dashscope_url(base_url: str, use_native: bool) -> str:
 
 class DashScopeAsrProvider(BaseAsrProvider):
     provider_name = "dashscope"
+    supports_deadline = True
 
     def _require_key(self) -> CredentialItem:
         return self._resolve_custom_or_vendor_key(
@@ -196,6 +197,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
         *,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
     ) -> AsrResult:
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
         model = self.cfg.asr.effective_model("dashscope")
@@ -206,6 +208,13 @@ class DashScopeAsrProvider(BaseAsrProvider):
                 model=model,
                 latency_ms=0,
                 is_single_hop_refined=False,
+            )
+        if deadline is not None and self.clock_fn() >= deadline:
+            raise self._fail(
+                "DashScope ASR timed out before request preparation",
+                retry_kind="never",
+                retry_reason="budget_timeout",
+                request_sent=False,
             )
         cred = self._require_key()
         ctx = _coerce_context(context, env=self.env)
@@ -227,12 +236,13 @@ class DashScopeAsrProvider(BaseAsrProvider):
         pacer_key = make_rate_pacer_key(self.provider_name, url, cred.value)
 
         eff_timeout = float(self.cfg.asr.timeout_sec)
-        t0 = self.clock_fn()
-        deadline = t0 + eff_timeout
+        t0, eff_deadline = self._resolve_deadline(
+            eff_timeout, deadline, stage="transcribe", extra_secrets=(cred.value,)
+        )
         route_fn = self._call_native_route if use_native else self._call_compat_route
         retry_reasons: list[str] = []
         raw_text, retries_used, cancelled = self._execute_with_retry(
-            deadline=deadline,
+            deadline=eff_deadline,
             pacer_key=pacer_key,
             is_cancelled=eff_cancelled,
             cancel_token=cancel_token,
@@ -245,7 +255,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
                 ctx_text,
                 cred.value,
                 timeout_sec=rem,
-                deadline=deadline,
+                deadline=eff_deadline,
                 pacer_key=pacer_key,
                 is_cancelled=eff_cancelled,
                 cancel_token=cancel_token,
@@ -258,7 +268,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
                 cancelled = True
                 text = ""
             else:
-                if (deadline - self.clock_fn()) < _DASH_RECITATION_MIN_RESCUE_BUDGET_SEC:
+                if (eff_deadline - self.clock_fn()) < _DASH_RECITATION_MIN_RESCUE_BUDGET_SEC:
                     raise self._fail(
                         "DashScope hotword recitation detected; insufficient timeout budget for rescue",
                         extra_secrets=(cred.value,),
@@ -267,7 +277,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
                         retry_reasons=retry_reasons,
                     )
                 rescue_raw, rescue_retries, rescue_cancelled = self._execute_with_retry(
-                    deadline=deadline,
+                    deadline=eff_deadline,
                     pacer_key=pacer_key,
                     is_cancelled=eff_cancelled,
                     cancel_token=cancel_token,
@@ -281,7 +291,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
                         "",
                         cred.value,
                         timeout_sec=rem,
-                        deadline=deadline,
+                        deadline=eff_deadline,
                         pacer_key=pacer_key,
                         is_cancelled=eff_cancelled,
                         cancel_token=cancel_token,
@@ -874,6 +884,8 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
         if self.provider_name == "openrouter" and self.max_chunk_sec is None:
             self.max_chunk_sec = OPENROUTER_ASR_MAX_CHUNK_SEC
 
+    supports_deadline = True
+
     def transcribe(
         self,
         wav_bytes: bytes,
@@ -881,6 +893,7 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
         *,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
     ) -> AsrResult:
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
         model = self.cfg.asr.effective_model(self.provider_name)
@@ -895,6 +908,13 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             )
 
         url = base if base.endswith("/audio/transcriptions") else f"{base}/audio/transcriptions"
+        if deadline is not None and self.clock_fn() >= deadline:
+            raise self._fail(
+                f"{self.provider_name} audio/transcriptions timed out before request preparation",
+                retry_kind="never",
+                retry_reason="budget_timeout",
+                request_sent=False,
+            )
         api_key = self._resolve_bearer_key(url)
         secrets: tuple[str, ...] = (api_key,) if api_key else ()
         pacer_key = make_rate_pacer_key(self.provider_name, url, api_key or "")
@@ -910,9 +930,20 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             # OpenRouter /api/v1/audio/transcriptions accepts JSON input_audio (raw Base64 mp3/wav),
             # ignores Whisper 'prompt', and supports 'keyterms' on verified upstream STT models.
             # Pre-compress to 64 kbps mono MP3 when ffmpeg is available; gracefully fall back to WAV.
+            pre_budget = (
+                max(0.0, deadline - self.clock_fn()) if deadline is not None else eff_timeout
+            )
+            if deadline is not None and pre_budget <= 0.0:
+                raise self._fail(
+                    f"{self.provider_name} audio/transcriptions timed out before audio pre-compression",
+                    extra_secrets=secrets,
+                    retry_kind="never",
+                    retry_reason="budget_timeout",
+                    request_sent=False,
+                )
             audio_bytes, audio_fmt = _prepare_openrouter_stt_audio(
                 wav_bytes,
-                timeout_sec=min(15.0, max(0.005, eff_timeout)),
+                timeout_sec=min(15.0, max(0.005, pre_budget)),
                 env=self.env,
                 is_cancelled=eff_cancelled,
                 cancel_token=cancel_token,
@@ -924,6 +955,14 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
                     model=model,
                     latency_ms=max(0, int(round((self.clock_fn() - t0) * 1000))),
                     is_single_hop_refined=False,
+                )
+            if deadline is not None and self.clock_fn() >= deadline:
+                raise self._fail(
+                    f"{self.provider_name} audio/transcriptions timed out after audio pre-compression",
+                    extra_secrets=secrets,
+                    retry_kind="never",
+                    retry_reason="budget_timeout",
+                    request_sent=False,
                 )
             b64_audio = base64.b64encode(audio_bytes).decode("ascii")
             json_payload: dict[str, Any] = {
@@ -974,7 +1013,9 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             )
             headers["Content-Type"] = content_type
 
-        deadline = self.clock_fn() + eff_timeout
+        _, eff_deadline = self._resolve_deadline(
+            eff_timeout, deadline, stage="audio/transcriptions", extra_secrets=secrets
+        )
 
         def _attempt(rem: float) -> str:
             resp = self._send(
@@ -987,7 +1028,7 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
                     cancel_token=cancel_token,
                 ),
                 extra_secrets=secrets,
-                deadline=deadline,
+                deadline=eff_deadline,
                 pacer_key=pacer_key,
                 is_cancelled=eff_cancelled,
                 cancel_token=cancel_token,
@@ -1061,7 +1102,7 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
 
         retry_reasons: list[str] = []
         raw_out, retries_used, cancelled = self._execute_with_retry(
-            deadline=deadline,
+            deadline=eff_deadline,
             pacer_key=pacer_key,
             is_cancelled=eff_cancelled,
             attempt_fn=_attempt,
@@ -1126,6 +1167,7 @@ def _try_read_wav_duration_sec(wav_bytes: bytes) -> float | None:
 class DeepSeekAsrProvider(_BearerProviderMixin):
     provider_name = "deepseek"
     single_hop = False
+    supports_deadline = True
     max_chunk_sec = DEEPSEEK_ASR_MAX_CHUNK_SEC
 
     def transcribe(
@@ -1135,6 +1177,7 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
         *,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
     ) -> AsrResult:
         del context  # DeepSeek /tools/asr only accepts the 'file' audio field (no prompt/hotwords/model).
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
@@ -1146,6 +1189,13 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
                 model=model,
                 latency_ms=0,
                 is_single_hop_refined=False,
+            )
+        if deadline is not None and self.clock_fn() >= deadline:
+            raise self._fail(
+                "deepseek tools/asr timed out before request preparation",
+                retry_kind="never",
+                retry_reason="budget_timeout",
+                request_sent=False,
             )
         if len(wav_bytes) > DEEPSEEK_ASR_MAX_WAV_BYTES:
             size_mib = len(wav_bytes) / (1024 * 1024)
@@ -1183,8 +1233,9 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
         }
 
         eff_timeout = float(self.cfg.asr.timeout_sec)
-        t0 = self.clock_fn()
-        deadline = t0 + eff_timeout
+        t0, eff_deadline = self._resolve_deadline(
+            eff_timeout, deadline, stage="tools/asr", extra_secrets=secrets
+        )
         meta_box: list[tuple[str, int | None]] = [("", None)]
 
         def _attempt(rem: float) -> str:
@@ -1198,7 +1249,7 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
                     cancel_token=cancel_token,
                 ),
                 extra_secrets=secrets,
-                deadline=deadline,
+                deadline=eff_deadline,
                 pacer_key=pacer_key,
                 is_cancelled=eff_cancelled,
                 cancel_token=cancel_token,
@@ -1296,7 +1347,7 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
 
         retry_reasons: list[str] = []
         raw_out, retries_used, cancelled = self._execute_with_retry(
-            deadline=deadline,
+            deadline=eff_deadline,
             pacer_key=pacer_key,
             is_cancelled=eff_cancelled,
             attempt_fn=_attempt,
