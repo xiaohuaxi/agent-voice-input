@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.12] - 2026-12-22
+
+### Changed
+- **Single-`osascript` atomic Ghostty direct delivery and deferred paste**:
+  - Folded Ghostty `frontmost`, `surface_id`, and optional explicit `[#token]` `session_conflict` verification directly into `_GHOSTTY_INPUT_SCRIPT` (JXA over UTF-8 `stdin`) in `platform_macos.py`, eliminating the extra pre-check `osascript` round-trip while tightening delivery and deferred-paste focus/session atomicity, and updated `docs/architecture/platform-bridges.md`.
+- **Consolidated `diagnose` inline-hotword reason sanitization**:
+  - Delegated `diagnose._sanitize_diag_record` to `inline_hotwords.cap_inline_hotword_reasons(..., redact_fn=redact_fn)` so redaction filters run before the 8-item cap without duplicating allowlist loops.
+
+### Fixed
+- **Extended terminal title focus-drift guards to dedicated SSH clients on macOS and Linux X11**:
+  - Applied terminal title drift verification to dedicated SSH client windows in `platform_macos.py` (with `raw_ax_title`/title fallback for `paste_cmd_v` guards) and `platform_linux.py`, expanding cross-platform focus-drift matrix and X11 E2E coverage so remote tab switches abort paste and fall back cleanly to persistent clipboard.
+- **Verified Linux X11 clipboard content immediately before paste**:
+  - Added pre-paste X11 clipboard byte readback in `platform_linux.py` (with an explicit `_X11_CLIPBOARD_TOO_LARGE` sentinel distinguishing oversized clipboard data from transient read errors), aborting with `clipboard_changed` if another application overwrote the clipboard before synthetic paste.
+- **Prevented backfilled `AgyRefiner` turns from advancing warm thread watermarks**:
+  - Added `and not res.draft_backfilled` to `AgyRefiner`'s thread-commit check in `refiner_agy.py` (matching `CodexCliRefiner`), preventing truncated or fallback-backfilled turns from polluting subsequent warm ACP session reuse.
+
 ## [0.27.11] - 2026-12-21
 
 ### Changed
