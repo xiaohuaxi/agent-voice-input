@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.14] - 2026-12-22
+
+### Added
+- **Cross-platform per-target in-memory FIFO pending delivery mailbox (`PendingDeliveryMailbox`)**:
+  - Replaced single-slot macOS-only deferred paste and cross-window `_batch_unpasted_clips` concatenation with a unified cross-platform in-memory FIFO mailbox (`deferred_paste.py`) keyed per target window/tab (`<= 4` targets, `<= 4` items/target, `<= 8` items total, independent dual-clock TTL and LRU eviction), completely eliminating cross-window `"A\n\nB"` clipboard concatenation so fallback writes always carry only the latest single utterance as clean plain text.
+  - Added first-class WSL2 and native Windows support (`platform_win_shim.py`, `win_shim.ps1`, `win_shim/ClipboardGuard.cs`, `win_shim/HotkeyEngine.cs`, `win_shim/NativeBridge.cs`) covering Windows Terminal multi-tab anchoring, supported terminal emulators, and dedicated SSH clients (rejecting generic bare-shell titles without session/tab/project identity), plus screen-lock / session-inactive mailbox flush (`session_inactive` / `power_resume`), alongside macOS single-instance Ghostty and `tmux` zero-clipboard direct delivery (`mac_shim/BridgeMain.swift`, `mac_shim/ClipboardGuard.swift`, `mac_shim/WindowProbe.swift`).
+  - Added physical manual-paste attribution and deduplication (`fallback_id` / `consumed_fallback_ids`) with conditional residual clipboard cleanup (`clear_clip_if_fallback_id` / `clear_after_paste_if_fallback_id`) that only clears clipboard content still owned by the delivered fallback ID, strictly preserving the `1.2s` clipboard restore window, newly copied user content, and password-manager clipboard protection.
+  - Hardened concurrency and lifecycle isolation across `daemon.py`, `platform_common.py`, and native shims: probing and delivery pause while recording or stopping, transient probe RPC timeouts preserve waiting slots under their original TTL, unexpected shim EOF emits `shim_disconnected` regardless of PTT state with stale-instance fencing so newer shims are never invalidated, and zero-injection `send_input_failed` outcomes apply a `5s` or focus-leave backoff (yielding outside `_deliver_lock` during `1.2s` restore windows); added cross-window concurrent user-journey tests (`tests/test_cross_window_concurrent_journeys.py`) and expanded native macOS/Windows `--self-check` coverage.
+
 ## [0.27.13] - 2026-12-22
 
 ### Added
