@@ -551,6 +551,49 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             self.assertEqual(rc_dual, 0)
             self.assertNotIn("WARN", out_dual)
 
+    def test_startup_preflight_clamps_rem_probe_against_float_ulp_rounding(self) -> None:
+        import math
+
+        budget = cli_ping_mod.STARTUP_PREFLIGHT_TIMEOUT_SEC
+        subproc_budget = budget - 1.5
+        t_ulp = math.nextafter(131072.0, 0.0)
+        self.assertGreater((t_ulp + budget) - t_ulp, budget)
+        self.assertGreater((t_ulp + subproc_budget) - t_ulp, subproc_budget)
+
+        cfg = Config(
+            asr=AsrConfig(provider="openai", model="gpt-transcribe"),
+            refiner=RefinerConfig(provider="codex-cli", model="gpt-6-luna"),
+        )
+        env = {"OPENAI_API_KEY": "sk-oa-ulp-0001"}
+        creds = resolve_credentials(cfg, env)
+        pipe_info = {
+            "asr": {"provider": "openai", "model": "gpt-transcribe", "ready": True},
+            "refiner": {"provider": "codex-cli", "model": "gpt-6-luna", "ready": True, "bypassed": False},
+        }
+        seen_timeouts: dict[str, float] = {}
+
+        def _fake_probe(**kw: Any) -> tuple[str, int, str]:
+            seen_timeouts[str(kw["stage"])] = float(kw["timeout_sec"])
+            return ("OK", 1, "OK (1ms)")
+
+        with (
+            mock.patch.object(cli_ping_mod.time, "monotonic", return_value=t_ulp),
+            mock.patch.object(cli_ping_mod, "_probe_stage_ping", side_effect=_fake_probe),
+        ):
+            rows = cli_ping_mod._run_startup_preflight_ping(
+                cfg=cfg,
+                creds=creds,
+                env=env,
+                pipe_info=pipe_info,
+                timeout_sec=budget,
+            )
+
+        self.assertEqual(rows, [])
+        self.assertEqual(set(seen_timeouts), {"asr", "refiner"})
+        self.assertLessEqual(seen_timeouts["asr"], budget)
+        self.assertLessEqual(seen_timeouts["refiner"], subproc_budget)
+        self.assertLessEqual(seen_timeouts["refiner"], budget)
+
 
 class RefinerFallbackHudTests(unittest.TestCase):
     def test_format_refiner_fallback_hud_text_all_categories_bilingual(self) -> None:

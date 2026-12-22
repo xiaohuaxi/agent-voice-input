@@ -772,7 +772,8 @@ def _run_startup_preflight_ping(
     # for local subprocess probes (agy acp / codex app-server run in their own process group).
     subproc_provs = ("agy", "codex-cli")
     subproc_reap_reserve = min(1.5, max(0.35, budget * 0.20)) if budget >= 0.5 else (budget * 0.45)
-    subproc_soft_deadline = t_start + max(0.05, budget - subproc_reap_reserve)
+    subproc_budget = max(0.05, budget - subproc_reap_reserve)
+    subproc_soft_deadline = t_start + subproc_budget
     shared_http = False
     if len(tasks) == 2:
         k0 = _http_ping_cache_key(tasks[0][0], tasks[0][1], cfg, creds, tasks[0][2])
@@ -791,9 +792,9 @@ def _run_startup_preflight_ping(
         st_name, prov, burl, mdl = task
         try:
             if prov in subproc_provs:
-                rem_probe = max(0.05, subproc_soft_deadline - time.monotonic())
+                rem_probe = min(subproc_budget, max(0.05, subproc_soft_deadline - time.monotonic()))
             else:
-                rem_probe = max(0.05, deadline - time.monotonic())
+                rem_probe = min(budget, max(0.05, deadline - time.monotonic()))
             probe_kw: dict[str, Any] = {
                 "stage": st_name,
                 "provider": prov,
