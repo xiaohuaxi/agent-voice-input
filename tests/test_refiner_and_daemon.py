@@ -9145,11 +9145,13 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 daemon.handle_trigger("toggle")
                 daemon._last_trigger_ts = -1e9
                 u_slow = daemon.handle_trigger("toggle")  # "句11"
+                # Wait for u_slow to claim "句11" and enter Stage 2 before submitting u_fast,
+                # avoiding Stage 1 worker lock inversion where u_fast grabs "句11" instead.
+                self.assertTrue(s1_in_refine.wait(timeout=2.0))
                 daemon._last_trigger_ts = -1e9
                 daemon.handle_trigger("toggle")
                 daemon._last_trigger_ts = -1e9
                 u_fast = daemon.handle_trigger("toggle")  # "句12"
-                self.assertTrue(s1_in_refine.wait(timeout=2.0))
                 self.assertTrue(s2_fast_done.wait(timeout=2.0))
                 self.assertEqual(plat.pasted_texts, [], "#2 must wait while #1 is head of _commit_queue")
 
