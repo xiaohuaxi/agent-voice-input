@@ -524,91 +524,75 @@ def ensure_16k_mono_s16_wav(
     return pack_pcm16_mono_wav(pcm, sample_rate=TARGET_SAMPLE_RATE)
 
 
-def encode_wav_to_mp3_bytes(
-    wav_bytes: bytes,
+@dataclass(frozen=True)
+class _FfmpegPipeResult:
+    stdout_chunks: tuple[bytes, ...]
+    returncode: int | None
+    aborted: bool
+    timed_out: bool
+    too_long: bool
+    stdin_ok: bool
+    stdout_eof: bool
+    stdout_err: bool
+    stderr_err: bool
+    stderr_has_error: bool
+
+
+def _run_bounded_ffmpeg_pipe(
+    cmd: Sequence[str],
     *,
-    ffmpeg_bin: str = "/usr/bin/ffmpeg",
-    timeout_sec: float = 15.0,
-    env: Mapping[str, str] | None = None,
-    is_cancelled: Callable[[], bool] | None = None,
+    safe_env: Mapping[str, str],
+    deadline: float | None = None,
+    relative_timeout_sec: float | None = None,
+    stdin_bytes: bytes | None = None,
+    max_stdout_bytes: int | None = None,
+    check_stderr: bool = False,
+    pass_fds: tuple[int, ...] = (),
+    thread_prefix: str = "avi-ff",
+    eff_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
-) -> bytes | None:
-    """Compress PCM WAV bytes in-memory to 16 kHz mono 64 kbps MP3; returns None on failure, cancel, or non-shrink."""
-    eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
-    if (
-        not wav_bytes
-        or timeout_sec <= 0
-        or (eff_cancelled is not None and eff_cancelled())
-    ):
-        return None
-    try:
-        exe = resolve_ffmpeg_bin(ffmpeg_bin, env=env)
-        safe_env = _os_compat.filter_child_env(
-            os.environ if env is None else env, allowed_keys=_SAFE_FFMPEG_ENV_KEYS
-        )
-        tree = _os_compat.spawn_process_tree(
-            [
-                exe,
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "wav",
-                "-i",
-                "pipe:0",
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                str(TARGET_SAMPLE_RATE),
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "64k",
-                "-f",
-                "mp3",
-                "pipe:1",
-            ],
-            popen_fn=subprocess.Popen,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=dict(safe_env),
-        )
-    except Exception:
-        return None
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> _FfmpegPipeResult:
+    """Run a bounded ffmpeg child process tree with 64 KiB pipe pumps and deterministic teardown."""
+    popen_kw: dict[str, Any] = {
+        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE if check_stderr else subprocess.DEVNULL,
+        "env": dict(safe_env),
+    }
+    if pass_fds:
+        popen_kw["pass_fds"] = pass_fds
+    tree = _os_compat.spawn_process_tree(list(cmd), popen_fn=subprocess.Popen, **popen_kw)
 
     proc = tree.proc
     stdin_pipe = proc.stdin
     stdout_pipe = proc.stdout
+    stderr_pipe = getattr(proc, "stderr", None) if check_stderr else None
     proc_lock = threading.Lock()
-    done = False
-    aborted_evt = threading.Event()
-    wake_evt = threading.Event()
+    done = too_long = timed_out = stdout_eof = stdout_err = stderr_err = stderr_has_error = False
+    stdin_ok = stdin_bytes is None
+    total_out = 0
+    aborted_evt, wake_evt = threading.Event(), threading.Event()
     chunks: list[bytes] = []
-    stdin_ok = False
-    stdout_eof = False
-    stdout_err = False
-    started_threads: list[threading.Thread] = []
+    started: list[threading.Thread] = []
     t_in: threading.Thread | None = None
     t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
 
     def _abort_tree() -> None:
         aborted_evt.set()
         wake_evt.set()
         with proc_lock:
-            if done:
-                return
-            tree.terminate(hard=True)
+            if not done:
+                tree.terminate(hard=True)
 
     def _feed_stdin() -> None:
         nonlocal stdin_ok
-        if stdin_pipe is None:  # pragma: no cover - PIPE always attached by Popen
+        if stdin_pipe is None or stdin_bytes is None:  # pragma: no cover - guarded by caller
             return
         wrote_all = False
         try:
-            view = memoryview(wav_bytes)
+            view = memoryview(stdin_bytes)
             for off in range(0, len(view), 65536):
                 if aborted_evt.is_set():
                     break
@@ -624,14 +608,14 @@ def encode_wav_to_mp3_bytes(
             try:
                 stdin_pipe.close()
                 close_ok = True
-            except (OSError, ValueError):
+            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
                 pass
             if wrote_all and close_ok and not aborted_evt.is_set():
                 stdin_ok = True
             wake_evt.set()
 
     def _drain_stdout() -> None:
-        nonlocal stdout_eof, stdout_err
+        nonlocal total_out, too_long, stdout_eof, stdout_err
         if stdout_pipe is None:  # pragma: no cover - PIPE always attached by Popen
             return
         try:
@@ -639,6 +623,11 @@ def encode_wav_to_mp3_bytes(
                 buf = stdout_pipe.read(65536)
                 if not buf:
                     stdout_eof = True
+                    break
+                total_out += len(buf)
+                if max_stdout_bytes is not None and total_out > max_stdout_bytes:
+                    too_long = True
+                    _abort_tree()
                     break
                 chunks.append(buf)
         except (OSError, ValueError):
@@ -650,38 +639,70 @@ def encode_wav_to_mp3_bytes(
                 pass
             wake_evt.set()
 
+    def _drain_stderr() -> None:
+        nonlocal stderr_err, stderr_has_error
+        if stderr_pipe is None:  # pragma: no cover - PIPE always attached by Popen
+            return
+        try:
+            # Drain to EOF without retaining or echoing raw stderr bytes.
+            while buf := stderr_pipe.read(4096):
+                if not stderr_has_error and buf.strip():
+                    stderr_has_error = True
+        except (OSError, ValueError):
+            stderr_err = True
+        finally:
+            try:
+                stderr_pipe.close()
+            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
+                pass
+            wake_evt.set()
+
     cancel_ctx = (
         cancel_token.on_cancel(_abort_tree)
         if cancel_token is not None
         else contextlib.nullcontext()
     )
     try:
-        t_in = threading.Thread(target=_feed_stdin, name="avi-mp3-stdin", daemon=True)
-        t_in.start()
-        started_threads.append(t_in)
-        t_out = threading.Thread(target=_drain_stdout, name="avi-mp3-stdout", daemon=True)
+        if stdin_bytes is not None:
+            t_in = threading.Thread(target=_feed_stdin, name=f"{thread_prefix}-stdin", daemon=True)
+            t_in.start()
+            started.append(t_in)
+        t_out = threading.Thread(target=_drain_stdout, name=f"{thread_prefix}-stdout", daemon=True)
         t_out.start()
-        started_threads.append(t_out)
+        started.append(t_out)
+        if stderr_pipe is not None:
+            t_err = threading.Thread(target=_drain_stderr, name=f"{thread_prefix}-stderr", daemon=True)
+            t_err.start()
+            started.append(t_err)
 
-        deadline = time.monotonic() + float(timeout_sec)
+        eff_deadline = (
+            float(deadline)
+            if deadline is not None
+            else (clock_fn() + float(relative_timeout_sec or 0.0))
+        )
         with cancel_ctx:
             while True:
                 wake_evt.clear()
-                if aborted_evt.is_set() or (eff_cancelled is not None and eff_cancelled()):
+                if eff_cancelled is not None and eff_cancelled():
                     _abort_tree()
                     break
-                if not t_in.is_alive() and not t_out.is_alive():
+                if too_long or aborted_evt.is_set():
+                    break
+                if (
+                    (t_in is None or not t_in.is_alive())
+                    and not t_out.is_alive()
+                    and (t_err is None or not t_err.is_alive())
+                ):
                     with proc_lock:
                         if proc.poll() is not None:
                             done = True
                             break
-                rem = deadline - time.monotonic()
+                rem = eff_deadline - clock_fn()
                 if rem <= 0.0:
+                    timed_out = True
                     _abort_tree()
                     break
                 wake_evt.wait(timeout=min(0.05, rem))
-    except Exception:
-        _abort_tree()
     finally:
         with proc_lock:
             if not done:
@@ -692,19 +713,69 @@ def encode_wav_to_mp3_bytes(
             proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child timeout
             pass
-        for th in started_threads:
+        for th in started:
             th.join(timeout=1.0)
-        for pipe, th in ((stdin_pipe, t_in), (stdout_pipe, t_out)):
-            if pipe is not None and (th is None or th not in started_threads or not th.is_alive()):
+        for pipe, th in ((stdin_pipe, t_in), (stdout_pipe, t_out), (stderr_pipe, t_err)):
+            if pipe is not None and (th is None or th not in started or not th.is_alive()):
                 try:
                     pipe.close()
                 except (OSError, ValueError):  # pragma: no cover - already closed
                     pass
         tree.close()
 
-    if aborted_evt.is_set() or not stdin_ok or stdout_err or not stdout_eof or proc.returncode != 0:
+    return _FfmpegPipeResult(
+        stdout_chunks=tuple(chunks),
+        returncode=proc.returncode,
+        aborted=aborted_evt.is_set(),
+        timed_out=timed_out,
+        too_long=too_long,
+        stdin_ok=stdin_ok,
+        stdout_eof=stdout_eof,
+        stdout_err=stdout_err,
+        stderr_err=stderr_err,
+        stderr_has_error=stderr_has_error,
+    )
+
+
+def encode_wav_to_mp3_bytes(
+    wav_bytes: bytes,
+    *,
+    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    timeout_sec: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> bytes | None:
+    """Compress PCM WAV bytes in-memory to 16 kHz mono 64 kbps MP3; returns None on failure, cancel, or non-shrink."""
+    eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+    if (
+        not wav_bytes
+        or timeout_sec <= 0
+        or (eff_cancelled is not None and eff_cancelled())
+    ):
         return None
-    out = b"".join(chunks)
+    try:
+        exe = resolve_ffmpeg_bin(ffmpeg_bin, env=env)
+        safe_env = _os_compat.filter_child_env(
+            os.environ if env is None else env, allowed_keys=_SAFE_FFMPEG_ENV_KEYS
+        )
+        cmd = [
+            exe, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "wav", "-i", "pipe:0", "-vn", "-ac", "1", "-ar", str(TARGET_SAMPLE_RATE),
+            "-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3", "pipe:1",
+        ]
+        res = _run_bounded_ffmpeg_pipe(
+            cmd, safe_env=safe_env, relative_timeout_sec=float(timeout_sec),
+            stdin_bytes=wav_bytes, check_stderr=False, thread_prefix="avi-mp3",
+            eff_cancelled=eff_cancelled, cancel_token=cancel_token, clock_fn=clock_fn,
+        )
+    except Exception:
+        return None
+
+    if res.aborted or not res.stdin_ok or res.stdout_err or not res.stdout_eof or res.returncode != 0:
+        return None
+    out = b"".join(res.stdout_chunks)
     if not out or len(out) >= len(wav_bytes):
         return None
     return out
@@ -1977,173 +2048,27 @@ def _run_bounded_ffmpeg_decode(
         "-ac", str(TARGET_CHANNELS), "-ar", str(TARGET_SAMPLE_RATE),
         "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
     ]
-    popen_kw: dict[str, Any] = {
-        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "env": dict(safe_env),
-    }
-    if pass_fds:
-        popen_kw["pass_fds"] = pass_fds
     try:
-        tree = _os_compat.spawn_process_tree(cmd, popen_fn=subprocess.Popen, **popen_kw)
+        res = _run_bounded_ffmpeg_pipe(
+            cmd, safe_env=safe_env, deadline=step_deadline, stdin_bytes=stdin_bytes,
+            max_stdout_bytes=max_pcm_bytes, check_stderr=True, pass_fds=pass_fds,
+            thread_prefix="avi-dec", eff_cancelled=eff_cancelled,
+            cancel_token=cancel_token, clock_fn=clock_fn,
+        )
     except FileNotFoundError:
         raise AudioError("ffmpeg binary not found", code="ffmpeg_unavailable") from None
     except OSError as exc:
         raise AudioError(f"failed to start ffmpeg: {exc}", code="audio_decode_failed") from None
 
-    proc = tree.proc
-    stdin_pipe, stdout_pipe, stderr_pipe = proc.stdin, proc.stdout, getattr(proc, "stderr", None)
-    proc_lock = threading.Lock()
-    done = too_long = timed_out = stdout_err = stderr_err = stderr_has_error = False
-    stdin_ok = stdin_bytes is None
-    total_out = 0
-    aborted_evt, wake_evt = threading.Event(), threading.Event()
-    chunks: list[bytes] = []
-    started: list[threading.Thread] = []
-    t_in: threading.Thread | None = None
-    t_out: threading.Thread | None = None
-    t_err: threading.Thread | None = None
-
-    def _abort_tree() -> None:
-        aborted_evt.set()
-        wake_evt.set()
-        with proc_lock:
-            if not done:
-                tree.terminate(hard=True)
-
-    def _feed_stdin() -> None:
-        nonlocal stdin_ok
-        if stdin_pipe is None or stdin_bytes is None:  # pragma: no cover - guarded by caller
-            return
-        wrote_all = False
-        try:
-            view = memoryview(stdin_bytes)
-            for off in range(0, len(view), 65536):
-                if aborted_evt.is_set():
-                    break
-                stdin_pipe.write(view[off : off + 65536])
-            else:
-                if not aborted_evt.is_set():
-                    stdin_pipe.flush()
-                    wrote_all = True
-        except (OSError, ValueError):
-            pass
-        finally:
-            close_ok = False
-            try:
-                stdin_pipe.close()
-                close_ok = True
-            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
-                pass
-            if wrote_all and close_ok and not aborted_evt.is_set():
-                stdin_ok = True
-            wake_evt.set()
-
-    def _drain_stdout() -> None:
-        nonlocal total_out, too_long, stdout_err
-        if stdout_pipe is None:  # pragma: no cover - PIPE always attached by Popen
-            return
-        try:
-            while buf := stdout_pipe.read(65536):
-                total_out += len(buf)
-                if total_out > max_pcm_bytes:
-                    too_long = True
-                    _abort_tree()
-                    break
-                chunks.append(buf)
-        except (OSError, ValueError):
-            stdout_err = True
-        finally:
-            try:
-                stdout_pipe.close()
-            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
-                pass
-            wake_evt.set()
-
-    def _drain_stderr() -> None:
-        nonlocal stderr_err, stderr_has_error
-        if stderr_pipe is None:  # pragma: no cover - PIPE always attached by Popen
-            return
-        try:
-            # Drain to EOF without retaining or echoing raw stderr bytes.
-            while buf := stderr_pipe.read(4096):
-                if not stderr_has_error and buf.strip():
-                    stderr_has_error = True
-        except (OSError, ValueError):
-            stderr_err = True
-        finally:
-            try:
-                stderr_pipe.close()
-            except (OSError, ValueError):  # pragma: no cover - cleanup best effort
-                pass
-            wake_evt.set()
-
-    cancel_ctx = cancel_token.on_cancel(_abort_tree) if cancel_token is not None else contextlib.nullcontext()
-    try:
-        if stdin_bytes is not None:
-            t_in = threading.Thread(target=_feed_stdin, name="avi-dec-stdin", daemon=True)
-            t_in.start()
-            started.append(t_in)
-        t_out = threading.Thread(target=_drain_stdout, name="avi-dec-stdout", daemon=True)
-        t_out.start()
-        started.append(t_out)
-        if stderr_pipe is not None:
-            t_err = threading.Thread(target=_drain_stderr, name="avi-dec-stderr", daemon=True)
-            t_err.start()
-            started.append(t_err)
-        with cancel_ctx:
-            while True:
-                wake_evt.clear()
-                if eff_cancelled is not None and eff_cancelled():
-                    _abort_tree()
-                    break
-                if too_long or aborted_evt.is_set():
-                    break
-                if (
-                    (t_in is None or not t_in.is_alive())
-                    and not t_out.is_alive()
-                    and (t_err is None or not t_err.is_alive())
-                ):
-                    with proc_lock:
-                        if proc.poll() is not None:
-                            done = True
-                            break
-                rem = step_deadline - clock_fn()
-                if rem <= 0.0:
-                    timed_out = True
-                    _abort_tree()
-                    break
-                wake_evt.wait(timeout=min(0.05, rem))
-    finally:
-        with proc_lock:
-            if not done:
-                aborted_evt.set()
-                tree.terminate(hard=True)
-                done = True
-        try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child timeout
-            pass
-        for th in started:
-            th.join(timeout=1.0)
-        for pipe, th in ((stdin_pipe, t_in), (stdout_pipe, t_out), (stderr_pipe, t_err)):
-            if pipe is not None and (th is None or th not in started or not th.is_alive()):
-                try:
-                    pipe.close()
-                except (OSError, ValueError):  # pragma: no cover - already closed
-                    pass
-        tree.close()
-
     if eff_cancelled is not None and eff_cancelled():
         raise OperationCancelled("cancelled")
-    if too_long:
+    if res.too_long:
         raise AudioError("decoded audio exceeds duration limit", code="audio_too_long")
-    if timed_out:
+    if res.timed_out:
         raise AudioError("audio decode timed out", code="timeout")
-    if not stdin_ok or stdout_err or stderr_err or stderr_has_error or proc.returncode != 0:
+    if not res.stdin_ok or res.stdout_err or res.stderr_err or res.stderr_has_error or res.returncode != 0:
         return None
-    pcm = b"".join(chunks)
+    pcm = b"".join(res.stdout_chunks)
     if not pcm or len(pcm) % TARGET_SAMPLE_WIDTH != 0:
         return None
     return pcm

@@ -4059,6 +4059,8 @@ class VoiceInputDaemon:
         idle_resp: dict[str, Any] | None = None
         dp_logs: list[tuple[int, str]] = []
         with self._commit_cv:
+            if self._stop_evt.is_set():
+                return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
             if (
                 not self._recording_active
                 and yield_window is not None

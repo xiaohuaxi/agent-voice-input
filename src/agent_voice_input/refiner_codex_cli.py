@@ -39,21 +39,17 @@ from .prompts import GPT_ANTI_COMPRESSION_ADDENDUM
 from .refiner_core import (
     BaseRefiner,
     NoopRefiner,
-    PERSONAL_DICTATION_PREFIX,
     RefinerResult,
     _RefinerAttemptError,
     _cancel_fallback_kind,
     _fallback_result,
-    _measure_session_context_blocks,
     _ms,
-    _prepare_inline_hotwords_turn,
     _run_refiner_retry_loop,
     _unpack,
     acquire_lock_until,
-    build_refiner_request_blocks,
     compute_context_delta,
     effective_refiner_timeout_sec,
-    resolve_refiner_prompt,
+    prepare_refiner_turn,
     stop_process_group,
 )
 from .session_ctx import SessionTracker
@@ -2966,33 +2962,19 @@ class CodexCliRefiner(BaseRefiner):
                 missing_reason,
             )
 
-        eff_mode = (mode or "agent").strip().lower() or "agent"
-        inline_enabled = bool(self.cfg.hotwords.inline_commands)
-        inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
-            self.cfg,
-            recent_utterances=recent_utterances,
+        turn = prepare_refiner_turn(
+            self.cfg, clean_draft, session_key=session_key, tracker=tracker,
+            fallback_context=fallback_context, mode=mode, workspace_cwd=workspace_cwd,
+            vocabulary_hints=vocabulary_hints, unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary, recalled_vocabulary=recalled_vocabulary,
+            general_history=general_history, recent_utterances=recent_utterances,
         )
-        context_blocks, final_block = build_refiner_request_blocks(
-            self.cfg,
-            clean_draft,
-            session_key=session_key,
-            tracker=tracker,
-            fallback_context=fallback_context,
-            mode=eff_mode,
-            workspace_cwd=workspace_cwd,
-            vocabulary_hints=vocabulary_hints,
-            unbound_prior_chunk=unbound_prior_chunk,
-            tail_vocabulary=tail_vocabulary,
-            recalled_vocabulary=recalled_vocabulary,
-            general_history=general_history,
-            inline_hotwords_suffix=inline_suffix,
-            inline_commands=inline_enabled,
+        eff_mode, inline_enabled, grounding_recent = turn.mode, turn.inline_enabled, turn.grounding_recent
+        context_blocks, final_block = turn.context_blocks, turn.final_block
+        ctx_chunks, ctx_chars = turn.context_chunks, turn.context_chars
+        has_personal_history, input_has_prior, sys_prompt = (
+            turn.has_personal_history, turn.used_prior_session, turn.system_prompt,
         )
-        ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
-        has_personal_history = eff_mode == "general" and any(
-            b.startswith(PERSONAL_DICTATION_PREFIX) for b in context_blocks
-        )
-        input_has_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
 
         try:
             empty_dir = self._ensure_empty_workdir()
@@ -3010,13 +2992,6 @@ class CodexCliRefiner(BaseRefiner):
                 context_chunks=ctx_chunks,
                 used_prior_session=False,
             )
-
-        sys_prompt = resolve_refiner_prompt(
-            self.cfg,
-            mode=eff_mode,
-            has_personal_history=has_personal_history,
-            inline_hotwords_enabled=inline_enabled,
-        )
         anti_comp = GPT_ANTI_COMPRESSION_ADDENDUM if eff_mode != "general" else ""
         base_override = _CODEX_BASE_OVERRIDE_INLINE if inline_enabled else _CODEX_BASE_OVERRIDE
         dev_override = _CODEX_DEVELOPER_OVERRIDE_INLINE if inline_enabled else _CODEX_DEVELOPER_OVERRIDE
@@ -3273,9 +3248,7 @@ class CodexCliRefiner(BaseRefiner):
                 used_prior_session=False,
                 cancel_token=cancel_token,
                 thought_stats_fn=lambda: (thought_stats_box[0], thought_stats_box[1]),
-                has_vocabulary_hints=bool(
-                    (vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()
-                ),
+                has_vocabulary_hints=turn.has_vocabulary_hints,
                 has_personal_history=has_personal_history,
                 inline_hotwords_recent_utterances=grounding_recent,
             )

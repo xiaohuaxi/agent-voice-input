@@ -738,6 +738,75 @@ def build_refiner_request_blocks(
     )
 
 
+@dataclass(frozen=True)
+class PreparedRefinerTurn:
+    """Shared pre-serialization inputs and prompt metadata for a Stage 2 refiner turn."""
+
+    mode: str
+    inline_enabled: bool
+    inline_suffix: str
+    grounding_recent: tuple[RecentUtterance, ...]
+    context_blocks: tuple[str, ...]
+    final_block: str
+    context_chunks: int
+    context_chars: int
+    used_prior_session: bool
+    has_input_vocab: bool
+    has_vocabulary_hints: bool
+    has_personal_history: bool
+    system_prompt: str
+
+
+def prepare_refiner_turn(
+    cfg: Config,
+    clean_draft: str,
+    *,
+    session_key: str = "",
+    tracker: SessionTracker | None = None,
+    fallback_context: str = "",
+    mode: str = "agent",
+    workspace_cwd: str = "",
+    vocabulary_hints: str = "",
+    unbound_prior_chunk: str = "",
+    tail_vocabulary: str = "",
+    recalled_vocabulary: str = "",
+    general_history: Sequence[str] = (),
+    recent_utterances: Sequence[RecentUtterance] = (),
+) -> PreparedRefinerTurn:
+    """Normalize mode, build request blocks, measure context, and resolve base system prompt."""
+    eff_mode = (mode or "agent").strip().lower() or "agent"
+    inline_enabled = bool(cfg.hotwords.inline_commands)
+    inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(cfg, recent_utterances=recent_utterances)
+    blocks_list, final_block = build_refiner_request_blocks(
+        cfg, clean_draft, session_key=session_key, tracker=tracker,
+        fallback_context=fallback_context, mode=eff_mode, workspace_cwd=workspace_cwd,
+        vocabulary_hints=vocabulary_hints, unbound_prior_chunk=unbound_prior_chunk,
+        tail_vocabulary=tail_vocabulary, recalled_vocabulary=recalled_vocabulary,
+        general_history=general_history, inline_hotwords_suffix=inline_suffix,
+        inline_commands=inline_enabled,
+    )
+    context_blocks = tuple(blocks_list)
+    ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
+    has_personal = eff_mode == "general" and any(b.startswith(PERSONAL_DICTATION_PREFIX) for b in context_blocks)
+    return PreparedRefinerTurn(
+        mode=eff_mode,
+        inline_enabled=inline_enabled,
+        inline_suffix=inline_suffix,
+        grounding_recent=grounding_recent,
+        context_blocks=context_blocks,
+        final_block=final_block,
+        context_chunks=ctx_chunks,
+        context_chars=ctx_chars,
+        used_prior_session=any(b.startswith("<prior_session_reference") for b in context_blocks),
+        has_input_vocab=bool(context_blocks and _is_vocab_hints_block(context_blocks[0])),
+        has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
+        has_personal_history=has_personal,
+        system_prompt=resolve_refiner_prompt(
+            cfg, mode=eff_mode, has_personal_history=has_personal, inline_hotwords_enabled=inline_enabled,
+        ),
+    )
+
+
 def effective_refiner_timeout_sec(configured_sec: float, draft_chars: int) -> float:
     """Scale Stage 2 timeout for long transcripts (>600 chars) while preserving explicit short timeouts."""
     base = max(0.05, float(configured_sec))

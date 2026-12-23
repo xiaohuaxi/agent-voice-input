@@ -3302,7 +3302,9 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
 
         scripts_dir = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts"
         e2e_src = (scripts_dir / "e2e_system.py").read_text(encoding="utf-8")
-        self.assertIn("refiner_codex_cli_mod", e2e_src)
+        self.assertIn("_intercept_c8b_refiner_request_blocks", e2e_src)
+        self.assertIn("refiner_core_mod", e2e_src)
+        self.assertNotIn("refiner_codex_cli_mod", e2e_src)
 
         spec_e2e = importlib.util.spec_from_file_location("_test_e2e_sys", scripts_dir / "e2e_system.py")
         assert spec_e2e is not None and spec_e2e.loader is not None

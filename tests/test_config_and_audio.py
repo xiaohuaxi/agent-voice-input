@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -2863,6 +2864,163 @@ class AudioProcTests(unittest.TestCase):
                 ):
                     self.assertIsNone(encode_wav_to_mp3_bytes(wav_10s, ffmpeg_bin=ff_bin, timeout_sec=10.0))
                 self.assertEqual(_live_mp3_pump_threads(), [])
+
+    def test_encode_wav_to_mp3_bytes_timeout_starts_after_spawn_and_thread_start(self) -> None:
+        """MF-05 / R2-03: slow process spawn exceeding timeout_sec must not prematurely time out MP3 encoding."""
+        valid_1s_wav = pack_pcm16_mono_wav(array.array("h", [1000] * 16000))
+        expected_mp3 = b"ID3" + b"\x00" * 64
+
+        class _GatedStdout:
+            def __init__(self, payload: bytes, release_evt: threading.Event | None) -> None:
+                self._payload = payload
+                self._sent = False
+                self._release_evt = release_evt
+                self.entered = threading.Event()
+                self._closed = threading.Event()
+                self.closed = False
+
+            def read(self, _n: int = -1) -> bytes:
+                self.entered.set()
+                if self._release_evt is not None:
+                    while not self._release_evt.is_set() and not self._closed.is_set():
+                        self._release_evt.wait(timeout=0.05)
+                if self._closed.is_set():
+                    return b""
+                if not self._sent and self._payload:
+                    self._sent = True
+                    return self._payload
+                return b""
+
+            def close(self) -> None:
+                self.closed = True
+                self._closed.set()
+
+        class _FakeProc:
+            def __init__(self, *, hang: bool = False, release_evt: threading.Event | None = None) -> None:
+                self.stdin = io.BytesIO()
+                self._hang = hang
+                self._release_evt = release_evt
+                self.stdout = (
+                    _GatedStdout(b"", threading.Event())
+                    if hang
+                    else _GatedStdout(expected_mp3, release_evt)
+                )
+                self.stderr = None
+                self.returncode: int | None = None
+                self._terminated = False
+                self.poll_calls = 0
+
+            def poll(self) -> int | None:
+                self.poll_calls += 1
+                if self._terminated:
+                    self.returncode = -9
+                    return -9
+                if not self._hang and (self._release_evt is None or self._release_evt.is_set()):
+                    self.returncode = 0
+                    return 0
+                return None
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                if self.returncode is None:
+                    self.returncode = -9 if self._terminated else 0
+                return self.returncode
+
+        class _FakeTree:
+            def __init__(self, proc: _FakeProc) -> None:
+                self.proc = proc
+                self.terminate_calls = 0
+                self.closed = False
+
+            def terminate(self, *, hard: bool = True) -> None:
+                del hard
+                self.terminate_calls += 1
+                self.proc._terminated = True
+                self.proc.stdout.close()
+
+            def close(self) -> None:
+                self.closed = True
+
+        # 1) Spawn takes 5.0s (> timeout_sec=1.0s); stdout stays open until the first post-spawn
+        #    deadline check runs so the loop MUST evaluate `rem = eff_deadline - clock_fn()`.
+        ok_clock = [100.0]
+        ok_ticks = [0]
+        ok_release = threading.Event()
+        ok_trees: list[_FakeTree] = []
+
+        def _ok_clock_fn() -> float:
+            val = ok_clock[0]
+            if val >= 105.0:
+                ok_ticks[0] += 1
+                if ok_ticks[0] == 2:
+                    # Advance clock slightly inside the 1.0s post-spawn budget (105.2 < 106.0) and
+                    # release stdout; a broken pre-spawn deadline (101.0) would immediately time out here.
+                    ok_clock[0] = 105.2
+                    ok_release.set()
+                    return ok_clock[0]
+            return val
+
+        def _slow_spawn_ok(cmd: object, **kw: object) -> _FakeTree:
+            del cmd, kw
+            ok_clock[0] += 5.0
+            tree = _FakeTree(_FakeProc(hang=False, release_evt=ok_release))
+            ok_trees.append(tree)
+            return tree
+
+        with (
+            mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"),
+            mock.patch("agent_voice_input.audio_proc._os_compat.spawn_process_tree", side_effect=_slow_spawn_ok),
+        ):
+            mp3 = encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=1.0, clock_fn=_ok_clock_fn)
+        self.assertEqual(mp3, expected_mp3)
+        self.assertEqual(len(ok_trees), 1)
+        self.assertGreaterEqual(ok_ticks[0], 2)
+        self.assertTrue(ok_trees[0].proc.stdout.entered.is_set())
+        self.assertTrue(ok_trees[0].proc.stdout.closed)
+        self.assertEqual(ok_trees[0].terminate_calls, 0)
+        self.assertTrue(ok_trees[0].closed)
+
+        # 2) Post-spawn hang exceeding timeout_sec=1.0s MUST wait, hit deadline, terminate tree, and return None.
+        hang_clock = [200.0]
+        hang_ticks = [0]
+        hang_trees: list[_FakeTree] = []
+
+        def _advancing_clock() -> float:
+            # 1st post-spawn call sets eff_deadline = 205.0 + 1.0 = 206.0;
+            # 2nd call stays in budget (205.5) while stdout thread is confirmed blocking;
+            # 3rd+ call crosses deadline (206.5 > 206.0) and triggers abort/terminate.
+            val = hang_clock[0]
+            if val >= 205.0:
+                hang_ticks[0] += 1
+                if hang_ticks[0] == 2:
+                    hang_clock[0] = 205.5
+                    return hang_clock[0]
+                if hang_ticks[0] >= 3 and hang_trees and hang_trees[0].proc.stdout.entered.is_set():
+                    hang_clock[0] = 206.5
+                    return hang_clock[0]
+            return val
+
+        def _slow_spawn_hang(cmd: object, **kw: object) -> _FakeTree:
+            del cmd, kw
+            hang_clock[0] += 5.0
+            tree = _FakeTree(_FakeProc(hang=True))
+            hang_trees.append(tree)
+            return tree
+
+        with (
+            mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="fake-ffmpeg"),
+            mock.patch("agent_voice_input.audio_proc._os_compat.spawn_process_tree", side_effect=_slow_spawn_hang),
+        ):
+            mp3_timeout = encode_wav_to_mp3_bytes(valid_1s_wav, timeout_sec=1.0, clock_fn=_advancing_clock)
+        self.assertIsNone(mp3_timeout)
+        self.assertEqual(len(hang_trees), 1)
+        self.assertTrue(hang_trees[0].proc.stdout.entered.is_set())
+        self.assertGreaterEqual(hang_ticks[0], 3)
+        self.assertGreaterEqual(hang_clock[0], 206.5)
+        self.assertGreaterEqual(hang_trees[0].terminate_calls, 1)
+        self.assertTrue(hang_trees[0].proc._terminated)
+        self.assertTrue(hang_trees[0].proc.stdout.closed)
+        self.assertTrue(hang_trees[0].closed)
 
     @unittest.skipIf(os.name == "nt", "POSIX-only: ~/.local/bin/ffmpeg fallback and 0700 mode assertions")
     def test_ffmpeg_fallback_and_recordings_parent_perms(self) -> None:

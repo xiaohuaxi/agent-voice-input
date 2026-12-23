@@ -354,6 +354,192 @@ def _cleanup_isolated_refiner_runtime_dir(
     shutil.rmtree(rt_dir, ignore_errors=True)
 
 
+def _run_stateless_refinement(
+    *,
+    cfg: Config,
+    creds: Any,
+    merged_env: Mapping[str, str],
+    asr_res: Any,
+    raw_text: str,
+    terms: tuple[str, ...],
+    clean_ctx: str,
+    abs_deadline: float,
+    ext_tok: CancelToken,
+    transport: HttpTransport | None,
+    clock_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+) -> tuple[dict[str, Any], int]:
+    """Run Stage 2 stateless refinement and return ``(response_kwargs, refine_ms)``.
+
+    Guarantees ``refiner.close()`` and isolated ``0700`` workdir teardown finish before
+    post-cleanup cancellation vs fallback arbitration (R1-3 invariant); callers also pass
+    the returned kwargs through ``_resp`` so outer cancellation always wins over fallback.
+    """
+    def _fallback(reason: str, *, r_prov: str = "", r_mod: str = "") -> dict[str, Any]:
+        return dict(
+            ok=True, text=raw_text, raw_text=raw_text, refined=False,
+            provider=asr_res.provider, model=asr_res.model,
+            refiner_provider=r_prov, refiner_model=r_mod,
+            refine_fallback=True, refine_error=reason,
+        )
+
+    def _cancelled(*, r_prov: str = "", r_mod: str = "") -> dict[str, Any]:
+        return dict(
+            provider=asr_res.provider, model=asr_res.model,
+            refiner_provider=r_prov, refiner_model=r_mod, error_code="cancelled",
+        )
+
+    configured_ref_budget = max(0.05, float(cfg.refiner.timeout_sec))
+    t_ref = clock_fn()
+    ref_deadline = min(abs_deadline, t_ref + configured_ref_budget)
+    rem_probe = remaining(ref_deadline, clock=clock_fn)
+    if rem_probe is not None and rem_probe <= 0.05:
+        return _fallback("refiner_timeout"), 0
+
+    try:
+        pipe_snap = resolve_pipeline_snapshot(
+            cfg, creds, merged_env,
+            codex_timeout_sec=3.0,
+            codex_deadline=ref_deadline,
+            clock_fn=clock_fn,
+        )
+    except Exception:
+        return _fallback("refiner_config_error"), _elapsed_ms(t_ref, clock_fn)
+
+    if ext_tok.is_cancelled():
+        return _cancelled(), _elapsed_ms(t_ref, clock_fn)
+
+    resolved_prov = pipe_snap.provider
+    if resolved_prov == "off":
+        return _fallback("refiner_disabled", r_prov="off"), _elapsed_ms(t_ref, clock_fn)
+    if resolved_prov == "codex-cli" and isinstance(pipe_snap.codex_cli_status, Mapping):
+        codex_state = str(pipe_snap.codex_cli_status.get("state") or "").strip().lower()
+        if codex_state == "error":
+            refine_ms = _elapsed_ms(t_ref, clock_fn)
+            reason_low = str(pipe_snap.codex_cli_status.get("reason") or "").lower()
+            rem_now = remaining(ref_deadline, clock=clock_fn)
+            err_tag = (
+                "refiner_timeout"
+                if ("timed out" in reason_low or "timeout" in reason_low or (rem_now is not None and rem_now <= 0.05))
+                else "refiner_failed"
+            )
+            return _fallback(err_tag, r_prov="codex-cli"), refine_ms
+
+    vocab_hints, overflow_entries = format_stage2_vocabulary_hints_with_overflow(terms)
+    recalled_vocab = _build_recalled_vocabulary(
+        recall_stage2_overflow_vocabulary_hints(raw_text, overflow_entries), clean_ctx
+    )
+
+    rem_before_create = remaining(ref_deadline, clock=clock_fn)
+    if rem_before_create is not None and rem_before_create <= 0.05:
+        return _fallback("refiner_timeout", r_prov=resolved_prov), _elapsed_ms(t_ref, clock_fn)
+    if rem_before_create is not None:
+        cfg.refiner.timeout_sec = min(configured_ref_budget, rem_before_create)
+
+    local_rt_dir: Path | None = None
+    refiner = None
+    timed_out_evt = threading.Event()
+    ref_res = None
+    early_fallback_reason: str | None = None
+    early_r_prov = resolved_prov
+    early_cancelled = False
+
+    def _run_managed() -> None:
+        nonlocal local_rt_dir, refiner, ref_res, early_fallback_reason, early_r_prov, early_cancelled
+        if resolved_prov in _LOCAL_CLI_REFINERS:
+            local_rt_dir = _create_isolated_refiner_runtime_dir()
+        try:
+            refiner = create_refiner(
+                cfg, creds, env=merged_env, runtime_dir=local_rt_dir, transport=transport,
+                clock_fn=clock_fn, sleep_fn=sleep_fn, resolved_provider=resolved_prov,
+            )
+        except Exception:
+            early_fallback_reason = "refiner_config_error"
+            return
+        if ext_tok.is_cancelled():
+            early_cancelled = True
+            return
+        if isinstance(refiner, NoopRefiner) or refiner.provider_name == "off":
+            early_fallback_reason = "refiner_disabled"
+            early_r_prov = "off"
+            return
+        early_r_prov = str(getattr(refiner, "provider_name", "") or resolved_prov)
+        rem_for_refine = remaining(ref_deadline, clock=clock_fn)
+        if rem_for_refine is not None and rem_for_refine <= 0.05:
+            early_fallback_reason = "refiner_timeout"
+            return
+        if rem_for_refine is not None:
+            cfg.refiner.timeout_sec = min(configured_ref_budget, rem_for_refine)
+        timer: threading.Timer | None = None
+        with ext_tok.child() as ref_tok:
+            if clock_fn is time.monotonic and rem_for_refine is not None:
+                def _on_refine_deadline() -> None:
+                    timed_out_evt.set()
+                    ref_tok.cancel("timeout")
+
+                timer = threading.Timer(max(0.01, rem_for_refine), _on_refine_deadline)
+                timer.daemon = True
+                timer.start()
+            try:
+                ref_res = refiner.refine(
+                    asr_res, mode="general", session_key="", tracker=None, workspace_cwd="",
+                    vocabulary_hints=vocab_hints, recalled_vocabulary=recalled_vocab,
+                    general_history=(), recent_utterances=(), cancel_token=ref_tok, allow_fast=False,
+                )
+            except BaseException as exc:
+                if not isinstance(exc, (OperationCancelled, Exception)):
+                    raise
+                if ext_tok.is_cancelled():
+                    early_cancelled = True
+                else:
+                    early_fallback_reason = (
+                        "refiner_timeout" if timed_out_evt.is_set() else "refiner_failed"
+                    )
+            finally:
+                if timer is not None:
+                    timer.cancel()
+
+    try:
+        _run_managed()
+    except Exception:
+        early_fallback_reason = "refiner_config_error"
+    finally:
+        if refiner is not None:
+            try:
+                refiner.close()
+            except Exception:  # pragma: no cover - best-effort refiner close
+                pass
+        if local_rt_dir is not None:
+            _cleanup_isolated_refiner_runtime_dir(local_rt_dir, sleep_fn=sleep_fn)
+
+    refine_ms = _elapsed_ms(t_ref, clock_fn)
+    if early_cancelled or ext_tok.is_cancelled():
+        return _cancelled(
+            r_prov=ref_res.provider if ref_res is not None else "",
+            r_mod=ref_res.model if ref_res is not None else "",
+        ), refine_ms
+    if early_fallback_reason is not None:
+        return _fallback(early_fallback_reason, r_prov=early_r_prov), refine_ms
+    assert ref_res is not None
+    rem_post_ref = remaining(ref_deadline, clock=clock_fn)
+    if timed_out_evt.is_set() or ref_res.used_fallback == "timeout" or (rem_post_ref is not None and rem_post_ref <= 0.0):
+        return _fallback("refiner_timeout", r_prov=ref_res.provider, r_mod=ref_res.model), refine_ms
+    if ref_res.used_fallback:
+        warn_low = (ref_res.warning or "").lower()
+        reason = "refiner_timeout" if ("timed out" in warn_low or "timeout" in warn_low) else "refiner_failed"
+        return _fallback(reason, r_prov=ref_res.provider, r_mod=ref_res.model), refine_ms
+    refined_text = ref_res.text.strip()
+    if ref_res.draft_backfilled or not refined_text:
+        return _fallback("refiner_empty", r_prov=ref_res.provider, r_mod=ref_res.model), refine_ms
+    if not _is_valid_utf8_str(refined_text):
+        return _fallback("refiner_failed", r_prov=ref_res.provider, r_mod=ref_res.model), refine_ms
+    return dict(
+        ok=True, text=refined_text, raw_text=raw_text, refined=True,
+        provider=asr_res.provider, model=asr_res.model,
+        refiner_provider=ref_res.provider, refiner_model=ref_res.model,
+    ), refine_ms
+
+
 def transcribe_audio(
     audio_bytes: bytes | bytearray | memoryview,
     audio_format: str,
@@ -546,164 +732,12 @@ def transcribe_audio(
         return _resp(ok=True, text=raw_text, raw_text=raw_text, provider=asr_res.provider, model=asr_res.model)
 
     # 4. Optional Stage 2 refinement (subscription-first routing, allow_fast=False, cancel beats fallback)
-    def _fallback(reason: str, *, r_prov: str = "", r_mod: str = "") -> dict[str, Any]:
-        return _resp(
-            ok=True, text=raw_text, raw_text=raw_text, refined=False,
-            provider=asr_res.provider, model=asr_res.model,
-            refiner_provider=r_prov, refiner_model=r_mod,
-            refine_fallback=True, refine_error=reason,
-        )
-
-    configured_ref_budget = max(0.05, float(cfg.refiner.timeout_sec))
-    t_ref = clock_fn()
-    ref_deadline = min(abs_deadline, t_ref + configured_ref_budget)
-    rem_probe = remaining(ref_deadline, clock=clock_fn)
-    if rem_probe is not None and rem_probe <= 0.05:
-        return _fallback("refiner_timeout")
-
-    try:
-        pipe_snap = resolve_pipeline_snapshot(
-            cfg, creds, merged_env,
-            codex_timeout_sec=3.0,
-            codex_deadline=ref_deadline,
-            clock_fn=clock_fn,
-        )
-    except Exception:
-        timings["refine"] = _elapsed_ms(t_ref, clock_fn)
-        return _fallback("refiner_config_error")
-
-    if ext_tok.is_cancelled():
-        timings["refine"] = _elapsed_ms(t_ref, clock_fn)
-        return _resp(provider=asr_res.provider, model=asr_res.model, error_code="cancelled")
-
-    resolved_prov = pipe_snap.provider
-    if resolved_prov == "off":
-        timings["refine"] = _elapsed_ms(t_ref, clock_fn)
-        return _fallback("refiner_disabled", r_prov="off")
-    if resolved_prov == "codex-cli" and isinstance(pipe_snap.codex_cli_status, Mapping):
-        codex_state = str(pipe_snap.codex_cli_status.get("state") or "").strip().lower()
-        if codex_state == "error":
-            timings["refine"] = _elapsed_ms(t_ref, clock_fn)
-            reason_low = str(pipe_snap.codex_cli_status.get("reason") or "").lower()
-            rem_now = remaining(ref_deadline, clock=clock_fn)
-            err_tag = (
-                "refiner_timeout"
-                if ("timed out" in reason_low or "timeout" in reason_low or (rem_now is not None and rem_now <= 0.05))
-                else "refiner_failed"
-            )
-            return _fallback(err_tag, r_prov="codex-cli")
-
-    vocab_hints, overflow_entries = format_stage2_vocabulary_hints_with_overflow(terms)
-    recalled_vocab = _build_recalled_vocabulary(
-        recall_stage2_overflow_vocabulary_hints(raw_text, overflow_entries), clean_ctx
+    ref_kw, timings["refine"] = _run_stateless_refinement(
+        cfg=cfg, creds=creds, merged_env=merged_env, asr_res=asr_res, raw_text=raw_text,
+        terms=terms, clean_ctx=clean_ctx, abs_deadline=abs_deadline, ext_tok=ext_tok,
+        transport=transport, clock_fn=clock_fn, sleep_fn=sleep_fn,
     )
-
-    rem_before_create = remaining(ref_deadline, clock=clock_fn)
-    if rem_before_create is not None and rem_before_create <= 0.05:
-        timings["refine"] = _elapsed_ms(t_ref, clock_fn)
-        return _fallback("refiner_timeout", r_prov=resolved_prov)
-    if rem_before_create is not None:
-        cfg.refiner.timeout_sec = min(configured_ref_budget, rem_before_create)
-
-    local_rt_dir: Path | None = None
-    refiner = None
-    timed_out_evt = threading.Event()
-    ref_res = None
-    early_fallback_reason: str | None = None
-    early_r_prov = resolved_prov
-    early_cancelled = False
-    try:
-        if resolved_prov in _LOCAL_CLI_REFINERS:
-            local_rt_dir = _create_isolated_refiner_runtime_dir()
-        try:
-            refiner = create_refiner(
-                cfg, creds, env=merged_env, runtime_dir=local_rt_dir, transport=transport,
-                clock_fn=clock_fn, sleep_fn=sleep_fn, resolved_provider=resolved_prov,
-            )
-        except Exception:
-            early_fallback_reason = "refiner_config_error"
-        else:
-            if ext_tok.is_cancelled():
-                early_cancelled = True
-            elif isinstance(refiner, NoopRefiner) or refiner.provider_name == "off":
-                early_fallback_reason = "refiner_disabled"
-                early_r_prov = "off"
-            else:
-                r_prov = str(getattr(refiner, "provider_name", "") or resolved_prov)
-                early_r_prov = r_prov
-                rem_for_refine = remaining(ref_deadline, clock=clock_fn)
-                if rem_for_refine is not None and rem_for_refine <= 0.05:
-                    early_fallback_reason = "refiner_timeout"
-                else:
-                    if rem_for_refine is not None:
-                        cfg.refiner.timeout_sec = min(configured_ref_budget, rem_for_refine)
-                    timer: threading.Timer | None = None
-                    with ext_tok.child() as ref_tok:
-                        if clock_fn is time.monotonic and rem_for_refine is not None:
-                            def _on_refine_deadline() -> None:
-                                timed_out_evt.set()
-                                ref_tok.cancel("timeout")
-
-                            timer = threading.Timer(max(0.01, rem_for_refine), _on_refine_deadline)
-                            timer.daemon = True
-                            timer.start()
-                        try:
-                            ref_res = refiner.refine(
-                                asr_res, mode="general", session_key="", tracker=None, workspace_cwd="",
-                                vocabulary_hints=vocab_hints, recalled_vocabulary=recalled_vocab,
-                                general_history=(), recent_utterances=(), cancel_token=ref_tok, allow_fast=False,
-                            )
-                        except BaseException as exc:
-                            if not isinstance(exc, (OperationCancelled, Exception)):
-                                raise
-                            if ext_tok.is_cancelled():
-                                early_cancelled = True
-                            else:
-                                early_fallback_reason = (
-                                    "refiner_timeout" if timed_out_evt.is_set() else "refiner_failed"
-                                )
-                        finally:
-                            if timer is not None:
-                                timer.cancel()
-    except Exception:
-        early_fallback_reason = "refiner_config_error"
-    finally:
-        if refiner is not None:
-            try:
-                refiner.close()
-            except Exception:  # pragma: no cover - best-effort refiner close
-                pass
-        if local_rt_dir is not None:
-            _cleanup_isolated_refiner_runtime_dir(local_rt_dir, sleep_fn=sleep_fn)
-
-    timings["refine"] = _elapsed_ms(t_ref, clock_fn)
-    if early_cancelled or ext_tok.is_cancelled():
-        return _resp(
-            provider=asr_res.provider, model=asr_res.model,
-            refiner_provider=ref_res.provider if ref_res is not None else "",
-            refiner_model=ref_res.model if ref_res is not None else "",
-            error_code="cancelled",
-        )
-    if early_fallback_reason is not None:
-        return _fallback(early_fallback_reason, r_prov=early_r_prov)
-    assert ref_res is not None
-    rem_post_ref = remaining(ref_deadline, clock=clock_fn)
-    if timed_out_evt.is_set() or ref_res.used_fallback == "timeout" or (rem_post_ref is not None and rem_post_ref <= 0.0):
-        return _fallback("refiner_timeout", r_prov=ref_res.provider, r_mod=ref_res.model)
-    if ref_res.used_fallback:
-        warn_low = (ref_res.warning or "").lower()
-        reason = "refiner_timeout" if ("timed out" in warn_low or "timeout" in warn_low) else "refiner_failed"
-        return _fallback(reason, r_prov=ref_res.provider, r_mod=ref_res.model)
-    refined_text = ref_res.text.strip()
-    if ref_res.draft_backfilled or not refined_text:
-        return _fallback("refiner_empty", r_prov=ref_res.provider, r_mod=ref_res.model)
-    if not _is_valid_utf8_str(refined_text):
-        return _fallback("refiner_failed", r_prov=ref_res.provider, r_mod=ref_res.model)
-    return _resp(
-        ok=True, text=refined_text, raw_text=raw_text, refined=True,
-        provider=asr_res.provider, model=asr_res.model,
-        refiner_provider=ref_res.provider, refiner_model=ref_res.model,
-    )
+    return _resp(**ref_kw)
 
 
 def _handle_request_payload(

@@ -1302,6 +1302,115 @@ class MetricsAndReplayTests(unittest.TestCase):
             e2e_mod._check_c8b_refiner_fallback("asr_draft", expects_stage2=False, single_hop=False)
         )
 
+    def test_e2e_system_c8b_intercept_captures_all_five_refiners_and_restores(self) -> None:
+        """MF-02: C8b request-block spy hooks only refiner_core, captures all 5 Stage 2 refiners, and restores cleanly."""
+        import threading
+        from agent_voice_input import (
+            refiner as refiner_mod,
+            refiner_agy as refiner_agy_mod,
+            refiner_codex_cli as refiner_codex_cli_mod,
+            refiner_core as refiner_core_mod,
+            refiner_responses as refiner_responses_mod,
+        )
+        from agent_voice_input.config import Config, CredentialItem, ProviderCredentials, RefinerConfig
+        from agent_voice_input.http_transport import HttpResponse
+
+        e2e_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "e2e_system.py"
+        spec = importlib.util.spec_from_file_location("e2e_system_c8b_spy_test", e2e_path)
+        assert spec is not None and spec.loader is not None
+        e2e_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(e2e_mod)
+
+        # Confirm the 4 downstream refiner modules do not carry redundant build_refiner_request_blocks aliases
+        for m in (refiner_mod, refiner_responses_mod, refiner_agy_mod, refiner_codex_cli_mod):
+            self.assertFalse(hasattr(m, "build_refiner_request_blocks"), msg=f"unexpected alias on {m.__name__}")
+
+        orig_fn = refiner_core_mod.build_refiner_request_blocks
+        captured: list[tuple[list[str], str]] = []
+        lock = threading.Lock()
+        prior_chunk = '<prior_session_reference read_only="true">cold-start demo</prior_session_reference>'
+        creds = ProviderCredentials(
+            gemini=CredentialItem("dummy-gemini-token", "test"),
+            openai=CredentialItem("dummy-openai-token", "test"),
+        )
+
+        def _fake_gemini_http(*_a: object, **_kw: object) -> HttpResponse:
+            return HttpResponse(200, {}, b'{"candidates":[{"content":{"parts":[{"text":"gemini-ok"}]}}]}')
+
+        def _fake_oai_compat_http(*_a: object, **_kw: object) -> HttpResponse:
+            return HttpResponse(200, {}, b'{"choices":[{"message":{"content":"compat-ok"}}]}')
+
+        def _fake_responses_http(*_a: object, **_kw: object) -> HttpResponse:
+            return HttpResponse(200, {}, b'{"output_text":"responses-ok"}')
+
+        with e2e_mod._intercept_c8b_refiner_request_blocks(captured, lock):
+            self.assertIsNot(refiner_core_mod.build_refiner_request_blocks, orig_fn)
+
+            # 1) GeminiRefiner
+            gem = refiner_mod.GeminiRefiner(
+                Config(refiner=RefinerConfig(provider="gemini")),
+                creds,
+                transport=_fake_gemini_http,
+                env={},
+            )
+            gem.refine("draft gemini", unbound_prior_chunk=prior_chunk)
+
+            # 2) OpenAICompatibleRefiner
+            compat = refiner_mod.OpenAICompatibleRefiner(
+                Config(refiner=RefinerConfig(provider="openai", base_url="https://example.invalid/v1/chat/completions")),
+                creds,
+                transport=_fake_oai_compat_http,
+                env={},
+            )
+            compat.refine("draft compat", unbound_prior_chunk=prior_chunk)
+
+            # 3) OpenAIResponsesRefiner
+            resp_ref = refiner_responses_mod.OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="openai")),
+                creds,
+                transport=_fake_responses_http,
+                env={},
+            )
+            resp_ref.refine("draft responses", unbound_prior_chunk=prior_chunk)
+
+            # 4) AgyRefiner (stop right after prepare_refiner_turn without spawning CLI)
+            agy_ref = refiner_agy_mod.AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy")),
+                creds,
+                env={},
+            )
+            with (
+                mock.patch.object(refiner_agy_mod, "inspect_agy_bin", return_value=("/usr/bin/agy", "")),
+                mock.patch.object(agy_ref, "_ensure_agent_workdir", side_effect=RuntimeError("stop_after_prepare")),
+            ):
+                agy_ref.refine("draft agy", unbound_prior_chunk=prior_chunk)
+
+            # 5) CodexCliRefiner (stop right after prepare_refiner_turn without spawning CLI)
+            codex_ref = refiner_codex_cli_mod.CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                creds,
+                env={},
+            )
+            with (
+                mock.patch.object(refiner_codex_cli_mod, "inspect_codex_bin", return_value=("/usr/bin/codex", "")),
+                mock.patch.object(codex_ref, "_ensure_empty_workdir", side_effect=RuntimeError("stop_after_prepare")),
+            ):
+                codex_ref.refine("draft codex-cli", unbound_prior_chunk=prior_chunk)
+
+        self.assertIs(refiner_core_mod.build_refiner_request_blocks, orig_fn)
+        self.assertEqual(len(captured), 5)
+        for idx, tag in enumerate(("draft gemini", "draft compat", "draft responses", "draft agy", "draft codex-cli")):
+            blks, final_blk = captured[idx]
+            self.assertTrue(any(b.startswith("<prior_session_reference") for b in blks), msg=f"missing prior in {tag}")
+            self.assertIn(tag, final_blk)
+
+        # Also restores cleanly if an exception escapes the intercepted block
+        with self.assertRaises(RuntimeError):
+            with e2e_mod._intercept_c8b_refiner_request_blocks(captured, lock):
+                self.assertIsNot(refiner_core_mod.build_refiner_request_blocks, orig_fn)
+                raise RuntimeError("boom")
+        self.assertIs(refiner_core_mod.build_refiner_request_blocks, orig_fn)
+
     def test_voice_eval_isolated_chatgpt_oauth_lock_never_copies_refresh_token_or_bills_paid_keys(self) -> None:
         import argparse
         import time

@@ -96,17 +96,14 @@ from .refiner_core import (
     _is_codex_model_unsupported_text,
     _is_forbidden_chatgpt_backend_api_url,
     _is_strict_official_openai_responses_url,
-    _measure_session_context_blocks,
     _ms,
-    _prepare_inline_hotwords_turn,
     _resolve_refiner_api_key,
     _run_refiner_retry_loop,
     _sanitize_probe_excerpt,
     _unpack,
-    build_refiner_request_blocks,
     effective_refiner_timeout_sec,
     make_oauth_http_request_fn,
-    resolve_refiner_prompt,
+    prepare_refiner_turn,
 )
 from .session_ctx import SessionTracker
 
@@ -1398,39 +1395,16 @@ class OpenAIResponsesRefiner(BaseRefiner):
         if eff_cancelled():
             return _fallback_result(clean_draft, self.provider_name, model, t0, self.clock_fn, _cancel_kind())
 
-        inline_enabled = bool(self.cfg.hotwords.inline_commands)
-        inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
-            self.cfg,
-            recent_utterances=recent_utterances,
+        turn = prepare_refiner_turn(
+            self.cfg, clean_draft, session_key=session_key, tracker=tracker,
+            fallback_context=fallback_context, mode=mode, workspace_cwd=workspace_cwd,
+            vocabulary_hints=vocabulary_hints, unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary, recalled_vocabulary=recalled_vocabulary,
+            general_history=general_history, recent_utterances=recent_utterances,
         )
-        context_blocks, final_block = build_refiner_request_blocks(
-            self.cfg,
-            clean_draft,
-            session_key=session_key,
-            tracker=tracker,
-            fallback_context=fallback_context,
-            mode=mode,
-            workspace_cwd=workspace_cwd,
-            vocabulary_hints=vocabulary_hints,
-            unbound_prior_chunk=unbound_prior_chunk,
-            tail_vocabulary=tail_vocabulary,
-            recalled_vocabulary=recalled_vocabulary,
-            general_history=general_history,
-            inline_hotwords_suffix=inline_suffix,
-            inline_commands=inline_enabled,
-        )
-        ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
-        used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
-        has_personal = mode == "general" and any(
-            b.startswith("<personal_dictation_log") for b in context_blocks
-        )
-        instructions = resolve_refiner_prompt(
-            self.cfg,
-            mode=mode,
-            has_personal_history=has_personal,
-            inline_hotwords_enabled=inline_enabled,
-        )
-        if mode != "general":
+        ctx_chunks, ctx_chars = turn.context_chunks, turn.context_chars
+        instructions = turn.system_prompt
+        if turn.mode != "general":
             instructions = f"{instructions}{GPT_ANTI_COMPRESSION_ADDENDUM}"
         tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
         logical_deadline = t0 + tsec
@@ -1503,8 +1477,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 model=req_model,
                 effort=eff,
                 instructions=instructions,
-                context_blocks=context_blocks,
-                final_block=final_block,
+                context_blocks=turn.context_blocks,
+                final_block=turn.final_block,
                 session_uuid=sess_uuid,
                 url=target.url,
                 fast=effective_fast,
@@ -1599,11 +1573,11 @@ class OpenAIResponsesRefiner(BaseRefiner):
             on_401_refresh=(_refresh_401 if auth_box[0].can_refresh_on_401 else None),
             context_chars=ctx_chars,
             context_chunks=ctx_chunks,
-            used_prior_session=used_prior,
+            used_prior_session=turn.used_prior_session,
             cancel_token=cancel_token,
-            has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
-            has_personal_history=has_personal,
-            inline_hotwords_recent_utterances=grounding_recent,
+            has_vocabulary_hints=turn.has_vocabulary_hints,
+            has_personal_history=turn.has_personal_history,
+            inline_hotwords_recent_utterances=turn.grounding_recent,
         )
 
     def probe_live_inference(

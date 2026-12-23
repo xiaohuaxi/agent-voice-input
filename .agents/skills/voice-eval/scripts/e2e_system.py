@@ -45,11 +45,7 @@ from agent_voice_input import (  # noqa: E402
     _tmux,
     platform_macos,
     platform_wsl,
-    refiner as refiner_mod,
-    refiner_agy as refiner_agy_mod,
-    refiner_codex_cli as refiner_codex_cli_mod,
     refiner_core as refiner_core_mod,
-    refiner_responses as refiner_responses_mod,
 )
 from agent_voice_input._remote_probe import (  # noqa: E402
     _is_agy_subagent,
@@ -103,6 +99,27 @@ def _replace_refiner_cfg(ref_cfg: Any, **changes: Any) -> Any:
     if "provider" not in changes and getattr(ref_cfg, "_configured_as_codex", False):
         cloned._configured_as_codex = True
     return cloned
+
+
+@contextlib.contextmanager
+def _intercept_c8b_refiner_request_blocks(
+    captured: list[tuple[list[str], str]],
+    lock: threading.Lock,
+) -> Any:
+    """Intercept ``refiner_core.build_refiner_request_blocks`` for all Stage 2 refiners and restore on exit."""
+    orig_build_ref_blocks = refiner_core_mod.build_refiner_request_blocks
+
+    def _spy_build_ref_blocks(*b_args: Any, **b_kwargs: Any) -> tuple[list[str], str]:
+        blks, final_blk = orig_build_ref_blocks(*b_args, **b_kwargs)
+        with lock:
+            captured.append((list(blks), str(final_blk)))
+        return blks, final_blk
+
+    refiner_core_mod.build_refiner_request_blocks = _spy_build_ref_blocks  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        refiner_core_mod.build_refiner_request_blocks = orig_build_ref_blocks  # type: ignore[assignment]
 
 
 def _prepare_isolated_e2e_refiner_guard(
@@ -2065,17 +2082,6 @@ def main(argv: list[str] | None = None) -> int:
             orig_daemon_cfg = daemon.cfg
             orig_refiner_cfg = getattr(refiner, "cfg", None)
             orig_asr_cfg = getattr(asr_proxy._inner, "cfg", None)
-            _ref_block_mods = (
-                refiner_core_mod,
-                refiner_mod,
-                refiner_responses_mod,
-                refiner_agy_mod,
-                refiner_codex_cli_mod,
-            )
-            orig_build_ref_blocks_map = [
-                (_m, _m.build_refiner_request_blocks) for _m in _ref_block_mods
-            ]
-            orig_build_ref_blocks = refiner_core_mod.build_refiner_request_blocks
             cs_s1_ok = False
             cs_prior_blk_ok = False
             cs_ctx_chars = 0
@@ -2084,80 +2090,72 @@ def main(argv: list[str] | None = None) -> int:
             cs_captured_ref_reqs: list[tuple[list[str], str]] = []
             cs_capture_lock = threading.Lock()
             try:
-                cs_tracker = SessionTracker(
-                    home_dir=iso_cs_home,
-                    env={**e2e_env, "HOME": str(iso_cs_home)},
-                    runtime_dir=rt_dir,
-                    proc_root=rt_dir / "no_proc",
-                    tmux_socket=tmux_sock_path,
-                    cold_start_fallback="auto",
-                )
-                daemon.tracker = cs_tracker
-                daemon.cfg = dataclasses.replace(
-                    orig_daemon_cfg,
-                    refiner=_replace_refiner_cfg(orig_daemon_cfg.refiner, cold_start_fallback="auto"),
-                )
-                if orig_refiner_cfg is not None:
-                    refiner.cfg = dataclasses.replace(
-                        orig_refiner_cfg,
-                        refiner=_replace_refiner_cfg(orig_refiner_cfg.refiner, cold_start_fallback="auto"),
+                with _intercept_c8b_refiner_request_blocks(cs_captured_ref_reqs, cs_capture_lock):
+                    cs_tracker = SessionTracker(
+                        home_dir=iso_cs_home,
+                        env={**e2e_env, "HOME": str(iso_cs_home)},
+                        runtime_dir=rt_dir,
+                        proc_root=rt_dir / "no_proc",
+                        tmux_socket=tmux_sock_path,
+                        cold_start_fallback="auto",
                     )
-                if orig_asr_cfg is not None:
-                    asr_proxy._inner.cfg = dataclasses.replace(
-                        orig_asr_cfg,
-                        refiner=_replace_refiner_cfg(orig_asr_cfg.refiner, cold_start_fallback="auto"),
+                    daemon.tracker = cs_tracker
+                    daemon.cfg = dataclasses.replace(
+                        orig_daemon_cfg,
+                        refiner=_replace_refiner_cfg(orig_daemon_cfg.refiner, cold_start_fallback="auto"),
                     )
+                    if orig_refiner_cfg is not None:
+                        refiner.cfg = dataclasses.replace(
+                            orig_refiner_cfg,
+                            refiner=_replace_refiner_cfg(orig_refiner_cfg.refiner, cold_start_fallback="auto"),
+                        )
+                    if orig_asr_cfg is not None:
+                        asr_proxy._inner.cfg = dataclasses.replace(
+                            orig_asr_cfg,
+                            refiner=_replace_refiner_cfg(orig_asr_cfg.refiner, cold_start_fallback="auto"),
+                        )
 
-                def _spy_build_ref_blocks(*b_args: Any, **b_kwargs: Any) -> tuple[list[str], str]:
-                    blks, final_blk = orig_build_ref_blocks(*b_args, **b_kwargs)
-                    with cs_capture_lock:
-                        cs_captured_ref_reqs.append((list(blks), str(final_blk)))
-                    return blks, final_blk
-
-                for _m in _ref_block_mods:
-                    _m.build_refiner_request_blocks = _spy_build_ref_blocks  # type: ignore[assignment]
-
-                subprocess.run(
-                    [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", f"codex · cold-start-mini-repo [#{cs_new_sid[:8]}]"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=tmux_clean_env,
-                    timeout=2.0,
-                    check=False,
-                )
-                platform.set_foreground_window(
-                    ForegroundWindow(
-                        hwnd=7171,
-                        process="WindowsTerminal",
-                        title=f"codex · cold-start-mini-repo [codex:#{cs_new_sid[:8]}]",
-                        tty="",
-                        cwd=str(cs_repo),
+                    subprocess.run(
+                        [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", f"codex · cold-start-mini-repo [#{cs_new_sid[:8]}]"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=tmux_clean_env,
+                        timeout=2.0,
+                        check=False,
                     )
-                )
-                c8b_marker = f"__AVI_C8B_SEP_{os.getpid()}_{uuid.uuid4().hex[:8]}__"
-                subprocess.run(
-                    [tmux_bin, "-L", sock_name, "send-keys", "-t", pane_id, "-l", c8b_marker],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=tmux_clean_env,
-                    timeout=2.0,
-                    check=True,
-                )
-                subprocess.run(
-                    [tmux_bin, "-L", sock_name, "send-keys", "-t", pane_id, "Enter"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=tmux_clean_env,
-                    timeout=2.0,
-                    check=True,
-                )
-                time.sleep(0.05)
+                    platform.set_foreground_window(
+                        ForegroundWindow(
+                            hwnd=7171,
+                            process="WindowsTerminal",
+                            title=f"codex · cold-start-mini-repo [codex:#{cs_new_sid[:8]}]",
+                            tty="",
+                            cwd=str(cs_repo),
+                        )
+                    )
+                    c8b_marker = f"__AVI_C8B_SEP_{os.getpid()}_{uuid.uuid4().hex[:8]}__"
+                    subprocess.run(
+                        [tmux_bin, "-L", sock_name, "send-keys", "-t", pane_id, "-l", c8b_marker],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=tmux_clean_env,
+                        timeout=2.0,
+                        check=True,
+                    )
+                    subprocess.run(
+                        [tmux_bin, "-L", sock_name, "send-keys", "-t", pane_id, "Enter"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=tmux_clean_env,
+                        timeout=2.0,
+                        check=True,
+                    )
+                    time.sleep(0.05)
 
-                cs_wav = Path(utterance_items[0]["wav_path"]).read_bytes()
-                _cs_seq, rec_cs, asr_cs, fin_cs = _run_daemon_probe_utterance(cs_wav)
+                    cs_wav = Path(utterance_items[0]["wav_path"]).read_bytes()
+                    _cs_seq, rec_cs, asr_cs, fin_cs = _run_daemon_probe_utterance(cs_wav)
                 for priv_s in (asr_cs, fin_cs):
                     if len(priv_s) >= 6:
                         private_replay_prose.append(priv_s)
@@ -2231,8 +2229,6 @@ def main(argv: list[str] | None = None) -> int:
                     if not cs_tmux_ok:
                         c8_issues.append("8b_missing_in_tmux_after_marker")
             finally:
-                for _m, _orig_fn in orig_build_ref_blocks_map:
-                    _m.build_refiner_request_blocks = _orig_fn  # type: ignore[assignment]
                 daemon.tracker = orig_daemon_tracker
                 daemon.cfg = orig_daemon_cfg
                 if orig_refiner_cfg is not None:

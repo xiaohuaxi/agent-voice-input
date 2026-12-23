@@ -2555,7 +2555,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                     nonlocal seq
                     seq += 1
                     d.seq_id = seq
-                    plat._deliver_outcome = PasteOutcome(
+                    plat.deliver_outcome = PasteOutcome(
                         False, True, "focus_changed", "Safari", clipboard_seq=10 + seq, shim_instance_id=shim_id
                     )
                     task = _QueuedUtterance(seq_id=seq, raw_wav=b"", audio_source="mic", origin_win=win)
@@ -2595,6 +2595,59 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 self.assertEqual(len(disarm_logs), 8, msg=f"expected 8 disarm logs, got {disarm_logs}")
                 for msg, lock_was_free in disarm_logs:
                     self.assertTrue(lock_was_free, msg=f"disarm log emitted while holding daemon._lock: {msg}")
+            finally:
+                d.close()
+
+    def test_exec_cancel_on_lane_ignores_when_stopping(self) -> None:
+        """MF-01: cancel already dequeued before shutdown must return ignored='stopping' without mutating state."""
+        with tempfile.TemporaryDirectory() as td:
+            win = _ghostty_win()
+            out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=55, shim_instance_id=2)
+            d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
+            plat.cancel_recording = mock.MagicMock(side_effect=plat.cancel_recording)  # type: ignore[method-assign]
+            plat.beep = mock.MagicMock(side_effect=plat.beep)  # type: ignore[method-assign]
+            try:
+                # 1) Recording active + armed deferred paste -> stop_evt set before lock acquisition
+                d.seq_id = 5
+                armed_task = _QueuedUtterance(seq_id=5, raw_wav=b"", audio_source="mic", origin_win=win)
+                d._deliver_for_utterance(armed_task, "keep-me", win)
+                self.assertTrue(armed_task.deferred_armed)
+
+                with d._commit_cv:
+                    d._recording_active = True
+                    d._recording_seq_id = 5
+                    d.state = "recording"
+                d._stop_evt.set()
+
+                resp_rec = d._exec_cancel_on_lane()
+                self.assertEqual(
+                    resp_rec,
+                    {"ok": False, "ignored": "stopping", "state": "recording", "seq_id": 5},
+                )
+                self.assertTrue(d._recording_active)
+                self.assertEqual(d._recording_seq_id, 5)
+                self.assertEqual(d.state, "recording")
+                plat.cancel_recording.assert_not_called()
+                plat.beep.assert_not_called()
+                self.assertEqual(d._deferred_paste.pending_count(), 1)
+
+                # 2) Non-recording queued pipeline task -> also returns ignored='stopping' without cancelling task
+                live_task = _QueuedUtterance(seq_id=6, raw_wav=b"", audio_source="mic", origin_win=win)
+                with d._commit_cv:
+                    d._recording_active = False
+                    d.state = "transcribing"
+                    d.seq_id = 6
+                    d._pipeline_tasks.append(live_task)
+
+                resp_pipe = d._exec_cancel_on_lane(seq_id=6)
+                self.assertEqual(
+                    resp_pipe,
+                    {"ok": False, "ignored": "stopping", "state": "transcribing", "seq_id": 6},
+                )
+                self.assertFalse(live_task.cancel_token.is_cancelled())
+                self.assertIn(live_task, d._pipeline_tasks)
+                plat.cancel_recording.assert_not_called()
+                plat.beep.assert_not_called()
             finally:
                 d.close()
 

@@ -56,18 +56,15 @@ from .refiner_core import (
     _cancel_fallback_kind,
     _fallback_result,
     _is_vocab_hints_block,
-    _measure_session_context_blocks,
     _ms,
-    _prepare_inline_hotwords_turn,
     _run_refiner_retry_loop,
     _unpack,
     acquire_lock_until,
     build_final_refiner_block,
-    build_refiner_request_blocks,
     compute_context_delta,
     effective_refiner_timeout_sec,
     extract_appendable_ref_body,
-    resolve_refiner_prompt,
+    prepare_refiner_turn,
     stop_process_group,
 )
 from .session_ctx import SessionTracker
@@ -1920,32 +1917,18 @@ class AgyRefiner(BaseRefiner):
                 "agy CLI not found in PATH (install Antigravity CLI or set AGY_BIN)",
             )
 
-        eff_mode = (mode or "agent").strip().lower() or "agent"
-        inline_enabled = bool(self.cfg.hotwords.inline_commands)
-        inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
-            self.cfg,
-            recent_utterances=recent_utterances,
+        turn = prepare_refiner_turn(
+            self.cfg, clean_draft, session_key=session_key, tracker=tracker,
+            fallback_context=fallback_context, mode=mode, workspace_cwd=workspace_cwd,
+            vocabulary_hints=vocabulary_hints, unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary, recalled_vocabulary=recalled_vocabulary,
+            general_history=general_history, recent_utterances=recent_utterances,
         )
-        context_blocks, final_block = build_refiner_request_blocks(
-            self.cfg,
-            clean_draft,
-            session_key=session_key,
-            tracker=tracker,
-            fallback_context=fallback_context,
-            mode=eff_mode,
-            workspace_cwd=workspace_cwd,
-            vocabulary_hints=vocabulary_hints,
-            unbound_prior_chunk=unbound_prior_chunk,
-            tail_vocabulary=tail_vocabulary,
-            recalled_vocabulary=recalled_vocabulary,
-            general_history=general_history,
-            inline_hotwords_suffix=inline_suffix,
-            inline_commands=inline_enabled,
-        )
-        ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
-        has_input_vocab = bool(context_blocks and _is_vocab_hints_block(context_blocks[0]))
-        has_personal_history = eff_mode == "general" and any(
-            b.startswith(PERSONAL_DICTATION_PREFIX) for b in context_blocks
+        eff_mode, inline_enabled, inline_suffix = turn.mode, turn.inline_enabled, turn.inline_suffix
+        grounding_recent, context_blocks, final_block = turn.grounding_recent, turn.context_blocks, turn.final_block
+        ctx_chunks, ctx_chars = turn.context_chunks, turn.context_chars
+        has_input_vocab, has_personal_history, sys_prompt = (
+            turn.has_input_vocab, turn.has_personal_history, turn.system_prompt,
         )
 
         try:
@@ -1964,13 +1947,6 @@ class AgyRefiner(BaseRefiner):
                 context_chunks=ctx_chunks,
                 used_prior_session=False,
             )
-
-        sys_prompt = resolve_refiner_prompt(
-            self.cfg,
-            mode=eff_mode,
-            has_personal_history=has_personal_history,
-            inline_hotwords_enabled=inline_enabled,
-        )
         want_fidelity_reminder = _agy_should_use_fidelity_reminder(eff_mode, clean_draft, ctx_chars)
         standard_reminder = (
             REFINER_TASK_REMINDER_INLINE if inline_enabled else REFINER_TASK_REMINDER
@@ -2380,7 +2356,7 @@ class AgyRefiner(BaseRefiner):
                 used_prior_session=False,
                 cancel_token=cancel_token,
                 thought_stats_fn=lambda: (thought_stats_box[0], thought_stats_box[1]),
-                has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
+                has_vocabulary_hints=turn.has_vocabulary_hints,
                 has_personal_history=has_personal_history,
                 inline_hotwords_recent_utterances=grounding_recent,
                 inline_hotwords_recent_fn=lambda: effective_recent_box[0],

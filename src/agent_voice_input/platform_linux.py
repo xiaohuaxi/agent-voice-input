@@ -122,6 +122,7 @@ HUD_MIN_INTERVAL_SEC: float = 0.25
 HUD_BACKOFF_INITIAL_SEC: float = 5.0
 HUD_BACKOFF_MAX_SEC: float = 60.0
 HUD_CLOSE_MAX_RETRIES: int = 3
+HUD_CLOSE_RETRY_INITIAL_SEC: float = 1.0
 HUD_PENDING_CLOSES_MAX: int = 16
 
 BEEP_TIMEOUT_SEC: float = 0.5
@@ -910,13 +911,14 @@ class LinuxPlatform:
         self._hud_pending_main: dict[str, Any] | None = None
         self._hud_pending_toast: dict[str, Any] | None = None
         self._hud_pending_alerts: list[dict[str, Any]] = []
-        self._hud_pending_closes: list[tuple[str, int, int, int]] = []
+        self._hud_pending_closes: list[tuple[str, int, int, int, float]] = []
         self._hud_main_id: int = 0
         self._hud_toast_id: int = 0
         self._hud_main_id_gen: int = 0
         self._hud_toast_id_gen: int = 0
         self._hud_main_gen: int = 0
         self._hud_toast_gen: int = 0
+        self._hud_close_exhausted_ids: dict[str, int] = {}
         self._hud_timers: dict[str, threading.Timer] = {}
         self._hud_last_send_ts: float = 0.0
         self._hud_backoff_sec: float = 0.0
@@ -2735,21 +2737,66 @@ class LinuxPlatform:
             t.cancel()
 
     def _enqueue_hud_close_locked(
-        self, slot: str, gen: int, notify_id: int, *, retries: int = 0
+        self,
+        slot: str,
+        gen: int,
+        notify_id: int,
+        *,
+        retries: int = 0,
+        next_try_at: float = 0.0,
     ) -> None:
         if notify_id <= 0:
             return
-        for idx, (ex_slot, ex_gen, ex_id, ex_retries) in enumerate(self._hud_pending_closes):
+        if retries == 0 and self._hud_close_exhausted_ids.get(slot) == notify_id:
+            return
+        for idx, (ex_slot, ex_gen, ex_id, ex_retries, ex_next_try) in enumerate(self._hud_pending_closes):
             if ex_id == notify_id:
                 if ex_slot == slot:
-                    if gen > ex_gen:
-                        self._hud_pending_closes[idx] = (slot, gen, notify_id, max(ex_retries, retries))
-                    elif gen == ex_gen and retries > ex_retries:
-                        self._hud_pending_closes[idx] = (slot, ex_gen, notify_id, retries)
+                    new_gen = max(ex_gen, gen)
+                    new_retries = max(ex_retries, retries)
+                    new_next_try = max(ex_next_try, next_try_at)
+                    if (new_gen, new_retries, new_next_try) != (ex_gen, ex_retries, ex_next_try):
+                        self._hud_pending_closes[idx] = (
+                            slot,
+                            new_gen,
+                            notify_id,
+                            new_retries,
+                            new_next_try,
+                        )
                 return
         if len(self._hud_pending_closes) >= HUD_PENDING_CLOSES_MAX:
             self._hud_pending_closes.pop(0)
-        self._hud_pending_closes.append((slot, gen, notify_id, retries))
+        self._hud_pending_closes.append((slot, gen, notify_id, retries, next_try_at))
+
+    def _reclaim_reused_hud_id_locked(
+        self, *, owner_slot: str, owner_gen: int, notify_id: int
+    ) -> None:
+        """Clear stale cross-slot ownership and obsolete pending closes when a server reuses ``notify_id``."""
+        if notify_id <= 0:
+            return
+        if owner_slot in ("main", "toast"):
+            self._hud_close_exhausted_ids.pop(owner_slot, None)
+        if owner_slot != "main" and self._hud_main_id == notify_id:
+            self._hud_main_id = 0
+            self._hud_main_id_gen = 0
+            self._hud_close_exhausted_ids.pop("main", None)
+            self._cancel_hud_timer_locked("main")
+        if owner_slot != "toast" and self._hud_toast_id == notify_id:
+            self._hud_toast_id = 0
+            self._hud_toast_id_gen = 0
+            self._hud_close_exhausted_ids.pop("toast", None)
+            self._cancel_hud_timer_locked("toast")
+        if self._hud_pending_closes:
+            reclaimed: list[tuple[str, int, int, int, float]] = []
+            for item in self._hud_pending_closes:
+                if item[2] != notify_id:
+                    reclaimed.append(item)
+                elif owner_slot in ("main", "toast") and item[0] == owner_slot and item[1] > owner_gen:
+                    # Hide arrived while the new same-slot Notify was in flight: preserve the close
+                    # intent for the new notification, but reset any stale retry/backoff budget
+                    # inherited from an older notification that previously held notify_id.
+                    reclaimed.append((item[0], item[1], item[2], 0, 0.0))
+            self._hud_pending_closes = reclaimed
 
     def _is_hud_close_superseded_locked(self, slot: str, gen: int, nid: int) -> bool:
         cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
@@ -3032,7 +3079,7 @@ class LinuxPlatform:
 
     def _hud_worker_loop(self) -> None:
         while True:
-            close_item: tuple[str, int, int, int] | None = None
+            close_item: tuple[str, int, int, int, float] | None = None
             notify_item: dict[str, Any] | None = None
             replaces_id = 0
 
@@ -3074,14 +3121,19 @@ class LinuxPlatform:
                 else:
                     close_idx: int | None = None
                     retry_close_idx: int | None = None
-                    for idx, (c_slot, c_gen, c_nid, c_retries) in enumerate(self._hud_pending_closes):
+                    earliest_retry_wait: float | None = None
+                    for idx, (c_slot, c_gen, c_nid, c_retries, c_next_try) in enumerate(self._hud_pending_closes):
                         if self._has_superseding_pending_notify_locked(c_slot, c_gen, c_nid):
                             continue
                         if c_retries == 0:
                             close_idx = idx
                             break
-                        if retry_close_idx is None:
-                            retry_close_idx = idx
+                        retry_wait = c_next_try - now
+                        if retry_wait <= 0.0:
+                            if retry_close_idx is None:
+                                retry_close_idx = idx
+                        elif earliest_retry_wait is None or retry_wait < earliest_retry_wait:
+                            earliest_retry_wait = retry_wait
                     if close_idx is not None:
                         close_item = self._hud_pending_closes.pop(close_idx)
                     elif self._hud_pending_main is not None:
@@ -3111,9 +3163,12 @@ class LinuxPlatform:
                         replaces_id = self._hud_toast_id
                     elif retry_close_idx is not None:
                         close_item = self._hud_pending_closes.pop(retry_close_idx)
+                    elif earliest_retry_wait is not None:
+                        self._hud_cv.wait(timeout=earliest_retry_wait)
+                        continue
 
             if close_item is not None:
-                slot, gen, nid, retries = close_item
+                slot, gen, nid, retries, _next_try_at = close_item
                 if self._run_gdbus_close(nid):
                     self._record_hud_success()
                     with self._hud_cv:
@@ -3123,19 +3178,41 @@ class LinuxPlatform:
                         if slot == "main" and self._hud_main_id == nid:
                             self._hud_main_id = 0
                             self._hud_main_id_gen = 0
+                            self._hud_close_exhausted_ids.pop("main", None)
                         elif slot == "toast" and self._hud_toast_id == nid:
                             self._hud_toast_id = 0
                             self._hud_toast_id_gen = 0
+                            self._hud_close_exhausted_ids.pop("toast", None)
+                        self._hud_cv.notify_all()
                 else:
-                    self._record_hud_failure()
+                    # CloseNotification failures use strictly per-entry retry backoff and NEVER
+                    # pollute global _hud_backoff_until so normal Notify calls are never suppressed.
                     with self._hud_cv:
                         if (
                             not self._hud_stop
                             and not self._closed
-                            and retries < HUD_CLOSE_MAX_RETRIES
                             and not self._is_hud_close_superseded_locked(slot, gen, nid)
                         ):
-                            self._enqueue_hud_close_locked(slot, gen, nid, retries=retries + 1)
+                            if retries < HUD_CLOSE_MAX_RETRIES:
+                                next_try = time.monotonic() + HUD_CLOSE_RETRY_INITIAL_SEC * (2.0 ** retries)
+                                self._enqueue_hud_close_locked(
+                                    slot, gen, nid, retries=retries + 1, next_try_at=next_try
+                                )
+                            else:
+                                # Retries exhausted: keep _hud_main_id / _hud_toast_id intact so a
+                                # later Notify(replaces_id=nid) after D-Bus recovery can replace
+                                # the persistent notification in place and close() can still try
+                                # a final CloseNotification. Mark (slot, nid) exhausted so repeated
+                                # hides (e.g. recording with clear_toast=True) do not restart retries.
+                                cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
+                                if cur_id == nid:
+                                    self._hud_close_exhausted_ids[slot] = nid
+                                self._hud_pending_closes = [
+                                    item
+                                    for item in self._hud_pending_closes
+                                    if not (item[0] == slot and item[2] == nid)
+                                ]
+                        self._hud_cv.notify_all()
                 continue
 
             if notify_item is None:
@@ -3180,6 +3257,13 @@ class LinuxPlatform:
                 # Detached non-transient notification: intentionally never registered in
                 # _hud_toast_id / _hud_timers / CloseNotification so desktop notification
                 # history preserves the retryable failure across subsequent toasts and teardown.
+                if new_id is not None and new_id > 0:
+                    with self._hud_cv:
+                        if not self._hud_closed_done:
+                            self._reclaim_reused_hud_id_locked(
+                                owner_slot="alert", owner_gen=0, notify_id=new_id
+                            )
+                        self._hud_cv.notify_all()
                 continue
 
             gen = int(notify_item["gen"])
@@ -3192,40 +3276,40 @@ class LinuxPlatform:
                         late_close_id = eff_id
                     elif eff_id > 0:
                         self._enqueue_hud_close_locked(slot, gen, eff_id)
-                elif slot == "main":
-                    if self._hud_main_gen == gen:
-                        self._hud_main_id = eff_id
-                        self._hud_main_id_gen = gen if eff_id > 0 else 0
-                        if exp_ms > 0:
-                            self._schedule_hud_auto_close_locked("main", gen, exp_ms)
-                    elif self._hud_pending_main is not None:
-                        if eff_id > 0:
+                else:
+                    if eff_id > 0:
+                        self._reclaim_reused_hud_id_locked(
+                            owner_slot=slot, owner_gen=gen, notify_id=eff_id
+                        )
+                    if slot == "main":
+                        if self._hud_main_gen == gen:
+                            self._hud_main_id = eff_id
+                            self._hud_main_id_gen = gen if eff_id > 0 else 0
+                            if exp_ms > 0:
+                                self._schedule_hud_auto_close_locked("main", gen, exp_ms)
+                        elif self._hud_pending_main is not None:
+                            if eff_id > 0:
+                                self._hud_main_id = eff_id
+                                self._hud_main_id_gen = gen
+                        elif eff_id > 0:
                             self._hud_main_id = eff_id
                             self._hud_main_id_gen = gen
-                    elif eff_id > 0:
-                        self._hud_main_id = eff_id
-                        self._hud_main_id_gen = gen
-                        self._enqueue_hud_close_locked("main", self._hud_main_gen, eff_id)
-                else:
-                    if self._hud_toast_gen == gen:
-                        self._hud_toast_id = eff_id
-                        self._hud_toast_id_gen = gen if eff_id > 0 else 0
-                        if exp_ms > 0:
-                            self._schedule_hud_auto_close_locked("toast", gen, exp_ms)
-                    elif self._hud_pending_toast is not None:
-                        if eff_id > 0:
+                            self._enqueue_hud_close_locked("main", self._hud_main_gen, eff_id)
+                    else:
+                        if self._hud_toast_gen == gen:
+                            self._hud_toast_id = eff_id
+                            self._hud_toast_id_gen = gen if eff_id > 0 else 0
+                            if exp_ms > 0:
+                                self._schedule_hud_auto_close_locked("toast", gen, exp_ms)
+                        elif self._hud_pending_toast is not None:
+                            if eff_id > 0:
+                                self._hud_toast_id = eff_id
+                                self._hud_toast_id_gen = gen
+                        elif eff_id > 0:
                             self._hud_toast_id = eff_id
                             self._hud_toast_id_gen = gen
-                    elif eff_id > 0:
-                        self._hud_toast_id = eff_id
-                        self._hud_toast_id_gen = gen
-                        self._enqueue_hud_close_locked("toast", self._hud_toast_gen, eff_id)
-                if eff_id > 0 and not (self._hud_stop or self._closed) and self._hud_pending_closes:
-                    self._hud_pending_closes = [
-                        item
-                        for item in self._hud_pending_closes
-                        if not self._is_hud_close_superseded_locked(item[0], item[1], item[2])
-                    ]
+                            self._enqueue_hud_close_locked("toast", self._hud_toast_gen, eff_id)
+                self._hud_cv.notify_all()
             if late_close_id > 0 and time.monotonic() >= self._hud_backoff_until:
                 self._run_gdbus_close(late_close_id, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
 
@@ -3313,13 +3397,14 @@ class LinuxPlatform:
             for cand_id in (self._hud_main_id, self._hud_toast_id):
                 if cand_id > 0 and cand_id not in close_ids:
                     close_ids.append(cand_id)
-            for _slot, _gen, cand_id, _retries in self._hud_pending_closes:
+            for _slot, _gen, cand_id, _retries, _next_try in self._hud_pending_closes:
                 if cand_id > 0 and cand_id not in close_ids:
                     close_ids.append(cand_id)
             self._hud_main_id = 0
             self._hud_toast_id = 0
             self._hud_main_id_gen = 0
             self._hud_toast_id_gen = 0
+            self._hud_close_exhausted_ids.clear()
             self._hud_pending_closes.clear()
             self._hud_closed_done = True
 

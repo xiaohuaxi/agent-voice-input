@@ -67,13 +67,10 @@ from .refiner_core import (
     _fallback_result,
     _is_codex_model_unsupported_text,
     _is_forbidden_chatgpt_backend_api_url,
-    _measure_session_context_blocks,
-    _prepare_inline_hotwords_turn,
     _resolve_refiner_api_key,
     _sanitize_probe_excerpt,
     _unpack,
-    build_refiner_request_blocks,
-    resolve_refiner_prompt,
+    prepare_refiner_turn,
 )
 from .refiner_responses import (
     OpenAIResponsesRefiner,
@@ -152,46 +149,16 @@ class GeminiRefiner(_HttpTransportRefiner):
                 "asr_draft",
                 "refusing forbidden chatgpt.com/backend-api/* URL",
             )
-        inline_enabled = bool(self.cfg.hotwords.inline_commands)
-        inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
-            self.cfg,
-            recent_utterances=recent_utterances,
-        )
-        context_blocks, final_block = build_refiner_request_blocks(
-            self.cfg,
-            clean_draft,
-            session_key=session_key,
-            tracker=tracker,
-            fallback_context=fallback_context,
-            mode=mode,
-            workspace_cwd=workspace_cwd,
-            vocabulary_hints=vocabulary_hints,
-            unbound_prior_chunk=unbound_prior_chunk,
-            tail_vocabulary=tail_vocabulary,
-            recalled_vocabulary=recalled_vocabulary,
-            general_history=general_history,
-            inline_hotwords_suffix=inline_suffix,
-            inline_commands=inline_enabled,
-        )
-        ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
-        used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
-        has_personal = mode == "general" and any(
-            b.startswith("<personal_dictation_log") for b in context_blocks
+        turn = prepare_refiner_turn(
+            self.cfg, clean_draft, session_key=session_key, tracker=tracker,
+            fallback_context=fallback_context, mode=mode, workspace_cwd=workspace_cwd,
+            vocabulary_hints=vocabulary_hints, unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary, recalled_vocabulary=recalled_vocabulary,
+            general_history=general_history, recent_utterances=recent_utterances,
         )
         payload = {
-            "systemInstruction": {
-                "parts": [
-                    {
-                        "text": resolve_refiner_prompt(
-                            self.cfg,
-                            mode=mode,
-                            has_personal_history=has_personal,
-                            inline_hotwords_enabled=inline_enabled,
-                        )
-                    }
-                ]
-            },
-            "contents": _build_gemini_contents(context_blocks, final_block),
+            "systemInstruction": {"parts": [{"text": turn.system_prompt}]},
+            "contents": _build_gemini_contents(turn.context_blocks, turn.final_block),
             "generationConfig": gen_cfg,
         }
 
@@ -250,12 +217,12 @@ class GeminiRefiner(_HttpTransportRefiner):
             is_cancelled=is_cancelled,
             cancel_token=cancel_token,
             parse_fn=_parse,
-            context_chars=ctx_chars,
-            context_chunks=ctx_chunks,
-            used_prior_session=used_prior,
-            has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
-            has_personal_history=has_personal,
-            inline_hotwords_recent_utterances=grounding_recent,
+            context_chars=turn.context_chars,
+            context_chunks=turn.context_chunks,
+            used_prior_session=turn.used_prior_session,
+            has_vocabulary_hints=turn.has_vocabulary_hints,
+            has_personal_history=turn.has_personal_history,
+            inline_hotwords_recent_utterances=turn.grounding_recent,
         )
 
 
@@ -337,33 +304,14 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
 
         if key:
             secrets = (*secrets, key)
-        inline_enabled = bool(self.cfg.hotwords.inline_commands)
-        inline_suffix, grounding_recent = _prepare_inline_hotwords_turn(
-            self.cfg,
-            recent_utterances=recent_utterances,
+        turn = prepare_refiner_turn(
+            self.cfg, clean_draft, session_key=session_key, tracker=tracker,
+            fallback_context=fallback_context, mode=mode, workspace_cwd=workspace_cwd,
+            vocabulary_hints=vocabulary_hints, unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary, recalled_vocabulary=recalled_vocabulary,
+            general_history=general_history, recent_utterances=recent_utterances,
         )
-        context_blocks, final_block = build_refiner_request_blocks(
-            self.cfg,
-            clean_draft,
-            session_key=session_key,
-            tracker=tracker,
-            fallback_context=fallback_context,
-            mode=mode,
-            workspace_cwd=workspace_cwd,
-            vocabulary_hints=vocabulary_hints,
-            unbound_prior_chunk=unbound_prior_chunk,
-            tail_vocabulary=tail_vocabulary,
-            recalled_vocabulary=recalled_vocabulary,
-            general_history=general_history,
-            inline_hotwords_suffix=inline_suffix,
-            inline_commands=inline_enabled,
-        )
-        ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
-        used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
-        has_personal = mode == "general" and any(
-            b.startswith("<personal_dictation_log") for b in context_blocks
-        )
-        bps = set(openrouter_cache_breakpoints(self.provider_name, model, context_blocks=context_blocks))
+        bps = set(openrouter_cache_breakpoints(self.provider_name, model, context_blocks=turn.context_blocks))
         if bps:
             user_content: str | list[dict[str, Any]] = [
                 *(
@@ -372,26 +320,18 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
                         "text": blk,
                         **({"cache_control": {"type": "ephemeral"}} if idx in bps else {}),
                     }
-                    for idx, blk in enumerate(context_blocks)
+                    for idx, blk in enumerate(turn.context_blocks)
                 ),
-                {"type": "text", "text": final_block},
+                {"type": "text", "text": turn.final_block},
             ]
         else:
-            user_content = "\n\n".join((*context_blocks, final_block))
+            user_content = "\n\n".join((*turn.context_blocks, turn.final_block))
         headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
         payload: dict[str, Any] = {
             "model": model,
             "stream": False,
             "messages": [
-                {
-                    "role": "system",
-                    "content": resolve_refiner_prompt(
-                        self.cfg,
-                        mode=mode,
-                        has_personal_history=has_personal,
-                        inline_hotwords_enabled=inline_enabled,
-                    ),
-                },
+                {"role": "system", "content": turn.system_prompt},
                 {"role": "user", "content": user_content},
             ],
         }
@@ -461,12 +401,12 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             is_cancelled=is_cancelled,
             cancel_token=cancel_token,
             parse_fn=_parse,
-            context_chars=ctx_chars,
-            context_chunks=ctx_chunks,
-            used_prior_session=used_prior,
-            has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
-            has_personal_history=has_personal,
-            inline_hotwords_recent_utterances=grounding_recent,
+            context_chars=turn.context_chars,
+            context_chunks=turn.context_chunks,
+            used_prior_session=turn.used_prior_session,
+            has_vocabulary_hints=turn.has_vocabulary_hints,
+            has_personal_history=turn.has_personal_history,
+            inline_hotwords_recent_utterances=turn.grounding_recent,
         )
 
 
