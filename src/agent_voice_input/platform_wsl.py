@@ -94,7 +94,7 @@ def _pulse_env(env: Mapping[str, str]) -> dict[str, str]:
         return dict(env)
     if os.path.exists(WSLG_PULSE_SOCK):
         return {**env, "PULSE_SERVER": f"unix:{WSLG_PULSE_SOCK}"}
-    xdg = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    xdg = env.get("XDG_RUNTIME_DIR") or f"/run/user/{getattr(os, 'getuid', lambda: 0)()}"
     native_sock = f"{xdg}/pulse/native"
     return {**env, "PULSE_SERVER": f"unix:{native_sock}"} if os.path.exists(native_sock) else dict(env)
 

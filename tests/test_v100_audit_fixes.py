@@ -135,6 +135,7 @@ class TestV100AuditFixes(unittest.TestCase):
     # ------------------------------------------------------------------
     # Fix 1: Ghostty same-surface tmux pane switch isolation & plain Ghostty direct delivery
     # ------------------------------------------------------------------
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS Ghostty + tmux pane switch isolation (tmux disabled on native Windows)")
     def test_01_ghostty_same_surface_tmux_pane_switch_isolation_and_plain_direct(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -506,8 +507,9 @@ class TestV100AuditFixes(unittest.TestCase):
                     encoding="ascii",
                 )
                 payload_json = json.dumps([c[0] for c in cases], ensure_ascii=True)
+                harness_path = str(harness) if os.name == "nt" else to_windows_path(harness)
                 cp = subprocess.run(
-                    [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", to_windows_path(harness)],
+                    [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", harness_path],
                     input=payload_json,
                     text=True,
                     encoding="utf-8",
@@ -1105,6 +1107,7 @@ class TestV100AuditFixes(unittest.TestCase):
     # ------------------------------------------------------------------
     # Follow-Up 1 [P1]: Ghostty pane switch during start_recording marks origin drifted
     # ------------------------------------------------------------------
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS Ghostty + tmux pane drift detection (tmux disabled on native Windows)")
     def test_07_ghostty_pane_switch_during_start_recording_marks_origin_drifted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1330,6 +1333,7 @@ class TestV100AuditFixes(unittest.TestCase):
     # ------------------------------------------------------------------
     # Follow-Up 2 [P1]: Known pane drift blocks remote [@host] AND local cwd workspace/cold-start fallback
     # ------------------------------------------------------------------
+    @unittest.skipIf(os.name == "nt", "POSIX-only: tmux pane drift detection (tmux disabled on native Windows)")
     def test_08_known_pane_drift_blocks_remote_host_and_local_cwd_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

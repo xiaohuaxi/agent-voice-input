@@ -24,6 +24,11 @@ from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.refiner_core import RefinerResult, build_refiner_request_blocks  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.workspace_ctx import SessionMatch  # noqa: E402
+from tests._win_test_helpers import (  # noqa: E402
+    assert_private_dir_mode,
+    assert_private_file_mode,
+    harden_private_path,
+)
 
 
 def _load_eval_module():
@@ -43,6 +48,24 @@ EVAL = _load_eval_module()
 def setUpModule() -> None:
     if EVAL is None:
         raise unittest.SkipTest("repo-only .agents/skills/voice-eval is pruned from sdist")
+
+
+def _make_isolated_env(home: Path, **extra: str) -> dict[str, str]:
+    """Build a whitelist-isolated environment (safe for clear=True on POSIX and native Windows)."""
+    env: dict[str, str] = {}
+    for key in ("PATH", "SystemRoot", "COMSPEC", "TEMP", "TMP", "PATHEXT", "WINDIR"):
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    if os.name == "nt":
+        drive, tail = os.path.splitdrive(str(home))
+        if drive:
+            env["HOMEDRIVE"] = drive
+            env["HOMEPATH"] = tail or "\\"
+    env.update(extra)
+    return env
 
 
 def _make_voiced_wav(duration_sec: float = 3.0, freq_hz: float = 220.0) -> bytes:
@@ -101,7 +124,7 @@ class PointInTimeTruncationTests(unittest.TestCase):
                 dst_jsonl=dst,
             )
             self.assertEqual(kept_n, 2)
-            self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o600)
+            assert_private_file_mode(self, dst, 0o600, allow_inherited_from_private_parent=True)
             self.assertEqual(submitted_ref, "SECRET_LEAK_SELF_UTTERANCE 顺便改一下超时")
             self.assertIsNotNone(submitted_ts)
 
@@ -235,7 +258,7 @@ class MetricsAndReplayTests(unittest.TestCase):
             )
             self.assertNotIn("SECRET_PROSE", table_md)
             self.assertNotIn("CAND_PROSE", table_md)
-            self.assertEqual(stat.S_IMODE(diff_p.stat().st_mode), 0o600)
+            assert_private_file_mode(self, diff_p, 0o600, allow_inherited_from_private_parent=True)
             diff_txt = diff_p.read_text(encoding="utf-8")
             self.assertNotIn("sk-secret123456789", diff_txt)
             self.assertIn("[REDACTED]", diff_txt)
@@ -426,11 +449,11 @@ class MetricsAndReplayTests(unittest.TestCase):
             self.assertEqual(m_cjk_fixed["filler_residue_hits"], 0)
             self.assertGreaterEqual(m_cjk_fixed["canonical_tech_hits"], 4)
 
-            self.assertEqual(stat.S_IMODE(eval_dir.stat().st_mode), 0o700)
+            assert_private_dir_mode(self, eval_dir, 0o700)
             for fname in ("asr_cache.json", "base_v1.json", "cand_v2.json", "diff_base_v1_vs_cand_v2.md"):
                 fpath = eval_dir / fname
                 self.assertTrue(fpath.is_file(), fname)
-                self.assertEqual(stat.S_IMODE(fpath.stat().st_mode), 0o600)
+                assert_private_file_mode(self, fpath, 0o600, allow_inherited_from_private_parent=True)
 
     def test_v091_single_hop_replay_bypasses_asr_cache_tracks_e2e_backticks_and_paired_retention(self) -> None:
         diag_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "diagnose_live.py"
@@ -949,14 +972,22 @@ class MetricsAndReplayTests(unittest.TestCase):
                     seen_hotwords.append(tuple(getattr(context, "personal_hotwords", ())))
                     return AsrResult(text="env home ok", provider="dashscope", model="qwen3-asr-flash", latency_ms=40)
 
-            env_patch = {
-                "HOME": str(sys_home),
-                "AGENT_VOICE_INPUT_HOME": str(env_app),
-                "DASHSCOPE_API_KEY": "sk-ali-env-home-key",
-                "OPENAI_API_KEY": "sk-openai-wrong-key",
-            }
+            env_patch = _make_isolated_env(
+                sys_home,
+                AGENT_VOICE_INPUT_HOME=str(env_app),
+                DASHSCOPE_API_KEY="sk-ali-env-home-key",
+                OPENAI_API_KEY="sk-openai-wrong-key",
+            )
+            indexed_homes: list[Path] = []
+            orig_index_root = EVAL._index_root_sessions
+
+            def _spy_index_root_sessions(home_arg: Path):
+                indexed_homes.append(Path(home_arg).resolve())
+                return orig_index_root(home_arg)
+
             with (
-                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.dict(os.environ, env_patch, clear=True),
+                mock.patch.object(EVAL, "_index_root_sessions", side_effect=_spy_index_root_sessions),
                 mock.patch.object(EVAL, "create_asr_provider", side_effect=lambda cfg, *a, **kw: _CaptureAsr(cfg)),
                 mock.patch("sys.stdout", io.StringIO()),
                 mock.patch("sys.stderr", io.StringIO()),
@@ -968,6 +999,7 @@ class MetricsAndReplayTests(unittest.TestCase):
                     "--no-git-status",
                 ])
             self.assertEqual(rc, 0)
+            self.assertEqual(indexed_homes, [sys_home.resolve()])
             self.assertEqual(seen_cfg_models, [("dashscope", "qwen3-asr-flash")])
             self.assertEqual(seen_hotwords, [("EnvHomeTerm",)])
             doc = json.loads((eval_dir / "env_home_only.json").read_text(encoding="utf-8"))
@@ -1018,6 +1050,8 @@ class MetricsAndReplayTests(unittest.TestCase):
 
             captured_asr_hw: list[tuple[str, ...]] = []
             captured_ref_vocab: list[str] = []
+            captured_ref_skeys: list[str] = []
+            captured_ref_ctx: list[str] = []
 
             class _StubAsr:
                 provider_name = "dashscope"
@@ -1032,19 +1066,31 @@ class MetricsAndReplayTests(unittest.TestCase):
                 def refine(self, text, **kw) -> RefinerResult:
                     del text
                     captured_ref_vocab.append(str(kw.get("vocabulary_hints") or ""))
-                    return RefinerResult(text="测试语音。", provider="codex", model="gpt-5", latency_ms=10)
+                    skey = str(kw.get("session_key") or "")
+                    captured_ref_skeys.append(skey)
+                    tr = kw.get("tracker")
+                    chunks = tr.get_refiner_context(skey)[0] if (tr is not None and skey) else []
+                    captured_ref_ctx.append("\n".join(chunks))
+                    return RefinerResult(
+                        text="测试语音。",
+                        provider="codex",
+                        model="gpt-5",
+                        latency_ms=10,
+                        context_chunks=len(chunks),
+                        context_chars=sum(len(c) for c in chunks),
+                    )
 
                 def close(self) -> None:
                     pass
 
             base_cfg = Config(refiner=RefinerConfig(provider="codex"))
-            env = {
-                "HOME": str(root),
-                "AGENT_VOICE_INPUT_HOME": str(host_app),
-                "DASHSCOPE_API_KEY": "sk-ali-bench-test",
-            }
+            env = _make_isolated_env(
+                root,
+                AGENT_VOICE_INPUT_HOME=str(host_app),
+                DASHSCOPE_API_KEY="sk-ali-bench-test",
+            )
 
-            def _run_case(*, no_hotwords: bool, hotwords_file: str, snapshot_text: str) -> None:
+            def _run_case(*, no_hotwords: bool, hotwords_file: str, snapshot_text: str) -> str:
                 args = argparse.Namespace(
                     config="",
                     model="",
@@ -1059,7 +1105,7 @@ class MetricsAndReplayTests(unittest.TestCase):
                     mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_StubAsr()),
                     mock.patch.object(bench_mod, "create_refiner", return_value=_StubRefiner()),
                 ):
-                    bench_mod._run_wav_benchmark(
+                    return bench_mod._run_wav_benchmark(
                         wav_path=wav_p,
                         providers=["codex"],
                         base_cfg=base_cfg,
@@ -1072,20 +1118,26 @@ class MetricsAndReplayTests(unittest.TestCase):
                         hotwords_snapshot_text=snapshot_text,
                     )
 
-            # 1. --no-hotwords must NOT leak host personal.txt into WAV pipeline
-            _run_case(no_hotwords=True, hotwords_file="", snapshot_text="")
+            # 1. --no-hotwords must NOT leak host personal.txt into WAV pipeline, AND must bind target session
+            md1 = _run_case(no_hotwords=True, hotwords_file="", snapshot_text="")
             self.assertEqual(captured_asr_hw[-1], ())
             self.assertEqual(captured_ref_vocab[-1], "")
             self.assertNotIn("HostSecretTerm", captured_ref_vocab[-1])
+            self.assertEqual(captured_ref_skeys[-1], snap.match.session_key)
+            self.assertIn("看一下 bench_refiner.py", captured_ref_ctx[-1])
+            self.assertNotIn("| 0 / 0 |", md1)
 
             # 2. --hotwords-file snapshot must inject selected entries into WAV pipeline, NOT host personal.txt
             custom_snap = bench_mod._render_hotwords_snapshot(
                 bench_mod.load_hotwords_table(custom_hw, env=env, use_cache=False).entries
             )
-            _run_case(no_hotwords=False, hotwords_file=str(custom_hw), snapshot_text=custom_snap)
+            md2 = _run_case(no_hotwords=False, hotwords_file=str(custom_hw), snapshot_text=custom_snap)
             self.assertEqual(captured_asr_hw[-1], ("CustomBenchTerm",))
             self.assertIn("CustomBenchTerm (ASR has misheard as: 客制词)", captured_ref_vocab[-1])
             self.assertNotIn("HostSecretTerm", captured_ref_vocab[-1])
+            self.assertEqual(captured_ref_skeys[-1], snap.match.session_key)
+            self.assertIn("看一下 bench_refiner.py", captured_ref_ctx[-1])
+            self.assertNotIn("| 0 / 0 |", md2)
 
             # 3. End-to-end main(--wav): leaf symlink hotwords file is rejected in BOTH phases (never followed)
             cfg_file = host_app / "config.toml"
@@ -1093,58 +1145,65 @@ class MetricsAndReplayTests(unittest.TestCase):
             secret_target = root / "secret_target.txt"
             secret_target.write_text("!SymlinkSecretTerm <- 秘词\n", encoding="utf-8")
             leaf_sym = root / "leaf_link_hotwords.txt"
-            leaf_sym.symlink_to(secret_target)
+            can_symlink = True
+            try:
+                leaf_sym.symlink_to(secret_target)
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    can_symlink = False
+                else:
+                    raise
+            if can_symlink:
+                sym_stage1_vocab: list[str] = []
+                sym_wav_asr_hw: list[tuple[str, ...]] = []
+                sym_wav_ref_vocab: list[str] = []
 
-            sym_stage1_vocab: list[str] = []
-            sym_wav_asr_hw: list[tuple[str, ...]] = []
-            sym_wav_ref_vocab: list[str] = []
+                class _SymStage1Refiner:
+                    def refine(self, text, **kw) -> RefinerResult:
+                        del text
+                        sym_stage1_vocab.append(str(kw.get("vocabulary_hints") or ""))
+                        return RefinerResult(text="ok", provider="codex", model="gpt-5", latency_ms=5)
 
-            class _SymStage1Refiner:
-                def refine(self, text, **kw) -> RefinerResult:
-                    del text
-                    sym_stage1_vocab.append(str(kw.get("vocabulary_hints") or ""))
-                    return RefinerResult(text="ok", provider="codex", model="gpt-5", latency_ms=5)
+                    def close(self) -> None:
+                        pass
 
-                def close(self) -> None:
-                    pass
+                class _SymWavRefiner:
+                    def refine(self, text, **kw) -> RefinerResult:
+                        del text
+                        sym_wav_ref_vocab.append(str(kw.get("vocabulary_hints") or ""))
+                        return RefinerResult(text="ok", provider="codex", model="gpt-5", latency_ms=5)
 
-            class _SymWavRefiner:
-                def refine(self, text, **kw) -> RefinerResult:
-                    del text
-                    sym_wav_ref_vocab.append(str(kw.get("vocabulary_hints") or ""))
-                    return RefinerResult(text="ok", provider="codex", model="gpt-5", latency_ms=5)
+                    def close(self) -> None:
+                        pass
 
-                def close(self) -> None:
-                    pass
+                class _SymWavAsr:
+                    provider_name = "dashscope"
+                    single_hop = False
 
-            class _SymWavAsr:
-                provider_name = "dashscope"
-                single_hop = False
+                    def transcribe(self, wav_bytes: bytes, context=None, **kw) -> AsrResult:
+                        del wav_bytes, kw
+                        sym_wav_asr_hw.append(tuple(getattr(context, "personal_hotwords", ())))
+                        return AsrResult(text="测试", provider="dashscope", model="qwen3-asr-flash", latency_ms=10)
 
-                def transcribe(self, wav_bytes: bytes, context=None, **kw) -> AsrResult:
-                    del wav_bytes, kw
-                    sym_wav_asr_hw.append(tuple(getattr(context, "personal_hotwords", ())))
-                    return AsrResult(text="测试", provider="dashscope", model="qwen3-asr-flash", latency_ms=10)
-
-            sym_refs = iter([_SymStage1Refiner(), _SymWavRefiner()])
-            with (
-                mock.patch.dict(os.environ, env, clear=False),
-                mock.patch.object(bench_mod, "create_refiner", side_effect=lambda *a, **kw: next(sym_refs)),
-                mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_SymWavAsr()),
-                mock.patch("sys.stdout", io.StringIO()),
-            ):
-                rc_sym = bench_mod.main([
-                    "--config", str(cfg_file),
-                    "--session-file", str(sess_file),
-                    "--no-git-status",
-                    "--rounds", "1",
-                    "--hotwords-file", str(leaf_sym),
-                    "--wav", str(wav_p),
-                ])
-            self.assertEqual(rc_sym, 0)
-            self.assertEqual(sym_stage1_vocab, [""])
-            self.assertEqual(sym_wav_asr_hw, [()])
-            self.assertEqual(sym_wav_ref_vocab, [""])
+                sym_refs = iter([_SymStage1Refiner(), _SymWavRefiner()])
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(bench_mod, "create_refiner", side_effect=lambda *a, **kw: next(sym_refs)),
+                    mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_SymWavAsr()),
+                    mock.patch("sys.stdout", io.StringIO()),
+                ):
+                    rc_sym = bench_mod.main([
+                        "--config", str(cfg_file),
+                        "--session-file", str(sess_file),
+                        "--no-git-status",
+                        "--rounds", "1",
+                        "--hotwords-file", str(leaf_sym),
+                        "--wav", str(wav_p),
+                    ])
+                self.assertEqual(rc_sym, 0)
+                self.assertEqual(sym_stage1_vocab, [""])
+                self.assertEqual(sym_wav_asr_hw, [()])
+                self.assertEqual(sym_wav_ref_vocab, [""])
 
             # 4. End-to-end main(--wav): mutating hotwords file between Stage 1 and WAV phase causes ZERO drift
             drift_hw = root / "drift_hotwords.txt"
@@ -1184,7 +1243,7 @@ class MetricsAndReplayTests(unittest.TestCase):
 
             drift_refs = iter([_MutatingStage1Refiner(), _DriftWavRefiner()])
             with (
-                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.dict(os.environ, env, clear=True),
                 mock.patch.object(bench_mod, "create_refiner", side_effect=lambda *a, **kw: next(drift_refs)),
                 mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_DriftWavAsr()),
                 mock.patch("sys.stdout", io.StringIO()),
@@ -1202,6 +1261,219 @@ class MetricsAndReplayTests(unittest.TestCase):
             self.assertEqual(drift_wav_asr_hw, [("FrozenTerm",)])
             self.assertIn("FrozenTerm (ASR has misheard as: 冻结词)", drift_wav_ref_vocab[0])
             self.assertNotIn("MutatedAfterStage1", drift_wav_ref_vocab[0])
+
+    def test_bench_refiner_wav_binds_session_context_for_all_clis_and_fails_closed(self) -> None:
+        import argparse
+        from agent_voice_input.config import Config, RefinerConfig
+
+        bench_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "bench_refiner.py"
+        spec = importlib.util.spec_from_file_location("bench_refiner_bind_mod", bench_path)
+        assert spec is not None and spec.loader is not None
+        bench_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            host_app = root / "host_avi_home"
+            host_app.mkdir(parents=True)
+            wav_p = root / "probe.wav"
+            wav_p.write_bytes(_make_voiced_wav(2.0))
+            rt_dir = root / "rt"
+            rt_dir.mkdir()
+            base_cfg = Config(refiner=RefinerConfig(provider="codex"))
+            env = _make_isolated_env(
+                root,
+                AGENT_VOICE_INPUT_HOME=str(host_app),
+                DASHSCOPE_API_KEY="sk-ali-bench-bind",
+            )
+            args = argparse.Namespace(
+                config="",
+                model="",
+                effort="",
+                max_chars=16000,
+                no_git_status=True,
+                api="",
+                no_hotwords=True,
+                hotwords_file="",
+            )
+
+            cases = [
+                (
+                    "claude",
+                    "aaaaaaaa-1111-2222-3333-444444444444",
+                    root / "claude_sess.jsonl",
+                    json.dumps({"type": "user", "message": {"role": "user", "content": "ClaudeBindCanary42"}}) + "\n",
+                    "ClaudeBindCanary42",
+                ),
+                (
+                    "codex",
+                    "bbbbbbbb-1111-2222-3333-444444444444",
+                    root / "codex_sess.jsonl",
+                    json.dumps({
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "CodexBindCanary77"}],
+                        },
+                    }) + "\n",
+                    "CodexBindCanary77",
+                ),
+                (
+                    "agy",
+                    "cccccccc-1111-2222-3333-444444444444",
+                    root / "agy_sess.jsonl",
+                    json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "AgyBindCanary99"}) + "\n",
+                    "AgyBindCanary99",
+                ),
+            ]
+
+            for cli_name, sid, jpath, jcontent, canary in cases:
+                jpath.write_text(jcontent, encoding="utf-8")
+                init_tr = SessionTracker(home_dir=root, env=env, runtime_dir=rt_dir, proc_root=rt_dir / "no_proc")
+                try:
+                    snap = init_tr.sync_session(
+                        match=SessionMatch(
+                            cli=cli_name,
+                            session_id=sid,
+                            jsonl_path=str(jpath),
+                            cwd="",
+                            matched_by="test",
+                        )
+                    )
+                finally:
+                    init_tr.close()
+                assert snap is not None and snap.clean_turns
+
+                seen: list[tuple[str, str]] = []
+
+                class _BindStubAsr:
+                    provider_name = "dashscope"
+                    single_hop = False
+
+                    def transcribe(self, wav_bytes: bytes, context=None, **kw) -> AsrResult:
+                        del wav_bytes, context, kw
+                        return AsrResult(text="校验上下文绑定", provider="dashscope", model="qwen3-asr-flash", latency_ms=10)
+
+                class _BindStubRefiner:
+                    def refine(self, text, **kw) -> RefinerResult:
+                        del text
+                        skey = str(kw.get("session_key") or "")
+                        tr = kw.get("tracker")
+                        chunks = tr.get_refiner_context(skey)[0] if (tr is not None and skey) else []
+                        seen.append((skey, "\n".join(chunks)))
+                        return RefinerResult(
+                            text="校验上下文绑定。",
+                            provider="codex",
+                            model="gpt-5",
+                            latency_ms=10,
+                            context_chunks=len(chunks),
+                            context_chars=sum(len(c) for c in chunks),
+                        )
+
+                    def close(self) -> None:
+                        pass
+
+                with (
+                    mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_BindStubAsr()),
+                    mock.patch.object(bench_mod, "create_refiner", return_value=_BindStubRefiner()),
+                ):
+                    md = bench_mod._run_wav_benchmark(
+                        wav_path=wav_p,
+                        providers=["codex"],
+                        base_cfg=base_cfg,
+                        env=env,
+                        home=root,
+                        rt_dir=rt_dir,
+                        snap=snap,
+                        args=args,
+                        redact_fn=lambda s: str(s),
+                        hotwords_snapshot_text="",
+                    )
+                self.assertEqual(len(seen), 1, cli_name)
+                self.assertEqual(seen[0][0], f"{cli_name}:{sid}", cli_name)
+                self.assertIn(canary, seen[0][1], cli_name)
+                self.assertNotIn("| 0 / 0 |", md, cli_name)
+
+            # Fail-closed check: if pipeline fails to bind the target session, _run_wav_benchmark raises RuntimeError
+            unbound_res = mock.MagicMock()
+            unbound_res.gate = None
+            unbound_res.session = None
+            unbound_res.skipped_reason = ""
+            with (
+                mock.patch.object(bench_mod, "create_refiner", return_value=mock.MagicMock()),
+                mock.patch.object(bench_mod, "run_pipeline_once", return_value=unbound_res),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "failed to bind target session"):
+                    bench_mod._run_wav_benchmark(
+                        wav_path=wav_p,
+                        providers=["codex"],
+                        base_cfg=base_cfg,
+                        env=env,
+                        home=root,
+                        rt_dir=rt_dir,
+                        snap=snap,
+                        args=args,
+                        redact_fn=lambda s: str(s),
+                        hotwords_snapshot_text="",
+                    )
+
+    def test_bench_refiner_write_private_report_atomic_and_acl_before_write(self) -> None:
+        bench_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "bench_refiner.py"
+        spec = importlib.util.spec_from_file_location("bench_refiner_atomic_mod", bench_path)
+        assert spec is not None and spec.loader is not None
+        bench_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            report_dir = root / "reports"
+            target = report_dir / "bench.md"
+            bench_mod._write_private_report(target, "original-report-v1\n")
+            assert_private_dir_mode(self, report_dir, 0o700)
+            assert_private_file_mode(self, target, 0o600)
+            self.assertEqual(target.read_text(encoding="utf-8"), "original-report-v1\n")
+
+            # Failure during write (including BaseException / KeyboardInterrupt) preserves original & cleans tmp
+            with mock.patch.object(bench_mod.os, "write", side_effect=KeyboardInterrupt("boom")):
+                with self.assertRaises(KeyboardInterrupt):
+                    bench_mod._write_private_report(target, "corrupted-v2\n")
+            self.assertEqual(target.read_text(encoding="utf-8"), "original-report-v1\n")
+            self.assertEqual([p.name for p in report_dir.iterdir()], ["bench.md"])
+
+            # Simulated non-fchmod (Windows) path: chmod_private MUST run on empty temp file BEFORE os.write
+            events: list[tuple[str, int]] = []
+            orig_write = os.write
+
+            def _spy_chmod(p: Path, mode: int = 0o600, *, is_dir: bool | None = None) -> None:
+                del mode, is_dir
+                events.append(("chmod_private", Path(p).stat().st_size))
+
+            def _spy_write(fd: int, buf: object) -> int:
+                events.append(("write", len(bytes(buf))))  # type: ignore[arg-type]
+                return orig_write(fd, buf)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(bench_mod, "hasattr", create=True, side_effect=lambda obj, name: False if (obj is bench_mod.os and name == "fchmod") else hasattr(obj, name)),
+                mock.patch.object(bench_mod._os_compat, "chmod_private", side_effect=_spy_chmod),
+                mock.patch.object(bench_mod.os, "write", side_effect=_spy_write),
+            ):
+                bench_mod._write_private_report(target, "updated-v2\n")
+            self.assertGreaterEqual(len(events), 2)
+            self.assertEqual(events[0], ("chmod_private", 0))
+            self.assertEqual(events[1][0], "write")
+            self.assertEqual(target.read_text(encoding="utf-8"), "updated-v2\n")
+            self.assertEqual([p.name for p in report_dir.iterdir()], ["bench.md"])
+
+            # Failure in chmod_private preserves original target and leaves zero temp files
+            with (
+                mock.patch.object(bench_mod, "hasattr", create=True, side_effect=lambda obj, name: False if (obj is bench_mod.os and name == "fchmod") else hasattr(obj, name)),
+                mock.patch.object(bench_mod._os_compat, "chmod_private", side_effect=PermissionError("acl denied")),
+            ):
+                with self.assertRaises(PermissionError):
+                    bench_mod._write_private_report(target, "should-not-publish\n")
+            self.assertEqual(target.read_text(encoding="utf-8"), "updated-v2\n")
+            self.assertEqual([p.name for p in report_dir.iterdir()], ["bench.md"])
 
     def test_e2e_system_c1_dynamic_timeouts_and_c8b_single_hop_passthrough(self) -> None:
         import subprocess
@@ -1444,7 +1716,7 @@ class MetricsAndReplayTests(unittest.TestCase):
             host_app = root / "host_app"
             auth_dir = host_app / "auth"
             auth_dir.mkdir(parents=True, mode=0o700)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, mode=0o700, is_dir=True)
             now = int(time.time())
             store_file = auth_dir / STORE_FILENAME
             store_file.write_text(
@@ -1473,7 +1745,7 @@ class MetricsAndReplayTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            os.chmod(store_file, 0o600)
+            harden_private_path(store_file, mode=0o600, is_dir=False)
 
             host_env = {
                 "HOME": str(root),

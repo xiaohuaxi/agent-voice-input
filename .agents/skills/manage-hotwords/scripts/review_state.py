@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import datetime
-import fcntl
 import hashlib
 import json
 import os
@@ -33,6 +32,7 @@ if not (_REPO_SRC / "agent_voice_input" / "hotwords.py").is_file():
 if not sys.path or sys.path[0] != str(_REPO_SRC):
     sys.path.insert(0, str(_REPO_SRC))
 
+from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input._vendor.py_zerokit.atomic_io import atomic_write_bytes  # noqa: E402
 from agent_voice_input.config import ConfigError, redact_secrets, resolve_app_home_dir  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
@@ -301,11 +301,10 @@ def _ensure_dir_0700(dir_path: Path) -> Path:
     try:
         st = os.lstat(dir_path)
     except FileNotFoundError:
-        dir_path.mkdir(parents=True, mode=0o700, exist_ok=True)
         try:
-            os.chmod(dir_path, 0o700)
-        except OSError:
-            pass
+            _os_compat.mkdir_private(dir_path, 0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ReviewStateError(f"cannot create private directory {dir_path}: {exc}") from None
         return Path(os.path.realpath(str(dir_path)))
     except OSError as exc:
         raise ReviewStateError(f"cannot inspect directory {dir_path}: {exc}") from None
@@ -321,27 +320,16 @@ def _ensure_dir_0700(dir_path: Path) -> Path:
 
 @contextmanager
 def app_home_lock(app_home: Path) -> Iterator[None]:
-    """Acquire exclusive ``flock`` on ``realpath(app_home)`` directory fd (zero ``.lock`` files)."""
+    """Acquire exclusive directory mutex on ``realpath(app_home)`` (POSIX dir-fd flock; Windows sidecar lock)."""
     real_home = _ensure_dir_0700(app_home)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    try:
-        dfd = os.open(str(real_home), os.O_RDONLY | o_dir)
-    except OSError as exc:
-        raise ReviewStateError(f"cannot open app_home directory for locking {real_home}: {exc}") from None
-    try:
-        fcntl.flock(dfd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            try:
-                fcntl.flock(dfd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-    finally:
-        try:
-            os.close(dfd)
-        except OSError:
-            pass
+    with _os_compat.acquire_dir_lock(
+        real_home,
+        blocking=True,
+        open_error_factory=lambda exc: ReviewStateError(
+            f"cannot open app_home directory for locking {real_home}: {exc}"
+        ),
+    ):
+        yield
 
 
 @contextmanager
@@ -606,8 +594,9 @@ def load_review_state(
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
+    binary = getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(str(path), os.O_RDONLY | nofollow | nonblock)
+        fd = os.open(str(path), os.O_RDONLY | nofollow | nonblock | binary)
     except OSError as exc:
         raise ReviewStateError(f"cannot open review state {path}: {exc}") from None
 
@@ -679,7 +668,57 @@ def atomic_write_review_state(path: Path, state: dict[str, Any]) -> None:
             raise ReviewStateError(f"unsafe hotwords-review.json target (not a regular file): {path}")
 
     _ensure_dir_0700(path.parent)
-    atomic_write_bytes(path, payload, mode=0o600)
+    if _os_compat.is_windows():
+        _atomic_write_private_windows_bytes(path, payload)
+    else:
+        atomic_write_bytes(path, payload, mode=0o600)
+
+
+def _atomic_write_private_windows_bytes(path: Path, payload: bytes) -> None:
+    """Atomically write ``payload`` on Windows, locking down the temp file DACL BEFORE writing bytes."""
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(str(tmp_path), flags, 0o600)
+    published = False
+    try:
+        _os_compat.chmod_private(tmp_path, 0o600, is_dir=False)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        fd_to_close = fd
+        fd = -1
+        os.close(fd_to_close)
+        for delay in (0.01, 0.03, 0.08):
+            try:
+                os.replace(str(tmp_path), str(path))
+                published = True
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32):
+                    raise
+                time.sleep(delay)
+        if not published:
+            os.replace(str(tmp_path), str(path))
+            published = True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not published:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------

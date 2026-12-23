@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from pathlib import Path
 import queue
 import sys
@@ -624,6 +625,7 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
             self.assertEqual(fg.process, "Notes")
             self.assertEqual(seen_calls, [({"cmd": "fg_window"}, False)])
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS cached swiftc binary UID/chmod checks")
     def test_macos_unmanaged_audio_status_respects_short_timeout_and_never_compiles(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             plat = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "empty_cache")
@@ -828,10 +830,12 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             self.assertEqual(mock_sleep_ok.call_count, 1)
             self.assertGreater(mock_sleep_ok.call_args[0][0], 0.0)
-            self.assertLessEqual(mock_sleep_ok.call_args[0][0], wsl_mod.WSL_CLIP_RESTORE_DELAY_SEC)
+            # Windows GetTickCount64 (15.6ms resolution) can yield identical t0 values where
+            # IEEE-754 ``(t0 + 1.2) - t0`` rounds up by ~1 ULP (~1e-12s).
+            self.assertLessEqual(mock_sleep_ok.call_args[0][0], wsl_mod.WSL_CLIP_RESTORE_DELAY_SEC + 1e-6)
             self.assertEqual(len(seen_timeouts), 1)
             self.assertGreater(seen_timeouts[0], 0.0)
-            self.assertLessEqual(seen_timeouts[0], wsl_mod.WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC)
+            self.assertLessEqual(seen_timeouts[0], wsl_mod.WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC + 1e-6)
             self.assertEqual(len(seen_origins), 1)
             orig_ok = seen_origins[0]
             self.assertIsNotNone(orig_ok)
@@ -1323,6 +1327,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             lk = acquire_daemon_lock(rt, rt / "daemon.lock", rt / "daemon.pid")
             release_daemon_lock(lk)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS cached swiftc binary UID/chmod/symlink checks")
     def test_p2_0_find_cached_mac_shim_bin_checks_lstat_uid_symlink_and_permissions(self) -> None:
         import os
 
@@ -1829,6 +1834,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         self.assertEqual(persisted_clips, ["X11防误贴B"])
         mock_xdo.assert_not_called()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS swiftc #!/bin/sh compilation cancellation")
     def test_r2_p1_compile_mac_shim_responds_to_stop_evt_and_cleans_tmp(self) -> None:
         import os
         from agent_voice_input import platform_macos as mac_mod
@@ -1970,6 +1976,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         finally:
             bridge2.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS swiftc #!/bin/sh process-group kill")
     def test_r3_p1_compile_mac_shim_kills_process_group_descendants_fast(self) -> None:
         import os
         import signal

@@ -38,6 +38,7 @@ for _p in (str(_REPO_SRC), str(_SCRIPT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input.config import ConfigError, resolve_archive_transcripts_dir  # noqa: E402
 from agent_voice_input import hotwords as hw  # noqa: E402
 from agent_voice_input import hotwords_budget as hwb  # noqa: E402
@@ -108,7 +109,8 @@ def _read_optional_regular_bytes(path: Path, max_bytes: int = hw.HOTWORDS_MAX_BY
     if not stat.S_ISREG(st.st_mode):
         raise rs.ReviewStateError(f"unsafe non-regular file: {path}")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), os.O_RDONLY | nofollow)
+    binary = getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), os.O_RDONLY | nofollow | binary)
     try:
         raw = hw._read_bounded_fd(fd, max_bytes + 1)
     finally:
@@ -1059,16 +1061,16 @@ def _validate_candidate_texts(
 ) -> dict[str, Any]:
     """Run ``validate_hotwords.validate_candidate`` on in-memory texts via an exclusive private tempdir."""
     with tempfile.TemporaryDirectory(prefix="avi-hw-val-") as td:
-        os.chmod(td, 0o700)
         root = Path(td)
+        _os_compat.chmod_private(root, 0o700, is_dir=True)
         base_p = root / "baseline_personal.txt"
         cand_p = root / "candidate_personal.txt"
-        base_p.write_text(baseline_personal_text, encoding="utf-8")
-        cand_p.write_text(candidate_personal_text, encoding="utf-8")
+        ec._write_private_exclusive(base_p, baseline_personal_text)
+        ec._write_private_exclusive(cand_p, candidate_personal_text)
         sup_p: Path | None = None
         if candidate_suppress_text is not None:
             sup_p = root / "candidate_suppress.txt"
-            sup_p.write_text(candidate_suppress_text, encoding="utf-8")
+            ec._write_private_exclusive(sup_p, candidate_suppress_text)
         return vh.validate_candidate(cand_p, baseline=base_p, suppress=sup_p)
 
 

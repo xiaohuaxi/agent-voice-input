@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -78,7 +79,28 @@ from agent_voice_input.workspace_claude import (  # noqa: E402
     resolve_claude_desktop_session_by_title,
 )
 from agent_voice_input.workspace_codex import resolve_codex_desktop_session_by_title  # noqa: E402
-from agent_voice_input._remote_probe import encode_claude_project_dir  # noqa: E402
+from agent_voice_input._remote_probe import _normalize_cwd, encode_claude_project_dir  # noqa: E402
+
+
+def _norm_real(path: str | Path) -> str:
+    """Return canonicalized realpath matching ``_normalize_cwd`` (identical to ``os.path.realpath`` on POSIX)."""
+    return _normalize_cwd(os.path.realpath(str(path)))
+
+
+def _claude_app_support_dir(home: Path) -> Path:
+    """Return platform-appropriate Claude Desktop base directory under isolated ``home``."""
+    return (home / "AppData" / "Roaming") if os.name == "nt" else (home / "Library" / "Application Support")
+
+
+def _try_symlink(target: str | Path, link: Path) -> bool:
+    """Create OS symlink; return False only on unprivileged Windows WinError 1314."""
+    try:
+        os.symlink(target, link)
+        return True
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            return False
+        raise
 
 
 def _voiced_wav(duration_ms: int = 450, amp: int = 6000) -> bytes:
@@ -251,13 +273,13 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             (q4_dir / "路线图.md").write_text("# Q4\n", encoding="utf-8")
             self.assertEqual(
                 resolve_ide_workspace_cwd(ForegroundWindow(1, "Cursor", "路线图.md — Q4产品规划 — Cursor"), home=home, wsl=False),
-                os.path.realpath(q4_dir),
+                _norm_real(q4_dir),
             )
             desk_notes = desktop / "reading-notes"
             desk_notes.mkdir()
             self.assertEqual(
                 resolve_ide_workspace_cwd(ForegroundWindow(2, "Code", "ch1.md — reading-notes — Visual Studio Code"), home=home, wsl=False),
-                os.path.realpath(desk_notes),
+                _norm_real(desk_notes),
             )
 
             # 2a. Two non-Git directories with same name -> ""
@@ -273,11 +295,11 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             (git_app / ".git").mkdir(parents=True)
             plain_app.mkdir()
             code_dir.mkdir()
-            os.symlink(git_app, code_dir / "app")
+            _try_symlink(git_app, code_dir / "app")
             for hwnd in (4, 5):
                 self.assertEqual(
                     resolve_ide_workspace_cwd(ForegroundWindow(hwnd, "Cursor", "main.py — app — Cursor"), home=home, wsl=False),
-                    os.path.realpath(git_app),
+                    _norm_real(git_app),
                 )
 
             # 2c. Two distinct Git repos with same name (either on disk or via known_cwds) -> strictly returns ""
@@ -312,19 +334,19 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 resolve_ide_workspace_cwd(
                     ForegroundWindow(7, "Cursor", "App.tsx — web-ui — Cursor", document=f_sub.as_uri()), home=home, wsl=False
                 ),
-                os.path.realpath(sub_pkg),
+                _norm_real(sub_pkg),
             )
             self.assertEqual(
                 resolve_ide_workspace_cwd(
                     ForegroundWindow(8, "Code", "App.tsx - Visual Studio Code", document=f_sub.as_uri()), home=home, wsl=False
                 ),
-                os.path.realpath(mono_root),
+                _norm_real(mono_root),
             )
             self.assertEqual(
                 resolve_ide_workspace_cwd(
                     ForegroundWindow(9, "Cursor", ".zshrc — monorepo — Cursor", document=zshrc.as_uri()), home=home, wsl=False
                 ),
-                os.path.realpath(mono_root),
+                _norm_real(mono_root),
             )
             self.assertEqual(
                 resolve_ide_workspace_cwd(
@@ -429,6 +451,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             _, git_ctx_home = tracker.get_refiner_context(snap_home.session_key, include_git_status=True)
             self.assertNotIn("私人身份证扫描", git_ctx_home)
 
+    @unittest.skipIf(os.name == "nt", "POSIX/WSL2-only: Linux /mnt/ slow-mount symlink guards")
     def test_wsl2_slow_mount_zero_io_and_zero_git_spawns(self) -> None:
         with mock.patch("os.stat", side_effect=AssertionError("os.stat forbidden")), mock.patch(
             "os.path.realpath", side_effect=AssertionError("realpath forbidden")
@@ -570,8 +593,8 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             )
             # Pasted Working Directory / top-level cwd / SSH remote URI / symlink+'..' combo MUST NOT spoof Repo-A!
             (repo_b / "sub").mkdir()
-            os.symlink(repo_b, repo_a / "ext_b_link")
-            os.symlink(repo_b / "sub", repo_a / "sub_b_link")
+            has_ext_link = _try_symlink(repo_b, repo_a / "ext_b_link")
+            has_sub_link = _try_symlink(repo_b / "sub", repo_a / "sub_b_link")
             _write_agy_brain_session(
                 ide_brain, "pasted-cwd-veto-5556",
                 [
@@ -597,6 +620,12 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 mtime=now_ts - 11,
                 workspace_uris=["vscode-remote://ssh-remote+prod/home/dev/repo-a"],
             )
+            symlink_escape_lines = (
+                f"Combo: {repo_a / 'sub_b_link'}/../b1.py\n"
+                f"Other: {repo_a / 'ext_b_link' / 'b2.py'}\n"
+                if (has_ext_link and has_sub_link)
+                else ""
+            )
             _write_agy_brain_session(
                 ide_brain, "dotdot-escape-5557",
                 [
@@ -606,8 +635,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                         "content": (
                             f"<USER_REQUEST>hi</USER_REQUEST>\n"
                             f"<ADDITIONAL_METADATA>\nActive Document: {repo_a}/../repo-b/b1.py\n"
-                            f"Combo: {repo_a / 'sub_b_link'}/../b1.py\n"
-                            f"Other: {repo_a / 'ext_b_link' / 'b2.py'}\n</ADDITIONAL_METADATA>"
+                            f"{symlink_escape_lines}</ADDITIONAL_METADATA>"
                         ),
                     },
                 ],
@@ -750,13 +778,13 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                     cli="agy",
                     session_id="ide-repo-a-6666",
                     jsonl_path=str(tp_a1),
-                    cwd=os.path.realpath(sub_pkg),
+                    cwd=_norm_real(sub_pkg),
                     matched_by="ide_brain",
                 )
             )
-            self.assertEqual(snap_sub.match.cwd, os.path.realpath(sub_pkg))
+            self.assertEqual(snap_sub.match.cwd, _norm_real(sub_pkg))
             _, git_ctx_sub = tracker.get_refiner_context(snap_sub.session_key, workspace_cwd=str(sub_pkg))
-            self.assertIn(f"cwd: {os.path.realpath(sub_pkg)}", git_ctx_sub)
+            self.assertIn(f"cwd: {_norm_real(sub_pkg)}", git_ctx_sub)
 
     def test_desktop_agent_window_detection_and_general_mode_isolation(self) -> None:
         # Codex / ChatGPT Desktop positive matrix (including tight dashes and non-CLI bracket tags)
@@ -1122,11 +1150,11 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             # 1) Exact match + workspace_uris + multi-window isolation + 5-day-old session still matches
             m_a = resolve_antigravity_ide_session_by_title("  Refactor QuartzScheduler  ", home=home, wsl=False)
             assert m_a is not None
-            self.assertEqual((m_a.session_id, m_a.matched_by, m_a.cwd), ("cid-exact-a", "ide_db_title", os.path.realpath(repo_a)))
+            self.assertEqual((m_a.session_id, m_a.matched_by, m_a.cwd), ("cid-exact-a", "ide_db_title", _norm_real(repo_a)))
 
             m_b = resolve_antigravity_ide_session_by_title("Audit OrbitWorker Retries", home=home, wsl=False)
             assert m_b is not None
-            self.assertEqual((m_b.session_id, m_b.cwd), ("cid-old-5d", os.path.realpath(repo_b)))
+            self.assertEqual((m_b.session_id, m_b.cwd), ("cid-old-5d", _norm_real(repo_b)))
 
             # 2) Empty workspace_uris & remote-only/broad URIs -> cwd="" but session still binds
             m_no_ws = resolve_antigravity_ide_session_by_title("Brainstorm NebulaDraft", home=home, wsl=False)
@@ -1161,7 +1189,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             # 4) Duplicate title disambiguated by annotations/<cid>.pbtxt mtime
             m_dup = resolve_antigravity_ide_session_by_title("Shared Title Session", home=home, wsl=False)
             assert m_dup is not None
-            self.assertEqual((m_dup.session_id, m_dup.cwd), ("cid-dup-active", os.path.realpath(repo_a)))
+            self.assertEqual((m_dup.session_id, m_dup.cwd), ("cid-dup-active", _norm_real(repo_a)))
 
             # 5) Strict isolation traps & generic reject titles
             for rejected in (
@@ -1228,7 +1256,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             assert res.session is not None
             self.assertEqual(res.session.session_key, "agy:cid-exact-a")
             self.assertEqual(res.session.match.matched_by, "ide_db_title")
-            self.assertEqual(res.session.match.cwd, os.path.realpath(repo_a))
+            self.assertEqual(res.session.match.cwd, _norm_real(repo_a))
             self.assertIn("QuartzScheduler", asr.seen_contexts[-1].hotwords)
             self.assertIn("ZephyrPipeline", asr.seen_contexts[-1].hotwords)
             self.assertIn("ZephyrPipeline.py", seen_user_msgs[-1])
@@ -1271,9 +1299,9 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                     ("cid-min-schema", "Minimal Schema Title", json.dumps(["file:///mnt/c/Users/demo/proj", repo_b.as_uri()])),
                 )
                 mconn.commit()
-            m_min = resolve_antigravity_ide_session_by_title("Minimal Schema Title", home=home, wsl=True)
+            m_min = resolve_antigravity_ide_session_by_title("Minimal Schema Title", home=home, wsl=(os.name != "nt"))
             assert m_min is not None
-            self.assertEqual((m_min.session_id, m_min.cwd), ("cid-min-schema", os.path.realpath(repo_b)))
+            self.assertEqual((m_min.session_id, m_min.cwd), ("cid-min-schema", _norm_real(repo_b)))
             min_db.unlink()
 
             # Symlink DB must be ignored
@@ -1282,9 +1310,9 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 real_ext_db,
                 [("cid-min-schema", "Symlink DB Title", "", "2026-11-23T09:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, "")],
             )
-            os.symlink(real_ext_db, min_db)
-            self.assertIsNone(resolve_antigravity_ide_session_by_title("Symlink DB Title", home=home, wsl=False))
-            min_db.unlink()
+            if _try_symlink(real_ext_db, min_db):
+                self.assertIsNone(resolve_antigravity_ide_session_by_title("Symlink DB Title", home=home, wsl=False))
+                min_db.unlink()
 
             db_path.write_bytes(b"not a valid sqlite database")
             self.assertIsNone(resolve_antigravity_ide_session_by_title("Refactor QuartzScheduler", home=home, wsl=False))
@@ -1345,7 +1373,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             repo_a = home / "repos" / "proj-a"
             repo_b = home / "repos" / "proj-b"
             repo_plain = home / "repos" / "repo"
-            repo_dot = home / "repos" / "repo."
+            repo_dot = home / "repos" / ("repo_dot" if os.name == "nt" else "repo.")
             for d in (repo_a, repo_b, repo_plain, repo_dot):
                 d.mkdir(parents=True)
             (repo_a / "LocalOnlySentinel.py").write_text("x = 1\n", encoding="utf-8")
@@ -1480,12 +1508,12 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             # Verify P2 #5: Trailing-dot directory preserved (never stripped to 'repo') & bad URI skipped safely
             m_dot = resolve_antigravity_ide_session_by_title("Trailing Dot Workspace", home=home, wsl=False)
             assert m_dot is not None
-            self.assertEqual(m_dot.cwd, os.path.realpath(repo_dot))
-            self.assertNotEqual(m_dot.cwd, os.path.realpath(repo_plain))
+            self.assertEqual(m_dot.cwd, _norm_real(repo_dot))
+            self.assertNotEqual(m_dot.cwd, _norm_real(repo_plain))
 
             m_bad_skip = resolve_antigravity_ide_session_by_title("Malformed URI Workspace", home=home, wsl=False)
             assert m_bad_skip is not None
-            self.assertEqual(m_bad_skip.cwd, os.path.realpath(repo_a))
+            self.assertEqual(m_bad_skip.cwd, _norm_real(repo_a))
 
             # Verify P1 #1a: First sync with ide_db_title + cwd="" ignores transcript SYSTEM cwd and never scans local git/files
             env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
@@ -1725,22 +1753,23 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             self.assertEqual(m_fw.session_id, "cid-fullwidth")
 
             # Verify 4: WSL vscode-remote://wsl+... resolves on WSL (preserving trailing dot), rejects ssh-remote+ & non-WSL
-            env_wsl_ubuntu = {"HOME": str(home), "WSL_DISTRO_NAME": "Ubuntu"}
-            m_wsl = resolve_antigravity_ide_session_by_title(
-                "WSL Structured Workspace", home=home, wsl=True, env=env_wsl_ubuntu
-            )
-            assert m_wsl is not None
-            self.assertEqual(m_wsl.cwd, os.path.realpath(repo_wsl_dot))
-            m_wsl_nonhost = resolve_antigravity_ide_session_by_title(
-                "WSL Structured Workspace", home=home, wsl=False, env=env_wsl_ubuntu
-            )
-            assert m_wsl_nonhost is not None
-            self.assertEqual(m_wsl_nonhost.cwd, "")
-            m_ssh = resolve_antigravity_ide_session_by_title(
-                "SSH Structured Workspace", home=home, wsl=True, env=env_wsl_ubuntu
-            )
-            assert m_ssh is not None
-            self.assertEqual(m_ssh.cwd, "")
+            if os.name != "nt":
+                env_wsl_ubuntu = {"HOME": str(home), "WSL_DISTRO_NAME": "Ubuntu"}
+                m_wsl = resolve_antigravity_ide_session_by_title(
+                    "WSL Structured Workspace", home=home, wsl=True, env=env_wsl_ubuntu
+                )
+                assert m_wsl is not None
+                self.assertEqual(m_wsl.cwd, os.path.realpath(repo_wsl_dot))
+                m_wsl_nonhost = resolve_antigravity_ide_session_by_title(
+                    "WSL Structured Workspace", home=home, wsl=False, env=env_wsl_ubuntu
+                )
+                assert m_wsl_nonhost is not None
+                self.assertEqual(m_wsl_nonhost.cwd, "")
+                m_ssh = resolve_antigravity_ide_session_by_title(
+                    "SSH Structured Workspace", home=home, wsl=True, env=env_wsl_ubuntu
+                )
+                assert m_ssh is not None
+                self.assertEqual(m_ssh.cwd, "")
 
             # Verify 1: Deterministic concurrent interleave — switching cid to cwd="" mid-discovery blocks stale prior writeback
             env = {"HOME": str(home), "OPENROUTER_API_KEY": "sk-or-test", "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
@@ -2026,7 +2055,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 [("user", "Outside sessions root")],
             )
             rp_symlink = sessions_day / "rollout-symlink.jsonl"
-            os.symlink(rp_local_a, rp_symlink)
+            _try_symlink(rp_local_a, rp_symlink)
             rp_empty = sessions_day / "rollout-empty.jsonl"
             rp_empty.write_bytes(b"")
             rp_subagent_dict = _write_codex_rollout(
@@ -2171,7 +2200,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             assert m_local is not None
             self.assertEqual(
                 (m_local.cli, m_local.session_id, m_local.matched_by, m_local.cwd, m_local.jsonl_path),
-                ("codex", "tid-local-a", "codex_desktop_db", os.path.realpath(repo_a), os.path.realpath(rp_local_a)),
+                ("codex", "tid-local-a", "codex_desktop_db", _norm_real(repo_a), os.path.realpath(rp_local_a)),
             )
 
             m_win_suf = resolve_codex_desktop_session_by_title("Refactor QuartzBatcher - Codex", home=home, wsl=False)
@@ -2180,7 +2209,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
 
             m_dup = resolve_codex_desktop_session_by_title("Duplicate Local Title", home=home, wsl=False)
             assert m_dup is not None
-            self.assertEqual((m_dup.session_id, m_dup.cwd), ("tid-dup-new", os.path.realpath(repo_a)))
+            self.assertEqual((m_dup.session_id, m_dup.cwd), ("tid-dup-new", _norm_real(repo_a)))
 
             m_fw = resolve_codex_desktop_session_by_title("全角中文任务", home=home, wsl=False)
             assert m_fw is not None
@@ -2204,7 +2233,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
 
             m_dot = resolve_codex_desktop_session_by_title("Trailing Dot Repo Task", home=home, wsl=False)
             assert m_dot is not None
-            self.assertEqual(m_dot.cwd, os.path.realpath(repo_dot))
+            self.assertEqual(m_dot.cwd, _norm_real(repo_dot))
 
             m_scan = resolve_codex_desktop_session_by_title("Sessions Fallback Scan Task", home=home, wsl=False)
             assert m_scan is not None
@@ -2293,7 +2322,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 assert r1.session is not None
                 self.assertEqual(r1.session.session_key, "codex:tid-local-a")
                 self.assertEqual(r1.session.match.matched_by, "codex_desktop_db")
-                self.assertEqual(r1.session.match.cwd, os.path.realpath(repo_a))
+                self.assertEqual(r1.session.match.cwd, _norm_real(repo_a))
                 ctx1 = asr.seen_contexts[-1]
                 self.assertEqual(ctx1.mode, "agent")
                 self.assertIn("QuartzBatcher", ctx1.hotwords)
@@ -2444,14 +2473,14 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             ext_db = tmp / "ext_codex.db"
             ext_db.write_bytes(backup_codex_bytes)
             codex_db.unlink()
-            os.symlink(ext_db, codex_db)
-            self.assertIsNone(resolve_codex_desktop_session_by_title("Refactor QuartzBatcher", home=home, wsl=False))
+            if _try_symlink(ext_db, codex_db):
+                self.assertIsNone(resolve_codex_desktop_session_by_title("Refactor QuartzBatcher", home=home, wsl=False))
+                codex_db.unlink()
 
             # 5c) codex.db absent -> falls back to state_5.sqlite (filters archived=1 & originator='codex_cli_rs')
-            codex_db.unlink()
             m_fb_desk = resolve_codex_desktop_session_by_title("Refactor QuartzBatcher", home=home, wsl=False)
             assert m_fb_desk is not None
-            self.assertEqual((m_fb_desk.session_id, m_fb_desk.cwd), ("tid-local-a", os.path.realpath(repo_a)))
+            self.assertEqual((m_fb_desk.session_id, m_fb_desk.cwd), ("tid-local-a", _norm_real(repo_a)))
             m_fb_work = resolve_codex_desktop_session_by_title("Duplicate Local Title", home=home, wsl=False)
             assert m_fb_work is not None
             self.assertEqual(m_fb_work.session_id, "tid-dup-new")
@@ -2648,7 +2677,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             self.assertIsNone(resolve_codex_desktop_session_by_title("Relative Sub CWD", home=home, wsl=False))
             m_uri = resolve_codex_desktop_session_by_title("File URI CWD Task", home=home, wsl=False)
             assert m_uri is not None
-            self.assertEqual((m_uri.session_id, m_uri.cwd), ("tid-file-uri", os.path.realpath(repo_a)))
+            self.assertEqual((m_uri.session_id, m_uri.cwd), ("tid-file-uri", _norm_real(repo_a)))
 
             # --- Verify P1 #2 (same-window Codex Desktop pre-delivery drift check via real MacOSPlatform.deliver_text) ---
             env = {"HOME": str(home), "OPENROUTER_API_KEY": "sk-or-test", "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
@@ -2997,7 +3026,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 self.assertNotIn("BetaOnlyPriorToken", snap_a.hotwords)  # type: ignore[attr-defined]
                 st_ab = tracker_ab.get_state("codex:tid-ab-race")
                 assert st_ab is not None
-                self.assertEqual(st_ab.cold_start_prior_cwd, os.path.realpath(repo_b))
+                self.assertEqual(st_ab.cold_start_prior_cwd, _norm_real(repo_b))
 
                 # P2 #6 non-destructive read-back: stale repo_a read returns "" WITHOUT clearing repo_b's cached prior!
                 stale_prior_a, _, _ = tracker_ab.get_refiner_context_with_prior(
@@ -3108,7 +3137,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
 
             m_new = resolve_antigravity_ide_session_by_title("Same Repo Old Ann Vs New", home=home, wsl=False, env=env)
             assert m_new is not None
-            self.assertEqual((m_new.session_id, m_new.cwd), ("cid-same-new-noann", os.path.realpath(repo_a)))
+            self.assertEqual((m_new.session_id, m_new.cwd), ("cid-same-new-noann", _norm_real(repo_a)))
 
             m_tie = resolve_antigravity_ide_session_by_title("Same Repo Tiebreak", home=home, wsl=False, env=env)
             assert m_tie is not None
@@ -3178,9 +3207,9 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             ext_db = tmp / "ext.db"
             ext_db.write_bytes(b"")
             db_path.unlink()
-            os.symlink(ext_db, db_path)
-            cands_symlink = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=False, env=env)
-            self.assertEqual({c["session_id"] for c in cands_symlink}, {"cid-other-root"})
+            if _try_symlink(ext_db, db_path):
+                cands_symlink = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=False, env=env)
+                self.assertEqual({c["session_id"] for c in cands_symlink}, {"cid-other-root"})
 
     def test_batch1_wsl_uri_percent2b_distro_check_codex_archived_and_tight_dash(self) -> None:
         """P1-B6a/b (wsl%2B + distro check), Codex archived multi-cand filtering, and P2-bridge-misc (c) tight-dash strip."""
@@ -3232,26 +3261,27 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
 
             env_ubuntu = {"HOME": str(home), "WSL_DISTRO_NAME": "ubuntu"}
             env_unset = {"HOME": str(home), "WSL_DISTRO_NAME": ""}
-            m_enc = resolve_antigravity_ide_session_by_title("Encoded Ubuntu URI", home=home, wsl=True, env=env_ubuntu)
-            assert m_enc is not None
-            self.assertEqual(m_enc.cwd, os.path.realpath(repo_a))
+            if os.name != "nt":
+                m_enc = resolve_antigravity_ide_session_by_title("Encoded Ubuntu URI", home=home, wsl=True, env=env_ubuntu)
+                assert m_enc is not None
+                self.assertEqual(m_enc.cwd, os.path.realpath(repo_a))
 
-            m_other_d = resolve_antigravity_ide_session_by_title("Other Distro URI", home=home, wsl=True, env=env_ubuntu)
-            assert m_other_d is not None
-            self.assertEqual(m_other_d.cwd, "")
+                m_other_d = resolve_antigravity_ide_session_by_title("Other Distro URI", home=home, wsl=True, env=env_ubuntu)
+                assert m_other_d is not None
+                self.assertEqual(m_other_d.cwd, "")
 
-            m_empty_d = resolve_antigravity_ide_session_by_title("Empty Distro URI", home=home, wsl=True, env=env_ubuntu)
-            assert m_empty_d is not None
-            self.assertEqual(m_empty_d.cwd, "")
+                m_empty_d = resolve_antigravity_ide_session_by_title("Empty Distro URI", home=home, wsl=True, env=env_ubuntu)
+                assert m_empty_d is not None
+                self.assertEqual(m_empty_d.cwd, "")
 
-            # Unset WSL_DISTRO_NAME remains backward-compatible
-            m_compat = resolve_antigravity_ide_session_by_title("Encoded Ubuntu URI", home=home, wsl=True, env=env_unset)
-            assert m_compat is not None
-            self.assertEqual(m_compat.cwd, os.path.realpath(repo_a))
+                # Unset WSL_DISTRO_NAME remains backward-compatible
+                m_compat = resolve_antigravity_ide_session_by_title("Encoded Ubuntu URI", home=home, wsl=True, env=env_unset)
+                assert m_compat is not None
+                self.assertEqual(m_compat.cwd, os.path.realpath(repo_a))
 
-            # Prior scan also enforces distro match
-            priors_u = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=True, env=env_ubuntu)
-            self.assertEqual([c["session_id"] for c in priors_u], ["cid-enc-u"])
+                # Prior scan also enforces distro match
+                priors_u = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=True, env=env_ubuntu)
+                self.assertEqual([c["session_id"] for c in priors_u], ["cid-enc-u"])
 
             # --- Part B: Codex same-repo duplicate archived filtering & WSL distro URI & tight-dash suffix ---
             codex_dir = home / ".codex"
@@ -3359,10 +3389,11 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             self.assertIsNone(resolve_codex_desktop_session_by_title("Cloud Veto With Arch", home=home, wsl=False, env=env_unset))
 
             # Codex WSL %2B + distro match
-            m_cx_wsl = resolve_codex_desktop_session_by_title("Codex WSL Good Distro", home=home, wsl=True, env=env_ubuntu)
-            assert m_cx_wsl is not None
-            self.assertEqual((m_cx_wsl.session_id, m_cx_wsl.cwd), ("tid-wsl-ok", os.path.realpath(repo_a)))
-            self.assertIsNone(resolve_codex_desktop_session_by_title("Codex WSL Bad Distro", home=home, wsl=True, env=env_ubuntu))
+            if os.name != "nt":
+                m_cx_wsl = resolve_codex_desktop_session_by_title("Codex WSL Good Distro", home=home, wsl=True, env=env_ubuntu)
+                assert m_cx_wsl is not None
+                self.assertEqual((m_cx_wsl.session_id, m_cx_wsl.cwd), ("tid-wsl-ok", os.path.realpath(repo_a)))
+                self.assertIsNone(resolve_codex_desktop_session_by_title("Codex WSL Bad Distro", home=home, wsl=True, env=env_ubuntu))
 
             # Tight-dash Windows Codex title stripping ("Fix Parser-Codex", "Fix Parser—Codex", "Fix Parser–Codex", "Fix Parser-ChatGPT")
             for tight_title in ("Fix Parser-Codex", "Fix Parser\u2014Codex", "Fix Parser\u2013Codex", "Fix Parser-ChatGPT"):
@@ -3472,7 +3503,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             # No-transcript row in SAME repo_a converges and selects the valid-transcript candidate
             m_same_nt = resolve_antigravity_ide_session_by_title("New Session Same Repo OK", home=home, wsl=False, env=env_local)
             assert m_same_nt is not None
-            self.assertEqual((m_same_nt.session_id, m_same_nt.cwd), ("cid-same-has-tp", os.path.realpath(repo_a)))
+            self.assertEqual((m_same_nt.session_id, m_same_nt.cwd), ("cid-same-has-tp", _norm_real(repo_a)))
             # Multi-root workspace: [A, B] vs [A, C] fails closed even though primary ws is A for both
             self.assertIsNone(resolve_antigravity_ide_session_by_title("Multi Root Diff Set", home=home, wsl=False, env=env_local))
             # Multi-root workspace: [A, B] vs [B, A] has identical frozenset -> picks latest activity
@@ -3505,11 +3536,11 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             ext_db = tmp / "ext_r2.db"
             _write_db(ext_db, [])
             db2_path.unlink()
-            os.symlink(ext_db, db2_path)
-            self.assertEqual(_query_agy_ide_db_title_rows(ide2_root, wsl=False), ([], False))
-            self.assertIsNone(resolve_antigravity_ide_session_by_title("New Session Same Repo OK", home=home, wsl=False, env=env_local))
+            if _try_symlink(ext_db, db2_path):
+                self.assertEqual(_query_agy_ide_db_title_rows(ide2_root, wsl=False), ([], False))
+                self.assertIsNone(resolve_antigravity_ide_session_by_title("New Session Same Repo OK", home=home, wsl=False, env=env_local))
+                db2_path.unlink()
             # Lock timeout on second root DB -> fail closed
-            db2_path.unlink()
             _write_db(db2_path, [])
             orig_open_ro = __import__("agent_voice_input.workspace_agy", fromlist=["open_readonly_sqlite"]).open_readonly_sqlite
 
@@ -3533,75 +3564,76 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             db_path.unlink()
 
             # --- Item 3: Legacy brain/ _decode_agy_uri_or_path aligns wsl%2B + WSL_DISTRO_NAME & cache key ---
-            env_u = {"HOME": str(home), "WSL_DISTRO_NAME": "Ubuntu"}
-            env_d = {"HOME": str(home), "WSL_DISTRO_NAME": "Debian"}
-            uri_u = f"vscode-remote://wsl%2BUbuntu{repo_a}"
-            uri_d = f"vscode-remote://wsl%2BDebian{repo_a}"
-            self.assertEqual(_decode_agy_uri_or_path(uri_u, home, wsl=True, env=env_u), str(repo_a))
-            self.assertEqual(_decode_agy_uri_or_path(uri_d, home, keep_remote_sentinel=True, wsl=True, env=env_u), _AGY_REMOTE_URI_SENTINEL)
-            self.assertEqual(_decode_agy_uri_or_path(uri_d, home, keep_remote_sentinel=False, wsl=True, env=env_u), "")
-            self.assertEqual(_decode_agy_uri_or_path(uri_u, home, keep_remote_sentinel=True, wsl=False, env=env_local), _AGY_REMOTE_URI_SENTINEL)
+            if os.name != "nt":
+                env_u = {"HOME": str(home), "WSL_DISTRO_NAME": "Ubuntu"}
+                env_d = {"HOME": str(home), "WSL_DISTRO_NAME": "Debian"}
+                uri_u = f"vscode-remote://wsl%2BUbuntu{repo_a}"
+                uri_d = f"vscode-remote://wsl%2BDebian{repo_a}"
+                self.assertEqual(_decode_agy_uri_or_path(uri_u, home, wsl=True, env=env_u), str(repo_a))
+                self.assertEqual(_decode_agy_uri_or_path(uri_d, home, keep_remote_sentinel=True, wsl=True, env=env_u), _AGY_REMOTE_URI_SENTINEL)
+                self.assertEqual(_decode_agy_uri_or_path(uri_d, home, keep_remote_sentinel=False, wsl=True, env=env_u), "")
+                self.assertEqual(_decode_agy_uri_or_path(uri_u, home, keep_remote_sentinel=True, wsl=False, env=env_local), _AGY_REMOTE_URI_SENTINEL)
 
-            # End-to-end legacy brain/ resolution & prior discovery with wsl%2B distro isolation (and cache key isolation)
-            for p in list(ide_brain.iterdir()):
-                if p.is_dir():
-                    import shutil
-                    shutil.rmtree(p)
-            rich_wsl = [
-                {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"<USER_REQUEST>Work on {repo_a}</USER_REQUEST>\n<ADDITIONAL_METADATA>\nActive Document: {repo_a / 'a.py'}\n</ADDITIONAL_METADATA>"},
-                {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Done " + ("x" * 2000)},
-                {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Next " + ("y" * 1000)},
-                {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "All good " + ("z" * 1000)},
-            ]
-            _write_agy_brain_session(ide_brain, "cid-legacy-wsl-u", rich_wsl, mtime=base_t - 5, workspace_uris=[uri_u])
-            # Same file probed under Debian MUST NOT match (and must not poison cache for Ubuntu!)
-            self.assertIsNone(resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=base_t, wsl=True, env=env_d))
-            self.assertEqual(discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=True, env=env_d), [])
-            # Now under Ubuntu it MUST resolve and discover as prior!
-            m_leg_u = resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=base_t, wsl=True, env=env_u)
-            assert m_leg_u is not None
-            self.assertEqual(m_leg_u.session_id, "cid-legacy-wsl-u")
-            priors_leg_u = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=True, env=env_u)
-            self.assertEqual([c["session_id"] for c in priors_leg_u], ["cid-legacy-wsl-u"])
-            # Under non-WSL host, vscode-remote://wsl%2B... must NOT match local repo
-            self.assertIsNone(resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=base_t, wsl=False, env=env_local))
+                # End-to-end legacy brain/ resolution & prior discovery with wsl%2B distro isolation (and cache key isolation)
+                for p in list(ide_brain.iterdir()):
+                    if p.is_dir():
+                        shutil.rmtree(p)
+                rich_wsl = [
+                    {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"<USER_REQUEST>Work on {repo_a}</USER_REQUEST>\n<ADDITIONAL_METADATA>\nActive Document: {repo_a / 'a.py'}\n</ADDITIONAL_METADATA>"},
+                    {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Done " + ("x" * 2000)},
+                    {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Next " + ("y" * 1000)},
+                    {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "All good " + ("z" * 1000)},
+                ]
+                _write_agy_brain_session(ide_brain, "cid-legacy-wsl-u", rich_wsl, mtime=base_t - 5, workspace_uris=[uri_u])
+                # Same file probed under Debian MUST NOT match (and must not poison cache for Ubuntu!)
+                self.assertIsNone(resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=base_t, wsl=True, env=env_d))
+                self.assertEqual(discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=True, env=env_d), [])
+                # Now under Ubuntu it MUST resolve and discover as prior!
+                m_leg_u = resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=base_t, wsl=True, env=env_u)
+                assert m_leg_u is not None
+                self.assertEqual(m_leg_u.session_id, "cid-legacy-wsl-u")
+                priors_leg_u = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=True, env=env_u)
+                self.assertEqual([c["session_id"] for c in priors_leg_u], ["cid-legacy-wsl-u"])
+                # Under non-WSL host, vscode-remote://wsl%2B... must NOT match local repo
+                self.assertIsNone(resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=base_t, wsl=False, env=env_local))
 
             # --- Item 4: read_git_status_summary & read_repo_core_files honor caller env (no host GIT_DIR leak) ---
-            git_repo = home / "repos" / "isolated-git"
-            git_repo.mkdir(parents=True)
-            base_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-            base_git_env.update({"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"})
-            subprocess.run(["git", "init", "-q"], cwd=str(git_repo), env=base_git_env, check=True)
-            (git_repo / "core_engine.py").write_text("x = 1\n", encoding="utf-8")
-            subprocess.run(["git", "add", "core_engine.py"], cwd=str(git_repo), env=base_git_env, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(git_repo), env=base_git_env, check=True)
-            (git_repo / "dirty_module.py").write_text("y = 2\n", encoding="utf-8")
+            if shutil.which("git") is not None:
+                git_repo = home / "repos" / "isolated-git"
+                git_repo.mkdir(parents=True)
+                base_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+                base_git_env.update({"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"})
+                subprocess.run(["git", "init", "-q"], cwd=str(git_repo), env=base_git_env, check=True)
+                (git_repo / "core_engine.py").write_text("x = 1\n", encoding="utf-8")
+                subprocess.run(["git", "add", "core_engine.py"], cwd=str(git_repo), env=base_git_env, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(git_repo), env=base_git_env, check=True)
+                (git_repo / "dirty_module.py").write_text("y = 2\n", encoding="utf-8")
 
-            iso_git_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home)}
-            seen_envs: list[dict[str, str]] = []
-            orig_subproc_run = subprocess.run
+                iso_git_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home)}
+                seen_envs: list[dict[str, str]] = []
+                orig_subproc_run = subprocess.run
 
-            def _spy_git_run(*args: object, **kwargs: object):
-                if isinstance(kwargs.get("env"), dict):
-                    seen_envs.append(dict(kwargs["env"]))  # type: ignore[arg-type]
-                return orig_subproc_run(*args, **kwargs)  # type: ignore[arg-type]
+                def _spy_git_run(*args: object, **kwargs: object):
+                    if isinstance(kwargs.get("env"), dict):
+                        seen_envs.append(dict(kwargs["env"]))  # type: ignore[arg-type]
+                    return orig_subproc_run(*args, **kwargs)  # type: ignore[arg-type]
 
-            with mock.patch.dict(
-                os.environ,
-                {"GIT_DIR": str(tmp / "nonexistent-host-git-dir"), "GIT_WORK_TREE": str(tmp / "nonexistent-wt")},
-                clear=False,
-            ), mock.patch("agent_voice_input.workspace_ctx.subprocess.run", side_effect=_spy_git_run):
-                status_txt, status_hw = read_git_status_summary(str(git_repo), wsl=False, env=iso_git_env)
-                core_files = read_repo_core_files(str(git_repo), wsl=False, env=iso_git_env)
+                with mock.patch.dict(
+                    os.environ,
+                    {"GIT_DIR": str(tmp / "nonexistent-host-git-dir"), "GIT_WORK_TREE": str(tmp / "nonexistent-wt")},
+                    clear=False,
+                ), mock.patch("agent_voice_input.workspace_ctx.subprocess.run", side_effect=_spy_git_run):
+                    status_txt, status_hw = read_git_status_summary(str(git_repo), wsl=False, env=iso_git_env)
+                    core_files = read_repo_core_files(str(git_repo), wsl=False, env=iso_git_env)
 
-            self.assertIn("dirty_module.py", status_txt)
-            self.assertIn("dirty_module.py", status_hw)
-            self.assertIn("core_engine.py", core_files)
-            self.assertGreaterEqual(len(seen_envs), 2)
-            for captured in seen_envs:
-                self.assertEqual(captured.get("GIT_NO_LAZY_FETCH"), "1")
-                self.assertNotIn("GIT_DIR", captured)
-                self.assertNotIn("GIT_WORK_TREE", captured)
+                self.assertIn("dirty_module.py", status_txt)
+                self.assertIn("dirty_module.py", status_hw)
+                self.assertIn("core_engine.py", core_files)
+                self.assertGreaterEqual(len(seen_envs), 2)
+                for captured in seen_envs:
+                    self.assertEqual(captured.get("GIT_NO_LAZY_FETCH"), "1")
+                    self.assertNotIn("GIT_DIR", captured)
+                    self.assertNotIn("GIT_WORK_TREE", captured)
 
     def test_r3_agy_veto_out_unresolved_multiroot_and_legacy_sys_cwd_keep_remote(self) -> None:
         """R3 polish items 1-3: veto_out reasons, unresolved multi-root disambiguation, and legacy sys_cwds keep_remote."""
@@ -3668,16 +3700,18 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 )
                 conn.commit()
 
+            eff_wsl = os.name != "nt"
+
             # 1. [shared, deleted-A] vs [shared, deleted-B] -> ambiguous_workspace veto
             v_del: list[str] = []
             self.assertIsNone(
-                resolve_antigravity_ide_session_by_title("Shared Plus Deleted Diff", home=home, wsl=True, env=env_u, veto_out=v_del)
+                resolve_antigravity_ide_session_by_title("Shared Plus Deleted Diff", home=home, wsl=eff_wsl, env=env_u, veto_out=v_del)
             )
             self.assertEqual(v_del, ["ambiguous_workspace"])
 
             # 2. [shared, deleted-A] vs [shared, deleted-A/] -> same normalized unresolved set -> converges
             v_same: list[str] = []
-            m_same = resolve_antigravity_ide_session_by_title("Shared Plus Deleted Same", home=home, wsl=True, env=env_u, veto_out=v_same)
+            m_same = resolve_antigravity_ide_session_by_title("Shared Plus Deleted Same", home=home, wsl=eff_wsl, env=env_u, veto_out=v_same)
             assert m_same is not None
             self.assertEqual(m_same.session_id, "cid-same-del-2")
             self.assertEqual(v_same, [])
@@ -3685,27 +3719,27 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             # 3. [shared, wsl+Debian/...] vs [shared] -> ambiguous_workspace veto
             v_wsl: list[str] = []
             self.assertIsNone(
-                resolve_antigravity_ide_session_by_title("Shared Plus Foreign WSL", home=home, wsl=True, env=env_u, veto_out=v_wsl)
+                resolve_antigravity_ide_session_by_title("Shared Plus Foreign WSL", home=home, wsl=eff_wsl, env=env_u, veto_out=v_wsl)
             )
             self.assertEqual(v_wsl, ["ambiguous_workspace"])
 
             # 4. Single/multi matched DB rows without valid transcript -> no_transcript veto
             v_nt1: list[str] = []
             self.assertIsNone(
-                resolve_antigravity_ide_session_by_title("Brand New No Transcript", home=home, wsl=True, env=env_u, veto_out=v_nt1)
+                resolve_antigravity_ide_session_by_title("Brand New No Transcript", home=home, wsl=eff_wsl, env=env_u, veto_out=v_nt1)
             )
             self.assertEqual(v_nt1, ["no_transcript"])
 
             v_nt2: list[str] = []
             self.assertIsNone(
-                resolve_antigravity_ide_session_by_title("Multi No Transcript", home=home, wsl=True, env=env_u, veto_out=v_nt2)
+                resolve_antigravity_ide_session_by_title("Multi No Transcript", home=home, wsl=eff_wsl, env=env_u, veto_out=v_nt2)
             )
             self.assertEqual(v_nt2, ["no_transcript"])
 
             # 5. Clean title miss leaves veto_out empty (allows legacy fallback)
             v_miss: list[str] = []
             self.assertIsNone(
-                resolve_antigravity_ide_session_by_title("Unmatched Legacy Title", home=home, wsl=True, env=env_u, veto_out=v_miss)
+                resolve_antigravity_ide_session_by_title("Unmatched Legacy Title", home=home, wsl=eff_wsl, env=env_u, veto_out=v_miss)
             )
             self.assertEqual(v_miss, [])
 
@@ -3713,60 +3747,59 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             db_path.write_bytes(b"corrupted sqlite header")
             v_err: list[str] = []
             self.assertIsNone(
-                resolve_antigravity_ide_session_by_title("Unmatched Legacy Title", home=home, wsl=True, env=env_u, veto_out=v_err)
+                resolve_antigravity_ide_session_by_title("Unmatched Legacy Title", home=home, wsl=eff_wsl, env=env_u, veto_out=v_err)
             )
             self.assertEqual(v_err, ["db_error"])
             db_path.unlink()
 
             # 7. Item 3: Legacy brain/ top-level cwd with foreign WSL URI keeps remote sentinel and blocks L2 fallback
-            import shutil
+            if os.name != "nt":
+                shutil.rmtree(ide_brain)
+                _write_agy_brain_session(
+                    ide_brain,
+                    "cid-remote-top-cwd",
+                    [
+                        {"source": "SYSTEM", "type": "SYSTEM_INFO", "cwd": f"vscode-remote://wsl%2BDebian{shared}", "content": "init"},
+                        {
+                            "source": "USER_EXPLICIT",
+                            "type": "USER_INPUT",
+                            "content": f"<USER_REQUEST>Check local</USER_REQUEST>\n<ADDITIONAL_METADATA>\nActive Document: {shared / 'main.py'}\n</ADDITIONAL_METADATA>",
+                        },
+                    ],
+                    mtime=base_t - 5,
+                )
+                # Foreign distro top-level cwd MUST classify as "other" and NOT fall through to L2 local metadata!
+                self.assertIsNone(resolve_antigravity_ide_session(str(shared), home=home, now_ts=base_t, wsl=True, env=env_u))
+                # Under matching Debian distro, top-level cwd decodes locally and matches!
+                env_d = {"HOME": str(home), "WSL_DISTRO_NAME": "Debian"}
+                m_deb = resolve_antigravity_ide_session(str(shared), home=home, now_ts=base_t, wsl=True, env=env_d)
+                assert m_deb is not None
+                self.assertEqual(m_deb.session_id, "cid-remote-top-cwd")
 
-            shutil.rmtree(ide_brain)
-            _write_agy_brain_session(
-                ide_brain,
-                "cid-remote-top-cwd",
-                [
-                    {"source": "SYSTEM", "type": "SYSTEM_INFO", "cwd": f"vscode-remote://wsl%2BDebian{shared}", "content": "init"},
-                    {
-                        "source": "USER_EXPLICIT",
-                        "type": "USER_INPUT",
-                        "content": f"<USER_REQUEST>Check local</USER_REQUEST>\n<ADDITIONAL_METADATA>\nActive Document: {shared / 'main.py'}\n</ADDITIONAL_METADATA>",
-                    },
-                ],
-                mtime=base_t - 5,
-            )
-            # Foreign distro top-level cwd MUST classify as "other" and NOT fall through to L2 local metadata!
-            self.assertIsNone(resolve_antigravity_ide_session(str(shared), home=home, now_ts=base_t, wsl=True, env=env_u))
-            # Under matching Debian distro, top-level cwd decodes locally and matches!
-            env_d = {"HOME": str(home), "WSL_DISTRO_NAME": "Debian"}
-            m_deb = resolve_antigravity_ide_session(str(shared), home=home, now_ts=base_t, wsl=True, env=env_d)
-            assert m_deb is not None
-            self.assertEqual(m_deb.session_id, "cid-remote-top-cwd")
-
-            # 8. SYSTEM Active Workspaces structured URI (no top-level cwd/workspaceUris) records remote sentinel
-            #    and blocks L2 ADDITIONAL_METADATA fallback to local same-named path on Ubuntu.
-            shutil.rmtree(ide_brain)
-            _write_agy_brain_session(
-                ide_brain,
-                "cid-remote-sys-active-ws",
-                [
-                    {
-                        "source": "SYSTEM",
-                        "type": "SYSTEM_PROMPT",
-                        "content": f"<user_information>\nActive Workspaces:\n- vscode-remote://wsl%2BDebian{shared}\n</user_information>",
-                    },
-                    {
-                        "source": "USER_EXPLICIT",
-                        "type": "USER_INPUT",
-                        "content": f"<USER_REQUEST>Check local</USER_REQUEST>\n<ADDITIONAL_METADATA>\nActive Document: {shared / 'main.py'}\n</ADDITIONAL_METADATA>",
-                    },
-                ],
-                mtime=base_t - 5,
-            )
-            self.assertIsNone(resolve_antigravity_ide_session(str(shared), home=home, now_ts=base_t, wsl=True, env=env_u))
-            m_sys_deb = resolve_antigravity_ide_session(str(shared), home=home, now_ts=base_t, wsl=True, env=env_d)
-            assert m_sys_deb is not None
-            self.assertEqual(m_sys_deb.session_id, "cid-remote-sys-active-ws")
+                # 8. SYSTEM Active Workspaces structured URI (no top-level cwd/workspaceUris) records remote sentinel
+                #    and blocks L2 ADDITIONAL_METADATA fallback to local same-named path on Ubuntu.
+                shutil.rmtree(ide_brain)
+                _write_agy_brain_session(
+                    ide_brain,
+                    "cid-remote-sys-active-ws",
+                    [
+                        {
+                            "source": "SYSTEM",
+                            "type": "SYSTEM_PROMPT",
+                            "content": f"<user_information>\nActive Workspaces:\n- vscode-remote://wsl%2BDebian{shared}\n</user_information>",
+                        },
+                        {
+                            "source": "USER_EXPLICIT",
+                            "type": "USER_INPUT",
+                            "content": f"<USER_REQUEST>Check local</USER_REQUEST>\n<ADDITIONAL_METADATA>\nActive Document: {shared / 'main.py'}\n</ADDITIONAL_METADATA>",
+                        },
+                    ],
+                    mtime=base_t - 5,
+                )
+                self.assertIsNone(resolve_antigravity_ide_session(str(shared), home=home, now_ts=base_t, wsl=True, env=env_u))
+                m_sys_deb = resolve_antigravity_ide_session(str(shared), home=home, now_ts=base_t, wsl=True, env=env_d)
+                assert m_sys_deb is not None
+                self.assertEqual(m_sys_deb.session_id, "cid-remote-sys-active-ws")
 
             # Absolute paths with spaces continue matching via _AGY_IDE_WS_CWD_RE alongside file:// URIs
             spaced_ws = home / "repos" / "my spaced app"
@@ -3785,7 +3818,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 ],
                 mtime=base_t - 5,
             )
-            m_spaced = resolve_antigravity_ide_session(str(spaced_ws), home=home, now_ts=base_t, wsl=True, env=env_u)
+            m_spaced = resolve_antigravity_ide_session(str(spaced_ws), home=home, now_ts=base_t, wsl=eff_wsl, env=env_u)
             assert m_spaced is not None
             self.assertEqual(m_spaced.session_id, "cid-spaced-sys-ws")
 
@@ -3894,14 +3927,14 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             for d in (repo_a, repo_b, real_target):
                 d.mkdir(parents=True)
             link_gamma = home / "repos" / "gamma-link"
-            os.symlink(real_target, link_gamma)
+            has_link_gamma = _try_symlink(real_target, link_gamma)
 
             env = {"HOME": str(home)}
             official_acct = (
-                home / "Library" / "Application Support" / "Claude" / "claude-code-sessions" / "org1" / "acct1"
+                _claude_app_support_dir(home) / "Claude" / "claude-code-sessions" / "org1" / "acct1"
             )
             third_party_acct = (
-                home / "Library" / "Application Support" / "Claude-3p" / "claude-code-sessions" / "org2" / "acct2"
+                _claude_app_support_dir(home) / "Claude-3p" / "claude-code-sessions" / "org2" / "acct2"
             )
             official_acct.mkdir(parents=True)
             third_party_acct.mkdir(parents=True)
@@ -3913,7 +3946,7 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             (official_acct / "local_oversized.json").write_bytes(b" " * (1048576 + 16))
             sym_target = tmp / "outside.json"
             sym_target.write_text(json.dumps({"title": "Symlink Meta"}), encoding="utf-8")
-            os.symlink(sym_target, official_acct / "local_symlink.json")
+            _try_symlink(sym_target, official_acct / "local_symlink.json")
 
             def _mk_code_session(
                 acct_dir: Path,
@@ -3973,15 +4006,16 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             _mk_code_session(third_party_acct, "3p1", sid_3p, "ThirdParty Stream Optimization", str(repo_b))
             _mk_code_session(third_party_acct, "cn1", sid_cn, "排查守护进程并发竞态问题", str(repo_a))
             # Symlinked cwd where transcript lives under folderPlace.realPath encoded dir
-            _mk_code_session(
-                third_party_acct,
-                "gamma1",
-                sid_gamma,
-                "Gamma Symlink Repo Task",
-                str(link_gamma),
-                fp_real=str(real_target),
-                jsonl_cwd_encode=str(real_target),
-            )
+            if has_link_gamma:
+                _mk_code_session(
+                    third_party_acct,
+                    "gamma1",
+                    sid_gamma,
+                    "Gamma Symlink Repo Task",
+                    str(link_gamma),
+                    fp_real=str(real_target),
+                    jsonl_cwd_encode=str(real_target),
+                )
 
             m_off = resolve_claude_desktop_session_by_title("Official Pipeline Refactor - Claude Code", home=home, wsl=False, env=env)
             assert m_off is not None
@@ -4002,10 +4036,11 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             assert m_cn is not None
             self.assertEqual(m_cn.session_id, sid_cn)
             # Symlinked folderPlace.realPath lookup
-            m_gamma = resolve_claude_desktop_session_by_title("Gamma Symlink Repo Task - Claude Code", home=home, wsl=False, env=env)
-            assert m_gamma is not None
-            self.assertEqual(m_gamma.session_id, sid_gamma)
-            self.assertEqual(Path(m_gamma.cwd).resolve(), real_target.resolve())
+            if has_link_gamma:
+                m_gamma = resolve_claude_desktop_session_by_title("Gamma Symlink Repo Task - Claude Code", home=home, wsl=False, env=env)
+                assert m_gamma is not None
+                self.assertEqual(m_gamma.session_id, sid_gamma)
+                self.assertEqual(Path(m_gamma.cwd).resolve(), real_target.resolve())
 
             # 2) Archived session ignored
             _mk_code_session(official_acct, "arch1", "eeee5555-5555-4555-8555-555555555555", "Archived Code Task", str(repo_a), is_archived=True)
@@ -4189,11 +4224,14 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             ext_tp = tmp / "external_tp.jsonl"
             self._write_claude_turn_jsonl(ext_tp, sid_sym_tp, [("user", "hi")], cwd=str(repo_a))
             sym_tp_path = home / ".claude" / "projects" / enc_a / f"{sid_sym_tp}.jsonl"
-            os.symlink(ext_tp, sym_tp_path)
+            _try_symlink(ext_tp, sym_tp_path)
             self.assertIsNone(resolve_claude_desktop_session_by_title("Symlink Transcript - Claude Code", home=home, wsl=False, env=env))
             # WSL /mnt/ rejected
             _mk_code_session(official_acct, "wsl_mnt", "55550000-0000-4000-8000-000000000005", "Wsl Slow Mount", "/mnt/c/Users/dev/repo", create_jsonl=False)
             self.assertIsNone(resolve_claude_desktop_session_by_title("Wsl Slow Mount - Claude Code", home=home, wsl=True, env=env))
+            if os.name == "nt":
+                # On Windows, wsl=True short-circuits before scanning AppData/Roaming; warm local_wsl_mnt.json once before counting cache hits.
+                self.assertIsNotNone(resolve_claude_desktop_session_by_title("Official Pipeline Refactor - Claude Code", home=home, wsl=False, env=env))
 
             # 8) Incremental stat-keyed metadata cache avoids re-reading unchanged files & refreshes on mtime/size change
             read_calls = 0
@@ -4481,10 +4519,10 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             env = {"HOME": str(home)}
 
             cowork_acct = (
-                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+                _claude_app_support_dir(home) / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
             )
             cowork_3p_acct = (
-                home / "Library" / "Application Support" / "Claude-3p" / "local-agent-mode-sessions" / "org2" / "acct2"
+                _claude_app_support_dir(home) / "Claude-3p" / "local-agent-mode-sessions" / "org2" / "acct2"
             )
             cowork_acct.mkdir(parents=True)
             cowork_3p_acct.mkdir(parents=True)
@@ -5012,7 +5050,10 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             repo.mkdir(parents=True)
             git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             git_env.update({"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e.com", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e.com"})
-            subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+            if shutil.which("git") is not None:
+                subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+            else:
+                (repo / ".git").mkdir(exist_ok=True)
             (repo / "router_core.py").write_text("x = 1\n", encoding="utf-8")
 
             env = {"HOME": str(home)}
@@ -5020,7 +5061,7 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             sid_code_2 = "5678bbbb-2222-4222-8222-222222222222"
             sid_cowork = "9012cccc-3333-4333-8333-333333333333"
 
-            code_acct = home / "Library" / "Application Support" / "Claude-3p" / "claude-code-sessions" / "org1" / "acct1"
+            code_acct = _claude_app_support_dir(home) / "Claude-3p" / "claude-code-sessions" / "org1" / "acct1"
             code_acct.mkdir(parents=True)
             enc_repo = encode_claude_project_dir(str(repo), wsl=False)[0]
             for sid, title in (
@@ -5047,7 +5088,7 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
                     cwd=str(repo),
                 )
 
-            cowork_acct = home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+            cowork_acct = _claude_app_support_dir(home) / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
             cowork_acct.mkdir(parents=True)
             (cowork_acct / "local_c9012345-0000-4000-8000-000000000000.json").write_text(
                 json.dumps(

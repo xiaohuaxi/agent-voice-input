@@ -19,6 +19,7 @@ if not (_REPO_SRC / "agent_voice_input" / "config.py").is_file():
 if not sys.path or sys.path[0] != str(_REPO_SRC):
     sys.path.insert(0, str(_REPO_SRC))
 
+from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input._remote_probe import (  # noqa: E402
     _clean_agy_record, _clean_claude_record, _extract_codex_item_completed,
     _extract_codex_response_item, _is_claude_sidechain_or_subagent,
@@ -1719,11 +1720,11 @@ def _prepare_exclusive_output_dir(explicit: Path | None, forbidden_roots: Sequen
     if explicit is None:
         tmp_base = Path(os.path.realpath(tempfile.gettempdir()))
         _assert_outside_forbidden(tmp_base / "avi-hotwords-corpus-probe", forbidden_roots)
-        d = Path(tempfile.mkdtemp(prefix=f"avi-hotwords-corpus-{os.getuid()}-"))
+        d = Path(tempfile.mkdtemp(prefix="avi-hotwords-corpus-"))
         try:
             _assert_outside_forbidden(Path(os.path.realpath(str(d))), forbidden_roots)
-            os.chmod(d, 0o700)
-        except Exception:
+            _os_compat.chmod_private(d, 0o700, is_dir=True)
+        except BaseException:
             try:
                 d.rmdir()
             except OSError:
@@ -1740,36 +1741,77 @@ def _prepare_exclusive_output_dir(explicit: Path | None, forbidden_roots: Sequen
         if any(target.iterdir()):
             raise ValueError(f"refusing to write into existing non-empty directory: {target}")
         sub = Path(tempfile.mkdtemp(prefix="run-", dir=str(target)))
-        os.chmod(sub, 0o700)
+        try:
+            _os_compat.chmod_private(sub, 0o700, is_dir=True)
+        except BaseException:
+            try:
+                sub.rmdir()
+            except OSError:
+                pass
+            raise
         return sub
     target.parent.mkdir(parents=True, exist_ok=True)
     os.mkdir(target, 0o700)
-    os.chmod(target, 0o700)
+    try:
+        _os_compat.chmod_private(target, 0o700, is_dir=True)
+    except BaseException:
+        try:
+            target.rmdir()
+        except OSError:
+            pass
+        raise
     return target
 
 
 def _write_private_exclusive(path: Path, text: str) -> None:
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    closed = False
+    data = text.encode("utf-8")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(str(path), flags, 0o600)
+    ok = False
     try:
-        os.fchmod(fd, 0o600)
-        fobj = os.fdopen(fd, "w", encoding="utf-8")
-        closed = True
-        with fobj as f:
-            f.write(text)
-    except Exception:
-        if not closed:
-            try: os.close(fd)
-            except OSError: pass
-        path.unlink(missing_ok=True)
-        raise
+        # Tighten private permissions on the empty file BEFORE writing any corpus bytes.
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            _os_compat.chmod_private(path, 0o600, is_dir=False)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        fd_to_close = fd
+        fd = -1
+        os.close(fd_to_close)
+        ok = True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not ok:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
 
 def _prepare_out_file(out_file: Path, forbidden_roots: Sequence[Path]) -> Path:
     target = out_file.expanduser()
     if target.is_symlink() or target.exists():
         raise ValueError(f"refusing symlink or existing output file: {target}")
     parent = target.parent
-    if parent.is_symlink():
+    try:
+        parent_lst = os.lstat(parent)
+    except OSError:
+        parent_lst = None
+    if parent.is_symlink() or (parent_lst is not None and _os_compat.is_reparse_link(parent_lst)):
         raise ValueError(f"refusing symlink parent directory for --out-file: {parent}")
     parent_real = Path(os.path.realpath(str(parent)))
     _assert_outside_forbidden(parent_real, forbidden_roots)
@@ -1778,7 +1820,7 @@ def _prepare_out_file(out_file: Path, forbidden_roots: Sequence[Path]) -> Path:
         st = os.stat(parent_real)
         if not stat.S_ISDIR(st.st_mode):
             raise ValueError(f"output parent exists and is not a directory: {parent}")
-        if st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+        if not _os_compat.is_private_path(parent_real):
             raise ValueError(
                 f"refusing shared or non-exclusive parent directory for --out-file (expected owner-only 0700): {parent}"
             )
@@ -1794,7 +1836,14 @@ def _prepare_out_file(out_file: Path, forbidden_roots: Sequence[Path]) -> Path:
             cur = cur.parent
         for d in reversed(missing):
             os.mkdir(d, 0o700)
-            os.chmod(d, 0o700)
+            try:
+                _os_compat.chmod_private(d, 0o700, is_dir=True)
+            except BaseException:
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+                raise
     return target
 
 

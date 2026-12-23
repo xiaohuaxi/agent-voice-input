@@ -7,6 +7,7 @@ directories are never read or modified.
 """
 from __future__ import annotations
 
+import ctypes
 import datetime
 import errno
 import io
@@ -15,10 +16,12 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -29,8 +32,15 @@ for _p in (str(_REPO_SRC), str(_SKILL_SCRIPTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input import hotwords as hw  # noqa: E402
 from agent_voice_input import hotwords_edit as hwe  # noqa: E402
+from tests._win_test_helpers import (  # noqa: E402
+    assert_private_dir_mode,
+    assert_private_file_mode,
+    harden_private_path,
+    inspect_windows_ntfs_acl,
+)
 import extract_corpus as ec  # noqa: E402
 import review_cycle as rc  # noqa: E402
 import review_state as rs  # noqa: E402
@@ -48,7 +58,13 @@ def _make_isolated_env(root: Path, *, symlink_hotwords: bool = False) -> tuple[d
     if symlink_hotwords:
         real_hw = root / "harness_hotwords"
         real_hw.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.symlink(real_hw, app_home / "hotwords")
+        try:
+            os.symlink(real_hw, app_home / "hotwords")
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                (app_home / "hotwords").mkdir(parents=True, mode=0o700, exist_ok=True)
+            else:
+                raise
         hw_dir = app_home / "hotwords"
     else:
         hw_dir = app_home / "hotwords"
@@ -58,6 +74,7 @@ def _make_isolated_env(root: Path, *, symlink_hotwords: bool = False) -> tuple[d
 
     env = {
         "HOME": str(home),
+        **({"USERPROFILE": str(home)} if os.name == "nt" else {}),
         "AGENT_VOICE_INPUT_HOME": str(app_home),
         "CLAUDE_CONFIG_DIR": str(claude_home),
         "CODEX_HOME": str(codex_home),
@@ -262,7 +279,7 @@ class TestExtractCorpusIncremental(unittest.TestCase):
                 self.assertEqual(rc_code, 0)
 
             payload = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(stat.S_IMODE(os.lstat(out_json).st_mode), 0o600)
+            assert_private_file_mode(self, out_json, 0o600, allow_inherited_from_private_parent=True)
             for sname in ("transcripts", "claude", "codex", "agy"):
                 self.assertEqual(payload["sources"][sname]["status"], "ok")
 
@@ -591,11 +608,19 @@ class TestReviewStateFailClosedAndBounds(unittest.TestCase):
             real_target = root / "real.json"
             real_target.write_text(json.dumps(rs.empty_review_state()), encoding="utf-8")
             sym_p = root / "sym-review.json"
-            os.symlink(real_target, sym_p)
-            with self.assertRaises(rs.ReviewStateError):
-                rs.load_review_state(sym_p, reset_corrupt=True)
-            with self.assertRaises(rs.ReviewStateError):
-                rs.atomic_write_review_state(sym_p, rs.empty_review_state())
+            can_symlink = True
+            try:
+                os.symlink(real_target, sym_p)
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    can_symlink = False
+                else:
+                    raise
+            if can_symlink:
+                with self.assertRaises(rs.ReviewStateError):
+                    rs.load_review_state(sym_p, reset_corrupt=True)
+                with self.assertRaises(rs.ReviewStateError):
+                    rs.atomic_write_review_state(sym_p, rs.empty_review_state())
 
             # 6. Watchlist key immune to '|' collision + 400 cap protects active defers + seen_events 45d TTL & 20K cap
             k1 = rs.make_watchlist_key("alias", "a|b", "c")
@@ -696,8 +721,10 @@ with open({str(events_log)!r}, "a") as f:
             t_c2 = next(r["t"] for r in ev_rows if r["who"] == "child2_done")
             self.assertGreaterEqual(t_c2, t_rel)
 
-            # Zero .lock files anywhere in app_home or real hotwords target
-            self.assertEqual(list(root.rglob("*.lock")), [])
+            # Zero .lock files anywhere in app_home or real hotwords target on POSIX
+            # (Windows acquire_dir_lock uses a sidecar .dir.lock file).
+            if os.name != "nt":
+                self.assertEqual(list(root.rglob("*.lock")), [])
 
             # Same-inode lock path (app_home == hotwords dir) must not self-deadlock
             same_dir = root / "same_inode"
@@ -968,15 +995,23 @@ class TestEdgeCasesAndStrictGates(unittest.TestCase):
             # Symlink suppress.txt -> fail-closed across prepare / show-pending / commit-dreaming
             ext = root / "ext_sup.txt"
             ext.write_text("Noise\n", encoding="utf-8")
-            os.symlink(ext, paths["suppress"])
-            with mock.patch.dict(os.environ, env, clear=True):
-                with self.assertRaises(rs.ReviewStateError):
-                    rc.run_prepare(host_label="mac", work_dir=root / "w1")
-                with self.assertRaises(rs.ReviewStateError):
-                    rc.run_show_pending()
+            can_symlink = True
+            try:
+                os.symlink(ext, paths["suppress"])
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    can_symlink = False
+                else:
+                    raise
+            if can_symlink:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    with self.assertRaises(rs.ReviewStateError):
+                        rc.run_prepare(host_label="mac", work_dir=root / "w1")
+                    with self.assertRaises(rs.ReviewStateError):
+                        rc.run_show_pending()
 
-            # Replace with valid suppress.txt, break AGY DB (status="error") so agy cursor never advances
-            paths["suppress"].unlink()
+                # Replace with valid suppress.txt, break AGY DB (status="error") so agy cursor never advances
+                paths["suppress"].unlink()
             paths["suppress"].write_text("BlockedTerm\n", encoding="utf-8")
             (paths["agy"] / "brain").mkdir(parents=True, exist_ok=True)  # missing sqlite db -> status="error"
             _write_transcripts_fixture(paths["transcripts"], "2026-11", [
@@ -2750,7 +2785,7 @@ class TestLocalNotePreference(unittest.TestCase):
             self.assertNotIn("x" * 24, res["local_note"])
             self.assertIn("[REDACTED]", res["local_note"])
             self.assertTrue(paths["review"].is_file())
-            self.assertEqual(stat.S_IMODE(paths["review"].stat().st_mode), 0o600)
+            assert_private_file_mode(self, paths["review"], 0o600, allow_inherited_from_private_parent=True)
             saved_note = res["local_note"]
 
             # show-pending passes local_note through in both JSON and human output
@@ -2946,6 +2981,434 @@ class TestLocalNotePreference(unittest.TestCase):
             self.assertFalse(apply_v2["applied_personal"])
             after_v2 = json.loads(paths["review"].read_text(encoding="utf-8"))
             self.assertEqual(after_v2.get("local_note"), retry_note)
+
+    def test_extract_corpus_default_dir_existing_parent_and_private_write_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, _paths = _make_isolated_env(root)
+            iso_tmp = root / "iso_tmp"
+            iso_tmp.mkdir(mode=0o700)
+            harden_private_path(iso_tmp, is_dir=True)
+            env_with_tmp = {**env, "TMPDIR": str(iso_tmp), "TEMP": str(iso_tmp), "TMP": str(iso_tmp)}
+
+            # 1. Default output directory (explicit=None, no --out-file / --output-dir): works without os.getuid()
+            with (
+                mock.patch.dict(os.environ, env_with_tmp, clear=True),
+                mock.patch.object(ec.tempfile, "tempdir", None),
+            ):
+                buf_def = io.StringIO()
+                with mock.patch("sys.stdout", buf_def):
+                    rc_def = ec.main([
+                        "--collect-local",
+                        "--host-label", "win-default",
+                        "--since", "2026-11-28T00:00:00Z",
+                        "--until", "2026-11-29T23:59:59Z",
+                    ])
+                self.assertEqual(rc_def, 0)
+            created_dirs = [p for p in iso_tmp.iterdir() if p.is_dir() and p.name.startswith("avi-hotwords-corpus-")]
+            self.assertEqual(len(created_dirs), 1)
+            default_dir = created_dirs[0]
+            default_json = default_dir / "local_corpus.json"
+            self.assertTrue(default_json.is_file())
+            assert_private_dir_mode(self, default_dir, 0o700)
+            assert_private_file_mode(self, default_json, 0o600)
+
+            # 2. --out-file inside an ALREADY-EXISTING private parent directory: works without os.getuid()
+            existing_parent = root / "existing_private_parent"
+            existing_parent.mkdir(mode=0o700)
+            harden_private_path(existing_parent, is_dir=True)
+            existing_out = existing_parent / "local_existing.json"
+            with mock.patch.dict(os.environ, env_with_tmp, clear=True):
+                buf_ex = io.StringIO()
+                with mock.patch("sys.stdout", buf_ex):
+                    rc_ex = ec.main([
+                        "--collect-local",
+                        "--host-label", "win-existing",
+                        "--since", "2026-11-28T00:00:00Z",
+                        "--until", "2026-11-29T23:59:59Z",
+                        "--out-file", str(existing_out),
+                    ])
+                self.assertEqual(rc_ex, 0)
+            self.assertTrue(existing_out.is_file())
+            assert_private_file_mode(self, existing_out, 0o600)
+
+            # 3. _write_private_exclusive hardens ACL BEFORE writing bytes and unlinks on chmod_private failure
+            events: list[tuple[str, int]] = []
+            orig_write = os.write
+
+            def _spy_chmod(p: Path, mode: int = 0o600, *, is_dir: bool | None = None) -> None:
+                del mode, is_dir
+                events.append(("chmod_private", Path(p).stat().st_size))
+
+            def _spy_write(fd: int, buf: object) -> int:
+                events.append(("write", len(bytes(buf))))  # type: ignore[arg-type]
+                return orig_write(fd, buf)  # type: ignore[arg-type]
+
+            excl_ok = existing_parent / "excl_ok.json"
+            with (
+                mock.patch.object(ec, "hasattr", create=True, side_effect=lambda obj, name: False if (obj is ec.os and name == "fchmod") else hasattr(obj, name)),
+                mock.patch.object(ec._os_compat, "chmod_private", side_effect=_spy_chmod),
+                mock.patch.object(ec.os, "write", side_effect=_spy_write),
+            ):
+                ec._write_private_exclusive(excl_ok, '{"ok": true}\n')
+            self.assertGreaterEqual(len(events), 2)
+            self.assertEqual(events[0], ("chmod_private", 0))
+            self.assertEqual(events[1][0], "write")
+
+            excl_fail = existing_parent / "excl_fail.json"
+            with (
+                mock.patch.object(ec, "hasattr", create=True, side_effect=lambda obj, name: False if (obj is ec.os and name == "fchmod") else hasattr(obj, name)),
+                mock.patch.object(ec._os_compat, "chmod_private", side_effect=PermissionError("acl fail")),
+            ):
+                with self.assertRaises(PermissionError):
+                    ec._write_private_exclusive(excl_fail, '{"secret": true}\n')
+            self.assertFalse(excl_fail.exists())
+
+            # 4. review_state.atomic_write_review_state (Windows path): chmod_private runs on empty tmp BEFORE write & replace
+            state_dir = root / "state_win"
+            state_file = state_dir / "hotwords-review.json"
+            st1 = rs.empty_review_state()
+            st1["local_note"] = "original-v1"
+            rs.atomic_write_review_state(state_file, st1)
+            assert_private_dir_mode(self, state_dir, 0o700)
+            assert_private_file_mode(self, state_file, 0o600)
+
+            st2 = rs.empty_review_state()
+            st2["local_note"] = "should-not-replace"
+            rs_events: list[tuple[str, int]] = []
+
+            def _rs_spy_chmod(p: Path, mode: int = 0o600, *, is_dir: bool | None = None) -> None:
+                del mode, is_dir
+                rs_events.append(("chmod_private", Path(p).stat().st_size))
+                raise PermissionError("win acl failed")
+
+            with (
+                mock.patch.object(rs._os_compat, "is_windows", return_value=True),
+                mock.patch.object(rs._os_compat, "chmod_private", side_effect=_rs_spy_chmod),
+            ):
+                with self.assertRaises(PermissionError):
+                    rs.atomic_write_review_state(state_file, st2)
+            self.assertEqual(rs_events, [("chmod_private", 0)])
+            self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["local_note"], "original-v1")
+            self.assertEqual([p.name for p in state_dir.iterdir()], ["hotwords-review.json"])
+
+    def test_prepare_out_file_rejects_shared_existing_parent_without_mutating_acl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shared_parent = root / "shared_parent"
+            shared_parent.mkdir(mode=0o700)
+            out_target = shared_parent / "local_corpus.json"
+
+            if os.name == "nt":
+                harden_private_path(shared_parent, is_dir=True)
+                self.assertTrue(_os_compat.is_private_path(shared_parent))
+                sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+                icacls_exe = Path(sysroot) / "System32" / "icacls.exe"
+                icacls_cmd = str(icacls_exe) if icacls_exe.is_file() else "icacls"
+                subprocess.run(
+                    [icacls_cmd, str(shared_parent), "/grant", "*S-1-5-11:(OI)(CI)R"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                    check=True,
+                )
+                before_acl = inspect_windows_ntfs_acl(shared_parent)
+                self.assertIn("S-1-5-11", {r["sid"] for r in before_acl["rules"]})
+                self.assertFalse(_os_compat.is_private_path(shared_parent))
+                with self.assertRaisesRegex(ValueError, "refusing shared or non-exclusive parent directory"):
+                    ec._prepare_out_file(out_target, ())
+                self.assertFalse(out_target.exists())
+                after_acl = inspect_windows_ntfs_acl(shared_parent)
+                self.assertEqual(after_acl["sddl"], before_acl["sddl"])
+                self.assertEqual(after_acl["rules"], before_acl["rules"])
+            else:
+                os.chmod(shared_parent, 0o755)
+                self.assertFalse(_os_compat.is_private_path(shared_parent))
+                with self.assertRaisesRegex(ValueError, "refusing shared or non-exclusive parent directory"):
+                    ec._prepare_out_file(out_target, ())
+                self.assertFalse(out_target.exists())
+                self.assertEqual(stat.S_IMODE(shared_parent.stat().st_mode), 0o755)
+                os.chmod(shared_parent, 0o700)
+                self.assertTrue(_os_compat.is_private_path(shared_parent))
+                self.assertFalse(_os_compat.is_private_path(shared_parent, expected_uid=os.getuid() + 1))
+                link_dir = root / "parent_link"
+                os.symlink(shared_parent, link_dir)
+                self.assertFalse(_os_compat.is_private_path(link_dir))
+                self.assertFalse(_os_compat.is_private_path(root / "does_not_exist"))
+
+    def test_is_private_path_mocked_win32_dacl_matrix(self) -> None:
+        class _FakeAclSizeInfo(ctypes.Structure):
+            _fields_ = [
+                ("AceCount", ctypes.c_uint32),
+                ("AclBytesInUse", ctypes.c_uint32),
+                ("AclBytesFree", ctypes.c_uint32),
+            ]
+
+        def _make_dacl_api(
+            *,
+            user_sid: str = "S-1-5-21-1000-2000-3000-1001",
+            owner_sid: str = "S-1-5-21-1000-2000-3000-1001",
+            aces: list[tuple[int, int, str | None]] | None = None,
+            get_named_rc: int = 0,
+            sd_val: int = 0x5000,
+            dacl_val: int = 0x6000,
+            open_token_ok: int = 1,
+            get_acl_info_ok: int = 1,
+            get_ace_fail_idx: int | None = None,
+            short_hdr_idx: int | None = None,
+            fail_sid_ptrs: set[int] | None = None,
+        ) -> tuple[_os_compat._Win32SecurityApi, dict[str, list[object]]]:
+            if aces is None:
+                aces = [
+                    (0, 20, "S-1-5-18"),
+                    (0, 20, "S-1-5-32-544"),
+                    (0, 20, user_sid),
+                    (1, 20, "S-1-5-11"),
+                ]
+            state: dict[str, list[object]] = {"set_calls": [], "freed": []}
+            sid_map: dict[int, str] = {0x1001: user_sid, 0x2001: owner_sid}
+            hdr_map: dict[int, bytes] = {}
+            ace_ptrs: list[int] = []
+            for idx, (ace_type, ace_size, ace_sid) in enumerate(aces):
+                base_ptr = 0x7000 + idx * 0x100
+                ace_ptrs.append(base_ptr)
+                hdr_map[base_ptr] = (
+                    b"\x00\x00"
+                    if short_hdr_idx == idx
+                    else struct.pack("<BBH", ace_type, 0, ace_size)
+                )
+                if ace_sid is not None:
+                    sid_map[base_ptr + 8] = ace_sid
+            str_ptrs: dict[int, str] = {}
+            next_str = [0x9000]
+            last_err = [0]
+            bad_ptrs = fail_sid_ptrs or set()
+
+            def _open_token(_proc: Any, _acc: int, out_h: Any) -> int:
+                if not open_token_ok:
+                    last_err[0] = 5
+                    return 0
+                out_h._obj.value = 0x3001
+                return 1
+
+            def _get_tok_info(_h: Any, info_cls: int, buf: Any, size: int, ret_len: Any) -> int:
+                ptr_sz = ctypes.sizeof(ctypes.c_void_p)
+                if buf is None:
+                    ret_len._obj.value = ptr_sz
+                    last_err[0] = 122
+                    return 0
+                ctypes.c_void_p.from_buffer(buf).value = 0x1001 if info_cls in (1, 4) else 0
+                ret_len._obj.value = ptr_sz
+                return 1
+
+            def _conv_sid(sid_ptr: Any, out_str: Any) -> int:
+                raw = int(sid_ptr.value if hasattr(sid_ptr, "value") else sid_ptr)
+                if raw in bad_ptrs or raw not in sid_map:
+                    last_err[0] = 87
+                    return 0
+                sp = next_str[0]
+                next_str[0] += 8
+                str_ptrs[sp] = sid_map[raw]
+                out_str._obj.value = sp
+                return 1
+
+            def _get_named(_p: str, _ot: int, _si: int, out_o: Any, _g: Any, out_d: Any, _s: Any, out_sd: Any) -> int:
+                if out_o is not None:
+                    out_o._obj.value = 0x2001 if get_named_rc == 0 else 0
+                if out_d is not None:
+                    out_d._obj.value = dacl_val if get_named_rc == 0 else 0
+                if out_sd is not None:
+                    out_sd._obj.value = sd_val
+                return get_named_rc
+
+            def _get_acl_info(_dacl: Any, out_info: Any, _sz: int, _cls: int) -> int:
+                if not get_acl_info_ok:
+                    return 0
+                out_info._obj.AceCount = len(ace_ptrs)
+                return 1
+
+            def _get_ace(_dacl: Any, idx: int, out_ace: Any) -> int:
+                if get_ace_fail_idx == idx:
+                    return 0
+                out_ace._obj.value = ace_ptrs[idx]
+                return 1
+
+            api = _os_compat._Win32SecurityApi(
+                get_current_process=lambda: 0xFFFF,
+                open_process_token=_open_token,
+                get_token_information=_get_tok_info,
+                convert_sid_to_string_sid=_conv_sid,
+                convert_string_sd_to_sd=lambda *a: 0,
+                get_sd_dacl=lambda *a: 0,
+                get_named_security_info=_get_named,
+                set_named_security_info=lambda *a: state["set_calls"].append(a) or 0,
+                close_handle=lambda _h: 1,
+                local_free=lambda p: state["freed"].append(p) or 0,
+                get_last_error=lambda: last_err[0],
+                set_last_error=lambda v: last_err.__setitem__(0, v),
+                c_int=ctypes.c_int,
+                c_uint32=ctypes.c_uint32,
+                c_void_p=ctypes.c_void_p,
+                create_string_buffer=ctypes.create_string_buffer,
+                sizeof=ctypes.sizeof,
+                byref=ctypes.byref,
+                wstring_at=lambda p: str_ptrs[p],
+                get_acl_information=_get_acl_info,
+                get_ace=_get_ace,
+                acl_size_info_cls=_FakeAclSizeInfo,
+                string_at=lambda ptr, _n: hdr_map[int(ptr)],
+            )
+            return api, state
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            parent_dir = root / "existing_win_parent"
+            parent_dir.mkdir(mode=0o700)
+            target = parent_dir / "corpus.json"
+
+            with mock.patch.object(_os_compat, "is_windows", return_value=True):
+                # 1. Valid private DACL (owner + SY + BA + optional DENY ACE) passes without ACL writes
+                api_ok, st_ok = _make_dacl_api()
+                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_ok):
+                    self.assertTrue(_os_compat.is_private_path(parent_dir))
+                    self.assertEqual(ec._prepare_out_file(target, ()), target)
+                self.assertEqual(st_ok["set_calls"], [])
+                self.assertIn(0x5000, st_ok["freed"])
+
+                # 2. Shared DACL granting Authenticated Users (S-1-5-11) fails closed with 0 ACL writes
+                api_shared, st_shared = _make_dacl_api(
+                    aces=[
+                        (0, 20, "S-1-5-18"),
+                        (0, 20, "S-1-5-32-544"),
+                        (0, 20, "S-1-5-21-1000-2000-3000-1001"),
+                        (0, 20, "S-1-5-11"),
+                    ]
+                )
+                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_shared):
+                    self.assertFalse(_os_compat.is_private_path(parent_dir))
+                    with self.assertRaisesRegex(ValueError, "refusing shared or non-exclusive parent directory"):
+                        ec._prepare_out_file(target, ())
+                self.assertEqual(st_shared["set_calls"], [])
+
+                # 3. Fail-closed edge cases (NULL DACL, GetNamedSecurityInfo error w/ NULL SD, foreign owner,
+                #    ConvertSid errors, GetAclInformation/GetAce errors, short header, unknown ACE type, short ACE size, token error)
+                bad_cases = [
+                    _make_dacl_api(dacl_val=0)[0],
+                    _make_dacl_api(get_named_rc=5, sd_val=0)[0],
+                    _make_dacl_api(owner_sid="S-1-5-21-9999-9999-9999-500")[0],
+                    _make_dacl_api(fail_sid_ptrs={0x2001})[0],
+                    _make_dacl_api(get_acl_info_ok=0)[0],
+                    _make_dacl_api(get_ace_fail_idx=0)[0],
+                    _make_dacl_api(short_hdr_idx=0)[0],
+                    _make_dacl_api(aces=[(9, 20, "S-1-5-18")])[0],
+                    _make_dacl_api(aces=[(0, 8, "S-1-5-18")])[0],
+                    _make_dacl_api(aces=[(0, 20, None)])[0],
+                    _make_dacl_api(open_token_ok=0)[0],
+                ]
+                for idx, bad_api in enumerate(bad_cases):
+                    with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=bad_api):
+                        self.assertFalse(_os_compat.is_private_path(parent_dir), f"bad_case[{idx}] must fail closed")
+
+                # 4. Missing path and Windows reparse-point junction fail closed
+                self.assertFalse(_os_compat.is_private_path(root / "missing_win_dir"))
+                fake_junc = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_reparse_tag=0xA0000003)
+                with mock.patch.object(_os_compat.os, "lstat", return_value=fake_junc):
+                    self.assertFalse(_os_compat.is_private_path(parent_dir))
+                with mock.patch.object(ec.os, "lstat", return_value=fake_junc):
+                    with self.assertRaisesRegex(ValueError, "refusing symlink parent directory"):
+                        ec._prepare_out_file(target, ())
+
+    def test_validate_candidate_texts_private_tempdir_files_and_error_cleanup(self) -> None:
+        observed_dirs: list[Path] = []
+        base_text = "Claude Code <- 考拉德\r\nCodex\r\n"
+        cand_text = "Claude Code <- 考拉德\r\nCodex\r\nAntigravity\r\n"
+        sup_text = "IgnoredTerm <- 误听\r\n"
+
+        def _spy_validate(
+            cand_p: Path,
+            *,
+            baseline: Path | None = None,
+            suppress: Path | None = None,
+        ) -> dict[str, object]:
+            self.assertIsNotNone(baseline)
+            self.assertIsNotNone(suppress)
+            assert baseline is not None and suppress is not None
+            tmp_dir = cand_p.parent
+            observed_dirs.append(tmp_dir)
+            self.assertEqual(baseline.parent, tmp_dir)
+            self.assertEqual(suppress.parent, tmp_dir)
+            assert_private_dir_mode(self, tmp_dir, 0o700)
+            assert_private_file_mode(self, baseline, 0o600)
+            assert_private_file_mode(self, cand_p, 0o600)
+            assert_private_file_mode(self, suppress, 0o600)
+            self.assertEqual(baseline.read_bytes(), base_text.encode("utf-8"))
+            self.assertEqual(cand_p.read_bytes(), cand_text.encode("utf-8"))
+            self.assertEqual(suppress.read_bytes(), sup_text.encode("utf-8"))
+            return {"ok": True}
+
+        with mock.patch.object(rc.vh, "validate_candidate", side_effect=_spy_validate):
+            res = rc._validate_candidate_texts(
+                baseline_personal_text=base_text,
+                candidate_personal_text=cand_text,
+                candidate_suppress_text=sup_text,
+            )
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(len(observed_dirs), 1)
+        self.assertFalse(observed_dirs[0].exists())
+
+        # Optional suppress=None path still enforces private dir + 2 private files and cleans up
+        no_sup_dirs: list[Path] = []
+
+        def _spy_validate_no_sup(
+            cand_p: Path,
+            *,
+            baseline: Path | None = None,
+            suppress: Path | None = None,
+        ) -> dict[str, object]:
+            assert baseline is not None
+            self.assertIsNone(suppress)
+            tmp_dir = cand_p.parent
+            no_sup_dirs.append(tmp_dir)
+            assert_private_dir_mode(self, tmp_dir, 0o700)
+            assert_private_file_mode(self, baseline, 0o600)
+            assert_private_file_mode(self, cand_p, 0o600)
+            return {"ok": True, "no_sup": True}
+
+        with mock.patch.object(rc.vh, "validate_candidate", side_effect=_spy_validate_no_sup):
+            res2 = rc._validate_candidate_texts(
+                baseline_personal_text=base_text,
+                candidate_personal_text=cand_text,
+                candidate_suppress_text=None,
+            )
+        self.assertEqual(res2, {"ok": True, "no_sup": True})
+        self.assertEqual(len(no_sup_dirs), 1)
+        self.assertFalse(no_sup_dirs[0].exists())
+
+        # Exception during validate_candidate still removes the temporary directory and files
+        err_dirs: list[Path] = []
+
+        def _spy_validate_boom(
+            cand_p: Path,
+            *,
+            baseline: Path | None = None,
+            suppress: Path | None = None,
+        ) -> dict[str, object]:
+            assert baseline is not None and suppress is not None
+            err_dirs.append(cand_p.parent)
+            assert_private_dir_mode(self, cand_p.parent, 0o700)
+            assert_private_file_mode(self, cand_p, 0o600)
+            raise RuntimeError("simulated validate failure")
+
+        with mock.patch.object(rc.vh, "validate_candidate", side_effect=_spy_validate_boom):
+            with self.assertRaisesRegex(RuntimeError, "simulated validate failure"):
+                rc._validate_candidate_texts(
+                    baseline_personal_text=base_text,
+                    candidate_personal_text=cand_text,
+                    candidate_suppress_text=sup_text,
+                )
+        self.assertEqual(len(err_dirs), 1)
+        self.assertFalse(err_dirs[0].exists())
 
 
 if __name__ == "__main__":

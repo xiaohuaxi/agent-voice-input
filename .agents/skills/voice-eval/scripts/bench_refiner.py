@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import fcntl
 import glob
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import statistics
 import sys
@@ -28,7 +28,7 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
-from agent_voice_input import __version__  # noqa: E402
+from agent_voice_input import __version__, _os_compat  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     ArchiveConfig,
     Config,
@@ -70,7 +70,6 @@ from agent_voice_input.session_model import (  # noqa: E402
     SessionSnapshot,
     format_turns_text,
 )
-from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 from agent_voice_input.workspace_ctx import SessionMatch  # noqa: E402
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{3,28}$")
@@ -590,10 +589,7 @@ def _run_wav_benchmark(
         if not getattr(args, "no_hotwords", False) and hotwords_snapshot_text:
             iso_hw_dir = ensure_secure_dir(iso_app_home / "hotwords")
             dst_hw = iso_hw_dir / "personal.txt"
-            fd = os.open(str(dst_hw), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(hotwords_snapshot_text)
+            _write_private_report(dst_hw, hotwords_snapshot_text)
 
         for prov in providers:
             host_ref_prov, host_ref_bypassed = host_resolved_by_prov[prov]
@@ -613,29 +609,25 @@ def _run_wav_benchmark(
             p_wav_env = dict(wav_env)
             creds = resolve_credentials(p_cfg, p_wav_env)
             prov_rt = ensure_secure_dir(rt_dir / f"wav-{prov}")
-            wav_home = home
-            lock_fd = -1
+            expected_title = f"[{snap.match.cli}:#{snap.match.session_id}]"
+            w_tracker = SessionTracker(
+                home_dir=home,
+                env=p_wav_env,
+                runtime_dir=prov_rt,
+                proc_root=rt_dir / "no_proc",
+            )
+            _orig_resolve_session = w_tracker.resolve_session
+            pinned_match = snap.match
+
+            def _resolve_pinned_benchmark_session(
+                window_title: str = "", *r_args: Any, **r_kwargs: Any
+            ) -> SessionMatch | None:
+                if window_title == expected_title:
+                    return pinned_match
+                return _orig_resolve_session(window_title, *r_args, **r_kwargs)
+
+            w_tracker.resolve_session = _resolve_pinned_benchmark_session  # type: ignore[method-assign]
             try:
-                if snap.match.cli == "agy":
-                    # Allow offline/closed agy sessions to pass registry presence validation in isolation
-                    wav_home = ensure_secure_dir(prov_rt / "agy-home")
-                    pres_dir = ensure_secure_dir(wav_home / ".gemini" / "antigravity-cli" / "presence")
-                    lock_file = pres_dir / f"{snap.match.session_id.strip().lower()}.lock"
-                    lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                write_session_registry_entry(
-                    prov_rt,
-                    cli=snap.match.cli,
-                    session_id=snap.match.session_id,
-                    jsonl_path=snap.match.jsonl_path,
-                    cwd=snap.match.cwd,
-                )
-                w_tracker = SessionTracker(
-                    home_dir=wav_home,
-                    env=p_wav_env,
-                    runtime_dir=prov_rt,
-                    proc_root=rt_dir / "no_proc",
-                )
                 p_pipe_snap = resolve_pipeline_snapshot(p_cfg, creds, p_wav_env)
                 p_eff_prov = p_pipe_snap.provider
                 ref = create_refiner(
@@ -674,12 +666,24 @@ def _run_wav_benchmark(
                         tracker=w_tracker,
                         refiner=ref,
                         origin_window=None,
-                        window_title_override=f"[{snap.match.cli}:#{snap.match.session_id}]",
+                        window_title_override=expected_title,
                         audio_source="selftest_wav",
                         dry_run=True,
                         runtime_dir=prov_rt,
                         env=p_wav_env,
                     )
+                    if res.gate is None or res.gate.passed:
+                        bound_key = res.session.match.session_key if res.session is not None else ""
+                        if bound_key != snap.match.session_key:
+                            raise RuntimeError(
+                                f"WAV benchmark failed to bind target session {snap.match.session_key!r} "
+                                f"(got {bound_key!r}, skipped_reason={res.skipped_reason!r})"
+                            )
+                        if snap.clean_turns and (res.session is None or not res.session.clean_turns):
+                            raise RuntimeError(
+                                f"WAV benchmark bound {snap.match.session_key!r} with 0 turns "
+                                f"(expected >= 1 turn from {snap.match.jsonl_path!r})"
+                            )
                     r = res.refined
                     in_t = r.input_tokens if r else None
                     c_t = r.cached_input_tokens if r else None
@@ -693,15 +697,7 @@ def _run_wav_benchmark(
                 finally:
                     ref.close()
             finally:
-                if lock_fd >= 0:
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                    try:
-                        os.close(lock_fd)
-                    except OSError:
-                        pass
+                w_tracker.close()
     finally:
         shutil.rmtree(iso_app_home, ignore_errors=True)
     lines.append("")
@@ -1282,6 +1278,62 @@ def _run_inline_hotwords_suite(
     return "\n".join(report_parts).rstrip() + "\n", exit_code
 
 
+def _replace_with_windows_retry(tmp_path: Path, out_p: Path) -> None:
+    if os.name == "nt":
+        for delay in (0.01, 0.03, 0.08):
+            try:
+                os.replace(str(tmp_path), str(out_p))
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32):
+                    raise
+                time.sleep(delay)
+    os.replace(str(tmp_path), str(out_p))
+
+
+def _write_private_report(out_p: Path, text: str) -> None:
+    data = text.encode("utf-8")
+    if not out_p.parent.exists():
+        _os_compat.mkdir_private(out_p.parent, 0o700, parents=True, exist_ok=True)
+    tmp_path = out_p.parent / f".{out_p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(str(tmp_path), flags, 0o600)
+    published = False
+    try:
+        # Harden private permissions on the empty temp file BEFORE writing any bytes.
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            _os_compat.chmod_private(tmp_path, 0o600, is_dir=False)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        fd_to_close = fd
+        fd = -1
+        os.close(fd_to_close)
+        _replace_with_windows_retry(tmp_path, out_p)
+        published = True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not published:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Isolated multi-turn Refiner benchmark on real local root CLI sessions."
@@ -1329,12 +1381,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"- Verdict: `UNVERIFIED(ConfigError: {safe_err})`\n"
             )
             if args.out:
-                out_p = Path(args.out).expanduser().resolve()
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(str(out_p), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(err_md)
+                _write_private_report(Path(args.out).expanduser().resolve(), err_md)
             print(err_md, end="")
             return 2
         raise
@@ -1377,12 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_chars=max_chars,
             )
             if args.out:
-                out_p = Path(args.out).expanduser().resolve()
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(str(out_p), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(full_md)
+                _write_private_report(Path(args.out).expanduser().resolve(), full_md)
             print(full_md, end="")
             return exit_code
 
@@ -1616,12 +1658,7 @@ def main(argv: list[str] | None = None) -> int:
 
         full_md = "\n".join(report_parts).rstrip() + "\n"
         if args.out:
-            out_p = Path(args.out).expanduser().resolve()
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(out_p), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(full_md)
+            _write_private_report(Path(args.out).expanduser().resolve(), full_md)
         print(full_md, end="")
     return 0
 

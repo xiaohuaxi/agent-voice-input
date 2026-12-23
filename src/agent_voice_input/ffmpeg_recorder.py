@@ -240,6 +240,34 @@ def classify_ffmpeg_startup_error(
     return NoMicrophoneError(f"no microphone input device available ({diagnostic})")
 
 
+def _kill_proc_group(proc: subprocess.Popen[bytes], sig: int | None = None) -> None:
+    """Signal a recorder subprocess group (POSIX ``os.killpg``; Windows ``terminate``/``kill``)."""
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if killpg is not None and sigkill is not None:
+        eff_sig = sigkill if sig is None else sig
+        try:
+            killpg(proc.pid, eff_sig)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                if eff_sig == sigkill:
+                    proc.kill()
+                else:
+                    proc.send_signal(eff_sig)
+            except ProcessLookupError:
+                pass
+    else:  # pragma: no cover - Windows-only fallback (no os.killpg/SIGKILL)
+        try:
+            if sig is None or sig != signal.SIGTERM:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+
+
 class FfmpegWavRecorder:
     def __init__(self, cmd_factory: Callable[[str, str], list[str]] | None = None) -> None:
         self._cmd_factory = cmd_factory
@@ -482,15 +510,7 @@ class FfmpegWavRecorder:
                     if self._proc is not proc or self._stopping:
                         return
                     self._stall_triggered = True
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
+                _kill_proc_group(proc)
                 return
 
     def reset_abort(self) -> None:
@@ -511,15 +531,7 @@ class FfmpegWavRecorder:
         if nonzero_evt is not None:
             nonzero_evt.set()
         if proc is not None and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+            _kill_proc_group(proc)
 
     def start(
         self,
@@ -739,15 +751,7 @@ class FfmpegWavRecorder:
                                 with self._lock:
                                     if self._proc is proc:
                                         self._stall_triggered = True
-                                try:
-                                    os.killpg(proc.pid, signal.SIGKILL)
-                                except ProcessLookupError:
-                                    pass
-                                except OSError:
-                                    try:
-                                        proc.kill()
-                                    except ProcessLookupError:
-                                        pass
+                                _kill_proc_group(proc)
                                 err_reader.join(timeout=0.15)
                                 err_txt = bytes(err_buf).decode("utf-8", errors="replace").strip()
                                 self._stop_impl(drain_sec=0.0)
@@ -852,15 +856,7 @@ class FfmpegWavRecorder:
             if wd_thr is not None and wd_thr.ident is not None and wd_thr is not threading.current_thread():
                 wd_thr.join(timeout=0.5)
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
+                _kill_proc_group(proc)
                 try:
                     proc.wait(timeout=1.0)
                 except Exception:
@@ -913,19 +909,15 @@ class FfmpegWavRecorder:
         aborted_during_drain = False
         if drain_sec > 0.0 and proc.poll() is None:
             aborted_during_drain = self._aborted.wait(timeout=drain_sec)
-        sig_plan = (
-            ((signal.SIGKILL, 1.0),)
+        sig_plan: tuple[tuple[int | None, float], ...] = (
+            ((None, 1.0),)
             if (self._force_kill or aborted_during_drain)
-            else ((signal.SIGTERM, 0.18), (signal.SIGKILL, 1.0))
+            else ((signal.SIGTERM, 0.18), (None, 1.0))
         )
         for sig, wait_s in sig_plan:
             if proc.poll() is not None:
                 break
-            try: os.killpg(proc.pid, sig)
-            except ProcessLookupError: pass
-            except OSError:
-                try: proc.send_signal(sig)
-                except ProcessLookupError: pass
+            _kill_proc_group(proc, sig)
             try: proc.wait(timeout=wait_s); break
             except subprocess.TimeoutExpired: continue
         if reader is not None and reader.ident is not None and reader is not threading.current_thread():

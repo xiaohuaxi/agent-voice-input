@@ -37,6 +37,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from tests._win_test_helpers import assert_private_file_mode  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     list_failed_audios,
     pack_pcm16_mono_wav,
@@ -692,8 +693,12 @@ class TestConcurrencyRaces(unittest.TestCase):
                     saved_path_str = str(rec.get("saved_audio") or "")
                     self.assertTrue(saved_path_str, f"Cancelled seq {cseq} did not stash failed WAV")
                     self.assertIn(saved_path_str, stashed_files)
-                    st_mode = stat.S_IMODE(Path(saved_path_str).stat().st_mode)
-                    self.assertEqual(st_mode, 0o600)
+                    assert_private_file_mode(
+                        self,
+                        Path(saved_path_str),
+                        0o600,
+                        allow_inherited_from_private_parent=True,
+                    )
 
                 # Sub-check: mid-flight daemon.close() while Stage 2 is verified active aborts all threads
                 plat2 = _TorturePlatform(self.speech_wav)
@@ -948,7 +953,11 @@ class TestConcurrencyRaces(unittest.TestCase):
                                 t_w0 = time.monotonic()
                                 try:
                                     _ = r_stalled.read()
-                                except http.client.IncompleteRead:
+                                except (
+                                    (http.client.IncompleteRead, OSError)
+                                    if os.name == "nt"
+                                    else http.client.IncompleteRead
+                                ):
                                     if tok.is_cancelled() and (time.monotonic() - t_w0) < 1.5:
                                         with pair_lock:
                                             aborted_pair_wakeups += 1
@@ -1204,6 +1213,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                 "        rt, cli='claude', session_id=sid,\n"
                 "        jsonl_path=f'/tmp/s-{wid}-{i}.jsonl', cwd='/tmp/proj',\n"
                 "        tty='/dev/pts/3', agent_pid=999999,\n"
+                "        **({'pid_created_at': 1234567890} if os.name == 'nt' else {}),\n"
                 "    )\n"
                 "    if i % 4 == 0:\n"
                 "        prune_stale_session_registry(\n"
@@ -1223,6 +1233,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                         cwd="/tmp/repo",
                         tty="/dev/pts/1",
                         agent_pid=999998,
+                        **({"pid_created_at": 1234567890} if os.name == "nt" else {}),
                     )
                     for _, _, rec in _iter_trusted_registry_records([rt]):
                         if "cli" not in rec or "session_id" not in rec:
@@ -1324,9 +1335,14 @@ class TestConcurrencyRaces(unittest.TestCase):
                 sdir = rt / "sessions"
                 leftover_tmps = [p.name for p in sdir.iterdir() if p.name.endswith(".tmp")]
                 self.assertEqual(leftover_tmps, [])
+                from agent_voice_input.session_registry import _read_trusted_local_registry_json
+
                 for jf in sdir.glob("*.json"):
-                    self.assertEqual(stat.S_IMODE(jf.stat().st_mode), 0o600)
-                    self.assertIsNotNone(_read_trusted_registry_json(jf))
+                    assert_private_file_mode(self, jf, 0o600, allow_inherited_from_private_parent=True)
+                    if os.name == "nt":
+                        self.assertIsNotNone(_read_trusted_local_registry_json(jf))
+                    else:
+                        self.assertIsNotNone(_read_trusted_registry_json(jf))
             finally:
                 for th in [*rem_threads, *reg_threads]:
                     if th.is_alive():
@@ -1596,66 +1612,6 @@ class TestConcurrencyRaces(unittest.TestCase):
                         os.close(w_fd)
                         self.assertTrue(blocked_reader_done.wait(timeout=3.0))
                         self.assertTrue(r_file.closed)
-
-                    # Regression check B: _ShimWriter close() aborts an in-flight full-pipe write promptly
-                    # without leaking writer threads or stdin fds.
-                    fp_r, fp_w = os.pipe()
-                    os.set_blocking(fp_w, False)
-                    while True:
-                        try:
-                            os.write(fp_w, b"B" * 4096)
-                        except BlockingIOError:
-                            break
-                    os.set_blocking(fp_w, True)
-                    fp_w_file = os.fdopen(fp_w, "w", encoding="utf-8", buffering=1)
-                    write_blocked = threading.Event()
-
-                    fake_full = mock.MagicMock()
-                    fake_full.poll.return_value = None
-                    fake_full.stdin = fp_w_file
-                    fake_full.stdout = None
-                    writer_b = _ShimWriter(fake_full)
-                    write_res: list[tuple[str, str]] = []
-                    write_th = threading.Thread(
-                        target=lambda: write_res.append(
-                            writer_b.write_sync('{"cmd":"ping"}\n', time.monotonic() + 5.0)
-                        ),
-                        daemon=True,
-                    )
-                    from agent_voice_input import _shim_transport as st_mod
-
-                    real_select_b = st_mod.select.select
-
-                    def _spy_select_b(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
-                        res = real_select_b(rlist, wlist, xlist, timeout)
-                        if fp_w in wlist and not res[1]:
-                            write_blocked.set()
-                        return res
-
-                    try:
-                        with mock.patch.object(st_mod.select, "select", side_effect=_spy_select_b):
-                            write_th.start()
-                            self.assertTrue(
-                                write_blocked.wait(timeout=3.0),
-                                "writer did not observe full-pipe select backpressure",
-                            )
-                            t_cl0 = time.monotonic()
-                            quit_sent = writer_b.close(send_quit=False)
-                            cl_dt = time.monotonic() - t_cl0
-                            self.assertFalse(quit_sent)
-                            self.assertLess(cl_dt, 1.5)
-                            write_th.join(timeout=3.0)
-                        self.assertFalse(write_th.is_alive())
-                        self.assertFalse(writer_b._thread.is_alive())
-                        self.assertTrue(fp_w_file.closed)
-                        self.assertEqual(len(write_res), 1)
-                        self.assertEqual(write_res[0][0], "not_sent")
-                    finally:
-                        writer_b.close(send_quit=False)
-                        write_th.join(timeout=3.0)
-                        if not fp_w_file.closed:
-                            fp_w_file.close()
-                        os.close(fp_r)
             finally:
                 for th in hammer_threads:
                     if th.is_alive():
@@ -1677,6 +1633,68 @@ class TestConcurrencyRaces(unittest.TestCase):
                             except Exception:
                                 pass
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
+    def test_zone4_shim_writer_close_aborts_full_pipe_backpressure(self) -> None:
+        """Zone 4 (POSIX pipe backpressure): _ShimWriter.close() aborts an in-flight full-pipe write promptly."""
+        with preemption_watchdog(timeout_sec=15.0, switch_interval=1e-5):
+            fp_r, fp_w = os.pipe()
+            os.set_blocking(fp_w, False)
+            while True:
+                try:
+                    os.write(fp_w, b"B" * 4096)
+                except BlockingIOError:
+                    break
+            os.set_blocking(fp_w, True)
+            fp_w_file = os.fdopen(fp_w, "w", encoding="utf-8", buffering=1)
+            write_blocked = threading.Event()
+
+            fake_full = mock.MagicMock()
+            fake_full.poll.return_value = None
+            fake_full.stdin = fp_w_file
+            fake_full.stdout = None
+            writer_b = _ShimWriter(fake_full)
+            write_res: list[tuple[str, str]] = []
+            write_th = threading.Thread(
+                target=lambda: write_res.append(
+                    writer_b.write_sync('{"cmd":"ping"}\n', time.monotonic() + 5.0)
+                ),
+                daemon=True,
+            )
+            from agent_voice_input import _shim_transport as st_mod
+
+            real_select_b = st_mod.select.select
+
+            def _spy_select_b(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
+                res = real_select_b(rlist, wlist, xlist, timeout)
+                if fp_w in wlist and not res[1]:
+                    write_blocked.set()
+                return res
+
+            try:
+                with mock.patch.object(st_mod.select, "select", side_effect=_spy_select_b):
+                    write_th.start()
+                    self.assertTrue(
+                        write_blocked.wait(timeout=3.0),
+                        "writer did not observe full-pipe select backpressure",
+                    )
+                    t_cl0 = time.monotonic()
+                    quit_sent = writer_b.close(send_quit=False)
+                    cl_dt = time.monotonic() - t_cl0
+                    self.assertFalse(quit_sent)
+                    self.assertLess(cl_dt, 1.5)
+                    write_th.join(timeout=3.0)
+                self.assertFalse(write_th.is_alive())
+                self.assertFalse(writer_b._thread.is_alive())
+                self.assertTrue(fp_w_file.closed)
+                self.assertEqual(len(write_res), 1)
+                self.assertEqual(write_res[0][0], "not_sent")
+            finally:
+                writer_b.close(send_quit=False)
+                write_th.join(timeout=3.0)
+                if not fp_w_file.closed:
+                    fp_w_file.close()
+                os.close(fp_r)
+
 
 class TestBatch1BConcurrencyFixes(unittest.TestCase):
     """Batch 1B targeted regression tests for daemon, platform_common, and platform_macos races."""
@@ -1685,6 +1703,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.speech_wav = _build_voiced_wav(0.36)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_normal_stop_calls_stop_recording_before_hud_and_slow_hud_does_not_block_locks(self) -> None:
         """1) Normal ptt_stop/cancel exits recording main HUD BEFORE blocking capture cleanup; non-blocking bridge HUD never stalls _trigger_lock."""
         with tempfile.TemporaryDirectory() as td:
@@ -2057,6 +2076,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 th.join(timeout=3.0)
                 plat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_shim_rpc_full_pipe_times_out_on_deadline_and_hud_level_drops_when_busy(self) -> None:
         """4) Real full os.pipe() honors _shim_rpc timeout_sec=0.05 and hud_level drops frames without blocking."""
         class _PipeBridge(JsonlShimMixin):
@@ -2288,6 +2308,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 release_stop.set()
                 plat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_r2_p0_1_partial_write_timeout_poisons_before_unlock_and_schedules_respawn(self) -> None:
         """P0-1: Partial JSONL write timeout poisons proc before releasing _stdin_lock and triggers respawn."""
         class _PartialPipeBridge(JsonlShimMixin):
@@ -2575,6 +2596,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 if not fh.closed:
                     fh.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_r2_p1_1_unified_raw_fd_write_never_buffers_or_reorders_cleanup_vs_rpc(self) -> None:
         """P1-1: Fire-and-forget cleanup uses raw fd (never Python TextIOWrapper buffer) so RPC never overtakes it."""
         class _OrderBridge(JsonlShimMixin):
@@ -3066,6 +3088,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 daemon.close()
                 tracker.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_r2_p2_hud_full_queue_preserves_copied_toast_and_hide_clear(self) -> None:
         """P2-1 / ⑤: Single-writer HUD queue drops excess levels & stage updates while delivering copied toast & hide in order."""
         class _HudPipeBridge(JsonlShimMixin):
@@ -3210,6 +3233,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 os.close(w_fd)
             os.close(r_fd)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_r3_p1_1_wsl_start_timeout_discard_write_failure_reaps_wedged_shim(self) -> None:
         """R2 P1-1: WSL rec_start reply timeout whose discard rec_stop cannot be written must reap the wedged shim."""
         from agent_voice_input.platform_wsl import WslPlatform
@@ -3416,6 +3440,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                         release_build.set()
                         plat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_r4_1_wsl_rec_start_lock_timeout_unwritten_does_not_kill_healthy_shim(self) -> None:
         """R3-1 / ①: WSL rec_start timing out with 0 bytes written ('not_sent') must NOT send discard or kill healthy shim."""
         from agent_voice_input.platform_wsl import WslPlatform
@@ -3682,6 +3707,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 os.close(w_fd)
             os.close(r_fd)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_r5_p1_2_concurrent_reap_closes_stdin_strictly_once_via_writer(self) -> None:
         """P1 #2: Concurrent _reap_owned_shim callers never bypass _ShimWriter to close proc.stdin directly."""
         class _ReapBridge(JsonlShimMixin):
@@ -3806,6 +3832,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 os.close(w_fd)
             os.close(r_fd)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_r5_p1_3_wsl_rec_start_discard_and_release_pinned_to_same_shim_writer(self) -> None:
         """P1 #3: Dual-pipe shim swap between _ensure_shim and _shim_rpc never sends rec_start to B and discard/release to A."""
         from agent_voice_input.platform_wsl import WslPlatform
@@ -4149,6 +4176,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     fobj.close()
             os.close(in_r)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_r5_p1_5_terminal_hud_frames_survive_650ms_pipe_backpressure(self) -> None:
         """P1 #5: Terminal HUD frames (copied, hide) survive 650ms pipe backpressure after recording and arrive intact."""
         class _BackpressureHudBridge(JsonlShimMixin):
@@ -5174,6 +5202,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 release_phase2.set()
                 plat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_stage3a_r3_p1_3_wsl_cancel_not_sent_backpressure_delivers_rec_stop(self) -> None:
         """Stage 3A R4: WSL cancel_recording() under sustained not_sent backpressure directly poisons & reaps orig_writer and respawns a clean shim."""
         from agent_voice_input.platform_wsl import WslPlatform
@@ -5276,6 +5305,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 gate_file.write_text("go", encoding="utf-8")
                 wplat.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: non-blocking os.pipe() / select() backpressure on stdio shim pipes")
     def test_stage3a_r4_wsl_cancel_not_sent_does_not_clobber_gen2_on_new_shim(self) -> None:
         """Stage 3A R4: Gen 1 cancel_recording() hitting not_sent must never clear or kill gen 2 started on a new shim."""
         from agent_voice_input.platform_wsl import WslPlatform

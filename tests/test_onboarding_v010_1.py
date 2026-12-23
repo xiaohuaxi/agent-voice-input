@@ -18,7 +18,7 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
-from agent_voice_input import __version__, cli as cli_mod  # noqa: E402
+from agent_voice_input import __version__, _os_compat, cli as cli_mod  # noqa: E402
 from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_setup as cli_setup_mod  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
@@ -62,6 +62,11 @@ from agent_voice_input.refiner_core import (  # noqa: E402
     _is_codex_model_unsupported_error,
 )
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
+from tests._win_test_helpers import (  # noqa: E402
+    assert_private_dir_mode,
+    assert_private_file_mode,
+    harden_private_path,
+)
 
 
 def _write_oauth_store(
@@ -73,7 +78,7 @@ def _write_oauth_store(
 ) -> Path:
     auth_dir = home_dir / ".agent-voice-input" / "auth"
     auth_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(auth_dir, 0o700)
+    harden_private_path(auth_dir, mode=0o700, is_dir=True)
     store_path = auth_dir / STORE_FILENAME
     store_path.write_text(
         json.dumps(
@@ -101,7 +106,7 @@ def _write_oauth_store(
         ),
         encoding="utf-8",
     )
-    os.chmod(store_path, 0o600)
+    harden_private_path(store_path, mode=0o600, is_dir=False)
     return store_path
 
 
@@ -421,13 +426,12 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 deadline = time.monotonic() + 3.0
                 st: dict[str, object] = {}
                 while time.monotonic() < deadline:
-                    if (rt / "control.sock").exists():
-                        try:
-                            st = send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
-                            if st.get("ok"):
-                                break
-                        except Exception:
-                            pass
+                    try:
+                        st = send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
+                        if st.get("ok"):
+                            break
+                    except Exception:
+                        pass
                     time.sleep(0.03)
                 send_control_command(rt, {"cmd": "shutdown"}, timeout_sec=2.0)
                 thr.join(timeout=3.0)
@@ -455,10 +459,11 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             toml_p = cfg_dir / "config.toml"
             env_p = cfg_dir / ".env"
             gi_p = cfg_dir / ".gitignore"
-            self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(toml_p.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(env_p.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(gi_p.stat().st_mode), 0o644)
+            assert_private_dir_mode(self, cfg_dir, 0o700)
+            assert_private_file_mode(self, toml_p, 0o600, allow_inherited_from_private_parent=True)
+            assert_private_file_mode(self, env_p, 0o600, allow_inherited_from_private_parent=True)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(gi_p.stat().st_mode), 0o644)
             self.assertEqual(gi_p.read_text(encoding="utf-8"), "/*\n!/.gitignore\n!/hotwords/\n")
 
             # Commented .env MUST parse to {} so placeholder strings NEVER hijack auto provider selection!
@@ -504,14 +509,22 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             victim = root / "victim_secret.txt"
             victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
             toml_p.unlink()
-            toml_p.symlink_to(victim)
+            can_symlink = True
+            try:
+                toml_p.symlink_to(victim)
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    can_symlink = False
+                else:
+                    raise
             out3 = io.StringIO()
             with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out3):
                 rc3 = cli_mod.main(["init", "--force"])
             self.assertEqual(rc3, 0, out3.getvalue())
-            self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
-            self.assertFalse(toml_p.is_symlink())
-            self.assertEqual(stat.S_IMODE(toml_p.stat().st_mode), 0o600)
+            if can_symlink:
+                self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+                self.assertFalse(toml_p.is_symlink())
+            assert_private_file_mode(self, toml_p, 0o600, allow_inherited_from_private_parent=True)
             self.assertEqual(gi_p.read_text(encoding="utf-8"), "# custom user gitignore\n/*\n!/hotwords/\n")
 
             # AGENT_VOICE_INPUT_CONFIG pointing to an external path writes ONLY TOML (never .env or .gitignore)
@@ -521,10 +534,10 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env_custom, clear=True), mock.patch("sys.stdout", out_custom):
                 self.assertEqual(cli_mod.main(["init"]), 0)
             self.assertTrue(custom_toml.is_file())
-            self.assertEqual(stat.S_IMODE(custom_toml.stat().st_mode), 0o600)
+            assert_private_file_mode(self, custom_toml, 0o600, allow_inherited_from_private_parent=True)
             self.assertFalse((custom_toml.parent / ".env").exists())
             self.assertFalse((custom_toml.parent / ".gitignore").exists())
-            self.assertIn(".agent-voice-input/.env", out_custom.getvalue())
+            self.assertIn(str(Path(".agent-voice-input") / ".env"), out_custom.getvalue())
 
     def test_doctor_platform_matrix_ping_dedup_and_secret_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -573,7 +586,8 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             ):
                 self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_mac, merged_mac), 1)
             self.assertIn("Fix: xcode-select --install", buf.getvalue())
-            self.assertIn("[env-perm]  WARN", buf.getvalue())
+            if os.name != "nt":
+                self.assertIn("[env-perm]  WARN", buf.getvalue())
             self.assertNotIn(secret_ds, buf.getvalue())
 
             # 2. macOS local GUI mic denied -> rc=1; ax_trusted=False + non-modifier hotkey -> WARN (rc=0 when mic authorized)
@@ -873,8 +887,9 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             out_init_cfg = io.StringIO()
             with mock.patch.dict(os.environ, env_clean, clear=True), mock.patch("sys.stdout", out_init_cfg):
                 self.assertEqual(cli_mod.main(["init", "--config", str(custom_cfg_path)]), 0)
-            self.assertEqual(stat.S_IMODE(shared_dir.stat().st_mode), 0o755)
-            self.assertEqual(stat.S_IMODE(custom_cfg_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(shared_dir.stat().st_mode), 0o755)
+            assert_private_file_mode(self, custom_cfg_path, 0o600)
             self.assertIn("--config", out_init_cfg.getvalue())
 
             # External sibling .env is ignored; credentials come from <app_home>/.env
@@ -907,10 +922,10 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             # and offline `doctor` spawns ZERO subprocesses!
             auth_dir = cfg_dir_default / "auth"
             auth_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, mode=0o700, is_dir=True)
             corrupt_store = auth_dir / STORE_FILENAME
             corrupt_store.write_bytes(b"\xff\xfeinvalid-json")
-            os.chmod(corrupt_store, 0o600)
+            harden_private_path(corrupt_store, mode=0o600, is_dir=False)
             env_ds_only = {**env_clean, "DEEPSEEK_API_KEY": "ds-valid-key"}
             st_corrupt = inspect_chatgpt_oauth_status(env_ds_only)
             self.assertFalse(st_corrupt["connected"])
@@ -994,7 +1009,13 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             real_open_env.chmod(0o644)
             default_env_link = cfg_dir_default / ".env"
             default_env_link.unlink(missing_ok=True)
-            default_env_link.symlink_to(real_open_env)
+            try:
+                default_env_link.symlink_to(real_open_env)
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    default_env_link.write_text('DASHSCOPE_API_KEY="true"\n', encoding="utf-8")
+                else:
+                    raise
 
             env_bool_sec = {**env_clean, "DASHSCOPE_API_KEY": "true"}
             buf_json_bool = io.StringIO()
@@ -1008,7 +1029,8 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             self.assertEqual(rc_jb, 0)
             jb_data = json.loads(buf_json_bool.getvalue())
             self.assertIs(jb_data["ok"], True)
-            self.assertTrue(any("[env-perm]  WARN" in ln for ln in jb_data["lines"]))
+            if os.name != "nt":
+                self.assertTrue(any("[env-perm]  WARN" in ln for ln in jb_data["lines"]))
 
             # P2-2: SSE `response.failed` carrying `code="model_not_found"` classifies as model_not_found without retrying or switching model
             sse_models: list[str] = []
@@ -1091,35 +1113,43 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             # 1c. Dangling symlink alone MUST NOT match; symlinked dotfiles config (e.g. ~/.dotfiles / Stow / chezmoi) hits cleanly
             dotfiles_dir = root / "dotfiles"
             dotfiles_dir.mkdir(mode=0o700)
-            cfg_hooks_json.symlink_to(dotfiles_dir / "missing_dangling.json")
-            hooks_json.symlink_to(dotfiles_dir / "missing_dangling_legacy.json")
-            self.assertEqual(
-                cli_doctor_mod._inspect_hook_summary(env_base, rt),
-                "hooks=none configured (optional), active_registry_entries=0",
-            )
-            cfg_hooks_json.unlink()
-            hooks_json.unlink()
+            can_symlink = True
+            try:
+                cfg_hooks_json.symlink_to(dotfiles_dir / "missing_dangling.json")
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    can_symlink = False
+                else:
+                    raise
+            if can_symlink:
+                hooks_json.symlink_to(dotfiles_dir / "missing_dangling_legacy.json")
+                self.assertEqual(
+                    cli_doctor_mod._inspect_hook_summary(env_base, rt),
+                    "hooks=none configured (optional), active_registry_entries=0",
+                )
+                cfg_hooks_json.unlink()
+                hooks_json.unlink()
 
-            real_agy_hooks = dotfiles_dir / "agy_hooks.json"
-            real_agy_hooks.write_text(agy_hook_payload, encoding="utf-8")
-            cfg_hooks_json.symlink_to(real_agy_hooks)
-            self.assertEqual(
-                cli_doctor_mod._inspect_hook_summary(env_base, rt),
-                "hooks=gemini/agy, active_registry_entries=0",
-            )
+                real_agy_hooks = dotfiles_dir / "agy_hooks.json"
+                real_agy_hooks.write_text(agy_hook_payload, encoding="utf-8")
+                cfg_hooks_json.symlink_to(real_agy_hooks)
+                self.assertEqual(
+                    cli_doctor_mod._inspect_hook_summary(env_base, rt),
+                    "hooks=gemini/agy, active_registry_entries=0",
+                )
 
-            claude_dir = home / ".claude"
-            claude_dir.mkdir(mode=0o700)
-            real_claude_settings = dotfiles_dir / "claude_settings.json"
-            real_claude_settings.write_text(
-                '{"hooks":{"SessionStart":[{"hooks":[{"command":"agent-voice-input session-hook --cli claude"}]}]}}\n',
-                encoding="utf-8",
-            )
-            (claude_dir / "settings.json").symlink_to(real_claude_settings)
-            self.assertEqual(
-                cli_doctor_mod._inspect_hook_summary(env_base, rt),
-                "hooks=claude, gemini/agy, active_registry_entries=0",
-            )
+                claude_dir = home / ".claude"
+                claude_dir.mkdir(mode=0o700)
+                real_claude_settings = dotfiles_dir / "claude_settings.json"
+                real_claude_settings.write_text(
+                    '{"hooks":{"SessionStart":[{"hooks":[{"command":"agent-voice-input session-hook --cli claude"}]}]}}\n',
+                    encoding="utf-8",
+                )
+                (claude_dir / "settings.json").symlink_to(real_claude_settings)
+                self.assertEqual(
+                    cli_doctor_mod._inspect_hook_summary(env_base, rt),
+                    "hooks=claude, gemini/agy, active_registry_entries=0",
+                )
 
             # 2. Init template two-stage split, MacBook hotkey note, and next-step guidance
             out_init = io.StringIO()
@@ -2446,6 +2476,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             rt.mkdir()
             env = {
                 "HOME": str(home),
+                "USERPROFILE": str(home),
                 "XDG_CACHE_HOME": str(cache),
                 "PATH": "",
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
@@ -2491,62 +2522,77 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             (home / ".claude").mkdir()
             (home / ".codex").mkdir()
             (home / ".gemini").mkdir()
+            win_docs = home / "Documents"
+            win_docs.mkdir()
 
-            out_st = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_st):
-                self.assertEqual(cli_mod.main(["integrate", "--status", "--json"]), 0)
-            st_payload = json.loads(out_st.getvalue())
-            self.assertTrue(st_payload["ok"])
-            self.assertEqual(st_payload["mode"], "status")
-            self.assertEqual([x["cli"] for x in st_payload["items"]], ["claude", "codex", "agy"])
+            with mock.patch.object(
+                _os_compat, "_query_windows_known_documents_dir", return_value=str(win_docs)
+            ):
+                out_st = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_st):
+                    self.assertEqual(cli_mod.main(["integrate", "--status", "--json"]), 0)
+                st_payload = json.loads(out_st.getvalue())
+                self.assertTrue(st_payload["ok"])
+                self.assertEqual(st_payload["mode"], "status")
+                expected_clis = ["claude", "codex", "agy", "powershell"] if os.name == "nt" else ["claude", "codex", "agy"]
+                self.assertEqual([x["cli"] for x in st_payload["items"]], expected_clis)
+                if os.name == "nt":
+                    ps_item = next(x for x in st_payload["items"] if x["cli"] == "powershell")
+                    ps_paths = [Path(p.strip()).resolve() for p in ps_item["config_path"].split(",") if p.strip()]
+                    self.assertEqual(len(ps_paths), 2)
+                    for p in ps_paths:
+                        self.assertTrue(
+                            p.is_relative_to(root.resolve()),
+                            f"PowerShell profile path escaped test root: {p}",
+                        )
 
-            out_dry = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_dry):
-                self.assertEqual(cli_mod.main(["integrate", "--dry-run", "--cli", "claude,codex", "--json"]), 0)
-            dry_payload = json.loads(out_dry.getvalue())
-            self.assertTrue(dry_payload["ok"])
-            self.assertTrue(dry_payload["dry_run"])
-            self.assertEqual([a["cli"] for a in dry_payload["actions"]], ["claude", "codex"])
-            self.assertEqual([a["action"] for a in dry_payload["actions"]], ["would_install", "would_install"])
-            self.assertFalse((home / ".claude" / "settings.json").exists())
+                out_dry = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_dry):
+                    self.assertEqual(cli_mod.main(["integrate", "--dry-run", "--cli", "claude,codex", "--json"]), 0)
+                dry_payload = json.loads(out_dry.getvalue())
+                self.assertTrue(dry_payload["ok"])
+                self.assertTrue(dry_payload["dry_run"])
+                self.assertEqual([a["cli"] for a in dry_payload["actions"]], ["claude", "codex"])
+                self.assertEqual([a["action"] for a in dry_payload["actions"]], ["would_install", "would_install"])
+                self.assertFalse((home / ".claude" / "settings.json").exists())
 
-            out_apply = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_apply):
-                self.assertEqual(cli_mod.main(["integrate", "--cli", "claude", "--cli", "agy", "--json"]), 0)
-            apply_payload = json.loads(out_apply.getvalue())
-            self.assertTrue(apply_payload["ok"])
-            self.assertEqual([a["action"] for a in apply_payload["actions"]], ["installed", "installed"])
-            self.assertTrue((home / ".claude" / "settings.json").is_file())
-            self.assertTrue((home / ".gemini" / "config" / "hooks.json").is_file())
+                out_apply = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_apply):
+                    self.assertEqual(cli_mod.main(["integrate", "--cli", "claude", "--cli", "agy", "--json"]), 0)
+                apply_payload = json.loads(out_apply.getvalue())
+                self.assertTrue(apply_payload["ok"])
+                self.assertEqual([a["action"] for a in apply_payload["actions"]], ["installed", "installed"])
+                self.assertTrue((home / ".claude" / "settings.json").is_file())
+                self.assertTrue((home / ".gemini" / "config" / "hooks.json").is_file())
 
-            out_un = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_un):
-                self.assertEqual(cli_mod.main(["integrate", "--uninstall", "--cli", "claude,agy", "--json"]), 0)
-            un_payload = json.loads(out_un.getvalue())
-            self.assertTrue(un_payload["ok"])
-            self.assertEqual(un_payload["mode"], "uninstall")
-            self.assertEqual([a["action"] for a in un_payload["actions"]], ["uninstalled", "uninstalled"])
+                out_un = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_un):
+                    self.assertEqual(cli_mod.main(["integrate", "--uninstall", "--cli", "claude,agy", "--json"]), 0)
+                un_payload = json.loads(out_un.getvalue())
+                self.assertTrue(un_payload["ok"])
+                self.assertEqual(un_payload["mode"], "uninstall")
+                self.assertEqual([a["action"] for a in un_payload["actions"]], ["uninstalled", "uninstalled"])
 
-            # Invalid CLI returns exit code 2
-            err_bad = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr", err_bad):
-                self.assertEqual(cli_mod.main(["integrate", "--cli", "unknown"]), 2)
-            self.assertIn("unsupported CLI target", err_bad.getvalue())
+                # Invalid CLI returns exit code 2
+                err_bad = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr", err_bad):
+                    self.assertEqual(cli_mod.main(["integrate", "--cli", "unknown"]), 2)
+                self.assertIn("unsupported CLI target", err_bad.getvalue())
 
-            # Empty --cli token list returns exit code 2 and lists all integrate targets (incl. powershell)
-            err_empty = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr", err_empty):
-                self.assertEqual(cli_mod.main(["integrate", "--cli", ","]), 2)
-            self.assertIn("claude, codex, agy, powershell", err_empty.getvalue())
+                # Empty --cli token list returns exit code 2 and lists all integrate targets (incl. powershell)
+                err_empty = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr", err_empty):
+                    self.assertEqual(cli_mod.main(["integrate", "--cli", ","]), 2)
+                self.assertIn("claude, codex, agy, powershell", err_empty.getvalue())
 
-            # Corrupt config triggers error action -> non-zero exit code 1
-            (home / ".claude" / "settings.json").write_text("{broken-json", encoding="utf-8")
-            out_err = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_err):
-                self.assertEqual(cli_mod.main(["integrate", "--cli", "claude", "--json"]), 1)
-            err_payload = json.loads(out_err.getvalue())
-            self.assertFalse(err_payload["ok"])
-            self.assertEqual(err_payload["actions"][0]["action"], "error")
+                # Corrupt config triggers error action -> non-zero exit code 1
+                (home / ".claude" / "settings.json").write_text("{broken-json", encoding="utf-8")
+                out_err = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out_err):
+                    self.assertEqual(cli_mod.main(["integrate", "--cli", "claude", "--json"]), 1)
+                err_payload = json.loads(out_err.getvalue())
+                self.assertFalse(err_payload["ok"])
+                self.assertEqual(err_payload["actions"][0]["action"], "error")
 
     def test_cli_integrate_respects_codex_home_and_xdg_cache_home(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2584,7 +2630,11 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             act = applied["actions"][0]
             self.assertEqual(act["action"], "installed")
             self.assertEqual(act["config_path"], str(codex_toml))
-            expected_backup_root = str(custom_cache / "agent-voice-input" / "integrate-backups")
+            expected_backup_root = str(
+                (home / ".agent-voice-input" / "cache" / "integrate-backups")
+                if os.name == "nt"
+                else (custom_cache / "agent-voice-input" / "integrate-backups")
+            )
             self.assertTrue(act["backup_path"].startswith(expected_backup_root), act["backup_path"])
             self.assertTrue(Path(act["backup_path"]).is_file())
             self.assertIn("thread-id", parse_toml(codex_toml.read_text(encoding="utf-8"))["tui"]["terminal_title"])
@@ -3485,7 +3535,16 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             real_avi.mkdir(mode=0o755)
             os.chmod(real_avi, 0o755)
             avi_link = home1 / ".agent-voice-input"
-            avi_link.symlink_to(real_avi)
+            can_symlink = True
+            try:
+                avi_link.symlink_to(real_avi)
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    can_symlink = False
+                    real_avi = avi_link
+                    real_avi.mkdir(mode=0o755)
+                else:
+                    raise
 
             # Seed legacy XDG config to verify one-time migration hint before writing config.toml
             legacy_dir = home1 / ".config" / "agent-voice-input"
@@ -3502,11 +3561,13 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             ):
                 rc1 = cli_mod.main(["init"])
             self.assertEqual(rc1, 0, out1.getvalue())
-            self.assertTrue(avi_link.is_symlink())
-            self.assertEqual(stat.S_IMODE(real_avi.stat().st_mode), 0o755)
-            self.assertEqual(stat.S_IMODE((real_avi / "config.toml").stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE((real_avi / ".env").stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE((real_avi / ".gitignore").stat().st_mode), 0o644)
+            if can_symlink:
+                self.assertTrue(avi_link.is_symlink())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(real_avi.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((real_avi / ".gitignore").stat().st_mode), 0o644)
+            assert_private_file_mode(self, real_avi / "config.toml", 0o600, allow_inherited_from_private_parent=True)
+            assert_private_file_mode(self, real_avi / ".env", 0o600, allow_inherited_from_private_parent=True)
             self.assertEqual((real_avi / ".gitignore").read_text(encoding="utf-8"), "/*\n!/.gitignore\n!/hotwords/\n")
             self.assertIn("Migrate   legacy config found in", out1.getvalue())
 
@@ -3563,8 +3624,9 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 rc_ext = cli_mod.main(["init", "--config", str(ext_toml)])
             self.assertEqual(rc_ext, 0, out_ext.getvalue())
             self.assertTrue(ext_toml.is_file())
-            self.assertEqual(stat.S_IMODE(ext_toml.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(ext_clean.stat().st_mode), 0o755)
+            assert_private_file_mode(self, ext_toml, 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(ext_clean.stat().st_mode), 0o755)
             self.assertFalse((ext_clean / ".env").exists())
             self.assertFalse((ext_clean / ".gitignore").exists())
             self.assertIn("skipped in external --config directory", out_ext.getvalue())
@@ -3598,7 +3660,16 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 harness_hw = root / "harness_hotwords"
                 harness_hw.mkdir(mode=0o755)
                 os.chmod(harness_hw, 0o755)
-                (app_home / "hotwords").symlink_to(harness_hw)
+                can_symlink = True
+                try:
+                    (app_home / "hotwords").symlink_to(harness_hw)
+                except OSError as exc:
+                    if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                        can_symlink = False
+                        harness_hw = app_home / "hotwords"
+                        harness_hw.mkdir(mode=0o700)
+                    else:
+                        raise
 
                 # Legacy XDG file triggers [migrate] in doctor (because config.toml not yet created)
                 legacy_dir = home / ".config" / "agent-voice-input"
@@ -3615,14 +3686,15 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 rc, out_p, err_p = _run_cli(["hotwords", "path"], env)
                 self.assertEqual(rc, 0, err_p)
                 self.assertIn(str(app_home / "hotwords" / "personal.txt"), out_p)
-                self.assertIn("hotwords/ symlink ->", out_p)
-                self.assertIn(os.path.realpath(str(harness_hw)), out_p)
+                if can_symlink:
+                    self.assertIn("hotwords/ symlink ->", out_p)
+                    self.assertIn(os.path.realpath(str(harness_hw)), out_p)
 
                 rc, out_pj, err_pj = _run_cli(["hotwords", "path", "--json"], env)
                 self.assertEqual(rc, 0, err_pj)
                 pj = json.loads(out_pj)
                 self.assertEqual(pj["path"], str(app_home / "hotwords" / "personal.txt"))
-                self.assertTrue(pj["dir_is_symlink"])
+                self.assertEqual(pj["dir_is_symlink"], can_symlink)
                 self.assertEqual(pj["dir_realpath"], os.path.realpath(str(harness_hw)))
 
                 # 2. `hotwords add` + in-place `--pin` upgrade + `remove` (removes all .lower() dups, keeps comments/CRLF)
@@ -3643,8 +3715,13 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertNotIn(b"Alpha", raw_after_rm)
                 self.assertNotIn(b"alpha", raw_after_rm)
                 self.assertIn(b"!Beta\r\n", raw_after_rm)
-                # Ensure directory-fd flock left zero .lock files in symlinked harness_hw
-                self.assertEqual([p.name for p in harness_hw.iterdir()], ["personal.txt"])
+                # Ensure directory-fd flock left zero .lock files in symlinked harness_hw on POSIX
+                # (Windows acquire_dir_lock may place a sidecar .dir.lock in the target dir when no cache sidecar is used).
+                entries_after_rm = [
+                    p.name for p in harness_hw.iterdir()
+                    if not (os.name == "nt" and p.name == ".dir.lock")
+                ]
+                self.assertEqual(entries_after_rm, ["personal.txt"])
 
                 # 3. Diagnostics in `hotwords list` AND zero-text-leak `doctor --json` + `[migrate]` + `[hotwords]`
                 secret_lines = [
@@ -3663,7 +3740,8 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
 
                 rc, out_list, err_list = _run_cli(["hotwords", "list"], env)
                 self.assertEqual(rc, 0, err_list)
-                self.assertIn("Hotwords dir:", out_list)
+                if can_symlink:
+                    self.assertIn("Hotwords dir:", out_list)
                 self.assertIn("[Diagnostics]", out_list)
                 self.assertIn("legacy section header", out_list)
                 self.assertIn("ambiguous alias", out_list)
@@ -3694,7 +3772,8 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 dt = out_doc_txt.getvalue()
                 self.assertIn("[migrate]   INFO legacy config found in", dt)
                 self.assertIn("[hotwords]  WARN ", dt)
-                self.assertIn("symlink ->", dt)
+                if can_symlink:
+                    self.assertIn("symlink ->", dt)
                 self.assertIn("git conflict block(s)", dt)
                 self.assertIn("stage2 overflow", dt)
 
@@ -3713,7 +3792,8 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertIn("legacy config found", doc_obj["migration_hint"])
                 hw_rep = doc_obj["hotwords"]
                 self.assertTrue(hw_rep["exists"])
-                self.assertTrue(hw_rep["dir_is_symlink"])
+                if can_symlink:
+                    self.assertTrue(hw_rep["dir_is_symlink"])
                 self.assertEqual(
                     set(hw_rep["counts"].keys()),
                     {

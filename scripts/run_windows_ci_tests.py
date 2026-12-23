@@ -40,6 +40,8 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_chatgpt_oauth_integration",
     # Cross-platform config, audio, initial silence, cancel, restart guard & capture-lane suites
     "tests.test_config_and_audio",
+    "tests.test_ffmpeg_recorder",
+    "tests.test_cancellable_start_recording",
     "tests.test_initial_silence_alert",
     "tests.test_cancel",
     "tests.test_capture_lane_b1",
@@ -48,11 +50,13 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_phase3b_linear_pipeline",
     "tests.test_batch_a_reliability",
     "tests.test_long_running_resilience",
-    # Cross-platform hotwords, suppress, tail recall, and inline hotword suites
+    "tests.test_concurrency_races",
+    # Cross-platform hotwords, suppress, tail recall, review cycle, and inline hotword suites
     "tests.test_hotwords",
     "tests.test_hotwords_suppress",
     "tests.test_hotwords_tail_recall",
     "tests.test_v019_hotwords",
+    "tests.test_manage_hotwords_review",
     "tests.test_inline_hotwords",
     "tests.test_inline_hotwords_pipeline",
     # Cross-platform general history, persistence, refiner cache, ASR/audio, HUD, diagnose, routing & archive suites
@@ -68,6 +72,8 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_delivery_focus_drift_matrix",
     "tests.test_deferred_paste",
     "tests.test_cross_window_concurrent_journeys",
+    "tests.test_bridge_rpc_and_delivery",
+    "tests.test_desktop_context_v093",
     "tests.test_v018_ping_hud_status",
     "tests.test_v018_batch2_leaf1",
     "tests.test_v018_batch2_leaf2",
@@ -77,10 +83,13 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_v0181_fixes",
     "tests.test_v019_oobe",
     "tests.test_v0191_oobe_polish",
+    "tests.test_onboarding_v010_1",
+    "tests.test_v100_audit_fixes",
     "tests.test_batch1_opus_p2_and_feedback",
     "tests.test_core_scenarios_coverage",
     "tests.test_asr_and_session",
     "tests.test_transcribe",
+    "tests.test_eval_recordings",
     # Local CLI refiners (agy ACP, codex-cli app-server) & CLI integration manager
     "tests.test_agy_refiner",
     "tests.test_refiner_codex_cli",

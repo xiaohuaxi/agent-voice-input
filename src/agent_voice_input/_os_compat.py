@@ -20,6 +20,7 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -60,6 +61,11 @@ _DACL_SECURITY_INFORMATION = 0x00000004
 _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 _SDDL_REVISION_1 = 1
 _ERROR_INSUFFICIENT_BUFFER = 122
+_ACL_SIZE_INFORMATION = 2
+_ACCESS_ALLOWED_ACE_TYPE = 0
+_ACCESS_DENIED_ACE_TYPE = 1
+_ACCESS_ALLOWED_ACE_SID_OFFSET = 8
+_WIN32_PRIVATE_BUILTIN_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
 
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
@@ -140,6 +146,10 @@ class _Win32SecurityApi:
     sizeof: Any
     byref: Any
     wstring_at: Any
+    get_acl_information: Any = None
+    get_ace: Any = None
+    acl_size_info_cls: Any = None
+    string_at: Any = None
 
 
 _WIN32_PROCESS_API: _Win32ProcessApi | None = None
@@ -280,6 +290,13 @@ def _load_win32_security_api() -> _Win32SecurityApi:  # pragma: no cover - Windo
     c_int, c_u32, c_vp, c_wp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p
     p_int, p_u32, p_vp = ctypes.POINTER(c_int), ctypes.POINTER(c_u32), ctypes.POINTER(c_vp)
 
+    class _Win32AclSizeInfo(ctypes.Structure):
+        _fields_ = [
+            ("AceCount", c_u32),
+            ("AclBytesInUse", c_u32),
+            ("AclBytesFree", c_u32),
+        ]
+
     def _bind(dll: Any, name: str, argtypes: list[Any], restype: Any) -> Any:
         fn = getattr(dll, name)
         fn.argtypes, fn.restype = argtypes, restype
@@ -307,6 +324,10 @@ def _load_win32_security_api() -> _Win32SecurityApi:  # pragma: no cover - Windo
         sizeof=ctypes.sizeof,
         byref=ctypes.byref,
         wstring_at=ctypes.wstring_at,
+        get_acl_information=_bind(adv, "GetAclInformation", [c_vp, c_vp, c_u32, c_u32], c_int),
+        get_ace=_bind(adv, "GetAce", [c_vp, c_u32, p_vp], c_int),
+        acl_size_info_cls=_Win32AclSizeInfo,
+        string_at=ctypes.string_at,
     )
     _WIN32_SECURITY_API = api
     return api
@@ -406,6 +427,86 @@ def _win32_path_owner_sid(path: PathLike) -> str:
     finally:
         if sd_ptr.value:
             api.local_free(sd_ptr.value)
+
+
+def _win32_is_dacl_private(path: PathLike) -> bool:
+    """Read-only Win32 binary ACL privacy check (owner == current user, non-NULL DACL, allowed SIDs only)."""
+    try:
+        api = _load_win32_security_api()
+        _, valid_sids = _win32_current_user_sids()
+    except OSError:
+        return False
+    valid_owner_sids = {s.upper() for s in valid_sids}
+    allowed_sids = valid_owner_sids | _WIN32_PRIVATE_BUILTIN_SIDS
+    owner_psid = api.c_void_p(0)
+    dacl_ptr = api.c_void_p(0)
+    sd_ptr = api.c_void_p(0)
+    rc = int(
+        api.get_named_security_info(
+            os.fspath(path),
+            _SE_FILE_OBJECT,
+            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+            api.byref(owner_psid),
+            None,
+            api.byref(dacl_ptr),
+            None,
+            api.byref(sd_ptr),
+        )
+    )
+    try:
+        if rc != 0 or not owner_psid.value or not dacl_ptr.value:
+            return False
+        try:
+            owner_sid = _win32_sid_ptr_to_string(api, owner_psid.value)
+        except OSError:
+            return False
+        if owner_sid.upper() not in valid_owner_sids:
+            return False
+        acl_info = api.acl_size_info_cls()
+        if not api.get_acl_information(
+            dacl_ptr.value,
+            api.byref(acl_info),
+            api.sizeof(acl_info),
+            _ACL_SIZE_INFORMATION,
+        ):
+            return False
+        for idx in range(int(acl_info.AceCount)):
+            ace_ptr = api.c_void_p(0)
+            if not api.get_ace(dacl_ptr.value, idx, api.byref(ace_ptr)) or not ace_ptr.value:
+                return False
+            hdr = api.string_at(ace_ptr.value, 4)
+            if len(hdr) != 4:
+                return False
+            ace_type, _ace_flags, ace_size = struct.unpack("<BBH", hdr)
+            if ace_type == _ACCESS_DENIED_ACE_TYPE:
+                continue
+            if ace_type != _ACCESS_ALLOWED_ACE_TYPE or ace_size <= _ACCESS_ALLOWED_ACE_SID_OFFSET:
+                return False
+            ace_sid_ptr = int(ace_ptr.value) + _ACCESS_ALLOWED_ACE_SID_OFFSET
+            try:
+                ace_sid = _win32_sid_ptr_to_string(api, ace_sid_ptr)
+            except OSError:
+                return False
+            if ace_sid.upper() not in allowed_sids:
+                return False
+        return True
+    finally:
+        if sd_ptr.value:
+            api.local_free(sd_ptr.value)
+
+
+def is_private_path(path: PathLike, *, expected_uid: int | None = None) -> bool:
+    """Read-only check that ``path`` is a non-link path restricted to the current user (never mutates ACL/mode)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if is_reparse_link(st):
+        return False
+    if is_windows():
+        return _win32_is_dacl_private(path)
+    uid = os.getuid() if expected_uid is None else expected_uid
+    return st.st_uid == uid and (st.st_mode & 0o077) == 0
 
 
 def is_owned_by_current_user(
@@ -3810,6 +3911,7 @@ __all__ = [
     "is_hermetic_env",
     "is_launchable_local_cli",
     "is_owned_by_current_user",
+    "is_private_path",
     "is_process_tree_alive",
     "is_reparse_link",
     "is_windows",

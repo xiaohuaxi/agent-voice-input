@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Expanded native Windows CI test matrix to 65 modules with read-only Win32 DACL privacy verification (`scripts/run_windows_ci_tests.py`, `_os_compat.py`)**:
+  - Expanded `WINDOWS_CI_TEST_MODULES` from 56 to 65 cross-platform test modules (covering FFmpeg recorder, cancellable recording, concurrency races, hotwords review cycle, bridge RPC/delivery, desktop context, onboarding/audit fixes, and recording evaluation) under the strict zero-silent-skip gate.
+  - Added `_os_compat.is_private_path()` with read-only Win32 binary DACL inspection (verifying owner and allowed/denied ACE SIDs) alongside POSIX mode checks.
+
+### Fixed
+- **Cross-platform Windows compatibility and private-permission hardening (`ffmpeg_recorder.py`, `platform_wsl.py`, skill scripts)**:
+  - Hardened `ffmpeg_recorder.py` process-group termination and `platform_wsl.py` `os.getuid` fallback so Windows execution never relies on POSIX-only `os.killpg` / `SIGKILL` / `os.getuid` APIs.
+  - Hardened `manage-hotwords` and `voice-eval` skill scripts (`extract_corpus.py`, `review_cycle.py`, `review_state.py`, `bench_refiner.py`) for Windows path handling, private temp-file creation, and NTFS DACL privacy checks.
+
 ## [0.28.0] - 2026-12-23
 
 ### Added
