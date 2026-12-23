@@ -72,7 +72,14 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_v018_batch2_leaf1",
     "tests.test_v018_batch2_leaf2",
     "tests.test_v018_batch3a_archive_config",
+    "tests.test_v018_batch3b_fixes",
+    "tests.test_v018_r1_review_fixes",
     "tests.test_v0181_fixes",
+    "tests.test_v019_oobe",
+    "tests.test_v0191_oobe_polish",
+    "tests.test_batch1_opus_p2_and_feedback",
+    "tests.test_core_scenarios_coverage",
+    "tests.test_asr_and_session",
     "tests.test_transcribe",
 )
 

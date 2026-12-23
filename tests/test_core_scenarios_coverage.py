@@ -949,12 +949,14 @@ class TestConfigTomlAndValidationScenarios(unittest.TestCase):
             )
 
             # Corrupt auth/chatgpt.json -> inspect_chatgpt_oauth_status reports storage_error + corrupted
+            from tests._win_test_helpers import harden_private_path
+
             auth_dir = home / ".agent-voice-input" / "auth"
             auth_dir.mkdir(parents=True, mode=0o700)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, is_dir=True)
             store_f = auth_dir / STORE_FILENAME
             store_f.write_text("{corrupt-json", encoding="utf-8")
-            os.chmod(store_f, 0o600)
+            harden_private_path(store_f, is_dir=False)
             st_bad = inspect_chatgpt_oauth_status({"HOME": str(home), "PATH": ""})
             self.assertFalse(st_bad["connected"])
             self.assertEqual(st_bad["status"], "corrupted")
@@ -1566,6 +1568,7 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
         for argv, expected_res in ssh_cases:
             self.assertEqual(extract_ssh_target_from_argv(argv), expected_res, argv)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: Linux _remote_probe /proc symlinks and fcntl.flock")
     def test_remote_probe_inprocess_registry_proc_git_and_compaction(self) -> None:
         self.assertEqual(_remote_probe.run_probe("invalid"), {"ok": False, "reason": "bad_request"})  # type: ignore[arg-type]
         pong = _remote_probe.run_probe({"ping_only": True})

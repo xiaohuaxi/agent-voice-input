@@ -40,6 +40,7 @@ from agent_voice_input.http_transport import (
     urllib_http_transport,
 )
 from agent_voice_input.platform_wsl import to_windows_path
+from tests._win_test_helpers import assert_private_file_mode
 
 
 def _sample_wav_bytes() -> bytes:
@@ -52,7 +53,7 @@ class _KeepAliveTestServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     def handle_error(self, request: object, client_address: object) -> None:
         exc = sys.exc_info()[1]
-        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
             return
         super().handle_error(request, client_address)
 
@@ -84,7 +85,7 @@ class TestBatch3BE1ArchiveFallback(unittest.TestCase):
             self.assertEqual(len(calls), 1, "must break after first timeout without trying AAC")
             self.assertEqual(out.name, "20261127-120000-abcd.wav")
             self.assertEqual(out.read_bytes(), wav)
-            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+            assert_private_file_mode(self, out, 0o600)
             self.assertEqual([p.name for p in rec_dir.iterdir()], ["20261127-120000-abcd.wav"])
 
     def test_oserror_breaks_immediately_to_wav_0600_and_cleans_temps(self) -> None:
@@ -113,7 +114,7 @@ class TestBatch3BE1ArchiveFallback(unittest.TestCase):
             self.assertEqual(len(calls), 1, "must break after first OSError without trying AAC")
             self.assertEqual(out.name, "20261127-120001-ef01.wav")
             self.assertEqual(out.read_bytes(), wav)
-            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+            assert_private_file_mode(self, out, 0o600)
             self.assertEqual([p.name for p in rec_dir.iterdir()], ["20261127-120001-ef01.wav"])
 
     def test_nonzero_returncode_still_tries_aac_fallback(self) -> None:
@@ -145,7 +146,7 @@ class TestBatch3BE1ArchiveFallback(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(out.name, "20261127-120002-1234.m4a")
             self.assertEqual(out.read_bytes(), b"FAKE-M4A-DATA")
-            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+            assert_private_file_mode(self, out, 0o600)
             self.assertEqual([p.name for p in rec_dir.iterdir()], ["20261127-120002-1234.m4a"])
 
 
@@ -467,6 +468,7 @@ class TestBatch3BE3UnixSocketPathLength(unittest.TestCase):
         self.assertIn("107 bytes", str(cm_mac.exception))
         self.assertIn("103-byte", str(cm_mac.exception))
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: AF_UNIX control.sock sun_path byte-length rejection in serve_forever")
     def test_serve_forever_rejects_long_socket_before_starting_bridge_without_leftovers(self) -> None:
         class _DummyPlatform:
             def __init__(self) -> None:

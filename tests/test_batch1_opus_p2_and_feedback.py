@@ -20,6 +20,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from tests._win_test_helpers import harden_private_path  # noqa: E402
 from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_setup as cli_setup_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
@@ -438,7 +439,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
             )
             auth_dir = home / ".agent-voice-input" / "auth"
             auth_dir.mkdir(parents=True, mode=0o700)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, is_dir=True)
             store_path = auth_dir / STORE_FILENAME
             store_path.write_text(
                 json.dumps(
@@ -466,7 +467,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            os.chmod(store_path, 0o600)
+            harden_private_path(store_path, is_dir=False)
             env = {"HOME": str(home), "PATH": ""}
 
             seen: list[str] = []
@@ -760,7 +761,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
         def _seed_oauth(home: Path) -> None:
             auth_dir = home / ".agent-voice-input" / "auth"
             auth_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, is_dir=True)
             store_path = auth_dir / STORE_FILENAME
             store_path.write_text(
                 json.dumps(
@@ -788,7 +789,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            os.chmod(store_path, 0o600)
+            harden_private_path(store_path, is_dir=False)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1091,7 +1092,7 @@ class TestColdReviewFixes(unittest.TestCase):
             root = Path(td)
             auth_dir = root / "avi_home" / "auth"
             auth_dir.mkdir(parents=True, mode=0o700)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, is_dir=True)
             store_path = auth_dir / STORE_FILENAME
 
             def _write_acct(sub: str, token: str) -> None:
@@ -1121,7 +1122,7 @@ class TestColdReviewFixes(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                os.chmod(store_path, 0o600)
+                harden_private_path(store_path, is_dir=False)
 
             _write_acct("acct-a", "oauth-tok-a-1111")
             env = {"HOME": str(root), "AGENT_VOICE_INPUT_HOME": str(root / "avi_home")}

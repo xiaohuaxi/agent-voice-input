@@ -78,6 +78,7 @@ from agent_voice_input.refiner_responses import (
     _parse_responses_sse_lines,
 )
 from agent_voice_input.session_ctx import SessionTracker
+from tests._win_test_helpers import harden_private_path, write_fake_cli_script
 
 
 def _voiced_wav(duration_sec: float = 0.6) -> bytes:
@@ -485,10 +486,14 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             uid = generate_utterance_id()
             ts = time.time()
 
-            # Fake slow ffmpeg script sleeping 30s
-            slow_ffmpeg = root / "slow_ffmpeg.sh"
-            slow_ffmpeg.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
-            os.chmod(slow_ffmpeg, 0o700)
+            # Fake slow ffmpeg script sleeping well beyond shutdown_grace_sec
+            slow_ffmpeg = write_fake_cli_script(
+                root,
+                "slow_ffmpeg.sh",
+                posix_body="sleep 30\n",
+                win_py_body="import time\ntime.sleep(3.5)\n",
+                mode=0o700,
+            )
 
             res_holder: list[tuple[Path | None, Path | None]] = []
 
@@ -1101,13 +1106,17 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             existing_rt = root / "existing_rt"
             existing_rt.mkdir(mode=0o755)
             os.chmod(existing_rt, 0o755)
+            before_mode = stat.S_IMODE(existing_rt.stat().st_mode)
             env2 = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(existing_rt)}
             with (
                 mock.patch.object(cli_doctor_mod, "_doctor_check_platform", lambda st: None),
                 mock.patch("sys.stdout", new_callable=io.StringIO),
             ):
                 cli_doctor_mod._cmd_doctor(cfg, env2)
-            self.assertEqual(stat.S_IMODE(existing_rt.stat().st_mode), 0o755)
+            if os.name == "nt":
+                self.assertEqual(stat.S_IMODE(existing_rt.stat().st_mode), before_mode)
+            else:
+                self.assertEqual(stat.S_IMODE(existing_rt.stat().st_mode), 0o755)
 
     def test_p2_3_integrate_install_upgrades_legacy_managed_hooks_in_place(self) -> None:
         legacy_claude = next(iter(integrate_mod._LEGACY_CLAUDE_HOOK_COMMANDS))
@@ -1137,12 +1146,20 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            if os.name == "nt":
+                win_hook_script = integrate_mod._windows_hook_script_path(home, None, home_explicit=True)
+                expected_claude_cmd, _ = integrate_mod._build_windows_hook_command(win_hook_script, "claude")
+                expected_agy_cmd, _ = integrate_mod._build_windows_hook_command(win_hook_script, "agy")
+            else:
+                expected_claude_cmd = integrate_mod.CLAUDE_HOOK_COMMAND
+                expected_agy_cmd = integrate_mod.AGY_HOOK_COMMAND
+
             res_c1 = integrate_mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=lambda _: None)
             self.assertEqual(res_c1[0].action, "installed")
             after_c = json.loads(claude_path.read_text(encoding="utf-8"))
             self.assertEqual(
                 after_c["hooks"]["SessionStart"][0]["hooks"][0],
-                {"type": "command", "command": integrate_mod.CLAUDE_HOOK_COMMAND, "timeout": 7},
+                {"type": "command", "command": expected_claude_cmd, "timeout": 7},
             )
             self.assertEqual(
                 after_c["hooks"]["SessionStart"][1]["hooks"][0]["command"],
@@ -1150,7 +1167,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             )
             self.assertEqual(
                 after_c["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
-                integrate_mod.CLAUDE_HOOK_COMMAND,
+                expected_claude_cmd,
             )
             res_c2 = integrate_mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=lambda _: None)
             self.assertEqual(res_c2[0].action, "already_configured")
@@ -1181,10 +1198,10 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             ns = after_a[integrate_mod.AGY_NAMESPACE_KEY]
             self.assertEqual(
                 ns["SessionStart"][0],
-                {"type": "command", "command": integrate_mod.AGY_HOOK_COMMAND, "timeout": 9},
+                {"type": "command", "command": expected_agy_cmd, "timeout": 9},
             )
             self.assertEqual(ns["SessionStart"][1]["command"], chained_agy)
-            self.assertEqual(ns["PreInvocation"][0]["command"], integrate_mod.AGY_HOOK_COMMAND)
+            self.assertEqual(ns["PreInvocation"][0]["command"], expected_agy_cmd)
             res_a2 = integrate_mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=lambda _: None)
             self.assertEqual(res_a2[0].action, "already_configured")
 
@@ -1230,16 +1247,22 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             # Slow fake ffmpeg taking 0.25s before emitting a valid output file;
             # spy wait_recording_archives to verify once waits with the generous bounded safety net
             # (ONCE_ARCHIVE_WAIT_SAFETY_SEC = 15.0s, replacing legacy 4.0s cap and unbounded None).
-            slow_ffmpeg = root / "slow_ffmpeg_ok.sh"
-            slow_ffmpeg.write_text(
-                "#!/bin/sh\n"
-                "sleep 0.25\n"
-                "for last; do :; done\n"
-                "printf 'ID3-FAKE-MP3-DATA' > \"$last\"\n"
-                "exit 0\n",
-                encoding="utf-8",
+            slow_ffmpeg = write_fake_cli_script(
+                root,
+                "slow_ffmpeg_ok.sh",
+                posix_body=(
+                    "sleep 0.25\n"
+                    "for last; do :; done\n"
+                    "printf 'ID3-FAKE-MP3-DATA' > \"$last\"\n"
+                    "exit 0\n"
+                ),
+                win_py_body=(
+                    "import pathlib, sys, time\n"
+                    "time.sleep(0.25)\n"
+                    "pathlib.Path(sys.argv[-1]).write_bytes(b'ID3-FAKE-MP3-DATA')\n"
+                ),
+                mode=0o700,
             )
-            os.chmod(slow_ffmpeg, 0o700)
 
             spawned_threads: list[threading.Thread] = []
             seen_wait_timeouts: list[float | None] = []
@@ -1296,6 +1319,10 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             self.assertEqual(row["audio_file"], f"{res.utterance_id}.mp3")
             self.assertEqual(row["final"], "慢转码一次归档测试")
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX-only: /bin/sh SIGTERM trap and PGID reaping; Windows Job Object tree reaping is covered in test_windows_m3_local_cli_refiners",
+    )
     def test_r2_p1_1_startup_preflight_agy_timeout_reaps_subprocess_group(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1546,16 +1573,17 @@ class TestV018R1ReviewFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pids_file = root / "codex_pids.txt"
-            fake_codex = root / "fake_codex.sh"
-            fake_codex.write_text(
-                f"#!/bin/sh\necho spawned > '{pids_file}'\nexit 1\n",
-                encoding="utf-8",
+            fake_codex = write_fake_cli_script(
+                root,
+                "fake_codex.sh",
+                posix_body=f"echo spawned > '{pids_file}'\nexit 1\n",
+                win_cmd_body=f'echo spawned > "{pids_file}"\r\nexit /b 1\r\n',
+                mode=0o700,
             )
-            os.chmod(fake_codex, 0o700)
 
             auth_dir = root / ".agent-voice-input" / "auth"
             auth_dir.mkdir(parents=True, mode=0o700)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, is_dir=True)
             store_path = auth_dir / STORE_FILENAME
             store_path.write_text(
                 json.dumps(
@@ -1583,7 +1611,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            os.chmod(store_path, 0o600)
+            harden_private_path(store_path, is_dir=False)
 
             cfg = Config(
                 asr=AsrConfig(provider="deepseek", model="deepseek-asr"),
@@ -1664,7 +1692,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             try:
                 dl = time.monotonic() + 3.0
                 while time.monotonic() < dl:
-                    if (rt / "control.sock").exists():
+                    if os.name == "nt" or (rt / "control.sock").exists():
                         try:
                             if send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0).get("ok"):
                                 break
@@ -1696,7 +1724,8 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 self.assertIn(f"pid={os.getpid()}", err_buf.getvalue())
                 self.assertIn(f"initial pid={stale_old_pid}", err_buf.getvalue())
                 self.assertFalse(new_daemon._stop_evt.is_set(), "new daemon instance must NOT be shut down")
-                self.assertTrue((rt / "control.sock").exists())
+                if os.name != "nt":
+                    self.assertTrue((rt / "control.sock").exists())
                 self.assertTrue((rt / "daemon.pid").exists())
                 self.assertTrue(send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0).get("ok"))
 
@@ -1739,25 +1768,29 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             rt_unk.mkdir(mode=0o700)
             env_unk = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_unk)}
             (rt_unk / "control.sock").write_text("sock", encoding="utf-8")
-            import fcntl
+            from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock
 
-            held_fd = os.open(str(rt_unk / "daemon.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            os.fchmod(held_fd, 0o600)
-            fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held_fd = os.open(
+                str(rt_unk / "daemon.lock"),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+            if os.name != "nt":
+                os.fchmod(held_fd, 0o600)
             try:
-                err_unk = io.StringIO()
-                with (
-                    mock.patch(
-                        "agent_voice_input.control_ipc.send_control_command",
-                        side_effect=AssertionError("must not send untargeted shutdown when pid is unknown"),
-                    ),
-                    mock.patch("sys.stderr", err_unk),
-                ):
-                    rc_unk = cli_run_mod._cmd_stop(env_unk, graceful_timeout_sec=0.1, term_timeout_sec=0.1)
+                with _zerokit_file_lock.fd_lock(held_fd, blocking=False):
+                    err_unk = io.StringIO()
+                    with (
+                        mock.patch(
+                            "agent_voice_input.control_ipc.send_control_command",
+                            side_effect=AssertionError("must not send untargeted shutdown when pid is unknown"),
+                        ),
+                        mock.patch("sys.stderr", err_unk),
+                    ):
+                        rc_unk = cli_run_mod._cmd_stop(env_unk, graceful_timeout_sec=0.1, term_timeout_sec=0.1)
                 self.assertEqual(rc_unk, 1)
                 self.assertIn("no initial target pid", err_unk.getvalue())
             finally:
-                fcntl.flock(held_fd, fcntl.LOCK_UN)
                 os.close(held_fd)
 
             # Missing daemon.pid recovered via daemon.lock holder sends targeted expected_pid shutdown

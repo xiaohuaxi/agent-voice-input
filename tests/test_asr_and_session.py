@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1656,6 +1658,12 @@ class AsrProvidersTests(unittest.TestCase):
                 accept_count[0] += 1
                 return sock, addr
 
+            def handle_error(self, request: object, client_address: object) -> None:
+                exc = sys.exc_info()[1]
+                if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+                    return
+                super().handle_error(request, client_address)
+
         no_proxy_env = {
             "HTTP_PROXY": "",
             "HTTPS_PROXY": "",
@@ -2596,12 +2604,13 @@ class SessionCtxTests(unittest.TestCase):
                 agy_lock = presence_dir / f"{agy_cid}.lock"
                 agy_lock.write_text("", encoding="utf-8")
 
-                # Active agy process holding agy_lock in /proc/100/fd/5
-                p100 = proc / "100"
-                (p100 / "fd").mkdir(parents=True)
-                (p100 / "comm").write_text("agy\n", encoding="utf-8")
-                os.symlink(str(root), p100 / "cwd")
-                os.symlink(str(agy_lock), p100 / "fd" / "5")
+                # Active agy process holding agy_lock in /proc/100/fd/5 (POSIX)
+                if os.name != "nt":
+                    p100 = proc / "100"
+                    (p100 / "fd").mkdir(parents=True)
+                    (p100 / "comm").write_text("agy\n", encoding="utf-8")
+                    os.symlink(str(root), p100 / "cwd")
+                    os.symlink(str(agy_lock), p100 / "fd" / "5")
 
                 # Start with compact transcript.jsonl first to test upgrade to transcript_full.jsonl!
                 agy_compact = agy_logs / "transcript.jsonl"
@@ -2626,16 +2635,33 @@ class SessionCtxTests(unittest.TestCase):
                 )
 
                 reg_entry = write_session_registry_entry(
-                    rt, cli="agy", session_id=agy_cid, jsonl_path=str(agy_compact), cwd=str(root)
+                    rt,
+                    cli="agy",
+                    session_id=agy_cid,
+                    jsonl_path=str(agy_compact),
+                    cwd=str(root),
+                    agent_pid=os.getpid() if os.name == "nt" else None,
                 )
-                self.assertEqual(rt.stat().st_mode & 0o777, 0o700)
-                self.assertEqual((rt / "sessions").stat().st_mode & 0o777, 0o700)
-                self.assertEqual(reg_entry.stat().st_mode & 0o777, 0o600)
+                if os.name != "nt":
+                    self.assertEqual(rt.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual((rt / "sessions").stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(reg_entry.stat().st_mode & 0o777, 0o600)
+                else:
+                    from tests._win_test_helpers import assert_private_file_mode
+
+                    assert_private_file_mode(self, reg_entry, 0o600)
             finally:
                 os.umask(old_umask)
 
-            tracker = SessionTracker(home_dir=home, runtime_dir=rt, proc_root=proc)
-            snap0 = tracker.sync_session(window_title="agy · demo-repo [#e6546a7b]")
+            from tests._win_test_helpers import win_live_registry_pid_context
+
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=None if os.name == "nt" else proc,
+            )
+            with win_live_registry_pid_context():
+                snap0 = tracker.sync_session(window_title="agy · demo-repo [#e6546a7b]")
             assert snap0 is not None
             self.assertEqual(
                 list(snap0.clean_turns),
@@ -2822,7 +2848,17 @@ class SessionCtxTests(unittest.TestCase):
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in cl_records) + "\n",
                 encoding="utf-8",
             )
-            cl_snap = tracker.sync_session(window_title="claude [#11223344]")
+            if os.name == "nt":
+                write_session_registry_entry(
+                    rt,
+                    cli="claude",
+                    session_id=cl_sid,
+                    jsonl_path=str(cl_file),
+                    cwd=str(root),
+                    agent_pid=os.getpid(),
+                )
+            with win_live_registry_pid_context():
+                cl_snap = tracker.sync_session(window_title="claude [#11223344]")
             assert cl_snap is not None
             self.assertEqual(
                 list(cl_snap.clean_turns),
@@ -2923,6 +2959,7 @@ class SessionCtxTests(unittest.TestCase):
                 [("user", "旧版会话历史第一句"), ("user", "首句过渡消息")],
             )
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: Linux /proc symlinks and 0777 runtime_dir permission checks")
     def test_proc_scan_zero_msg_window_and_strict_no_guess_on_unmatched_tag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3211,6 +3248,7 @@ class SessionCtxTests(unittest.TestCase):
                 t.join()
             self.assertEqual(errs, [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: fcntl.flock presence lock detection and 0400 mode")
     def test_nonproc_flock_presence_detection_including_readonly_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             lock_file = Path(tmp) / "test.lock"
@@ -3261,19 +3299,24 @@ class SessionCtxTests(unittest.TestCase):
 
             new_rt = xdg / "agent-voice-input"
             old_rt = xdg / "voice-input"
-            old_uid_rt = xdg / f"voice-input-{os.getuid()}"
+            uid = os.getuid() if hasattr(os, "getuid") else 1000
+            old_uid_rt = xdg / f"voice-input-{uid}"
 
             sid_legacy_uid = "aaaa0001-1111-4222-8333-444455556666"
             sid_legacy = "bbbb0002-1111-4222-8333-444455556666"
             sid_shared_old = "cccc0003-0000-4000-8000-000000000001"
             sid_shared_new = "cccc0003-9999-4999-8999-999999999999"
 
+            from tests._win_test_helpers import win_live_registry_pid_context
+
+            win_agent_pid = os.getpid() if os.name == "nt" else None
             write_session_registry_entry(
                 old_uid_rt,
                 cli="claude",
                 session_id=sid_legacy_uid,
                 jsonl_path=str(home / ".claude" / "projects" / "-p" / f"{sid_legacy_uid}.jsonl"),
                 cwd="/tmp/legacy-uid",
+                agent_pid=win_agent_pid,
             )
             write_session_registry_entry(
                 old_rt,
@@ -3281,6 +3324,7 @@ class SessionCtxTests(unittest.TestCase):
                 session_id=sid_legacy,
                 jsonl_path=str(home / ".claude" / "projects" / "-p" / f"{sid_legacy}.jsonl"),
                 cwd="/tmp/legacy",
+                agent_pid=win_agent_pid,
             )
             write_session_registry_entry(
                 old_rt,
@@ -3288,6 +3332,7 @@ class SessionCtxTests(unittest.TestCase):
                 session_id=sid_shared_old,
                 jsonl_path=str(home / ".claude" / "projects" / "-p" / f"{sid_shared_old}.jsonl"),
                 cwd="/tmp/old-shared",
+                agent_pid=win_agent_pid,
             )
 
             # Auto-resolved runtime_dir ignores removed legacy voice-input* directories and resolves agent-voice-input/sessions
@@ -3297,23 +3342,26 @@ class SessionCtxTests(unittest.TestCase):
                 runtime_dir=new_rt,
                 proc_root=empty_proc,
             )
-            self.assertIsNone(tracker.resolve_session("claude [#aaaa0001]"))
-            self.assertIsNone(tracker.resolve_session("claude [#bbbb0002]"))
+            with win_live_registry_pid_context():
+                self.assertIsNone(tracker.resolve_session("claude [#aaaa0001]"))
+                self.assertIsNone(tracker.resolve_session("claude [#bbbb0002]"))
 
-            # Registering in agent-voice-input/sessions resolves cleanly
-            write_session_registry_entry(
-                new_rt,
-                cli="claude",
-                session_id=sid_shared_new,
-                jsonl_path=str(home / ".claude" / "projects" / "-p" / f"{sid_shared_new}.jsonl"),
-                cwd="/tmp/new-shared",
-            )
-            m_shared = tracker.resolve_session("claude [#cccc0003]")
+                # Registering in agent-voice-input/sessions resolves cleanly
+                write_session_registry_entry(
+                    new_rt,
+                    cli="claude",
+                    session_id=sid_shared_new,
+                    jsonl_path=str(home / ".claude" / "projects" / "-p" / f"{sid_shared_new}.jsonl"),
+                    cwd="/tmp/new-shared",
+                    agent_pid=win_agent_pid,
+                )
+                m_shared = tracker.resolve_session("claude [#cccc0003]")
             self.assertIsNotNone(m_shared)
             assert m_shared is not None
             self.assertEqual(m_shared.session_id, sid_shared_new)
             self.assertEqual(m_shared.cwd, "/tmp/new-shared")
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: macOS Ghostty /dev/ttys*, fcntl.flock, and POSIX file:// URI tests")
     def test_ghostty_multi_split_tty_zero_hook_isolation_and_cwd_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3632,10 +3680,20 @@ class SessionCtxTests(unittest.TestCase):
             agy_pres = home / ".gemini" / "antigravity-cli" / "presence"
             agy_pres.mkdir(parents=True)
             agy_lock = agy_pres / f"{agy_cid}.lock"
-            import fcntl
+            agy_lock_fd: int | None = None
+            lock_stack = contextlib.ExitStack()
+            self.addCleanup(lock_stack.close)
+            if os.name != "nt":
+                import fcntl
 
-            agy_lock_fd = os.open(str(agy_lock), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(agy_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                agy_lock_fd = os.open(str(agy_lock), os.O_CREAT | os.O_RDWR, 0o600)
+                lock_stack.callback(os.close, agy_lock_fd)
+                fcntl.flock(agy_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                from tests._win_test_helpers import win_live_registry_pid_context
+
+                agy_lock.write_text("", encoding="utf-8")
+                lock_stack.enter_context(win_live_registry_pid_context())
             agy_logs = home / ".gemini" / "antigravity-cli" / "brain" / agy_cid / ".system_generated" / "logs"
             agy_logs.mkdir(parents=True)
             agy_jsonl = agy_logs / "transcript_full.jsonl"
@@ -3666,7 +3724,8 @@ class SessionCtxTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            write_session_registry_entry(rt, cli="agy", session_id=agy_cid, jsonl_path=str(agy_jsonl), cwd=str(root))
+            win_agent_pid = os.getpid() if os.name == "nt" else None
+            write_session_registry_entry(rt, cli="agy", session_id=agy_cid, jsonl_path=str(agy_jsonl), cwd=str(root), agent_pid=win_agent_pid)
 
             # 2. claude: system/compact_boundary + rich (>=6K) user/isCompactSummary drops pre-compaction turns
             cl_sid = "11223344-5555-4666-8777-888899990000"
@@ -3686,7 +3745,7 @@ class SessionCtxTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            write_session_registry_entry(rt, cli="claude", session_id=cl_sid, jsonl_path=str(cl_jsonl), cwd=str(root))
+            write_session_registry_entry(rt, cli="claude", session_id=cl_sid, jsonl_path=str(cl_jsonl), cwd=str(root), agent_pid=win_agent_pid)
 
             # 3. codex: type="compacted" with rich (>=6K) seed drops pre-compaction turns and keeps retained_context + post-compact turns
             cx_sid = "99887766-1111-4222-8333-444455550000"
@@ -3729,7 +3788,7 @@ class SessionCtxTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            write_session_registry_entry(rt, cli="codex", session_id=cx_sid, jsonl_path=str(cx_jsonl), cwd=str(root))
+            write_session_registry_entry(rt, cli="codex", session_id=cx_sid, jsonl_path=str(cx_jsonl), cwd=str(root), agent_pid=win_agent_pid)
 
             tracker = SessionTracker(home_dir=home, runtime_dir=rt, proc_root=None)
 
@@ -3815,7 +3874,7 @@ class SessionCtxTests(unittest.TestCase):
             self.assertNotIn("NEW_CODEX_REPLY", cx_joined2)
             self.assertIn("LOCAL_COMPACT_SUMMARY", cx_joined2)
             self.assertIn("LEGACY_POST_COMPACT_TURN", cx_joined2)
-            os.close(agy_lock_fd)
+            lock_stack.close()
 
     def test_claude_2_1_330_large_non_dialogue_prefilter_and_false_positive_guard(self) -> None:
         from agent_voice_input import _remote_probe, session_ctx as session_ctx_mod
@@ -3995,8 +4054,18 @@ class SessionCtxTests(unittest.TestCase):
                 user_after,
             ]
             cl_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            from tests._win_test_helpers import win_live_registry_pid_context
+
+            win_pid_stack = contextlib.ExitStack()
+            self.addCleanup(win_pid_stack.close)
+            win_pid_stack.enter_context(win_live_registry_pid_context())
             write_session_registry_entry(
-                rt, cli="claude", session_id=cl_sid, jsonl_path=str(cl_jsonl), cwd=str(ws)
+                rt,
+                cli="claude",
+                session_id=cl_sid,
+                jsonl_path=str(cl_jsonl),
+                cwd=str(ws),
+                agent_pid=os.getpid() if os.name == "nt" else None,
             )
 
             real_loads = json.loads
@@ -4021,7 +4090,7 @@ class SessionCtxTests(unittest.TestCase):
                 ("assistant", quoted_assistant_text.strip()),
                 ("user", "TURN_AFTER_BLOBS"),
             ]
-            self.assertEqual(probe_cwd, str(ws))
+            self.assertEqual(probe_cwd, ws.as_posix() if os.name == "nt" else str(ws))
             self.assertEqual(probe_compactions, 0)
             self.assertEqual(probe_turns, expected_turns)
             # Only the 4 dialogue records + the <=1KB small_attachment hit json.loads; all 5 >1KB non-dialogue lines skipped.
@@ -4170,6 +4239,8 @@ class SessionCtxTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t_redos0, 1.5)
 
     def test_clean_worktree_repo_core_files_and_stage2_spelling_hint(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("git binary not available")
         from agent_voice_input.workspace_ctx import (
             SessionMatch,
             read_repo_core_files,

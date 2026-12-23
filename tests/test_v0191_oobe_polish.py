@@ -815,6 +815,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
 
 
 class TestA7InstallShAndA8PingAndDocs(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: sh execution of install.sh")
     def test_install_sh_upgrade_path_persistence_and_failure_hints(self) -> None:
         script = _REPO_ROOT / "install.sh"
         with tempfile.TemporaryDirectory() as td:
@@ -1046,10 +1047,19 @@ class TestColdReviewFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             a = Path(td) / "a"
             b = Path(td) / "b"
-            a.symlink_to(b)
-            b.symlink_to(a)
-            # Circular symlink must never raise OSError/RuntimeError on any Python version
-            self.assertEqual(compute_config_signature(a, {"HOME": td}), "")
+            if os.name != "nt":
+                a.symlink_to(b)
+                b.symlink_to(a)
+                # Circular symlink must never raise OSError/RuntimeError on any Python version
+                self.assertEqual(compute_config_signature(a, {"HOME": td}), "")
+            else:
+                try:
+                    a.symlink_to(b)
+                    b.symlink_to(a)
+                except OSError:
+                    pass
+                else:
+                    self.assertEqual(compute_config_signature(a, {"HOME": td}), "")
             with mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
                 self.assertEqual(cfg_mod._normalize_sig_path(a), "")
 
@@ -1164,6 +1174,7 @@ class TestColdReviewFixes(unittest.TestCase):
                 ide,
             )
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: sh execution of install.sh")
     def test_p2_6_install_sh_respects_custom_agent_voice_input_home_on_fresh_install(self) -> None:
         script = _REPO_ROOT / "install.sh"
         with tempfile.TemporaryDirectory() as td:
@@ -1293,9 +1304,11 @@ class TestColdReviewFixes(unittest.TestCase):
             self.assertIn("quota/billing error for 'openai'", txt)
 
             # ChatGPT OAuth empty-body 429 -> ChatGPT subscription quota hint (not unauthorized)
+            from tests._win_test_helpers import harden_private_path
+
             auth_dir = home / ".agent-voice-input" / "auth"
             auth_dir.mkdir(parents=True, mode=0o700)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, is_dir=True)
             store_path = auth_dir / STORE_FILENAME
             store_path.write_text(
                 json.dumps(
@@ -1323,7 +1336,7 @@ class TestColdReviewFixes(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            os.chmod(store_path, 0o600)
+            harden_private_path(store_path, is_dir=False)
             cfg_cg = Config(
                 asr=AsrConfig(provider="dashscope"),
                 refiner=RefinerConfig(provider="chatgpt"),
@@ -1345,10 +1358,11 @@ class TestColdReviewFixes(unittest.TestCase):
 
 def _write_connected_chatgpt_oauth(app_home: Path, *, status: str = "connected") -> Path:
     from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+    from tests._win_test_helpers import harden_private_path
 
     auth_dir = app_home / "auth"
     auth_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(auth_dir, 0o700)
+    harden_private_path(auth_dir, is_dir=True)
     store_path = auth_dir / STORE_FILENAME
     store_path.write_text(
         json.dumps(
@@ -1376,16 +1390,14 @@ def _write_connected_chatgpt_oauth(app_home: Path, *, status: str = "connected")
         ),
         encoding="utf-8",
     )
-    os.chmod(store_path, 0o600)
+    harden_private_path(store_path, is_dir=False)
     return auth_dir
 
 
 def _make_fake_exec(directory: Path, name: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    p = directory / name
-    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    p.chmod(0o755)
-    return p
+    from tests._win_test_helpers import write_fake_exe_stub
+
+    return write_fake_exe_stub(directory, name)
 
 
 class AgyOptInTipCliTests(unittest.TestCase):

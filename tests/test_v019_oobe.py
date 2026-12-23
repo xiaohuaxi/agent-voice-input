@@ -171,12 +171,29 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             real_a.write_text('[hotkey]\nkey = "RCommand"\n', encoding="utf-8")
             real_b.write_text('[hotkey]\nkey = "RControl"\n# extra\n', encoding="utf-8")
             link_toml = app_dir / "config.toml"
-            link_toml.symlink_to(real_a)
-            sig_link_a = compute_config_signature(None, env)
-            link_toml.unlink()
-            link_toml.symlink_to(real_b)
-            sig_link_b = compute_config_signature(None, env)
-            self.assertNotEqual(sig_link_a, sig_link_b)
+            if os.name != "nt":
+                link_toml.symlink_to(real_a)
+                sig_link_a = compute_config_signature(None, env)
+                link_toml.unlink()
+                link_toml.symlink_to(real_b)
+                sig_link_b = compute_config_signature(None, env)
+                self.assertNotEqual(sig_link_a, sig_link_b)
+            else:
+                # Windows without SeCreateSymbolicLinkPrivilege raises WinError 1314;
+                # run real symlink check if permitted, otherwise exercise regular config.toml updates.
+                try:
+                    link_toml.symlink_to(real_a)
+                except OSError:
+                    link_toml.write_text(real_a.read_text(encoding="utf-8"), encoding="utf-8")
+                    sig_link_a = compute_config_signature(None, env)
+                    link_toml.write_text(real_b.read_text(encoding="utf-8"), encoding="utf-8")
+                    sig_link_b = compute_config_signature(None, env)
+                else:
+                    sig_link_a = compute_config_signature(None, env)
+                    link_toml.unlink()
+                    link_toml.symlink_to(real_b)
+                    sig_link_b = compute_config_signature(None, env)
+                self.assertNotEqual(sig_link_a, sig_link_b)
 
             # Explicit config_path & AGENT_VOICE_INPUT_CONFIG
             custom_cfg = root / "custom.toml"
@@ -1095,6 +1112,7 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
 
 
 class Roi5InstallScriptPathTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX-only: sh execution of install.sh")
     def test_install_sh_dry_run_and_abnormal_path_quoting(self) -> None:
         script = _REPO_ROOT / "install.sh"
         # 1. sh -n syntax check & --dry-run under set -eu
