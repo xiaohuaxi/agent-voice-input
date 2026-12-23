@@ -12,7 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Expanded `WINDOWS_CI_TEST_MODULES` from 56 to 65 cross-platform test modules (covering FFmpeg recorder, cancellable recording, concurrency races, hotwords review cycle, bridge RPC/delivery, desktop context, onboarding/audit fixes, and recording evaluation) under the strict zero-silent-skip gate.
   - Added `_os_compat.is_private_path()` with read-only Win32 binary DACL inspection (verifying owner and allowed/denied ACE SIDs) alongside POSIX mode checks.
 
+### Changed
+- **Consolidated per-generation Windows shim recording state (`platform_win_shim.py`, `platform_wsl.py`)**:
+  - Grouped the per-generation recording fields (mode, sequence ID, startup/dispatch flags, shim writer, WAV paths, and the 4 buffered early-event fields) into a single `_RecordingSession` dataclass on `WinShimBase`, eliminating split rollback/clear sites and keeping generation-scoped state updates atomic under `_winmm_state_lock`.
+
 ### Fixed
+- **Transient Windows registry sharing conflict retries and concurrency test hardening (`_os_compat.py`, `session_registry.py`, `tests/test_concurrency_races.py`, `tests/test_arch_boundaries.py`)**:
+  - Added `_os_compat.replace_file()` and `_os_compat.open_readonly_file()` to retry transient Windows sharing/access conflicts (`WinError 5`/`32` and CRT `EACCES`) during concurrent session registry reads and atomic replacements, and bounded `prune_stale_session_registry()` directory scans with a monotonic time budget (`0.5s`).
+  - Hardened concurrency race tests against false-green timing races, paced keepalive torture eviction for Windows scheduling jitter, and verified cross-module architecture boundaries.
 - **Cross-platform Windows compatibility and private-permission hardening (`ffmpeg_recorder.py`, `platform_wsl.py`, skill scripts)**:
   - Hardened `ffmpeg_recorder.py` process-group termination and `platform_wsl.py` `os.getuid` fallback so Windows execution never relies on POSIX-only `os.killpg` / `SIGKILL` / `os.getuid` APIs.
   - Hardened `manage-hotwords` and `voice-eval` skill scripts (`extract_corpus.py`, `review_cycle.py`, `review_state.py`, `bench_refiner.py`) for Windows path handling, private temp-file creation, and NTFS DACL privacy checks.

@@ -4112,12 +4112,13 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.assertFalse(proc_b.killed)
 
                 # 3b. stop_recording + rec_release must also stay pinned to the original recording writer A!
+                from agent_voice_input.platform_win_shim import _RecordingSession
+
                 plat._current_shim_writer = orig_cur_writer  # type: ignore[method-assign]
                 writer_a = getattr(proc_a, "_shim_writer_obj")
                 with plat._winmm_state_lock:
                     plat._winmm_gen = 9
-                    plat._rec_mode = "winmm"
-                    plat._rec_writer = writer_a
+                    plat._rec_session = _RecordingSession(gen=9, mode="winmm", writer=writer_a)
 
                 def _reply_on_a(
                     payload: dict[str, Any],
@@ -4280,10 +4281,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             out_w_file.flush()
             self.assertTrue(plat._ready.wait(timeout=2.0), "shim #1 reader did not process ready")
 
+            from agent_voice_input.platform_win_shim import _RecordingSession
+
             with plat._winmm_state_lock:
                 plat._winmm_gen = 3
-                plat._rec_mode = "winmm"
-                plat._rec_writer = writer1
+                plat._rec_session = _RecordingSession(gen=3, mode="winmm", writer=writer1)
 
             # Shim #1 exits BEFORE stdout reaches EOF in _shim_reader.
             proc1.exited = True
@@ -5084,8 +5086,12 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 wplat.start_recording(rt, seq_id=7)
                 with wplat._winmm_state_lock:
                     orig_gen = wplat._winmm_gen
-                    orig_writer = wplat._rec_writer
-                    self.assertEqual(wplat._rec_mode, "winmm")
+                    sess_before = wplat._rec_session
+                    self.assertIsNotNone(sess_before)
+                    assert sess_before is not None
+                    orig_writer = sess_before.writer
+                    self.assertEqual(sess_before.gen, orig_gen)
+                    self.assertEqual(sess_before.mode, "winmm")
                 self.assertIsNotNone(orig_writer)
 
                 # Force zero-byte write timeout (not_sent) on real _ShimWriter by setting deadline to 0.0s.
@@ -5096,9 +5102,13 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
                 # Session state MUST remain intact pointing at the original writer & rec_gen!
                 with wplat._winmm_state_lock:
-                    self.assertEqual(wplat._rec_mode, "winmm")
+                    sess_after = wplat._rec_session
+                    self.assertIsNotNone(sess_after)
+                    assert sess_after is not None
+                    self.assertEqual(sess_after.mode, "winmm")
                     self.assertEqual(wplat._winmm_gen, orig_gen)
-                    self.assertIs(wplat._rec_writer, orig_writer)
+                    self.assertEqual(sess_after.gen, orig_gen)
+                    self.assertIs(sess_after.writer, orig_writer)
 
                 # Shim has NOT received any rec_stop yet (still recording).
                 cmds_before = [
@@ -5391,8 +5401,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 wplat.start_recording(rt, seq_id=9)
                 with wplat._winmm_state_lock:
                     orig_gen = wplat._winmm_gen
-                    orig_writer = wplat._rec_writer
-                    self.assertEqual(wplat._rec_mode, "winmm")
+                    sess_bp = wplat._rec_session
+                    self.assertIsNotNone(sess_bp)
+                    assert sess_bp is not None
+                    orig_writer = sess_bp.writer
+                    self.assertEqual(sess_bp.mode, "winmm")
                 self.assertIsNotNone(orig_writer)
                 assert orig_writer is not None
                 orig_proc = orig_writer.proc
@@ -5421,8 +5434,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     )
 
                 with wplat._winmm_state_lock:
-                    self.assertEqual(wplat._rec_mode, "")
-                    self.assertIsNone(wplat._rec_writer)
+                    self.assertIsNone(wplat._rec_session)
                     self.assertGreater(wplat._winmm_gen, orig_gen)
                 self.assertIsNotNone(
                     orig_proc.poll(),
@@ -5500,8 +5512,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 wplat.start_recording(rt, seq_id=1)
                 with wplat._winmm_state_lock:
                     gen1 = wplat._winmm_gen
-                    writer1 = wplat._rec_writer
-                    self.assertEqual(wplat._rec_mode, "winmm")
+                    sess1 = wplat._rec_session
+                    self.assertIsNotNone(sess1)
+                    assert sess1 is not None
+                    writer1 = sess1.writer
+                    self.assertEqual(sess1.mode, "winmm")
                 self.assertIsNotNone(writer1)
                 assert writer1 is not None
                 proc1 = writer1.proc
@@ -5547,9 +5562,12 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 wplat.start_recording(rt, seq_id=2)
                 with wplat._winmm_state_lock:
                     gen2 = wplat._winmm_gen
-                    writer2 = wplat._rec_writer
-                    self.assertEqual(wplat._rec_mode, "winmm")
-                    self.assertEqual(wplat._active_seq_id, 2)
+                    sess2 = wplat._rec_session
+                    self.assertIsNotNone(sess2)
+                    assert sess2 is not None
+                    writer2 = sess2.writer
+                    self.assertEqual(sess2.mode, "winmm")
+                    self.assertEqual(sess2.seq_id, 2)
                 self.assertGreater(gen2, gen1)
                 self.assertIsNotNone(writer2)
                 assert writer2 is not None
@@ -5565,10 +5583,14 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
                 # Gen2 recording state & shim2 must remain completely intact; orphaned wedged proc1 is reaped.
                 with wplat._winmm_state_lock:
-                    self.assertEqual(wplat._rec_mode, "winmm")
+                    sess2_after = wplat._rec_session
+                    self.assertIsNotNone(sess2_after)
+                    assert sess2_after is not None
+                    self.assertEqual(sess2_after.mode, "winmm")
                     self.assertEqual(wplat._winmm_gen, gen2)
-                    self.assertIs(wplat._rec_writer, writer2)
-                    self.assertEqual(wplat._active_seq_id, 2)
+                    self.assertEqual(sess2_after.gen, gen2)
+                    self.assertIs(sess2_after.writer, writer2)
+                    self.assertEqual(sess2_after.seq_id, 2)
                 self.assertIsNone(proc2.poll(), "gen1 cancel must never kill gen2's new shim")
                 self.assertIs(wplat._shim, proc2)
                 self.assertIsNotNone(proc1.poll(), "wedged gen1 shim1 should still be reaped")
@@ -5634,17 +5656,23 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 wplat.start_recording(rt, seq_id=2)
                 with wplat._winmm_state_lock:
                     gen2 = wplat._winmm_gen
-                    writer2 = wplat._rec_writer
+                    sess2 = wplat._rec_session
+                    self.assertIsNotNone(sess2)
+                    assert sess2 is not None
+                    writer2 = sess2.writer
                 self.assertGreater(gen2, gen1)
 
                 # 1. Direct stale-gen stop_recording() must be a no-op and leave gen2 intact.
                 wav_stale, src_stale = wplat.stop_recording(drain=False, _expected_gen=gen1)
                 self.assertEqual((wav_stale, src_stale), (b"", "winmm"))
                 with wplat._winmm_state_lock:
+                    sess2_chk = wplat._rec_session
+                    self.assertIsNotNone(sess2_chk)
+                    assert sess2_chk is not None
                     self.assertEqual(wplat._winmm_gen, gen2)
-                    self.assertEqual(wplat._rec_mode, "winmm")
-                    self.assertIs(wplat._rec_writer, writer2)
-                    self.assertEqual(wplat._active_seq_id, 2)
+                    self.assertEqual(sess2_chk.mode, "winmm")
+                    self.assertIs(sess2_chk.writer, writer2)
+                    self.assertEqual(sess2_chk.seq_id, 2)
 
                 # 2. cancel_recording() forwards orig_gen so a concurrent gen3 started before
                 #    stop_recording() acquires _winmm_state_lock is never stopped.
@@ -5666,10 +5694,13 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.assertEqual(seen_expected, [gen2])
                 with wplat._winmm_state_lock:
                     gen3 = wplat._winmm_gen
+                    sess3 = wplat._rec_session
+                    self.assertIsNotNone(sess3)
+                    assert sess3 is not None
                     self.assertGreater(gen3, gen2)
-                    self.assertEqual(wplat._rec_mode, "winmm")
-                    self.assertIs(wplat._rec_writer, writer2)
-                    self.assertEqual(wplat._active_seq_id, 3)
+                    self.assertEqual(sess3.mode, "winmm")
+                    self.assertIs(sess3.writer, writer2)
+                    self.assertEqual(sess3.seq_id, 3)
 
                 # 3. Backward-compatible stop_recording(drain=False) (default _expected_gen=None) stops gen3.
                 wplat.stop_recording(drain=False)
@@ -5680,7 +5711,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 wplat.close()
 
     def test_stage3a_wsl_cancel_reap_skips_writer_adopted_by_newer_gen(self) -> None:
-        """Stage 3A 0+: cancel_recording() never poisons a writer already adopted by a newer generation, and not_sent rollback preserves _winmm_starting."""
+        """Stage 3A 0+: cancel_recording() never poisons a writer already adopted by a newer generation, and not_sent rollback preserves starting."""
+        from agent_voice_input.platform_win_shim import _RecordingSession
         from agent_voice_input.platform_wsl import WslPlatform
 
         mock_shim_src = (
@@ -5718,30 +5750,37 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 wplat.start_recording(rt, seq_id=1)
                 with wplat._winmm_state_lock:
                     gen1 = wplat._winmm_gen
-                    writer1 = wplat._rec_writer
+                    sess1 = wplat._rec_session
+                    self.assertIsNotNone(sess1)
+                    assert sess1 is not None
+                    writer1 = sess1.writer
                 self.assertIsNotNone(writer1)
                 assert writer1 is not None
                 proc1 = writer1.proc
 
-                # 1. Verify not_sent rollback also restores _winmm_starting when interrupted mid-start.
+                # 1. Verify not_sent rollback also restores starting when interrupted mid-start.
                 with wplat._winmm_state_lock:
-                    wplat._rec_mode = ""
-                    wplat._winmm_starting = True
-                    wplat._winmm_rpc_dispatched = True
+                    assert wplat._rec_session is not None
+                    wplat._rec_session.mode = ""
+                    wplat._rec_session.starting = True
+                    wplat._rec_session.rpc_dispatched = True
                 with mock.patch.object(
                     wplat, "_shim_rpc", side_effect=_ShimWriteTimeout("wedged", write_status="not_sent")
                 ):
                     with self.assertRaises(_ShimWriteTimeout):
                         wplat.stop_recording(drain=False)
                 with wplat._winmm_state_lock:
+                    sess_rb = wplat._rec_session
+                    self.assertIsNotNone(sess_rb)
+                    assert sess_rb is not None
                     self.assertEqual(wplat._winmm_gen, gen1)
-                    self.assertTrue(wplat._winmm_starting)
-                    self.assertTrue(wplat._winmm_rpc_dispatched)
-                    self.assertIs(wplat._rec_writer, writer1)
+                    self.assertTrue(sess_rb.starting)
+                    self.assertTrue(sess_rb.rpc_dispatched)
+                    self.assertIs(sess_rb.writer, writer1)
                     # Restore steady winmm state for the cancel_recording() ownership race check.
-                    wplat._rec_mode = "winmm"
-                    wplat._winmm_starting = False
-                    wplat._winmm_rpc_dispatched = False
+                    sess_rb.mode = "winmm"
+                    sess_rb.starting = False
+                    sess_rb.rpc_dispatched = False
 
                 # 2. If gen2 adopts the same writer1 after cancel_recording() selects reap_writer
                 #    but before _reap_unowned_writer() runs, writer1 must NOT be poisoned/killed.
@@ -5759,9 +5798,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     with wplat._winmm_state_lock:
                         wplat._winmm_gen += 1
                         gen2_holder.append(wplat._winmm_gen)
-                        wplat._rec_mode = "winmm"
-                        wplat._rec_writer = w
-                        wplat._active_seq_id = 2
+                        wplat._rec_session = _RecordingSession(
+                            gen=wplat._winmm_gen, seq_id=2, mode="winmm", writer=w
+                        )
                     orig_reap_unowned(w)
 
                 with (
@@ -5777,19 +5816,152 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.assertEqual(poison_calls, [], "must not poison a writer adopted by a newer generation")
                 self.assertIsNone(proc1.poll(), "adopted shim process must stay alive")
                 with wplat._winmm_state_lock:
+                    sess_adopted = wplat._rec_session
+                    self.assertIsNotNone(sess_adopted)
+                    assert sess_adopted is not None
                     self.assertEqual(wplat._winmm_gen, gen2_holder[0])
-                    self.assertEqual(wplat._rec_mode, "winmm")
-                    self.assertIs(wplat._rec_writer, writer1)
-                    self.assertEqual(wplat._active_seq_id, 2)
+                    self.assertEqual(sess_adopted.mode, "winmm")
+                    self.assertIs(sess_adopted.writer, writer1)
+                    self.assertEqual(sess_adopted.seq_id, 2)
 
                 # 3. Positive control: once unowned, _reap_unowned_writer() reaps writer1 normally.
                 with wplat._winmm_state_lock:
-                    wplat._rec_writer = None
-                    wplat._rec_mode = ""
+                    wplat._rec_session = None
                 wplat._reap_unowned_writer(writer1)
                 self.assertIsNotNone(proc1.poll(), "unowned wedged shim should be reaped")
             finally:
                 gate_file.write_text("go", encoding="utf-8")
+                wplat.close()
+
+    def test_winshim_stop_not_sent_rollback_preserves_and_drains_all_pending_events(self) -> None:
+        """stop_recording() hitting not_sent while starting=True preserves all 4 buffered early events
+        on _RecordingSession and drains them normally when rec_start subsequently completes."""
+        from agent_voice_input.platform_wsl import WslPlatform
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(parents=True, exist_ok=True)
+            wplat = WslPlatform(
+                Config(audio=AudioConfig(wsl_source="wasapi", tail_drain_sec=0.0)),
+                env={"HOME": td},
+            )
+            fake_writer = object()
+            lost_events: list[int | None] = []
+            recovered_events: list[tuple[int, int | None]] = []
+            silence_events: list[tuple[int | None, str]] = []
+            max_dur_events: list[int | None] = []
+            wplat.set_recorder_lost_callback(lambda *, seq_id=None: lost_events.append(seq_id))
+            wplat.set_recorder_recovered_callback(
+                lambda gap_ms, *, seq_id=None: recovered_events.append((gap_ms, seq_id))
+            )
+            wplat.set_silence_alert_callback(lambda seq_id, state: silence_events.append((seq_id, state)))
+            wplat.set_max_duration_callback(lambda seq_id: max_dur_events.append(seq_id))
+
+            try:
+                # Case 1: Buffer all 4 early events during starting=True, trigger not_sent rollback,
+                # verify all 4 fields stay intact on _RecordingSession, then confirm rec_recovered
+                # & rec_lost drain cleanly on rec_start ok=True.
+                def _rpc_case1(req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                    cmd = req.get("cmd")
+                    if cmd == "rec_stop":
+                        raise _ShimWriteTimeout("wedged", write_status="not_sent")
+                    self.assertEqual(cmd, "rec_start")
+                    gen = int(req["rec_gen"])
+                    wplat._on_shim_internal_event({"event": "rec_recovered", "gap_ms": 120, "rec_gen": gen})
+                    wplat._on_shim_internal_event({"event": "rec_silent", "reason": "all_zero", "rec_gen": gen})
+                    wplat._on_shim_internal_event({"event": "rec_max_duration", "rec_gen": gen})
+                    wplat._on_shim_internal_event(
+                        {"event": "rec_lost", "reason": "wasapi_unplugged", "rec_gen": gen}
+                    )
+                    self.assertEqual(
+                        (lost_events, recovered_events, silence_events, max_dur_events),
+                        ([], [], [], []),
+                    )
+                    with self.assertRaises(_ShimWriteTimeout) as wctx:
+                        wplat.stop_recording(drain=False)
+                    self.assertEqual(wctx.exception.write_status, "not_sent")
+                    with wplat._winmm_state_lock:
+                        sess = wplat._rec_session
+                        self.assertIsNotNone(sess)
+                        assert sess is not None
+                        self.assertEqual(wplat._winmm_gen, gen)
+                        self.assertEqual(sess.gen, gen)
+                        self.assertEqual(sess.seq_id, 101)
+                        self.assertTrue(sess.starting)
+                        self.assertTrue(sess.rpc_dispatched)
+                        self.assertIs(sess.writer, fake_writer)
+                        self.assertEqual(sess.pending_lost_reason, "wasapi_unplugged")
+                        self.assertEqual(sess.pending_recovered_gaps, [120])
+                        self.assertEqual(sess.pending_silence_state, "all_zero")
+                        self.assertTrue(sess.pending_max_duration)
+                    return {"ok": True, "rec_gen": gen}
+
+                with (
+                    mock.patch.object(wplat, "_ensure_shim", return_value=True),
+                    mock.patch.object(wplat, "_current_shim_writer", return_value=fake_writer),
+                    mock.patch.object(wplat, "_shim_rpc", side_effect=_rpc_case1),
+                ):
+                    wplat.start_recording(rt, seq_id=101)
+
+                self.assertEqual(recovered_events, [(120, 101)])
+                self.assertEqual(lost_events, [101])
+                self.assertEqual(silence_events, [])
+                self.assertEqual(max_dur_events, [])
+                self.assertEqual(wplat.last_audio_error, "wasapi_unplugged")
+                with wplat._winmm_state_lock:
+                    sess1 = wplat._rec_session
+                    self.assertIsNotNone(sess1)
+                    assert sess1 is not None
+                    self.assertEqual(sess1.mode, "winmm")
+                    self.assertFalse(sess1.starting)
+                    self.assertFalse(sess1.rpc_dispatched)
+                    self.assertEqual(sess1.pending_lost_reason, "")
+                    self.assertEqual(sess1.pending_recovered_gaps, [])
+                    self.assertEqual(sess1.pending_silence_state, "")
+                    self.assertFalse(sess1.pending_max_duration)
+
+                # Case 2: Buffer rec_silent + rec_max_duration during starting=True, trigger not_sent
+                # rollback, then confirm both drain cleanly when rec_start completes ok=True.
+                lost_events.clear()
+                recovered_events.clear()
+                silence_events.clear()
+                max_dur_events.clear()
+
+                def _rpc_case2(req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                    cmd = req.get("cmd")
+                    if cmd == "rec_stop":
+                        raise _ShimWriteTimeout("wedged", write_status="not_sent")
+                    self.assertEqual(cmd, "rec_start")
+                    gen = int(req["rec_gen"])
+                    wplat._on_shim_internal_event({"event": "rec_silent", "reason": "low_level", "rec_gen": gen})
+                    wplat._on_shim_internal_event({"event": "rec_max_duration", "rec_gen": gen})
+                    with self.assertRaises(_ShimWriteTimeout) as wctx:
+                        wplat.stop_recording(drain=False)
+                    self.assertEqual(wctx.exception.write_status, "not_sent")
+                    with wplat._winmm_state_lock:
+                        sess = wplat._rec_session
+                        self.assertIsNotNone(sess)
+                        assert sess is not None
+                        self.assertEqual(sess.pending_silence_state, "low_level")
+                        self.assertTrue(sess.pending_max_duration)
+                    return {"ok": True, "rec_gen": gen}
+
+                with (
+                    mock.patch.object(wplat, "_ensure_shim", return_value=True),
+                    mock.patch.object(wplat, "_current_shim_writer", return_value=fake_writer),
+                    mock.patch.object(wplat, "_shim_rpc", side_effect=_rpc_case2),
+                ):
+                    wplat.start_recording(rt, seq_id=102)
+
+                self.assertEqual(silence_events, [(102, "low_level")])
+                self.assertEqual(max_dur_events, [102])
+                with wplat._winmm_state_lock:
+                    sess2 = wplat._rec_session
+                    self.assertIsNotNone(sess2)
+                    assert sess2 is not None
+                    self.assertEqual(sess2.pending_silence_state, "")
+                    self.assertFalse(sess2.pending_max_duration)
+            finally:
                 wplat.close()
 
     def test_daemon_stop_not_sent_timeout_cancels_live_windows_capture_and_never_kills_next_gen(
@@ -5874,7 +6046,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     self.assertTrue(start_res.get("ok"), start_res)
                     with wplat._winmm_state_lock:
                         orig_gen = wplat._winmm_gen
-                        self.assertEqual(wplat._rec_mode, "winmm")
+                        self.assertIsNotNone(wplat._rec_session)
+                        assert wplat._rec_session is not None
+                        self.assertEqual(wplat._rec_session.mode, "winmm")
 
                     # Case 1: stop_recording() hits not_sent timeout -> daemon runs bounded cancel_recording()
                     # which sends rec_stop(discard=True, rec_gen=orig_gen) and clears live winmm session.
@@ -5897,8 +6071,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     self.assertEqual(len(cancel_deadlines), 1)
                     self.assertIsNotNone(cancel_deadlines[0])
                     with wplat._winmm_state_lock:
-                        self.assertEqual(wplat._rec_mode, "")
-                        self.assertIsNone(wplat._rec_writer)
+                        self.assertIsNone(wplat._rec_session)
 
                     dl = time.monotonic() + 2.0
                     stop_cmds: list[dict[str, Any]] = []
@@ -5921,7 +6094,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     self.assertTrue(start2.get("ok"), start2)
                     with wplat._winmm_state_lock:
                         self.assertGreater(wplat._winmm_gen, orig_gen)
-                        self.assertEqual(wplat._rec_mode, "winmm")
+                        self.assertIsNotNone(wplat._rec_session)
+                        assert wplat._rec_session is not None
+                        self.assertEqual(wplat._rec_session.mode, "winmm")
 
                     # Case 3: partial write timeout MUST NOT invoke cancel_recording() again.
                     cancel_deadlines.clear()

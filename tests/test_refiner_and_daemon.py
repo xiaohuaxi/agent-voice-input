@@ -3840,7 +3840,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertIn("startup_timeout_no_frames", zero_hang.last_stderr)
             self.assertFalse(zero_hang.is_running)
 
-            # WslPlatform: rec_lost arriving during rec_start RPC before _rec_mode='winmm' is delivered cleanly
+            # WslPlatform: rec_lost arriving during rec_start RPC before _rec_session.mode='winmm' is delivered cleanly
             from agent_voice_input.config import AudioConfig
             from agent_voice_input.platform_wsl import WslPlatform
 
@@ -8098,7 +8098,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 st_c1 = wplat._shim_rpc({"cmd": "dump_state"}, timeout_sec=2.0) or {}
                 self.assertEqual(st_c1.get("rec_cmds"), ["rec_start", "rec_stop"])
                 self.assertIs(st_c1.get("device_recording"), False)
-                self.assertEqual(wplat._rec_mode, "")
+                self.assertIsNone(wplat._rec_session)
 
                 # (c2) Concurrent cancel_recording() BEFORE rec_start writes to stdin -> never inverted ['rec_stop', 'rec_start']
                 wplat._shim_rpc({"cmd": "set_scenario", "mode": "ok_immediate"}, timeout_sec=2.0)
@@ -8150,7 +8150,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 st_c2 = wplat._shim_rpc({"cmd": "dump_state"}, timeout_sec=2.0) or {}
                 self.assertEqual(st_c2.get("rec_cmds"), [])
                 self.assertIs(st_c2.get("device_recording"), False)
-                self.assertEqual(wplat._rec_mode, "")
+                self.assertIsNone(wplat._rec_session)
                 self.assertFalse(pulse_called)
 
                 # (d) Shutdown/close during in-flight rec_start with wsl_source='auto' must NEVER spawn PulseAudio fallback
@@ -10269,7 +10269,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 t_rec0 = time.monotonic()
                 plat_hang.start_recording(rt, seq_id=1)
                 self.assertLess(time.monotonic() - t_rec0, 1.5)
-                self.assertEqual(plat_hang._rec_mode, "pulse")
+                self.assertIsNotNone(plat_hang._rec_session)
+                assert plat_hang._rec_session is not None
+                self.assertEqual(plat_hang._rec_session.mode, "pulse")
                 wav_fb, mode_fb = plat_hang.stop_recording(drain=False)
                 self.assertEqual(mode_fb, "pulse")
                 self.assertGreater(len(wav_fb), 44)

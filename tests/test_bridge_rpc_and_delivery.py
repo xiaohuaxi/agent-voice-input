@@ -369,9 +369,12 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
             self.assertTrue(any(t < 0.8 for t in seen_ks_timeouts), "key_state RPC must be trimmed to remaining window")
 
             # Active PTT recording (>8s) followed by release pastes cleanly!
+            from agent_voice_input.platform_win_shim import _RecordingSession
+
             fake_now[0] = 300.0
             paste_reqs.clear()
-            plat._rec_mode = "winmm"
+            plat._winmm_gen = 1
+            plat._rec_session = _RecordingSession(gen=1, mode="winmm")
             self.assertTrue(plat.is_recording)
 
             def _rpc_long_ptt(
@@ -385,9 +388,9 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
                 del timeout_sec, allow_retry, deadline, raise_not_sent
                 if payload.get("cmd") == "key_state":
                     if fake_now[0] - 300.0 < 8.5:
-                        plat._rec_mode = "winmm"
+                        plat._rec_session = _RecordingSession(gen=1, mode="winmm")
                         return {"ok": True, "hotkey_held": True}
-                    plat._rec_mode = ""
+                    plat._rec_session = None
                     return {"ok": True, "hotkey_held": (fake_now[0] - 300.0) < 9.0}
                 paste_reqs.append(dict(payload))
                 return {"ok": True, "pasted": True, "clipboard": True, "reason": "ok", "fg_process": "WindowsTerminal"}
@@ -412,7 +415,10 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
         self.assertEqual(enqueued, [{"cmd": "beep", "kind": "start", "seq_id": 0}])
 
         # stop_recording drain wakes immediately when close_evt is set (does not sleep full 3.0s).
-        plat._rec_mode = "winmm"
+        from agent_voice_input.platform_win_shim import _RecordingSession
+
+        plat._winmm_gen = 1
+        plat._rec_session = _RecordingSession(gen=1, mode="winmm")
         real_close_evt = plat._close_evt
         drain_wait_entered = threading.Event()
 

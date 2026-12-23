@@ -679,7 +679,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
             seen: list[tuple[int | None, str]] = []
             plat.set_silence_alert_callback(lambda s, st: seen.append((s, st)))
             try:
-                # Case 1: rec_silent arrives while _winmm_starting -> buffered and flushed on ok
+                # Case 1: rec_silent arrives while starting -> buffered and flushed on ok
                 def _rpc_emit_silent(req, **kw):
                     del kw
                     plat._on_shim_internal_event(
@@ -696,7 +696,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
                     plat.start_recording(rt, seq_id=41)
                 self.assertEqual(seen, [(41, "all_zero")])
 
-                # Case 2: rec_silent then rec_audio_active during _winmm_starting -> cleared, nothing emitted
+                # Case 2: rec_silent then rec_audio_active during starting -> cleared, nothing emitted
                 seen.clear()
 
                 def _rpc_emit_silent_then_active(req, **kw):
@@ -1695,7 +1695,7 @@ class TestHostClockAndCountdownAlert(unittest.TestCase):
                 self.assertTrue(fired_evt.wait(timeout=2.0))
                 self.assertEqual(fired, [42])
 
-                # 3) Early rec_max_duration arriving while _winmm_starting is buffered and flushed after rec_start returns
+                # 3) Early rec_max_duration arriving while starting is buffered and flushed after rec_start returns
                 fired.clear()
                 sent_payloads.clear()
 
@@ -1704,7 +1704,7 @@ class TestHostClockAndCountdownAlert(unittest.TestCase):
                     if payload.get("cmd") == "rec_start":
                         g = int(payload["rec_gen"])
                         plat._on_shim_internal_event({"event": "rec_max_duration", "rec_gen": g})
-                        self.assertEqual(fired, [])  # buffered while _winmm_starting=True
+                        self.assertEqual(fired, [])  # buffered while _rec_session.starting=True
                         return {"ok": True, "rec_gen": g}
                     return {"ok": True}
 

@@ -95,7 +95,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 - **DLL Cache**: `win_shim.ps1` hashes PS/CLR version + pointer width + sorted `win_shim/*.cs` into `%LOCALAPPDATA%\agent-voice-input\cache\VoiceWinShim_<16hex>.dll`, falling back to merged in-memory `Add-Type` on `CS0016`/`CS1567`. Cold readiness timeout is `WIN_SHIM_COLD_TIMEOUT_SEC = 180.0s` (aliased as `WSL_SHIM_COLD_TIMEOUT_SEC` in `platform_wsl.py`).
 - **Audio Capture**:
   - `wsl_source = "auto"` prefers Windows WASAPI 16 kHz capture inside `win_shim` (`rec_start` [with optional host-clock `max_duration_sec`] / `rec_stop` base64 WAV / `rec_release` / `rec_cancel`) and falls back to `FfmpegWavRecorder` on WSLg PulseAudio (`/mnt/wslg/PulseServer`, `RDPSource`).
-  - Monotonic `_winmm_gen` (`rec_gen`) correlates `rec_lost`/`rec_recovered`/`rec_silent`/`rec_audio_active`/`rec_max_duration` events; `_rec_writer` pins stop/release to the starting shim.
+  - Monotonic `_winmm_gen` (`rec_gen`) correlates `rec_lost`/`rec_recovered`/`rec_silent`/`rec_audio_active`/`rec_max_duration` events; `_rec_session` (`_RecordingSession`) owns active per-generation state and its `writer` pins stop/release to the starting shim.
   - **Lock invariant**: never nest `_winmm_state_lock` with `JsonlShimMixin._shim_lock`.
 
 | C# File | Role |

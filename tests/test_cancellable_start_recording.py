@@ -414,9 +414,7 @@ class TestWslCancellableStartRecording(unittest.TestCase):
                 self.assertLess(outcome["elapsed"], 1.0)
                 self.assertEqual(pulse_calls, [], "must NEVER fall back to Pulse on cancel")
                 self.assertFalse(plat.is_recording)
-                self.assertEqual(plat._rec_mode, "")
-                self.assertFalse(plat._winmm_starting)
-                self.assertIsNone(plat._rec_writer)
+                self.assertIsNone(plat._rec_session)
 
                 self.assertTrue(discard_seen.wait(timeout=2.0), f"expected rec_stop discard on writer1, got {frames_on_w1}")
                 start_frame = next(f for f in frames_on_w1 if f.get("cmd") == "rec_start")
@@ -640,7 +638,7 @@ class TestWslCancellableStartRecording(unittest.TestCase):
                         if msg.get("cmd") == "rec_start":
                             with plat._winmm_state_lock:
                                 plat._winmm_gen += 1
-                                plat._rec_writer = None
+                                plat._rec_session = None
                             reply = {"type": "reply", "reply": "rec_start", "seq_id": msg["seq_id"], "ok": True}
                             proc1.peer_out.write(json.dumps(reply) + "\n")
                             proc1.peer_out.flush()
@@ -743,7 +741,7 @@ class TestWslCancellableStartRecording(unittest.TestCase):
                 self.assertEqual(outcome["exc"].reason, "pulse_cancel")
                 self.assertLess(outcome["elapsed"], 2.0)
                 self.assertFalse(plat.is_recording)
-                self.assertEqual(plat._rec_mode, "")
+                self.assertIsNone(plat._rec_session)
                 _assert_pid_dead(self, child_pid)
             finally:
                 plat.close()

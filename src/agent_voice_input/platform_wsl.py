@@ -40,6 +40,7 @@ from .platform_win_shim import (
     WIN_STANDALONE_FG_PROBE_TIMEOUT_SEC,
     WIN_WASAPI_REC_START_TIMEOUT_SEC,
     WinShimPlatformBase,
+    _RecordingSession,
     list_win_shim_sources,
     probe_win_shim_host,
     read_win_shim_source,
@@ -303,7 +304,7 @@ class WslPlatform(WinShimPlatformBase):
         return "winmm" if self._use_winmm else "pulse"
 
     def _is_fallback_capture_mode_locked(self) -> bool:
-        return self._rec_mode == "pulse"
+        return self._rec_session is not None and self._rec_session.mode == "pulse"
 
     def _can_fallback_from_wasapi_error(self, exc: Exception, *, loopback: bool) -> bool:
         return (
@@ -314,21 +315,23 @@ class WslPlatform(WinShimPlatformBase):
 
     def _prepare_fallback_capture_locked(self, *, seq_id: int | None) -> int:
         self._winmm_gen += 1
-        self._active_seq_id = seq_id
-        self._rec_mode = "pulse"
+        gen = self._winmm_gen
+        self._rec_session = _RecordingSession(gen=gen, seq_id=seq_id, mode="pulse")
         if isinstance(self._ff_rec, FfmpegWavRecorder):
             self._ff_rec.reset_abort()
-        return self._winmm_gen
+        return gen
 
     def _fire_pulse_silence_state(self, gen: int, seq_id: int | None, state: str) -> None:
         with self._winmm_state_lock:
-            if self._closed or self._winmm_gen != gen or self._rec_mode != "pulse":
+            sess = self._rec_session
+            if self._closed or sess is None or sess.gen != gen or sess.mode != "pulse":
                 return
         invoke_silence_alert_callback(self._silence_alert_cb, seq_id, state)
 
     def _fire_pulse_lost(self, expected_gen: int, expected_seq: int | None) -> None:
         with self._winmm_state_lock:
-            if self._winmm_gen != expected_gen or self._rec_mode != "pulse":
+            sess = self._rec_session
+            if sess is None or sess.gen != expected_gen or sess.mode != "pulse":
                 return
         invoke_recorder_lost_callback(self._recorder_lost_cb, expected_seq)
 
@@ -381,17 +384,15 @@ class WslPlatform(WinShimPlatformBase):
                 )
         except OperationCancelled:
             with self._winmm_state_lock:
-                if self._winmm_gen == p_gen:
-                    self._rec_mode = ""
-                    self._active_seq_id = None
+                if self._rec_session is not None and self._rec_session.gen == p_gen:
+                    self._rec_session = None
             self._ff_rec.stop(drain_sec=0.0)
             raise
         except Exception:
             cancelled_now = cancel_token is not None and cancel_token.is_cancelled()
             with self._winmm_state_lock:
-                if self._winmm_gen == p_gen:
-                    self._rec_mode = ""
-                    self._active_seq_id = None
+                if self._rec_session is not None and self._rec_session.gen == p_gen:
+                    self._rec_session = None
             if cancelled_now:
                 self._ff_rec.stop(drain_sec=0.0)
                 assert cancel_token is not None
@@ -404,11 +405,11 @@ class WslPlatform(WinShimPlatformBase):
         pulse_stats = dict(pulse_stats_fn()) if callable(pulse_stats_fn) else {}
         with self._winmm_state_lock:
             cancelled_post = cancel_token is not None and cancel_token.is_cancelled()
-            if cancelled_post or self._closed or self._winmm_gen != p_gen:
+            sess = self._rec_session
+            if cancelled_post or self._closed or sess is None or sess.gen != p_gen:
                 stale_pulse = True
-                if self._winmm_gen == p_gen:
-                    self._rec_mode = ""
-                    self._active_seq_id = None
+                if sess is not None and sess.gen == p_gen:
+                    self._rec_session = None
             else:
                 self._last_startup_stats = pulse_stats
         if stale_pulse:
@@ -458,7 +459,7 @@ class WslPlatform(WinShimPlatformBase):
     def startup_stats(self) -> dict[str, Any]:
         """Return read-only FFmpeg startup metrics for PulseAudio captures (empty for WASAPI)."""
         with self._winmm_state_lock:
-            is_pulse = self._rec_mode == "pulse"
+            is_pulse = self._rec_session is not None and self._rec_session.mode == "pulse"
             cached = dict(self._last_startup_stats)
         if is_pulse:
             fn = getattr(self._ff_rec, "startup_stats", None)

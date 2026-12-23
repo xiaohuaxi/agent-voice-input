@@ -2258,14 +2258,17 @@ class AudioProcTests(unittest.TestCase):
 
         # 3. WslPlatform (0.65s) & MacOSPlatform (0.20s) pass platform drain on stop, 0.0s on cancel
         from agent_voice_input.platform_macos import MacOSPlatform, _MacRecSession
+        from agent_voice_input.platform_win_shim import _RecordingSession
         from agent_voice_input.platform_wsl import WslPlatform
 
         seen_drains: list[float] = []
         wplat = WslPlatform(Config(), env={})
-        wplat._rec_mode = "pulse"
+        wplat._winmm_gen = 1
+        wplat._rec_session = _RecordingSession(gen=1, mode="pulse")
         wplat._ff_rec.stop = lambda *, drain_sec=0.0: (seen_drains.append(drain_sec) or b"")  # type: ignore[method-assign]
         wplat.stop_recording()
-        wplat._rec_mode = "pulse"
+        wplat._winmm_gen = 2
+        wplat._rec_session = _RecordingSession(gen=2, mode="pulse")
         wplat.cancel_recording()
 
         mplat = MacOSPlatform(Config(), env={})

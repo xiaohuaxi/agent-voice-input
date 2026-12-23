@@ -647,7 +647,9 @@ class TestV100AuditFixes(unittest.TestCase):
                 with mock.patch.object(plat_auto._ff_rec, "start") as m_ff_start:
                     plat_auto.start_recording(tmp / "rt_auto", seq_id=8)
                 self.assertEqual(m_ff_start.call_count, 1)
-                self.assertEqual(plat_auto._rec_mode, "pulse")
+                self.assertIsNotNone(plat_auto._rec_session)
+                assert plat_auto._rec_session is not None
+                self.assertEqual(plat_auto._rec_session.mode, "pulse")
 
                 deadline_a = time.monotonic() + 2.0
                 cmds_auto: list[dict[str, Any]] = []

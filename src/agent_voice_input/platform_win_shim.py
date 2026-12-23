@@ -1,7 +1,7 @@
 """Shared Windows ``win_shim`` platform base (WSL2 + future native Windows, Layer 3).
 
 Owns the single ``win_shim`` JSONL RPC state machine, WASAPI recording generation
-tracking, ``_rec_writer`` ownership, HUD/beep dispatch, clipboard protection,
+tracking, ``_rec_session`` ownership, HUD/beep dispatch, clipboard protection,
 ``SendInput`` paste choreography, and anti-cross-talk foreground rechecks.
 Subclasses supply only thin host-specific launch, standalone probe, and optional
 fallback audio hooks.
@@ -9,6 +9,7 @@ fallback audio hooks.
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -387,6 +388,22 @@ def run_win_shim_key_test(
     return stream_fn(cmd)
 
 
+@dataclass(slots=True)
+class _RecordingSession:
+    """Single-generation recording session state owned under ``_winmm_state_lock``."""
+
+    gen: int
+    seq_id: int | None = None
+    mode: str = ""
+    starting: bool = False
+    rpc_dispatched: bool = False
+    writer: Any = None
+    pending_lost_reason: str = ""
+    pending_recovered_gaps: list[int] = field(default_factory=list)
+    pending_silence_state: str = ""
+    pending_max_duration: bool = False
+
+
 class WinShimPlatformBase(JsonlShimMixin):
     """Shared ``win_shim`` JSONL bridge, WASAPI capture, HUD, and delivery base class."""
 
@@ -415,30 +432,24 @@ class WinShimPlatformBase(JsonlShimMixin):
         self._primary_winmm = bool(use_wasapi)
         self._use_winmm = self._primary_winmm
         self.last_audio_error = ""
-        self._rec_mode = ""
         self._last_startup_stats: dict[str, Any] = {}
         # Recording lifecycle invariants:
         # - Lock order: NEVER nest _winmm_state_lock with JsonlShimMixin._shim_lock (or run shim
         #   RPC / subprocess I/O under either lock).
-        # - _winmm_gen is monotonic across primary and fallback captures; stop_recording() bumps it
-        #   before releasing _winmm_state_lock to invalidate in-flight start_recording() and rolls
-        #   back only on zero-byte write timeout ("not_sent") if no newer generation intervened.
-        # - _winmm_starting buffers early rec_lost/rec_recovered events arriving before rec_start
-        #   replies; _winmm_rpc_dispatched marks that rec_start is about to be / has been sent to
-        #   _rec_writer so concurrent stop/cancel knows to target that writer with rec_stop.
-        # - _rec_writer pins rec_stop/rec_release/reap operations to the shim instance that started
-        #   the capture; _reap_unowned_writer() never poisons a writer owned by an active gen.
+        # - _winmm_gen is monotonic across primary and fallback captures; active per-generation
+        #   state lives in _rec_session (_RecordingSession | None). stop_recording() bumps
+        #   _winmm_gen and detaches _rec_session before releasing _winmm_state_lock to invalidate
+        #   in-flight start_recording(), rolling back the full session (including buffered early
+        #   events) only on zero-byte write timeout ("not_sent") if no newer generation intervened.
+        # - sess.starting buffers early rec_lost/rec_recovered/rec_silent/rec_max_duration events
+        #   arriving before rec_start replies; sess.rpc_dispatched marks that rec_start is about to
+        #   be / has been sent to sess.writer so concurrent stop/cancel targets that writer.
+        # - sess.writer pins rec_stop/rec_release/reap operations to the shim instance that
+        #   started the capture; _reap_unowned_writer() never poisons a writer owned by an active gen.
         self._winmm_state_lock = threading.Lock()
         self._winmm_gen = 0
-        self._active_seq_id: int | None = None
-        self._winmm_starting = False
-        self._winmm_rpc_dispatched = False
+        self._rec_session: _RecordingSession | None = None
         self._last_clipboard_paste_mono: float = 0.0
-        self._rec_writer: Any = None
-        self._pending_winmm_lost_reason = ""
-        self._pending_winmm_recovered_gaps: list[int] = []
-        self._pending_winmm_silence_state = ""
-        self._pending_winmm_max_duration = False
         self._recorder_lost_cb: Callable[..., Any] | None = None
         self._recorder_recovered_cb: Callable[..., Any] | None = None
         self._silence_alert_cb: Callable[..., Any] | None = None
@@ -590,7 +601,8 @@ class WinShimPlatformBase(JsonlShimMixin):
     @property
     def is_recording(self) -> bool:
         with self._winmm_state_lock:
-            return bool(self._rec_mode) or self._winmm_starting
+            sess = self._rec_session
+            return sess is not None and (bool(sess.mode) or sess.starting)
 
     def set_recorder_lost_callback(self, cb: Callable[..., Any] | None) -> None:
         self._recorder_lost_cb = cb
@@ -617,28 +629,28 @@ class WinShimPlatformBase(JsonlShimMixin):
 
     def _on_shim_internal_event(self, msg: dict[str, Any]) -> None:
         ev = str(msg.get("event") or "")
+        if ev not in ("rec_lost", "rec_recovered", "rec_silent", "rec_audio_active", "rec_max_duration"):
+            return
+        ev_gen = self._parse_event_rec_gen(msg)
+        if ev_gen <= 0:
+            return
         if ev == "rec_lost":
-            ev_gen = self._parse_event_rec_gen(msg)
-            if ev_gen <= 0:
-                return
             reason = str(msg.get("reason") or "wasapi_device_lost").strip() or "wasapi_device_lost"
             should_fire = False
             ev_seq: int | None = None
             with self._winmm_state_lock:
-                if ev_gen != self._winmm_gen:
+                sess = self._rec_session
+                if sess is None or ev_gen != sess.gen:
                     return
-                if self._rec_mode == "winmm":
+                if sess.mode == "winmm":
                     self.last_audio_error = reason
                     should_fire = True
-                    ev_seq = self._active_seq_id
-                elif self._winmm_starting:
-                    self._pending_winmm_lost_reason = reason
+                    ev_seq = sess.seq_id
+                elif sess.starting:
+                    sess.pending_lost_reason = reason
             if should_fire:
                 invoke_recorder_lost_callback(self._recorder_lost_cb, ev_seq)
         elif ev == "rec_recovered":
-            ev_gen = self._parse_event_rec_gen(msg)
-            if ev_gen <= 0:
-                return
             try:
                 gap_ms = int(msg.get("gap_ms") or 0)
             except (TypeError, ValueError):
@@ -646,64 +658,59 @@ class WinShimPlatformBase(JsonlShimMixin):
             should_fire_rec = False
             rec_seq: int | None = None
             with self._winmm_state_lock:
-                if ev_gen != self._winmm_gen:
+                sess = self._rec_session
+                if sess is None or ev_gen != sess.gen:
                     return
-                if self._rec_mode == "winmm":
+                if sess.mode == "winmm":
                     should_fire_rec = True
-                    rec_seq = self._active_seq_id
-                elif self._winmm_starting:
-                    self._pending_winmm_recovered_gaps.append(gap_ms)
+                    rec_seq = sess.seq_id
+                elif sess.starting:
+                    sess.pending_recovered_gaps.append(gap_ms)
             if should_fire_rec:
                 invoke_recorder_recovered_callback(self._recorder_recovered_cb, gap_ms, rec_seq)
         elif ev == "rec_silent":
-            ev_gen = self._parse_event_rec_gen(msg)
-            if ev_gen <= 0:
-                return
             reason = str(msg.get("reason") or "").strip().lower()
             if reason not in ("all_zero", "low_level"):
                 return
             should_fire_sil = False
             sil_seq: int | None = None
             with self._winmm_state_lock:
-                if ev_gen != self._winmm_gen:
+                sess = self._rec_session
+                if sess is None or ev_gen != sess.gen:
                     return
-                if self._rec_mode == "winmm":
+                if sess.mode == "winmm":
                     should_fire_sil = True
-                    sil_seq = self._active_seq_id
-                elif self._winmm_starting:
-                    self._pending_winmm_silence_state = reason
+                    sil_seq = sess.seq_id
+                elif sess.starting:
+                    sess.pending_silence_state = reason
             if should_fire_sil:
                 invoke_silence_alert_callback(self._silence_alert_cb, sil_seq, reason)
         elif ev == "rec_audio_active":
-            ev_gen = self._parse_event_rec_gen(msg)
-            if ev_gen <= 0:
-                return
             should_fire_act = False
             act_seq: int | None = None
             with self._winmm_state_lock:
-                if ev_gen != self._winmm_gen:
+                sess = self._rec_session
+                if sess is None or ev_gen != sess.gen:
                     return
-                if self._rec_mode == "winmm":
+                if sess.mode == "winmm":
                     should_fire_act = True
-                    act_seq = self._active_seq_id
-                elif self._winmm_starting:
-                    self._pending_winmm_silence_state = ""
+                    act_seq = sess.seq_id
+                elif sess.starting:
+                    sess.pending_silence_state = ""
             if should_fire_act:
                 invoke_silence_alert_callback(self._silence_alert_cb, act_seq, "active")
-        elif ev == "rec_max_duration":
-            ev_gen = self._parse_event_rec_gen(msg)
-            if ev_gen <= 0:
-                return
+        else:
             should_fire_max = False
             max_seq: int | None = None
             with self._winmm_state_lock:
-                if ev_gen != self._winmm_gen:
+                sess = self._rec_session
+                if sess is None or ev_gen != sess.gen:
                     return
-                if self._rec_mode == "winmm":
+                if sess.mode == "winmm":
                     should_fire_max = True
-                    max_seq = self._active_seq_id
-                elif self._winmm_starting:
-                    self._pending_winmm_max_duration = True
+                    max_seq = sess.seq_id
+                elif sess.starting:
+                    sess.pending_max_duration = True
             if should_fire_max:
                 invoke_max_duration_callback(self._max_duration_cb, max_seq)
 
@@ -879,15 +886,8 @@ class WinShimPlatformBase(JsonlShimMixin):
                     cancel_token.checkpoint()
                 self._winmm_gen += 1
                 my_gen = self._winmm_gen
-                self._active_seq_id = seq_id
-                self._rec_mode = ""
-                self._winmm_starting = True
-                self._winmm_rpc_dispatched = False
-                self._rec_writer = None
-                self._pending_winmm_lost_reason = ""
-                self._pending_winmm_recovered_gaps.clear()
-                self._pending_winmm_silence_state = ""
-                self._pending_winmm_max_duration = False
+                sess = _RecordingSession(gen=my_gen, seq_id=seq_id, starting=True)
+                self._rec_session = sess
             floor_db = float(self.cfg.audio.floor_dbfs)
             req: dict[str, Any] = {
                 "cmd": "rec_start",
@@ -924,10 +924,10 @@ class WinShimPlatformBase(JsonlShimMixin):
                 with self._winmm_state_lock:
                     if cancel_token is not None and cancel_token.is_cancelled():
                         cancel_token.checkpoint()
-                    if self._closed or self._winmm_gen != my_gen:
+                    if self._closed or self._rec_session is not sess:
                         raise self._classify_wasapi_start_error("mic_busy:wasapi_aborted")
-                    self._winmm_rpc_dispatched = True
-                    self._rec_writer = target_writer
+                    sess.rpc_dispatched = True
+                    sess.writer = target_writer
                 res = (
                     self._shim_rpc(
                         req,
@@ -943,16 +943,9 @@ class WinShimPlatformBase(JsonlShimMixin):
                 discard_writer = sent_writer_ref[0]
                 should_discard_cancel = False
                 with self._winmm_state_lock:
-                    if self._winmm_gen == my_gen:
+                    if self._rec_session is sess:
                         should_discard_cancel = (discard_writer is not None) and not self._closed
-                        self._winmm_starting = False
-                        self._winmm_rpc_dispatched = False
-                        self._rec_writer = None
-                        self._active_seq_id = None
-                        self._pending_winmm_lost_reason = ""
-                        self._pending_winmm_recovered_gaps.clear()
-                        self._pending_winmm_silence_state = ""
-                        self._pending_winmm_max_duration = False
+                        self._rec_session = None
                 if should_discard_cancel and discard_writer is not None:
                     self._enqueue_wasapi_discard(my_gen, discard_writer)
                 raise
@@ -962,7 +955,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                 should_discard_winmm = False
                 discard_writer_err = sent_writer_ref[0] or target_writer
                 with self._winmm_state_lock:
-                    if self._winmm_gen == my_gen:
+                    if self._rec_session is sess:
                         # Only send discard when rec_start was fully written and only the reply timed out
                         # (queue.Empty) or was cancelled after send. On write_status=="not_sent" (0 bytes)
                         # or "partial" (writer already closed stdin & reaped shim), never send discard.
@@ -973,14 +966,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                             )
                             and not self._closed
                         )
-                        self._winmm_starting = False
-                        self._winmm_rpc_dispatched = False
-                        self._rec_writer = None
-                        self._active_seq_id = None
-                        self._pending_winmm_lost_reason = ""
-                        self._pending_winmm_recovered_gaps.clear()
-                        self._pending_winmm_silence_state = ""
-                        self._pending_winmm_max_duration = False
+                        self._rec_session = None
                         if (
                             not cancelled_err
                             and not self._closed
@@ -1014,30 +1000,23 @@ class WinShimPlatformBase(JsonlShimMixin):
                 cancelled_ok = False
                 with self._winmm_state_lock:
                     cancelled_ok = cancel_token is not None and cancel_token.is_cancelled()
-                    if cancelled_ok or self._closed or self._winmm_gen != my_gen:
+                    if cancelled_ok or self._closed or self._rec_session is not sess:
                         stale_ok = True
-                        if self._winmm_gen == my_gen:
-                            self._winmm_starting = False
-                            self._winmm_rpc_dispatched = False
-                            self._rec_writer = None
-                            self._active_seq_id = None
-                            self._pending_winmm_lost_reason = ""
-                            self._pending_winmm_recovered_gaps.clear()
-                            self._pending_winmm_silence_state = ""
-                            self._pending_winmm_max_duration = False
+                        if self._rec_session is sess:
+                            self._rec_session = None
                     else:
-                        self._winmm_starting = False
-                        self._winmm_rpc_dispatched = False
-                        self._rec_mode = "winmm"
+                        sess.starting = False
+                        sess.rpc_dispatched = False
+                        sess.mode = "winmm"
                         self._last_startup_stats = {}
-                        early_lost = self._pending_winmm_lost_reason
-                        self._pending_winmm_lost_reason = ""
-                        early_gaps = list(self._pending_winmm_recovered_gaps)
-                        self._pending_winmm_recovered_gaps.clear()
-                        early_silence = self._pending_winmm_silence_state
-                        self._pending_winmm_silence_state = ""
-                        early_max_dur = self._pending_winmm_max_duration
-                        self._pending_winmm_max_duration = False
+                        early_lost = sess.pending_lost_reason
+                        sess.pending_lost_reason = ""
+                        early_gaps = list(sess.pending_recovered_gaps)
+                        sess.pending_recovered_gaps.clear()
+                        early_silence = sess.pending_silence_state
+                        sess.pending_silence_state = ""
+                        early_max_dur = sess.pending_max_duration
+                        sess.pending_max_duration = False
                 if stale_ok:
                     discard_ok_writer = sent_writer_ref[0] or target_writer
                     if not self._closed and discard_ok_writer is not None:
@@ -1063,15 +1042,8 @@ class WinShimPlatformBase(JsonlShimMixin):
                     invoke_max_duration_callback(self._max_duration_cb, seq_id)
                 return
             with self._winmm_state_lock:
-                if self._winmm_gen == my_gen:
-                    self._winmm_starting = False
-                    self._winmm_rpc_dispatched = False
-                    self._rec_writer = None
-                    self._active_seq_id = None
-                    self._pending_winmm_lost_reason = ""
-                    self._pending_winmm_recovered_gaps.clear()
-                    self._pending_winmm_silence_state = ""
-                    self._pending_winmm_max_duration = False
+                if self._rec_session is sess:
+                    self._rec_session = None
             if cancel_token is not None and cancel_token.is_cancelled():
                 cancel_token.checkpoint()
             err = str(res.get("rec_error") or "winmm rec_start failed")
@@ -1098,7 +1070,7 @@ class WinShimPlatformBase(JsonlShimMixin):
         if writer is None:
             return
         with self._winmm_state_lock:
-            if self._closed or self._rec_writer is writer:
+            if self._closed or (self._rec_session is not None and self._rec_session.writer is writer):
                 return
         self._poison_and_reap_writer(writer)
 
@@ -1116,21 +1088,11 @@ class WinShimPlatformBase(JsonlShimMixin):
             stop_gen = self._winmm_gen
             self._winmm_gen += 1
             next_gen = self._winmm_gen
-            prev_seq_id = self._active_seq_id
-            self._active_seq_id = None
-            was_starting = self._winmm_starting
-            was_dispatched = self._winmm_rpc_dispatched
-            rec_writer, self._rec_writer = self._rec_writer, None
-            self._winmm_starting = False
-            self._winmm_rpc_dispatched = False
-            self._pending_winmm_lost_reason = ""
-            self._pending_winmm_recovered_gaps.clear()
-            self._pending_winmm_silence_state = ""
-            self._pending_winmm_max_duration = False
-            mode, self._rec_mode = self._rec_mode, ""
+            sess, self._rec_session = self._rec_session, None
         self._stop_level_streamer()
+        mode = sess.mode if sess is not None else ""
         drain_sec = self.cfg.audio.effective_tail_drain_sec(macos=False) if (drain and mode) else 0.0
-        if mode == "winmm" or was_dispatched:
+        if sess is not None and (mode == "winmm" or sess.rpc_dispatched):
             if self._closed:
                 return b"", "winmm"
             if drain_sec > 0.0:
@@ -1146,7 +1108,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                 rpc_kw: dict[str, Any] = {
                     "timeout_sec": self._rec_stop_timeout_sec,
                     "allow_retry": False,
-                    "target_writer": rec_writer,
+                    "target_writer": sess.writer,
                 }
                 if _deadline is not None:
                     rpc_kw["deadline"] = _deadline
@@ -1160,17 +1122,14 @@ class WinShimPlatformBase(JsonlShimMixin):
                 return wav, "winmm"
             except _ShimWriteTimeout as wto:
                 # Zero bytes entered stdin -> healthy Windows shim never received rec_stop and is
-                # still recording stop_gen. Restore session state so a subsequent cancel_recording()
-                # or retry stop_recording() still targets the same writer and rec_gen.
+                # still recording stop_gen. Restore the full session (including buffered early
+                # events) so a subsequent cancel_recording(), retry stop_recording(), or in-flight
+                # start_recording() completion still targets the same writer and rec_gen.
                 if wto.write_status == "not_sent":
                     with self._winmm_state_lock:
                         if not self._closed and self._winmm_gen == next_gen:
                             self._winmm_gen = stop_gen
-                            self._rec_mode = mode
-                            self._rec_writer = rec_writer
-                            self._winmm_starting = was_starting
-                            self._winmm_rpc_dispatched = was_dispatched
-                            self._active_seq_id = prev_seq_id
+                            self._rec_session = sess
                 raise
             finally:
                 # Only release the Windows single-slot StoppedRecSlot after receiving and decoding
@@ -1181,19 +1140,23 @@ class WinShimPlatformBase(JsonlShimMixin):
                     self._enqueue_shim_async(
                         {"cmd": "rec_release", "rec_gen": stop_gen},
                         deadline_sec=0.25,
-                        writer=rec_writer,
+                        writer=sess.writer,
                     )
         return self._stop_fallback_capture(drain_sec=drain_sec, next_gen=next_gen)
 
     def cancel_recording(self, *, deadline: float | None = None) -> None:
         self._stop_level_streamer()
         with self._winmm_state_lock:
-            is_winmm = self._rec_mode == "winmm" or self._winmm_rpc_dispatched
-            orig_gen = self._winmm_gen if (is_winmm or self._winmm_starting) else 0
-            orig_writer = self._rec_writer if is_winmm else None
+            sess = self._rec_session
+            is_winmm = sess is not None and (sess.mode == "winmm" or sess.rpc_dispatched)
+            orig_gen = sess.gen if (sess is not None and (is_winmm or sess.starting)) else 0
+            orig_writer = sess.writer if is_winmm else None
             expected_gen = (
-                self._winmm_gen
-                if (is_winmm or self._winmm_starting or self._is_fallback_capture_mode_locked())
+                sess.gen
+                if (
+                    sess is not None
+                    and (is_winmm or sess.starting or self._is_fallback_capture_mode_locked())
+                )
                 else None
             )
         try:
@@ -1212,23 +1175,17 @@ class WinShimPlatformBase(JsonlShimMixin):
             with self._winmm_state_lock:
                 if self._closed:
                     return
+                cur = self._rec_session
+                cur_writer = cur.writer if cur is not None else None
                 if (
                     orig_gen > 0
                     and self._winmm_gen == orig_gen
-                    and (orig_writer is None or self._rec_writer is orig_writer)
+                    and (orig_writer is None or cur_writer is orig_writer)
                 ):
-                    reap_writer = self._rec_writer if orig_writer is None else orig_writer
+                    reap_writer = cur_writer if orig_writer is None else orig_writer
                     self._winmm_gen += 1
-                    self._active_seq_id = None
-                    self._rec_writer = None
-                    self._winmm_starting = False
-                    self._winmm_rpc_dispatched = False
-                    self._pending_winmm_lost_reason = ""
-                    self._pending_winmm_recovered_gaps.clear()
-                    self._pending_winmm_silence_state = ""
-                    self._pending_winmm_max_duration = False
-                    self._rec_mode = ""
-                elif orig_writer is not None and self._rec_writer is not orig_writer:
+                    self._rec_session = None
+                elif orig_writer is not None and cur_writer is not orig_writer:
                     reap_writer = orig_writer
             if reap_writer is not None:
                 self._reap_unowned_writer(reap_writer)
