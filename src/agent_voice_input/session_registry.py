@@ -9,7 +9,6 @@ import re
 import stat
 import time
 from typing import Any, Collection, Iterator, Mapping, Sequence
-import uuid
 
 from . import _os_compat
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
@@ -104,34 +103,37 @@ def _is_trusted_local_runtime_dir(rt_dir: Path) -> bool:
     return _os_compat.is_owned_by_current_user(st, expected_uid=posix_uid, path=rt_dir)
 
 
-def _read_trusted_local_registry_json(reg_file: Path) -> dict[str, Any] | None:
-    """Verify parent dirs, non-reparse regular file, owner & mode, and bounded-read JSON (<= 256 KiB)."""
+def _read_trusted_local_registry_json_with_status(
+    reg_file: Path,
+) -> tuple[str, dict[str, Any] | None]:
+    """Read a trusted local registry JSON and classify outcome: ``'ok'``, ``'corrupt'``, or ``'unreadable'``."""
     if _is_unc_or_device_path_str(str(reg_file)):
-        return None
+        return "unreadable", None
     if not _is_trusted_local_runtime_dir(reg_file.parent) or not _is_trusted_local_runtime_dir(
         reg_file.parent.parent
     ):
-        return None
+        return "unreadable", None
     try:
         lst = os.lstat(reg_file)
     except OSError:
-        return None
+        return "unreadable", None
     if _os_compat.is_reparse_link(lst) or not stat.S_ISREG(lst.st_mode):
-        return None
+        return "unreadable", None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = _os_compat.open_readonly_file(reg_file, flags)
     except OSError:
-        return None
+        return "unreadable", None
     try:
         st = os.fstat(fd)
         if (
             not stat.S_ISREG(st.st_mode)
             or not _os_compat.is_owned_by_current_user(st, path=reg_file)
             or _os_compat.has_open_posix_mode(st)
-            or st.st_size > 262144
         ):
-            return None
+            return "unreadable", None
+        if st.st_size > 262144:
+            return "corrupt", None
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -140,10 +142,10 @@ def _read_trusted_local_registry_json(reg_file: Path) -> dict[str, Any] | None:
                 break
             total += len(buf)
             if total > 262144:
-                return None
+                return "corrupt", None
             chunks.append(buf)
     except OSError:
-        return None
+        return "unreadable", None
     finally:
         try:
             os.close(fd)
@@ -152,8 +154,16 @@ def _read_trusted_local_registry_json(reg_file: Path) -> dict[str, Any] | None:
     try:
         obj = json.loads(b"".join(chunks).decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
-        return None
-    return obj if isinstance(obj, dict) else None
+        return "corrupt", None
+    if not isinstance(obj, dict):
+        return "corrupt", None
+    return "ok", obj
+
+
+def _read_trusted_local_registry_json(reg_file: Path) -> dict[str, Any] | None:
+    """Verify parent dirs, non-reparse regular file, owner & mode, and bounded-read JSON (<= 256 KiB)."""
+    _, rec = _read_trusted_local_registry_json_with_status(reg_file)
+    return rec
 
 
 _read_trusted_registry_json = _read_trusted_local_registry_json
@@ -386,8 +396,10 @@ def prune_stale_session_registry(
             if age <= eff_max_age:
                 continue
 
-            rec = _read_trusted_local_registry_json(Path(entry.path))
-            if rec is None:
+            status, rec = _read_trusted_local_registry_json_with_status(Path(entry.path))
+            if status == "unreadable":
+                continue
+            if status == "corrupt" or rec is None:
                 candidates.append((entry.path, inode_id, now - eff_max_age))
                 continue
 
@@ -482,8 +494,6 @@ def write_session_registry_entry(
 
     prefix8 = sid_low[:8]
     target = sessions_dir / f"{cli_low}-{prefix8}.json"
-    nonce = uuid.uuid4().hex[:12]
-    tmp = sessions_dir / f".{cli_low}-{prefix8}.{os.getpid()}.{nonce}.tmp"
     tty_clean = _CTRL_STRIP_RE.sub("", (tty or "").strip())
     eff_tty = normalize_tty_path(tty_clean) or tty_clean
     payload: dict[str, Any] = {
@@ -510,38 +520,12 @@ def write_session_registry_entry(
     if lfd is None:
         raise OSError(f"cannot acquire session registry lock in {sessions_dir}")
     try:
-        open_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_BINARY", 0)
+        _os_compat.atomic_write_private_bytes(
+            target,
+            (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"),
+            mode=0o600,
+            dir_sync=False,
         )
-        fd = os.open(str(tmp), open_flags, 0o600)
-        try:
-            _os_compat.fchmod_private(fd, 0o600)
-            os.write(fd, (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        else:
-            os.close(fd)
-        try:
-            _os_compat.harden_private_acl(tmp, is_dir=False)
-            _os_compat.replace_file(tmp, target)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
     finally:
         _release_registry_flock(lfd)
 

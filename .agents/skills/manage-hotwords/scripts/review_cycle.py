@@ -2077,17 +2077,12 @@ def run_verify(
         ev_forb = ec.resolve_cache_dir(env=eff_env) / "eval-runs"
         forb_roots = ec._build_forbidden_roots(tr_forb, ev_forb, env=eff_env)
         ec._assert_outside_forbidden(Path(os.path.realpath(str(target_out))), forb_roots)
-    target_out.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    tmp_out = target_out.parent / f".{target_out.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    try:
-        ec._write_private_exclusive(tmp_out, json.dumps(verified_delta, ensure_ascii=False, indent=2) + "\n")
-        os.replace(tmp_out, target_out)
-    except Exception:
-        try:
-            tmp_out.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    _os_compat.atomic_write_private_bytes(
+        target_out,
+        (json.dumps(verified_delta, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        mode=0o600,
+        ensure_parent=True,
+    )
 
     return {
         "ok": verified_delta["ok"],

@@ -99,12 +99,13 @@ Ordinary dictation without an explicit inline hotword command (§7) never auto-e
 
 ## 5. Lock Ordering, Atomic Writes & Crash Recovery
 
-- **Zero `.lock` files** (keeps git dotfiles clean): directory-fd `fcntl.flock(LOCK_EX)` global lock order (`review_and_hotwords_lock`):
+- **Directory locks without polluting external git dotfiles** (`_os_compat.acquire_dir_lock`, global lock order `review_and_hotwords_lock`):
+  - POSIX uses directory-fd `fcntl.flock(LOCK_EX)` (zero `.lock` files); Windows uses `.dir.lock` inside managed `app_home` and a managed runtime sidecar lock (`<runtime_dir>/locks/hotwords-<sha256[:16]>.lock`) for external directories so git dotfiles stay clean.
   1. `realpath(<app_home>)` (`app_home_lock`, protects `hotwords-review.json`).
   2. `realpath(hotwords/)` (`hotwords_edit_lock`, mutex with CLI `hotwords add/remove`; deduped by `(st_dev, st_ino)`).
 - Compute/AI/UI runs unlocked; microsecond lock only in `commit-dreaming` / `apply` (`set-note` takes `app_home_lock` only) via `replace_hotwords_file_if_unchanged(..., already_locked=True)`.
 - **Atomic writes & 3-file order (no WAL)**:
-  - `atomic_write_review_state` (`2 MiB`, `py_zerokit.atomic_io.atomic_write_bytes`, `0600`, `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync` + `os.replace` + dir `fsync`).
+  - `atomic_write_review_state` (`2 MiB`) and hotwords edits (`_atomic_write_bytes_0600`) both use `_os_compat.atomic_write_private_bytes(..., mode=0o600)`: creates an exclusive `O_CREAT|O_EXCL|O_NOFOLLOW` temp file, tightens POSIX `0600` / Windows protected NTFS DACL **before** writing bytes, loops until all bytes are written, runs `fsync`, replaces atomically via `replace_file` (with Windows transient sharing retries), and `fsync`s the parent directory on POSIX.
   - `apply` writes strictly: **(1) `personal.txt` -> (2) `suppress.txt` -> (3) `hotwords-review.json`**.
 - **Recovery & CAS idempotence**:
   - Half-write crash: `show-pending` read-only reconciles (`reconcile_proposal_item`); next `apply` (incl. empty `decisions: {}`) or `commit-dreaming` converges state.

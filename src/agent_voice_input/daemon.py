@@ -185,7 +185,12 @@ from .platform_macos import MacOSPlatform
 from .platform_windows import WindowsPlatform
 from .platform_wsl import WslPlatform, is_wsl
 from .refiner import PipelineSnapshot, create_refiner, resolve_pipeline_snapshot
-from .refiner_codex_cli import _CODEX_CLI_STATES, CodexRuntimeStatus, _codex_normalize_plan_type
+from .refiner_codex_cli import (
+    _CODEX_CLI_STATES,
+    CodexRuntimeStatus,
+    _codex_normalize_plan_type,
+    _codex_preserves_bin,
+)
 from .refiner_core import BaseRefiner, RefinerResult, make_oauth_http_request_fn
 from .session_ctx import SessionTracker
 from .session_model import SessionSnapshot
@@ -844,10 +849,10 @@ class VoiceInputDaemon:
             rt_bin = self._redact_str(rt.codex_bin).strip() if rt.codex_bin else ""
             if rt_bin:
                 new_bin = rt_bin
-            elif new_state == "missing_cli" or new_cat in ("missing_cli", "config_error"):
-                new_bin = ""
-            else:
+            elif _codex_preserves_bin(new_ready, new_state, new_cat):
                 new_bin = cur_bin
+            else:
+                new_bin = ""
             if new_ready:
                 if not cur_ready or cur_state != "chatgpt" or cur_cat:
                     new_reason = "codex-cli ready (verified via app-server handshake)"

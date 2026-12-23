@@ -225,7 +225,7 @@ def _atomic_write_bytes_0600(
     env: Mapping[str, str] | None = None,
     max_bytes: int = HOTWORDS_MAX_BYTES,
 ) -> None:
-    """Atomically write raw ``payload`` bytes to ``target`` via ``py_zerokit.atomic_io`` (``0600`` + dir ``fsync``)."""
+    """Atomically write raw ``payload`` bytes to ``target`` with pre-write private permissions (``0600`` / NTFS DACL)."""
     if len(payload) > max_bytes:
         raise ConfigError(
             f"edited hotwords file {target} would exceed the {max_bytes // 1024} KiB limit "
@@ -236,7 +236,7 @@ def _atomic_write_bytes_0600(
 
     cache_key = _hotwords_cache_key(target)
     try:
-        _zerokit_atomic_io.atomic_write_bytes(target, payload, mode=0o600)
+        _os_compat.atomic_write_private_bytes(target, payload, mode=0o600)
     except _zerokit_atomic_io.DirectorySyncError:
         # os.replace() already succeeded and new content is visible on disk: evict stale cache first.
         _invalidate_hotwords_cache_entry(cache_key)

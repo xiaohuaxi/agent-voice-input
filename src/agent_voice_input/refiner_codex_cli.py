@@ -1412,6 +1412,13 @@ class _CodexCliWorker:
                 self._on_stopped(self.tree)
 
 
+def _codex_preserves_bin(ready: bool, state: str, status_category: str) -> bool:
+    """Return True when an existing verified ``codex_bin`` remains valid for this status."""
+    return bool(ready) or (
+        state != "missing_cli" and status_category not in ("missing_cli", "config_error")
+    )
+
+
 class CodexCliRefiner(BaseRefiner):
     """Stage 2 text refiner backed by local ``codex app-server`` (ChatGPT subscription, zero tools)."""
 
@@ -1473,6 +1480,11 @@ class CodexCliRefiner(BaseRefiner):
         with self._state_lock:
             self._runtime_status_listener = listener
 
+    def _redact_codex_bin(self, codex_bin: str | None) -> str | None:
+        if codex_bin is None:
+            return None
+        return redact_secrets(codex_bin.strip(), self.env, cfg=self.cfg)
+
     def _record_runtime_status(
         self,
         *,
@@ -1495,11 +1507,7 @@ class CodexCliRefiner(BaseRefiner):
             if ready
             else redact_secrets((reason or "").strip(), self.env, cfg=self.cfg)[:240]
         )
-        explicit_bin = (
-            redact_secrets(codex_bin.strip(), self.env, cfg=self.cfg)
-            if codex_bin is not None
-            else None
-        )
+        explicit_bin = self._redact_codex_bin(codex_bin)
         with self._state_lock:
             if expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq:
                 return False
@@ -1513,7 +1521,7 @@ class CodexCliRefiner(BaseRefiner):
                 norm_plan = ""
             if explicit_bin is not None:
                 norm_bin = explicit_bin
-            elif ready or norm_cat == "usage_limit":
+            elif _codex_preserves_bin(bool(ready), norm_state, norm_cat):
                 norm_bin = prev_bin
             else:
                 norm_bin = ""
@@ -1561,11 +1569,7 @@ class CodexCliRefiner(BaseRefiner):
         """Record a verified 4-step handshake ``plan_type`` without falsely clearing an active ``usage_limit``."""
         norm_plan = _codex_normalize_plan_type(plan_type)
         norm_model = (model or "").strip()
-        norm_bin = (
-            redact_secrets(codex_bin.strip(), self.env, cfg=self.cfg)
-            if codex_bin is not None
-            else ""
-        )
+        norm_bin = self._redact_codex_bin(codex_bin) or ""
         listener: Callable[[CodexRuntimeStatus], None] | None = None
         with self._state_lock:
             if expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq:
@@ -1604,7 +1608,7 @@ class CodexCliRefiner(BaseRefiner):
         notify_listener: bool = False,
     ) -> bool:
         """Sync verified redacted ``codex_bin`` onto any existing runtime snapshot without altering availability state."""
-        norm_bin = redact_secrets((codex_bin or "").strip(), self.env, cfg=self.cfg)
+        norm_bin = self._redact_codex_bin(codex_bin or "") or ""
         if not norm_bin:
             return False
         listener: Callable[[CodexRuntimeStatus], None] | None = None
@@ -1640,11 +1644,7 @@ class CodexCliRefiner(BaseRefiner):
         prior runtime snapshot, initializes a ``ready=True, state="chatgpt"`` snapshot.
         """
         norm_plan = _codex_normalize_plan_type(plan_type)
-        norm_bin = (
-            redact_secrets(codex_bin.strip(), self.env, cfg=self.cfg)
-            if codex_bin is not None
-            else ""
-        )
+        norm_bin = self._redact_codex_bin(codex_bin) or ""
         norm_model = (model or "").strip()
         listener: Callable[[CodexRuntimeStatus], None] | None = None
         snap: CodexRuntimeStatus | None = None

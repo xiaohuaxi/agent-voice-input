@@ -15,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import statistics
 import sys
@@ -1278,60 +1277,13 @@ def _run_inline_hotwords_suite(
     return "\n".join(report_parts).rstrip() + "\n", exit_code
 
 
-def _replace_with_windows_retry(tmp_path: Path, out_p: Path) -> None:
-    if os.name == "nt":
-        for delay in (0.01, 0.03, 0.08):
-            try:
-                os.replace(str(tmp_path), str(out_p))
-                return
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) not in (5, 32):
-                    raise
-                time.sleep(delay)
-    os.replace(str(tmp_path), str(out_p))
-
-
 def _write_private_report(out_p: Path, text: str) -> None:
-    data = text.encode("utf-8")
-    if not out_p.parent.exists():
-        _os_compat.mkdir_private(out_p.parent, 0o700, parents=True, exist_ok=True)
-    tmp_path = out_p.parent / f".{out_p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
+    _os_compat.atomic_write_private_bytes(
+        out_p,
+        text.encode("utf-8"),
+        mode=0o600,
+        ensure_parent=True,
     )
-    fd = os.open(str(tmp_path), flags, 0o600)
-    published = False
-    try:
-        # Harden private permissions on the empty temp file BEFORE writing any bytes.
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        else:
-            _os_compat.chmod_private(tmp_path, 0o600, is_dir=False)
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-        os.fsync(fd)
-        fd_to_close = fd
-        fd = -1
-        os.close(fd_to_close)
-        _replace_with_windows_retry(tmp_path, out_p)
-        published = True
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if not published:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def main(argv: list[str] | None = None) -> int:

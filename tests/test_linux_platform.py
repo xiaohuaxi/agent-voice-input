@@ -7898,6 +7898,176 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
             finally:
                 plat.close()
 
+    def test_hud_final_main_notify_failure_and_backoff_closes_stale_persistent_id(self) -> None:
+        """Finite final main HUD (done/copied) failing or hitting backoff schedules close for stale persistent main ID."""
+        for mode in ("transient_failure", "during_backoff", "persistent_update_ignored", "superseded_by_new_recording"):
+            with self.subTest(mode=mode):
+                clock = [2500.0]
+                notify_calls: list[tuple[int, str, int]] = []
+                closed_ids: list[int] = []
+                close_ev = threading.Event()
+                cleanup_done_ev = threading.Event()
+                next_id = [801]
+                fail_next = [False]
+                timers: list[object] = []
+
+                class _FakeTimer:
+                    def __init__(self, interval: float, fn: object) -> None:
+                        self.interval = float(interval)
+                        self.fn = fn
+                        self.daemon = False
+                        self.started = False
+                        self.cancelled = False
+                        timers.append(self)
+
+                    def start(self) -> None:
+                        self.started = True
+
+                    def cancel(self) -> None:
+                        self.cancelled = True
+
+                    def fire(self) -> None:
+                        self.fn()  # type: ignore[operator]
+
+                def _fake_notify(
+                    *, replaces_id: int, summary: str, expire_ms: int, urgency: int = 1
+                ) -> tuple[bool, int | None]:
+                    del urgency
+                    notify_calls.append((replaces_id, summary, expire_ms))
+                    if fail_next[0]:
+                        fail_next[0] = False
+                        return False, None
+                    nid = replaces_id if replaces_id > 0 else next_id[0]
+                    return True, nid
+
+                def _fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+                    del timeout_sec
+                    closed_ids.append(notify_id)
+                    close_ev.set()
+                    return True
+
+                plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+                orig_cleanup = plat._schedule_stale_hud_cleanup_on_replace_fail
+
+                def _spy_cleanup(notify_item: dict[str, object], replaces_id: int) -> None:
+                    try:
+                        orig_cleanup(notify_item, replaces_id)
+                    finally:
+                        cleanup_done_ev.set()
+
+                with (
+                    mock.patch("agent_voice_input.platform_linux.time.monotonic", side_effect=lambda: clock[0]),
+                    mock.patch("agent_voice_input.platform_linux.threading.Timer", _FakeTimer),
+                    mock.patch.object(plat, "_run_gdbus_notify", side_effect=_fake_notify),
+                    mock.patch.object(plat, "_run_gdbus_close", side_effect=_fake_close),
+                    mock.patch.object(
+                        plat, "_schedule_stale_hud_cleanup_on_replace_fail", side_effect=_spy_cleanup
+                    ),
+                    mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+                    mock.patch("agent_voice_input.platform_linux.HUD_BACKOFF_INITIAL_SEC", 0.05),
+                ):
+                    try:
+                        # Step 1: Persistent recording main notification succeeds with id=801
+                        plat.hud("recording", text="Recording...", layer="main")
+                        with plat._hud_cv:
+                            self.assertTrue(
+                                plat._hud_cv.wait_for(lambda: plat._hud_main_id == 801, timeout=2.0)
+                            )
+                        self.assertEqual(notify_calls, [(0, "Recording...", 0)])
+                        self.assertEqual(timers, [])
+
+                        if mode == "transient_failure":
+                            fail_next[0] = True
+                            plat.hud("done", text="Done", duration_ms=1200, layer="main")
+                            self.assertTrue(cleanup_done_ev.wait(timeout=2.0))
+                            self.assertEqual(
+                                notify_calls, [(0, "Recording...", 0), (801, "Done", 1200)]
+                            )
+                            self.assertEqual(len(timers), 1)
+                            tmr = timers[0]
+                            self.assertTrue(tmr.started)  # type: ignore[attr-defined]
+                            self.assertLess(tmr.interval, 0.5)  # type: ignore[attr-defined]
+                            # Advance virtual clock past backoff, then deterministically fire cleanup timer
+                            clock[0] = plat._hud_backoff_until + 0.1
+                            tmr.fire()  # type: ignore[attr-defined]
+                            self.assertTrue(close_ev.wait(timeout=2.0))
+                            self.assertEqual(closed_ids, [801])
+                            with plat._hud_cv:
+                                self.assertTrue(
+                                    plat._hud_cv.wait_for(lambda: plat._hud_main_id == 0, timeout=2.0)
+                                )
+                        elif mode == "during_backoff":
+                            plat._record_hud_failure()
+                            plat.hud("copied", text="Copied", duration_ms=1500, layer="main")
+                            self.assertTrue(cleanup_done_ev.wait(timeout=2.0))
+                            # Must NOT invoke Notify during backoff; only the initial recording call occurred
+                            self.assertEqual(notify_calls, [(0, "Recording...", 0)])
+                            self.assertEqual(len(timers), 1)
+                            tmr = timers[0]
+                            self.assertTrue(tmr.started)  # type: ignore[attr-defined]
+                            self.assertLess(tmr.interval, 0.5)  # type: ignore[attr-defined]
+                            clock[0] = plat._hud_backoff_until + 0.1
+                            tmr.fire()  # type: ignore[attr-defined]
+                            self.assertTrue(close_ev.wait(timeout=2.0))
+                            self.assertEqual(closed_ids, [801])
+                            with plat._hud_cv:
+                                self.assertTrue(
+                                    plat._hud_cv.wait_for(lambda: plat._hud_main_id == 0, timeout=2.0)
+                                )
+                        elif mode == "persistent_update_ignored":
+                            # Persistent refining update (expire_ms=0) failing must NOT schedule auto-close
+                            fail_next[0] = True
+                            plat.hud("refining", text="Refining...", duration_ms=0, layer="main")
+                            # Deterministic sync AFTER cleanup decision completes
+                            self.assertTrue(cleanup_done_ev.wait(timeout=2.0))
+                            self.assertEqual(
+                                notify_calls, [(0, "Recording...", 0), (801, "Refining...", 0)]
+                            )
+                            self.assertEqual(timers, [])
+                            with plat._hud_cv:
+                                self.assertNotIn("main", plat._hud_timers)
+                                self.assertEqual(plat._hud_pending_closes, [])
+                                self.assertEqual(plat._hud_main_id, 801)
+                            self.assertEqual(closed_ids, [])
+                        else:
+                            # superseded_by_new_recording: done fails -> new recording starts -> firing
+                            # the stale old-gen timer callback MUST NOT close the new recording HUD
+                            fail_next[0] = True
+                            plat.hud("done", text="Done", duration_ms=1200, layer="main")
+                            self.assertTrue(cleanup_done_ev.wait(timeout=2.0))
+                            self.assertEqual(len(timers), 1)
+                            stale_tmr = timers[0]
+                            self.assertTrue(stale_tmr.started)  # type: ignore[attr-defined]
+
+                            clock[0] = plat._hud_backoff_until + 0.1
+                            plat.hud("recording", text="Recording again...", layer="main")
+                            with plat._hud_cv:
+                                self.assertTrue(
+                                    plat._hud_cv.wait_for(
+                                        lambda: plat._hud_pending_main is None
+                                        and plat._hud_main_id_gen == plat._hud_main_gen,
+                                        timeout=2.0,
+                                    )
+                                )
+                            self.assertTrue(stale_tmr.cancelled)  # type: ignore[attr-defined]
+                            # Actively invoke the old-gen callback to prove gen guard blocks late timer race
+                            stale_tmr.fire()  # type: ignore[attr-defined]
+                            with plat._hud_cv:
+                                self.assertEqual(plat._hud_main_id, 801)
+                                self.assertEqual(plat._hud_main_id_gen, plat._hud_main_gen)
+                                self.assertEqual(plat._hud_pending_closes, [])
+                            self.assertEqual(closed_ids, [])
+                            self.assertEqual(
+                                notify_calls,
+                                [
+                                    (0, "Recording...", 0),
+                                    (801, "Done", 1200),
+                                    (801, "Recording again...", 0),
+                                ],
+                            )
+                    finally:
+                        plat.close()
+
     def test_hud_close_transient_failure_retries_and_bounded_max_retries_drops(self) -> None:
         """D-03 / R2-02 / R3-01: failed CloseNotification retries with per-entry backoff without global backoff, and preserves slot ID with exhausted marker on exhaustion."""
         clock = [3000.0]

@@ -788,9 +788,14 @@ class TestCodexCliFastAndPlanType(unittest.TestCase):
                         cli_common_mod._format_codex_cli_fast_tip(st_cleared["pipeline"], cfg=cfg)
                     )
 
-                    # Auth failure clears plan_type from runtime_status and daemon pipeline
+                    # Auth failure clears plan_type from runtime_status and daemon pipeline,
+                    # while consistently preserving verified codex_cli_bin across both refiner and daemon.
                     daemon.refiner._record_runtime_status(
-                        ready=True, state="chatgpt", model="gpt-6.1-terra", plan_type="prolite"
+                        ready=True,
+                        state="chatgpt",
+                        model="gpt-6.1-terra",
+                        plan_type="prolite",
+                        codex_bin="/bin/codex-verified",
                     )
                     daemon._sync_codex_cli_pipeline_status(daemon.refiner)
                     daemon.refiner._record_runtime_status(
@@ -799,9 +804,28 @@ class TestCodexCliFastAndPlanType(unittest.TestCase):
                         status_category="auth_error",
                         reason="not logged in",
                     )
+                    rt_auth = daemon.refiner.runtime_status()
+                    assert rt_auth is not None
+                    self.assertEqual(rt_auth.codex_bin, "/bin/codex-verified")
+                    daemon._sync_codex_cli_pipeline_status(daemon.refiner)
                     st2 = daemon.handle_control({"cmd": "status"})
                     self.assertNotIn("plan_type", st2["pipeline"]["refiner"])
                     self.assertFalse(st2["pipeline"]["refiner"]["ready"])
+                    self.assertEqual(st2["pipeline"]["refiner"]["codex_cli_bin"], "/bin/codex-verified")
+
+                    # config_error / missing_cli without explicit codex_bin clear codex_cli_bin in both refiner & daemon
+                    daemon.refiner._record_runtime_status(
+                        ready=False,
+                        state="error",
+                        status_category="config_error",
+                        reason="bad config",
+                    )
+                    rt_cfg_err = daemon.refiner.runtime_status()
+                    assert rt_cfg_err is not None
+                    self.assertEqual(rt_cfg_err.codex_bin, "")
+                    daemon._sync_codex_cli_pipeline_status(daemon.refiner)
+                    st_cfg_err = daemon.handle_control({"cmd": "status"})
+                    self.assertNotIn("codex_cli_bin", st_cfg_err["pipeline"]["refiner"])
 
                     # Stale expected_missing_seq in _record_handshake_status is rejected
                     self.assertFalse(

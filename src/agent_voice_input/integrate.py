@@ -756,55 +756,45 @@ def _backup_existing_file(real_path: Path, *, cli: str, cache_dir: Path) -> Path
     stamp_dir = ensure_secure_dir(backups_root / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
     raw_bytes = real_path.read_bytes()
     idx = 0
-    open_flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
     while True:
         dst = stamp_dir / (f"{cli}-{real_path.name}" if idx == 0 else f"{cli}-{real_path.name}.{idx}")
         try:
-            fd = os.open(str(dst), open_flags, 0o600)
+            fd = _os_compat.create_private_exclusive_fd(dst, 0o600)
             break
         except FileExistsError:
             idx += 1
-    _os_compat.fchmod_private(fd, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(raw_bytes)
-        f.flush()
-    _os_compat.harden_private_acl(dst, is_dir=False)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(raw_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return dst
 
 
 def _atomic_write_bytes(
     real_path: Path, raw_bytes: bytes, *, mode: int, private_acl: bool = False
 ) -> None:
+    del private_acl
     real_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = real_path.parent / f".{real_path.name}.avi.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    open_flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
+    _os_compat.atomic_write_private_bytes(
+        real_path,
+        raw_bytes,
+        mode=mode,
+        ensure_parent=False,
+        dir_sync=False,
     )
-    fd = os.open(str(tmp_path), open_flags, mode)
-    try:
-        _os_compat.fchmod_private(fd, mode)
-        with os.fdopen(fd, "wb") as f:
-            fd = -1
-            f.write(raw_bytes)
-            f.flush()
-        if private_acl:
-            _os_compat.harden_private_acl(tmp_path, is_dir=False)
-        os.replace(tmp_path, real_path)
-    except Exception:
-        if fd >= 0:  # pragma: no cover - fdopen failure guard
-            os.close(fd)
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _atomic_write_text(

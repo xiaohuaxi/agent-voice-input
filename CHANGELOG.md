@@ -14,9 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Consolidated per-generation Windows shim recording state (`platform_win_shim.py`, `platform_wsl.py`)**:
-  - Grouped the per-generation recording fields (mode, sequence ID, startup/dispatch flags, shim writer, WAV paths, and the 4 buffered early-event fields) into a single `_RecordingSession` dataclass on `WinShimBase`, eliminating split rollback/clear sites and keeping generation-scoped state updates atomic under `_winmm_state_lock`.
+  - Grouped the per-generation recording fields (mode, sequence ID, startup/dispatch flags, shim writer, and the 4 buffered early-event fields) into a single `_RecordingSession` dataclass on `WinShimPlatformBase`, eliminating split rollback/clear sites and keeping generation-scoped state updates atomic under `_winmm_state_lock`.
 
 ### Fixed
+- **Unified creation-time private atomic file replacement (`_os_compat.py`, `hotwords_edit.py`, `session_registry.py`, `integrate.py`, skill scripts)**:
+  - Added `_os_compat.create_private_exclusive_fd()` (creating exclusive files on Windows via `CreateFileW(CREATE_NEW, dwShareMode=0)` with a protected private `SECURITY_ATTRIBUTES` DACL at creation time, and on POSIX via `O_CREAT | O_EXCL` + `fchmod`) and `_os_compat.atomic_write_private_bytes()` to eliminate creation-to-ACL and write-time permission windows (including inside wide-permission inheritable Windows parent directories), loop against short `os.write` calls, `fsync`, atomically replace via `replace_file()` with Windows transient sharing retries, and clean up temp files on `BaseException`.
+  - Converged `hotwords_edit.py`, `session_registry.py`, `integrate.py` (including `_backup_existing_file`, with cleanup `OSError` isolation so unlink errors never mask original write/`fsync` failures), `review_state.py`, `review_cycle.py`, and `bench_refiner.py` onto the unified private file creation / atomic replacement helpers, deleting duplicated per-file atomic write & Windows retry implementations.
+- **Linux finite final main notification cleanup on D-Bus failure/backoff (`platform_linux.py`)**:
+  - Extended post-backoff stale HUD cleanup (`_schedule_stale_hud_cleanup_on_replace_fail`) from `toast` to finite-duration `main` notifications (`done` / `copied`, `expire_ms > 0`), preventing old persistent `recording`/`recognizing`/`refining` notifications from lingering on desktop when the final main notification fails or hits D-Bus backoff.
+- **Distinguished transient read failures from corrupt entries in session registry pruning (`session_registry.py`)**:
+  - Classified trusted registry reads as `ok` / `corrupt` / `unreadable` so `prune_stale_session_registry()` skips transiently unreadable files (such as Windows sharing conflicts / `EACCES`) instead of deleting live >7-day CLI session entries, while still pruning confirmed corrupt or dead-PID entries.
+- **Unified `codex_cli_bin` carry-forward rule across `CodexCliRefiner` and `VoiceInputDaemon` (`refiner_codex_cli.py`, `daemon.py`)**:
+  - Extracted shared `_codex_preserves_bin()` so `refiner_codex_cli.py` and `daemon.py` preserve or clear `codex_cli_bin` identically across `auth_error`, `usage_limit`, `config_error`, and `missing_cli` transitions.
 - **Transient Windows registry sharing conflict retries and concurrency test hardening (`_os_compat.py`, `session_registry.py`, `tests/test_concurrency_races.py`, `tests/test_arch_boundaries.py`)**:
   - Added `_os_compat.replace_file()` and `_os_compat.open_readonly_file()` to retry transient Windows sharing/access conflicts (`WinError 5`/`32` and CRT `EACCES`) during concurrent session registry reads and atomic replacements, and bounded `prune_stale_session_registry()` directory scans with a monotonic time budget (`0.5s`).
   - Hardened concurrency race tests against false-green timing races, paced keepalive torture eviction for Windows scheduling jitter, and verified cross-module architecture boundaries.
@@ -34,8 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Expanded `WINDOWS_CI_TEST_MODULES` from 46 to 56 cross-platform modules under the strict zero-silent-skip gate (`discovered > 0` and `executed > 0`), adding real Windows NTFS DACL hardening helpers and Python 3.10–3.14+ venv launcher (`venvlauncher.exe` / `venvlaunchert.exe` / `python.exe`) exit-code and parent-PID contract tests while keeping all POSIX assertions intact.
 
 ### Fixed
-- **Hardened Windows `install.ps1` `uv tool update-shell` path handling and PowerShell literal quoting (`install.ps1`)**:
-  - Invoked `uv tool update-shell` via the resolved full `uv.exe` executable path instead of relying on `PATH` resolution during fresh installs, and introduced `Quote-PsLiteral` single-quoted literal escaping for safe session PATH updates and user-facing shell hints.
+- **Hardened Windows `install.ps1` `uv tool update-shell` hint path and PowerShell literal quoting (`install.ps1`)**:
+  - Formatted the user-facing `uv tool update-shell` PATH hint using the resolved full `uv.exe` executable path instead of relying on `PATH` resolution during fresh installs, and introduced `Quote-PsLiteral` single-quoted literal escaping for safe session PATH updates and user-facing shell hints.
 
 ## [0.27.17] - 2026-12-23
 

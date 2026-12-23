@@ -21,7 +21,6 @@ import re
 import secrets
 import stat
 import sys
-import time
 import unicodedata
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -33,7 +32,6 @@ if not sys.path or sys.path[0] != str(_REPO_SRC):
     sys.path.insert(0, str(_REPO_SRC))
 
 from agent_voice_input import _os_compat  # noqa: E402
-from agent_voice_input._vendor.py_zerokit.atomic_io import atomic_write_bytes  # noqa: E402
 from agent_voice_input.config import ConfigError, redact_secrets, resolve_app_home_dir  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
     HotwordsTable,
@@ -668,57 +666,7 @@ def atomic_write_review_state(path: Path, state: dict[str, Any]) -> None:
             raise ReviewStateError(f"unsafe hotwords-review.json target (not a regular file): {path}")
 
     _ensure_dir_0700(path.parent)
-    if _os_compat.is_windows():
-        _atomic_write_private_windows_bytes(path, payload)
-    else:
-        atomic_write_bytes(path, payload, mode=0o600)
-
-
-def _atomic_write_private_windows_bytes(path: Path, payload: bytes) -> None:
-    """Atomically write ``payload`` on Windows, locking down the temp file DACL BEFORE writing bytes."""
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    fd = os.open(str(tmp_path), flags, 0o600)
-    published = False
-    try:
-        _os_compat.chmod_private(tmp_path, 0o600, is_dir=False)
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-        os.fsync(fd)
-        fd_to_close = fd
-        fd = -1
-        os.close(fd_to_close)
-        for delay in (0.01, 0.03, 0.08):
-            try:
-                os.replace(str(tmp_path), str(path))
-                published = True
-                break
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) not in (5, 32):
-                    raise
-                time.sleep(delay)
-        if not published:
-            os.replace(str(tmp_path), str(path))
-            published = True
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if not published:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    _os_compat.atomic_write_private_bytes(path, payload, mode=0o600)
 
 
 # ---------------------------------------------------------------------------

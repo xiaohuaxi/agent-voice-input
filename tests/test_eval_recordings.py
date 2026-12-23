@@ -1441,34 +1441,44 @@ class MetricsAndReplayTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "original-report-v1\n")
             self.assertEqual([p.name for p in report_dir.iterdir()], ["bench.md"])
 
-            # Simulated non-fchmod (Windows) path: chmod_private MUST run on empty temp file BEFORE os.write
+            # Simulated Windows path: _win32_create_private_file_fd MUST run BEFORE os.write
             events: list[tuple[str, int]] = []
             orig_write = os.write
+            orig_win32_create = bench_mod._os_compat._win32_create_private_file_fd
 
-            def _spy_chmod(p: Path, mode: int = 0o600, *, is_dir: bool | None = None) -> None:
-                del mode, is_dir
-                events.append(("chmod_private", Path(p).stat().st_size))
+            def _spy_win_create(p: Path | str) -> int:
+                events.append(("win32_create_private", 0))
+                if os.name == "nt":
+                    return orig_win32_create(p)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                return os.open(os.fspath(p), flags, 0o600)
 
             def _spy_write(fd: int, buf: object) -> int:
                 events.append(("write", len(bytes(buf))))  # type: ignore[arg-type]
                 return orig_write(fd, buf)  # type: ignore[arg-type]
 
             with (
-                mock.patch.object(bench_mod, "hasattr", create=True, side_effect=lambda obj, name: False if (obj is bench_mod.os and name == "fchmod") else hasattr(obj, name)),
-                mock.patch.object(bench_mod._os_compat, "chmod_private", side_effect=_spy_chmod),
-                mock.patch.object(bench_mod.os, "write", side_effect=_spy_write),
+                mock.patch.object(bench_mod._os_compat, "is_windows", return_value=True),
+                mock.patch.object(
+                    bench_mod._os_compat, "_win32_create_private_file_fd", side_effect=_spy_win_create
+                ),
+                mock.patch.object(bench_mod._os_compat.os, "write", side_effect=_spy_write),
             ):
                 bench_mod._write_private_report(target, "updated-v2\n")
             self.assertGreaterEqual(len(events), 2)
-            self.assertEqual(events[0], ("chmod_private", 0))
+            self.assertEqual(events[0], ("win32_create_private", 0))
             self.assertEqual(events[1][0], "write")
             self.assertEqual(target.read_text(encoding="utf-8"), "updated-v2\n")
             self.assertEqual([p.name for p in report_dir.iterdir()], ["bench.md"])
 
-            # Failure in chmod_private preserves original target and leaves zero temp files
+            # Failure in _win32_create_private_file_fd preserves original target and leaves zero temp files
             with (
-                mock.patch.object(bench_mod, "hasattr", create=True, side_effect=lambda obj, name: False if (obj is bench_mod.os and name == "fchmod") else hasattr(obj, name)),
-                mock.patch.object(bench_mod._os_compat, "chmod_private", side_effect=PermissionError("acl denied")),
+                mock.patch.object(bench_mod._os_compat, "is_windows", return_value=True),
+                mock.patch.object(
+                    bench_mod._os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=PermissionError("acl denied"),
+                ),
             ):
                 with self.assertRaises(PermissionError):
                     bench_mod._write_private_report(target, "should-not-publish\n")

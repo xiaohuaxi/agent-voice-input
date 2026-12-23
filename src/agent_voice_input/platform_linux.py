@@ -3055,27 +3055,36 @@ class LinuxPlatform:
         self._hud_backoff_sec = 0.0
         self._hud_backoff_until = 0.0
 
-    def _schedule_stale_toast_cleanup_on_replace_fail(
+    def _schedule_stale_hud_cleanup_on_replace_fail(
         self, notify_item: dict[str, Any], replaces_id: int
     ) -> None:
-        """Keep a bounded post-backoff close timer when replacing an existing toast fails or backs off."""
-        if str(notify_item.get("slot") or "") != "toast" or replaces_id <= 0:
+        """Keep a bounded post-backoff close timer when replacing a toast or finite main HUD fails/backs off."""
+        slot = str(notify_item.get("slot") or "")
+        if replaces_id <= 0:
+            return
+        if slot == "main":
+            if int(notify_item.get("expire_ms") or 0) <= 0:
+                return
+        elif slot != "toast":
             return
         gen = int(notify_item.get("gen") or 0)
         with self._hud_cv:
+            cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
+            cur_gen = self._hud_main_gen if slot == "main" else self._hud_toast_gen
+            pending = self._hud_pending_main if slot == "main" else self._hud_pending_toast
             if (
                 self._hud_stop
                 or self._closed
-                or self._hud_toast_id != replaces_id
-                or self._hud_toast_gen != gen
-                or self._hud_pending_toast is not None
-                or "toast" in self._hud_timers
+                or cur_id != replaces_id
+                or cur_gen != gen
+                or pending is not None
+                or slot in self._hud_timers
             ):
                 return
             backoff_rem_ms = int(
                 math.ceil(max(0.0, self._hud_backoff_until - time.monotonic()) * 1000.0)
             )
-            self._schedule_hud_auto_close_locked("toast", gen, max(50, backoff_rem_ms + 50))
+            self._schedule_hud_auto_close_locked(slot, gen, max(50, backoff_rem_ms + 50))
 
     def _hud_worker_loop(self) -> None:
         while True:
@@ -3106,7 +3115,7 @@ class LinuxPlatform:
                 backoff_wait = self._hud_backoff_until - now
                 if backoff_wait > 0.0:
                     # During D-Bus backoff, drain stale transient main/toast updates (keeping stale
-                    # toast cleanup armed) while preserving explicit pending closes and standalone alerts.
+                    # toast / finite main cleanup armed) while preserving explicit pending closes and standalone alerts.
                     if self._hud_pending_main is not None:
                         notify_item = self._hud_pending_main
                         self._hud_pending_main = None
@@ -3220,7 +3229,7 @@ class LinuxPlatform:
 
             now = time.monotonic()
             if now < self._hud_backoff_until:
-                self._schedule_stale_toast_cleanup_on_replace_fail(notify_item, replaces_id)
+                self._schedule_stale_hud_cleanup_on_replace_fail(notify_item, replaces_id)
                 continue
 
             slot = str(notify_item["slot"])
@@ -3249,7 +3258,7 @@ class LinuxPlatform:
             self._hud_last_send_ts = time.monotonic()
             if not ok:
                 self._record_hud_failure()
-                self._schedule_stale_toast_cleanup_on_replace_fail(notify_item, replaces_id)
+                self._schedule_stale_hud_cleanup_on_replace_fail(notify_item, replaces_id)
                 continue
             self._record_hud_success()
 

@@ -3064,7 +3064,7 @@ class TestLocalNotePreference(unittest.TestCase):
                     ec._write_private_exclusive(excl_fail, '{"secret": true}\n')
             self.assertFalse(excl_fail.exists())
 
-            # 4. review_state.atomic_write_review_state (Windows path): chmod_private runs on empty tmp BEFORE write & replace
+            # 4. review_state.atomic_write_review_state (Windows path): creation-time private fd runs BEFORE write & replace
             state_dir = root / "state_win"
             state_file = state_dir / "hotwords-review.json"
             st1 = rs.empty_review_state()
@@ -3075,20 +3075,21 @@ class TestLocalNotePreference(unittest.TestCase):
 
             st2 = rs.empty_review_state()
             st2["local_note"] = "should-not-replace"
-            rs_events: list[tuple[str, int]] = []
+            rs_events: list[tuple[str, str]] = []
 
-            def _rs_spy_chmod(p: Path, mode: int = 0o600, *, is_dir: bool | None = None) -> None:
-                del mode, is_dir
-                rs_events.append(("chmod_private", Path(p).stat().st_size))
+            def _rs_spy_win_create(p: Path | str) -> int:
+                rs_events.append(("win32_create_private", Path(p).name))
                 raise PermissionError("win acl failed")
 
             with (
                 mock.patch.object(rs._os_compat, "is_windows", return_value=True),
-                mock.patch.object(rs._os_compat, "chmod_private", side_effect=_rs_spy_chmod),
+                mock.patch.object(rs._os_compat, "_win32_create_private_file_fd", side_effect=_rs_spy_win_create),
             ):
                 with self.assertRaises(PermissionError):
                     rs.atomic_write_review_state(state_file, st2)
-            self.assertEqual(rs_events, [("chmod_private", 0)])
+            self.assertEqual(len(rs_events), 1)
+            self.assertEqual(rs_events[0][0], "win32_create_private")
+            self.assertTrue(rs_events[0][1].startswith(".hotwords-review.json."))
             self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["local_note"], "original-v1")
             self.assertEqual([p.name for p in state_dir.iterdir()], ["hotwords-review.json"])
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import errno
 import io
 import json
 import os
@@ -49,6 +50,30 @@ from agent_voice_input.session_model import (  # noqa: E402
     TitleHint,
     parse_window_title_hint,
 )
+
+
+_REAL_WIN32_CREATE_PRIVATE_FILE_FD = _os_compat._win32_create_private_file_fd
+
+
+def _mock_win32_create_private_file_fd(
+    recorded: list[Path] | None = None,
+):
+    def _impl(path: str | os.PathLike[str]) -> int:
+        p = Path(os.fspath(path))
+        if recorded is not None:
+            recorded.append(p)
+        if os.name == "nt":
+            return _REAL_WIN32_CREATE_PRIVATE_FILE_FD(p)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        return os.open(str(p), flags, 0o600)
+
+    return _impl
 
 
 def _make_win_env(home: Path, local_appdata: Path | None = None) -> dict[str, str]:
@@ -487,11 +512,16 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
             cl_tp = home / ".claude" / "projects" / "c-repos-app" / f"{cl_sid}.jsonl"
             _write_claude_jsonl(cl_tp, cl_sid, r"C:\repos\MyApp")
 
+            win32_created_paths: list[Path] = []
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl") as m_harden,
-                mock.patch.object(_os_compat, "fchmod_private", wraps=_os_compat.fchmod_private) as m_fchmod,
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(win32_created_paths),
+                ),
             ):
                 # P1-7: UNC runtime_dir refused BEFORE calling ensure_secure_dir
                 with (
@@ -545,8 +575,22 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
                         agent_pid=5001,
                     )
                 self.assertTrue(reg_file.is_file())
-                self.assertTrue(m_fchmod.called)
-                self.assertTrue(m_harden.called)
+                # P2-1: Assert the registry payload temp file itself was created via Windows
+                # creation-time private DACL helper (cannot be satisfied by .prune.stamp).
+                reg_tmp_calls = [
+                    p
+                    for p in win32_created_paths
+                    if p.parent == reg_file.parent
+                    and p.name.startswith(f".{reg_file.name}.")
+                    and p.name.endswith(".tmp")
+                ]
+                self.assertEqual(len(reg_tmp_calls), 1)
+                self.assertTrue(
+                    any(
+                        c.args[0] == reg_file.parent and c.kwargs.get("is_dir") is True
+                        for c in m_harden.call_args_list
+                    )
+                )
                 rec = session_registry._read_trusted_local_registry_json(reg_file)
                 self.assertIsNotNone(rec)
                 assert rec is not None
@@ -695,16 +739,16 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
             clock = [100.0]
             reads = [0]
 
-            def _slow_read(_path: Path) -> None:
+            def _slow_read(_path: Path) -> tuple[str, None]:
                 reads[0] += 1
                 clock[0] += 0.30
-                return None
+                return "corrupt", None
 
             nonproc = Path(td) / "nonproc"
             with (
                 mock.patch.object(session_registry.time, "monotonic", side_effect=lambda: clock[0]),
                 mock.patch.object(
-                    session_registry, "_read_trusted_local_registry_json", side_effect=_slow_read
+                    session_registry, "_read_trusted_local_registry_json_with_status", side_effect=_slow_read
                 ),
             ):
                 removed = session_registry.prune_stale_session_registry(
@@ -718,6 +762,82 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
             self.assertEqual(removed, 2)
             remaining = [p for p in created if p.exists()]
             self.assertEqual(len(remaining), 3)
+
+    def test_prune_stale_session_registry_skips_transient_unreadable_but_prunes_corrupt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-prune-unreadable-") as td:
+            rt = Path(td) / "rt"
+            old_ts = 1_700_000_000.0
+
+            p_perm = session_registry.write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id="40000001-aaaa-bbbb-cccc-ddddeeeeffff",
+                jsonl_path="/tmp/live1.jsonl",
+                cwd="/tmp/repo",
+                agent_pid=os.getpid(),
+                **({"pid_created_at": 1234567890} if os.name == "nt" else {}),
+            )
+            os.utime(p_perm, (old_ts, old_ts))
+
+            p_read_err = session_registry.write_session_registry_entry(
+                rt,
+                cli="claude",
+                session_id="40000002-aaaa-bbbb-cccc-ddddeeeeffff",
+                jsonl_path="/tmp/live2.jsonl",
+                cwd="/tmp/repo",
+                agent_pid=os.getpid(),
+                **({"pid_created_at": 1234567890} if os.name == "nt" else {}),
+            )
+            os.utime(p_read_err, (old_ts, old_ts))
+
+            sdir = rt / "sessions"
+            p_corrupt = sdir / "agy-40000003.json"
+            _os_compat.atomic_write_private_bytes(p_corrupt, b"{broken json", mode=0o600, dir_sync=False)
+            os.utime(p_corrupt, (old_ts, old_ts))
+
+            p_nondict = sdir / "agy-40000004.json"
+            _os_compat.atomic_write_private_bytes(p_nondict, b"[1, 2, 3]\n", mode=0o600, dir_sync=False)
+            os.utime(p_nondict, (old_ts, old_ts))
+
+            p_oversize = sdir / "agy-40000005.json"
+            _os_compat.atomic_write_private_bytes(p_oversize, b"x" * 262145, mode=0o600, dir_sync=False)
+            os.utime(p_oversize, (old_ts, old_ts))
+
+            orig_open = _os_compat.open_readonly_file
+            orig_read = os.read
+            read_err_fds: set[int] = set()
+
+            def _flaky_open(path: Path | str, flags: int) -> int:
+                if Path(path).name == p_perm.name:
+                    raise PermissionError(errno.EACCES, "transient sharing conflict")
+                fd = orig_open(path, flags)
+                if Path(path).name == p_read_err.name:
+                    read_err_fds.add(fd)
+                return fd
+
+            def _flaky_read(fd: int, n: int) -> bytes:
+                if fd in read_err_fds:
+                    read_err_fds.discard(fd)
+                    raise OSError(errno.EIO, "transient read error")
+                return orig_read(fd, n)
+
+            nonproc = Path(td) / "nonproc"
+            with (
+                mock.patch.object(session_registry._os_compat, "open_readonly_file", side_effect=_flaky_open),
+                mock.patch.object(session_registry.os, "read", side_effect=_flaky_read),
+            ):
+                removed = session_registry.prune_stale_session_registry(
+                    rt,
+                    now_ts=old_ts + 8 * 86400.0,
+                    proc_root=nonproc,
+                )
+
+            self.assertEqual(removed, 3)
+            self.assertTrue(p_perm.is_file(), "transient PermissionError must NOT delete live session registry")
+            self.assertTrue(p_read_err.is_file(), "transient os.read error must NOT delete live session registry")
+            self.assertFalse(p_corrupt.exists())
+            self.assertFalse(p_nondict.exists())
+            self.assertFalse(p_oversize.exists())
 
     def test_session_title_short_cwd_and_conout_without_polluting_agy_stdout(self) -> None:
         self.assertEqual(session_title._short_cwd(r"C:\Users\Alice", r"C:\Users\Alice"), "~")
@@ -780,6 +900,11 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
                     mock.patch.object(_os_compat, "is_windows", return_value=True),
                     mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                     mock.patch.object(_os_compat, "harden_private_acl"),
+                    mock.patch.object(
+                        _os_compat,
+                        "_win32_create_private_file_fd",
+                        side_effect=_mock_win32_create_private_file_fd(),
+                    ),
                     mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
                     mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=778800001),
                     mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=fake_proc_table),
@@ -834,6 +959,11 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
                 mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=920000001),
                 mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=node_table),
                 mock.patch.object(
@@ -917,6 +1047,11 @@ class TestWindowsSessionCtxRoutingAndIsolation(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
                 mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=55550001),
             ):
                 session_registry.write_session_registry_entry(
@@ -1209,6 +1344,11 @@ class TestWindowsPowerShellAndIntegrate(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
                 mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
+                mock.patch.object(
                     _os_compat.os, "fchmod", side_effect=AssertionError("no fchmod on Windows"), create=True
                 ),
             ):
@@ -1338,10 +1478,16 @@ class TestWindowsPowerShellAndIntegrate(unittest.TestCase):
             (home / ".claude").mkdir(parents=True)
             (home / ".gemini" / "config").mkdir(parents=True)
 
+            hook_win32_created: list[Path] = []
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl") as m_harden,
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(hook_win32_created),
+                ),
             ):
                 # Tip lines include powershell & detected CLIs with Windows-accurate single/multi-window wording
                 tip = cli_common._format_integrate_tip_lines(
@@ -1450,8 +1596,16 @@ class TestWindowsPowerShellAndIntegrate(unittest.TestCase):
                 upgraded = json.loads(hooks_path.read_text(encoding="utf-8"))
                 self.assertIn("session-hook.ps1", upgraded["SessionStart"][0]["command"])
                 self.assertTrue(managed_script.is_file())
-                # Existing file write on Windows still hardened ACL even when st_mode != 0o600
+                # Existing file write on Windows used creation-time private DACL even when st_mode != 0o600
                 self.assertTrue(m_harden.called)
+                self.assertTrue(
+                    any(
+                        p.parent == hooks_path.parent
+                        and p.name.startswith(f".{hooks_path.name}.")
+                        and p.name.endswith(".tmp")
+                        for p in hook_win32_created
+                    )
+                )
 
                 un_legacy = integrate_mod.apply_integrations(
                     "agy", uninstall=True, home_dir=home, cache_dir=cache, platform="windows", which_fn=lambda _: None
@@ -1809,6 +1963,11 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
             ):
                 # 1. First install writes script under custom AGENT_VOICE_INPUT_HOME
                 a1 = {
@@ -1920,6 +2079,11 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
                 mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
                 mock.patch.object(
                     _os_compat, "_snapshot_windows_process_parents", return_value={6003: (1, "codex.exe")}
@@ -2093,6 +2257,11 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
                 mock.patch.object(_os_compat, "_query_windows_known_documents_dir", return_value=""),
                 mock.patch.dict(os.environ, env, clear=True),
             ):
@@ -2169,6 +2338,11 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
             ):
                 # Install Claude hook -> writes managed session-hook.ps1
                 acts = integrate_mod.apply_integrations(
@@ -2304,6 +2478,11 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
                 mock.patch.object(_os_compat, "_query_windows_known_documents_dir", return_value=""),
             ):
                 acts = integrate_mod.apply_integrations(
@@ -2351,6 +2530,11 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
                 mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
                 mock.patch.object(
                     _os_compat, "_snapshot_windows_process_parents", return_value={6009: (1, "codex.exe")}
@@ -2452,6 +2636,11 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
                 mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
                 mock.patch.object(
                     _os_compat, "_snapshot_windows_process_parents", return_value={6010: (1, "codex.exe")}
@@ -3457,6 +3646,11 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
                 mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(),
+                ),
                 mock.patch.object(_os_compat, "iter_windows_ancestor_chain", return_value=[(200, "pwsh.exe"), (102, "claude.exe")]),
                 mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=987654321),
                 mock.patch.object(_os_compat, "read_windows_process_cmdline", return_value=["claude.exe"]) as mock_cim,

@@ -15,6 +15,7 @@ import ntpath
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import shlex
 import shutil
@@ -72,11 +73,15 @@ _GENERIC_WRITE = 0x40000000
 _FILE_SHARE_READ = 0x00000001
 _FILE_SHARE_WRITE = 0x00000002
 _FILE_SHARE_DELETE = 0x00000004
+_CREATE_NEW = 1
 _OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_NORMAL = 0x00000080
 _ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 _ERROR_FILE_NOT_FOUND = 2
 _ERROR_PATH_NOT_FOUND = 3
 _ERROR_LOCK_VIOLATION = 33
+_ERROR_FILE_EXISTS = 80
+_ERROR_ALREADY_EXISTS = 183
 _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
 _WIN_LOCK_PROBE_FULL_LOW = 0xFFFFFFFF
@@ -150,6 +155,10 @@ class _Win32SecurityApi:
     get_ace: Any = None
     acl_size_info_cls: Any = None
     string_at: Any = None
+    create_file: Any = None
+    security_attributes_cls: Any = None
+    invalid_handle_value: int = -1
+    open_osfhandle: Any = None
 
 
 _WIN32_PROCESS_API: _Win32ProcessApi | None = None
@@ -286,6 +295,7 @@ def _load_win32_security_api() -> _Win32SecurityApi:  # pragma: no cover - Windo
     if _WIN32_SECURITY_API is not None:
         return _WIN32_SECURITY_API
     import ctypes
+    import msvcrt
 
     c_int, c_u32, c_vp, c_wp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p
     p_int, p_u32, p_vp = ctypes.POINTER(c_int), ctypes.POINTER(c_u32), ctypes.POINTER(c_vp)
@@ -297,6 +307,13 @@ def _load_win32_security_api() -> _Win32SecurityApi:  # pragma: no cover - Windo
             ("AclBytesFree", c_u32),
         ]
 
+    class _Win32SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", c_u32),
+            ("lpSecurityDescriptor", c_vp),
+            ("bInheritHandle", c_int),
+        ]
+
     def _bind(dll: Any, name: str, argtypes: list[Any], restype: Any) -> Any:
         fn = getattr(dll, name)
         fn.argtypes, fn.restype = argtypes, restype
@@ -304,6 +321,7 @@ def _load_win32_security_api() -> _Win32SecurityApi:  # pragma: no cover - Windo
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    invalid_h = c_vp(-1).value
     api = _Win32SecurityApi(
         get_current_process=_bind(k32, "GetCurrentProcess", [], c_vp),
         open_process_token=_bind(adv, "OpenProcessToken", [c_vp, c_u32, p_vp], c_int),
@@ -328,6 +346,10 @@ def _load_win32_security_api() -> _Win32SecurityApi:  # pragma: no cover - Windo
         get_ace=_bind(adv, "GetAce", [c_vp, c_u32, p_vp], c_int),
         acl_size_info_cls=_Win32AclSizeInfo,
         string_at=ctypes.string_at,
+        create_file=_bind(k32, "CreateFileW", [c_wp, c_u32, c_u32, c_vp, c_u32, c_u32, c_vp], c_vp),
+        security_attributes_cls=_Win32SecurityAttributes,
+        invalid_handle_value=int(invalid_h if invalid_h is not None else -1),
+        open_osfhandle=msvcrt.open_osfhandle,
     )
     _WIN32_SECURITY_API = api
     return api
@@ -533,14 +555,113 @@ def is_owned_by_current_user(
     return st.st_uid == uid
 
 
+def _win32_private_sddl(user_sid: str, *, is_dir: bool = False) -> str:
+    flags = "OICI" if is_dir else ""
+    return f"D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{user_sid})"
+
+
+def _win32_create_private_file_fd(path: PathLike) -> int:
+    """Create a new exclusive Windows file with a protected private DACL at creation time."""
+    path_str = os.fspath(path)
+    api = _load_win32_security_api()
+    user_sid, _ = _win32_current_user_sids()
+    sddl = _win32_private_sddl(user_sid, is_dir=False)
+    sd_ptr = api.c_void_p(0)
+    api.set_last_error(0)
+    if (
+        not api.convert_string_sd_to_sd(sddl, _SDDL_REVISION_1, api.byref(sd_ptr), None)
+        or not sd_ptr.value
+    ):
+        err = int(api.get_last_error())
+        raise OSError(
+            errno.EINVAL,
+            f"ConvertStringSecurityDescriptor failed (winerror={err})",
+            path_str,
+        )
+    try:
+        sa = api.security_attributes_cls()
+        sa.nLength = api.sizeof(sa)
+        sa.lpSecurityDescriptor = sd_ptr.value
+        sa.bInheritHandle = 0
+        api.set_last_error(0)
+        handle = api.create_file(
+            path_str,
+            _GENERIC_WRITE,
+            0,
+            api.byref(sa),
+            _CREATE_NEW,
+            _FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        err = int(api.get_last_error())
+    finally:
+        api.local_free(sd_ptr.value)
+    if not handle or int(handle) in (-1, api.invalid_handle_value):
+        if err in (_ERROR_FILE_EXISTS, _ERROR_ALREADY_EXISTS):
+            raise FileExistsError(errno.EEXIST, f"file already exists (winerror={err})", path_str)
+        if err == _ERROR_ACCESS_DENIED:
+            raise PermissionError(errno.EACCES, f"CreateFileW denied (winerror={err})", path_str)
+        if err in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+            raise FileNotFoundError(errno.ENOENT, f"CreateFileW path not found (winerror={err})", path_str)
+        raise OSError(errno.EIO, f"CreateFileW failed (winerror={err})", path_str)
+    try:
+        return int(api.open_osfhandle(int(handle), os.O_WRONLY | getattr(os, "O_BINARY", 0)))
+    except BaseException:
+        try:
+            api.close_handle(handle)
+        finally:
+            try:
+                os.unlink(path_str)
+            except OSError:
+                pass
+        raise
+
+
+def create_private_exclusive_fd(path: PathLike, mode: int = 0o600) -> int:
+    """Exclusively create a new private writable file and return its non-inheritable fd.
+
+    On Windows, creates the file via ``CreateFileW(CREATE_NEW, dwShareMode=0)`` with a
+    protected private ``SECURITY_ATTRIBUTES`` DACL (current user, SYSTEM, Administrators)
+    so the file is private from creation—even inside a wide-permission inheritable parent
+    directory—with zero pre-ACL exposure window.
+
+    On POSIX, opens exclusively with ``O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC``
+    and applies ``os.fchmod(fd, mode)`` before returning.
+    """
+    if isinstance(mode, bool) or not isinstance(mode, int) or mode < 0 or mode > 0o777:
+        raise ValueError(f"mode must be an integer between 0o000 and 0o777, got {mode!r}")
+    path_str = os.fspath(path)
+    if is_windows():
+        return _win32_create_private_file_fd(path_str)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path_str, flags, 0o600)
+    try:
+        os.set_inheritable(fd, False)
+        os.fchmod(fd, mode)
+    except BaseException:
+        _close_quietly(fd)
+        try:
+            os.unlink(path_str)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
 def harden_private_acl(path: PathLike, *, is_dir: bool = False) -> None:
     """Idempotently tighten ``path``'s Windows NTFS DACL to SYSTEM, Administrators, and current user."""
     if not is_windows():
         return
     api = _load_win32_security_api()
     user_sid, _ = _win32_current_user_sids()
-    flags = "OICI" if is_dir else ""
-    sddl = f"D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{user_sid})"
+    sddl = _win32_private_sddl(user_sid, is_dir=is_dir)
     sd_ptr = api.c_void_p(0)
     api.set_last_error(0)
     if not api.convert_string_sd_to_sd(sddl, _SDDL_REVISION_1, api.byref(sd_ptr), None):
@@ -652,6 +773,139 @@ def replace_file(src: PathLike, dst: PathLike) -> None:
         _zerokit_atomic_io._replace_with_windows_retry(src_str, dst_str)
         return
     os.replace(src_str, dst_str)
+
+
+_UNSUPPORTED_DIR_SYNC_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        errno.EISDIR,
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if code is not None
+)
+
+
+def atomic_write_private_bytes(
+    path: PathLike,
+    data: Union[bytes, bytearray, memoryview],
+    *,
+    mode: int = 0o600,
+    ensure_parent: bool = False,
+    dir_sync: bool = True,
+) -> None:
+    """Atomically write ``data`` to ``path``, ensuring private permissions from creation before writing bytes.
+
+    On POSIX, creates an exclusive same-directory temp file via ``create_private_exclusive_fd``
+    (``O_CREAT | O_EXCL`` + ``os.fchmod(fd, mode)``), loops until all bytes are written, calls
+    ``fsync``, atomically replaces ``path`` via ``replace_file``, and optionally ``fsync``s the
+    parent directory.
+
+    On Windows, creates the exclusive same-directory temp file via ``create_private_exclusive_fd``
+    (``CreateFileW(CREATE_NEW, dwShareMode=0)`` with a protected private ``SECURITY_ATTRIBUTES``
+    DACL) so the file is private from creation—even inside a wide-permission external parent
+    directory without mutating the parent—then writes all bytes, calls ``fsync``, closes the
+    handle, and replaces via ``replace_file`` (with bounded transient sharing-conflict retries).
+    """
+    if isinstance(mode, bool) or not isinstance(mode, int) or mode < 0 or mode > 0o777:
+        raise ValueError(f"mode must be an integer between 0o000 and 0o777, got {mode!r}")
+
+    target_str = os.fspath(path)
+    if not isinstance(target_str, str):
+        raise TypeError(f"path must be str or os.PathLike[str], got {type(target_str).__name__}")
+
+    try:
+        st = os.lstat(target_str)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if is_reparse_link(st):
+            raise _zerokit_atomic_io.UnsafeTargetError(
+                errno.ELOOP,
+                f"Refusing to overwrite symlink target: {target_str}",
+                target_str,
+            )
+        if not stat.S_ISREG(st.st_mode):
+            err = errno.EISDIR if stat.S_ISDIR(st.st_mode) else errno.EINVAL
+            raise _zerokit_atomic_io.UnsafeTargetError(
+                err,
+                f"Refusing to overwrite non-regular file target: {target_str}",
+                target_str,
+            )
+
+    base_name = os.path.basename(target_str)
+    if base_name in ("", ".", ".."):
+        raise _zerokit_atomic_io.UnsafeTargetError(
+            errno.EISDIR,
+            f"Target path does not name a regular file: {target_str}",
+            target_str,
+        )
+
+    parent_dir = os.path.dirname(target_str) or "."
+    if ensure_parent and not os.path.exists(parent_dir):
+        mkdir_private(parent_dir, 0o700, parents=True, exist_ok=True)
+
+    win = is_windows()
+    dir_fd = -1
+    if dir_sync and not win:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            dir_fd = os.open(parent_dir, dir_flags)
+        except OSError as exc:
+            if exc.errno not in _UNSUPPORTED_DIR_SYNC_ERRNOS:
+                raise
+
+    primary_exc = False
+    try:
+        with memoryview(data).cast("B") as view:
+            tmp_name = f".{base_name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            tmp_path = os.path.join(parent_dir, tmp_name)
+            fd = create_private_exclusive_fd(tmp_path, mode=mode)
+            published = False
+            try:
+                written = 0
+                total = len(view)
+                while written < total:
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(errno.EIO, "short write returned 0 bytes", tmp_path)
+                    written += n
+                os.fsync(fd)
+                fd_to_close = fd
+                fd = -1
+                os.close(fd_to_close)
+                replace_file(tmp_path, target_str)
+                published = True
+            finally:
+                if fd >= 0:
+                    _close_quietly(fd)
+                if not published:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+        if dir_fd >= 0:
+            try:
+                os.fsync(dir_fd)
+            except OSError as exc:
+                if exc.errno not in _UNSUPPORTED_DIR_SYNC_ERRNOS:
+                    raise _zerokit_atomic_io.DirectorySyncError(
+                        exc.errno,
+                        f"os.replace() succeeded, but parent directory fsync failed: {exc.strerror or exc}",
+                        parent_dir,
+                    ) from exc
+    except BaseException:
+        primary_exc = True
+        raise
+    finally:
+        if dir_fd >= 0:
+            if primary_exc:
+                _close_quietly(dir_fd)
+            else:
+                os.close(dir_fd)
 
 
 def _is_windows_transient_open_perm_error(exc: PermissionError) -> bool:
@@ -3922,6 +4176,7 @@ __all__ = [
     "StdinPipeWriter",
     "Win32JobObject",
     "acquire_dir_lock",
+    "atomic_write_private_bytes",
     "chmod_private",
     "claude_desktop_data_roots",
     "current_posix_uid",
