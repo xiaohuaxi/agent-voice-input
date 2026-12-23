@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.27.17`（2026-12-23；在 `v0.27.16` 基础上修复 Linux 通知服务退避期关闭意图保留与独立退避/ID 复用保存缺陷，完成 5 项结构治债与去重——守护进程状态锁外撤防日志收口、投递信箱与双端桥接遗留兼容分支纯减法清理、`audio_proc.py` FFmpeg 管道生命周期去重、`transcribe.py` 无状态精修阶段抽离及 5 路精修器 `PreparedRefinerTurn` 公共入口收敛，并同步更新 `voice-eval` C8b 自检；此前 `v0.27.0`–`v0.27.16` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.28.0`（2026-12-23；在 `v0.27.17` 基础上新增原生 Windows 零配置自动回退发现 Microsoft Store 官方 ChatGPT 桌面端 `OpenAI.Codex_2p2nqsd0c76g0` 内置 `codex.exe`、后台静默升级单次路径自刷新与 `status --json` 实时路径同步，加固 `install.ps1` `uv tool update-shell` 完整可执行路径与 `Quote-PsLiteral` 单引号字面量安全转义，并将原生 Windows CI 测试矩阵从 46 模块扩充至 56 模块、补齐真实 NTFS DACL 与 venv 启动器契约验证；此前 `v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
@@ -386,7 +386,7 @@
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 
-`v1.0` 不预设硬性时间表，待当前已发布基线（`v0.10.0`–`v0.27.x`）核心能力在真实日常高频口述中完成长稳验证、满足以下四项准入标准后正式打标：
+`v1.0` 不预设硬性时间表，待当前已发布基线（`v0.10.0`–`v0.28.x`）核心能力在真实日常高频口述中完成长稳验证、满足以下四项准入标准后正式打标：
 
 1. **外部用户零门槛开箱**：仅配置任意单一支持语音转写的主流渠道 API Key（可自动搭配本地 CLI 登录态或独立二阶段凭据），即可通过 `init` 与 `doctor --ping` 完成体检并稳定投入日常使用。
 2. **全场景安全投递与零串台**：本地终端、跨机 SSH 远端 Linux、主流桌面 IDE、普通桌面 GUI 应用与远程桌面自动让行均长期稳定运行；跨场景上下文严格隔离，系统剪贴板零意外污染，全链路严守不自动发送回车。

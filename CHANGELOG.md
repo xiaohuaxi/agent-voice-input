@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-23
+
+### Added
+- **Zero-config Windows Microsoft Store ChatGPT bundled `codex.exe` discovery & silent-upgrade self-refresh (`_os_compat.py`, `refiner_codex_cli.py`, `daemon.py`)**:
+  - Added automatic read-only fallback discovery for the Microsoft Store official ChatGPT Desktop (`OpenAI.Codex_2p2nqsd0c76g0`) bundled `codex.exe` on native Windows via the current user's `AppModel\Repository\Packages` registry key (strictly subordinate to explicit `CODEX_BIN`, `PATH`, and user-local installs, and isolated under hermetic test environments).
+  - Added single-shot path re-discovery on missing-binary spawn failures (`FileNotFoundError` / `WinError 2` / `3`) to transparently recover after background Microsoft Store silent upgrades, and synchronized the refreshed executable path into `status --json` (`codex_cli_bin`) in real time.
+- **Expanded native Windows CI test matrix to 56 modules with real NTFS DACL & venv launcher checks (`scripts/run_windows_ci_tests.py`, `tests/_win_test_helpers.py`)**:
+  - Expanded `WINDOWS_CI_TEST_MODULES` from 46 to 56 cross-platform modules under the strict zero-silent-skip gate (`discovered > 0` and `executed > 0`), adding real Windows NTFS DACL hardening helpers and Python 3.10–3.14+ venv launcher (`venvlauncher.exe` / `venvlaunchert.exe` / `python.exe`) exit-code and parent-PID contract tests while keeping all POSIX assertions intact.
+
+### Fixed
+- **Hardened Windows `install.ps1` `uv tool update-shell` path handling and PowerShell literal quoting (`install.ps1`)**:
+  - Invoked `uv tool update-shell` via the resolved full `uv.exe` executable path instead of relying on `PATH` resolution during fresh installs, and introduced `Quote-PsLiteral` single-quoted literal escaping for safe session PATH updates and user-facing shell hints.
+
 ## [0.27.17] - 2026-12-23
 
 ### Fixed
