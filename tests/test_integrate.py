@@ -12,6 +12,7 @@ from unittest import mock
 
 from agent_voice_input import integrate as mod
 from agent_voice_input.config import parse_toml
+from tests._win_test_helpers import assert_private_file_mode
 
 
 def _no_which(_name: str) -> str | None:
@@ -35,6 +36,7 @@ class TestHelpersAndShellContracts(unittest.TestCase):
         )
         self.assertFalse(mod.has_codex_voice_title({"notify": ["echo", "hello"]}))
 
+    @unittest.skipIf(os.name == "nt", "POSIX sh -c hook contract; Windows uses PowerShell -File hook")
     def test_inline_commands_missing_binary_and_stub_execution(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -87,8 +89,9 @@ class TestHelpersAndShellContracts(unittest.TestCase):
             )
 
     def test_normalize_targets_validation(self) -> None:
-        self.assertEqual(mod._normalize_targets("all"), (True, mod.CLIS))
-        self.assertEqual(mod._normalize_targets(["all"]), (True, mod.CLIS))
+        expected_all = mod.WINDOWS_CLIS if os.name == "nt" else mod.CLIS
+        self.assertEqual(mod._normalize_targets("all"), (True, expected_all))
+        self.assertEqual(mod._normalize_targets(["all"]), (True, expected_all))
         self.assertEqual(mod._normalize_targets(["claude", "codex", "claude"]), (False, ("claude", "codex")))
         with self.assertRaises(ValueError):
             mod._normalize_targets([])
@@ -108,38 +111,63 @@ class TestHelpersAndShellContracts(unittest.TestCase):
                 "CODEX_HOME": str(custom_codex),
                 "WSL_DISTRO_NAME": "Ubuntu",
             }
+            if os.name == "nt":
+                env["USERPROFILE"] = str(home)
             with mock.patch("sys.platform", "linux"):
                 statuses = mod.inspect_integrations(env=env, which_fn=_no_which)
             by_cli = {s.cli: s for s in statuses}
             self.assertEqual(by_cli["codex"].necessity, "recommended")
             self.assertTrue(by_cli["codex"].configured)
             self.assertEqual(by_cli["codex"].config_path, str(custom_codex / "config.toml"))
-            self.assertEqual(mod._resolve_cache_dir(None, home, env), custom_cache / "agent-voice-input")
+            expected_cache = (
+                home / ".agent-voice-input" / "cache"
+                if os.name == "nt"
+                else custom_cache / "agent-voice-input"
+            )
+            self.assertEqual(mod._resolve_cache_dir(None, home, env), expected_cache)
             self.assertEqual(mod._detect_platform("macos", None), "darwin")
             self.assertEqual(mod._detect_platform("linux", None), "linux")
             self.assertEqual(mod._detect_platform("wsl2", None), "wsl")
-            with mock.patch("sys.platform", "darwin"):
-                self.assertEqual(mod._detect_platform(None, {}), "darwin")
-            with mock.patch("sys.platform", "linux"):
-                self.assertEqual(mod._detect_platform(None, {}), "linux")
+            if os.name == "nt":
+                self.assertEqual(mod._detect_platform(None, {}), "windows")
+            else:
+                with mock.patch("sys.platform", "darwin"):
+                    self.assertEqual(mod._detect_platform(None, {}), "darwin")
+                with mock.patch("sys.platform", "linux"):
+                    self.assertEqual(mod._detect_platform(None, {}), "linux")
             self.assertEqual(mod._resolve_home(None, None), Path.home())
 
             # When env=None and home_dir=None, os.environ CODEX_HOME & XDG_CACHE_HOME are respected
+            # On Windows, restrict targets=("codex",) so inspect_integrations() never reads host
+            # PowerShell $PROFILE via SHGetKnownFolderPath (offline isolation).
+            win_targets = ("codex",) if os.name == "nt" else None
             with mock.patch.dict(os.environ, env, clear=True):
-                statuses_env = {s.cli: s for s in mod.inspect_integrations(which_fn=_no_which)}
+                statuses_env = {
+                    s.cli: s for s in mod.inspect_integrations(which_fn=_no_which, targets=win_targets)
+                }
                 self.assertEqual(statuses_env["codex"].config_path, str(custom_codex / "config.toml"))
                 self.assertTrue(statuses_env["codex"].configured)
-                self.assertEqual(mod._resolve_cache_dir(None, home, None), custom_cache / "agent-voice-input")
+                self.assertEqual(mod._resolve_cache_dir(None, home, None), expected_cache)
 
                 # Explicit home_dir with env=None MUST stay isolated from host CODEX_HOME / XDG_CACHE_HOME
                 iso_home = home / "isolated"
                 iso_home.mkdir()
-                statuses_iso = {s.cli: s for s in mod.inspect_integrations(home_dir=iso_home, which_fn=_no_which)}
+                statuses_iso = {
+                    s.cli: s
+                    for s in mod.inspect_integrations(
+                        home_dir=iso_home, which_fn=_no_which, targets=win_targets
+                    )
+                }
                 self.assertEqual(statuses_iso["codex"].config_path, str(iso_home / ".codex" / "config.toml"))
                 self.assertFalse(statuses_iso["codex"].configured)
+                expected_iso_cache = (
+                    iso_home / ".agent-voice-input" / "cache"
+                    if os.name == "nt"
+                    else iso_home / ".cache" / "agent-voice-input"
+                )
                 self.assertEqual(
                     mod._resolve_cache_dir(None, iso_home, None, home_explicit=True),
-                    iso_home / ".cache" / "agent-voice-input",
+                    expected_iso_cache,
                 )
 
     def test_integration_example_json_files_match_hook_commands(self) -> None:
@@ -259,16 +287,23 @@ class TestClaudeIntegration(unittest.TestCase):
             res = mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=_no_which)
             self.assertEqual(res[0].action, "installed")
             self.assertTrue(Path(res[0].backup_path).is_file())
-            self.assertEqual(stat.S_IMODE(Path(res[0].backup_path).stat().st_mode), 0o600)
+            assert_private_file_mode(self, Path(res[0].backup_path), 0o600)
             after = json.loads(settings.read_text(encoding="utf-8"))
             self.assertEqual(after["permissions"], {"allow": ["Read"]})
             self.assertEqual(after["hooks"]["PreToolUse"], existing["hooks"]["PreToolUse"])
             self.assertEqual(after["hooks"]["Stop"], "keep-non-list-untouched")
             self.assertEqual(len(after["hooks"]["SessionStart"]), 3)
             self.assertEqual(len(after["hooks"]["UserPromptSubmit"]), 1)
+            expected_claude_cmd = (
+                mod._build_windows_hook_command(
+                    mod._windows_hook_script_path(home, None, home_explicit=True), "claude"
+                )[0]
+                if os.name == "nt"
+                else mod.CLAUDE_HOOK_COMMAND
+            )
             self.assertEqual(
                 after["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
-                mod.CLAUDE_HOOK_COMMAND,
+                expected_claude_cmd,
             )
 
             # idempotent re-run
@@ -298,7 +333,7 @@ class TestClaudeIntegration(unittest.TestCase):
             res = mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=_no_which)
             self.assertEqual(res[0].action, "installed")
             settings = home / ".claude" / "settings.json"
-            self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+            assert_private_file_mode(self, settings, 0o600)
 
             # Uninstall cleans empty 'hooks' key completely
             un = mod.apply_integrations("claude", uninstall=True, home_dir=home, cache_dir=cache, which_fn=_no_which)
@@ -306,6 +341,13 @@ class TestClaudeIntegration(unittest.TestCase):
             self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), {})
 
             # Mixed matcher (one user hook + one managed hook) + flat managed entry + voice-title.sh
+            managed_claude_cmd = (
+                mod._build_windows_hook_command(
+                    mod._windows_hook_script_path(home, None, home_explicit=True), "claude"
+                )[0]
+                if os.name == "nt"
+                else mod.CLAUDE_HOOK_COMMAND
+            )
             settings.write_text(
                 json.dumps(
                     {
@@ -315,7 +357,7 @@ class TestClaudeIntegration(unittest.TestCase):
                                     "matcher": "startup",
                                     "hooks": [
                                         {"type": "command", "command": "keep-me.sh"},
-                                        {"type": "command", "command": mod.CLAUDE_HOOK_COMMAND},
+                                        {"type": "command", "command": managed_claude_cmd},
                                     ],
                                 },
                                 {"type": "command", "command": "agent-voice-input session-hook --cli claude"},
@@ -393,7 +435,14 @@ class TestAgyIntegration(unittest.TestCase):
             self.assertEqual(data["agy-agent-depth-guard"], existing["agy-agent-depth-guard"])
             ns = data[mod.AGY_NAMESPACE_KEY]
             self.assertEqual(ns["SessionStart"][0]["timeout"], 5)
-            self.assertEqual(ns["PreInvocation"][0]["command"], mod.AGY_HOOK_COMMAND)
+            expected_agy_cmd = (
+                mod._build_windows_hook_command(
+                    mod._windows_hook_script_path(home, None, home_explicit=True), "agy"
+                )[0]
+                if os.name == "nt"
+                else mod.AGY_HOOK_COMMAND
+            )
+            self.assertEqual(ns["PreInvocation"][0]["command"], expected_agy_cmd)
 
             # Idempotent re-run
             self.assertEqual(
@@ -732,6 +781,10 @@ class TestCodexIntegration(unittest.TestCase):
 
 
 class TestSymlinksBackupsAndTargetsAll(unittest.TestCase):
+    @unittest.skipIf(
+        os.name == "nt",
+        "requires POSIX symlinks and mode preservation (WinError 1314 without symlink privilege)",
+    )
     def test_dotfiles_symlink_preserved_and_backups_isolated(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -803,8 +856,9 @@ class TestSymlinksBackupsAndTargetsAll(unittest.TestCase):
             (home / ".codex").mkdir(parents=True)
             (home / ".gemini" / "config").mkdir(parents=True)
 
-            # Dangling symlink
-            (home / ".claude" / "settings.json").symlink_to(home / "does-not-exist.json")
+            # Dangling symlink (POSIX only; Windows requires elevated symlink privilege)
+            if os.name != "nt":
+                (home / ".claude" / "settings.json").symlink_to(home / "does-not-exist.json")
             # Directory instead of file
             (home / ".codex" / "config.toml").mkdir()
             # Regular file with simulated foreign UID
@@ -812,15 +866,23 @@ class TestSymlinksBackupsAndTargetsAll(unittest.TestCase):
             agy_file.write_text("{}\n", encoding="utf-8")
 
             insp = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
-            self.assertIn("dangling symlink", insp["claude"].error)
+            if os.name != "nt":
+                self.assertIn("dangling symlink", insp["claude"].error)
             self.assertIn("not a regular file", insp["codex"].error)
 
-            with mock.patch("os.getuid", return_value=os.getuid() + 1):
-                acts = {a.cli: a for a in mod.apply_integrations("all", home_dir=home, cache_dir=cache, which_fn=_no_which)}
-            self.assertEqual(acts["claude"].action, "error")
-            self.assertEqual(acts["codex"].action, "error")
-            self.assertEqual(acts["agy"].action, "error")
-            self.assertIn("uid=", acts["agy"].detail)
+            if os.name != "nt":
+                with mock.patch("os.getuid", return_value=os.getuid() + 1):
+                    acts = {
+                        a.cli: a
+                        for a in mod.apply_integrations("all", home_dir=home, cache_dir=cache, which_fn=_no_which)
+                    }
+                self.assertEqual(acts["claude"].action, "error")
+                self.assertEqual(acts["codex"].action, "error")
+                self.assertEqual(acts["agy"].action, "error")
+                self.assertIn("uid=", acts["agy"].detail)
+            else:
+                acts_codex = mod.apply_integrations("codex", home_dir=home, cache_dir=cache, which_fn=_no_which)[0]
+                self.assertEqual(acts_codex.action, "error")
 
             # Atomic write failure cleans temp file and bubbles to action error
             with mock.patch("os.replace", side_effect=OSError("disk full")):

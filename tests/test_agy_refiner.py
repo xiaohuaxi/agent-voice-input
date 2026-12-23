@@ -77,6 +77,11 @@ from agent_voice_input.refiner_core import (  # noqa: E402
     format_prior_session_reference_chunk,
     format_session_reference_chunk,
 )
+from tests._win_test_helpers import (  # noqa: E402
+    assert_private_dir_mode,
+    assert_private_file_mode,
+    write_fake_python_cli,
+)
 
 
 FAKE_AGY_SCRIPT = textwrap.dedent(
@@ -91,6 +96,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
     log_path = os.environ.get("AGY_TEST_LOG", "")
     state_path = os.environ.get("AGY_TEST_STATE", "")
     scenario = os.environ.get("AGY_TEST_SCENARIO", "normal")
+    _worker_pid = os.getppid() if os.name == "nt" else os.getpid()
 
     def _log(entry):
         if not log_path:
@@ -124,7 +130,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
 
     _log({{
         "event": "spawn",
-        "pid": os.getpid(),
+        "pid": _worker_pid,
         "call_idx": call_idx,
         "argv": sys.argv[1:],
         "cwd": os.getcwd(),
@@ -187,7 +193,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
             st["prompts"] = st.get("prompts", 0) + 1
             prompt_idx = st["prompts"]
             _save_state(st)
-        _log({{"event": "rpc", "pid": os.getpid(), "call_idx": call_idx, "method": method, "params": params}})
+        _log({{"event": "rpc", "pid": _worker_pid, "call_idx": call_idx, "method": method, "params": params}})
 
         if method == "initialize":
             if scenario == "init_fail_on_call2" and call_idx == 2:
@@ -533,10 +539,11 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
 
 
 def _make_fake_agy(directory: Path, name: str = "agy") -> Path:
-    script_path = directory / name
-    script_path.write_text(FAKE_AGY_SCRIPT.format(python=sys.executable), encoding="utf-8")
-    os.chmod(script_path, 0o755)
-    return script_path
+    return write_fake_python_cli(
+        directory,
+        name,
+        FAKE_AGY_SCRIPT.format(python=sys.executable),
+    )
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -876,8 +883,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 # Verify 0700 workdir and 0600 avi-refiner.md with zero-tool frontmatter
                 workdir = rt_dir / "agy-refiner"
                 agent_md = workdir / ".agents" / "agents" / "avi-refiner.md"
-                self.assertEqual(os.stat(workdir).st_mode & 0o777, 0o700)
-                self.assertEqual(os.stat(agent_md).st_mode & 0o777, 0o600)
+                assert_private_dir_mode(self, workdir, 0o700)
+                assert_private_file_mode(self, agent_md, 0o600)
                 md_txt = agent_md.read_text(encoding="utf-8")
                 self.assertIn("tools: []", md_txt)
                 self.assertIn("inheritCustomizations: false", md_txt)
@@ -1226,19 +1233,20 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertEqual(ref_miss.refine(sh).used_fallback, "single_hop_passthrough")
             self.assertEqual(ref_miss.refine("").text, "")
 
-            # Symlink avi-refiner.md is rejected safely
-            _, _, env = self._setup_fake_env(td)
-            agents_dir = rt_dir / "agy-refiner" / ".agents" / "agents"
-            agents_dir.mkdir(parents=True)
-            os.chmod(rt_dir, 0o700)
-            os.chmod(rt_dir / "agy-refiner", 0o700)
-            os.chmod(rt_dir / "agy-refiner" / ".agents", 0o700)
-            os.chmod(agents_dir, 0o700)
-            (agents_dir / "avi-refiner.md").symlink_to(Path(td) / "target.md")
-            ref_sym = AgyRefiner(Config(refiner=RefinerConfig(provider="agy")), env=env, runtime_dir=rt_dir)
-            res_sym = ref_sym.refine("symlink check")
-            self.assertEqual(res_sym.used_fallback, "asr_draft")
-            self.assertIn("unsafe agy agent file", res_sym.warning)
+            # Symlink avi-refiner.md is rejected safely (POSIX; Windows requires symlink privilege)
+            if os.name != "nt":
+                _, _, env = self._setup_fake_env(td)
+                agents_dir = rt_dir / "agy-refiner" / ".agents" / "agents"
+                agents_dir.mkdir(parents=True)
+                os.chmod(rt_dir, 0o700)
+                os.chmod(rt_dir / "agy-refiner", 0o700)
+                os.chmod(rt_dir / "agy-refiner" / ".agents", 0o700)
+                os.chmod(agents_dir, 0o700)
+                (agents_dir / "avi-refiner.md").symlink_to(Path(td) / "target.md")
+                ref_sym = AgyRefiner(Config(refiner=RefinerConfig(provider="agy")), env=env, runtime_dir=rt_dir)
+                res_sym = ref_sym.refine("symlink check")
+                self.assertEqual(res_sym.used_fallback, "asr_draft")
+                self.assertIn("unsafe agy agent file", res_sym.warning)
 
     def test_remote_probe_filters_avi_refiner_sessions_and_prompt_rules(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1536,6 +1544,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 ref.close()
 
         # 6. find_agy_bin returns absolute path for relative AGY_BIN and relative PATH entries
+        #    (on Windows, BatBadBut security guard intentionally fails closed on relative CLI paths)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rel_dir = root / "rel_bin"
@@ -1546,24 +1555,28 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             try:
                 found_rel_env = find_agy_bin({"HOME": td, "PATH": "", "AGY_BIN": "./rel_bin/agy"})
                 found_rel_path = find_agy_bin({"HOME": td, "PATH": "./rel_bin"})
-                self.assertTrue(os.path.isabs(found_rel_env or ""))
-                self.assertTrue(os.path.isabs(found_rel_path or ""))
-                self.assertEqual(os.path.realpath(found_rel_env or ""), os.path.realpath(str(fake_bin)))
-                self.assertEqual(os.path.realpath(found_rel_path or ""), os.path.realpath(str(fake_bin)))
+                if os.name == "nt":
+                    self.assertIsNone(found_rel_env)
+                    self.assertIsNone(found_rel_path)
+                else:
+                    self.assertTrue(os.path.isabs(found_rel_env or ""))
+                    self.assertTrue(os.path.isabs(found_rel_path or ""))
+                    self.assertEqual(os.path.realpath(found_rel_env or ""), os.path.realpath(str(fake_bin)))
+                    self.assertEqual(os.path.realpath(found_rel_path or ""), os.path.realpath(str(fake_bin)))
 
-                # Verify AgyRefiner works when cwd switches to workdir using relative AGY_BIN
-                rt_dir = root / "rt"
-                ref = AgyRefiner(
-                    Config(refiner=RefinerConfig(provider="agy")),
-                    env={"HOME": td, "PATH": "", "AGY_BIN": "./rel_bin/agy"},
-                    runtime_dir=rt_dir,
-                )
-                try:
-                    res = ref.refine("relative bin works")
-                    self.assertEqual(res.used_fallback, "")
-                    self.assertIn("relative bin works", res.text)
-                finally:
-                    ref.close()
+                    # Verify AgyRefiner works when cwd switches to workdir using relative AGY_BIN
+                    rt_dir = root / "rt"
+                    ref = AgyRefiner(
+                        Config(refiner=RefinerConfig(provider="agy")),
+                        env={"HOME": td, "PATH": "", "AGY_BIN": "./rel_bin/agy"},
+                        runtime_dir=rt_dir,
+                    )
+                    try:
+                        res = ref.refine("relative bin works")
+                        self.assertEqual(res.used_fallback, "")
+                        self.assertIn("relative bin works", res.text)
+                    finally:
+                        ref.close()
             finally:
                 os.chdir(prev_cwd)
 

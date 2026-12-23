@@ -2876,5 +2876,96 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                 self.assertNotIn("SecretNulTok991", c_err)
 
 
+class TestWinTestHelpersLauncherContract(unittest.TestCase):
+    """Verify fake Python CLI launcher selection (Python 3.10-3.14+), exit code, and PID contract."""
+
+    def test_resolve_windows_venv_launcher_supports_py313_and_py310_and_fails_closed(self) -> None:
+        from tests._win_test_helpers import _resolve_windows_venv_launcher
+
+        with tempfile.TemporaryDirectory(prefix="avi-launcher-layout-") as td:
+            root = Path(td)
+            nt_dir = root / "Lib" / "venv" / "scripts" / "nt"
+            nt_dir.mkdir(parents=True)
+
+            # Empty layout MUST fail closed (never silently fall back to sys.executable)
+            with self.assertRaises(RuntimeError):
+                _resolve_windows_venv_launcher(base_prefix=root, gil_disabled=False)
+
+            # Python 3.10-3.12 layout: Lib/venv/scripts/nt/python.exe
+            py310_launcher = nt_dir / "python.exe"
+            py310_launcher.write_bytes(b"MZ-310")
+            self.assertEqual(
+                _resolve_windows_venv_launcher(base_prefix=root, gil_disabled=False),
+                py310_launcher,
+            )
+
+            # Python 3.13+ layout: venvlauncher.exe takes priority over legacy python.exe
+            py313_launcher = nt_dir / "venvlauncher.exe"
+            py313_launcher.write_bytes(b"MZ-313")
+            self.assertEqual(
+                _resolve_windows_venv_launcher(base_prefix=root, gil_disabled=False),
+                py313_launcher,
+            )
+
+            # Free-threaded layout: venvlaunchert.exe takes priority when Py_GIL_DISABLED
+            py313t_launcher = nt_dir / "venvlaunchert.exe"
+            py313t_launcher.write_bytes(b"MZ-313t")
+            self.assertEqual(
+                _resolve_windows_venv_launcher(base_prefix=root, gil_disabled=True),
+                py313t_launcher,
+            )
+
+    def test_write_fake_python_cli_real_launch_exit_code_and_ppid_semantics(self) -> None:
+        from tests._win_test_helpers import _resolve_windows_venv_launcher, write_fake_python_cli
+
+        with tempfile.TemporaryDirectory(prefix="avi-fake-cli-pid-") as td:
+            root = Path(td)
+            cli_path = write_fake_python_cli(
+                root,
+                "probe_cli",
+                (
+                    "import json, os, sys\n"
+                    "print(json.dumps({'pid': os.getpid(), 'ppid': os.getppid(), 'msg': '中文测试'}, ensure_ascii=False))\n"
+                    "sys.exit(7)\n"
+                ),
+            )
+            min_env: dict[str, str] = {"PATH": ""}
+            if os.name == "nt":
+                launcher = _resolve_windows_venv_launcher()
+                self.assertIn(launcher.name.lower(), ("venvlauncher.exe", "venvlaunchert.exe", "python.exe"))
+                self.assertNotEqual(launcher.resolve(), Path(sys.executable).resolve())
+                for key in ("SystemRoot", "WINDIR"):
+                    val = os.environ.get(key)
+                    if val:
+                        min_env[key] = val
+
+            argv = _os_compat.resolve_local_cli_command(str(cli_path), env=min_env)
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=min_env,
+            )
+            try:
+                stdout, stderr = proc.communicate(timeout=15.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+            self.assertEqual(stderr, "", f"unexpected stderr from fake CLI: {stderr!r}")
+            self.assertEqual(proc.returncode, 7)
+            payload = json.loads(stdout.strip())
+            self.assertEqual(payload["msg"], "中文测试")
+            if os.name == "nt":
+                self.assertEqual(payload["ppid"], proc.pid)
+                self.assertNotEqual(payload["pid"], proc.pid)
+            else:
+                self.assertEqual(payload["pid"], proc.pid)
+
+
 if __name__ == "__main__":
     unittest.main()

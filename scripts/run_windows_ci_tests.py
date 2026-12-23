@@ -81,6 +81,10 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_core_scenarios_coverage",
     "tests.test_asr_and_session",
     "tests.test_transcribe",
+    # Local CLI refiners (agy ACP, codex-cli app-server) & CLI integration manager
+    "tests.test_agy_refiner",
+    "tests.test_refiner_codex_cli",
+    "tests.test_integrate",
 )
 
 

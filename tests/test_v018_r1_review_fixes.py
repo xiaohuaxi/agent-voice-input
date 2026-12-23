@@ -24,6 +24,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from agent_voice_input import _os_compat
 from agent_voice_input import audio_proc as audio_mod
 from agent_voice_input import cli as cli_mod
 from agent_voice_input import cli_run as cli_run_mod
@@ -48,6 +49,7 @@ from agent_voice_input.config import (
     Config,
     ConfigError,
     RefinerConfig,
+    inspect_codex_bin,
     load_config,
     load_env_files,
     resolve_archive_audio_dir,
@@ -78,7 +80,13 @@ from agent_voice_input.refiner_responses import (
     _parse_responses_sse_lines,
 )
 from agent_voice_input.session_ctx import SessionTracker
-from tests._win_test_helpers import harden_private_path, write_fake_cli_script
+from tests._win_test_helpers import (
+    harden_private_path,
+    inspect_windows_ntfs_acl,
+    write_fake_cli_script,
+    write_fake_exe_stub,
+    write_fake_python_cli,
+)
 
 
 def _voiced_wav(duration_sec: float = 0.6) -> bytes:
@@ -486,14 +494,33 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             uid = generate_utterance_id()
             ts = time.time()
 
-            # Fake slow ffmpeg script sleeping well beyond shutdown_grace_sec
-            slow_ffmpeg = write_fake_cli_script(
-                root,
-                "slow_ffmpeg.sh",
-                posix_body="sleep 30\n",
-                win_py_body="import time\ntime.sleep(3.5)\n",
-                mode=0o700,
-            )
+            # Fake slow ffmpeg sleeping well beyond shutdown_grace_sec.
+            # On Windows, launch a single controlled base-Python blocker directly at the Popen
+            # boundary (never a two-layer .cmd or venv redirector that would orphan Python on
+            # terminate()), and verify readiness PID + exit + finally cleanup (proc then thread
+            # inside the mock & TemporaryDirectory contexts) to prevent leaks and false greens.
+            ready_file = root / "ffmpeg_ready.flag"
+            if os.name == "nt":
+                slow_ffmpeg = write_fake_exe_stub(root, "slow_ffmpeg", mode=0o700)
+                slow_py = root / "slow_ffmpeg_blocker.py"
+                slow_py.write_text(
+                    "import os, pathlib, sys, time\n"
+                    "dst = pathlib.Path(sys.argv[1])\n"
+                    "tmp = dst.with_suffix('.tmp')\n"
+                    "tmp.write_text(str(os.getpid()), encoding='utf-8')\n"
+                    "os.replace(tmp, dst)\n"
+                    "time.sleep(30.0)\n",
+                    encoding="utf-8",
+                )
+            else:
+                ready_tmp = ready_file.with_suffix(".tmp")
+                slow_ffmpeg = write_fake_cli_script(
+                    root,
+                    "slow_ffmpeg.sh",
+                    posix_body=f'printf "%s" "$$" > "{ready_tmp}" && mv "{ready_tmp}" "{ready_file}"\nexec sleep 30\n',
+                    mode=0o700,
+                )
+                slow_py = None
 
             res_holder: list[tuple[Path | None, Path | None]] = []
 
@@ -525,24 +552,73 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 )
 
             ffmpeg_started = threading.Event()
+            spawned_procs: list[subprocess.Popen[object]] = []
             orig_popen = subprocess.Popen
 
-            def _tracking_popen(*args: object, **kwargs: object) -> subprocess.Popen[object]:
-                p = orig_popen(*args, **kwargs)  # type: ignore[call-overload]
+            def _tracking_popen(cmd: object, *args: object, **kwargs: object) -> subprocess.Popen[object]:
+                actual_cmd = cmd
+                if os.name == "nt":
+                    assert slow_py is not None
+                    cmd_list = list(cmd)  # type: ignore[call-overload]
+                    self.assertEqual(Path(str(cmd_list[0])).resolve(), slow_ffmpeg.resolve())
+                    base_python = getattr(sys, "_base_executable", sys.executable) or sys.executable
+                    actual_cmd = [base_python, "-I", str(slow_py), str(ready_file)]
+                p = orig_popen(actual_cmd, *args, **kwargs)  # type: ignore[call-overload]
+                spawned_procs.append(p)
                 ffmpeg_started.set()
                 return p
 
             t0 = time.monotonic()
+            th: threading.Thread | None = None
             with mock.patch("agent_voice_input.audio_proc.subprocess.Popen", side_effect=_tracking_popen):
-                th = threading.Thread(target=_worker)
-                th.start()
-                self.assertTrue(ffmpeg_started.wait(timeout=3.0), "slow ffmpeg did not start")
-                stop_evt.set()
-                th.join(timeout=3.0)
-            elapsed = time.monotonic() - t0
+                try:
+                    th = threading.Thread(target=_worker)
+                    th.start()
+                    self.assertTrue(ffmpeg_started.wait(timeout=3.0), "slow ffmpeg did not start")
+                    ready_dl = time.monotonic() + 3.0
+                    while not ready_file.is_file() and time.monotonic() < ready_dl:
+                        time.sleep(0.01)
+                    self.assertTrue(ready_file.is_file(), "slow ffmpeg did not reach blocking wait")
+                    self.assertEqual(len(spawned_procs), 1)
+                    ready_pid = int(ready_file.read_text(encoding="utf-8").strip())
+                    self.assertEqual(
+                        ready_pid,
+                        spawned_procs[0].pid,
+                        "slow ffmpeg ready flag PID must match Popen.pid",
+                    )
+                    self.assertIsNone(
+                        spawned_procs[0].poll(),
+                        "slow ffmpeg exited before stop_evt was signaled (false green)",
+                    )
+                    stop_evt.set()
+                    th.join(timeout=3.0)
+                    elapsed = time.monotonic() - t0
 
-            self.assertFalse(th.is_alive())
-            self.assertLess(elapsed, 2.0)
+                    self.assertFalse(th.is_alive())
+                    self.assertLess(elapsed, 2.0)
+                    self.assertIsNotNone(
+                        spawned_procs[0].poll(),
+                        "slow ffmpeg process must be terminated on graceful stop",
+                    )
+                finally:
+                    stop_evt.set()
+
+                    def _reap_spawned() -> None:
+                        for proc in list(spawned_procs):
+                            if proc.poll() is None:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                                try:
+                                    proc.wait(timeout=2.0)
+                                except subprocess.TimeoutExpired:
+                                    pass
+
+                    _reap_spawned()
+                    if th is not None and th.is_alive():
+                        th.join(timeout=3.0)
+                    _reap_spawned()
             self.assertEqual(len(res_holder), 1)
             audio_p, tr_p = res_holder[0]
             assert audio_p is not None and tr_p is not None
@@ -1106,7 +1182,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             existing_rt = root / "existing_rt"
             existing_rt.mkdir(mode=0o755)
             os.chmod(existing_rt, 0o755)
-            before_mode = stat.S_IMODE(existing_rt.stat().st_mode)
+            before_acl = inspect_windows_ntfs_acl(existing_rt) if os.name == "nt" else None
             env2 = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(existing_rt)}
             with (
                 mock.patch.object(cli_doctor_mod, "_doctor_check_platform", lambda st: None),
@@ -1114,7 +1190,11 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             ):
                 cli_doctor_mod._cmd_doctor(cfg, env2)
             if os.name == "nt":
-                self.assertEqual(stat.S_IMODE(existing_rt.stat().st_mode), before_mode)
+                after_acl = inspect_windows_ntfs_acl(existing_rt)
+                assert before_acl is not None
+                self.assertEqual(after_acl["protected"], before_acl["protected"])
+                self.assertEqual(after_acl["sddl"], before_acl["sddl"])
+                self.assertEqual(after_acl["rules"], before_acl["rules"])
             else:
                 self.assertEqual(stat.S_IMODE(existing_rt.stat().st_mode), 0o755)
 
@@ -1573,11 +1653,14 @@ class TestV018R1ReviewFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pids_file = root / "codex_pids.txt"
-            fake_codex = write_fake_cli_script(
+            fake_codex = write_fake_python_cli(
                 root,
                 "fake_codex.sh",
-                posix_body=f"echo spawned > '{pids_file}'\nexit 1\n",
-                win_cmd_body=f'echo spawned > "{pids_file}"\r\nexit /b 1\r\n',
+                (
+                    "import pathlib, sys\n"
+                    f"pathlib.Path({str(pids_file)!r}).write_text('spawned\\n', encoding='utf-8')\n"
+                    "sys.exit(1)\n"
+                ),
                 mode=0o700,
             )
 
@@ -1623,6 +1706,12 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 "CODEX_BIN": str(fake_codex),
                 "DEEPSEEK_API_KEY": "sk-ds-fast-ok",
             }
+            resolved_codex, codex_bin_err = inspect_codex_bin(env)
+            self.assertIsNone(codex_bin_err, f"fake_codex must pass production CLI validation: {codex_bin_err}")
+            self.assertIsNotNone(resolved_codex)
+            assert resolved_codex is not None
+            self.assertEqual(Path(resolved_codex).resolve(), fake_codex.resolve())
+            self.assertTrue(_os_compat.resolve_local_cli_command(resolved_codex, env=env))
             creds = resolve_credentials(cfg, env)
             pipe_info = {
                 "asr": {"provider": "deepseek", "model": "deepseek-asr", "ready": True},

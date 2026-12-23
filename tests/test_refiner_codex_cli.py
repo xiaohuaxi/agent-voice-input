@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +31,7 @@ from agent_voice_input.config import (  # noqa: E402
     GeneralHistoryConfig,
     RefinerConfig,
     explain_pipeline_selection,
+    find_agy_bin,
     find_codex_bin,
     load_config,
     needs_codex_cli_auto_probe,
@@ -71,6 +71,12 @@ from agent_voice_input.refiner_core import (  # noqa: E402
     format_session_reference_chunk,
     is_process_group_alive,
 )
+from tests._win_test_helpers import (  # noqa: E402
+    assert_private_dir_mode,
+    harden_private_path,
+    write_fake_exe_stub,
+    write_fake_python_cli,
+)
 
 
 FAKE_CODEX_TEMPLATE = textwrap.dedent(
@@ -86,6 +92,7 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
     CFG_PATH = {cfg_path!r}
     LOG_PATH = {log_path!r}
     STATE_PATH = {state_path!r}
+    _worker_pid = os.getppid() if os.name == "nt" else os.getpid()
 
     def _load_cfg():
         with open(CFG_PATH, "r", encoding="utf-8") as fh:
@@ -115,7 +122,7 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
     if len(argv) >= 2 and argv[0] == "login" and argv[1] == "status":
         _log({{
             "event": "login_status",
-            "pid": os.getpid(),
+            "pid": _worker_pid,
             "argv": argv,
             "env_keys": sorted(os.environ.keys()),
         }})
@@ -166,7 +173,7 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
 
     _log({{
         "event": "spawn",
-        "pid": os.getpid(),
+        "pid": _worker_pid,
         "spawn_idx": spawn_idx,
         "argv": argv,
         "cwd": os.getcwd(),
@@ -287,7 +294,7 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
         cfg = _load_cfg()
         _log({{
             "event": "rpc",
-            "pid": os.getpid(),
+            "pid": _worker_pid,
             "spawn_idx": spawn_idx,
             "id": mid,
             "method": method,
@@ -808,7 +815,6 @@ def _make_fake_codex(
     cfg_path = tmp_dir / "fake_codex_cfg.json"
     log_path = tmp_dir / "fake_codex_log.jsonl"
     state_path = tmp_dir / "fake_codex_state.json"
-    bin_path = tmp_dir / "fake-codex"
     cfg_path.write_text(json.dumps(cfg or {}, ensure_ascii=False), encoding="utf-8")
     script = FAKE_CODEX_TEMPLATE.format(
         python=sys.executable,
@@ -816,8 +822,7 @@ def _make_fake_codex(
         log_path=str(log_path),
         state_path=str(state_path),
     )
-    bin_path.write_text(script, encoding="utf-8")
-    bin_path.chmod(0o755)
+    bin_path = write_fake_python_cli(tmp_dir, "fake-codex", script)
     return bin_path, cfg_path, log_path
 
 
@@ -883,13 +888,8 @@ class TestCodexCliConfigAndFingerprints(unittest.TestCase):
     def test_find_codex_bin_variants(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            fake_bin = td_path / "codex"
-            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_bin.chmod(0o755)
-            local_bin = td_path / ".local" / "bin" / "codex"
-            local_bin.parent.mkdir(parents=True)
-            local_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            local_bin.chmod(0o755)
+            fake_bin = write_fake_exe_stub(td_path, "codex")
+            local_bin = write_fake_exe_stub(td_path / ".local" / "bin", "codex")
 
             # Hermetic env requires explicit CODEX_BIN (never escapes along PATH or ~/.local/bin)
             self.assertEqual(find_codex_bin({"CODEX_BIN": str(fake_bin), "HOME": str(td_path)}), str(fake_bin))
@@ -1029,9 +1029,7 @@ class TestCodexCliConfigAndFingerprints(unittest.TestCase):
             self.assertFalse(exp_unprobed_missing["refiner"]["ready"])
             self.assertEqual(exp_unprobed_missing["refiner"]["codex_cli_state"], "missing_cli")
 
-            fake_bin = td_path / "codex"
-            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_bin.chmod(0o755)
+            fake_bin = write_fake_exe_stub(td_path, "codex")
             exp_unprobed_ok = explain_pipeline_selection(
                 exp_cfg, creds, {**env, "CODEX_BIN": str(fake_bin)}, oauth_status=clean_oauth
             )
@@ -1092,9 +1090,14 @@ class TestResolveCodexCliStatus(unittest.TestCase):
             self.assertEqual(st["bin"], "")
 
             # Explicit nonexistent CODEX_BIN -> missing_cli
+            missing_codex_bin = (
+                str(Path(tempfile.gettempdir()) / "avi-nonexistent-codex-xyz" / "codex.exe")
+                if os.name == "nt"
+                else "/nonexistent/codex"
+            )
             st_miss = resolve_codex_cli_status(
                 Config(refiner=RefinerConfig(provider="codex-cli")),
-                {"HOME": "/tmp/hermetic-no-codex", "PATH": "", "CODEX_BIN": "/nonexistent/codex"},
+                {"HOME": "/tmp/hermetic-no-codex", "PATH": "", "CODEX_BIN": missing_codex_bin},
             )
             assert st_miss is not None
             self.assertEqual(st_miss["state"], "missing_cli")
@@ -1340,7 +1343,7 @@ class TestCodexCliHandshakeAndSecurity(unittest.TestCase):
             cwd_path = Path(str(spawn_ev["cwd"]))
             self.assertEqual(cwd_path.name, "empty")
             self.assertEqual(list(cwd_path.iterdir()), [])
-            self.assertEqual(stat.S_IMODE(cwd_path.stat().st_mode), 0o700)
+            assert_private_dir_mode(self, cwd_path, 0o700)
             # Scrubbed env
             env_keys = set(spawn_ev["env_keys"])  # type: ignore[arg-type]
             for forbidden in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
@@ -2122,7 +2125,13 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 self.assertIs(stale_a_aborted, False)
                 self.assertIs(stale_a_worker_alive, True)
                 self.assertIs(own_b_aborted, True)
-                self.assertIsNone(worker.stdin_write_owner)
+                if os.name == "nt":
+                    # Threaded StdinPipeWriter marks itself poisoned on mid-write abort
+                    # so stdin_write_owner is intentionally kept non-None on the dead worker.
+                    self.assertTrue(worker.stdin_writer.poisoned)
+                    self.assertFalse(worker.is_alive())
+                else:
+                    self.assertIsNone(worker.stdin_write_owner)
             finally:
                 ref.close()
 
@@ -2323,7 +2332,7 @@ def _write_oauth_store_for_test(
 
     auth_dir = home / ".agent-voice-input" / "auth"
     auth_dir.mkdir(parents=True, exist_ok=True)
-    auth_dir.chmod(0o700)
+    harden_private_path(auth_dir, mode=0o700, is_dir=True)
     store = auth_dir / STORE_FILENAME
     now = int(time.time())
     prof_entry: dict[str, object] = {
@@ -2349,7 +2358,7 @@ def _write_oauth_store_for_test(
         "profiles": {profile: prof_entry},
     }
     store.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    store.chmod(0o600)
+    harden_private_path(store, mode=0o600, is_dir=False)
     return store
 
 
@@ -2606,9 +2615,7 @@ class TestCodexCliStep2RoutingHotReloadAndCli(unittest.TestCase):
             home.mkdir()
             rt.mkdir(mode=0o700)
             fake_bin, cfg_path, _ = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
-            fake_agy = td_path / "agy"
-            fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_agy.chmod(0o755)
+            fake_agy = write_fake_exe_stub(td_path, "agy")
             env = {
                 "HOME": str(home),
                 "PATH": str(td_path),
@@ -2617,6 +2624,10 @@ class TestCodexCliStep2RoutingHotReloadAndCli(unittest.TestCase):
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 "DASHSCOPE_API_KEY": "sk-dash-cli-1234",
             }
+            detected_agy = find_agy_bin(env)
+            self.assertIsNotNone(detected_agy, "fake agy stub must be resolved by find_agy_bin")
+            assert detected_agy is not None
+            self.assertEqual(Path(detected_agy).resolve(), fake_agy.resolve())
             cfg = Config(refiner=RefinerConfig(provider="auto"))
             creds = resolve_credentials(cfg, env)
 
@@ -3138,9 +3149,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
             td_path = Path(td)
             bin_dir = td_path / "host_bin"
             bin_dir.mkdir()
-            fake_host_codex = bin_dir / "codex"
-            fake_host_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_host_codex.chmod(0o755)
+            write_fake_exe_stub(bin_dir, "codex")
             iso_home = td_path / "iso_home"
             iso_home.mkdir()
             non_exec_codex = td_path / "non_exec_codex"
@@ -3149,6 +3158,8 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
             host_path = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
 
             # Hermetic HOME + host PATH containing codex, with empty / missing / non-executable / foreign-tilde CODEX_BIN
+            # On Windows, existing extensionless wrappers & foreign-user tildes fail closed as state="error".
+            win_bad_state = "error" if os.name == "nt" else "missing_cli"
             cases = [
                 ("unset", {"HOME": str(iso_home), "PATH": host_path}, "skipped"),
                 ("empty", {"HOME": str(iso_home), "PATH": host_path, "CODEX_BIN": "   "}, "skipped"),
@@ -3160,12 +3171,12 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 (
                     "non_executable",
                     {"HOME": str(iso_home), "PATH": host_path, "CODEX_BIN": str(non_exec_codex)},
-                    "missing_cli",
+                    win_bad_state,
                 ),
                 (
                     "other_user_tilde",
                     {"HOME": str(iso_home), "PATH": host_path, "CODEX_BIN": "~otheruser/bin/codex"},
-                    "missing_cli",
+                    win_bad_state,
                 ),
             ]
             cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
@@ -3185,10 +3196,16 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                             ref.prepare_session(f"sess-iso-{label}")
                             status, _ms, detail = ref.probe_ping(timeout_sec=1.0)
                             self.assertEqual(status, "FAIL")
-                            self.assertIn("not found", detail)
+                            if expected_state == "error":
+                                self.assertTrue(detail.strip())
+                            else:
+                                self.assertIn("not found", detail)
                             res = ref.refine("iso draft", session_key=f"sess-iso-{label}")
                             self.assertEqual(res.used_fallback, "asr_draft")
-                            self.assertIn("not found", res.warning)
+                            if expected_state == "error":
+                                self.assertTrue(res.warning.strip())
+                            else:
+                                self.assertIn("not found", res.warning)
                         finally:
                             ref.close()
 
@@ -3327,29 +3344,31 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
         self.assertEqual(locked_auto.model, "gpt-6-luna")
         self.assertFalse(locked_auto.has_explicit_effort("codex-cli"))
 
-        spec_bench = importlib.util.spec_from_file_location("_test_bench_ref", scripts_dir / "bench_refiner.py")
-        assert spec_bench is not None and spec_bench.loader is not None
-        bench_mod = importlib.util.module_from_spec(spec_bench)
-        spec_bench.loader.exec_module(bench_mod)
+        # bench_refiner.py imports POSIX-only fcntl; verify it on POSIX hosts.
+        if os.name != "nt":
+            spec_bench = importlib.util.spec_from_file_location("_test_bench_ref", scripts_dir / "bench_refiner.py")
+            assert spec_bench is not None and spec_bench.loader is not None
+            bench_mod = importlib.util.module_from_spec(spec_bench)
+            spec_bench.loader.exec_module(bench_mod)
 
-        b_def = bench_mod._clone_Config_for_provider(
-            cfg_def, "codex-cli", model_override="", effort_override="", max_chars=50000, include_git=True
-        )
-        self.assertFalse(b_def.refiner.has_explicit_model("codex-cli"))
-        self.assertFalse(b_def.refiner.has_explicit_effort("codex-cli"))
+            b_def = bench_mod._clone_Config_for_provider(
+                cfg_def, "codex-cli", model_override="", effort_override="", max_chars=50000, include_git=True
+            )
+            self.assertFalse(b_def.refiner.has_explicit_model("codex-cli"))
+            self.assertFalse(b_def.refiner.has_explicit_effort("codex-cli"))
 
-        b_locked = bench_mod._clone_Config_for_provider(
-            cfg_auto_exp,
-            "codex-cli",
-            model_override="",
-            effort_override="",
-            max_chars=50000,
-            include_git=True,
-            inherit_auto_explicit=True,
-        )
-        self.assertTrue(b_locked.refiner.has_explicit_model("codex-cli"))
-        self.assertEqual(b_locked.refiner.model, "gpt-6-luna")
-        self.assertFalse(b_locked.refiner.has_explicit_effort("codex-cli"))
+            b_locked = bench_mod._clone_Config_for_provider(
+                cfg_auto_exp,
+                "codex-cli",
+                model_override="",
+                effort_override="",
+                max_chars=50000,
+                include_git=True,
+                inherit_auto_explicit=True,
+            )
+            self.assertTrue(b_locked.refiner.has_explicit_model("codex-cli"))
+            self.assertEqual(b_locked.refiner.model, "gpt-6-luna")
+            self.assertFalse(b_locked.refiner.has_explicit_effort("codex-cli"))
 
     def test_daemon_recovers_codex_cli_pipeline_ready_after_live_refine(self) -> None:
         from agent_voice_input.daemon import VoiceInputDaemon
@@ -6183,26 +6202,28 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
 
-            # 1. Natural termination by signal (returncode < 0) must not prune or cache.
-            dir_sig = td_path / "sig"
-            dir_sig.mkdir()
-            fake_sig, _cfg_sig, log_sig = _make_fake_codex(
-                dir_sig,
-                {
-                    "reject_config_fields": ["features.goals"],
-                    "reject_exit_with_sigterm": True,
-                },
-            )
-            env_sig = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_sig)}
-            cfg_sig = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
-            ref_sig = CodexCliRefiner(cfg_sig, env=env_sig, runtime_dir=td_path / "rt-sig")
-            try:
-                res_sig = ref_sig.refine("sigterm draft", session_key="sess-sig")
-                self.assertEqual(res_sig.used_fallback, "asr_draft")
-                self.assertEqual(len([e for e in _read_log(log_sig) if e["event"] == "spawn"]), 1)
-                self.assertEqual(ref_sig._get_pruned_disabled_features(str(fake_sig)), frozenset())
-            finally:
-                ref_sig.close()
+            # 1. Natural termination by signal (returncode < 0) must not prune or cache
+            #    (POSIX only; Windows TerminateProcess returns positive exit code 15, not < 0).
+            if os.name != "nt":
+                dir_sig = td_path / "sig"
+                dir_sig.mkdir()
+                fake_sig, _cfg_sig, log_sig = _make_fake_codex(
+                    dir_sig,
+                    {
+                        "reject_config_fields": ["features.goals"],
+                        "reject_exit_with_sigterm": True,
+                    },
+                )
+                env_sig = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_sig)}
+                cfg_sig = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+                ref_sig = CodexCliRefiner(cfg_sig, env=env_sig, runtime_dir=td_path / "rt-sig")
+                try:
+                    res_sig = ref_sig.refine("sigterm draft", session_key="sess-sig")
+                    self.assertEqual(res_sig.used_fallback, "asr_draft")
+                    self.assertEqual(len([e for e in _read_log(log_sig) if e["event"] == "spawn"]), 1)
+                    self.assertEqual(ref_sig._get_pruned_disabled_features(str(fake_sig)), frozenset())
+                finally:
+                    ref_sig.close()
 
             # 2. Short request budget: keep a generous cold-start budget, then tighten remaining budget
             # strictly below the internal 0.6s natural-exit wait cap upon EOF so remaining-budget
@@ -6213,7 +6234,7 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
                 dir_short,
                 {
                     "reject_config_fields": ["features.goals"],
-                    "early_eof_delay_sec": 4.0,
+                    "early_eof_delay_sec": 0.0 if os.name == "nt" else 4.0,
                 },
             )
             env_short = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_short)}
@@ -6263,6 +6284,13 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
             def _spy_spawn(*args: object, **kwargs: object) -> _CodexCliWorker:
                 w = orig_spawn(*args, **kwargs)  # type: ignore[arg-type]
                 orig_proc_wait = w.proc.wait
+                orig_proc_poll = w.proc.poll
+                saved_rc: list[int | None] = [None]
+
+                def _spy_proc_poll() -> int | None:
+                    if os.name == "nt" and in_natural_wait[0]:
+                        return None
+                    return orig_proc_poll()
 
                 def _spy_proc_wait(timeout: float | None = None) -> int:
                     if in_natural_wait[0] and timeout is not None:
@@ -6275,6 +6303,18 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
                         assert virtual_now[0] is not None
                         virtual_now[0] += step
                         raise subprocess.TimeoutExpired(w.proc.args, step)
+                    if os.name == "nt" and not eof_shifted[0] and timeout == 0.3:
+                        # Windows venvlauncher.exe keeps stdout open until child exit, so
+                        # simulate pre-exit EOF timeout deterministically to exercise the
+                        # exact same natural-exit short-budget loop.
+                        orig_proc_wait(timeout=timeout)
+                        saved_rc[0] = w.proc.returncode
+                        w.proc.returncode = None
+                        now_real = real_monotonic()
+                        virtual_now[0] = max(now_real, eff_dl_box[0] - 0.18)
+                        eof_shifted[0] = True
+                        in_natural_wait[0] = True
+                        raise subprocess.TimeoutExpired(w.proc.args, 0.3)
                     try:
                         return orig_proc_wait(timeout=timeout)
                     except subprocess.TimeoutExpired:
@@ -6286,10 +6326,17 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
                         raise
 
                 w.proc.wait = _spy_proc_wait  # type: ignore[method-assign]
+                w.proc.poll = _spy_proc_poll  # type: ignore[method-assign]
+                w._saved_win_rc = saved_rc  # type: ignore[attr-defined]
                 return w
 
             def _spy_discard(*args: object, **kwargs: object) -> None:
                 in_natural_wait[0] = False
+                if os.name == "nt" and args:
+                    fw = args[0]
+                    saved_rc = getattr(fw, "_saved_win_rc", None)
+                    if isinstance(saved_rc, list) and saved_rc and saved_rc[0] is not None:
+                        fw.proc.returncode = saved_rc[0]  # type: ignore[attr-defined]
                 orig_discard(*args, **kwargs)  # type: ignore[arg-type]
 
             try:

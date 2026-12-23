@@ -6,7 +6,6 @@ import io
 import os
 from pathlib import Path
 import socketserver
-import stat
 import subprocess
 import sys
 import tempfile
@@ -85,7 +84,7 @@ class TestBatch3BE1ArchiveFallback(unittest.TestCase):
             self.assertEqual(len(calls), 1, "must break after first timeout without trying AAC")
             self.assertEqual(out.name, "20261127-120000-abcd.wav")
             self.assertEqual(out.read_bytes(), wav)
-            assert_private_file_mode(self, out, 0o600)
+            assert_private_file_mode(self, out, 0o600, allow_inherited_from_private_parent=True)
             self.assertEqual([p.name for p in rec_dir.iterdir()], ["20261127-120000-abcd.wav"])
 
     def test_oserror_breaks_immediately_to_wav_0600_and_cleans_temps(self) -> None:
@@ -114,7 +113,7 @@ class TestBatch3BE1ArchiveFallback(unittest.TestCase):
             self.assertEqual(len(calls), 1, "must break after first OSError without trying AAC")
             self.assertEqual(out.name, "20261127-120001-ef01.wav")
             self.assertEqual(out.read_bytes(), wav)
-            assert_private_file_mode(self, out, 0o600)
+            assert_private_file_mode(self, out, 0o600, allow_inherited_from_private_parent=True)
             self.assertEqual([p.name for p in rec_dir.iterdir()], ["20261127-120001-ef01.wav"])
 
     def test_nonzero_returncode_still_tries_aac_fallback(self) -> None:
@@ -146,7 +145,7 @@ class TestBatch3BE1ArchiveFallback(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(out.name, "20261127-120002-1234.m4a")
             self.assertEqual(out.read_bytes(), b"FAKE-M4A-DATA")
-            assert_private_file_mode(self, out, 0o600)
+            assert_private_file_mode(self, out, 0o600, allow_inherited_from_private_parent=True)
             self.assertEqual([p.name for p in rec_dir.iterdir()], ["20261127-120002-1234.m4a"])
 
 

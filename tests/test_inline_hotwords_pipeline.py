@@ -1258,29 +1258,24 @@ class TestPromptAndChannelInjection(unittest.TestCase):
                     )
                     if sys_append_cap:
                         agy_env["AGY_TEST_SYS_PROMPT_APPEND"] = "1"
-                    argv_stub = [sys.executable, "-I", "-X", "utf8", str(fake_agy)]
                     cfg_a = Config(
                         refiner=RefinerConfig(provider="agy", include_git_status=False),
                         hotwords=HotwordsConfig(inline_commands=inline_flag),
                     )
-                    with (
-                        patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
-                        patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=(str(fake_agy), None)),
-                    ):
-                        r_a = AgyRefiner(cfg_a, env=agy_env, runtime_dir=rt_agy)
-                        try:
-                            # Turn 1: cold short agent
-                            self.assertEqual(r_a.refine("短句", session_key="s-agy", mode="agent").used_fallback, "")
-                            # Turn 2: warm long agent (Gate B only when sys_append_cap=True)
-                            self.assertEqual(r_a.refine(long_draft, session_key="s-agy", mode="agent").used_fallback, "")
-                            # Turn 3: cold long agent (Gate B cold_task_reminder inside _run_acp_session)
-                            self.assertEqual(
-                                r_a.refine(long_draft, session_key="s-agy-cold", mode="agent").used_fallback, ""
-                            )
-                            # Turn 4: stateless general long (never Gate B)
-                            self.assertEqual(r_a.refine(long_draft, mode="general").used_fallback, "")
-                        finally:
-                            r_a.close()
+                    r_a = AgyRefiner(cfg_a, env=agy_env, runtime_dir=rt_agy)
+                    try:
+                        # Turn 1: cold short agent
+                        self.assertEqual(r_a.refine("短句", session_key="s-agy", mode="agent").used_fallback, "")
+                        # Turn 2: warm long agent (Gate B only when sys_append_cap=True)
+                        self.assertEqual(r_a.refine(long_draft, session_key="s-agy", mode="agent").used_fallback, "")
+                        # Turn 3: cold long agent (Gate B cold_task_reminder inside _run_acp_session)
+                        self.assertEqual(
+                            r_a.refine(long_draft, session_key="s-agy-cold", mode="agent").used_fallback, ""
+                        )
+                        # Turn 4: stateless general long (never Gate B)
+                        self.assertEqual(r_a.refine(long_draft, mode="general").used_fallback, "")
+                    finally:
+                        r_a.close()
 
                     rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
                     new_calls = [e["params"] for e in rpcs if e["method"] == "session/new"]

@@ -2647,8 +2647,10 @@ class SessionCtxTests(unittest.TestCase):
                     self.assertEqual((rt / "sessions").stat().st_mode & 0o777, 0o700)
                     self.assertEqual(reg_entry.stat().st_mode & 0o777, 0o600)
                 else:
-                    from tests._win_test_helpers import assert_private_file_mode
+                    from tests._win_test_helpers import assert_private_dir_mode, assert_private_file_mode
 
+                    assert_private_dir_mode(self, rt, 0o700)
+                    assert_private_dir_mode(self, rt / "sessions", 0o700)
                     assert_private_file_mode(self, reg_entry, 0o600)
             finally:
                 os.umask(old_umask)
@@ -4239,7 +4241,7 @@ class SessionCtxTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t_redos0, 1.5)
 
     def test_clean_worktree_repo_core_files_and_stage2_spelling_hint(self) -> None:
-        if shutil.which("git") is None:
+        if os.name == "nt" and shutil.which("git") is None:
             self.skipTest("git binary not available")
         from agent_voice_input.workspace_ctx import (
             SessionMatch,
