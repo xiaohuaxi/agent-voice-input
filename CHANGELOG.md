@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.17] - 2026-12-23
+
+### Fixed
+- **Preserved Linux HUD close intents and hardened notification retry backoff (`platform_linux.py`)**:
+  - Tracked explicit main/toast notification close intents (`_hud_close_pending`) across D-Bus notification service backoff windows with independent retry backoff and generation/ID preservation, ensuring stale desktop notifications are deterministically closed once the service recovers instead of lingering after early stop or cancel, and properly reusing or preserving notification IDs across transient delivery failures.
+
+### Changed
+- **Deferred daemon disarm logging outside state locks (`daemon.py`, `deferred_paste.py`)**:
+  - Returned pending disarm log payloads from `PendingDeliveryMailbox` invalidation helpers so `daemon.py` emits disarm logs only after releasing `_lock` / `_commit_cv`, strictly upholding zero blocking I/O under state locks.
+- **Removed legacy delivery mailbox and bridge compatibility shims (`deferred_paste.py`, `platform_macos.py`, `platform_win_shim.py`)**:
+  - Removed the deprecated `DeferredPasteController` alias, redundant parallel `expected_clipboard_seq` / `expected_fallback_id` parameters, Windows thread-local `_last_paste_shim_id` / `on_sent` plumbing, and redundant fixed 6-tuple padding slices in `platform_macos.py`.
+- **Deduplicated FFmpeg pipe lifecycles, stateless refinement setup, and 5-backend refiner turn preparation (`audio_proc.py`, `transcribe.py`, `refiner_core.py`, `refiner*.py`)**:
+  - Unified bounded decoding and MP3 encoding in `audio_proc.py` onto a shared FFmpeg pipe lifecycle helper (process-tree launch/cleanup, cancel callbacks, reader/writer threads, and timeout handling).
+  - Extracted the stateless Stage 2 refinement lifecycle in `transcribe.py` (isolated `0700` local CLI runtime directory lifecycle, deadline/cancel convergence, and teardown) into a dedicated helper.
+  - Consolidated repeated turn preparation across all 5 refiner backends (`OpenAIResponsesRefiner`, `CodexCliRefiner`, `AgyRefiner`, `OpenAICompatibleRefiner`, `GeminiRefiner`) through a shared `PreparedRefinerTurn` entrypoint in `refiner_core.py`, and updated the `voice-eval` C8b self-check (`e2e_system.py`) accordingly.
+
 ## [0.27.16] - 2026-12-22
 
 ### Added
