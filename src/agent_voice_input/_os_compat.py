@@ -27,7 +27,7 @@ import threading
 import time
 from typing import Any, Callable, Collection, Iterator, Mapping, Sequence, Union
 
-from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
+from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io, file_lock as _zerokit_file_lock
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -642,6 +642,40 @@ def mkdir_private(path: PathLike, mode: int = 0o700, *, parents: bool = True, ex
         return verify_private_dir(target, mode=mode, tighten=True)
     chmod_private(target, mode, is_dir=True)
     return target
+
+
+def replace_file(src: PathLike, dst: PathLike) -> None:
+    """Atomically replace ``dst`` with ``src`` (retrying transient Windows sharing conflicts)."""
+    src_str = os.fspath(src)
+    dst_str = os.fspath(dst)
+    if is_windows():
+        _zerokit_atomic_io._replace_with_windows_retry(src_str, dst_str)
+        return
+    os.replace(src_str, dst_str)
+
+
+def _is_windows_transient_open_perm_error(exc: PermissionError) -> bool:
+    winerr = getattr(exc, "winerror", None)
+    if winerr is not None:
+        return winerr in _zerokit_atomic_io._WIN_REPLACE_RETRY_WINERRORS
+    # CPython os.open() on Windows wraps CRT _wopen(), which maps Win32 ERROR_ACCESS_DENIED (5)
+    # and ERROR_SHARING_VIOLATION (32) to EACCES (13) with winerror=None.
+    return exc.errno == errno.EACCES
+
+
+def open_readonly_file(path: PathLike, flags: int) -> int:
+    """Open ``path`` for reading, retrying transient Windows sharing conflicts (WinError 5/32 / CRT EACCES)."""
+    path_str = os.fspath(path)
+    if not is_windows():
+        return os.open(path_str, flags)
+    for delay in _zerokit_atomic_io._WIN_REPLACE_RETRY_DELAYS:
+        try:
+            return os.open(path_str, flags)
+        except PermissionError as exc:
+            if not _is_windows_transient_open_perm_error(exc):
+                raise
+            time.sleep(delay)
+    return os.open(path_str, flags)
 
 
 def _close_quietly(fd: int) -> None:

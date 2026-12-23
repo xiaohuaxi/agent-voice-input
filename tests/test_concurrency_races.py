@@ -36,6 +36,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from tests._win_test_helpers import assert_private_file_mode  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
@@ -451,6 +452,13 @@ class _OutOfOrderRefiner(BaseRefiner):
 class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class _KeepAliveAndStallHandler(http.server.BaseHTTPRequestHandler):
@@ -477,6 +485,9 @@ class _KeepAliveAndStallHandler(http.server.BaseHTTPRequestHandler):
                     pass
             except OSError:
                 pass
+            # After the 0.35s partial-body stall, close the connection so uncancelled clients
+            # unblock promptly (raising IncompleteRead or returning a truncated body on EOF).
+            self.close_connection = True
             return
 
         payload = b'{"ok":true}'
@@ -739,19 +750,29 @@ class TestConcurrencyRaces(unittest.TestCase):
         srv_th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         srv_th.start()
 
-        pool = _KeepAlivePool(max_per_origin=2, idle_timeout_sec=0.05)
+        pool = _KeepAlivePool(max_per_origin=2, idle_timeout_sec=1.0)
         active_tokens_lock = threading.Lock()
         active_tokens: list[CancelToken] = []
         stop_bg = threading.Event()
         stats_lock = threading.Lock()
+        expected_ok_body = b'{"ok":true}'
         ok_count = 0
-        reused_count = 0
+        reused_ok_count = 0
         cancelled_count = 0
+        evict_count = 0
+        last_evict_reused = 0
+        evicted_inflight_closed = 0
+        evict_rendezvous_busy = False
+        evict_armed = threading.Event()
+        worker_inflight_evt = threading.Event()
+        evict_done_evt = threading.Event()
+        evict_done_evt.set()
+        unexpected_ok_errors: list[str] = []
         workers: list[threading.Thread] = []
         canceller_threads: list[threading.Thread] = []
 
         def _http_worker(worker_id: int) -> None:
-            nonlocal ok_count, reused_count, cancelled_count
+            nonlocal ok_count, reused_ok_count, cancelled_count, evicted_inflight_closed
             rng = random.Random(1000 + worker_id)
             for step in range(24):
                 tok = CancelToken()
@@ -766,60 +787,109 @@ class TestConcurrencyRaces(unittest.TestCase):
                         method="GET",
                         headers={},
                         body=b"",
-                        timeout_sec=0.5,
-                        connect_timeout_sec=0.5,
+                        timeout_sec=1.5,
+                        connect_timeout_sec=1.5,
                         cancel_token=tok,
                     )
                     try:
                         resp = urllib_http_transport(req)
-                        if resp.status == 200:
-                            with stats_lock:
-                                ok_count += 1
-                    except (HttpTransportError, OSError, http.client.HTTPException, TimeoutError):
+                        if not use_slow:
+                            if resp.status == 200 and resp.body == expected_ok_body:
+                                with stats_lock:
+                                    ok_count += 1
+                            elif not tok.is_cancelled():
+                                with stats_lock:
+                                    unexpected_ok_errors.append(
+                                        f"transport bad resp path={path} status={resp.status} body={resp.body!r}"
+                                    )
+                    except (HttpTransportError, OSError, http.client.HTTPException, TimeoutError) as exc:
                         if tok.is_cancelled():
                             with stats_lock:
                                 cancelled_count += 1
+                        elif not use_slow:
+                            with stats_lock:
+                                unexpected_ok_errors.append(f"transport exc path={path}: {exc!r}")
                 else:
                     conn, reused = pool.acquire(
                         "http",
                         "127.0.0.1",
                         port,
-                        0.5,
+                        1.5,
                         allow_reuse=rng.choice((True, True, True, False)),
-                        connect_timeout_sec=0.5,
+                        connect_timeout_sec=1.5,
                     )
-                    if reused:
-                        with stats_lock:
-                            reused_count += 1
+                    conn_gen = getattr(conn, "_pool_evict_gen", -1)
                     hid = _register_conn_abort(tok, conn)
                     try:
                         if not reused:
                             conn.connect()
+                        # When the flusher requests a deterministic mid-flight eviction sample,
+                        # hold a live non-cancellable /fast lease across pool.close_all() so
+                        # we prove close_all() neither breaks an in-flight request nor leaves
+                        # the stale pre-eviction connection open on release().
+                        if path == "/fast" and step % 5 != 1 and evict_armed.is_set():
+                            worker_inflight_evt.set()
+                            evict_done_evt.wait(timeout=0.5)
                         conn.request("GET", path, headers={"Connection": "keep-alive"})
                         resp_raw = conn.getresponse()
-                        _ = resp_raw.read()
+                        body = resp_raw.read()
+                        status = resp_raw.status
+                        will_close = resp_raw.will_close
                         resp_raw.close()
                         _unregister_conn_abort(tok, hid)
                         hid = 0
-                        if tok.is_cancelled() or getattr(conn, "_aborted", False) or resp_raw.will_close:
+                        if tok.is_cancelled() or getattr(conn, "_aborted", False):
                             conn.close()
                             if tok.is_cancelled():
                                 with stats_lock:
                                     cancelled_count += 1
+                            else:
+                                with stats_lock:
+                                    unexpected_ok_errors.append(
+                                        f"pool conn aborted without cancel path={path} reused={reused}"
+                                    )
+                        elif status != 200 or body != expected_ok_body:
+                            conn.close()
+                            with stats_lock:
+                                unexpected_ok_errors.append(
+                                    f"pool bad resp path={path} reused={reused} status={status} body={body!r}"
+                                )
                         else:
-                            pool.release("http", "127.0.0.1", port, conn)
+                            if will_close:
+                                conn.close()
+                            else:
+                                gen_before_release = pool._evict_gen
+                                pool.release("http", "127.0.0.1", port, conn)
+                                if conn_gen != gen_before_release:
+                                    if getattr(conn, "sock", None) is None:
+                                        with stats_lock:
+                                            evicted_inflight_closed += 1
+                                    else:
+                                        with stats_lock:
+                                            unexpected_ok_errors.append(
+                                                "stale inflight conn not closed on release: "
+                                                f"conn_gen={conn_gen} pool_gen={gen_before_release}"
+                                            )
                             with stats_lock:
                                 ok_count += 1
-                    except (OSError, http.client.HTTPException, TimeoutError):
+                                if reused:
+                                    reused_ok_count += 1
+                    except (OSError, http.client.HTTPException, TimeoutError) as exc:
                         conn.close()
                         if tok.is_cancelled():
                             with stats_lock:
                                 cancelled_count += 1
+                        else:
+                            with stats_lock:
+                                unexpected_ok_errors.append(
+                                    f"pool exc path={path} reused={reused}: {exc!r}"
+                                )
                     finally:
                         if hid:
                             _unregister_conn_abort(tok, hid)
 
         def _canceller_and_flusher() -> None:
+            nonlocal evict_count, last_evict_reused, evict_rendezvous_busy
             idx = 0
             while not stop_bg.is_set():
                 batch: list[CancelToken] = []
@@ -833,21 +903,48 @@ class TestConcurrencyRaces(unittest.TestCase):
                     else:
                         for t in batch[:2]:
                             t.cancel("torture_single")
-                if idx % 8 == 7:
-                    pool.close_all()
+                # Pace pool.close_all() by verified successful keep-alive reuse progress rather than
+                # wall-clock ticks so slow CI runners exercise both genuine reuse and concurrent
+                # mid-flight eviction instead of invalidating _evict_gen faster than requests finish.
+                should_evict = False
+                want_inflight_sample = False
+                with stats_lock:
+                    if reused_ok_count >= last_evict_reused + 4:
+                        last_evict_reused = reused_ok_count
+                        evict_count += 1
+                        should_evict = True
+                        if evicted_inflight_closed == 0 and not evict_rendezvous_busy:
+                            evict_rendezvous_busy = True
+                            want_inflight_sample = True
+                if should_evict:
+                    if want_inflight_sample:
+                        try:
+                            evict_done_evt.clear()
+                            worker_inflight_evt.clear()
+                            evict_armed.set()
+                            worker_inflight_evt.wait(timeout=0.5)
+                            evict_armed.clear()
+                            pool.close_all()
+                        finally:
+                            evict_armed.clear()
+                            evict_done_evt.set()
+                            with stats_lock:
+                                evict_rendezvous_busy = False
+                    else:
+                        pool.close_all()
                 idx += 1
                 time.sleep(0.004)
 
         try:
             with mock.patch(
                 "agent_voice_input.http_transport._should_use_system_proxy", return_value=False
-            ), preemption_watchdog(timeout_sec=15.0, switch_interval=1e-6):
+            ), preemption_watchdog(timeout_sec=35.0, switch_interval=1e-6):
                 # 1. Deterministic regression test for deferred CancelToken callback vs pool reuse (_borrow_gen)
                 gate_entered = threading.Event()
                 gate_release = threading.Event()
                 stale_tok = CancelToken()
                 stale_tok.register_abort(lambda: (gate_entered.set(), gate_release.wait(timeout=2.0)))
-                c_orig, _ = pool.acquire("http", "127.0.0.1", port, 0.5, allow_reuse=False)
+                c_orig, _ = pool.acquire("http", "127.0.0.1", port, 2.0, allow_reuse=False)
                 c_orig.connect()
                 hid_orig = _register_conn_abort(stale_tok, c_orig)
                 c_orig.request("GET", "/fast", headers={"Connection": "keep-alive"})
@@ -861,7 +958,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                 # stale_tok already popped c_orig's abort callback; now c_orig is released & re-borrowed!
                 _unregister_conn_abort(stale_tok, hid_orig)
                 pool.release("http", "127.0.0.1", port, c_orig)
-                c_reused, was_reused = pool.acquire("http", "127.0.0.1", port, 0.5, allow_reuse=True)
+                c_reused, was_reused = pool.acquire("http", "127.0.0.1", port, 2.0, allow_reuse=True)
                 self.assertTrue(was_reused)
                 gate_release.set()
                 cancel_th.join(timeout=2.0)
@@ -873,6 +970,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                 pool.release("http", "127.0.0.1", port, c_reused)
 
                 # 2. Multi-thread HTTP Keep-Alive borrow/return/eviction vs CancelToken storm
+                evict_gen_before_storm = pool._evict_gen
                 workers = [
                     threading.Thread(target=_http_worker, args=(w,), name=f"ka-worker-{w}", daemon=True)
                     for w in range(6)
@@ -884,16 +982,20 @@ class TestConcurrencyRaces(unittest.TestCase):
                 for th in [*workers, *canceller_threads]:
                     th.start()
                 for th in workers:
-                    th.join(timeout=10.0)
+                    th.join(timeout=25.0)
                     self.assertFalse(th.is_alive())
                 stop_bg.set()
                 for th in canceller_threads:
                     th.join(timeout=2.0)
                     self.assertFalse(th.is_alive())
 
+                self.assertEqual(unexpected_ok_errors, [])
                 self.assertGreaterEqual(ok_count, 25)
-                self.assertGreaterEqual(reused_count, 3)
+                self.assertGreaterEqual(reused_ok_count, 8)
                 self.assertGreaterEqual(cancelled_count, 5)
+                self.assertGreaterEqual(evict_count, 2)
+                self.assertGreaterEqual(pool._evict_gen - evict_gen_before_storm, 2)
+                self.assertGreaterEqual(evicted_inflight_closed, 1)
 
                 # 3. Real socketpair HTTP request/read/shutdown wakeup + try_commit() vs cancel() mutex
                 commit_vs_cancel_violations = 0
@@ -996,7 +1098,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                 for th in sp_threads:
                     th.start()
                 for th in sp_threads:
-                    th.join(timeout=8.0)
+                    th.join(timeout=15.0)
                     self.assertFalse(th.is_alive())
 
                 self.assertEqual(commit_vs_cancel_violations, 0)
@@ -1222,6 +1324,9 @@ class TestConcurrencyRaces(unittest.TestCase):
                 "        )\n"
             )
 
+            valid_raw_reads = [0]
+            valid_iter_reads = [0]
+
             def _registry_thread_worker(tid: int) -> None:
                 for i in range(22):
                     sid = f"{(tid * 50 + (i % 6)):08x}-1111-2222-3333-444455556666"
@@ -1238,18 +1343,52 @@ class TestConcurrencyRaces(unittest.TestCase):
                     for _, _, rec in _iter_trusted_registry_records([rt]):
                         if "cli" not in rec or "session_id" not in rec:
                             corrupt_reads.append(f"corrupt record: {rec!r}")
-                    raw_txt = ""
+                        else:
+                            with probe_lock:
+                                valid_iter_reads[0] += 1
+                    rfd = -1
                     try:
-                        raw_txt = p.read_text(encoding="utf-8")
+                        rfd = _os_compat.open_readonly_file(
+                            p, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                        )
                     except FileNotFoundError:
-                        raw_txt = ""
-                    if raw_txt:
+                        rfd = -1
+                    except PermissionError as exc:
+                        # On Windows, STATUS_DELETE_PENDING during concurrent prune unlink can
+                        # surface as PermissionError until the last handle closes; only tolerate
+                        # when the target has genuinely vanished.
+                        if os.name == "nt" and not p.exists():
+                            rfd = -1
+                        else:
+                            corrupt_reads.append(f"unresolved PermissionError on {p.name}: {exc!r}")
+                            rfd = -1
+                    if rfd >= 0:
+                        raw_chunks: list[bytes] = []
                         try:
-                            parsed = json.loads(raw_txt)
-                            if not isinstance(parsed, dict) or not parsed.get("session_id"):
-                                corrupt_reads.append("torn json dict")
-                        except ValueError as exc:
-                            corrupt_reads.append(f"half-written JSON observed: {exc}")
+                            while True:
+                                chunk = os.read(rfd, 16384)
+                                if not chunk:
+                                    break
+                                raw_chunks.append(chunk)
+                        finally:
+                            os.close(rfd)
+                        raw_txt = b"".join(raw_chunks).decode("utf-8")
+                        if not raw_txt:
+                            corrupt_reads.append(f"empty registry file observed: {p.name}")
+                        else:
+                            try:
+                                parsed = json.loads(raw_txt)
+                                if (
+                                    not isinstance(parsed, dict)
+                                    or not parsed.get("session_id")
+                                    or not parsed.get("cli")
+                                ):
+                                    corrupt_reads.append("torn json dict")
+                                else:
+                                    with probe_lock:
+                                        valid_raw_reads[0] += 1
+                            except ValueError as exc:
+                                corrupt_reads.append(f"half-written JSON observed: {exc}")
                     if i % 5 == 0:
                         prune_stale_session_registry(
                             rt,
@@ -1331,6 +1470,8 @@ class TestConcurrencyRaces(unittest.TestCase):
                 self.assertGreaterEqual(valid_snaps[0], 3)
                 self.assertGreaterEqual(etag_304_count[0], 1)
                 self.assertGreaterEqual(half_open_claimed_count[0], 1)
+                self.assertGreaterEqual(valid_raw_reads[0], 20)
+                self.assertGreaterEqual(valid_iter_reads[0], 20)
                 self.assertEqual(corrupt_reads, [])
                 sdir = rt / "sessions"
                 leftover_tmps = [p.name for p in sdir.iterdir() if p.name.endswith(".tmp")]

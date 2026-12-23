@@ -120,7 +120,7 @@ def _read_trusted_local_registry_json(reg_file: Path) -> dict[str, Any] | None:
         return None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(str(reg_file), flags)
+        fd = _os_compat.open_readonly_file(reg_file, flags)
     except OSError:
         return None
     try:
@@ -173,6 +173,7 @@ SESSION_REGISTRY_TTL_SEC: float = 7 * 86400.0
 SESSION_REGISTRY_PRUNE_INTERVAL_SEC: float = 3600.0
 _SESSION_REGISTRY_TMP_STALE_SEC: float = 600.0
 _SESSION_REGISTRY_PRUNE_SCAN_LIMIT: int = 512
+_SESSION_REGISTRY_PRUNE_BUDGET_SEC: float = 0.5
 _REGISTRY_LOCK_FILENAME: str = ".registry.lock"
 _REGISTRY_PRUNE_STAMP_FILENAME: str = ".prune.stamp"
 
@@ -332,6 +333,7 @@ def prune_stale_session_registry(
     now_ts: float | None = None,
     max_age_sec: float = SESSION_REGISTRY_TTL_SEC,
     proc_root: Path | None = Path("/proc"),
+    prune_budget_sec: float = _SESSION_REGISTRY_PRUNE_BUDGET_SEC,
     _stamp_already_touched: bool = False,
 ) -> int:
     """Prune expired (>7d) dead-PID session registry JSONs and stale (>10m) ``.tmp`` files."""
@@ -342,6 +344,7 @@ def prune_stale_session_registry(
 
     now = float(time.time() if now_ts is None else now_ts)
     eff_max_age = max(0.0, float(max_age_sec))
+    deadline_mono = time.monotonic() + max(0.0, float(prune_budget_sec))
     my_uid = _os_compat.current_posix_uid()
     use_proc = _os_compat.is_wsl_or_posix_host() and proc_root is not None and proc_root.is_dir()
     candidates: list[tuple[str, tuple[int, int], float]] = []
@@ -354,7 +357,7 @@ def prune_stale_session_registry(
 
     with it:
         for entry in it:
-            if scanned >= _SESSION_REGISTRY_PRUNE_SCAN_LIMIT:
+            if scanned >= _SESSION_REGISTRY_PRUNE_SCAN_LIMIT or time.monotonic() >= deadline_mono:
                 break
             scanned += 1
             try:
@@ -532,7 +535,7 @@ def write_session_registry_entry(
             os.close(fd)
         try:
             _os_compat.harden_private_acl(tmp, is_dir=False)
-            os.replace(str(tmp), str(target))
+            _os_compat.replace_file(tmp, target)
         except Exception:
             try:
                 os.unlink(tmp)

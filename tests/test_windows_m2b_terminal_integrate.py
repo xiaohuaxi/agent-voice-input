@@ -674,6 +674,51 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
                 self.assertFalse(reg_file.exists())
                 self.assertFalse(stale_tmp.exists())
 
+    def test_prune_stale_session_registry_stops_when_budget_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-prune-budget-") as td:
+            rt = Path(td) / "rt"
+            old_ts = 1_700_000_000.0
+            created: list[Path] = []
+            for idx in range(5):
+                p = session_registry.write_session_registry_entry(
+                    rt,
+                    cli="codex",
+                    session_id=f"{(0x30000000 + idx):08x}-aaaa-bbbb-cccc-ddddeeeeffff",
+                    jsonl_path="/tmp/stale.jsonl",
+                    cwd="/tmp/repo",
+                    agent_pid=999900 + idx,
+                    **({"pid_created_at": 1234567890} if os.name == "nt" else {}),
+                )
+                os.utime(p, (old_ts, old_ts))
+                created.append(p)
+
+            clock = [100.0]
+            reads = [0]
+
+            def _slow_read(_path: Path) -> None:
+                reads[0] += 1
+                clock[0] += 0.30
+                return None
+
+            nonproc = Path(td) / "nonproc"
+            with (
+                mock.patch.object(session_registry.time, "monotonic", side_effect=lambda: clock[0]),
+                mock.patch.object(
+                    session_registry, "_read_trusted_local_registry_json", side_effect=_slow_read
+                ),
+            ):
+                removed = session_registry.prune_stale_session_registry(
+                    rt,
+                    now_ts=old_ts + 8 * 86400.0,
+                    proc_root=nonproc,
+                    prune_budget_sec=0.5,
+                )
+
+            self.assertEqual(reads[0], 2)
+            self.assertEqual(removed, 2)
+            remaining = [p for p in created if p.exists()]
+            self.assertEqual(len(remaining), 3)
+
     def test_session_title_short_cwd_and_conout_without_polluting_agy_stdout(self) -> None:
         self.assertEqual(session_title._short_cwd(r"C:\Users\Alice", r"C:\Users\Alice"), "~")
         self.assertEqual(session_title._short_cwd(r"c:\users\alice\repos\my-app", r"C:\Users\Alice"), "~/repos/my-app")

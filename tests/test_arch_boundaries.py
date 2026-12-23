@@ -964,6 +964,136 @@ class TestM0BRegressionContracts(unittest.TestCase):
             ):
                 self.assertFalse(cli_run._wait_daemon_lock_free(rt, timeout_sec=0.05))
 
+    def test_os_compat_replace_and_open_readonly_windows_sharing_retry(self) -> None:
+        class _WinPermError(PermissionError):
+            def __init__(self, winerror: int | None, msg: str = "denied") -> None:
+                super().__init__(errno.EACCES, msg)
+                if winerror is not None:
+                    self.winerror = winerror
+
+        with tempfile.TemporaryDirectory(prefix="avi-win-retry-") as td:
+            root = Path(td)
+            src = root / "src.tmp"
+            dst = root / "dst.json"
+
+            # 1. POSIX direct path for replace_file & open_readonly_file
+            src.write_bytes(b'{"ok":1}\n')
+            with mock.patch.object(_os_compat, "is_windows", return_value=False):
+                _os_compat.replace_file(src, dst)
+                self.assertEqual(dst.read_bytes(), b'{"ok":1}\n')
+                fd = _os_compat.open_readonly_file(dst, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                try:
+                    self.assertEqual(os.read(fd, 64), b'{"ok":1}\n')
+                finally:
+                    os.close(fd)
+
+            # 2. Windows replace_file delegates to py_zerokit _replace_with_windows_retry (WinError 5 & 32)
+            src.write_bytes(b'{"ok":2}\n')
+            real_replace = os.replace
+            replace_calls = 0
+
+            def _flaky_replace(s: str, d: str) -> None:
+                nonlocal replace_calls
+                replace_calls += 1
+                if replace_calls == 1:
+                    raise _WinPermError(5, "Access is denied")
+                if replace_calls == 2:
+                    raise _WinPermError(32, "Sharing violation")
+                real_replace(s, d)
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(os, "replace", side_effect=_flaky_replace),
+                mock.patch("time.sleep"),
+            ):
+                _os_compat.replace_file(src, dst)
+            self.assertEqual(replace_calls, 3)
+            self.assertEqual(dst.read_bytes(), b'{"ok":2}\n')
+
+            # 3. Windows open_readonly_file retries transient WinError 5/32 & CRT EACCES (winerror=None),
+            #    re-raises non-transient & exhaustion
+            real_open = os.open
+            open_calls = 0
+
+            def _flaky_open(path: str, flags: int) -> int:
+                nonlocal open_calls
+                open_calls += 1
+                if open_calls == 1:
+                    raise _WinPermError(5, "Access is denied")
+                if open_calls == 2:
+                    raise _WinPermError(32, "Sharing violation")
+                if open_calls == 3:
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real_open(path, flags)
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat.os, "open", side_effect=_flaky_open),
+                mock.patch.object(_os_compat.time, "sleep") as m_sleep,
+            ):
+                fd2 = _os_compat.open_readonly_file(dst, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                try:
+                    self.assertEqual(os.read(fd2, 64), b'{"ok":2}\n')
+                finally:
+                    os.close(fd2)
+            self.assertEqual(open_calls, 4)
+            self.assertEqual(m_sleep.call_count, 3)
+
+            # Non-transient PermissionError (other winerror or non-EACCES errno) fails immediately without sleeping
+            for non_transient in (
+                _WinPermError(19, "Write protected"),
+                PermissionError(errno.EPERM, "Operation not permitted"),
+            ):
+                with (
+                    mock.patch.object(_os_compat, "is_windows", return_value=True),
+                    mock.patch.object(_os_compat.os, "open", side_effect=non_transient),
+                    mock.patch.object(_os_compat.time, "sleep") as m_sleep_nt,
+                ):
+                    with self.assertRaises(PermissionError):
+                        _os_compat.open_readonly_file(dst, os.O_RDONLY)
+                m_sleep_nt.assert_not_called()
+
+            # Exhausting all retries propagates PermissionError
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat.os, "open", side_effect=_WinPermError(5, "Still denied")),
+                mock.patch.object(_os_compat.time, "sleep") as m_sleep_ex,
+            ):
+                with self.assertRaises(PermissionError):
+                    _os_compat.open_readonly_file(dst, os.O_RDONLY)
+            self.assertEqual(
+                m_sleep_ex.call_count,
+                len(_os_compat._zerokit_atomic_io._WIN_REPLACE_RETRY_DELAYS),
+            )
+
+            # 4. session_registry write & read use _os_compat.replace_file / open_readonly_file
+            rt = root / "rt"
+            sid = "deadbeef-1111-2222-3333-444455556666"
+            with (
+                mock.patch.object(
+                    session_registry._os_compat, "replace_file", wraps=_os_compat.replace_file
+                ) as m_rep,
+                mock.patch.object(
+                    session_registry._os_compat,
+                    "open_readonly_file",
+                    wraps=_os_compat.open_readonly_file,
+                ) as m_ropen,
+            ):
+                out_p = session_registry.write_session_registry_entry(
+                    rt,
+                    cli="claude",
+                    session_id=sid,
+                    jsonl_path=str(root / "s.jsonl"),
+                    agent_pid=os.getpid(),
+                    **({"pid_created_at": 1234567890} if os.name == "nt" else {}),
+                )
+                rec = session_registry._read_trusted_local_registry_json(out_p)
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["session_id"], sid)
+            self.assertGreaterEqual(m_rep.call_count, 1)
+            self.assertGreaterEqual(m_ropen.call_count, 1)
+
 
 class TestWinShimPlatformBaseContract(unittest.TestCase):
     """Verify ``WinShimPlatformBase`` default pure-WASAPI hooks and thin ``WslPlatform`` subclassing."""
