@@ -6,6 +6,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,8 +25,10 @@ if str(SRC_ROOT) not in sys.path:
 
 from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input import config as config_mod  # noqa: E402
+from agent_voice_input import daemon as daemon_mod  # noqa: E402
 from agent_voice_input import refiner_codex_cli  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
+    AsrConfig,
     Config,
     ConfigError,
     RefinerConfig,
@@ -1654,11 +1657,12 @@ for raw in sys.stdin:
     elif method == "initialized":
         continue
     elif method == "account/read":
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"account": {"type": "chatgpt", "planType": "plus", "email": "u@example.com"}}})
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"account": {"type": "chatgpt", "planType": cfg.get("plan_type", "plus"), "email": "u@example.com"}}})
     elif method == "config/read":
         emit({"jsonrpc": "2.0", "id": rid, "result": {"config": {"model_provider": "openai"}}})
     elif method == "model/list":
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"data": [{"id": "gpt-6-luna", "model": "gpt-6-luna", "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}]}})
+        models = cfg.get("models", [{"id": "gpt-6-luna", "model": "gpt-6-luna", "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}])
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"data": models}})
     elif method == "thread/start":
         tid_counter += 1
         emit({"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": f"thr-{tid_counter}", "modelProvider": "openai"}, "modelProvider": "openai"}})
@@ -1686,6 +1690,12 @@ for raw in sys.stdin:
         elif mode == "tool":
             emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": {"type": "commandExecution", "command": "whoami"}}})
             emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
+        elif mode == "usage_limit":
+            emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "failed", "error": {"codexErrorInfo": "UsageLimitExceeded", "message": "ChatGPT usage limit reached"}}}})
+        elif mode == "auth_error":
+            emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "failed", "error": {"codexErrorInfo": {"type": "httpConnectionFailed", "httpStatusCode": 401}, "message": "401 Unauthorized"}}}})
+        elif mode == "transient_503":
+            emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "failed", "error": {"codexErrorInfo": {"serverError": {}}, "message": "HTTP 503 Service Unavailable"}}}})
         else:
             emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": {"type": "agentMessage", "text": f"cleaned-{turn_counter}"}}})
             emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
@@ -2723,6 +2733,10 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
             cfg_auto = Config(refiner=RefinerConfig(provider="auto"))
             with (
                 mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                mock.patch(
+                    "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                    return_value=[],
+                ),
                 mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_denying_node),
                 mock.patch("agent_voice_input._os_compat.os.lstat", side_effect=_lstat_denying_winapps),
             ):
@@ -2965,6 +2979,1343 @@ class TestWinTestHelpersLauncherContract(unittest.TestCase):
                 self.assertNotEqual(payload["pid"], proc.pid)
             else:
                 self.assertEqual(payload["pid"], proc.pid)
+
+
+class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
+    """Offline tests for Microsoft Store codex.exe fallback, silent-upgrade refresh, and install.ps1 UX."""
+
+    @staticmethod
+    def _make_fake_winreg(
+        packages: dict[str, tuple[Any, int] | BaseException],
+        *,
+        open_root_error: BaseException | None = None,
+    ) -> tuple[Any, list[tuple[Any, str]]]:
+        open_calls: list[tuple[Any, str]] = []
+        root_token = object()
+
+        class _FakeKey:
+            def __init__(self, target: Any) -> None:
+                self._target = target
+
+            def __enter__(self) -> "_FakeKey":
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+        def _open_key(key: Any, sub_key: str) -> _FakeKey:
+            open_calls.append((key, sub_key))
+            expected_root = (
+                r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+                r"\CurrentVersion\AppModel\Repository\Packages"
+            )
+            if key == "HKCU":
+                if open_root_error is not None:
+                    raise open_root_error
+                if sub_key == expected_root:
+                    return _FakeKey(root_token)
+                raise FileNotFoundError(errno.ENOENT, "missing key", sub_key)
+            if isinstance(key, _FakeKey) and key._target is root_token:
+                if sub_key not in packages:
+                    raise FileNotFoundError(errno.ENOENT, "missing subkey", sub_key)
+                entry = packages[sub_key]
+                if isinstance(entry, BaseException):
+                    raise entry
+                return _FakeKey(entry)
+            raise OSError("unexpected key")
+
+        def _enum_key(key: Any, idx: int) -> str:
+            if not (isinstance(key, _FakeKey) and key._target is root_token):
+                raise OSError("not root key")
+            subkey_names = list(packages.keys())
+            if idx < 0 or idx >= len(subkey_names):
+                raise OSError(errno.ENOENT, "no more items")
+            return subkey_names[idx]
+
+        def _query_value_ex(key: Any, value_name: str) -> tuple[Any, int]:
+            if value_name != "PackageRootFolder":
+                raise FileNotFoundError(errno.ENOENT, "missing value", value_name)
+            if isinstance(key, _FakeKey) and isinstance(key._target, tuple):
+                return key._target
+            raise FileNotFoundError(errno.ENOENT, "missing value", value_name)
+
+        fake_mod = SimpleNamespace(
+            HKEY_CURRENT_USER="HKCU",
+            REG_SZ=1,
+            REG_EXPAND_SZ=2,
+            OpenKey=_open_key,
+            EnumKey=_enum_key,
+            QueryValueEx=_query_value_ex,
+        )
+        return fake_mod, open_calls
+
+    def test_windows_store_codex_winreg_discovery_security_versioning_and_priority(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-win-store-codex-") as td:
+            root = Path(td)
+            user_home = root / "home"
+            appdata = root / "appdata"
+            path_dir = root / "pathbin"
+            local_bin = user_home / ".local" / "bin"
+            npm_dir = appdata / "npm"
+            for d in (user_home, appdata, path_dir, local_bin, npm_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            def _make_pkg(name: str, *, create_exe: bool = True) -> tuple[Path, Path]:
+                pkg_root = root / "WindowsApps" / name
+                exe = pkg_root / "app" / "resources" / "codex.exe"
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                if create_exe:
+                    exe.write_bytes(b"MZ-store-codex")
+                return pkg_root, exe
+
+            pkg_old, exe_old = _make_pkg("OpenAI.Codex_26.200.1.0_x64__2p2nqsd0c76g0")
+            pkg_new, exe_new = _make_pkg("OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0")
+            pkg_chat, exe_chat = _make_pkg("OpenAI.ChatGPT-Desktop_1.2025.999.0_arm64__2p2nqsd0c76g0")
+            pkg_non_sz, _ = _make_pkg("OpenAI.Codex_98.0.0.0_x64__2p2nqsd0c76g0")
+            pkg_evil_pub, _ = _make_pkg("OpenAI.Codex_99.0.0.0_x64__evil000000000")
+            pkg_evil_pre, _ = _make_pkg("Evil.OpenAI.Codex_99.0.0.0_x64__2p2nqsd0c76g0")
+            pkg_fake_name, _ = _make_pkg("OpenAI.Codex.Fake_99.0.0.0_x64__2p2nqsd0c76g0")
+            pkg_extra_seg, _ = _make_pkg("OpenAI.Codex_99.0.0.0_x64_res_extra_2p2nqsd0c76g0")
+            pkg_other, _ = _make_pkg("Microsoft.WindowsTerminal_1.22.0.0_x64__8wekyb3d8bbwe")
+
+            packages: dict[str, tuple[Any, int] | BaseException] = {
+                "OpenAI.Codex_99.0.0.0_x64__evil000000000": (str(pkg_evil_pub), 1),
+                "Evil.OpenAI.Codex_99.0.0.0_x64__2p2nqsd0c76g0": (str(pkg_evil_pre), 1),
+                "OpenAI.Codex.Fake_99.0.0.0_x64__2p2nqsd0c76g0": (str(pkg_fake_name), 1),
+                "OpenAI.Codex_99.0.0.0_x64_res_extra_2p2nqsd0c76g0": (str(pkg_extra_seg), 1),
+                "Microsoft.WindowsTerminal_1.22.0.0_x64__8wekyb3d8bbwe": (str(pkg_other), 1),
+                "OpenAI.Codex_98.0.0.0_x64__2p2nqsd0c76g0": (str(pkg_non_sz), 2),  # non-REG_SZ rejected
+                "OpenAI.Codex_97.0.0.0_x64__2p2nqsd0c76g0": (r"\\evil\share\pkg", 1),  # UNC rejected
+                "OpenAI.Codex_96.0.0.0_x64__2p2nqsd0c76g0": FileNotFoundError("no value"),
+                "OpenAI.Codex_95.0.0.0_x64__2p2nqsd0c76g0": ("   ", 1),  # blank rejected
+                "OpenAI.Codex_94.0.0.0_x64__2p2nqsd0c76g0": (r"relative\pkg", 1),  # relative rejected
+                "OpenAI.Codex_26.200.1.0_x64__2p2nqsd0c76g0": (str(pkg_old), 1),
+                "OpenAI.ChatGPT-Desktop_1.2025.999.0_arm64__2p2nqsd0c76g0": (str(pkg_chat), 1),
+                "OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0": (str(pkg_new), 1),
+            }
+            fake_winreg, open_calls = self._make_fake_winreg(packages)
+            host_env = {
+                "USERPROFILE": str(user_home),
+                "HOME": str(user_home),
+                "APPDATA": str(appdata),
+                "PATH": "",
+            }
+
+            with (
+                mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                mock.patch.dict(sys.modules, {"winreg": fake_winreg}),
+                mock.patch.dict(os.environ, host_env, clear=True),
+            ):
+                # 1. Exact candidate list excludes non-REG_SZ (98.0.0.0), UNC, relative, blank,
+                #    forged PublisherId/prefixes/segments and sorts numerically descending.
+                self.assertEqual(
+                    _os_compat._discover_windows_store_codex_candidates(host_env),
+                    [exe_new, exe_old, exe_chat],
+                )
+                self.assertEqual(
+                    config_mod.inspect_codex_bin(host_env),
+                    (os.path.abspath(str(exe_new)), None),
+                )
+                self.assertEqual(find_codex_bin(host_env), os.path.abspath(str(exe_new)))
+
+                # 1b. Explicit non-empty CODEX_BIN (case-insensitive) NEVER falls back to Store
+                #     even when the explicit file has disappeared in a non-hermetic host env.
+                vanished_explicit = root / "vanished-explicit-codex.exe"
+                for var_name in ("CODEX_BIN", "codex_bin"):
+                    env_missing_exp = {**host_env, var_name: str(vanished_explicit)}
+                    with self.subTest(explicit_var=var_name), mock.patch.dict(os.environ, env_missing_exp, clear=True):
+                        open_calls.clear()
+                        self.assertEqual(config_mod.inspect_codex_bin(env_missing_exp), (None, None))
+                        self.assertEqual(_os_compat._discover_windows_store_codex_candidates(env_missing_exp), [])
+                        self.assertEqual(_os_compat._discover_windows_store_codex_candidates(), [])
+                        self.assertEqual(open_calls, [])
+
+                # Whitespace-only CODEX_BIN is treated as unset and still allows Store fallback.
+                env_blank_exp = {**host_env, "codex_bin": "   "}
+                with mock.patch.dict(os.environ, env_blank_exp, clear=True):
+                    self.assertEqual(
+                        config_mod.inspect_codex_bin(env_blank_exp),
+                        (os.path.abspath(str(exe_new)), None),
+                    )
+
+                # 2. Missing codex.exe in newest Store dir falls back to second-newest valid Store dir
+                exe_new.unlink()
+                self.assertEqual(
+                    config_mod.inspect_codex_bin(host_env),
+                    (os.path.abspath(str(exe_old)), None),
+                )
+
+                # 3. Falls back to ChatGPT-Desktop package when Codex packages lack codex.exe
+                exe_old.unlink()
+                self.assertEqual(
+                    config_mod.inspect_codex_bin(host_env),
+                    (os.path.abspath(str(exe_chat)), None),
+                )
+
+                # 4. Non-regular codex.exe (directory) is rejected by inspect_local_cli_candidate
+                exe_chat.unlink()
+                exe_chat.mkdir()
+                bad_path, bad_err = config_mod.inspect_codex_bin(host_env)
+                self.assertIsNone(bad_path)
+                self.assertIsNotNone(bad_err)
+                assert bad_err is not None
+                self.assertIn("not a regular executable", bad_err)
+                exe_chat.rmdir()
+
+                # 5. Strict priority: CODEX_BIN > PATH > ~/.local/bin > %APPDATA%\npm > Store
+                exe_new.write_bytes(b"MZ-store-codex")
+                npm_exe = npm_dir / "codex.exe"
+                npm_exe.write_bytes(b"MZ-npm-codex")
+                self.assertEqual(find_codex_bin(host_env), os.path.abspath(str(npm_exe)))
+
+                local_exe = local_bin / "codex.exe"
+                local_exe.write_bytes(b"MZ-local-codex")
+                self.assertEqual(find_codex_bin(host_env), os.path.abspath(str(local_exe)))
+
+                path_exe = path_dir / "codex.exe"
+                path_exe.write_bytes(b"MZ-path-codex")
+                env_with_path = {**host_env, "PATH": str(path_dir)}
+                self.assertEqual(find_codex_bin(env_with_path), os.path.abspath(str(path_exe)))
+
+                explicit_exe = root / "custom-codex.exe"
+                explicit_exe.write_bytes(b"MZ-explicit-codex")
+                env_explicit = {**env_with_path, "CODEX_BIN": str(explicit_exe)}
+                self.assertEqual(find_codex_bin(env_explicit), os.path.abspath(str(explicit_exe)))
+
+                # 6. hermetic=True and non-codex CLI names strictly skip Store registry queries
+                open_calls.clear()
+                cands_herm = _os_compat.local_cli_fallback_candidates(
+                    "codex", home=user_home, env=host_env, hermetic=True
+                )
+                self.assertEqual(open_calls, [])
+                self.assertFalse(any("WindowsApps" in str(p) for p in cands_herm))
+
+                cands_agy = _os_compat.local_cli_fallback_candidates(
+                    "agy", home=user_home, env=host_env, hermetic=False
+                )
+                self.assertEqual(open_calls, [])
+                self.assertFalse(any("WindowsApps" in str(p) for p in cands_agy))
+
+            # 7. Missing registry root / OSError / missing winreg / non-Windows degrade cleanly to []
+            fake_err_reg, _ = self._make_fake_winreg({}, open_root_error=FileNotFoundError("no root"))
+            with (
+                mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                mock.patch.dict(sys.modules, {"winreg": fake_err_reg}),
+            ):
+                self.assertEqual(_os_compat._discover_windows_store_codex_candidates({}), [])
+
+            with (
+                mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                mock.patch.dict(sys.modules, {"winreg": None}),
+            ):
+                self.assertEqual(_os_compat._discover_windows_store_codex_candidates({}), [])
+
+            with mock.patch("agent_voice_input._os_compat.is_windows", return_value=False):
+                self.assertEqual(_os_compat._discover_windows_store_codex_candidates({}), [])
+
+    def test_codex_cli_refiner_refreshes_store_path_once_on_silent_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-store-refresh-") as td:
+            root = Path(td)
+            fake_script = root / "fake_codex.py"
+            fake_script.write_text(_FAKE_CODEX_PY, encoding="utf-8")
+            cfg_path = root / "cfg.json"
+            log_path = root / "log.jsonl"
+            cfg_path.write_text(json.dumps({"turn_mode": "ok"}), encoding="utf-8")
+            rt_dir = root / "rt"
+
+            old_bin = root / "WindowsApps" / "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0" / "app" / "resources" / "codex.exe"
+            new_bin = root / "WindowsApps" / "OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0" / "app" / "resources" / "codex.exe"
+            old_bin.parent.mkdir(parents=True)
+            new_bin.parent.mkdir(parents=True)
+            old_bin.write_bytes(b"MZ-old")
+            new_bin.write_bytes(b"MZ-new")
+
+            argv_stub = [sys.executable, "-I", "-X", "utf8", str(fake_script), str(cfg_path), str(log_path)]
+            base_env = _python_child_base_env({"HOME": str(root), "USERPROFILE": str(root)})
+            base_env.pop("CODEX_BIN", None)
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0, include_git_status=False))
+
+            # 1. FileNotFoundError during spawn triggers a single refresh to new_bin and succeeds
+            seen_resolve_targets: list[str] = []
+
+            def _resolve_fnf_old(target: str, **_kw: Any) -> list[str]:
+                seen_resolve_targets.append(target)
+                if target == str(old_bin):
+                    raise FileNotFoundError(errno.ENOENT, "old store version removed", target)
+                return argv_stub
+
+            inspect_seq = iter([(str(old_bin), None), (str(new_bin), None)])
+            inspect_calls = 0
+
+            def _inspect_seq(_env: Any) -> tuple[str | None, str | None]:
+                nonlocal inspect_calls
+                inspect_calls += 1
+                return next(inspect_seq)
+
+            ref = CodexCliRefiner(cfg, env=base_env, runtime_dir=rt_dir)
+            try:
+                with (
+                    mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", side_effect=_inspect_seq),
+                    mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", side_effect=_resolve_fnf_old),
+                ):
+                    res = ref.refine("测试升级刷新", session_key="store-upgrade-1")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "cleaned-1")
+                self.assertEqual(inspect_calls, 2)
+                self.assertEqual(seen_resolve_targets, [str(old_bin), str(new_bin)])
+                self.assertIsNotNone(ref._worker)
+                assert ref._worker is not None
+                self.assertEqual(ref._worker.codex_bin, str(new_bin))
+            finally:
+                ref.close()
+
+            # 1b. Real spawn_process_tree FileNotFoundError chained with real inspect_codex_bin + fake winreg
+            pkg_old_root = old_bin.parents[2]
+            pkg_new_root = new_bin.parents[2]
+            reg_packages: dict[str, tuple[Any, int] | BaseException] = {
+                "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0": (str(pkg_old_root), 1),
+            }
+            fake_reg_upgrade, _ = self._make_fake_winreg(reg_packages)
+            store_host_env = {
+                **base_env,
+                "USERPROFILE": str(root / "u_home"),
+                "HOME": str(root / "u_home"),
+                "APPDATA": str(root / "u_appdata"),
+                "PATH": "",
+            }
+            (root / "u_home").mkdir(exist_ok=True)
+            (root / "u_appdata").mkdir(exist_ok=True)
+            orig_spawn_tree = _os_compat.spawn_process_tree
+            spawn_calls: list[str] = []
+
+            def _spawn_cross_platform(argv: Any, *args: Any, **kwargs: Any) -> Any:
+                if sys.platform == "win32":
+                    return orig_spawn_tree(argv, *args, **kwargs)
+                with mock.patch("agent_voice_input._os_compat.is_windows", return_value=False):
+                    return orig_spawn_tree(argv, *args, **kwargs)
+
+            last_resolved_target = [""]
+
+            def _resolve_tagged(target: str, **_kw: Any) -> list[str]:
+                last_resolved_target[0] = target
+                return list(argv_stub)
+
+            def _spawn_fail_first_then_real(argv: Any, *args: Any, **kwargs: Any) -> Any:
+                spawn_calls.append(last_resolved_target[0])
+                if len(spawn_calls) == 1:
+                    # Simulate Store silent upgrade swapping package right at CreateProcess/execve time
+                    reg_packages.clear()
+                    reg_packages["OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"] = (str(pkg_new_root), 1)
+                    old_bin.unlink()
+                    raise FileNotFoundError(errno.ENOENT, "old store executable vanished at spawn", str(old_bin))
+                return _spawn_cross_platform(argv, *args, **kwargs)
+
+            ref_spawn = CodexCliRefiner(cfg, env=store_host_env, runtime_dir=rt_dir)
+            try:
+                with (
+                    mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                    mock.patch("agent_voice_input._os_compat.is_owned_by_current_user", return_value=True),
+                    mock.patch("agent_voice_input._os_compat.harden_private_acl"),
+                    mock.patch.dict(sys.modules, {"winreg": fake_reg_upgrade}),
+                    mock.patch.dict(os.environ, store_host_env, clear=True),
+                    mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", side_effect=_resolve_tagged),
+                    mock.patch(
+                        "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
+                        side_effect=_spawn_fail_first_then_real,
+                    ),
+                ):
+                    res_sp = ref_spawn.refine("测试 spawn 阶段刷新", session_key="store-upgrade-1b")
+                self.assertEqual(res_sp.used_fallback, "")
+                self.assertEqual(res_sp.text, "cleaned-1")
+                self.assertEqual(spawn_calls, [os.path.abspath(str(old_bin)), os.path.abspath(str(new_bin))])
+                self.assertIsNotNone(ref_spawn._worker)
+                assert ref_spawn._worker is not None
+                self.assertEqual(ref_spawn._worker.codex_bin, os.path.abspath(str(new_bin)))
+                rt_sp = ref_spawn.runtime_status()
+                self.assertIsNotNone(rt_sp)
+                assert rt_sp is not None
+                self.assertEqual(rt_sp.codex_bin, os.path.abspath(str(new_bin)))
+            finally:
+                ref_spawn.close()
+
+            # 2. Pre-spawn missing file (not os.path.isfile) refreshes directly before spawning
+            if old_bin.exists():
+                old_bin.unlink()
+            seen_pre_targets: list[str] = []
+
+            def _resolve_record(target: str, **_kw: Any) -> list[str]:
+                seen_pre_targets.append(target)
+                return argv_stub
+
+            ref2 = CodexCliRefiner(cfg, env=base_env, runtime_dir=rt_dir)
+            try:
+                empty_dir = ref2._ensure_empty_workdir()
+                with (
+                    mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(str(new_bin), None)) as m_insp,
+                    mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", side_effect=_resolve_record),
+                ):
+                    ref2._run_app_server_session(
+                        codex_bin=str(old_bin),
+                        empty_dir=empty_dir,
+                        timeout_sec=15.0,
+                        turn_text_builder=None,
+                        requested_model=cfg.refiner.effective_model("codex-cli"),
+                        model_explicit=False,
+                        requested_effort="low",
+                        effort_explicit=False,
+                        reuse_worker=True,
+                    )
+                self.assertEqual(m_insp.call_count, 1)
+                self.assertEqual(seen_pre_targets, [str(new_bin)])
+                self.assertIsNotNone(ref2._worker)
+                assert ref2._worker is not None
+                self.assertEqual(ref2._worker.codex_bin, str(new_bin))
+            finally:
+                ref2.close()
+
+            # 3. Single-refresh bound: if refreshed new_bin ALSO raises FileNotFoundError, stop without loop
+            old_bin.write_bytes(b"MZ-old")
+            loop_inspect_calls = 0
+
+            def _inspect_both_vanish(_env: Any) -> tuple[str | None, str | None]:
+                nonlocal loop_inspect_calls
+                loop_inspect_calls += 1
+                return (str(old_bin), None) if loop_inspect_calls == 1 else (str(new_bin), None)
+
+            ref3 = CodexCliRefiner(cfg, env=base_env, runtime_dir=rt_dir)
+            try:
+                with (
+                    mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", side_effect=_inspect_both_vanish),
+                    mock.patch(
+                        "agent_voice_input._os_compat.resolve_local_cli_command",
+                        side_effect=FileNotFoundError(errno.ENOENT, "vanished"),
+                    ),
+                ):
+                    res_vanish = ref3.refine("双版本都消失", session_key="store-upgrade-2")
+                self.assertEqual(res_vanish.used_fallback, "asr_draft")
+                self.assertEqual(loop_inspect_calls, 2)
+                rt_st = ref3.runtime_status()
+                self.assertIsNotNone(rt_st)
+                assert rt_st is not None
+                self.assertEqual(rt_st.state, "missing_cli")
+            finally:
+                ref3.close()
+
+            # 4a. Explicit CODEX_BIN that already vanished NEVER falls back to valid Store package
+            reg_only_new, reg_open_calls = self._make_fake_winreg(
+                {"OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0": (str(pkg_new_root), 1)}
+            )
+            old_bin.unlink()
+            explicit_vanished_env = {**store_host_env, "CODEX_BIN": str(old_bin)}
+            ref4a = CodexCliRefiner(cfg, env=explicit_vanished_env, runtime_dir=rt_dir)
+            try:
+                with (
+                    mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                    mock.patch.dict(sys.modules, {"winreg": reg_only_new}),
+                    mock.patch.dict(os.environ, explicit_vanished_env, clear=True),
+                ):
+                    res_exp_vanished = ref4a.refine("显式路径已删除不回退Store", session_key="store-upgrade-3a")
+                self.assertEqual(res_exp_vanished.used_fallback, "asr_draft")
+                self.assertEqual(reg_open_calls, [])
+                rt_exp_v = ref4a.runtime_status()
+                self.assertIsNotNone(rt_exp_v)
+                assert rt_exp_v is not None
+                self.assertEqual(rt_exp_v.state, "missing_cli")
+            finally:
+                ref4a.close()
+
+            # 4b. Explicit CODEX_BIN vanishing right at spawn is never silently refreshed to another binary
+            old_bin.write_bytes(b"MZ-old")
+            explicit_env = {**base_env, "CODEX_BIN": str(old_bin)}
+            ref4 = CodexCliRefiner(cfg, env=explicit_env, runtime_dir=rt_dir)
+            try:
+                with (
+                    mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(str(old_bin), None)) as m_exp_insp,
+                    mock.patch(
+                        "agent_voice_input._os_compat.resolve_local_cli_command",
+                        side_effect=FileNotFoundError(errno.ENOENT, "explicit missing"),
+                    ),
+                ):
+                    res_exp = ref4.refine("显式路径不刷新", session_key="store-upgrade-3")
+                self.assertEqual(res_exp.used_fallback, "asr_draft")
+                self.assertEqual(m_exp_insp.call_count, 1)
+            finally:
+                ref4.close()
+
+            # 5. Unsafe error returned during refresh fails closed with source="config"
+            err_calls = 0
+
+            def _inspect_then_unsafe(_env: Any) -> tuple[str | None, str | None]:
+                nonlocal err_calls
+                err_calls += 1
+                return (str(old_bin), None) if err_calls == 1 else (None, "broken npm shim")
+
+            ref5 = CodexCliRefiner(cfg, env=base_env, runtime_dir=rt_dir)
+            try:
+                with (
+                    mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", side_effect=_inspect_then_unsafe),
+                    mock.patch(
+                        "agent_voice_input._os_compat.resolve_local_cli_command",
+                        side_effect=FileNotFoundError(errno.ENOENT, "old gone"),
+                    ),
+                ):
+                    res_unsafe = ref5.refine("刷新命中损坏shim", session_key="store-upgrade-4")
+                self.assertEqual(res_unsafe.used_fallback, "asr_draft")
+                self.assertIn("unsafe CLI entry", res_unsafe.warning)
+                rt_unsafe = ref5.runtime_status()
+                self.assertIsNotNone(rt_unsafe)
+                assert rt_unsafe is not None
+                self.assertEqual(rt_unsafe.status_category, "config_error")
+            finally:
+                ref5.close()
+
+    def test_codex_cli_store_silent_upgrade_syncs_daemon_status_codex_cli_bin(self) -> None:
+        class _StubPlatform:
+            def is_shim_ok(self) -> bool:
+                return True
+
+            def start_hotkey_listener(self, *_a: object, **_kw: object) -> None:
+                return None
+
+            def close(self, **_kw: object) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory(prefix="avi-store-status-sync-") as td:
+            root = Path(td)
+            fake_script = root / "fake_codex.py"
+            fake_script.write_text(_FAKE_CODEX_PY, encoding="utf-8")
+            cfg_path = root / "cfg.json"
+            log_path = root / "log.jsonl"
+            cfg_path.write_text(json.dumps({"turn_mode": "ok", "plan_type": "plus"}), encoding="utf-8")
+            argv_stub = [sys.executable, "-I", "-X", "utf8", str(fake_script), str(cfg_path), str(log_path)]
+
+            user_home = root / "home"
+            appdata = root / "appdata"
+            app_home = root / "app_home"
+            rt_dir = root / "rt"
+            for d in (user_home, appdata, app_home, rt_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            pkg_old = root / "WindowsApps" / "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0"
+            pkg_new = root / "WindowsApps" / "OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"
+            old_bin = pkg_old / "app" / "resources" / "codex.exe"
+            new_bin = pkg_new / "app" / "resources" / "codex.exe"
+            old_bin.parent.mkdir(parents=True)
+            new_bin.parent.mkdir(parents=True)
+
+            base_env = _python_child_base_env(
+                {
+                    "HOME": str(user_home),
+                    "USERPROFILE": str(user_home),
+                    "APPDATA": str(appdata),
+                    "AGENT_VOICE_INPUT_HOME": str(app_home),
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                    "OPENAI_API_KEY": "synthKeyStoreSync9921",
+                    "PATH": "",
+                }
+            )
+            base_env.pop("CODEX_BIN", None)
+            old_abs = os.path.abspath(str(old_bin))
+            new_abs = os.path.abspath(str(new_bin))
+            orig_spawn_tree = _os_compat.spawn_process_tree
+
+            def _spawn_cross_platform(argv: Any, *args: Any, **kwargs: Any) -> Any:
+                if sys.platform == "win32":
+                    return orig_spawn_tree(argv, *args, **kwargs)
+                with mock.patch("agent_voice_input._os_compat.is_windows", return_value=False):
+                    return orig_spawn_tree(argv, *args, **kwargs)
+
+            for prov_mode in ("codex-cli", "auto"):
+                with self.subTest(provider=prov_mode):
+                    old_bin.write_bytes(b"MZ-old")
+                    new_bin.write_bytes(b"MZ-new")
+                    reg_packages: dict[str, tuple[Any, int] | BaseException] = {
+                        "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0": (str(pkg_old), 1),
+                    }
+                    fake_reg, _ = self._make_fake_winreg(reg_packages)
+                    cfg = Config(
+                        asr=AsrConfig(provider="openai"),
+                        refiner=RefinerConfig(provider=prov_mode, max_retries=0, include_git_status=False),
+                    )
+                    with (
+                        mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                        mock.patch("agent_voice_input._os_compat.is_owned_by_current_user", return_value=True),
+                        mock.patch("agent_voice_input._os_compat.harden_private_acl"),
+                        mock.patch.dict(sys.modules, {"winreg": fake_reg}),
+                        mock.patch.dict(os.environ, base_env, clear=True),
+                        mock.patch.object(
+                            refiner_codex_cli,
+                            "resolve_codex_cli_status",
+                            return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
+                        ),
+                        mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                        mock.patch(
+                            "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
+                            side_effect=_spawn_cross_platform,
+                        ),
+                    ):
+                        d = daemon_mod.VoiceInputDaemon(
+                            cfg,
+                            env=base_env,
+                            runtime_dir=rt_dir / prov_mode,
+                            platform=_StubPlatform(),
+                        )
+                        try:
+                            st0 = d.handle_control({"cmd": "status"})
+                            ref0 = st0["pipeline"]["refiner"]
+                            self.assertTrue(ref0["ready"])
+                            self.assertEqual(ref0["codex_cli_bin"], old_abs)
+                            if prov_mode == "codex-cli":
+                                self.assertIn(old_abs, ref0["reason"])
+
+                            # Silent Store upgrade: remove old version and switch registry to new version
+                            old_bin.unlink()
+                            reg_packages.clear()
+                            reg_packages["OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"] = (str(pkg_new), 1)
+
+                            assert isinstance(d.refiner, CodexCliRefiner)
+                            res1 = d.refiner.refine("升级后第一次精修", session_key=f"sync-{prov_mode}")
+                            self.assertEqual(res1.used_fallback, "")
+                            rt1 = d.refiner.runtime_status()
+                            self.assertIsNotNone(rt1)
+                            assert rt1 is not None
+                            self.assertEqual(rt1.codex_bin, new_abs)
+
+                            st1 = d.handle_control({"cmd": "status"})
+                            ref1 = st1["pipeline"]["refiner"]
+                            self.assertTrue(ref1["ready"])
+                            self.assertEqual(ref1["codex_cli_bin"], new_abs)
+                            self.assertNotIn(old_abs, ref1["reason"])
+                            if prov_mode == "codex-cli":
+                                self.assertIn(new_abs, ref1["reason"])
+
+                            # Follow-up refine reuses upgraded worker and status remains stable
+                            res2 = d.refiner.refine("升级后第二次精修", session_key=f"sync-{prov_mode}")
+                            self.assertEqual(res2.used_fallback, "")
+                            st2 = d.handle_control({"cmd": "status"})
+                            self.assertEqual(st2["pipeline"]["refiner"]["codex_cli_bin"], new_abs)
+
+                            # If Store package is later uninstalled completely, codex_cli_bin is cleared
+                            new_bin.unlink()
+                            res3 = d.refiner.refine("卸载后失败", session_key=f"sync-{prov_mode}")
+                            self.assertEqual(res3.used_fallback, "asr_draft")
+                            st3 = d.handle_control({"cmd": "status"})
+                            ref3 = st3["pipeline"]["refiner"]
+                            self.assertFalse(ref3["ready"])
+                            self.assertEqual(ref3["codex_cli_state"], "missing_cli")
+                            self.assertNotIn("codex_cli_bin", ref3)
+                        finally:
+                            d.close()
+
+    def test_codex_cli_store_silent_upgrade_first_turn_usage_limit_and_auth_error_syncs_bin(self) -> None:
+        class _StubPlatform:
+            def is_shim_ok(self) -> bool:
+                return True
+
+            def start_hotkey_listener(self, *_a: object, **_kw: object) -> None:
+                return None
+
+            def close(self, **_kw: object) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory(prefix="avi-store-fail-sync-") as td:
+            root = Path(td)
+            fake_script = root / "fake_codex.py"
+            fake_script.write_text(_FAKE_CODEX_PY, encoding="utf-8")
+            cfg_path = root / "cfg.json"
+            log_path = root / "log.jsonl"
+            argv_stub = [sys.executable, "-I", "-X", "utf8", str(fake_script), str(cfg_path), str(log_path)]
+
+            user_home = root / "home"
+            appdata = root / "appdata"
+            app_home = root / "app_home"
+            rt_dir = root / "rt"
+            for d_path in (user_home, appdata, app_home, rt_dir):
+                d_path.mkdir(parents=True, exist_ok=True)
+
+            pkg_old = root / "WindowsApps" / "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0"
+            pkg_new = root / "WindowsApps" / "OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"
+            pkg_v3 = root / "WindowsApps" / "OpenAI.Codex_26.1300.0.0_x64__2p2nqsd0c76g0"
+            old_bin = pkg_old / "app" / "resources" / "codex.exe"
+            new_bin = pkg_new / "app" / "resources" / "codex.exe"
+            v3_bin = pkg_v3 / "app" / "resources" / "codex.exe"
+            for b in (old_bin, new_bin, v3_bin):
+                b.parent.mkdir(parents=True)
+
+            base_env = _python_child_base_env(
+                {
+                    "HOME": str(user_home),
+                    "USERPROFILE": str(user_home),
+                    "APPDATA": str(appdata),
+                    "AGENT_VOICE_INPUT_HOME": str(app_home),
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                    "OPENAI_API_KEY": "synthKeyStoreFailSync4421",
+                    "PATH": "",
+                }
+            )
+            base_env.pop("CODEX_BIN", None)
+            old_abs = os.path.abspath(str(old_bin))
+            new_abs = os.path.abspath(str(new_bin))
+            v3_abs = os.path.abspath(str(v3_bin))
+            orig_spawn_tree = _os_compat.spawn_process_tree
+
+            def _spawn_cross_platform(argv: Any, *args: Any, **kwargs: Any) -> Any:
+                if sys.platform == "win32":
+                    return orig_spawn_tree(argv, *args, **kwargs)
+                with mock.patch("agent_voice_input._os_compat.is_windows", return_value=False):
+                    return orig_spawn_tree(argv, *args, **kwargs)
+
+            for fail_mode in ("usage_limit", "auth_error"):
+                with self.subTest(fail_mode=fail_mode):
+                    old_bin.write_bytes(b"MZ-old")
+                    new_bin.write_bytes(b"MZ-new")
+                    v3_bin.write_bytes(b"MZ-v3")
+                    cfg_path.write_text(json.dumps({"turn_mode": "ok", "plan_type": "plus"}), encoding="utf-8")
+                    reg_packages: dict[str, tuple[Any, int] | BaseException] = {
+                        "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0": (str(pkg_old), 1),
+                    }
+                    fake_reg, _ = self._make_fake_winreg(reg_packages)
+                    cfg = Config(
+                        asr=AsrConfig(provider="openai"),
+                        refiner=RefinerConfig(provider="codex-cli", max_retries=0, include_git_status=False),
+                    )
+                    with (
+                        mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                        mock.patch("agent_voice_input._os_compat.is_owned_by_current_user", return_value=True),
+                        mock.patch("agent_voice_input._os_compat.harden_private_acl"),
+                        mock.patch.dict(sys.modules, {"winreg": fake_reg}),
+                        mock.patch.dict(os.environ, base_env, clear=True),
+                        mock.patch.object(
+                            refiner_codex_cli,
+                            "resolve_codex_cli_status",
+                            return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
+                        ),
+                        mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                        mock.patch(
+                            "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
+                            side_effect=_spawn_cross_platform,
+                        ),
+                    ):
+                        d = daemon_mod.VoiceInputDaemon(
+                            cfg,
+                            env=base_env,
+                            runtime_dir=rt_dir / fail_mode,
+                            platform=_StubPlatform(),
+                        )
+                        try:
+                            assert isinstance(d.refiner, CodexCliRefiner)
+                            # 1. Baseline refine succeeds on version A -> runtime & daemon hold old_abs
+                            res0 = d.refiner.refine("升级前正常精修", session_key=f"pre-{fail_mode}")
+                            self.assertEqual(res0.used_fallback, "")
+                            st0 = d.handle_control({"cmd": "status"})
+                            self.assertTrue(st0["pipeline"]["refiner"]["ready"])
+                            self.assertEqual(st0["pipeline"]["refiner"]["codex_cli_bin"], old_abs)
+
+                            # 2. Silent Store upgrade to B + first turn after handshake hits usage_limit / auth_error
+                            old_bin.unlink()
+                            reg_packages.clear()
+                            reg_packages["OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"] = (str(pkg_new), 1)
+                            cfg_path.write_text(
+                                json.dumps({"turn_mode": fail_mode, "plan_type": "plus"}),
+                                encoding="utf-8",
+                            )
+
+                            res1 = d.refiner.refine("升级后首轮失败", session_key=f"post-{fail_mode}")
+                            self.assertEqual(res1.used_fallback, "asr_draft")
+                            rt1 = d.refiner.runtime_status()
+                            self.assertIsNotNone(rt1)
+                            assert rt1 is not None
+                            self.assertFalse(rt1.ready)
+                            self.assertEqual(rt1.status_category, fail_mode)
+                            self.assertEqual(rt1.codex_bin, new_abs)
+
+                            st1 = d.handle_control({"cmd": "status"})
+                            ref1 = st1["pipeline"]["refiner"]
+                            self.assertFalse(ref1["ready"])
+                            self.assertEqual(ref1["status_category"], fail_mode)
+                            self.assertEqual(ref1["codex_cli_bin"], new_abs)
+                            if fail_mode == "usage_limit":
+                                self.assertEqual(ref1.get("plan_type"), "plus")
+
+                                # 3. Handshake while in usage_limit refreshes codex_cli_bin to v3 WITHOUT clearing usage_limit
+                                new_bin.unlink()
+                                reg_packages.clear()
+                                reg_packages["OpenAI.Codex_26.1300.0.0_x64__2p2nqsd0c76g0"] = (str(pkg_v3), 1)
+                                ul_mid_snaps: list[refiner_codex_cli.CodexRuntimeStatus] = []
+                                orig_listener = d.refiner._runtime_status_listener
+
+                                def _spy_ul_listener(snap: refiner_codex_cli.CodexRuntimeStatus) -> None:
+                                    ul_mid_snaps.append(snap)
+                                    if orig_listener is not None:
+                                        orig_listener(snap)
+
+                                d.refiner.set_runtime_status_listener(_spy_ul_listener)
+                                try:
+                                    res2 = d.refiner.refine("限额中再次升级", session_key=f"post-v3-{fail_mode}")
+                                finally:
+                                    d.refiner.set_runtime_status_listener(orig_listener)
+                                self.assertEqual(res2.used_fallback, "asr_draft")
+                                self.assertTrue(
+                                    any(s.codex_bin == v3_abs for s in ul_mid_snaps),
+                                    f"expected handshake listener sync to v3_abs, got {ul_mid_snaps!r}",
+                                )
+                                for mid in ul_mid_snaps:
+                                    self.assertFalse(mid.ready)
+                                    self.assertEqual(mid.status_category, "usage_limit")
+                                st2 = d.handle_control({"cmd": "status"})
+                                ref2 = st2["pipeline"]["refiner"]
+                                self.assertFalse(ref2["ready"])
+                                self.assertEqual(ref2["status_category"], "usage_limit")
+                                self.assertEqual(ref2["codex_cli_bin"], v3_abs)
+
+                                # 4. Stale expected_missing_seq blocks old handshake updates both during missing_cli and after recovery
+                                v3_bin.unlink()
+                                res3 = d.refiner.refine("彻底卸载", session_key=f"gone-{fail_mode}")
+                                self.assertEqual(res3.used_fallback, "asr_draft")
+                                self.assertFalse(
+                                    d.refiner._update_runtime_plan_type(
+                                        "plus",
+                                        codex_bin=v3_abs,
+                                        expected_missing_seq=0,
+                                        notify_listener=True,
+                                    )
+                                )
+                                st3 = d.handle_control({"cmd": "status"})
+                                ref3 = st3["pipeline"]["refiner"]
+                                self.assertEqual(ref3["codex_cli_state"], "missing_cli")
+                                self.assertNotIn("codex_cli_bin", ref3)
+
+                                # Restore v3 and recover to ready=True; late stale expected_missing_seq=0 must still be rejected
+                                v3_bin.write_bytes(b"MZ-v3-restored")
+                                cfg_path.write_text(
+                                    json.dumps({"turn_mode": "ok", "plan_type": "plus"}),
+                                    encoding="utf-8",
+                                )
+                                res4 = d.refiner.refine("恢复后成功", session_key=f"rec-v3-{fail_mode}")
+                                self.assertEqual(res4.used_fallback, "")
+                                self.assertFalse(
+                                    d.refiner._update_runtime_plan_type(
+                                        "pro",
+                                        codex_bin=old_abs,
+                                        expected_missing_seq=0,
+                                        notify_listener=True,
+                                    )
+                                )
+                                self.assertFalse(
+                                    d.refiner._sync_verified_codex_bin(
+                                        old_abs,
+                                        expected_missing_seq=0,
+                                        notify_listener=True,
+                                    )
+                                )
+                                rt4 = d.refiner.runtime_status()
+                                assert rt4 is not None
+                                self.assertTrue(rt4.ready)
+                                self.assertEqual(rt4.plan_type, "plus")
+                                self.assertEqual(rt4.codex_bin, v3_abs)
+                                st4 = d.handle_control({"cmd": "status"})
+                                self.assertEqual(st4["pipeline"]["refiner"]["codex_cli_bin"], v3_abs)
+                                self.assertEqual(st4["pipeline"]["refiner"].get("plan_type"), "plus")
+                        finally:
+                            d.close()
+
+            # Hermetic CLI env (without PATH key) never accesses Windows Store registry even under is_windows()=True
+            iso_env = {"HOME": str(user_home), "AGENT_VOICE_INPUT_HOME": str(app_home)}
+            fake_reg_guard, open_calls = self._make_fake_winreg({})
+            with (
+                mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                mock.patch.dict(sys.modules, {"winreg": fake_reg_guard}),
+                mock.patch.dict(os.environ, iso_env, clear=True),
+            ):
+                snap_iso = resolve_pipeline_snapshot(Config(), env=dict(os.environ))
+            self.assertEqual(open_calls, [])
+            self.assertIsNotNone(snap_iso.codex_cli_status)
+            assert snap_iso.codex_cli_status is not None
+            self.assertEqual(snap_iso.codex_cli_status["state"], "skipped")
+
+    def test_codex_cli_store_silent_upgrade_post_handshake_config_error_and_transient_syncs_bin(self) -> None:
+        class _StubPlatform:
+            def is_shim_ok(self) -> bool:
+                return True
+
+            def start_hotkey_listener(self, *_a: object, **_kw: object) -> None:
+                return None
+
+            def close(self, **_kw: object) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory(prefix="avi-store-r3-sync-") as td:
+            root = Path(td)
+            fake_script = root / "fake_codex.py"
+            fake_script.write_text(_FAKE_CODEX_PY, encoding="utf-8")
+            cfg_path = root / "cfg.json"
+            log_path = root / "log.jsonl"
+            argv_stub = [sys.executable, "-I", "-X", "utf8", str(fake_script), str(cfg_path), str(log_path)]
+
+            user_home = root / "home"
+            appdata = root / "appdata"
+            app_home = root / "app_home"
+            rt_dir = root / "rt"
+            for d_path in (user_home, appdata, app_home, rt_dir):
+                d_path.mkdir(parents=True, exist_ok=True)
+
+            pkg_old = root / "WindowsApps" / "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0"
+            pkg_new = root / "WindowsApps" / "OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"
+            old_bin = pkg_old / "app" / "resources" / "codex.exe"
+            new_bin = pkg_new / "app" / "resources" / "codex.exe"
+            for b in (old_bin, new_bin):
+                b.parent.mkdir(parents=True)
+
+            base_env = _python_child_base_env(
+                {
+                    "HOME": str(user_home),
+                    "USERPROFILE": str(user_home),
+                    "APPDATA": str(appdata),
+                    "AGENT_VOICE_INPUT_HOME": str(app_home),
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                    "OPENAI_API_KEY": "synthKeyStoreR3Sync7719",
+                    "PATH": "",
+                }
+            )
+            base_env.pop("CODEX_BIN", None)
+            old_abs = os.path.abspath(str(old_bin))
+            new_abs = os.path.abspath(str(new_bin))
+            orig_spawn_tree = _os_compat.spawn_process_tree
+
+            def _spawn_cross_platform(argv: Any, *args: Any, **kwargs: Any) -> Any:
+                if sys.platform == "win32":
+                    return orig_spawn_tree(argv, *args, **kwargs)
+                with mock.patch("agent_voice_input._os_compat.is_windows", return_value=False):
+                    return orig_spawn_tree(argv, *args, **kwargs)
+
+            # 1. Post-handshake model/list config_error preserves upgraded B; pre-handshake bad shim clears codex_cli_bin
+            old_bin.write_bytes(b"MZ-old")
+            new_bin.write_bytes(b"MZ-new")
+            cfg_path.write_text(json.dumps({"turn_mode": "ok", "plan_type": "plus"}), encoding="utf-8")
+            reg_packages: dict[str, tuple[Any, int] | BaseException] = {
+                "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0": (str(pkg_old), 1),
+            }
+            fake_reg, _ = self._make_fake_winreg(reg_packages)
+            cfg = Config(
+                asr=AsrConfig(provider="openai"),
+                refiner=RefinerConfig(provider="codex-cli", max_retries=0, include_git_status=False),
+            )
+            with (
+                mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                mock.patch("agent_voice_input._os_compat.is_owned_by_current_user", return_value=True),
+                mock.patch("agent_voice_input._os_compat.harden_private_acl"),
+                mock.patch.dict(sys.modules, {"winreg": fake_reg}),
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch.object(
+                    refiner_codex_cli,
+                    "resolve_codex_cli_status",
+                    return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
+                ),
+                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub) as m_resolve,
+                mock.patch(
+                    "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
+                    side_effect=_spawn_cross_platform,
+                ),
+            ):
+                d = daemon_mod.VoiceInputDaemon(
+                    cfg,
+                    env=base_env,
+                    runtime_dir=rt_dir / "cfg-err",
+                    platform=_StubPlatform(),
+                )
+                try:
+                    assert isinstance(d.refiner, CodexCliRefiner)
+                    res0 = d.refiner.refine("升级前正常", session_key="cfg-pre")
+                    self.assertEqual(res0.used_fallback, "")
+                    self.assertEqual(d.handle_control({"cmd": "status"})["pipeline"]["refiner"]["codex_cli_bin"], old_abs)
+
+                    # Silent upgrade to B whose model/list no longer offers default models -> post-handshake config_error
+                    old_bin.unlink()
+                    reg_packages.clear()
+                    reg_packages["OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"] = (str(pkg_new), 1)
+                    cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "turn_mode": "ok",
+                                "plan_type": "plus",
+                                "models": [
+                                    {
+                                        "id": "gpt-other-incompatible",
+                                        "model": "gpt-other-incompatible",
+                                        "defaultReasoningEffort": "low",
+                                        "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
+                                    }
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    res_cfg = d.refiner.refine("升级后模型不兼容", session_key="cfg-post-b")
+                    self.assertEqual(res_cfg.used_fallback, "asr_draft")
+                    rt_cfg = d.refiner.runtime_status()
+                    assert rt_cfg is not None
+                    self.assertFalse(rt_cfg.ready)
+                    self.assertEqual(rt_cfg.state, "error")
+                    self.assertEqual(rt_cfg.status_category, "config_error")
+                    self.assertEqual(rt_cfg.codex_bin, new_abs)
+                    st_cfg = d.handle_control({"cmd": "status"})
+                    ref_cfg = st_cfg["pipeline"]["refiner"]
+                    self.assertFalse(ref_cfg["ready"])
+                    self.assertEqual(ref_cfg["codex_cli_state"], "error")
+                    self.assertEqual(ref_cfg["status_category"], "config_error")
+                    self.assertEqual(ref_cfg["codex_cli_bin"], new_abs)
+
+                    # Pre-handshake bad shim config_error clears stale codex_cli_bin
+                    m_resolve.side_effect = ValueError("unsafe Windows CLI path (BatBadBut)")
+                    res_bad_shim = d.refiner.refine("握手前坏shim", session_key="cfg-bad-shim")
+                    self.assertEqual(res_bad_shim.used_fallback, "asr_draft")
+                    rt_bad = d.refiner.runtime_status()
+                    assert rt_bad is not None
+                    self.assertFalse(rt_bad.ready)
+                    self.assertEqual(rt_bad.status_category, "config_error")
+                    self.assertEqual(rt_bad.codex_bin, "")
+                    st_bad = d.handle_control({"cmd": "status"})
+                    ref_bad = st_bad["pipeline"]["refiner"]
+                    self.assertFalse(ref_bad["ready"])
+                    self.assertEqual(ref_bad["status_category"], "config_error")
+                    self.assertNotIn("codex_cli_bin", ref_bad)
+                finally:
+                    d.close()
+
+            # 2. Initial auth_error on A OR startup-only snapshot on A -> upgrade to B -> transient 503 / tool sentinel
+            for init_kind in ("auth_error", "startup_only"):
+                for transient_mode in ("transient_503", "tool"):
+                    with self.subTest(init_kind=init_kind, transient_mode=transient_mode):
+                        old_bin.write_bytes(b"MZ-old")
+                        new_bin.write_bytes(b"MZ-new")
+                        cfg_path.write_text(
+                            json.dumps(
+                                {
+                                    "turn_mode": "auth_error" if init_kind == "auth_error" else "ok",
+                                    "plan_type": "plus",
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        reg_packages = {
+                            "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0": (str(pkg_old), 1),
+                        }
+                        fake_reg_t, _ = self._make_fake_winreg(reg_packages)
+                        with (
+                            mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                            mock.patch("agent_voice_input._os_compat.is_owned_by_current_user", return_value=True),
+                            mock.patch("agent_voice_input._os_compat.harden_private_acl"),
+                            mock.patch.dict(sys.modules, {"winreg": fake_reg_t}),
+                            mock.patch.dict(os.environ, base_env, clear=True),
+                            mock.patch.object(
+                                refiner_codex_cli,
+                                "resolve_codex_cli_status",
+                                return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
+                            ),
+                            mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                            mock.patch(
+                                "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
+                                side_effect=_spawn_cross_platform,
+                            ),
+                        ):
+                            d = daemon_mod.VoiceInputDaemon(
+                                cfg,
+                                env=base_env,
+                                runtime_dir=rt_dir / f"{init_kind}-{transient_mode}",
+                                platform=_StubPlatform(),
+                            )
+                            try:
+                                assert isinstance(d.refiner, CodexCliRefiner)
+                                if init_kind == "auth_error":
+                                    r_auth = d.refiner.refine("版本A认证失败", session_key=f"pre-auth-{transient_mode}")
+                                    self.assertEqual(r_auth.used_fallback, "asr_draft")
+                                    rt_pre = d.refiner.runtime_status()
+                                    assert rt_pre is not None
+                                    self.assertFalse(rt_pre.ready)
+                                    self.assertEqual(rt_pre.status_category, "auth_error")
+                                    self.assertEqual(rt_pre.codex_bin, old_abs)
+                                    self.assertEqual(
+                                        d.handle_control({"cmd": "status"})["pipeline"]["refiner"]["codex_cli_bin"],
+                                        old_abs,
+                                    )
+                                else:
+                                    # Startup snapshot only: runtime_status() is None, daemon holds old_abs
+                                    self.assertIsNone(d.refiner.runtime_status())
+                                    self.assertEqual(
+                                        d.handle_control({"cmd": "status"})["pipeline"]["refiner"]["codex_cli_bin"],
+                                        old_abs,
+                                    )
+
+                                # Silent Store upgrade to B + first turn after handshake hits transient 503 or tool sentinel
+                                old_bin.unlink()
+                                reg_packages.clear()
+                                reg_packages["OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"] = (str(pkg_new), 1)
+                                cfg_path.write_text(
+                                    json.dumps({"turn_mode": transient_mode, "plan_type": "plus"}),
+                                    encoding="utf-8",
+                                )
+
+                                seen_snaps: list[refiner_codex_cli.CodexRuntimeStatus] = []
+                                orig_l = d.refiner._runtime_status_listener
+
+                                def _spy_l(snap: refiner_codex_cli.CodexRuntimeStatus) -> None:
+                                    seen_snaps.append(snap)
+                                    if orig_l is not None:
+                                        orig_l(snap)
+
+                                d.refiner.set_runtime_status_listener(_spy_l)
+                                try:
+                                    r_tr = d.refiner.refine("升级B首轮瞬态失败", session_key=f"post-{init_kind}-{transient_mode}")
+                                finally:
+                                    d.refiner.set_runtime_status_listener(orig_l)
+
+                                self.assertEqual(r_tr.used_fallback, "asr_draft")
+                                rt_post = d.refiner.runtime_status()
+                                self.assertIsNotNone(rt_post)
+                                assert rt_post is not None
+                                self.assertEqual(rt_post.codex_bin, new_abs)
+                                st_post = d.handle_control({"cmd": "status"})
+                                ref_post = st_post["pipeline"]["refiner"]
+                                self.assertEqual(ref_post["codex_cli_bin"], new_abs)
+                                self.assertNotIn(old_abs, ref_post.get("reason", ""))
+                                if init_kind == "auth_error":
+                                    self.assertFalse(rt_post.ready)
+                                    self.assertEqual(rt_post.status_category, "auth_error")
+                                    self.assertEqual(rt_post.plan_type, "")
+                                    self.assertFalse(ref_post["ready"])
+                                    self.assertEqual(ref_post["status_category"], "auth_error")
+                                    self.assertTrue(any(s.codex_bin == new_abs for s in seen_snaps))
+                                    for s in seen_snaps:
+                                        self.assertFalse(s.ready)
+                                        self.assertEqual(s.status_category, "auth_error")
+                                else:
+                                    self.assertTrue(rt_post.ready)
+                                    self.assertEqual(rt_post.state, "chatgpt")
+                                    self.assertEqual(rt_post.plan_type, "plus")
+                                    self.assertTrue(ref_post["ready"])
+                                    self.assertEqual(ref_post["codex_cli_state"], "chatgpt")
+                            finally:
+                                d.close()
+
+            # 3. Startup FileNotFoundError on A -> missing_cli -> upgrade to B -> first turn hits 503 / tool sentinel
+            #    must report codex_cli_bin=B and never leak stale path A into reason or summary.
+            for transient_mode in ("transient_503", "tool"):
+                with self.subTest(init_kind="startup_missing_cli", transient_mode=transient_mode):
+                    old_bin.write_bytes(b"MZ-old")
+                    new_bin.write_bytes(b"MZ-new")
+                    cfg_path.write_text(
+                        json.dumps({"turn_mode": "ok", "plan_type": "plus"}),
+                        encoding="utf-8",
+                    )
+                    reg_packages = {
+                        "OpenAI.Codex_26.1000.0.0_x64__2p2nqsd0c76g0": (str(pkg_old), 1),
+                    }
+                    fake_reg_m, _ = self._make_fake_winreg(reg_packages)
+                    fail_old_spawn = [False]
+
+                    def _spawn_with_missing_race(argv: Any, *args: Any, **kwargs: Any) -> Any:
+                        if fail_old_spawn[0]:
+                            fail_old_spawn[0] = False
+                            old_bin.unlink(missing_ok=True)
+                            raise FileNotFoundError(old_abs)
+                        return _spawn_cross_platform(argv, *args, **kwargs)
+
+                    with (
+                        mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
+                        mock.patch("agent_voice_input._os_compat.is_owned_by_current_user", return_value=True),
+                        mock.patch("agent_voice_input._os_compat.harden_private_acl"),
+                        mock.patch.dict(sys.modules, {"winreg": fake_reg_m}),
+                        mock.patch.dict(os.environ, base_env, clear=True),
+                        mock.patch.object(
+                            refiner_codex_cli,
+                            "resolve_codex_cli_status",
+                            return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
+                        ),
+                        mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                        mock.patch(
+                            "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
+                            side_effect=_spawn_with_missing_race,
+                        ),
+                    ):
+                        d = daemon_mod.VoiceInputDaemon(
+                            cfg,
+                            env=base_env,
+                            runtime_dir=rt_dir / f"startup-missing-{transient_mode}",
+                            platform=_StubPlatform(),
+                        )
+                        try:
+                            assert isinstance(d.refiner, CodexCliRefiner)
+                            # Baseline refine succeeds on version A
+                            r_ok = d.refiner.refine("版本A正常精修", session_key=f"pre-miss-{transient_mode}")
+                            self.assertEqual(r_ok.used_fallback, "")
+                            self.assertEqual(
+                                d.handle_control({"cmd": "status"})["pipeline"]["refiner"]["codex_cli_bin"],
+                                old_abs,
+                            )
+
+                            # Worker on A exits; next refine discovers A, then A vanishes during spawn while B is not yet ready
+                            assert d.refiner._worker is not None
+                            d.refiner._worker.stop(fast=True)
+                            fail_old_spawn[0] = True
+                            r_miss = d.refiner.refine("版本A启动消失", session_key=f"miss-{transient_mode}")
+                            self.assertEqual(r_miss.used_fallback, "asr_draft")
+                            self.assertIn("not found", r_miss.warning)
+                            rt_miss = d.refiner.runtime_status()
+                            self.assertIsNotNone(rt_miss)
+                            assert rt_miss is not None
+                            self.assertFalse(rt_miss.ready)
+                            self.assertEqual(rt_miss.state, "missing_cli")
+                            self.assertEqual(rt_miss.status_category, "missing_cli")
+                            self.assertEqual(rt_miss.codex_bin, "")
+                            self.assertNotIn(old_abs, rt_miss.reason)
+                            st_miss = d.handle_control({"cmd": "status"})
+                            ref_miss = st_miss["pipeline"]["refiner"]
+                            self.assertFalse(ref_miss["ready"])
+                            self.assertEqual(ref_miss["codex_cli_state"], "missing_cli")
+                            self.assertEqual(ref_miss["status_category"], "missing_cli")
+                            self.assertNotIn("codex_cli_bin", ref_miss)
+                            self.assertNotIn(old_abs, ref_miss.get("reason", ""))
+                            self.assertNotIn(old_abs, st_miss["pipeline"].get("summary", ""))
+
+                            # Upgrade to B completes handshake, then first turn hits 503 / tool sentinel
+                            reg_packages.clear()
+                            reg_packages["OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0"] = (str(pkg_new), 1)
+                            cfg_path.write_text(
+                                json.dumps({"turn_mode": transient_mode, "plan_type": "plus"}),
+                                encoding="utf-8",
+                            )
+                            seen_snaps: list[refiner_codex_cli.CodexRuntimeStatus] = []
+                            orig_l = d.refiner._runtime_status_listener
+
+                            def _spy_m(snap: refiner_codex_cli.CodexRuntimeStatus) -> None:
+                                seen_snaps.append(snap)
+                                if orig_l is not None:
+                                    orig_l(snap)
+
+                            d.refiner.set_runtime_status_listener(_spy_m)
+                            try:
+                                r_tr = d.refiner.refine(
+                                    "升级B首轮瞬态失败",
+                                    session_key=f"post-miss-{transient_mode}",
+                                )
+                            finally:
+                                d.refiner.set_runtime_status_listener(orig_l)
+
+                            self.assertEqual(r_tr.used_fallback, "asr_draft")
+                            rt_post = d.refiner.runtime_status()
+                            self.assertIsNotNone(rt_post)
+                            assert rt_post is not None
+                            self.assertFalse(rt_post.ready)
+                            self.assertEqual(rt_post.state, "missing_cli")
+                            self.assertEqual(rt_post.status_category, "missing_cli")
+                            self.assertEqual(rt_post.codex_bin, new_abs)
+                            self.assertNotIn(old_abs, rt_post.reason)
+                            self.assertEqual(rt_post.reason, "codex CLI not found during worker startup")
+
+                            st_post = d.handle_control({"cmd": "status"})
+                            ref_post = st_post["pipeline"]["refiner"]
+                            self.assertFalse(ref_post["ready"])
+                            self.assertEqual(ref_post["codex_cli_state"], "missing_cli")
+                            self.assertEqual(ref_post["status_category"], "missing_cli")
+                            self.assertEqual(ref_post["codex_cli_bin"], new_abs)
+                            self.assertNotIn(old_abs, ref_post.get("reason", ""))
+                            self.assertNotIn(old_abs, st_post["pipeline"].get("summary", ""))
+
+                            self.assertTrue(any(s.codex_bin == new_abs for s in seen_snaps))
+                            for s in seen_snaps:
+                                self.assertFalse(s.ready)
+                                self.assertEqual(s.status_category, "missing_cli")
+                                self.assertNotIn(old_abs, s.reason)
+                        finally:
+                            d.close()
+
+    def test_install_ps1_uv_update_shell_full_path_and_ascii_contract(self) -> None:
+        raw = (REPO_ROOT / "install.ps1").read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must not have a UTF-8 BOM")
+        self.assertTrue(all(b < 128 for b in raw), "install.ps1 must stay pure 7-bit ASCII")
+        text = raw.decode("ascii")
+        self.assertNotIn('Persist user PATH (no UAC): uv tool update-shell', text)
+        self.assertNotIn('(e.g. run: uv tool update-shell)', text)
+        self.assertNotIn("""'& "' + $uvBin + '"'""", text)
+        self.assertNotIn("""'& "' + $aviBin + '"'""", text)
+        self.assertNotIn("""Session PATH: `$env:PATH = '" + $binDir + ";'""", text)
+        self.assertIn("function Quote-PsLiteral([string]$Value)", text)
+        self.assertIn('"& " + (Quote-PsLiteral $aviBin)', text)
+        self.assertIn('"& " + (Quote-PsLiteral $uvBin)', text)
+        self.assertIn('$uvInSessionPath = $null -ne (Get-Command uv -ErrorAction SilentlyContinue)', text)
+        self.assertIn(r'''& "$env:USERPROFILE\.local\bin\uv.exe"''', text)
+        self.assertIn('$uvUpdateShellCmd = $uvRunCmd + " tool update-shell"', text)
+        self.assertIn(
+            'Write-Host ("  Session PATH: `$env:PATH = " + (Quote-PsLiteral ($binDir + ";")) + " + `$env:PATH")',
+            text,
+        )
+        self.assertIn('Write-Host ("  Persist user PATH (no UAC): " + $uvUpdateShellCmd)', text)
+        self.assertIn('Add " + $binDir + " to your user PATH and open a new terminal', text)
+
+        # Verify Quote-PsLiteral behavior on paths with spaces, $, backticks, and single quotes
+        text_lf = text.replace("\r\n", "\n")
+        q_start = text_lf.index("function Quote-PsLiteral([string]$Value)")
+        q_end = text_lf.index("\n}\n", q_start) + 3
+        quote_fn_src = text_lf[q_start:q_end]
+        tricky_paths = (
+            r"C:\Program Files\Dev Tools\uv.exe",
+            r"C:\Tools\$Dev\uv.exe",
+            r"C:\Users\O'Brien\`Tools\$Bin\agent-voice-input.exe",
+            r"C:\Users\O'Brien\$Dev\`bin",
+        )
+        # Pure-Python contract check matching PowerShell single-quoted literal escaping
+        for sample in tricky_paths:
+            expected_lit = "'" + sample.replace("'", "''") + "'"
+            self.assertTrue(expected_lit.startswith("'") and expected_lit.endswith("'"))
+            self.assertEqual(expected_lit[1:-1].replace("''", "'"), sample)
+
+        # Execute real PowerShell AST + evaluation verification whenever PowerShell is installed
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if ps_exe:
+            ps_check = quote_fn_src + r"""
+$samples = @(
+    'C:\Program Files\Dev Tools\uv.exe',
+    'C:\Tools\$Dev\uv.exe',
+    'C:\Users\O''Brien\`Tools\$Bin\agent-voice-input.exe',
+    'C:\Users\O''Brien\$Dev\`bin'
+)
+$Dev = 'EXPANDED_BUG'
+$Bin = 'EXPANDED_BUG'
+foreach ($s in $samples) {
+    $q = Quote-PsLiteral $s
+    $cmds = @(
+        ('& ' + $q + ' tool update-shell'),
+        ('& ' + $q + ' init'),
+        ('$env:PATH = ' + (Quote-PsLiteral ($s + ';')) + ' + $env:PATH')
+    )
+    foreach ($c in $cmds) {
+        $tokens = $null
+        $errors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($c, [ref]$tokens, [ref]$errors)
+        if ($errors.Count -gt 0) {
+            throw ("PowerShell parse error for: " + $c + " -> " + $errors[0].Message)
+        }
+    }
+    $evalPath = Invoke-Expression $q
+    if ($evalPath -cne $s) {
+        throw ("Literal mismatch: expected=[" + $s + "] got=[" + $evalPath + "]")
+    }
+    $evalPrefix = Invoke-Expression (Quote-PsLiteral ($s + ';'))
+    if ($evalPrefix -cne ($s + ';')) {
+        throw ("Session PATH prefix mismatch: expected=[" + $s + ";] got=[" + $evalPrefix + "]")
+    }
+}
+Write-Output "PS_LITERAL_OK"
+"""
+            proc = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_check],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+            self.assertIn("PS_LITERAL_OK", proc.stdout)
 
 
 if __name__ == "__main__":

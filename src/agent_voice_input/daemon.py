@@ -829,6 +829,7 @@ class VoiceInputDaemon:
             cur_reason = str(ref_info.get("reason") or "")
             cur_plan_type = _codex_normalize_plan_type(ref_info.get("plan_type"))
             cur_fast = ref_info.get("fast")
+            cur_bin = str(ref_info.get("codex_cli_bin") or "").strip()
 
             new_ready = bool(rt.ready)
             new_state = (
@@ -840,9 +841,18 @@ class VoiceInputDaemon:
             new_model = (rt.model or "").strip() or cur_model
             new_plan_type = _codex_normalize_plan_type(rt.plan_type)
             new_fast = self.cfg.refiner.fast is True
+            rt_bin = self._redact_str(rt.codex_bin).strip() if rt.codex_bin else ""
+            if rt_bin:
+                new_bin = rt_bin
+            elif new_state == "missing_cli" or new_cat in ("missing_cli", "config_error"):
+                new_bin = ""
+            else:
+                new_bin = cur_bin
             if new_ready:
                 if not cur_ready or cur_state != "chatgpt" or cur_cat:
                     new_reason = "codex-cli ready (verified via app-server handshake)"
+                elif cur_bin and new_bin and new_bin != cur_bin and cur_bin in cur_reason:
+                    new_reason = cur_reason.replace(cur_bin, new_bin)
                 else:
                     new_reason = cur_reason
             else:
@@ -857,6 +867,7 @@ class VoiceInputDaemon:
                 and cur_reason == new_reason
                 and cur_plan_type == new_plan_type
                 and cur_fast is new_fast
+                and cur_bin == new_bin
             ):
                 return
 
@@ -871,6 +882,10 @@ class VoiceInputDaemon:
                 updated_ref["plan_type"] = new_plan_type
             else:
                 updated_ref.pop("plan_type", None)
+            if new_bin:
+                updated_ref["codex_cli_bin"] = new_bin
+            else:
+                updated_ref.pop("codex_cli_bin", None)
             updated_ref["fast"] = new_fast
             asr_info = self.active_pipeline.get("asr")
             new_pipeline = {**self.active_pipeline, "refiner": updated_ref}

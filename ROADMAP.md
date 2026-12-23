@@ -400,3 +400,4 @@
   - **Cursor / DeepSeek Harness（前期调研已记录待办条件）**：Cursor 待实装环境获取真实 transcript 样本后再推进评估；DeepSeek Harness 待官方提供稳定 TUI/会话标识与 `zstd` 零依赖读取方案后再推进。
 - **配置热加载（F2 · 已裁剪 / 列为 Non-goal）**：`personal.txt` 与 OAuth 凭据已支持轻量热加载、`restart` 已有录音与在途避让；全量配置热加载会破坏跨线程 `Config` 不可变假设且带来多模块状态重置与并发切换复杂度，明确裁剪不予实施。
 - **ChatGPT OAuth 无浏览器 / Device Code Flow 跨机登录认证调研（远期 · 低优先级）**：面向 SSH、无头 Linux 与 CI 远端验收等本机无图形浏览器场景，调研在官方 OpenAI OAuth 协议支持范围内提供 Device Code Flow 或跨设备授权流（打印登录链接与设备码，在其他设备完成授权后回填凭据，继续严守独立 `0600` `<app_home>/auth/chatgpt.json` 存储与绝不读取 `~/.codex/auth.json` 红线）。
+- **跟踪 ChatGPT 订阅 OAuth（`/v1/responses` 或 OpenAI API）及 `codex-cli`（`app-server`）是否开放订阅内可用语音转写（ASR）模型（长期追踪）**：持续关注官方 ChatGPT 订阅 OAuth 直连端点与本地 `codex app-server` 未来是否开放纳入订阅配额的音频输入/语音转写（ASR）模型；若后续正式开放，可让 ChatGPT 订阅用户无需额外配置 OpenRouter 或其他独立 Stage 1 ASR API Key，进一步降低零门槛开箱成本。

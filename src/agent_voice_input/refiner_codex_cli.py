@@ -329,6 +329,7 @@ class CodexRuntimeStatus:
     model: str
     reason: str
     plan_type: str = ""
+    codex_bin: str = ""
 
 
 class _CodexCliRpcError(RuntimeError):
@@ -934,9 +935,14 @@ def _codex_runtime_status_from_rpc_error(
         return None
     src = exc.source
     if src == "missing_cli":
-        state = "missing_cli"
-        category = "missing_cli"
-    elif src == "auth":
+        return CodexRuntimeStatus(
+            ready=False,
+            state="missing_cli",
+            status_category="missing_cli",
+            model="",
+            reason="codex CLI not found during worker startup",
+        )
+    if src == "auth":
         state = exc.cli_state if exc.cli_state in ("not_logged_in", "other_auth", "error") else "error"
         category = "auth_error"
     elif src == "config":
@@ -1476,6 +1482,7 @@ class CodexCliRefiner(BaseRefiner):
         model: str = "",
         reason: str = "",
         plan_type: str | None = None,
+        codex_bin: str | None = None,
         expected_missing_seq: int | None = None,
     ) -> bool:
         norm_state = (state or "").strip().lower()
@@ -1488,16 +1495,28 @@ class CodexCliRefiner(BaseRefiner):
             if ready
             else redact_secrets((reason or "").strip(), self.env, cfg=self.cfg)[:240]
         )
+        explicit_bin = (
+            redact_secrets(codex_bin.strip(), self.env, cfg=self.cfg)
+            if codex_bin is not None
+            else None
+        )
         with self._state_lock:
             if expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq:
                 return False
             prev_plan = self._runtime_status.plan_type if self._runtime_status is not None else ""
+            prev_bin = self._runtime_status.codex_bin if self._runtime_status is not None else ""
             if plan_type is not None:
                 norm_plan = _codex_normalize_plan_type(plan_type)
             elif ready or norm_cat == "usage_limit":
                 norm_plan = prev_plan
             else:
                 norm_plan = ""
+            if explicit_bin is not None:
+                norm_bin = explicit_bin
+            elif ready or norm_cat == "usage_limit":
+                norm_bin = prev_bin
+            else:
+                norm_bin = ""
             snap = CodexRuntimeStatus(
                 ready=bool(ready),
                 state=norm_state,
@@ -1505,6 +1524,7 @@ class CodexCliRefiner(BaseRefiner):
                 model=norm_model,
                 reason=norm_reason,
                 plan_type=norm_plan,
+                codex_bin=norm_bin,
             )
             self._runtime_status = snap
             if norm_cat == "missing_cli":
@@ -1518,17 +1538,34 @@ class CodexCliRefiner(BaseRefiner):
                 )
             return True
 
+    @staticmethod
+    def _notify_runtime_status_listener(
+        listener: Callable[[CodexRuntimeStatus], None] | None,
+        snap: CodexRuntimeStatus | None,
+    ) -> None:
+        if listener is not None and snap is not None:
+            try:
+                listener(snap)
+            except Exception:
+                pass
+
     def _record_handshake_status(
         self,
         *,
         model: str,
         plan_type: str,
+        codex_bin: str | None = None,
         expected_missing_seq: int | None = None,
         notify_listener: bool = False,
     ) -> bool:
         """Record a verified 4-step handshake ``plan_type`` without falsely clearing an active ``usage_limit``."""
         norm_plan = _codex_normalize_plan_type(plan_type)
         norm_model = (model or "").strip()
+        norm_bin = (
+            redact_secrets(codex_bin.strip(), self.env, cfg=self.cfg)
+            if codex_bin is not None
+            else ""
+        )
         listener: Callable[[CodexRuntimeStatus], None] | None = None
         with self._state_lock:
             if expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq:
@@ -1539,8 +1576,10 @@ class CodexCliRefiner(BaseRefiner):
                     cur,
                     model=norm_model or cur.model,
                     plan_type=norm_plan,
+                    codex_bin=norm_bin or cur.codex_bin,
                 )
             else:
+                prev_bin = cur.codex_bin if cur is not None else ""
                 snap = CodexRuntimeStatus(
                     ready=True,
                     state="chatgpt",
@@ -1548,46 +1587,100 @@ class CodexCliRefiner(BaseRefiner):
                     model=norm_model,
                     reason="",
                     plan_type=norm_plan,
+                    codex_bin=norm_bin or prev_bin,
                 )
                 self._prewarm_retry_after = 0.0
             self._runtime_status = snap
             if notify_listener:
                 listener = self._runtime_status_listener
-        if listener is not None:
-            try:
-                listener(snap)
-            except Exception:
-                pass
+        self._notify_runtime_status_listener(listener, snap)
+        return True
+
+    def _sync_verified_codex_bin(
+        self,
+        codex_bin: str,
+        *,
+        expected_missing_seq: int | None = None,
+        notify_listener: bool = False,
+    ) -> bool:
+        """Sync verified redacted ``codex_bin`` onto any existing runtime snapshot without altering availability state."""
+        norm_bin = redact_secrets((codex_bin or "").strip(), self.env, cfg=self.cfg)
+        if not norm_bin:
+            return False
+        listener: Callable[[CodexRuntimeStatus], None] | None = None
+        snap: CodexRuntimeStatus | None = None
+        with self._state_lock:
+            if self._closed or (
+                expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq
+            ):
+                return False
+            cur = self._runtime_status
+            if cur is None or cur.codex_bin == norm_bin:
+                return False
+            snap = replace(cur, codex_bin=norm_bin)
+            self._runtime_status = snap
+            if notify_listener:
+                listener = self._runtime_status_listener
+        self._notify_runtime_status_listener(listener, snap)
         return True
 
     def _update_runtime_plan_type(
         self,
         plan_type: str,
         *,
+        codex_bin: str | None = None,
+        model: str = "",
+        create_if_missing: bool = False,
         expected_missing_seq: int | None = None,
         notify_listener: bool = False,
     ) -> bool:
-        """Refresh ``plan_type`` on an existing ready/usage-limit snapshot without altering ``ready`` or error state."""
+        """Refresh verified ``codex_bin`` (and ``plan_type`` when ready/usage_limit) without altering error state.
+
+        When ``create_if_missing=True`` after a completed 4-step handshake and model selection with no
+        prior runtime snapshot, initializes a ``ready=True, state="chatgpt"`` snapshot.
+        """
         norm_plan = _codex_normalize_plan_type(plan_type)
+        norm_bin = (
+            redact_secrets(codex_bin.strip(), self.env, cfg=self.cfg)
+            if codex_bin is not None
+            else ""
+        )
+        norm_model = (model or "").strip()
         listener: Callable[[CodexRuntimeStatus], None] | None = None
         snap: CodexRuntimeStatus | None = None
         with self._state_lock:
-            if expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq:
+            if self._closed or (
+                expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq
+            ):
                 return False
             cur = self._runtime_status
-            if cur is None or (not cur.ready and cur.status_category != "usage_limit"):
-                return False
-            if cur.plan_type == norm_plan:
-                return False
-            snap = replace(cur, plan_type=norm_plan)
+            if cur is None:
+                if not create_if_missing or not norm_bin:
+                    return False
+                snap = CodexRuntimeStatus(
+                    ready=True,
+                    state="chatgpt",
+                    status_category="",
+                    model=norm_model,
+                    reason="",
+                    plan_type=norm_plan,
+                    codex_bin=norm_bin,
+                )
+                self._prewarm_retry_after = 0.0
+            elif cur.ready or cur.status_category == "usage_limit":
+                next_bin = norm_bin or cur.codex_bin
+                if cur.plan_type == norm_plan and cur.codex_bin == next_bin:
+                    return False
+                snap = replace(cur, plan_type=norm_plan, codex_bin=next_bin)
+            else:
+                next_bin = norm_bin or cur.codex_bin
+                if cur.codex_bin == next_bin:
+                    return False
+                snap = replace(cur, codex_bin=next_bin)
             self._runtime_status = snap
             if notify_listener:
                 listener = self._runtime_status_listener
-        if listener is not None and snap is not None:
-            try:
-                listener(snap)
-            except Exception:
-                pass
+        self._notify_runtime_status_listener(listener, snap)
         return True
 
     def _bump_prewarm_cooldown(self) -> None:
@@ -1793,6 +1886,7 @@ class CodexCliRefiner(BaseRefiner):
         thought_stats_out: list[int] | None = None,
         on_prompt_dispatch: Callable[[], None] | None = None,
         graceful_cancel_out: list[bool] | None = None,
+        resolved_bin_out: list[str] | None = None,
         fast: bool = False,
         expected_missing_seq: int | None = None,
     ) -> tuple[str, str, int, str, str, _TokenUsageTuple, int | None, int, str]:
@@ -2098,6 +2192,14 @@ class CodexCliRefiner(BaseRefiner):
                 "initialize",
             )
             initialize_done = True
+            if resolved_bin_out is not None and resolved_bin_out:
+                resolved_bin_out[0] = worker.codex_bin
+            if use_reusable and not _is_aborted():
+                self._sync_verified_codex_bin(
+                    worker.codex_bin,
+                    expected_missing_seq=expected_missing_seq,
+                    notify_listener=True,
+                )
             _send_rpc(
                 {"jsonrpc": "2.0", "method": "initialized", "params": {}},
                 step_deadline=min(eff_deadline, time.monotonic() + _CODEX_HANDSHAKE_STEP_TIMEOUT_SEC),
@@ -2146,12 +2248,6 @@ class CodexCliRefiner(BaseRefiner):
                 cursor = nxt
             worker.models = _codex_parse_model_catalog(all_items)
             worker.handshake_done = True
-            if use_reusable and not self._closed:
-                self._update_runtime_plan_type(
-                    worker.plan_type,
-                    expected_missing_seq=expected_missing_seq,
-                    notify_listener=True,
-                )
 
         def _bind_abort_hook(target_worker: _CodexCliWorker) -> None:
             nonlocal abort_hook_id
@@ -2194,6 +2290,28 @@ class CodexCliRefiner(BaseRefiner):
                 assert worker is not None
                 _bind_abort_hook(worker)
             else:
+                active_codex_bin = codex_bin
+                has_explicit_codex_bin = bool(
+                    (_os_compat.env_lookup_ci(self.env, "CODEX_BIN") or "").strip()
+                )
+                bin_refreshed = False
+
+                def _try_refresh_codex_bin() -> bool:
+                    nonlocal active_codex_bin, bin_refreshed
+                    if bin_refreshed or has_explicit_codex_bin:
+                        return False
+                    bin_refreshed = True
+                    new_bin, new_err = inspect_codex_bin(self.env)
+                    if new_err:
+                        raise _CodexCliRpcError(
+                            f"codex-cli unsafe CLI entry: {new_err}", source="config"
+                        )
+                    if new_bin and new_bin != active_codex_bin:
+                        logger.info("codex-cli executable path refreshed after package update")
+                        active_codex_bin = new_bin
+                        return True
+                    return False
+
                 max_spawn_attempts = len(_CODEX_DISABLED_FEATURES) + 1
                 for _attempt_idx in range(max_spawn_attempts):
                     if _is_aborted():
@@ -2206,10 +2324,26 @@ class CodexCliRefiner(BaseRefiner):
                             source="hard_timeout",
                         )
                     initialize_done = False
-                    worker = self._spawn_worker(
-                        codex_bin=codex_bin,
-                        empty_dir=empty_dir,
-                    )
+                    if (
+                        not bin_refreshed
+                        and not has_explicit_codex_bin
+                        and os.path.isabs(active_codex_bin)
+                        and not os.path.isfile(active_codex_bin)
+                    ):
+                        _try_refresh_codex_bin()
+                    try:
+                        worker = self._spawn_worker(
+                            codex_bin=active_codex_bin,
+                            empty_dir=empty_dir,
+                        )
+                    except _CodexCliRpcError as exc:
+                        if exc.source == "missing_cli" and _try_refresh_codex_bin():
+                            worker = self._spawn_worker(
+                                codex_bin=active_codex_bin,
+                                empty_dir=empty_dir,
+                            )
+                        else:
+                            raise
                     if use_reusable:
                         with self._state_lock:
                             if self._closed:
@@ -2275,7 +2409,7 @@ class CodexCliRefiner(BaseRefiner):
                                 source="config",
                             ) from None
                         newly_pruned = self._record_pruned_disabled_features(
-                            codex_bin, optional_rejected
+                            active_codex_bin, optional_rejected
                         )
                         if newly_pruned:
                             logger.warning(
@@ -2288,6 +2422,8 @@ class CodexCliRefiner(BaseRefiner):
                     init_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
                     break
             assert worker is not None
+            if resolved_bin_out is not None and resolved_bin_out:
+                resolved_bin_out[0] = worker.codex_bin
 
             resolved_model, resolved_effort = _codex_select_model_and_effort(
                 worker.models,
@@ -2296,6 +2432,16 @@ class CodexCliRefiner(BaseRefiner):
                 requested_effort=requested_effort,
                 effort_explicit=effort_explicit,
             )
+
+            if use_reusable and not _is_aborted() and turn_text_builder is not None:
+                self._update_runtime_plan_type(
+                    worker.plan_type,
+                    codex_bin=worker.codex_bin,
+                    model=resolved_model,
+                    create_if_missing=True,
+                    expected_missing_seq=expected_missing_seq,
+                    notify_listener=True,
+                )
 
             if turn_text_builder is None:
                 worker.config_fresh_for_next_thread = False
@@ -2664,7 +2810,7 @@ class CodexCliRefiner(BaseRefiner):
         worker_lock_acquired = False
         worker_busy_marked = False
         keep_worker = False
-        prewarm_ready_info: tuple[str, str] | None = None
+        prewarm_ready_info: tuple[str, str, str] | None = None
         with self._state_lock:
             missing_seq_at_start = self._missing_cli_seq
         try:
@@ -2696,6 +2842,7 @@ class CodexCliRefiner(BaseRefiner):
             model_explicit = self.cfg.refiner.has_explicit_model("codex-cli")
             requested_effort = self.cfg.refiner.effective_effort("codex-cli")
             effort_explicit = self.cfg.refiner.has_explicit_effort("codex-cli")
+            resolved_bin_box = [codex_bin]
             _, _, _, resolved_model, _, _, _, _, plan_type = self._run_app_server_session(
                 codex_bin=codex_bin,
                 empty_dir=empty_dir,
@@ -2706,11 +2853,12 @@ class CodexCliRefiner(BaseRefiner):
                 requested_effort=requested_effort,
                 effort_explicit=effort_explicit,
                 reuse_worker=True,
+                resolved_bin_out=resolved_bin_box,
                 expected_missing_seq=missing_seq_at_start,
             )
             keep_worker = not self._closed and self._idle_ttl_sec > 0
             if not self._closed:
-                prewarm_ready_info = (resolved_model or requested_model, plan_type)
+                prewarm_ready_info = (resolved_model or requested_model, plan_type, resolved_bin_box[0])
         except _CodexCliRpcError as exc:
             if not self._closed:
                 rt_fail = _codex_runtime_status_from_rpc_error(exc, env=self.env, cfg=self.cfg)
@@ -2748,6 +2896,7 @@ class CodexCliRefiner(BaseRefiner):
                     self._record_handshake_status(
                         model=prewarm_ready_info[0],
                         plan_type=prewarm_ready_info[1],
+                        codex_bin=prewarm_ready_info[2],
                         expected_missing_seq=missing_seq_at_start,
                         notify_listener=True,
                     )
@@ -2781,6 +2930,7 @@ class CodexCliRefiner(BaseRefiner):
             requested_effort = self.cfg.refiner.effective_effort("codex-cli")
             effort_explicit = self.cfg.refiner.has_explicit_effort("codex-cli")
             empty_dir = self._ensure_empty_workdir()
+            resolved_bin_box = [codex_bin]
             if not allow_inference:
                 _, _, _, resolved_model, resolved_effort, _, _, _, plan_type = (
                     self._run_app_server_session(
@@ -2794,6 +2944,7 @@ class CodexCliRefiner(BaseRefiner):
                         effort_explicit=effort_explicit,
                         reuse_worker=False,
                         cancel_token=cancel_token,
+                        resolved_bin_out=resolved_bin_box,
                         fast=False,
                     )
                 )
@@ -2802,6 +2953,7 @@ class CodexCliRefiner(BaseRefiner):
                 self._record_handshake_status(
                     model=resolved_model or requested_model,
                     plan_type=plan_type,
+                    codex_bin=resolved_bin_box[0],
                     expected_missing_seq=missing_seq_at_start,
                     notify_listener=False,
                 )
@@ -2832,6 +2984,7 @@ class CodexCliRefiner(BaseRefiner):
                 reuse_worker=False,
                 keep_thread=False,
                 cancel_token=cancel_token,
+                resolved_bin_out=resolved_bin_box,
                 fast=False,
             )
             with self._state_lock:
@@ -2843,6 +2996,7 @@ class CodexCliRefiner(BaseRefiner):
                 model=resolved_model or requested_model,
                 reason="",
                 plan_type=plan_type,
+                codex_bin=resolved_bin_box[0],
                 expected_missing_seq=missing_seq_at_start,
             )
             ms = _ms(t0, self.clock_fn)
@@ -3024,6 +3178,7 @@ class CodexCliRefiner(BaseRefiner):
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
         resolved_model_box = [requested_model]
         resolved_plan_box = [""]
+        resolved_bin_box = [""]
         secrets: tuple[str, ...] = tuple(self.creds.all_secret_values())
         pacer_key = make_rate_pacer_key("codex-cli", f"local://{codex_bin}", "")
 
@@ -3090,6 +3245,7 @@ class CodexCliRefiner(BaseRefiner):
             ) -> tuple[str, _TokenUsageTuple, int]:
                 pending_commit.clear()
                 pending_fail_status.clear()
+                resolved_bin_box[0] = ""
                 effective_used_prior_box[0] = False
                 thought_stats_box[0] = 0
                 thought_stats_box[1] = 0
@@ -3193,6 +3349,7 @@ class CodexCliRefiner(BaseRefiner):
                         thought_stats_out=thought_stats_box,
                         on_prompt_dispatch=_clear_thread_state,
                         graceful_cancel_out=graceful_cancel_box,
+                        resolved_bin_out=resolved_bin_box,
                         fast=effective_fast,
                         expected_missing_seq=missing_seq_at_start,
                     )
@@ -3279,6 +3436,7 @@ class CodexCliRefiner(BaseRefiner):
                     model=res.model or resolved_model_box[0] or requested_model,
                     reason="",
                     plan_type=resolved_plan_box[0],
+                    codex_bin=resolved_bin_box[0] or codex_bin,
                     expected_missing_seq=missing_seq_at_start,
                 )
                 if thread_key is not None and pending_commit:
@@ -3299,12 +3457,18 @@ class CodexCliRefiner(BaseRefiner):
             else:
                 if not is_cancelled_now and pending_fail_status:
                     rt_fail = pending_fail_status[-1]
+                    fail_bin = (
+                        resolved_bin_box[0]
+                        if (resolved_bin_box[0] and rt_fail.status_category != "missing_cli")
+                        else None
+                    )
                     self._record_runtime_status(
                         ready=rt_fail.ready,
                         state=rt_fail.state,
                         status_category=rt_fail.status_category,
                         model=rt_fail.model,
                         reason=rt_fail.reason,
+                        codex_bin=fail_bin,
                         expected_missing_seq=(
                             None
                             if rt_fail.status_category == "missing_cli"

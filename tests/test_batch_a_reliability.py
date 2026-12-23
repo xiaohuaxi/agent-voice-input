@@ -1035,14 +1035,21 @@ class TestA4BadEncodingHotwordsDegradation(unittest.TestCase):
             hw_personal.write_bytes(utf16_bytes)
             cfg_path = base / "config.toml"
             cfg_path.write_text('[asr]\nprovider = "auto"\n', encoding="utf-8")
-            cli_env = {"HOME": str(base / "home"), "AGENT_VOICE_INPUT_HOME": str(app_home), "PATH": ""}
+            cli_env = {"HOME": str(base / "home"), "AGENT_VOICE_INPUT_HOME": str(app_home)}
             for sub_argv in (
                 ["--config", str(cfg_path), "hotwords", "list"],
                 ["--config", str(cfg_path), "hotwords", "add", "Foo"],
                 ["--config", str(cfg_path), "hotwords", "remove", "Foo"],
             ):
                 err_cli = io.StringIO()
-                with mock.patch.dict(os.environ, cli_env, clear=True), redirect_stderr(err_cli):
+                with (
+                    mock.patch.dict(os.environ, cli_env, clear=True),
+                    mock.patch(
+                        "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                        side_effect=AssertionError("offline hotwords CLI test must not touch Windows Store registry"),
+                    ),
+                    redirect_stderr(err_cli),
+                ):
                     rc = cli_mod.main(sub_argv)
                 self.assertEqual(rc, 2, msg=sub_argv)
                 self.assertIn("UTF-8", err_cli.getvalue())
@@ -1117,14 +1124,21 @@ class TestA4BadEncodingHotwordsDegradation(unittest.TestCase):
             hw_personal.write_bytes(raw_utf16le)
             cfg_path = base / "cfg.toml"
             cfg_path.write_text('[asr]\nprovider = "auto"\n', encoding="utf-8")
-            cli_env = {"HOME": str(base / "home"), "AGENT_VOICE_INPUT_HOME": str(app_home), "PATH": ""}
+            cli_env = {"HOME": str(base / "home"), "AGENT_VOICE_INPUT_HOME": str(app_home)}
             for argv in (
                 ["--config", str(cfg_path), "hotwords", "list"],
                 ["--config", str(cfg_path), "hotwords", "add", "SafeTerm"],
                 ["--config", str(cfg_path), "hotwords", "remove", "Codex"],
             ):
                 err_cli = io.StringIO()
-                with mock.patch.dict(os.environ, cli_env, clear=True), redirect_stderr(err_cli):
+                with (
+                    mock.patch.dict(os.environ, cli_env, clear=True),
+                    mock.patch(
+                        "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                        side_effect=AssertionError("offline hotwords CLI test must not touch Windows Store registry"),
+                    ),
+                    redirect_stderr(err_cli),
+                ):
                     rc = cli_mod.main(argv)
                 self.assertEqual(rc, 2, msg=argv)
                 self.assertIn("UTF-8", err_cli.getvalue())

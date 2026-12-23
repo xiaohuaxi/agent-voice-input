@@ -185,13 +185,17 @@ class TestStarterHotwordsInitAndGeneralModeV0181(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             home.mkdir()
-            env = {"HOME": str(home), "PATH": ""}
+            env = {"HOME": str(home)}
             out1 = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch(
+                    "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                    side_effect=AssertionError("offline init test must not touch Windows Store registry"),
+                ),
                 mock.patch("sys.stdout", out1),
             ):
                 self.assertEqual(cli_mod.main(["init"]), 0)
@@ -214,6 +218,10 @@ class TestStarterHotwordsInitAndGeneralModeV0181(unittest.TestCase):
                     mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                    mock.patch(
+                        "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                        side_effect=AssertionError("offline init test must not touch Windows Store registry"),
+                    ),
                     mock.patch("sys.stdout", out_keep),
                 ):
                     self.assertEqual(cli_mod.main(argv), 0)

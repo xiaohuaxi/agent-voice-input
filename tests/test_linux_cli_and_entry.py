@@ -1011,7 +1011,6 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 "DISPLAY": ":0",
                 "XDG_SESSION_TYPE": "x11",
-                "PATH": "/usr/bin:/bin",
                 "GROQ_API_KEY": "gsk_test",
             }
             cfg = Config()

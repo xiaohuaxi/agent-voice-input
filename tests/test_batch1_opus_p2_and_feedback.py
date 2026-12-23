@@ -807,7 +807,6 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                     _seed_oauth(home)
                 env = {
                     "HOME": str(home),
-                    "PATH": "",
                     "WSL_DISTRO_NAME": "Ubuntu",
                 }
                 if extra_env:

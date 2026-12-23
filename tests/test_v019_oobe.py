@@ -387,7 +387,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             env_file.write_text('DASHSCOPE_API_KEY="sk-..."\n', encoding="utf-8")
 
             # 1. init detects placeholder and does NOT report ready out of the box
-            env_init = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            env_init = {"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
             out_init = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env_init, clear=True),
@@ -453,7 +453,6 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             home.mkdir()
             env_doubao = {
                 "HOME": str(home),
-                "PATH": "",
                 "DOUBAO_SPEECH_API_KEY": "db-real-token-123456",
             }
             # Missing ffmpeg -> must NOT say ready out of the box
@@ -1009,7 +1008,6 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
             fake_shim.write_text("#!/bin/sh\n", encoding="utf-8")
             env = {
                 "HOME": str(home),
-                "PATH": "",
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 "DASHSCOPE_API_KEY": "sk-mac-test-1234",
             }

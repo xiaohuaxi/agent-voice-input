@@ -1772,9 +1772,10 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 rt.mkdir(parents=True, exist_ok=True)
                 env: dict[str, str] = {
                     "HOME": str(home),
-                    "PATH": str(bin_dir) if with_agy else "",
                     "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 }
+                if with_agy:
+                    env["PATH"] = str(bin_dir)
                 if extra_env:
                     env.update(extra_env)
                 out = io.StringIO()
@@ -1782,6 +1783,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                     mock.patch.dict(os.environ, env, clear=True),
                     mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                    mock.patch("agent_voice_input._os_compat._discover_windows_store_codex_candidates", return_value=[]),
                     mock.patch.object(cli_common_mod, "_format_integrate_tip_lines", return_value=[]),
                     mock.patch("sys.stdout", out),
                 ):

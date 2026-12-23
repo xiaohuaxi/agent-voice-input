@@ -101,6 +101,13 @@ function Format-RedactedSourceSpec([string]$Spec) {
     return Protect-RedactedText $clean
 }
 
+function Quote-PsLiteral([string]$Value) {
+    if ($null -eq $Value) {
+        return "''"
+    }
+    return "'" + ($Value -replace "'", "''") + "'"
+}
+
 function Invoke-NativeCapture {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -509,10 +516,26 @@ try {
     }
 
     # 7. Compose next steps
-    $runCmd = if ($result.in_path) { $PkgName } else { ('& "' + $aviBin + '"') }
+    $runCmd = if ($result.in_path) { $PkgName } else { "& " + (Quote-PsLiteral $aviBin) }
+    $uvUpdateShellCmd = ""
+    if ($result.installer -eq "uv") {
+        $uvInSessionPath = $null -ne (Get-Command uv -ErrorAction SilentlyContinue)
+        $uvRunCmd = if ($uvInSessionPath) {
+            "uv"
+        } elseif (-not [string]::IsNullOrWhiteSpace($uvBin)) {
+            "& " + (Quote-PsLiteral $uvBin)
+        } else {
+            '& "$env:USERPROFILE\.local\bin\uv.exe"'
+        }
+        $uvUpdateShellCmd = $uvRunCmd + " tool update-shell"
+    }
     $cfgFile = if (-not [string]::IsNullOrWhiteSpace($result.app_home)) { Join-Path $result.app_home "config.toml" } else { "" }
     if (-not $result.in_path) {
-        $result.next_steps.Add("Add " + $binDir + " to your user PATH (e.g. run: uv tool update-shell) and open a new terminal")
+        if (-not [string]::IsNullOrWhiteSpace($uvUpdateShellCmd)) {
+            $result.next_steps.Add("Add " + $binDir + " to your user PATH (e.g. run: " + $uvUpdateShellCmd + ") and open a new terminal")
+        } else {
+            $result.next_steps.Add("Add " + $binDir + " to your user PATH and open a new terminal")
+        }
     }
     if ($cfgFile -and (Test-Path -LiteralPath $cfgFile)) {
         $result.next_steps.Add($runCmd + " restart")
@@ -539,9 +562,9 @@ try {
         if (-not $result.in_path) {
             Write-Host ""
             Write-Host ("PATH note: " + $binDir + " is not yet in your user PATH.")
-            Write-Host ("  Session PATH: `$env:PATH = '" + $binDir + ";' + `$env:PATH")
-            if ($result.installer -eq "uv") {
-                Write-Host "  Persist user PATH (no UAC): uv tool update-shell"
+            Write-Host ("  Session PATH: `$env:PATH = " + (Quote-PsLiteral ($binDir + ";")) + " + `$env:PATH")
+            if (-not [string]::IsNullOrWhiteSpace($uvUpdateShellCmd)) {
+                Write-Host ("  Persist user PATH (no UAC): " + $uvUpdateShellCmd)
             }
         }
         Write-Host ""

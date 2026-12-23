@@ -2613,6 +2613,64 @@ def find_local_cli_in_path(
     )[0]
 
 
+_WIN_STORE_PACKAGES_REG_PATH = (
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+    r"\CurrentVersion\AppModel\Repository\Packages"
+)
+_WIN_STORE_CODEX_PKG_RE = re.compile(
+    r"^(?:openai\.codex|openai\.chatgpt-desktop)_"
+    r"(\d+(?:\.\d+){1,3})_[a-z0-9]+_[a-z0-9.-]*_2p2nqsd0c76g0$",
+    re.IGNORECASE,
+)
+
+
+def _discover_windows_store_codex_candidates(
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Return Microsoft Store official OpenAI desktop bundled ``codex.exe`` paths, newest version first."""
+    if not is_windows():
+        return []
+    src_env = os.environ if env is None else env
+    if (env_lookup_ci(src_env, "CODEX_BIN") or "").strip():
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    matches: list[tuple[tuple[int, ...], str, Path]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_STORE_PACKAGES_REG_PATH) as root_key:
+            idx = 0
+            while True:
+                try:
+                    subkey_name = winreg.EnumKey(root_key, idx)
+                except OSError:
+                    break
+                idx += 1
+                m = _WIN_STORE_CODEX_PKG_RE.match(subkey_name)
+                if not m:
+                    continue
+                try:
+                    with winreg.OpenKey(root_key, subkey_name) as pkg_key:
+                        pkg_root, reg_type = winreg.QueryValueEx(pkg_key, "PackageRootFolder")
+                except OSError:
+                    continue
+                if reg_type != winreg.REG_SZ or not isinstance(pkg_root, str):
+                    continue
+                root_str = pkg_root.strip()
+                if not root_str or not _is_local_abs_windows_cli_path(root_str):
+                    continue
+                ver_parts = [int(seg) for seg in m.group(1).split(".")]
+                ver_tuple = tuple((ver_parts + [0, 0, 0, 0])[:4])
+                matches.append(
+                    (ver_tuple, subkey_name.lower(), Path(os.path.join(root_str, "app", "resources", "codex.exe")))
+                )
+    except OSError:
+        return []
+    matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in matches]
+
+
 def local_cli_fallback_candidates(
     name: str,
     *,
@@ -2649,6 +2707,8 @@ def local_cli_fallback_candidates(
             cands_win.append(d / f"{name}{ext}")
     for d in dirs:
         cands_win.append(d / f"{name}.cmd")
+    if not hermetic and name.lower() == "codex":
+        cands_win.extend(_discover_windows_store_codex_candidates(env))
     return cands_win
 
 

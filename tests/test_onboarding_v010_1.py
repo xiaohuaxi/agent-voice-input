@@ -869,7 +869,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             shared_dir.mkdir(mode=0o755)
             os.chmod(shared_dir, 0o755)
             custom_cfg_path = shared_dir / "voice.toml"
-            env_clean = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            env_clean = {"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
             out_init_cfg = io.StringIO()
             with mock.patch.dict(os.environ, env_clean, clear=True), mock.patch("sys.stdout", out_init_cfg):
                 self.assertEqual(cli_mod.main(["init", "--config", str(custom_cfg_path)]), 0)
@@ -2167,7 +2167,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             # 1. MacBook without --hotkey -> auto writes RCommand + clear note
             h_mb = root / "macbook"
             h_mb.mkdir()
-            env_mb = {"HOME": str(h_mb), "PATH": ""}
+            env_mb = {"HOME": str(h_mb)}
             out_mb = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env_mb, clear=True),
@@ -2204,7 +2204,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             # 3. Desktop Mac (Mac mini) -> keeps RControl without MacBook message
             h_mini = root / "macmini"
             h_mini.mkdir()
-            env_mini = {"HOME": str(h_mini), "PATH": ""}
+            env_mini = {"HOME": str(h_mini)}
             out_mini = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env_mini, clear=True),
@@ -2223,7 +2223,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             # 4. Invalid --asr / --refiner / --hotkey return exit code 2 without creating files
             h_bad = root / "bad_flags"
             h_bad.mkdir()
-            env_bad = {"HOME": str(h_bad), "PATH": ""}
+            env_bad = {"HOME": str(h_bad)}
             for argv in (
                 ["init", "--asr", "unknown_vendor"],
                 ["init", "--refiner", "unknown_ref"],
@@ -2928,7 +2928,6 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             # 1. Stage 2-only key (ARK_API_KEY) + no Stage 1 key: init & doctor clearly explain Stage 2 cannot do ASR
             env_ark = {
                 "HOME": str(home),
-                "PATH": "",
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 "ARK_API_KEY": "ark-stage2-only-test-9999",
             }
@@ -2965,7 +2964,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             # doctor before init (no config/env exist) STILL suggests 'agent-voice-input init' + OPENAI_API_KEY
             empty_home = root / "empty_home"
             empty_home.mkdir()
-            env_fresh = {"HOME": str(empty_home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            env_fresh = {"HOME": str(empty_home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
             buf_doc_fresh = io.StringIO()
             with (
                 mock.patch("sys.platform", "linux"),
@@ -2981,7 +2980,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             # 2. macOS init proactively runs zero-modal check_macos_clt_ready() and warns with xcode-select --install
             mac_home = root / "mac_noclts"
             mac_home.mkdir()
-            env_mac = {"HOME": str(mac_home), "PATH": ""}
+            env_mac = {"HOME": str(mac_home)}
             out_mac_init = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env_mac, clear=True),
@@ -3493,7 +3492,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             legacy_dir.mkdir(parents=True)
             (legacy_dir / "agent-voice-input.env").write_text("# legacy\n", encoding="utf-8")
 
-            env1 = {"HOME": str(home1), "PATH": ""}
+            env1 = {"HOME": str(home1)}
             out1 = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env1, clear=True),
@@ -3608,7 +3607,6 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
 
                 env = {
                     "HOME": str(home),
-                    "PATH": "",
                     "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                     "DASHSCOPE_API_KEY": "sk-dash-step4-test-1234",
                 }
