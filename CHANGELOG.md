@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-24
+
 ### Added
 - **Expanded native Windows CI test matrix to 65 modules with read-only Win32 DACL privacy verification (`scripts/run_windows_ci_tests.py`, `_os_compat.py`)**:
   - Expanded `WINDOWS_CI_TEST_MODULES` from 56 to 65 cross-platform test modules (covering FFmpeg recorder, cancellable recording, concurrency races, hotwords review cycle, bridge RPC/delivery, desktop context, onboarding/audit fixes, and recording evaluation) under the strict zero-silent-skip gate.
@@ -756,7 +758,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.9...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.1...HEAD
+[0.28.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.0...v0.28.1
+[0.28.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.17...v0.28.0
+[0.27.17]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.16...v0.27.17
+[0.27.16]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.15...v0.27.16
+[0.27.15]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.14...v0.27.15
+[0.27.14]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.13...v0.27.14
+[0.27.13]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.12...v0.27.13
+[0.27.12]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.11...v0.27.12
+[0.27.11]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.10...v0.27.11
+[0.27.10]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.9...v0.27.10
 [0.27.9]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.8...v0.27.9
 [0.27.8]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.7...v0.27.8
 [0.27.7]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.6...v0.27.7

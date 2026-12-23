@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.28.0`（2026-12-23；在 `v0.27.17` 基础上新增原生 Windows 零配置自动回退发现 Microsoft Store 官方 ChatGPT 桌面端 `OpenAI.Codex_2p2nqsd0c76g0` 内置 `codex.exe`、后台静默升级单次路径自刷新与 `status --json` 实时路径同步，加固 `install.ps1` `uv tool update-shell` 完整可执行路径与 `Quote-PsLiteral` 单引号字面量安全转义，并将原生 Windows CI 测试矩阵从 46 模块扩充至 56 模块、补齐真实 NTFS DACL 与 venv 启动器契约验证；此前 `v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.28.1`（2026-12-24；在 `v0.28.0` 基础上统一创建期私有原子替换原语（Windows `CreateFileW` 保护私有 DACL + POSIX `O_CREAT|O_EXCL`+`fchmod` + 瞬态共享冲突重试），收口 Linux D-Bus 失败/退避后有限时长主通知残影清理、会话注册表暂不可读与损坏条目区分及 `codex_cli_bin` 状态沿用规则，收敛 `WinShimPlatformBase` 每代录音状态对象，并将原生 Windows CI 测试矩阵扩充至 65 模块与只读 Win32 DACL 校验；此前 `v0.28.0`、`v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
