@@ -4329,12 +4329,7 @@ class MacOSPlatform(JsonlShimMixin):
             "force_clipboard_only": True,
             "deadline_ms": deadline_ms,
         }
-        sent_shim_id = 0
-
-        def _on_sent(w: _ShimWriter) -> None:
-            nonlocal sent_shim_id
-            sent_shim_id = int(getattr(w.proc, "_shim_instance_id", 0) or 0)
-
+        self._rpc_tls.last_sent_shim_id = 0
         try:
             res = self._shim_rpc(
                 req,
@@ -4342,7 +4337,6 @@ class MacOSPlatform(JsonlShimMixin):
                 allow_retry=False,
                 deadline=deadline,
                 raise_not_sent=True,
-                on_sent=_on_sent,
             )
         except _ShimWriteTimeout as exc:
             if exc.write_status == "not_sent":
@@ -4352,6 +4346,7 @@ class MacOSPlatform(JsonlShimMixin):
             return False, "paste_not_sent", None, 0, None, ()
         except Exception:
             return False, "shim_paste_unconfirmed", None, 0, None, ()
+        sent_shim_id = int(getattr(self._rpc_tls, "last_sent_shim_id", 0) or 0)
         if isinstance(res, dict) and res.get("ok") is True and bool(res.get("clipboard")):
             cseq = parse_optional_int(res.get("clipboard_seq"))
             pseq = parse_optional_int(res.get("paste_shortcut_seq"))
@@ -4394,12 +4389,7 @@ class MacOSPlatform(JsonlShimMixin):
         self._populate_paste_expectations(req, origin_window=origin_window, expected_fg=expected_fg)
         res: dict[str, Any] | None = None
         confirmed_not_sent = False
-        sent_shim_id = 0
-
-        def _on_sent(w: _ShimWriter) -> None:
-            nonlocal sent_shim_id
-            sent_shim_id = int(getattr(w.proc, "_shim_instance_id", 0) or 0)
-
+        self._rpc_tls.last_sent_shim_id = 0
         try:
             res = self._shim_rpc(
                 req,
@@ -4407,7 +4397,6 @@ class MacOSPlatform(JsonlShimMixin):
                 allow_retry=False,
                 deadline=deadline,
                 raise_not_sent=True,
-                on_sent=_on_sent,
             )
         except _ShimWriteTimeout as exc:
             confirmed_not_sent = exc.write_status == "not_sent"
@@ -4417,14 +4406,15 @@ class MacOSPlatform(JsonlShimMixin):
             res = None
         except Exception:
             res = None
+        sent_shim_id = int(getattr(self._rpc_tls, "last_sent_shim_id", 0) or 0)
         if confirmed_not_sent:
             # Confirmed zero bytes sent to shim stdin: safe to attempt one bounded
             # persistent clipboard-only fallback without risking a duplicate Cmd+V.
             # Bound fallback by the shared post-hold deadline (and tighten Swift deadline_ms)
             # so Python never reports failure before Swift's native deadline expires.
-            fb_ok, fb_reason, _, _, _, fb_consumed = (*self._copy_via_shim_clip(
+            fb_ok, fb_reason, _, _, _, fb_consumed = self._copy_via_shim_clip(
                 text, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline=deadline
-            ), ())[:6]
+            )
             if fb_ok:
                 if not is_beep_suppressed():
                     self.beep("focus")
@@ -4464,9 +4454,9 @@ class MacOSPlatform(JsonlShimMixin):
                 if raw_reason == "paste_deadline_exceeded":
                     # Swift confirmed deadline expired BEFORE writing clipboard or posting Cmd+V:
                     # safely persist fallback text via the single shim pasteboard owner so no text is lost.
-                    fb_ok, fb_reason, _, _, _, fb_consumed = (*self._copy_via_shim_clip(
+                    fb_ok, fb_reason, _, _, _, fb_consumed = self._copy_via_shim_clip(
                         text, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline=deadline
-                    ), ())[:6]
+                    )
                     if fb_ok:
                         if not is_beep_suppressed():
                             self.beep("focus")
@@ -4584,9 +4574,8 @@ class MacOSPlatform(JsonlShimMixin):
             clip_consumed: tuple[int, ...] = ()
             if self._shim_supports_paste_clip():
                 clip_ok, clip_reason, clip_seq, clip_shim_id, clip_paste_seq, clip_consumed = (
-                    *self._copy_via_shim_clip(text),
-                    (),
-                )[:6]
+                    self._copy_via_shim_clip(text)
+                )
             else:
                 clip_ok = self._copy_to_clipboard(text)
                 clip_reason = "clipboard_failed"
@@ -5008,9 +4997,7 @@ class MacOSPlatform(JsonlShimMixin):
         origin_win: ForegroundWindow,
         *,
         seq_id: int,
-        expected_clipboard_seq: int = 0,
         expected_fallback_id: int = 0,
-        clear_after_paste_if_fallback_id: int = 0,
         shim_instance_id: int = 0,
         expected_key_down_count: int | None = None,
         expected_paste_shortcut_seq: int | None = None,
@@ -5032,8 +5019,7 @@ class MacOSPlatform(JsonlShimMixin):
                 return True
             return False
 
-        eff_fb_id = expected_fallback_id if expected_fallback_id > 0 else max(0, int(expected_clipboard_seq or 0))
-        eff_clear_id = clear_after_paste_if_fallback_id if clear_after_paste_if_fallback_id > 0 else eff_fb_id
+        eff_fb_id = max(0, int(expected_fallback_id or 0))
 
         orig_bundle = (origin_win.bundle_id or "").strip().lower()
         orig_surface, orig_pane, orig_sock = (origin_win.surface_id or "").strip(), (origin_win.tmux_pane or "").strip(), (origin_win.tmux_socket or "").strip()
@@ -5075,10 +5061,10 @@ class MacOSPlatform(JsonlShimMixin):
             return ("ok", p) if (not _aborted()) and (time.monotonic() < eff_dl) else ("aborted", None)
 
         def _maybe_clear_residual_clipboard() -> None:
-            if eff_clear_id > 0 and shim_instance_id > 0:
+            if eff_fb_id > 0 and shim_instance_id > 0:
                 try:
                     self.clear_clip_if_fallback_id(
-                        eff_clear_id,
+                        eff_fb_id,
                         shim_instance_id=shim_instance_id,
                         timeout_sec=0.35,
                         cancel_token=cancel_token,

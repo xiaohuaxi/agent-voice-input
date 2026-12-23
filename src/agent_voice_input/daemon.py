@@ -134,7 +134,7 @@ from .daemon_pipeline import (
     run_selftest_wav_request,
     validate_selftest_wav_request,
 )
-from .deferred_paste import DeferredPasteController
+from .deferred_paste import PendingDeliveryMailbox
 from .general_history import GeneralHistoryStore
 from .general_history_store import GeneralHistoryPersistence, compute_receiver_fingerprint
 from .hotwords import resolve_personal_hotwords_path
@@ -703,7 +703,7 @@ class VoiceInputDaemon:
             getattr(self.platform, "_deferred_platform_kind", "")
             or ("macos" if plat_cls == "MacOSPlatform" else ("windows" if plat_cls in ("WindowsPlatform", "WslPlatform", "WinShimPlatformBase") else ""))
         ).strip().lower()
-        self._deferred_paste = DeferredPasteController(
+        self._deferred_paste = PendingDeliveryMailbox(
             platform_kind=plat_kind, deliver_lock=self._deliver_lock,
             probe_fn=lambda sid, **kw: fn(sid, **kw) if callable(fn := getattr(self.platform, "deferred_paste_probe", None)) else None,
             deliver_fn=lambda txt, win, **kw: fn(txt, win, **kw) if callable(fn := getattr(self.platform, "deferred_paste_deliver", None)) else ("aborted", False),
@@ -4057,9 +4057,8 @@ class VoiceInputDaemon:
         pre_cancel_last_seq = 0
         show_idle_tap_hint = False
         idle_resp: dict[str, Any] | None = None
+        dp_logs: list[tuple[int, str]] = []
         with self._commit_cv:
-            if self._stop_evt.is_set():
-                return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
             if (
                 not self._recording_active
                 and yield_window is not None
@@ -4115,10 +4114,11 @@ class VoiceInputDaemon:
                         silent_hud=silent_hud,
                         yield_window=yield_window,
                         from_hold_cancel=from_hold_cancel,
+                        dp_logs=dp_logs,
                     )
                 else:
                     if seq_id is not None:
-                        self._deferred_paste.cancel_matching(seq_id, reason="cancel")
+                        self._deferred_paste.cancel_matching(seq_id, reason="cancel", disarmed_out=dp_logs)
                     pre_cancel_last_seq = self._last_visible_result_seq
                     for t in candidates:
                         did_cancel, evs, hks = t.cancel_token.mark_cancelled("cancelled")
@@ -4149,6 +4149,7 @@ class VoiceInputDaemon:
                     if cancelled_tasks:
                         self._commit_cv.notify_all()
 
+        self._deferred_paste.emit_disarmed_logs(dp_logs)
         if idle_resp is not None:
             if show_idle_tap_hint:
                 hint_txt = format_tap_mode_hint_hud_text(
@@ -4197,11 +4198,16 @@ class VoiceInputDaemon:
         silent_hud: bool,
         yield_window: ForegroundWindow | None,
         from_hold_cancel: bool,
+        dp_logs: list[tuple[int, str]] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         if seq_id is None:
-            had_armed = self._deferred_paste.invalidate_through(self.seq_id, reason="cancel")
+            had_armed = self._deferred_paste.invalidate_through(
+                self.seq_id, reason="cancel", disarmed_out=dp_logs
+            )
         else:
-            had_armed = self._deferred_paste.cancel_matching(seq_id, reason="cancel")
+            had_armed = self._deferred_paste.cancel_matching(
+                seq_id, reason="cancel", disarmed_out=dp_logs
+            )
         if had_armed:
             return (
                 {
@@ -5134,6 +5140,7 @@ class VoiceInputDaemon:
                 )
             )
 
+        dp_logs: list[tuple[int, str]] = []
         with self._commit_cv:
             if self._close_deadline is None:
                 self._close_deadline = deadline_after(DAEMON_CLOSE_BUDGET_SEC)
@@ -5153,7 +5160,7 @@ class VoiceInputDaemon:
             for t in self._pipeline_tasks:
                 _collect(t)
             self._pipeline_tasks.clear()
-            if (dp_th := self._deferred_paste.shutdown(through_seq=self.seq_id)) is not None:
+            if (dp_th := self._deferred_paste.shutdown(through_seq=self.seq_id, disarmed_out=dp_logs)) is not None:
                 bg_threads.append(dp_th)
             self._recompute_state_locked()
             bg_threads.extend(self._control_threads)
@@ -5161,6 +5168,7 @@ class VoiceInputDaemon:
             tokens_to_abort.extend(self._control_cancel_tokens)
             self._commit_cv.notify_all()
             self._capture_cv.notify_all()
+        self._deferred_paste.emit_disarmed_logs(dp_logs)
         with self._oauth_keepalive_lock:
             if self._keepalive_thread is not None and self._keepalive_thread.is_alive():
                 bg_threads.append(self._keepalive_thread)
@@ -5714,9 +5722,13 @@ class VoiceInputDaemon:
 
     def _handle_power_resume(self, m: Mapping[str, Any] | None = None) -> dict[str, Any]:
         _ = m
+        dp_logs: list[tuple[int, str]] = []
         with self._lock:
-            self._deferred_paste.invalidate_through(self.seq_id, reason="power_resume")
+            self._deferred_paste.invalidate_through(
+                self.seq_id, reason="power_resume", disarmed_out=dp_logs
+            )
             cur_ref = self.refiner
+        self._deferred_paste.emit_disarmed_logs(dp_logs)
         shared_evicted = evict_all_keepalive_connections()
         refiner_evicted = 0
         if callable(evict_fn := getattr(cur_ref, "evict_connections", None)):
@@ -5751,15 +5763,21 @@ class VoiceInputDaemon:
     ) -> dict[str, Any]:
         target_seq: int | None = None
         cur_shim_id = self._current_platform_shim_instance_id()
+        dp_logs: list[tuple[int, str]] = []
         with self._lock:
             stale_disconnect = (cur_shim_id > 0 and shim_id < cur_shim_id) or (
                 self._deferred_paste.max_shim_instance_id() > shim_id
             )
             if stale_disconnect:
-                self._deferred_paste.disarm_shim_through(shim_id, reason="shim_disconnected")
+                self._deferred_paste.disarm_shim_through(
+                    shim_id, reason="shim_disconnected", disarmed_out=dp_logs
+                )
             else:
                 self._deferred_paste.invalidate_through(
-                    self.seq_id, reason="shim_disconnected", max_shim_instance_id=shim_id
+                    self.seq_id,
+                    reason="shim_disconnected",
+                    max_shim_instance_id=shim_id,
+                    disarmed_out=dp_logs,
                 )
             if (
                 not self._stop_evt.is_set()
@@ -5769,6 +5787,7 @@ class VoiceInputDaemon:
                 and shim_id == self._recording_shim_id
             ):
                 target_seq = self._recording_seq_id
+        self._deferred_paste.emit_disarmed_logs(dp_logs)
         if target_seq is None:
             return {"ok": True, "ignored": "not_matching_ptt"}
         self._log_info(
@@ -5862,8 +5881,12 @@ class VoiceInputDaemon:
         elif ev == "power_resume":
             self._handle_power_resume(m)
         elif ev == "session_inactive":
+            dp_logs: list[tuple[int, str]] = []
             with self._lock:
-                self._deferred_paste.invalidate_through(self.seq_id, reason="session_inactive")
+                self._deferred_paste.invalidate_through(
+                    self.seq_id, reason="session_inactive", disarmed_out=dp_logs
+                )
+            self._deferred_paste.emit_disarmed_logs(dp_logs)
 
     def _exec_control_ipc_on_lane(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         req = payload["req"]

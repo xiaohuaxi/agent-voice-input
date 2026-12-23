@@ -487,7 +487,7 @@ class StatefulSimulatedPlatform:
         origin_win: ForegroundWindow,
         *,
         seq_id: int,
-        clear_after_paste_if_fallback_id: int = 0,
+        expected_fallback_id: int = 0,
         shim_instance_id: int = 0,
         expected_key_down_count: int | None = None,
         expected_paste_shortcut_seq: int | None = None,
@@ -540,7 +540,7 @@ class StatefulSimulatedPlatform:
 
                 if self._deferred_platform_kind in ("windows", "wsl"):
                     self._begin_transient_paste_locked(
-                        text, clear_after_paste_if_fallback_id=clear_after_paste_if_fallback_id
+                        text, clear_after_paste_if_fallback_id=expected_fallback_id
                     )
                     self.pasted_by_target.append(("deferred_ch2", origin_win.title, text))
                     return "pasted", True
@@ -552,14 +552,14 @@ class StatefulSimulatedPlatform:
         if paste_shortcut_hit:
             if consumed_snap and on_consumed_fallback_ids is not None:
                 on_consumed_fallback_ids(consumed_snap)
-            if clear_after_paste_if_fallback_id > 0 and clear_after_paste_if_fallback_id in consumed_snap:
+            if expected_fallback_id > 0 and expected_fallback_id in consumed_snap:
                 return "aborted", False
             return "retry_later", False
 
-        if clear_after_paste_if_fallback_id > 0:
+        if expected_fallback_id > 0:
             try:
                 self.clear_clip_if_fallback_id(
-                    clear_after_paste_if_fallback_id, shim_instance_id=shim_instance_id
+                    expected_fallback_id, shim_instance_id=shim_instance_id
                 )
             except Exception:
                 pass
@@ -1589,7 +1589,7 @@ class TestJourney06WindowsChannel2Contract(unittest.TestCase):
                 win,
                 seq_id=11,
                 shim_instance_id=7,
-                clear_after_paste_if_fallback_id=102,
+                expected_fallback_id=102,
                 expected_key_down_count=42,
                 expected_paste_shortcut_seq=3,
                 pre_commit_check=lambda: True,
@@ -1732,7 +1732,7 @@ class TestJourney06WindowsChannel2Contract(unittest.TestCase):
             self.assertEqual(
                 plat.deferred_paste_deliver(
                     "x", win, seq_id=12, shim_instance_id=7,
-                    clear_after_paste_if_fallback_id=102,
+                    expected_fallback_id=102,
                     on_consumed_fallback_ids=seen_consumed.append,
                 ),
                 ("retry_later", False),
@@ -1748,7 +1748,7 @@ class TestJourney06WindowsChannel2Contract(unittest.TestCase):
             self.assertEqual(
                 plat.deferred_paste_deliver(
                     "x", win, seq_id=12, shim_instance_id=7,
-                    clear_after_paste_if_fallback_id=102,
+                    expected_fallback_id=102,
                     on_consumed_fallback_ids=seen_consumed.append,
                 ),
                 ("aborted", False),
@@ -2180,7 +2180,7 @@ class TestJourney07MacOSChannel1ZeroClipboardDirect(unittest.TestCase):
                 ):
                     res = plat.deferred_paste_deliver(
                         "hi ghostty", g_win, seq_id=1, expected_fallback_id=77,
-                        clear_after_paste_if_fallback_id=77, shim_instance_id=4, expected_key_down_count=5,
+                        shim_instance_id=4, expected_key_down_count=5,
                     )
                 self.assertEqual(res, ("pasted", False))
                 m_clear.assert_called_once()
@@ -2200,7 +2200,7 @@ class TestJourney07MacOSChannel1ZeroClipboardDirect(unittest.TestCase):
                 ):
                     res_t = plat.deferred_paste_deliver(
                         "hi tmux", t_win, seq_id=2, expected_fallback_id=88,
-                        clear_after_paste_if_fallback_id=88, shim_instance_id=4, expected_key_down_count=6,
+                        shim_instance_id=4, expected_key_down_count=6,
                     )
                 self.assertEqual(res_t, ("pasted", False))
                 m_clear_t.assert_called_once()

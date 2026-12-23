@@ -29,7 +29,7 @@ from agent_voice_input.config import (
 from agent_voice_input.config_toml import _parse_simple_toml
 from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance, _Stage1State
 from agent_voice_input.deferred_paste import (
-    DeferredPasteController,
+    PendingDeliveryMailbox,
     is_deferred_paste_eligible,
     is_deferred_target_multi_instance,
 )
@@ -262,7 +262,7 @@ class TestDeferredPasteEligibility(unittest.TestCase):
             )
 
 
-class TestDeferredPasteController(unittest.TestCase):
+class TestPendingDeliveryMailbox(unittest.TestCase):
     def _make_controller(
         self,
         *,
@@ -278,8 +278,8 @@ class TestDeferredPasteController(unittest.TestCase):
         input_release_step_sec: float = 0.01,
         input_release_max_sec: float = 0.08,
         settle_sec: float = 0.025,
-    ) -> DeferredPasteController:
-        return DeferredPasteController(
+    ) -> PendingDeliveryMailbox:
+        return PendingDeliveryMailbox(
             platform_kind="macos",
             deliver_lock=deliver_lock or threading.Lock(),
             probe_fn=probe_fn,
@@ -339,8 +339,8 @@ class TestDeferredPasteController(unittest.TestCase):
                 return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=42, key_down_count=5)
             return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=5)
 
-        def _deliver(text, origin_win, *, seq_id, expected_clipboard_seq, shim_instance_id, expected_key_down_count, **kw):
-            delivered.append((text, seq_id, expected_clipboard_seq, expected_key_down_count))
+        def _deliver(text, origin_win, *, seq_id, expected_fallback_id, shim_instance_id, expected_key_down_count, **kw):
+            delivered.append((text, seq_id, expected_fallback_id, expected_key_down_count))
             if len(delivered) > 1:
                 second_deliver_evt.set()
             return True
@@ -1468,7 +1468,7 @@ class TestDeferredPasteController(unittest.TestCase):
             wt_state["i"] = 1
             self.assertTrue(parked_evt.wait(timeout=3.0), msg=f"logs_wt={logs_wt!r}")
             calls_at_park = wt_state["deliver_calls"]
-            self.assertEqual(calls_at_park, DeferredPasteController.MAX_WRONG_TARGET_TITLE_RETRIES + 1)
+            self.assertEqual(calls_at_park, PendingDeliveryMailbox.MAX_WRONG_TARGET_TITLE_RETRIES + 1)
             self.assertTrue(polls_after_park_evt.wait(timeout=3.0))
             self.assertEqual(wt_state["deliver_calls"], calls_at_park)
             wt_lines = [ln for ln in logs_wt if "deferred_paste wrong_target" in ln]
@@ -1521,11 +1521,9 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             allow_retry: bool = False,
             deadline: float | None = None,
             raise_not_sent: bool = False,
-            on_sent=None,
         ):
             del payload, timeout_sec, allow_retry, deadline, raise_not_sent
-            if on_sent is not None:
-                on_sent(fake_writer)
+            plat._rpc_tls.last_sent_shim_id = fake_writer.proc._shim_instance_id
             return {
                 "ok": True,
                 "clipboard": True,
@@ -1663,7 +1661,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "direct ghostty", g_win, seq_id=1, expected_clipboard_seq=42,
+                    "direct ghostty", g_win, seq_id=1, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                     remaining_sec=0.6,
                 ),
@@ -1691,7 +1689,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_deferred_subproc):
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    deferred_tricky, g_win, seq_id=1, expected_clipboard_seq=42,
+                    deferred_tricky, g_win, seq_id=1, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "pasted",
@@ -1711,7 +1709,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ):
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "wrong ghostty tab", g_win, seq_id=1, expected_clipboard_seq=42,
+                    "wrong ghostty tab", g_win, seq_id=1, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "wrong_target",
@@ -1725,7 +1723,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             ):
                 self.assertEqual(
                     plat.deferred_paste_direct(
-                        "aborted ghostty", g_win, seq_id=1, expected_clipboard_seq=42,
+                        "aborted ghostty", g_win, seq_id=1, expected_fallback_id=42,
                         shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                     ),
                     "aborted",
@@ -1747,7 +1745,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             ) as m_shim_clip:
                 self.assertEqual(
                     plat.deferred_paste_direct(
-                        "direct ghostty", g_win, seq_id=1, expected_clipboard_seq=42,
+                        "direct ghostty", g_win, seq_id=1, expected_fallback_id=42,
                         shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                     ),
                     "aborted",
@@ -1767,7 +1765,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             ) as m_shim_clip:
                 self.assertEqual(
                     plat.deferred_paste_direct(
-                        "direct ghostty", bad_win, seq_id=1, expected_clipboard_seq=42,
+                        "direct ghostty", bad_win, seq_id=1, expected_fallback_id=42,
                         shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                     ),
                     "aborted",
@@ -1790,7 +1788,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_tmux:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "direct tmux", t_win, seq_id=2, expected_clipboard_seq=55,
+                    "direct tmux", t_win, seq_id=2, expected_fallback_id=55,
                     shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
                 ),
                 "pasted",
@@ -1807,7 +1805,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_tmux_wrong:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "wrong tmux tab", t_win, seq_id=2, expected_clipboard_seq=55,
+                    "wrong tmux tab", t_win, seq_id=2, expected_fallback_id=55,
                     shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
                 ),
                 "wrong_target",
@@ -1818,7 +1816,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         plain_term = ForegroundWindow(hwnd=202, process="Terminal", bundle_id="com.apple.Terminal", tty="/dev/ttys002")
         self.assertEqual(
             plat.deferred_paste_direct(
-                "nope", plain_term, seq_id=3, expected_clipboard_seq=55, shim_instance_id=4
+                "nope", plain_term, seq_id=3, expected_fallback_id=55, shim_instance_id=4
             ),
             "aborted",
         )
@@ -1850,7 +1848,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             plat, "_copy_to_clipboard"
         ) as m_pbcopy:
             res_a = plat.deferred_paste_direct(
-                "abort between load and paste", t_win, seq_id=2, expected_clipboard_seq=55,
+                "abort between load and paste", t_win, seq_id=2, expected_fallback_id=55,
                 shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
                 is_aborted=lambda: aborted_flag["v"],
             )
@@ -1878,7 +1876,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             plat, "deferred_paste_probe", return_value=t_probe
         ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_run_b):
             res_b = plat.deferred_paste_direct(
-                "pane switched during load", t_win, seq_id=3, expected_clipboard_seq=55,
+                "pane switched during load", t_win, seq_id=3, expected_fallback_id=55,
                 shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
             )
         self.assertEqual(res_b, "aborted")
@@ -1916,7 +1914,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             plat, "deferred_paste_probe", return_value=t_probe
         ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_run_c):
             res_c = plat.deferred_paste_direct(
-                "mouse tab switch during load", tab_a_fg, seq_id=4, expected_clipboard_seq=55,
+                "mouse tab switch during load", tab_a_fg, seq_id=4, expected_fallback_id=55,
                 shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
             )
         self.assertEqual(res_c, "aborted")
@@ -1946,7 +1944,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_tmux:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "do not cross session", orig_tmux, seq_id=10, expected_clipboard_seq=55,
+                    "do not cross session", orig_tmux, seq_id=10, expected_fallback_id=55,
                     shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
                 ),
                 "aborted",
@@ -1972,7 +1970,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_tmux_run):
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "mid-load session change", orig_tmux, seq_id=11, expected_clipboard_seq=55,
+                    "mid-load session change", orig_tmux, seq_id=11, expected_fallback_id=55,
                     shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
                 ),
                 "aborted",
@@ -1993,7 +1991,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_tmux_ok:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "same session dynamic title", orig_tmux, seq_id=12, expected_clipboard_seq=55,
+                    "same session dynamic title", orig_tmux, seq_id=12, expected_fallback_id=55,
                     shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
                 ),
                 "pasted",
@@ -2016,7 +2014,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "wrong ghostty session", orig_ghostty, seq_id=13, expected_clipboard_seq=42,
+                    "wrong ghostty session", orig_ghostty, seq_id=13, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "aborted",
@@ -2032,7 +2030,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa_other:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "other ghostty split", orig_ghostty, seq_id=14, expected_clipboard_seq=42,
+                    "other ghostty split", orig_ghostty, seq_id=14, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "wrong_target",
@@ -2048,7 +2046,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa_ok:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "same ghostty session", orig_ghostty, seq_id=15, expected_clipboard_seq=42,
+                    "same ghostty session", orig_ghostty, seq_id=15, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "pasted",
@@ -2074,7 +2072,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa_conflict:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "late switch on same surface", orig_ghostty, seq_id=151, expected_clipboard_seq=42,
+                    "late switch on same surface", orig_ghostty, seq_id=151, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "aborted",
@@ -2092,7 +2090,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa_surface:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "late switch to other surface", orig_ghostty, seq_id=152, expected_clipboard_seq=42,
+                    "late switch to other surface", orig_ghostty, seq_id=152, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "wrong_target",
@@ -2109,7 +2107,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa_untagged:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "untagged surface", orig_untagged, seq_id=153, expected_clipboard_seq=42,
+                    "untagged surface", orig_untagged, seq_id=153, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "pasted",
@@ -2138,7 +2136,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa_contract:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "for session A only", orig_ghostty, seq_id=154, expected_clipboard_seq=42,
+                    "for session A only", orig_ghostty, seq_id=154, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "aborted",
@@ -2168,7 +2166,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ) as m_osa:
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "ghostty ax title drift", orig_ghostty, seq_id=16, expected_clipboard_seq=42,
+                    "ghostty ax title drift", orig_ghostty, seq_id=16, expected_fallback_id=42,
                     shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
                 ),
                 "aborted",
@@ -2192,7 +2190,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             ),
             mock.patch.object(
                 plat, "_copy_via_shim_clip",
-                return_value=(True, "clipboard_only", 88, 7, 3),
+                return_value=(True, "clipboard_only", 88, 7, 3, ()),
             ),
             mock.patch.object(
                 plat, "_run_osascript",
@@ -2230,7 +2228,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         ):
             self.assertEqual(
                 plat.deferred_paste_direct(
-                    "for session A", orig_ghostty, seq_id=20, expected_clipboard_seq=88,
+                    "for session A", orig_ghostty, seq_id=20, expected_fallback_id=88,
                     shim_instance_id=7, expected_key_down_count=10, expected_paste_shortcut_seq=3,
                 ),
                 "aborted",
@@ -2531,6 +2529,75 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             self.assertEqual(len(diag_rows), 1)
             self.assertEqual(diag_rows[0]["seq_id"], 1)
 
+    def test_daemon_disarm_logs_never_emit_while_holding_state_lock(self) -> None:
+        """D1 regression: all PendingDeliveryMailbox disarm logs fire strictly outside daemon._lock/_commit_cv."""
+        with tempfile.TemporaryDirectory() as td:
+            win = _ghostty_win()
+            out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
+            d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
+            disarm_logs: list[tuple[str, bool]] = []
+            orig_log_info = d._log_info
+
+            def _checked_log(msg: str) -> None:
+                if "deferred_paste disarmed" in msg:
+                    acquired = d._lock.acquire(blocking=False)
+                    if acquired:
+                        d._lock.release()
+                    disarm_logs.append((msg, acquired))
+                orig_log_info(msg)
+
+            d._log_info = _checked_log  # type: ignore[method-assign]
+            d._deferred_paste._log_fn = _checked_log
+            try:
+                seq = 0
+
+                def _arm_one(*, shim_id: int = 2) -> int:
+                    nonlocal seq
+                    seq += 1
+                    d.seq_id = seq
+                    plat._deliver_outcome = PasteOutcome(
+                        False, True, "focus_changed", "Safari", clipboard_seq=10 + seq, shim_instance_id=shim_id
+                    )
+                    task = _QueuedUtterance(seq_id=seq, raw_wav=b"", audio_source="mic", origin_win=win)
+                    d._deliver_for_utterance(task, f"utterance-{seq}", win)
+                    self.assertTrue(task.deferred_armed)
+                    return seq
+
+                # 1) power_resume
+                _arm_one()
+                d._handle_power_resume()
+                # 2) session_inactive
+                _arm_one()
+                d._on_platform_event({"event": "session_inactive"}, wait=True)
+                # 3) shim_disconnected (active -> invalidate_through)
+                _arm_one(shim_id=2)
+                d._exec_shim_disconnected_on_lane(shim_id=2)
+                # 4) shim_disconnected (stale -> disarm_shim_through)
+                _arm_one(shim_id=2)
+                with mock.patch.object(d, "_current_platform_shim_instance_id", return_value=3):
+                    d._exec_shim_disconnected_on_lane(shim_id=2)
+                # 5) idle cancel(None)
+                _arm_one()
+                d._exec_cancel_on_lane()
+                # 6) idle cancel(seq_id)
+                s_exact = _arm_one()
+                d._exec_cancel_on_lane(seq_id=s_exact)
+                # 7) in-pipeline cancel(seq_id)
+                s_pipe = _arm_one()
+                live_task = _QueuedUtterance(seq_id=s_pipe, raw_wav=b"", audio_source="mic", origin_win=win)
+                with d._commit_cv:
+                    d._pipeline_tasks.append(live_task)
+                d._exec_cancel_on_lane(seq_id=s_pipe)
+                # 8) shutdown / close()
+                _arm_one()
+                d.close()
+
+                self.assertEqual(len(disarm_logs), 8, msg=f"expected 8 disarm logs, got {disarm_logs}")
+                for msg, lock_was_free in disarm_logs:
+                    self.assertTrue(lock_was_free, msg=f"disarm log emitted while holding daemon._lock: {msg}")
+            finally:
+                d.close()
+
     def test_multi_instance_eligibility_and_cross_app_isolation(self) -> None:
         # 1) Pure predicate + eligibility reject multi-instance Ghostty/Terminal/iTerm2 even with valid tmux_pane
         for win in (
@@ -2559,7 +2626,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
     def test_multi_instance_controller_arm_and_probe_isolation(self) -> None:
         orig_g = _ghostty_win(app_instances=1)
         probe_box = [_probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=11, app_instances=2)]
-        ctrl = DeferredPasteController(
+        ctrl = PendingDeliveryMailbox(
             platform_kind="macos",
             deliver_lock=threading.Lock(),
             probe_fn=lambda *_a, **_kw: probe_box[0],
@@ -2629,7 +2696,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 ):
                     self.assertEqual(
                         plat.deferred_paste_direct(
-                            "hi", term_multi, seq_id=1, expected_clipboard_seq=5, shim_instance_id=2
+                            "hi", term_multi, seq_id=1, expected_fallback_id=5, shim_instance_id=2
                         ),
                         "aborted",
                     )
@@ -2645,7 +2712,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 ):
                     self.assertEqual(
                         plat.deferred_paste_direct(
-                            "hi", term_single, seq_id=2, expected_clipboard_seq=5, shim_instance_id=2
+                            "hi", term_single, seq_id=2, expected_fallback_id=5, shim_instance_id=2
                         ),
                         "aborted",
                     )
@@ -2665,7 +2732,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 ):
                     self.assertEqual(
                         plat.deferred_paste_direct(
-                            "hi", term_single, seq_id=3, expected_clipboard_seq=5, shim_instance_id=2
+                            "hi", term_single, seq_id=3, expected_fallback_id=5, shim_instance_id=2
                         ),
                         "aborted",
                     )
@@ -2709,7 +2776,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                         return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=20, key_down_count=2)
                     return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=20, key_down_count=2)
 
-                ctrl = DeferredPasteController(
+                ctrl = PendingDeliveryMailbox(
                     platform_kind="macos",
                     deliver_lock=threading.Lock(),
                     probe_fn=_probe,
@@ -2779,7 +2846,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                     _d.append(txt)
                     return "pasted"
 
-                ctrl = DeferredPasteController(
+                ctrl = PendingDeliveryMailbox(
                     platform_kind="macos",
                     deliver_lock=threading.Lock(),
                     probe_fn=_probe,

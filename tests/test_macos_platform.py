@@ -7383,7 +7383,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 with (
                     mock.patch.object(plat, "_query_paste_foreground_window", return_value=fg_multi_zero),
                     mock.patch.object(plat, "_query_shim_key_state", return_value=False),
-                    mock.patch.object(plat, "_copy_via_shim_clip", side_effect=lambda t, **_kw: (copied2.append(t), (True, "clipboard_only", 9, 1, 0))[1]),
+                    mock.patch.object(plat, "_copy_via_shim_clip", side_effect=lambda t, **_kw: (copied2.append(t), (True, "clipboard_only", 9, 1, 0, ()))[1]),
                     mock.patch.object(plat, "_deliver_cmd_v_via_shim_clip", side_effect=AssertionError("must not paste without expect_hwnd")),
                 ):
                     out_zero = plat.deliver_text("no-hwnd", seq_id=11, origin_window=None)

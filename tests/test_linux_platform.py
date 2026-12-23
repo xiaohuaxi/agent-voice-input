@@ -3172,26 +3172,30 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                     self.assertEqual(plat._hud_toast_id, 401)
                     backoff_until = plat._hud_backoff_until
 
-                # 3) CloseNotification during active backoff -> skipped and MUST keep _hud_toast_id=401
+                # 3) CloseNotification during active backoff -> retained (not dropped) and MUST keep _hud_toast_id=401
                 clock[0] = backoff_until - 1.0
                 close_evt.clear()
                 close_backoff_checked.clear()
                 arm_backoff_check[0] = True
                 plat.hud("hide_toast")
                 self.assertTrue(close_backoff_checked.wait(timeout=2.0))
-                self.assertTrue(_wait_hud_cond(lambda: not plat._hud_pending_closes))
                 with plat._hud_cv:
                     self.assertEqual(plat._hud_toast_id, 401)
+                    self.assertEqual(len(plat._hud_pending_closes), 1)
+                    self.assertEqual(plat._hud_pending_closes[0][0], "toast")
+                    self.assertEqual(plat._hud_pending_closes[0][2], 401)
                 self.assertEqual(len([e for e in events if e[0] == "close"]), 1)
 
-                # 4) Once backoff expires, new toast still replaces id 401 in place (no orphan notification)
+                # 4) Once backoff expires, new toast still replaces id 401 in place and supersedes the stale close
                 clock[0] = backoff_until + 1.0
                 notify_evt.clear()
                 plat.hud("mic_no_stream", clear_main=False)
                 self.assertTrue(notify_evt.wait(timeout=2.0))
+                self.assertTrue(_wait_hud_cond(lambda: not plat._hud_pending_closes))
                 kind, payload = events[-1]
                 self.assertEqual(kind, "notify")
                 self.assertEqual(payload[0], 401)
+                self.assertEqual(len([e for e in events if e[0] == "close"]), 1)
             finally:
                 close_should_succeed[0] = True
                 plat.close()
@@ -3556,7 +3560,10 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 self.assertEqual(len(alerts), 1)
                 self.assertEqual(alerts[0][-7], "0")
                 self.assertEqual(alerts[0][-1], "5000")
-                self.assertEqual(close_attempts, [301])
+                # Alert dispatches ahead of close retries (bounded by HUD_CLOSE_MAX_RETRIES + 1 total attempts).
+                self.assertGreaterEqual(len(close_attempts), 1)
+                self.assertLessEqual(len(close_attempts), platform_linux.HUD_CLOSE_MAX_RETRIES + 1)
+                self.assertTrue(all(nid == 301 for nid in close_attempts))
             finally:
                 plat.close()
 
@@ -7807,6 +7814,233 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     "stale max_duration_warn nid=78 was never closed after backoff-skipped replacement",
                 )
                 self.assertIn(78, close_calls)
+            finally:
+                plat.close()
+
+    def test_hud_pending_close_retained_across_backoff_and_closed_on_recovery(self) -> None:
+        """D-03: explicit hide during D-Bus backoff is retained (no drop, no busy-wait) and closed on recovery."""
+        clock = [2000.0]
+        notify_ev = threading.Event()
+        close_ev = threading.Event()
+        waited_backoff = threading.Event()
+        closed_ids: list[int] = []
+
+        def _fake_notify(*, replaces_id: int, summary: str, expire_ms: int, urgency: int = 1) -> tuple[bool, int | None]:
+            del replaces_id, summary, expire_ms, urgency
+            notify_ev.set()
+            return True, 601
+
+        def _fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            closed_ids.append(notify_id)
+            close_ev.set()
+            return True
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        orig_wait = plat._hud_cv.wait
+
+        def _tracking_wait(timeout: float | None = None) -> bool:
+            if timeout is not None and timeout > 0.0 and plat._hud_pending_closes and clock[0] < plat._hud_backoff_until:
+                waited_backoff.set()
+            return orig_wait(timeout=timeout)
+
+        with (
+            mock.patch("agent_voice_input.platform_linux.time.monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=_fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=_fake_close),
+            mock.patch.object(plat._hud_cv, "wait", side_effect=_tracking_wait),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                plat.hud("initial_silence", text="! No mic", layer="toast", clear_main=False)
+                self.assertTrue(notify_ev.wait(timeout=2.0))
+                # Wait until worker records toast id
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: plat._hud_toast_id == 601, timeout=2.0)
+                self.assertEqual(plat._hud_toast_id, 601)
+
+                # Arm backoff window, then issue explicit hide_toast during backoff
+                plat._record_hud_failure()
+                backoff_until = plat._hud_backoff_until
+                plat.hud("hide_toast")
+                self.assertTrue(waited_backoff.wait(timeout=2.0))
+                self.assertEqual(closed_ids, [])
+                with plat._hud_cv:
+                    self.assertEqual(len(plat._hud_pending_closes), 1)
+                    self.assertEqual(plat._hud_pending_closes[0][2], 601)
+
+                # Advance clock past backoff and wake worker -> old id 601 is closed cleanly
+                clock[0] = backoff_until + 0.1
+                with plat._hud_cv:
+                    plat._hud_cv.notify_all()
+                self.assertTrue(close_ev.wait(timeout=2.0))
+                self.assertEqual(closed_ids, [601])
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: plat._hud_toast_id == 0 and not plat._hud_pending_closes, timeout=2.0)
+                    self.assertEqual(plat._hud_toast_id, 0)
+                    self.assertEqual(plat._hud_pending_closes, [])
+            finally:
+                plat.close()
+
+    def test_hud_close_transient_failure_retries_and_bounded_max_retries_drops(self) -> None:
+        """D-03: failed CloseNotification requeues across backoff and succeeds, or drops after HUD_CLOSE_MAX_RETRIES."""
+        clock = [3000.0]
+        notify_ev = threading.Event()
+        close_ev = threading.Event()
+        backoff_wait_ev = threading.Event()
+        close_outcomes: list[bool] = [False, True]
+        close_calls: list[int] = []
+        next_nid = [701]
+
+        def _fake_notify(*, replaces_id: int, summary: str, expire_ms: int, urgency: int = 1) -> tuple[bool, int | None]:
+            del replaces_id, summary, expire_ms, urgency
+            nid = next_nid[0]
+            next_nid[0] += 1
+            notify_ev.set()
+            return True, nid
+
+        def _fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            close_calls.append(notify_id)
+            ok = close_outcomes.pop(0) if close_outcomes else False
+            close_ev.set()
+            return ok
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        orig_wait = plat._hud_cv.wait
+
+        def _tracking_wait(timeout: float | None = None) -> bool:
+            if timeout is not None and timeout > 0.0 and plat._hud_pending_closes and clock[0] < plat._hud_backoff_until:
+                backoff_wait_ev.set()
+            return orig_wait(timeout=timeout)
+
+        with (
+            mock.patch("agent_voice_input.platform_linux.time.monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=_fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=_fake_close),
+            mock.patch.object(plat._hud_cv, "wait", side_effect=_tracking_wait),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                # 1) Transient failure -> requeued -> succeeds on retry after backoff
+                plat.hud("recording", text="Rec", layer="main")
+                self.assertTrue(notify_ev.wait(timeout=2.0))
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: plat._hud_main_id == 701, timeout=2.0)
+
+                close_ev.clear()
+                backoff_wait_ev.clear()
+                plat.hud("hide")
+                self.assertTrue(close_ev.wait(timeout=2.0))
+                self.assertTrue(backoff_wait_ev.wait(timeout=2.0))
+                self.assertEqual(close_calls, [701])
+                with plat._hud_cv:
+                    self.assertEqual(len(plat._hud_pending_closes), 1)
+                    self.assertEqual(plat._hud_pending_closes[0][3], 1)
+                    backoff_until = plat._hud_backoff_until
+
+                close_ev.clear()
+                clock[0] = backoff_until + 0.1
+                with plat._hud_cv:
+                    plat._hud_cv.notify_all()
+                self.assertTrue(close_ev.wait(timeout=2.0))
+                self.assertEqual(close_calls, [701, 701])
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: plat._hud_main_id == 0 and not plat._hud_pending_closes, timeout=2.0)
+                    self.assertEqual(plat._hud_main_id, 0)
+                    self.assertEqual(plat._hud_pending_closes, [])
+
+                # 2) Persistent failure -> stops after HUD_CLOSE_MAX_RETRIES retries (total 1 + max_retries calls)
+                close_calls.clear()
+                close_outcomes.clear()
+                notify_ev.clear()
+                plat.hud("recording", text="Rec 2", layer="main")
+                self.assertTrue(notify_ev.wait(timeout=2.0))
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: plat._hud_main_id == 702, timeout=2.0)
+
+                close_ev.clear()
+                backoff_wait_ev.clear()
+                plat.hud("hide")
+                for attempt in range(platform_linux.HUD_CLOSE_MAX_RETRIES):
+                    self.assertTrue(close_ev.wait(timeout=2.0))
+                    self.assertTrue(backoff_wait_ev.wait(timeout=2.0))
+                    self.assertEqual(len(close_calls), attempt + 1)
+                    close_ev.clear()
+                    backoff_wait_ev.clear()
+                    with plat._hud_cv:
+                        clock[0] = plat._hud_backoff_until + 0.1
+                        plat._hud_cv.notify_all()
+                # Final (HUD_CLOSE_MAX_RETRIES-th) retry fails and drops entry without requeueing
+                self.assertTrue(close_ev.wait(timeout=2.0))
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: not plat._hud_pending_closes, timeout=2.0)
+                    self.assertEqual(plat._hud_pending_closes, [])
+                self.assertEqual(close_calls, [702] * (platform_linux.HUD_CLOSE_MAX_RETRIES + 1))
+            finally:
+                plat.close()
+
+    def test_hud_recovery_with_new_notification_never_closes_new_id(self) -> None:
+        """D-03: when recovery replaces old_id with a different new_id, pending close closes ONLY old_id."""
+        clock = [4000.0]
+        notify_ev = threading.Event()
+        close_ev = threading.Event()
+        backoff_wait_ev = threading.Event()
+        notify_return_ids = [801, 802]
+        closed_ids: list[int] = []
+
+        def _fake_notify(*, replaces_id: int, summary: str, expire_ms: int, urgency: int = 1) -> tuple[bool, int | None]:
+            del replaces_id, summary, expire_ms, urgency
+            nid = notify_return_ids.pop(0)
+            notify_ev.set()
+            return True, nid
+
+        def _fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            closed_ids.append(notify_id)
+            close_ev.set()
+            return True
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        orig_wait = plat._hud_cv.wait
+
+        def _tracking_wait(timeout: float | None = None) -> bool:
+            if timeout is not None and timeout > 0.0 and plat._hud_pending_closes and clock[0] < plat._hud_backoff_until:
+                backoff_wait_ev.set()
+            return orig_wait(timeout=timeout)
+
+        with (
+            mock.patch("agent_voice_input.platform_linux.time.monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=_fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=_fake_close),
+            mock.patch.object(plat._hud_cv, "wait", side_effect=_tracking_wait),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                # 1) Show old toast 801
+                plat.hud("initial_silence", text="! No mic", layer="toast", clear_main=False)
+                self.assertTrue(notify_ev.wait(timeout=2.0))
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: plat._hud_toast_id == 801, timeout=2.0)
+
+                # 2) Enter backoff and queue explicit hide_toast for 801
+                plat._record_hud_failure()
+                backoff_until = plat._hud_backoff_until
+                plat.hud("hide_toast")
+                self.assertTrue(backoff_wait_ev.wait(timeout=2.0))
+
+                # 3) Backoff expires and a new toast arrives, server returns DIFFERENT id 802
+                notify_ev.clear()
+                close_ev.clear()
+                clock[0] = backoff_until + 0.1
+                plat.hud("mic_no_stream", clear_main=False)
+                self.assertTrue(notify_ev.wait(timeout=2.0))
+                self.assertTrue(close_ev.wait(timeout=2.0))
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: not plat._hud_pending_closes, timeout=2.0)
+                    # Old 801 was closed, new 802 remains intact!
+                    self.assertEqual(plat._hud_toast_id, 802)
+                self.assertEqual(closed_ids, [801])
             finally:
                 plat.close()
 

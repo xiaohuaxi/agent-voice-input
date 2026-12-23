@@ -434,7 +434,6 @@ class WinShimPlatformBase(JsonlShimMixin):
         self._winmm_starting = False
         self._winmm_rpc_dispatched = False
         self._last_clipboard_paste_mono: float = 0.0
-        self._last_paste_shim_id: int = 0
         self._rec_writer: Any = None
         self._pending_winmm_lost_reason = ""
         self._pending_winmm_recovered_gaps: list[int] = []
@@ -1260,13 +1259,15 @@ class WinShimPlatformBase(JsonlShimMixin):
         tls = getattr(self, "_rpc_tls", None)
         if tls is not None:
             tls.last_sent_shim_id = 0
-        res = self._shim_rpc(
+        return self._shim_rpc(
             req, timeout_sec=timeout_sec, allow_retry=False,
             deadline=deadline, raise_not_sent=raise_not_sent,
         ) or {}
+
+    def _last_sent_paste_shim_id(self) -> int:
+        tls = getattr(self, "_rpc_tls", None)
         sent_sid = int(getattr(tls, "last_sent_shim_id", 0) or 0) if tls is not None else 0
-        self._last_paste_shim_id = sent_sid or self.current_shim_instance_id()
-        return res
+        return sent_sid or self.current_shim_instance_id()
 
     @staticmethod
     def _extract_fallback_receipt(
@@ -1318,7 +1319,9 @@ class WinShimPlatformBase(JsonlShimMixin):
             }
             if silent_focus_beep or bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
                 fb_req["suppress_beep"] = True
-            self._last_paste_shim_id = 0
+            tls = getattr(self, "_rpc_tls", None)
+            if tls is not None:
+                tls.last_sent_shim_id = 0
             try:
                 res_fb = self._dispatch_paste_rpc(fb_req, timeout_sec=5.0, deadline=rpc_deadline)
             except Exception:
@@ -1327,7 +1330,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                 return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
             clip_ok = bool(res_fb.get("clipboard"))
             fg_proc_fb = str(res_fb.get("fg_process") or "")
-            fb_sid = self._last_paste_shim_id or self.current_shim_instance_id()
+            fb_sid = self._last_sent_paste_shim_id()
             eff_cseq, eff_sid, eff_pseq, consumed = (
                 self._extract_fallback_receipt(res_fb, fb_sid) if clip_ok else (None, 0, None, ())
             )
@@ -1503,7 +1506,9 @@ class WinShimPlatformBase(JsonlShimMixin):
             req["expect_desktop_title"] = expect_desktop_title
         if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
             req["suppress_beep"] = True
-        self._last_paste_shim_id = 0
+        tls = getattr(self, "_rpc_tls", None)
+        if tls is not None:
+            tls.last_sent_shim_id = 0
         try:
             res = self._dispatch_paste_rpc(req, timeout_sec=5.0, deadline=work_deadline, raise_not_sent=True)
         except (_ShimWriteTimeout, BrokenPipeError) as exc:
@@ -1544,7 +1549,7 @@ class WinShimPlatformBase(JsonlShimMixin):
         used_clip_paste = bool(pasted and clip_ok)
         if used_clip_paste:
             self._last_clipboard_paste_mono = time.monotonic()
-        sent_sid = self._last_paste_shim_id or self.current_shim_instance_id()
+        sent_sid = self._last_sent_paste_shim_id()
         eff_cseq, eff_sid, eff_pseq, consumed = (
             self._extract_fallback_receipt(res, sent_sid) if (not pasted and clip_ok) else (None, 0, None, ())
         )
@@ -1577,8 +1582,8 @@ class WinShimPlatformBase(JsonlShimMixin):
         origin_win: ForegroundWindow,
         *,
         seq_id: int,
+        expected_fallback_id: int = 0,
         shim_instance_id: int = 0,
-        clear_after_paste_if_fallback_id: int = 0,
         expected_key_down_count: int | None = None,
         expected_paste_shortcut_seq: int | None = None,
         pre_commit_check: Callable[[], bool] | None = None,
@@ -1589,6 +1594,7 @@ class WinShimPlatformBase(JsonlShimMixin):
     ) -> tuple[str, bool]:
         if not text or (cancel_token is not None and cancel_token.is_cancelled()):
             return "aborted", False
+        eff_fb_id = max(0, int(expected_fallback_id or 0))
         writer = self._get_live_writer_for_instance(shim_instance_id)
         if writer is None or extract_windows_title_anchor(origin_win.title) is None:
             return "aborted", False
@@ -1619,8 +1625,8 @@ class WinShimPlatformBase(JsonlShimMixin):
             "deadline_ms": native_deadline_ms,
             **title_guards,
         }
-        if clear_after_paste_if_fallback_id > 0:
-            req["clear_after_paste_if_fallback_id"] = int(clear_after_paste_if_fallback_id)
+        if eff_fb_id > 0:
+            req["clear_after_paste_if_fallback_id"] = eff_fb_id
         if expected_key_down_count is not None:
             req["expected_key_down_count"] = int(expected_key_down_count)
         if expected_paste_shortcut_seq is not None:
@@ -1647,7 +1653,7 @@ class WinShimPlatformBase(JsonlShimMixin):
             return "pasted", True
         reason = str(res.get("reason") or "aborted")
         if reason == "paste_shortcut_activity":
-            if clear_after_paste_if_fallback_id > 0 and clear_after_paste_if_fallback_id in consumed:
+            if eff_fb_id > 0 and eff_fb_id in consumed:
                 return "aborted", False
             return "retry_later", False
         if reason == "send_input_partial":

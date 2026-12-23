@@ -20,7 +20,7 @@ from agent_voice_input.app_scope import (
 )
 from agent_voice_input.cancel import CancelToken
 from agent_voice_input.config import Config
-from agent_voice_input.deferred_paste import DeferredPasteController
+from agent_voice_input.deferred_paste import PendingDeliveryMailbox
 from agent_voice_input.platform_common import (
     DeferredProbeResult,
     ForegroundWindow,
@@ -934,7 +934,7 @@ class TestDeferredPasteSharedNormalizationConsistency(unittest.TestCase):
             return True
 
         now = [100.0]
-        ctrl = DeferredPasteController(
+        ctrl = PendingDeliveryMailbox(
             platform_kind="macos",
             deliver_lock=threading.Lock(),
             probe_fn=_probe,

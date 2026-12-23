@@ -213,9 +213,17 @@ class PendingDeliveryMailbox:
             try: self._log_fn(message)
             except Exception: pass
 
-    def _log_disarmed_many(self, pairs: list[tuple[int, str]]) -> None:
+    def emit_disarmed_logs(self, pairs: Iterable[tuple[int, str]]) -> None:
         for seq_id, reason in pairs:
             self._log(f"deferred_paste disarmed (seq={seq_id}, reason={reason})")
+
+    def _emit_or_collect_disarmed(
+        self, pairs: list[tuple[int, str]], disarmed_out: list[tuple[int, str]] | None
+    ) -> None:
+        if disarmed_out is not None:
+            disarmed_out.extend(pairs)
+        else:
+            self.emit_disarmed_logs(pairs)
 
     def resolve_target_key(self, origin_win: ForegroundWindow) -> TargetKey | None:
         return build_deferred_target_key(origin_win, platform_kind=self._platform_kind)
@@ -285,7 +293,7 @@ class PendingDeliveryMailbox:
                 expired_logs = self._prune_expired_locked()
                 slot = self._slots.get(key)
                 live = bool(slot and any(it is not self._inflight_item or not self._inflight_cancelled for it in slot.items))
-        self._log_disarmed_many(expired_logs)
+        self.emit_disarmed_logs(expired_logs)
         return live
 
     def has_worker_thread(self) -> bool:
@@ -298,7 +306,9 @@ class PendingDeliveryMailbox:
                 return 0
             return max((it.shim_instance_id for s in self._slots.values() for it in s.items), default=0)
 
-    def disarm_shim_through(self, shim_instance_id: int, *, reason: str = "") -> bool:
+    def disarm_shim_through(
+        self, shim_instance_id: int, *, reason: str = "", disarmed_out: list[tuple[int, str]] | None = None
+    ) -> bool:
         """Clear waiting/in-flight items belonging to ``shim_instance_id`` or older without fencing newer shims."""
         if shim_instance_id <= 0:
             return False
@@ -310,11 +320,17 @@ class PendingDeliveryMailbox:
             had_any = bool(disarmed) or hit_inflight
             if had_any:
                 self._dp_cv.notify_all()
-        self._log_disarmed_many(disarmed)
+        self._emit_or_collect_disarmed(disarmed, disarmed_out)
         return had_any
 
     def _invalidate(
-        self, seq_id: int | None, *, reason: str, close: bool = False, max_shim_instance_id: int | None = None
+        self,
+        seq_id: int | None,
+        *,
+        reason: str,
+        close: bool = False,
+        max_shim_instance_id: int | None = None,
+        disarmed_out: list[tuple[int, str]] | None = None,
     ) -> tuple[bool, threading.Thread | None]:
         pred = (
             (lambda it: it.shim_instance_id <= max_shim_instance_id)
@@ -329,27 +345,46 @@ class PendingDeliveryMailbox:
             disarmed, hit_inflight = self._filter_items_locked(pred, reason, cancel_inflight=True)
             had_any, th = bool(disarmed) or hit_inflight or (max_shim_instance_id is None and self._inflight_item is not None), self._thread
             self._dp_cv.notify_all()
-        self._log_disarmed_many(disarmed)
+        self._emit_or_collect_disarmed(disarmed, disarmed_out)
         return had_any, th
 
-    def invalidate_through(self, seq_id: int, *, reason: str = "", max_shim_instance_id: int | None = None) -> bool:
+    def invalidate_through(
+        self,
+        seq_id: int,
+        *,
+        reason: str = "",
+        max_shim_instance_id: int | None = None,
+        disarmed_out: list[tuple[int, str]] | None = None,
+    ) -> bool:
         """Clear waiting slots (optionally scoped to ``<= max_shim_instance_id``) and reject late items ``<= seq_id``."""
         return self._invalidate(
             seq_id,
             reason=_normalize_external_reason(reason, "invalidated"),
             max_shim_instance_id=max_shim_instance_id,
+            disarmed_out=disarmed_out,
         )[0]
 
-    def cancel_matching(self, seq_id: int | None = None, *, reason: str = "", through_seq: int | None = None) -> bool:
+    def cancel_matching(
+        self,
+        seq_id: int | None = None,
+        *,
+        reason: str = "",
+        through_seq: int | None = None,
+        disarmed_out: list[tuple[int, str]] | None = None,
+    ) -> bool:
         """Cancel a specific ``seq_id`` (leaving other slots untouched) or clear all when ``seq_id is None``."""
         eff_reason = _normalize_external_reason(reason, "manual_cancel")
         if seq_id is None:
-            return self.invalidate_through(self._invalid_through_seq if through_seq is None else int(through_seq), reason=eff_reason)
+            return self.invalidate_through(
+                self._invalid_through_seq if through_seq is None else int(through_seq),
+                reason=eff_reason,
+                disarmed_out=disarmed_out,
+            )
         with self._dp_lock:
             disarmed, hit_inflight = self._filter_items_locked(lambda it: it.seq_id == seq_id, eff_reason, cancel_inflight=True)
             if matched := bool(disarmed) or hit_inflight:
                 self._dp_cv.notify_all()
-        self._log_disarmed_many(disarmed)
+        self._emit_or_collect_disarmed(disarmed, disarmed_out)
         return matched
 
     def note_consumed_fallback_ids(self, consumed_ids: Iterable[int], *, shim_instance_id: int = 0) -> int:
@@ -364,7 +399,7 @@ class PendingDeliveryMailbox:
             )
             if disarmed or hit_inflight:
                 self._dp_cv.notify_all()
-        self._log_disarmed_many(disarmed)
+        self.emit_disarmed_logs(disarmed)
         return len(disarmed)
 
     def wake(self) -> None:
@@ -373,8 +408,10 @@ class PendingDeliveryMailbox:
                 self._wake_immediate = True
                 self._dp_cv.notify_all()
 
-    def shutdown(self, *, through_seq: int | None = None) -> threading.Thread | None:
-        return self._invalidate(through_seq, reason="close", close=True)[1]
+    def shutdown(
+        self, *, through_seq: int | None = None, disarmed_out: list[tuple[int, str]] | None = None
+    ) -> threading.Thread | None:
+        return self._invalidate(through_seq, reason="close", close=True, disarmed_out=disarmed_out)[1]
 
     def close(self, timeout_sec: float = 2.0) -> None:
         if (th := self.shutdown()) is not None and th.is_alive() and th is not threading.current_thread():
@@ -490,7 +527,7 @@ class PendingDeliveryMailbox:
         if thread_to_start is not None:
             thread_to_start.start()
 
-        self._log_disarmed_many(evicted_logs)
+        self.emit_disarmed_logs(evicted_logs)
         self._log(f"deferred_paste armed (seq={seq_id}, target={_deferred_target_label(origin_win, channel)}, timeout_sec={timeout_sec}, mode={mode})")
         return True
 
@@ -515,13 +552,13 @@ class PendingDeliveryMailbox:
                 if (rem := end_ts - self._clock_fn()) <= 0.0:
                     return True
                 self._dp_cv.wait(timeout=min(rem, max(0.005, self._remaining_sec(item))))
-        self._log_disarmed_many(expired_logs)
+        self.emit_disarmed_logs(expired_logs)
         return False
 
     def _disarm_where(self, pred: Callable[[_PendingItem], bool], reason: str, *, only_key: TargetKey | None = None) -> None:
         with self._dp_lock:
             disarmed = self._filter_items_locked(pred, reason, only_key=only_key)[0]
-        self._log_disarmed_many(disarmed)
+        self.emit_disarmed_logs(disarmed)
 
     def _snapshot_shim_items(self, shim_id: int) -> tuple[_PendingItem, ...]:
         with self._dp_lock:
@@ -641,7 +678,6 @@ class PendingDeliveryMailbox:
             try:
                 raw_res = self._deliver_fn(
                     item.text, item.origin_win, seq_id=item.seq_id, expected_fallback_id=item.fallback_id,
-                    expected_clipboard_seq=item.fallback_id, clear_after_paste_if_fallback_id=item.fallback_id,
                     shim_instance_id=item.shim_instance_id, expected_key_down_count=base_key,
                     expected_paste_shortcut_seq=post.paste_shortcut_seq, pre_commit_check=_pre_commit_ok,
                     on_consumed_fallback_ids=lambda ids: self.note_consumed_fallback_ids(ids, shim_instance_id=item.shim_instance_id),
@@ -786,7 +822,7 @@ class PendingDeliveryMailbox:
                         title_hwnds=dict.fromkeys(h.origin_win.hwnd for _, h, m, aw in mac_slots_snap if h.origin_win.hwnd > 0 and ((m == "same_window_away" and aw) or mac_hwnd_counts.get(h.origin_win.hwnd, 0) > 1)),
                         win_hwnds=dict.fromkeys(self._slots[k].items[0].origin_win.hwnd for k, _ in win_slots_snap if self._slots[k].items[0].origin_win.hwnd > 0),
                     )
-            self._log_disarmed_many(expired_logs)
+            self.emit_disarmed_logs(expired_logs)
             if shim_id <= 0 or self._is_paused():
                 continue
             if (probe := self._safe_probe(shim_id, **probe_kw)) is None:
@@ -823,6 +859,3 @@ class PendingDeliveryMailbox:
                 matched_key = self._select_macos_slot_for_probe(probe, mac_slots_snap)
             if matched_key is not None:
                 self._attempt_deliver_slot(matched_key, probe, probe_items)
-
-
-DeferredPasteController = PendingDeliveryMailbox
