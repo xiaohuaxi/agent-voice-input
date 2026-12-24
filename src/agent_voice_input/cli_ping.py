@@ -558,10 +558,47 @@ def _probe_stage_ping(
             safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=tuple(s for s in (*creds.all_secret_values(), tok_secret) if s))[:160]
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
     if prov == "codex-cli":
-        from .refiner_codex_cli import CodexCliRefiner
-
         codex_budget = max(0.05, float(timeout_sec))
         raw_target = (target_model or "").strip()
+        if stage == "asr":
+            from .asr_providers import CodexCliAudioProvider
+
+            model_for_ping = (
+                raw_target
+                if (
+                    raw_target
+                    and (
+                        cfg.asr.has_explicit_model("codex-cli")
+                        or raw_target != cfg.asr.effective_model("codex-cli")
+                    )
+                )
+                else ""
+            )
+            effort_for_ping = (
+                cfg.asr.effort if cfg.asr.has_explicit_effort("codex-cli") else ""
+            )
+            ping_cfg = dataclasses.replace(
+                cfg,
+                asr=dataclasses.replace(
+                    cfg.asr,
+                    provider="codex-cli",
+                    model=model_for_ping,
+                    effort=effort_for_ping,
+                    timeout_sec=min(float(cfg.asr.timeout_sec), codex_budget),
+                ),
+                refiner=dataclasses.replace(cfg.refiner, fast=False),
+            )
+            asr_codex = CodexCliAudioProvider(ping_cfg, creds, env=env)
+            try:
+                return asr_codex.probe_ping(
+                    timeout_sec=codex_budget,
+                    cancel_token=cancel_token,
+                )
+            finally:
+                asr_codex.close()
+
+        from .refiner_codex_cli import CodexCliRefiner
+
         model_for_ping = (
             raw_target
             if (

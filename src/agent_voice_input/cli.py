@@ -38,7 +38,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_sub: bool = False) -> No
         "--asr",
         "--asr-provider",
         dest="asr",
-        help="Override Stage 1 ASR provider (auto|dashscope|doubao|openrouter|gemini|openai|deepseek|groq|siliconflow|openai-compatible)",
+        help="Override Stage 1 ASR provider (auto|dashscope|doubao|openrouter|gemini|openai|deepseek|groq|siliconflow|openai-compatible|codex-cli)",
         **kw,
     )
     p.add_argument("--asr-model", dest="asr_model", help="Override Stage 1 ASR model", **kw)
@@ -896,6 +896,7 @@ def _format_status_human(
 ) -> list[str]:
     """Render ``status`` response as aligned human-readable rows (never emits spoken prose)."""
     from .cli_common import (
+        _format_codex_cli_audio_quota_notice,
         _format_codex_cli_upgrade_tip,
         _format_pipeline_rows,
         _kv_line,
@@ -918,6 +919,8 @@ def _format_status_human(
         pipe = resp.get("pipeline")
         if isinstance(pipe, Mapping) and pipe:
             lines.extend(_format_pipeline_rows(pipe, cfg=cfg, creds=creds, include_effort=True))
+            if codex_quota := _format_codex_cli_audio_quota_notice(pipe):
+                lines.append(_kv_line("Quota", codex_quota))
 
         live_hk = resp.get("hotkey")
         if isinstance(live_hk, Mapping) and live_hk.get("backend") == "linux_desktop":

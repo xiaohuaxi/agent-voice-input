@@ -742,12 +742,19 @@ def encode_wav_to_mp3_bytes(
     *,
     ffmpeg_bin: str = "/usr/bin/ffmpeg",
     timeout_sec: float = 15.0,
+    bitrate_kbps: int = 64,
     env: Mapping[str, str] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> bytes | None:
-    """Compress PCM WAV bytes in-memory to 16 kHz mono 64 kbps MP3; returns None on failure, cancel, or non-shrink."""
+    """Compress PCM WAV bytes in-memory to 16 kHz mono MP3 (default 64 kbps); returns None on failure, cancel, or non-shrink."""
+    if (
+        isinstance(bitrate_kbps, bool)
+        or not isinstance(bitrate_kbps, int)
+        or not (8 <= bitrate_kbps <= 320)
+    ):
+        raise ValueError(f"bitrate_kbps must be an int in [8, 320], got {bitrate_kbps!r}")
     eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
     if (
         not wav_bytes
@@ -763,7 +770,7 @@ def encode_wav_to_mp3_bytes(
         cmd = [
             exe, "-nostdin", "-hide_banner", "-loglevel", "error",
             "-f", "wav", "-i", "pipe:0", "-vn", "-ac", "1", "-ar", str(TARGET_SAMPLE_RATE),
-            "-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3", "pipe:1",
+            "-c:a", "libmp3lame", "-b:a", f"{bitrate_kbps}k", "-f", "mp3", "pipe:1",
         ]
         res = _run_bounded_ffmpeg_pipe(
             cmd, safe_env=safe_env, relative_timeout_sec=float(timeout_sec),

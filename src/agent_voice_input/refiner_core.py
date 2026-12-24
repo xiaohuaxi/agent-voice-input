@@ -647,10 +647,24 @@ def attach_single_hop_context(
     allow_prior: bool | None = None,
     optional_deadline: float | None = None,
     cancel_token: Any = None,
+    general_history: Sequence[str] = (),
+    general_history_eviction_epoch: int = 0,
+    general_app_bucket: str = "",
+    origin_drifted: bool = False,
+    isolate_session: bool = False,
+    allow_fast: bool = True,
 ) -> AsrContext:
     eff_mode = (mode or "agent").strip().lower() or "agent"
     vocab_blk = vocabulary_hints.strip()
     if eff_mode == "general":
+        gh_allowed = bool(
+            cfg.refiner.general_history.enabled and not origin_drifted and not isolate_session
+        )
+        gh_tuple = (
+            tuple(str(b) for b in general_history if str(b).strip())
+            if gh_allowed
+            else ()
+        )
         return replace(
             base_ctx,
             git_status="",
@@ -662,6 +676,15 @@ def attach_single_hop_context(
             dynamic_hotwords=(),
             builtin_hotwords=(),
             tail_vocabulary="",
+            session_key="",
+            general_history=gh_tuple,
+            general_history_eviction_epoch=(int(general_history_eviction_epoch) if gh_allowed else 0),
+            general_app_bucket=(
+                general_app_bucket if (not origin_drifted and not isolate_session) else ""
+            ),
+            origin_drifted=bool(origin_drifted),
+            isolate_session=bool(isolate_session),
+            allow_fast=bool(allow_fast),
         )
     context_blocks, git_ctx = build_refiner_context_chunks(
         cfg,
@@ -684,6 +707,13 @@ def attach_single_hop_context(
         git_block=format_workspace_git_block(git_ctx),
         mode=eff_mode,
         single_hop_prepared=True,
+        session_key="" if (origin_drifted or isolate_session) else session_key,
+        general_history=(),
+        general_history_eviction_epoch=0,
+        general_app_bucket="",
+        origin_drifted=bool(origin_drifted),
+        isolate_session=bool(isolate_session),
+        allow_fast=bool(allow_fast),
     )
 
 
@@ -1417,9 +1447,14 @@ class NoopRefiner(BaseRefiner):
                 cached_input_tokens=asr_input.cached_input_tokens,
                 output_tokens=asr_input.output_tokens,
                 reasoning_tokens=asr_input.reasoning_tokens,
+                init_ms=asr_input.init_ms,
                 context_chars=asr_input.context_chars,
                 context_chunks=asr_input.context_chunks,
                 audio_tokens=asr_input.audio_tokens,
+                used_prior_session=asr_input.used_prior_session,
+                thought_chunks=asr_input.thought_chunks,
+                thought_chars=asr_input.thought_chars,
+                lock_wait_ms=asr_input.lock_wait_ms,
             )
         return RefinerResult(
             strip_lenticular_artifacts(draft).strip(),

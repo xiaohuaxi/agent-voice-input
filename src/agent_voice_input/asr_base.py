@@ -400,6 +400,12 @@ def _coerce_context(
             if isinstance(raw_blocks, str) and raw_blocks.strip()
             else tuple(str(b) for b in raw_blocks if str(b).strip())
         )
+        raw_gh = ctx.get("general_history") or ()
+        gh_tuple = (
+            (str(raw_gh),)
+            if isinstance(raw_gh, str) and raw_gh.strip()
+            else tuple(str(b) for b in raw_gh if str(b).strip())
+        )
         as_dc = AsrContext(
             hotwords=hw_list,
             git_status=str(ctx.get("git_status") or ""),
@@ -418,6 +424,12 @@ def _coerce_context(
                 if ctx.get("tail_vocabulary") is not None
                 else None
             ),
+            session_key=str(ctx.get("session_key") or ""),
+            general_app_bucket=str(ctx.get("general_app_bucket") or ""),
+            origin_drifted=bool(ctx.get("origin_drifted", False)),
+            isolate_session=bool(ctx.get("isolate_session", False)),
+            allow_fast=bool(ctx.get("allow_fast", True)),
+            general_history=gh_tuple,
         )
         return _coerce_context(as_dc, env=env, personal_table=personal_table)
     raise TypeError(f"unsupported context type: {type(ctx).__name__}")
@@ -571,6 +583,7 @@ def _prepare_single_hop_audio(
     *,
     ffmpeg_bin: str = "/usr/bin/ffmpeg",
     timeout_sec: float = 15.0,
+    bitrate_kbps: int = 64,
     env: Mapping[str, str] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
@@ -580,6 +593,7 @@ def _prepare_single_hop_audio(
             wav_bytes,
             ffmpeg_bin=ffmpeg_bin,
             timeout_sec=timeout_sec,
+            bitrate_kbps=bitrate_kbps,
             env=env,
             is_cancelled=is_cancelled,
             cancel_token=cancel_token,
@@ -766,7 +780,9 @@ def _compose_stt_prompt_text(
 class BaseAsrProvider:
     provider_name: str = "base"
     single_hop: bool = False
+    supports_general_history: bool = False
     max_chunk_sec: float | None = None
+    max_chunk_concurrency: int | None = None
 
     def __init__(
         self,
@@ -1154,4 +1170,7 @@ class BaseAsrProvider:
         cancel_token: CancelToken | None = None,
     ) -> AsrResult:
         raise NotImplementedError
+
+    def close(self) -> None:
+        return None
 

@@ -691,6 +691,21 @@ def _is_single_hop_asr_provider(eff_asr: BaseAsrProvider) -> bool:
     )
 
 
+def _is_codex_cli_single_hop_asr(
+    cfg: Config,
+    asr_provider: Any = None,
+    *,
+    resolved_asr_provider: str = "",
+) -> bool:
+    """Return True when Stage 1 runs codex-cli native audio single-hop (Stage 2 uses NoopRefiner, max 1 worker)."""
+    if cfg.refiner.force_on_single_hop:
+        return False
+    if asr_provider is not None:
+        prov = str(getattr(asr_provider, "provider_name", "") or "").strip().lower()
+        return prov == "codex-cli" and bool(getattr(asr_provider, "single_hop", False))
+    return (resolved_asr_provider or "").strip().lower() == "codex-cli"
+
+
 def _existing_recoverable_retry_audio(
     raw_wav: bytes | str | Path,
     runtime_dir: Path | None,
@@ -808,6 +823,44 @@ def _transcribe_wav_chunks(
     chunk_retry_reasons: list[tuple[str, ...]] = [()] * len(infos)
     first_exc_lock = threading.Lock()
     first_exc: list[BaseException] = []
+    drop_fn = getattr(eff_asr, "drop_audio_thread", None)
+    has_drop_fn = callable(drop_fn)
+    asr_env = getattr(eff_asr, "env", None) if has_drop_fn else None
+    asr_cfg = getattr(eff_asr, "cfg", None) if has_drop_fn else None
+    asr_creds = getattr(eff_asr, "creds", None) if has_drop_fn else None
+    extra_sec = (
+        tuple(asr_creds.all_secret_values())
+        if has_drop_fn and asr_creds is not None
+        else ()
+    )
+    secret_drop_floor = 0
+
+    def _check_cumulative_secret() -> None:
+        nonlocal secret_drop_floor
+        if not has_drop_fn:
+            return
+        with first_exc_lock:
+            start = secret_drop_floor
+            slice_texts = [
+                r.text for r in results[start:] if r is not None and r.text.strip()
+            ]
+            next_floor = start
+            while next_floor < len(results) and results[next_floor] is not None:
+                next_floor += 1
+        if not slice_texts:
+            return
+        merged_so_far = _join_chunk_texts(slice_texts)
+        if (
+            merged_so_far
+            and redact_secrets(merged_so_far, asr_env, cfg=asr_cfg, extra_secrets=extra_sec)
+            != merged_so_far
+        ):
+            with first_exc_lock:
+                secret_drop_floor = max(secret_drop_floor, next_floor)
+            try:
+                drop_fn(asr_ctx)
+            except Exception:
+                pass
 
     def _outer_cancelled() -> bool:
         return cancel_check is not None and cancel_check()
@@ -841,6 +894,9 @@ def _transcribe_wav_chunks(
                             chunk_retries[idx] = r_used
                         if r_reasons:
                             chunk_retry_reasons[idx] = r_reasons
+                with first_exc_lock:
+                    results[idx] = res
+                _check_cumulative_secret()
                 return res
             except OperationCancelled as cancel_exc:
                 r_used = max(0, int(getattr(cancel_exc, "retries_used", 0) or 0))
@@ -877,8 +933,14 @@ def _transcribe_wav_chunks(
                     batch_tok.cancel("sibling_failed")
                 raise
 
+        prov_conc = getattr(eff_asr, "max_chunk_concurrency", None)
+        eff_concurrency = (
+            min(MAX_ASR_CHUNK_CONCURRENCY, prov_conc)
+            if isinstance(prov_conc, int) and not isinstance(prov_conc, bool) and prov_conc > 0
+            else MAX_ASR_CHUNK_CONCURRENCY
+        )
         pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(MAX_ASR_CHUNK_CONCURRENCY, len(infos))
+            max_workers=min(eff_concurrency, len(infos))
         )
         all_done = False
         outer_aborted = False
@@ -965,6 +1027,7 @@ def _transcribe_wav_chunks(
                 if merged_chunk_reasons:
                     state_out.asr_retry_reasons = merged_chunk_reasons
             pool.shutdown(wait=all_done, cancel_futures=True)
+            _check_cumulative_secret()
 
     try:
         _raise_if_cancelled(cancel_token, cancel_check=cancel_check)
@@ -1035,6 +1098,11 @@ def _transcribe_wav_chunks(
             duration_ms=_sum_opt([r.duration_ms for r in non_null]),
             recitation_rescued=any(r.recitation_rescued for r in non_null),
             retry_reasons=merged_retry_reasons,
+            init_ms=sum(max(0, int(r.init_ms)) for r in non_null),
+            lock_wait_ms=sum(max(0, int(r.lock_wait_ms)) for r in non_null),
+            used_prior_session=any(bool(r.used_prior_session) for r in non_null),
+            thought_chunks=sum(max(0, int(r.thought_chunks)) for r in non_null),
+            thought_chars=sum(max(0, int(r.thought_chars)) for r in non_null),
         ),
         len(infos),
         chunk_secs,
@@ -1739,9 +1807,13 @@ def _resolve_stage1_context(
     seq_id: int | None = None,
     optional_soft_cap_sec: float = LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC,
     attach_single_hop: bool = False,
+    attach_general_history: bool = False,
     known_cwds_override: Sequence[str] | None = None,
     grokbot_origin_selection: GrokbotSelection | None = None,
     grokbot_origin_checked: bool = False,
+    general_history: GeneralHistoryStore | None = None,
+    isolate_session: bool = False,
+    allow_fast: bool = True,
 ) -> Any:
     """Shared real window routing, session/IDE/desktop context resolution, and hotwords builder."""
     t_sync0 = time.monotonic()
@@ -2158,11 +2230,45 @@ def _resolve_stage1_context(
     st.asr_ctx_dialog = asr_ctx.dialog_text
     if attach_single_hop:
         _checkpoint()
+        eff_isolate = bool(isolate_session or audio_source in ("selftest_wav", "probe_route"))
+        eff_allow_fast = bool(allow_fast and audio_source not in ("selftest_wav", "probe_route"))
+        real_skey = _snap_state_key(st.snap)
+        is_ephemeral_ws = _is_ephemeral_workspace_snapshot(st.snap)
+        sh_tracker: Any = tracker if (st.snap is not None or st.workspace_cwd) else None
+        sh_skey = "" if (is_ephemeral_ws or eff_isolate) else real_skey
+        if (is_ephemeral_ws or eff_isolate) and real_skey and sh_tracker is not None:
+            sh_tracker = _IsolatedSessionTrackerView(
+                sh_tracker,
+                real_skey,
+                allow_prior=(st.snap.cold_start_prior_eligible if st.snap is not None else True),
+            )
+        sh_general_history: tuple[str, ...] = ()
+        sh_general_history_eviction_epoch = 0
+        sh_general_app_bucket = ""
+        if (
+            attach_general_history
+            and eff_mode == "general"
+            and cfg.refiner.general_history.enabled
+            and not st.win.origin_drifted
+            and not eff_isolate
+        ):
+            if general_history is not None and general_history.enabled:
+                sh_general_history, sh_general_history_eviction_epoch = (
+                    general_history.snapshot_with_epoch(
+                        process=st.win.process,
+                        bundle_id=st.win.bundle_id,
+                    )
+                )
+            if cfg.refiner.general_history.scope == "app":
+                sh_general_app_bucket = normalize_app_bucket_id(
+                    process=st.win.process,
+                    bundle_id=st.win.bundle_id,
+                )
         asr_ctx = attach_single_hop_context(
             cfg,
             asr_ctx,
-            tracker=tracker if (st.snap is not None or st.workspace_cwd) else None,
-            session_key=_snap_state_key(st.snap),
+            tracker=sh_tracker,
+            session_key=sh_skey,
             mode=eff_mode,
             workspace_cwd=st.workspace_cwd,
             vocabulary_hints=st.vocabulary_hints,
@@ -2170,6 +2276,12 @@ def _resolve_stage1_context(
             allow_prior=(st.snap.cold_start_prior_eligible if st.snap is not None else None),
             optional_deadline=stage1_opt_dl,
             cancel_token=eff_cancel,
+            general_history=sh_general_history,
+            general_history_eviction_epoch=sh_general_history_eviction_epoch,
+            general_app_bucket=sh_general_app_bucket,
+            origin_drifted=bool(st.win.origin_drifted),
+            isolate_session=eff_isolate,
+            allow_fast=eff_allow_fast,
         )
         _checkpoint()
         if eff_mode != "general" and any(
@@ -2280,6 +2392,9 @@ def _execute_stage1(
     origin_probe: _OriginWindowProbe | None = None,
     origin_resolve_timeout_sec: float = 4.0,
     gate_done: bool = False,
+    general_history: GeneralHistoryStore | None = None,
+    isolate_session: bool = False,
+    allow_fast: bool = True,
 ) -> None:
     def _checkpoint() -> None:
         _raise_if_cancelled(
@@ -2333,9 +2448,16 @@ def _execute_stage1(
         cancel_token=cancel_token,
         seq_id=seq_id,
         attach_single_hop=_is_single_hop_asr_provider(eff_asr),
+        attach_general_history=bool(
+            _is_single_hop_asr_provider(eff_asr)
+            and getattr(eff_asr, "supports_general_history", False)
+        ),
         known_cwds_override=known_cwds_override,
         grokbot_origin_selection=grokbot_origin_sel,
         grokbot_origin_checked=grokbot_origin_checked,
+        general_history=general_history,
+        isolate_session=isolate_session,
+        allow_fast=allow_fast,
     )
 
     _checkpoint()
@@ -2414,6 +2536,7 @@ def _maybe_commit_general_history(
     paste_out: PasteOutcome | None,
     ref_res: RefinerResult | None,
     final_text: str,
+    asr_provider: Any = None,
     refiner: Any = None,
     refiner_provider: str = "",
     redact_text_fn: Callable[[str], str] | None = None,
@@ -2422,6 +2545,12 @@ def _maybe_commit_general_history(
     on_committed: Callable[[], None] | None = None,
 ) -> bool:
     """Strictly admit confirmed pasted ``general`` refined text (including single-hop passthrough)."""
+    is_single_hop_history_asr = bool(
+        ref_res is not None
+        and ref_res.used_fallback == "single_hop_passthrough"
+        and getattr(asr_provider, "single_hop", False)
+        and getattr(asr_provider, "supports_general_history", False)
+    )
     if (
         general_history is None
         or not general_history.enabled
@@ -2436,7 +2565,7 @@ def _maybe_commit_general_history(
         or st.asr_missed_chunks != 0
         or ref_res is None
         or not final_text.strip()
-        or _is_refiner_disabled(refiner, refiner_provider)
+        or (not is_single_hop_history_asr and _is_refiner_disabled(refiner, refiner_provider))
     ):
         return False
     is_valid_ref = (
@@ -2855,6 +2984,7 @@ def run_pipeline_once(
     isolate_refiner_session: bool = False,
     origin_probe: _OriginWindowProbe | None = None,
     build_id: str | None = None,
+    resolved_asr_provider: str | None = None,
     resolved_refiner_provider: str | None = None,
     recent_utterances: RecentUtteranceBuffer | None = None,
     allow_fast: bool = True,
@@ -2869,15 +2999,27 @@ def run_pipeline_once(
         context_max_chars=cfg.refiner.context_max_chars,
         cold_start_fallback=cfg.refiner.cold_start_fallback,
     )
-    eff_asr = asr_provider or create_asr_provider(cfg, eff_creds, env=eff_env)
-    owns_refiner = refiner is None
-    eff_refiner = refiner or create_refiner(
+    owns_asr = asr_provider is None
+    eff_asr = asr_provider or create_asr_provider(
         cfg,
         eff_creds,
-        env=env,
+        env=eff_env,
         runtime_dir=runtime_dir,
-        resolved_provider=resolved_refiner_provider,
+        resolved_provider=resolved_asr_provider,
     )
+    owns_refiner = refiner is None
+    if refiner is not None:
+        eff_refiner = refiner
+    elif _is_codex_cli_single_hop_asr(cfg, eff_asr):
+        eff_refiner = NoopRefiner()
+    else:
+        eff_refiner = create_refiner(
+            cfg,
+            eff_creds,
+            env=env,
+            runtime_dir=runtime_dir,
+            resolved_provider=resolved_refiner_provider,
+        )
     can_save_failed = runtime_dir is not None and audio_source not in ("file", "selftest_wav", "retry")
     local_archive_threads: list[threading.Thread] = []
     once_archive_stop_evt = threading.Event() if archive_sink is None else None
@@ -2975,6 +3117,9 @@ def run_pipeline_once(
                 archive_sink=eff_sink,
                 known_cwds_override=known_cwds_override,
                 origin_probe=origin_probe,
+                general_history=None,
+                isolate_session=isolate_refiner_session,
+                allow_fast=(allow_fast is True and audio_source not in ("selftest_wav", "probe_route")),
             )
             if st.skipped_reason:
                 sr = st.skipped_reason
@@ -3244,6 +3389,10 @@ def run_pipeline_once(
     finally:
         if owns_refiner:
             eff_refiner.close()
+        if owns_asr:
+            close_asr = getattr(eff_asr, "close", None)
+            if callable(close_asr):
+                close_asr()
         if owns_tracker and (tr_cl := getattr(eff_tracker, "close", None)) is not None:
             tr_cl()
         if local_archive_threads:
@@ -3997,6 +4146,7 @@ def finalize_commit_slot_outcome(
         paste_out=paste_out,
         ref_res=ref_res,
         final_text=final_text,
+        asr_provider=asr_provider,
         refiner=refiner,
         refiner_provider=refiner_provider,
         redact_text_fn=redact_text_fn,

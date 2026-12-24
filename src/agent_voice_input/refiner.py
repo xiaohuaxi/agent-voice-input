@@ -653,6 +653,7 @@ class PipelineSnapshot:
     oauth_status: Mapping[str, Any] = field(repr=False)
     codex_cli_status: Mapping[str, Any] | None
     provider: str
+    asr_provider: str = ""
 
     def explain(
         self,
@@ -660,6 +661,7 @@ class PipelineSnapshot:
         env: Mapping[str, str] | None = None,
         *,
         resolved_provider: str | None = None,
+        resolved_asr_provider: str | None = None,
     ) -> dict[str, Any]:
         return _config_mod.explain_pipeline_selection(
             cfg,
@@ -667,6 +669,11 @@ class PipelineSnapshot:
             env=env,
             oauth_status=self.oauth_status,
             codex_cli_status=self.codex_cli_status,
+            resolved_asr_provider=(
+                resolved_asr_provider
+                if resolved_asr_provider is not None
+                else (self.asr_provider or None)
+            ),
             resolved_refiner_provider=(
                 resolved_provider if resolved_provider is not None else self.provider
             ),
@@ -683,7 +690,7 @@ def resolve_pipeline_snapshot(
     codex_deadline: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> PipelineSnapshot:
-    """Resolve credentials, ChatGPT OAuth status, codex-cli probe, and refiner provider in one pass."""
+    """Resolve credentials, ChatGPT OAuth status, codex-cli probe, and ASR/refiner providers in one pass."""
     from .refiner_codex_cli import resolve_codex_cli_status
 
     resolved_creds = (
@@ -695,10 +702,15 @@ def resolve_pipeline_snapshot(
         else _config_mod.inspect_chatgpt_oauth_status(env=env)
     )
     if codex_deadline is not None:
+        asr_cfg = cfg.asr.canonical_provider()
         prov_cfg = _config_mod.normalize_refiner_provider(cfg.refiner.provider)
-        needs_probe = prov_cfg == "codex-cli" or (
-            prov_cfg == "auto"
-            and _config_mod.needs_codex_cli_auto_probe(cfg, env, resolved_oauth)
+        needs_probe = (
+            asr_cfg == "codex-cli"
+            or prov_cfg == "codex-cli"
+            or (
+                prov_cfg == "auto"
+                and _config_mod.needs_codex_cli_auto_probe(cfg, env, resolved_oauth)
+            )
         )
         if not needs_probe:
             codex_status = None
@@ -730,6 +742,13 @@ def resolve_pipeline_snapshot(
             if codex_timeout_sec is not None
             else resolve_codex_cli_status(cfg, env=env, oauth_status=resolved_oauth)
         )
+    asr_provider = _config_mod.select_asr_provider(
+        cfg,
+        resolved_creds,
+        env=env,
+        oauth_status=resolved_oauth,
+        codex_cli_status=codex_status,
+    )
     provider = _config_mod.select_refiner_provider(
         cfg,
         resolved_creds,
@@ -742,6 +761,7 @@ def resolve_pipeline_snapshot(
         oauth_status=resolved_oauth,
         codex_cli_status=codex_status,
         provider=provider,
+        asr_provider=asr_provider,
     )
 
 

@@ -12,6 +12,8 @@ from .cli_common import (
     _chatgpt_status_category,
     _format_agy_opt_in_tip,
     _format_auth_login_cmd,
+    _format_codex_cli_audio_opt_in_tip,
+    _format_codex_cli_audio_quota_notice,
     _format_codex_cli_upgrade_tip,
     _format_pipeline_rows,
     _is_personal_hotwords_target,
@@ -1168,6 +1170,10 @@ def _cmd_init(
     asr_ready = bool(pipe["asr"]["ready"])
     codex_tip = _format_codex_cli_upgrade_tip(pipe, cfg=eff_cfg, env=eff_env)
     agy_tip = _format_agy_opt_in_tip(pipe, cfg=eff_cfg, env=eff_env)
+    codex_audio_quota = _format_codex_cli_audio_quota_notice(pipe)
+    codex_audio_opt_tip = _format_codex_cli_audio_opt_in_tip(
+        pipe, cfg=eff_cfg, env=eff_env, codex_cli_status=pipe_snap.codex_cli_status
+    )
 
     if cli_cfg_str:
         if plat_tag == "windows":
@@ -1184,6 +1190,8 @@ def _cmd_init(
         if plat_tag == "windows"
         else f"{doc_cmd} && {start_cmd}"
     )
+    asr_info = pipe.get("asr") if isinstance(pipe.get("asr"), Mapping) else {}
+    asr_is_codex_cli = str(asr_info.get("provider") or "").strip().lower() == "codex-cli"
     ref_info = pipe.get("refiner") if isinstance(pipe.get("refiner"), Mapping) else {}
     ref_unsafe_err = str(ref_info.get("unsafe_cli_error") or "").strip()
     ref_unsafe_var = str(ref_info.get("unsafe_cli_var") or "").strip()
@@ -1209,11 +1217,14 @@ def _cmd_init(
                 )
             )
         elif host_dep_missing:
-            print(_kv_line("Status", "Stage 1 key found, but host dependency missing (see Warning above)"))
+            asr_ready_lbl = "Stage 1 ASR ready" if asr_is_codex_cli else "Stage 1 key found"
+            print(_kv_line("Status", f"{asr_ready_lbl}, but host dependency missing (see Warning above)"))
         else:
             print(_kv_line("Status", "ready out of the box (local check; run 'doctor --ping' to verify connectivity)"))
         for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds, env=eff_env, show_auto_source=True):
             print(row)
+        if codex_audio_quota:
+            print(_kv_line("Quota", codex_audio_quota))
         if ref_unsafe_err:
             unsafe_var = ref_unsafe_var or ("AGY_BIN" if str(ref_info.get("provider") or "") == "agy" else "CODEX_BIN")
             print(
@@ -1266,6 +1277,35 @@ def _cmd_init(
                     verify_and_start_cmd,
                 )
             )
+    elif asr_is_codex_cli:
+        asr_unsafe_err = str(asr_info.get("unsafe_cli_error") or "").strip()
+        asr_unsafe_var = str(asr_info.get("unsafe_cli_var") or "").strip() or "CODEX_BIN"
+        c_state = str(asr_info.get("codex_cli_state") or "").strip().lower()
+        c_reason = str(asr_info.get("reason") or "").strip()
+        if asr_unsafe_err:
+            print(
+                _kv_line(
+                    "Status",
+                    f"Stage 1 {asr_unsafe_var} path is unsafe (fix before starting)",
+                )
+            )
+            next_codex = f"fix {asr_unsafe_var} (or switch [asr].provider), then run '{doc_cmd}'"
+        elif c_state == "not_logged_in":
+            print(_kv_line("Status", 'asr.provider = "codex-cli" configured, but Codex CLI is not logged in'))
+            next_codex = f"run 'codex login' (with a ChatGPT subscription), then run '{verify_and_start_cmd}'"
+        elif c_state == "missing_cli":
+            print(_kv_line("Status", 'asr.provider = "codex-cli" configured, but \'codex\' CLI not found in PATH'))
+            next_codex = f"install Codex CLI ('codex') or set CODEX_BIN (or switch [asr].provider), then run '{doc_cmd}'"
+        elif c_state == "other_auth":
+            print(_kv_line("Status", 'asr.provider = "codex-cli" requires a ChatGPT subscription login'))
+            next_codex = f"re-login via 'codex login' with a ChatGPT subscription (or switch [asr].provider), then run '{doc_cmd}'"
+        else:
+            detail_txt = c_reason or "status probe failed"
+            print(_kv_line("Status", f'asr.provider = "codex-cli" is not ready ({detail_txt})'))
+            next_codex = f"verify 'codex login status' works (or switch [asr].provider), then run '{doc_cmd}'"
+        for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds, env=eff_env, show_auto_source=True):
+            print(row)
+        print(_kv_line("Next", next_codex))
     else:
         if stage2_only := _stage2_only_key_labels(eff_cfg, creds):
             key_names = ", ".join(stage2_only)
@@ -1280,6 +1320,8 @@ def _cmd_init(
             print(ref_row)
         if codex_tip:
             print(_kv_line("Tip", codex_tip))
+        if codex_audio_opt_tip:
+            print(_kv_line("Tip", codex_audio_opt_tip))
         if agy_tip:
             print(_kv_line("Tip", agy_tip))
         pad = " " * _KV_LABEL_WIDTH

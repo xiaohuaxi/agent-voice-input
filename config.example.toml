@@ -104,12 +104,18 @@ audio_max_count = 1000
 # =============================================================================
 [asr]
 # Stage 1 provider:
-# "auto" | "dashscope" | "doubao" | "deepseek" | "openai" | "gemini" | "groq" | "openrouter" | "siliconflow" | "openai-compatible"
+# "auto" | "dashscope" | "doubao" | "deepseek" | "openai" | "gemini" | "groq" | "openrouter" | "siliconflow" | "openai-compatible" | "codex-cli"
 # Aliases accepted: "volcengine"/"volc" -> "doubao", "bailian" -> "dashscope"
 # "auto" prefers the owning provider when an explicit `asr.model` unambiguously identifies a provider
 # with configured credentials (unless overridden by `base_url` / `api_key_env`); otherwise picks the first
 # configured credential in order:
 #   openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow
+# If zero ASR API keys are configured (and no explicit ASR hints/model, no ChatGPT OAuth lock, no other
+# explicit Refiner, and `force_on_single_hop = false`) and local `codex` CLI is signed in with a ChatGPT
+# subscription, "auto" conservatively enables single-hop `codex-cli` audio (zero API keys).
+# Explicit `asr.provider = "codex-cli"` disallows `base_url`, `api_key_env`, non-"auto" `api`, and `refiner.force_on_single_hop = true`.
+# Quota note: `codex-cli` audio uses ChatGPT subscription quota (reused-cache estimate: ~13% ProLite / ~60%+ Plus weekly at 1h/day;
+# ~38% ProLite / ~180%+ Plus at 3h/day). For Plus or heavy dictation, prefer a dedicated low-cost ASR (e.g. openrouter microsoft/mai-transcribe-2.5).
 provider = "auto"
 
 # Upstream model ID (leave "" for provider default; explicit values pass through verbatim):
@@ -118,6 +124,7 @@ provider = "auto"
 # - deepseek          -> "deepseek-asr" (official /v1/tools/asr; <=8 MiB / <=120s per chunk)
 # - openai            -> "gpt-transcribe" (STT; or single-hop "gpt-audio-1.5" / "gpt-audio-mini")
 # - gemini            -> "gemini-3.7-flash" (native :generateContent single-hop; skips Stage 2 by default)
+# - codex-cli         -> "gpt-6.3-astra" (native single-hop via local `codex app-server` ChatGPT subscription; 32 kbps MP3, 180s serial chunks, skips Stage 2)
 # - groq              -> "whisper-large-v3-turbo"
 # - openrouter        -> "microsoft/mai-transcribe-2.5" (STT with 64kbps MP3 pre-compression & native keyterms up to 1,000 terms, ~$0.10/hr)
 # - siliconflow       -> "FunAudioLLM/SenseVoiceSmall"
@@ -125,12 +132,12 @@ provider = "auto"
 model = ""
 
 # Wire protocol ("auto" | "audio-transcriptions" | "chat-completions"):
-# - "auto" classifies known STT vs single-hop multimodal models (keep "auto" for doubao / gemini / deepseek).
+# - "auto" classifies known STT vs single-hop multimodal models (keep "auto" for doubao / gemini / deepseek / codex-cli).
 # - For uncataloged models on "openrouter", set api explicitly.
 api = "auto"
 
 # Stage 1 thinking/reasoning budget (applies to single-hop multimodal audio models; ignored by dedicated STT):
-# - "" (default): tool-recommended low-latency "none"
+# - "" (default): tool-recommended low-latency "none" ("low" for codex-cli)
 # - "default": omit thinking params and defer to upstream provider default
 # - Explicit levels: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 effort = ""
@@ -255,7 +262,10 @@ extra_instructions = []
 # (0 = default: unlimited natural rotation for "agy", capped at 20 turns for "codex-cli")
 # session_max_turns = 0
 
-# Personal recent dictation context for non-coding-agent (`general`) apps (Stage 2 only; enabled by default).
+# Personal recent dictation context for non-coding-agent (`general`) apps (enabled by default).
+# Attached to Stage 2 refiners, plus `codex-cli` native audio single-hop on cold `:audio` thread start
+# (warm turns reuse thread cache without resending; secret-bearing outputs immediately evict & unsubscribe
+# the `:audio` thread). Other single-hop ASR providers (e.g. `gemini`) never receive personal history.
 # Strictly isolated from `agent` sessions; entries hitting secret patterns are skipped across all modes.
 # Persists by default (`persist = "always"`) to ~/.agent-voice-input/general/history.json
 # (`0700`/`0600`, gitignored, receiver-fingerprint isolated, 8 MiB cap, no TTL).

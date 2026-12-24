@@ -100,6 +100,7 @@ _EXTRA_INSTR_BULLET_RE = re.compile(r"^(?:[-*•]\s+)+")
 VALID_ASR_PROVIDERS = frozenset(
     {
         "auto",
+        "codex-cli",
         "dashscope",
         "doubao",
         "openrouter",
@@ -190,6 +191,7 @@ REFINER_AUTO_PRIORITY: tuple[str, ...] = (
 )
 
 DEFAULT_ASR_MODELS: dict[str, str] = {
+    "codex-cli": "gpt-6.3-astra",
     "dashscope": "qwen3-asr-flash",
     "doubao": "bigmodel",
     "openrouter": "microsoft/mai-transcribe-2.5",
@@ -215,7 +217,85 @@ DEFAULT_REFINER_MODELS: dict[str, str] = {
     "siliconflow": "Qwen/Qwen2.5-7B-Instruct",
 }
 
-DEFAULT_ASR_EFFORTS: dict[str, str] = {}
+DEFAULT_ASR_EFFORTS: dict[str, str] = {
+    "codex-cli": "low",
+}
+
+# Single source of truth for `asr.provider = "codex-cli"` ChatGPT subscription quota estimates
+# (2026-12 benchmark baseline: reused thread cache, mean 18s utterance; ~4.4x higher without reuse).
+CODEX_CLI_AUDIO_QUOTA_ESTIMATE: dict[str, Any] = {
+    "billing": "chatgpt_subscription",
+    "estimated": True,
+    "basis_daily_minutes": 60,
+    "mean_utterance_sec": 18,
+    "thread_reuse_assumed": True,
+    "no_reuse_multiplier": 4.4,
+    "weekly_share_pct_by_plan": {
+        "prolite": 13,
+        "plus": 60,
+    },
+    "weekly_share_pct_by_daily_minutes": {
+        15: {"prolite": 3, "plus": 16},
+        60: {"prolite": 13, "plus": 60},
+        180: {"prolite": 38, "plus": 180},
+    },
+    "recommended_heavy_asr": {
+        "provider": "openrouter",
+        "model": "microsoft/mai-transcribe-2.5",
+    },
+}
+
+
+def build_codex_cli_audio_quota_estimate(plan_type: str = "") -> dict[str, Any]:
+    """Return a fresh JSON-safe ``quota_estimate`` dict for ``asr.provider='codex-cli'``."""
+    return {
+        "billing": CODEX_CLI_AUDIO_QUOTA_ESTIMATE["billing"],
+        "plan_type": (plan_type or "").strip().lower(),
+        "estimated": bool(CODEX_CLI_AUDIO_QUOTA_ESTIMATE["estimated"]),
+        "basis_daily_minutes": int(CODEX_CLI_AUDIO_QUOTA_ESTIMATE["basis_daily_minutes"]),
+        "mean_utterance_sec": int(CODEX_CLI_AUDIO_QUOTA_ESTIMATE["mean_utterance_sec"]),
+        "thread_reuse_assumed": bool(CODEX_CLI_AUDIO_QUOTA_ESTIMATE["thread_reuse_assumed"]),
+        "weekly_share_pct_by_plan": dict(
+            CODEX_CLI_AUDIO_QUOTA_ESTIMATE["weekly_share_pct_by_plan"]
+        ),
+        "recommended_heavy_asr": dict(
+            CODEX_CLI_AUDIO_QUOTA_ESTIMATE["recommended_heavy_asr"]
+        ),
+    }
+
+
+def format_codex_cli_audio_quota_notice(
+    quota_estimate: Mapping[str, Any] | None = None,
+) -> str:
+    """Format the single-line ChatGPT subscription quota estimate for ``codex-cli`` audio single-hop."""
+    est = (
+        quota_estimate
+        if isinstance(quota_estimate, Mapping)
+        else CODEX_CLI_AUDIO_QUOTA_ESTIMATE
+    )
+    by_plan = (
+        est.get("weekly_share_pct_by_plan")
+        if isinstance(est.get("weekly_share_pct_by_plan"), Mapping)
+        else CODEX_CLI_AUDIO_QUOTA_ESTIMATE["weekly_share_pct_by_plan"]
+    )
+    by_daily = CODEX_CLI_AUDIO_QUOTA_ESTIMATE["weekly_share_pct_by_daily_minutes"]
+    prolite_1h = int(by_plan.get("prolite") or 13)
+    plus_1h = int(by_plan.get("plus") or 60)
+    prolite_3h = int(by_daily[180]["prolite"])
+    plus_3h = int(by_daily[180]["plus"])
+    rec = (
+        est.get("recommended_heavy_asr")
+        if isinstance(est.get("recommended_heavy_asr"), Mapping)
+        else CODEX_CLI_AUDIO_QUOTA_ESTIMATE["recommended_heavy_asr"]
+    )
+    rec_prov = str(rec.get("provider") or "openrouter")
+    rec_model = str(rec.get("model") or "microsoft/mai-transcribe-2.5")
+    return (
+        f"codex-cli audio uses ChatGPT subscription quota (reused-cache estimate: "
+        f"1h/day ~{prolite_1h}% ProLite / ~{plus_1h}%+ Plus weekly; "
+        f"3h/day ~{prolite_3h}% ProLite / ~{plus_3h}%+ Plus; cold switches cost more). "
+        f"For Plus or heavy dictation, prefer a dedicated low-cost ASR such as {rec_prov} {rec_model}."
+    )
 
 DEFAULT_REFINER_EFFORTS: dict[str, str] = {
     "chatgpt": "low",
@@ -608,6 +688,10 @@ class AsrConfig:
     def canonical_provider(self) -> str:
         low = self.provider.strip().lower()
         return ASR_PROVIDER_ALIASES.get(low, low)
+
+    def has_explicit_model(self, resolved_provider: str | None = None) -> bool:
+        _ = resolved_provider
+        return bool(self.model and self.model.strip())
 
     def has_explicit_effort(self, resolved_provider: str | None = None) -> bool:
         _ = resolved_provider
@@ -2434,6 +2518,14 @@ def resolve_asr_api(
         )
     eff_model = model.strip() or DEFAULT_ASR_MODELS.get(prov, "")
 
+    if prov == "codex-cli":
+        if req_api != "auto":
+            raise ConfigError(
+                f"asr.api={req_api!r} is incompatible with provider 'codex-cli' "
+                "(uses local 'codex app-server' protocol; keep asr.api='auto')"
+            )
+        return "codex-app-server"
+
     if prov == "doubao":
         if req_api != "auto":
             raise ConfigError(
@@ -2750,6 +2842,24 @@ def _validate_asr_config(cfg: Config, *, env: Mapping[str, str] | None = None) -
         raise ConfigError(
             "asr.base_url must not target chatgpt.com/backend-api/* (unsupported private endpoint)"
         )
+    if cfg.asr.provider == "codex-cli":
+        if cfg.asr.base_url.strip():
+            raise ConfigError(
+                "asr.base_url is not allowed when asr.provider is 'codex-cli' "
+                "(uses local 'codex app-server' with official ChatGPT subscription; "
+                "use asr.provider = 'openai' or 'openai-compatible' for custom endpoints)"
+            )
+        if cfg.asr.api_key_env.strip():
+            raise ConfigError(
+                "asr.api_key_env is not allowed when asr.provider is 'codex-cli' "
+                "(uses local Codex CLI ChatGPT login; "
+                "use asr.provider = 'openai' for API key billing)"
+            )
+        if cfg.refiner.force_on_single_hop:
+            raise ConfigError(
+                "refiner.force_on_single_hop=true is incompatible with asr.provider='codex-cli' "
+                "(codex-cli is a single-hop native audio provider and does not support a separate Stage 2 pass)"
+            )
     if cfg.asr.provider == "openai-compatible" and not cfg.asr.base_url.strip():
         raise ConfigError(
             "asr.base_url must be explicitly set when asr.provider is 'openai-compatible' "
@@ -2889,7 +2999,7 @@ def _validate_refiner_config(cfg: Config, *, env: Mapping[str, str] | None = Non
             resolved_ref = select_refiner_provider(cfg, creds_ref, env)
             if resolved_ref != "off":
                 cfg.refiner.effective_api(resolved_ref)
-    if cfg.refiner.fast:
+    if cfg.refiner.fast and cfg.asr.provider != "codex-cli":
         if cfg.refiner.provider == "auto":
             if cfg.refiner.api.strip().lower() == "chat-completions":
                 raise ConfigError(
@@ -3557,6 +3667,14 @@ def inspect_local_cli_refiner_unsafe_error(
     else:
         prov = raw_prov
     extra_secrets = creds.all_secret_values() if creds is not None else ()
+    if cfg.asr.canonical_provider() == "codex-cli":
+        _, asr_codex_err = inspect_codex_bin(env)
+        if asr_codex_err:
+            return (
+                "codex-cli",
+                "CODEX_BIN",
+                redact_secrets(asr_codex_err, env, cfg=cfg, extra_secrets=extra_secrets),
+            )
     if prov == "agy":
         _, agy_err = inspect_agy_bin(env)
         if agy_err:
@@ -3666,7 +3784,39 @@ def _infer_provider_from_asr_model(model: str) -> str | None:
     return None
 
 
-def select_asr_provider(cfg: Config, creds: ProviderCredentials) -> str:
+def _can_auto_select_codex_cli_asr(
+    cfg: Config,
+    *,
+    env: Mapping[str, str] | None = None,
+    oauth_status: Mapping[str, Any] | None = None,
+    codex_cli_status: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only when zero-key ``asr.provider='auto'`` may conservatively select ``codex-cli``."""
+    if codex_cli_status is None:
+        return False
+    if str(codex_cli_status.get("state") or "").strip().lower() != "chatgpt":
+        return False
+    if cfg.asr.model.strip() or (cfg.asr.api or "auto").strip().lower() != "auto":
+        return False
+    if cfg.refiner.force_on_single_hop:
+        return False
+    ref_prov = _normalize_refiner_provider(cfg.refiner.provider)
+    oauth_st = oauth_status if oauth_status is not None else inspect_chatgpt_oauth_status(env)
+    if ref_prov == "auto":
+        return needs_codex_cli_auto_probe(cfg, env, oauth_st)
+    if ref_prov == "codex-cli":
+        return not _chatgpt_oauth_locks_auto(oauth_st)
+    return False
+
+
+def select_asr_provider(
+    cfg: Config,
+    creds: ProviderCredentials,
+    env: Mapping[str, str] | None = None,
+    *,
+    oauth_status: Mapping[str, Any] | None = None,
+    codex_cli_status: Mapping[str, Any] | None = None,
+) -> str:
     """Resolve effective canonical ASR provider name without cross-vendor key leakage."""
     prov = cfg.asr.canonical_provider()
     if prov not in VALID_ASR_PROVIDERS:
@@ -3687,6 +3837,10 @@ def select_asr_provider(cfg: Config, creds: ProviderCredentials) -> str:
     for candidate in ASR_AUTO_PRIORITY:
         if creds.for_provider(candidate) is not None:
             return candidate
+    if _can_auto_select_codex_cli_asr(
+        cfg, env=env, oauth_status=oauth_status, codex_cli_status=codex_cli_status
+    ):
+        return "codex-cli"
     return "dashscope"
 
 
@@ -3754,6 +3908,7 @@ def explain_pipeline_selection(
     *,
     oauth_status: Mapping[str, Any] | None = None,
     codex_cli_status: Mapping[str, Any] | None = None,
+    resolved_asr_provider: str | None = None,
     resolved_refiner_provider: str | None = None,
 ) -> dict[str, Any]:
     """Single source of truth explaining active Stage 1 ASR + Stage 2 Refiner selection and ready alternatives."""
@@ -3764,18 +3919,54 @@ def explain_pipeline_selection(
         and bool(oauth_st.get("permissions_ok", True))
         and not bool(oauth_st.get("storage_error"))
     )
+    eff_extra_secrets = eff_creds.all_secret_values()
 
     # --- Stage 1: ASR ---
     raw_asr_prov = cfg.asr.canonical_provider()
-    eff_asr = select_asr_provider(cfg, eff_creds)
+    eff_asr = (
+        normalize_asr_provider(resolved_asr_provider)
+        if resolved_asr_provider is not None and resolved_asr_provider.strip()
+        else select_asr_provider(
+            cfg, eff_creds, env, oauth_status=oauth_st, codex_cli_status=codex_cli_status
+        )
+    )
     eff_asr_model = cfg.asr.effective_model(eff_asr)
     eff_asr_url = cfg.asr.effective_base_url(eff_asr)
     eff_asr_api = resolve_asr_api(eff_asr, eff_asr_model, cfg.asr.api, cfg.asr.base_url)
-    asr_is_single_hop = eff_asr_api == "gemini-native" or (
+    asr_is_single_hop = eff_asr_api in ("gemini-native", "codex-app-server") or (
         eff_asr_api == "chat-completions"
         and (eff_asr != "dashscope" or is_dashscope_omni_chat_model(eff_asr_model, cfg.asr.base_url))
     )
-    if cfg.asr.api_key_env.strip():
+    asr_codex_state = ""
+    asr_codex_bin = ""
+    asr_unsafe_cli_var = ""
+    asr_unsafe_cli_err = ""
+    if eff_asr == "codex-cli":
+        found_asr_codex_bin, raw_asr_codex_err = inspect_codex_bin(env)
+        if codex_cli_status is not None:
+            asr_codex_state = str(codex_cli_status.get("state") or "").strip().lower()
+            asr_codex_bin = str(codex_cli_status.get("bin") or "").strip()
+        if raw_asr_codex_err:
+            asr_codex_state = "error"
+            asr_codex_bin = ""
+            asr_ready = False
+            asr_unsafe_cli_var = "CODEX_BIN"
+            asr_unsafe_cli_err = redact_secrets(
+                raw_asr_codex_err, env, cfg=cfg, extra_secrets=eff_extra_secrets
+            )
+        elif codex_cli_status is not None:
+            if not asr_codex_bin and asr_codex_state not in ("missing_cli", "skipped", "error"):
+                asr_codex_bin = found_asr_codex_bin or ""
+            asr_ready = asr_codex_state == "chatgpt"
+        else:
+            asr_codex_bin = found_asr_codex_bin or ""
+            asr_codex_state = "unprobed" if asr_codex_bin else "missing_cli"
+            asr_ready = bool(asr_codex_bin)
+        asr_codex_bin = redact_secrets(
+            asr_codex_bin, env, cfg=cfg, extra_secrets=eff_extra_secrets
+        )
+        asr_cred_src = asr_codex_bin
+    elif cfg.asr.api_key_env.strip():
         asr_ready = bool(eff_creds.asr_custom and eff_creds.asr_custom.value)
         asr_cred_src = eff_creds.asr_custom.source_env if eff_creds.asr_custom else cfg.asr.api_key_env.strip()
     elif eff_asr == "openai-compatible":
@@ -3792,7 +3983,30 @@ def explain_pipeline_selection(
         if raw_asr_prov == "auto" and explicit_asr_hint is None
         else None
     )
-    if raw_asr_prov != "auto":
+    if eff_asr == "codex-cli":
+        if raw_asr_prov != "auto":
+            if asr_codex_state in ("chatgpt", "unprobed") and asr_ready:
+                asr_reason = f"explicit asr.provider=codex-cli ({asr_cred_src})"
+            elif asr_codex_state == "missing_cli":
+                asr_reason = "explicit asr.provider=codex-cli (codex CLI not found)"
+            elif asr_codex_state == "not_logged_in":
+                asr_reason = "explicit asr.provider=codex-cli (not logged in; run 'codex login')"
+            elif asr_codex_state == "other_auth":
+                asr_reason = (
+                    "explicit asr.provider=codex-cli "
+                    "(Codex CLI is not using ChatGPT subscription login)"
+                )
+            elif asr_codex_state == "skipped":
+                asr_reason = "explicit asr.provider=codex-cli (probe skipped in isolated env)"
+            elif asr_unsafe_cli_err:
+                asr_reason = f"explicit asr.provider=codex-cli ({asr_unsafe_cli_var}: {asr_unsafe_cli_err})"
+            else:
+                asr_reason = "explicit asr.provider=codex-cli (status probe failed)"
+        elif asr_ready:
+            asr_reason = "auto zero-key local Codex CLI audio (ChatGPT subscription)"
+        else:
+            asr_reason = "auto kept codex-cli audio (status probe failed)"
+    elif raw_asr_prov != "auto":
         asr_reason = f"explicit asr.provider={eff_asr}"
     elif explicit_asr_hint is not None:
         asr_reason = f"inferred from explicit asr config ({eff_asr})"
@@ -3816,7 +4030,6 @@ def explain_pipeline_selection(
             cfg, eff_creds, env, oauth_status=oauth_st, codex_cli_status=codex_cli_status
         )
     )
-    eff_extra_secrets = eff_creds.all_secret_values()
     codex_cli_state = ""
     codex_cli_bin = ""
     if codex_cli_status is not None:
@@ -4012,6 +4225,15 @@ def explain_pipeline_selection(
         "reason": asr_reason,
         "alternatives": asr_alternatives,
     }
+    if eff_asr == "codex-cli":
+        asr_dict["codex_cli_state"] = asr_codex_state
+        if asr_codex_bin:
+            asr_dict["codex_cli_bin"] = asr_codex_bin
+        asr_dict["fast"] = bool(cfg.refiner.fast is True)
+        asr_dict["quota_estimate"] = build_codex_cli_audio_quota_estimate()
+        if asr_unsafe_cli_err:
+            asr_dict["unsafe_cli_var"] = asr_unsafe_cli_var
+            asr_dict["unsafe_cli_error"] = asr_unsafe_cli_err
     ref_dict: dict[str, Any] = {
         "configured_provider": raw_ref_prov,
         "provider": resolved_ref,
@@ -4127,6 +4349,10 @@ _QUERY_SECRET_RE = re.compile(
     r"([?&](?:key|api_key|access_key|access_token|refresh_token|id_token|auth_token|account_id|token)=)[^&\s\"']+",
     re.IGNORECASE,
 )
+_DATA_AUDIO_BASE64_RE = re.compile(
+    r"(data:audio/[a-z0-9.+-]+(?:;[^;\s\"'<>]+)*;base64,)[A-Za-z0-9+/=_-]+",
+    re.IGNORECASE,
+)
 
 
 def _is_secret_env_var_name(name: str) -> bool:
@@ -4214,4 +4440,5 @@ def redact_secrets(
     out = _GH_TOKEN_RE.sub("[REDACTED]", out)
     out = _AIZA_TOKEN_RE.sub("[REDACTED]", out)
     out = _JWT_TOKEN_RE.sub("[REDACTED]", out)
+    out = _DATA_AUDIO_BASE64_RE.sub(r"\1[REDACTED]", out)
     return out

@@ -1284,7 +1284,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
     def test_v020_legacy_provider_rejection_and_stage_validation_matrix(self) -> None:
         self.assertEqual(
             VALID_ASR_PROVIDERS,
-            frozenset({"auto", "dashscope", "doubao", "openrouter", "gemini", "openai", "deepseek", "groq", "siliconflow", "openai-compatible"}),
+            frozenset({"auto", "codex-cli", "dashscope", "doubao", "openrouter", "gemini", "openai", "deepseek", "groq", "siliconflow", "openai-compatible"}),
         )
         self.assertEqual(
             VALID_REFINER_PROVIDERS,

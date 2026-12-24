@@ -1722,10 +1722,10 @@ class TestProviderCompletenessContracts(unittest.TestCase):
         concrete_asr = VALID_ASR_PROVIDERS - {"auto"}
         self.assertEqual(set(DEFAULT_ASR_MODELS.keys()), concrete_asr)
         self.assertEqual(len(ASR_AUTO_PRIORITY), len(set(ASR_AUTO_PRIORITY)))
-        self.assertEqual(set(ASR_AUTO_PRIORITY), concrete_asr - {"openai-compatible"})
+        self.assertEqual(set(ASR_AUTO_PRIORITY), concrete_asr - {"codex-cli", "openai-compatible"})
         self.assertEqual(
             set(DEFAULT_ASR_BASE_URLS.keys()),
-            concrete_asr - {"dashscope", "openai-compatible"},
+            concrete_asr - {"codex-cli", "dashscope", "openai-compatible"},
         )
 
         # Populate synthetic hermetic env with every known vendor credential
@@ -1736,10 +1736,11 @@ class TestProviderCompletenessContracts(unittest.TestCase):
         creds = resolve_credentials(Config(), hermetic_env)
 
         for prov in sorted(concrete_asr):
-            self.assertIsNotNone(
-                creds.for_provider(prov),
-                f"ProviderCredentials.for_provider({prov!r}) returned None",
-            )
+            if prov != "codex-cli":
+                self.assertIsNotNone(
+                    creds.for_provider(prov),
+                    f"ProviderCredentials.for_provider({prov!r}) returned None",
+                )
             base_url = "https://example.test/v1" if prov == "openai-compatible" else ""
             cfg = Config(asr=AsrConfig(provider=prov, base_url=base_url))
             instance = create_asr_provider(
@@ -1749,6 +1750,7 @@ class TestProviderCompletenessContracts(unittest.TestCase):
                 transport=lambda req: (_ for _ in ()).throw(AssertionError("offline test")),
             )
             self.assertIsInstance(instance, BaseAsrProvider)
+            instance.close()
 
     def test_refiner_providers_complete_across_models_credentials_and_factory(self) -> None:
         concrete_refiner = VALID_REFINER_PROVIDERS - {"auto", "off"}

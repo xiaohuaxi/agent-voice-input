@@ -92,6 +92,107 @@ def _format_codex_cli_fast_tip(
     )
 
 
+def _format_codex_cli_audio_quota_notice(
+    pipe: Mapping[str, Any] | None,
+) -> str | None:
+    """Return the transparent ChatGPT subscription quota estimate when ``codex-cli`` audio is active."""
+    if not isinstance(pipe, Mapping):
+        return None
+    asr_info = pipe.get("asr")
+    if not isinstance(asr_info, Mapping):
+        return None
+    resolved = str(asr_info.get("provider") or "").strip().lower()
+    if resolved != "codex-cli" or asr_info.get("ready") is not True:
+        return None
+    from .config import format_codex_cli_audio_quota_notice
+
+    est = asr_info.get("quota_estimate")
+    return format_codex_cli_audio_quota_notice(est if isinstance(est, Mapping) else None)
+
+
+def _format_codex_cli_audio_opt_in_tip(
+    pipe: Mapping[str, Any] | None,
+    *,
+    cfg: Config | None,
+    env: Mapping[str, str],
+    codex_cli_status: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Zero-subprocess gentle hint to opt into ``asr.provider = 'codex-cli'`` when ASR is unready and Stage 2 is configured."""
+    if cfg is None or not isinstance(pipe, Mapping) or cfg.refiner.force_on_single_hop:
+        return None
+    asr_info = pipe.get("asr")
+    ref_info = pipe.get("refiner")
+    if not isinstance(asr_info, Mapping) or not isinstance(ref_info, Mapping):
+        return None
+    if asr_info.get("ready") is True:
+        return None
+    if str(asr_info.get("configured_provider") or "").strip().lower() != "auto":
+        return None
+    if str(asr_info.get("provider") or "").strip().lower() == "codex-cli":
+        return None
+    ref_prov = str(ref_info.get("provider") or "").strip().lower()
+    if ref_prov in ("", "off"):
+        return None
+    if codex_cli_status is not None:
+        c_state = str(codex_cli_status.get("state") or "").strip().lower()
+        if c_state != "chatgpt":
+            return None
+    else:
+        from .config import inspect_codex_bin
+
+        c_bin, c_err = inspect_codex_bin(env)
+        if not c_bin or c_err:
+            return None
+    cfg_path = _display_config_file_path(cfg, env)
+    return (
+        "local Codex CLI detected (not auto-selected for ASR because Stage 2 refiner is configured); "
+        f'set provider = "codex-cli" under [asr] in {cfg_path} for zero-API-key ChatGPT audio dictation'
+    )
+
+
+def _format_codex_cli_unready_note(
+    info: Mapping[str, Any],
+    *,
+    cfg: Config | None = None,
+    creds: ProviderCredentials | None = None,
+    env: Mapping[str, str] | None = None,
+    stage: str = "refiner",
+) -> str:
+    unsafe_err = str(info.get("unsafe_cli_error") or "").strip()
+    unsafe_var = str(info.get("unsafe_cli_var") or "").strip()
+    if unsafe_err:
+        from .config import redact_secrets
+
+        extra_secrets = creds.all_secret_values() if creds is not None else ()
+        unsafe_err = redact_secrets(unsafe_err, env, cfg=cfg, extra_secrets=extra_secrets)
+        return f"unsafe {unsafe_var or 'CODEX_BIN'}: {unsafe_err}"
+    status_cat = str(info.get("status_category") or "").strip().lower()
+    c_st = str(info.get("codex_cli_state") or "").strip().lower()
+    if status_cat == "usage_limit":
+        return "ChatGPT usage limit reached"
+    if status_cat == "missing_cli" or c_st == "missing_cli":
+        return "codex CLI not found"
+    if status_cat == "no_audio_model":
+        return "no audio-capable model available"
+    if status_cat == "config_error":
+        return "Codex CLI config error"
+    if status_cat == "config_conflict":
+        return "config conflict"
+    if c_st == "not_logged_in":
+        return "not logged in; run 'codex login'"
+    if c_st == "other_auth":
+        return "Codex CLI uses API key, not ChatGPT subscription"
+    if status_cat == "auth_error":
+        return "authentication failed; run 'codex login'"
+    if c_st == "skipped":
+        return "probe skipped in isolated env"
+    if status_cat == "unavailable":
+        return "audio unavailable" if stage == "asr" else "refiner unavailable"
+    if status_cat:
+        return f"runtime error ({status_cat})"
+    return "status probe failed"
+
+
 def _format_agy_opt_in_tip(
     pipe: Mapping[str, Any] | None,
     *,
@@ -604,12 +705,24 @@ def _format_pipeline_rows(
 
     rows: list[str] = []
     if isinstance(asr, Mapping):
+        raw_asr_prov = str(asr.get("configured_provider") or "").strip()
         a_prov = str(asr.get("provider") or "").strip()
         a_model = str(asr.get("model") or "").strip()
         a_base = f"{a_prov} / {a_model}" if (a_prov and a_model) else (a_prov or a_model)
         a_notes: list[str] = []
+        if show_auto_source and raw_asr_prov == "auto" and a_prov == "codex-cli":
+            a_notes.append("auto -> codex-cli")
         if asr.get("ready") is False:
-            a_notes.append("missing API key")
+            if a_prov == "codex-cli":
+                a_notes.append(
+                    _format_codex_cli_unready_note(
+                        asr, cfg=cfg, creds=creds, env=env, stage="asr"
+                    )
+                )
+            else:
+                a_notes.append("missing API key")
+        elif a_prov == "codex-cli":
+            a_notes.append("local codex CLI login")
         elif cfg is not None and creds is not None:
             if cfg.asr.api_key_env.strip():
                 a_notes.append(
@@ -626,6 +739,15 @@ def _format_pipeline_rows(
         if include_effort and (a_eff := str(asr.get("effort") or "").strip()):
             if asr.get("single_hop") or a_eff != "none":
                 a_notes.append(f"effort={a_eff}")
+        if a_prov == "codex-cli" and asr.get("ready") is not False:
+            asr_fast_flag = asr.get("fast")
+            is_asr_fast = (
+                (asr_fast_flag is True)
+                if asr_fast_flag is not None
+                else bool(cfg is not None and cfg.refiner.fast is True)
+            )
+            if is_asr_fast:
+                a_notes.append("fast")
         if a_base:
             a_note = ", ".join(a_notes)
             rows.append(_kv_line("ASR", f"{a_base} ({a_note})" if a_note else a_base))
@@ -663,32 +785,11 @@ def _format_pipeline_rows(
                         else "agy CLI not found"
                     )
                 elif r_prov == "codex-cli":
-                    status_cat = str(ref.get("status_category") or "").strip().lower()
-                    c_st = str(ref.get("codex_cli_state") or "").strip().lower()
-                    if unsafe_err:
-                        r_notes.append(f"unsafe {unsafe_var or 'CODEX_BIN'}: {unsafe_err}")
-                    elif status_cat == "usage_limit":
-                        r_notes.append("ChatGPT usage limit reached")
-                    elif status_cat == "missing_cli" or c_st == "missing_cli":
-                        r_notes.append("codex CLI not found")
-                    elif status_cat == "config_error":
-                        r_notes.append("Codex CLI config error")
-                    elif status_cat == "config_conflict":
-                        r_notes.append("config conflict")
-                    elif c_st == "not_logged_in":
-                        r_notes.append("not logged in; run 'codex login'")
-                    elif c_st == "other_auth":
-                        r_notes.append("Codex CLI uses API key, not ChatGPT subscription")
-                    elif status_cat == "auth_error":
-                        r_notes.append("authentication failed; run 'codex login'")
-                    elif c_st == "skipped":
-                        r_notes.append("probe skipped in isolated env")
-                    elif status_cat == "unavailable":
-                        r_notes.append("refiner unavailable")
-                    elif status_cat:
-                        r_notes.append(f"runtime error ({status_cat})")
-                    else:
-                        r_notes.append("status probe failed")
+                    r_notes.append(
+                        _format_codex_cli_unready_note(
+                            ref, cfg=cfg, creds=creds, env=env, stage="refiner"
+                        )
+                    )
                 elif r_prov == "chatgpt":
                     status_cat = _chatgpt_status_category(ref)
                     if status_cat == "config_conflict":

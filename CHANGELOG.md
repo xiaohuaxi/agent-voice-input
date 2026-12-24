@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Zero-API-key native audio single-hop via local `codex-cli` (`asr.provider = "codex-cli"`, default `gpt-6.3-astra`)**:
+  - Extended `refiner_codex_cli.py` (`CodexCliRefiner.transcribe_audio`, pure 4-level `select_codex_audio_model`, `inputModalities` / `isDefault` parsing, `allow_empty_output` silence handling, and fail-closed RPC error classification) and added `CodexCliAudioProvider` in `asr_providers.py` (`single_hop = True`, `32 kbps` MP3 in-memory `data:audio/...;base64,...` transport with WAV fallback, `180s` serial chunking via `max_chunk_concurrency = 1`, unified `redact_secrets` scrubbing of `data:audio` payloads, and zero-token `probe_ping` with `fast=False`).
+  - Added conservative zero-key `asr.provider = "auto"` routing in `config.py` / `refiner.py` (`PipelineSnapshot.asr_provider`): auto-selects `codex-cli` audio only when zero ASR API keys, no explicit ASR hints/model, no ChatGPT OAuth lock, no other explicit Refiner, and `force_on_single_hop = false` hold while `codex login status == "chatgpt"` (always paired with `NoopRefiner`, keeping worker count `<= 1`; explicit `asr.provider = "codex-cli"` + `force_on_single_hop = true` fails fast with `ConfigError`).
+  - Added isolated `:audio` thread reuse (`agent` bound sessions and `general` global/app buckets) with bidirectional two-stage ↔ single-hop `GeneralHistoryStore` continuity (sharing the `["v1", "codex-cli", "codex-app-server"]` fingerprint, seeding `<personal_dictation_log>` on fresh `:audio` thread start, and immediately evicting/unsubscribing any `:audio` thread whose output triggers `redact_secrets`).
+  - Wired daemon lifecycle & observability (`_asr_users` shutdown protection, power-resume connection eviction, bidirectional `active_pipeline["asr"]` runtime status sync, and startup `daemon.log` `INFO` quota estimate without touching `diag.jsonl`), transparent ChatGPT subscription quota estimates across `status` / `doctor` / `init` / `start` and `--json` (`pipeline.asr.quota_estimate`), gentle opt-in tips when Stage 2 is configured without an ASR key, and expanded native Windows CI coverage to 66 modules (`tests.test_codex_cli_audio`).
+
 ## [0.28.1] - 2026-12-24
 
 ### Added

@@ -23,7 +23,7 @@ from .app_scope import (
     is_terminal_window,
     match_app_patterns,
 )
-from .asr_base import BaseAsrProvider
+from .asr_base import AsrError, BaseAsrProvider
 from .asr_providers import create_asr_provider
 from .audio_proc import (
     AudioGateResult,
@@ -44,10 +44,13 @@ from .config import (
     Config,
     ConfigError,
     REFINER_PROVIDER_ALIASES,
+    _chatgpt_oauth_locks_auto,
+    build_codex_cli_audio_quota_estimate,
     ensure_secure_dir,
     explain_pipeline_selection,
     find_invalid_credential_reason,
     format_archive_status_dict,
+    format_codex_cli_audio_quota_notice,
     format_pipeline_summary,
     compute_config_signature,
     get_runtime_dir,
@@ -114,6 +117,7 @@ from .daemon_pipeline import (
     _has_window_identity,
     _inline_hotwords_toast_hud_state,
     _should_emit_inline_hotwords_toast,
+    _is_codex_cli_single_hop_asr,
     _is_single_hop_asr_provider,
     _make_desktop_same_window_verifier,
     _make_pipeline_result,
@@ -191,7 +195,7 @@ from .refiner_codex_cli import (
     _codex_normalize_plan_type,
     _codex_preserves_bin,
 )
-from .refiner_core import BaseRefiner, RefinerResult, make_oauth_http_request_fn
+from .refiner_core import BaseRefiner, NoopRefiner, RefinerResult, make_oauth_http_request_fn
 from .session_ctx import SessionTracker
 from .session_model import SessionSnapshot
 from .session_registry import prune_stale_session_registry
@@ -204,6 +208,10 @@ _STOP_NOT_SENT_CANCEL_BUDGET_SEC: float = 2.0
 _CLOSE_JOIN_TIMEOUT_SEC: float = 3.0
 _PLATFORM_CLOSE_RESERVE_SEC: float = 2.5
 _OAUTH_SIG_NEEDS_CONVERGE: object = object()
+_UNSET_OAUTH_SIG: object = object()
+_CODEX_AUDIO_OAUTH_PAUSED_REASON: str = (
+    "ChatGPT OAuth logged in; run 'agent-voice-input restart' to re-select pipeline"
+)
 
 
 class _UnavailableRefiner(BaseRefiner):
@@ -464,7 +472,6 @@ class VoiceInputDaemon:
                     )
                 elif cfg.refiner.context_max_chars != getattr(tracker, "context_max_chars", cfg.refiner.context_max_chars):
                     tracker.context_max_chars = max(0, int(cfg.refiner.context_max_chars))
-        self.asr_provider = asr_provider or create_asr_provider(cfg, self.creds, env=self.env)
         self._owns_general_history: bool = general_history is None
         self._recent_utterances: RecentUtteranceBuffer = RecentUtteranceBuffer()
         self.general_history: GeneralHistoryStore | None = (
@@ -480,17 +487,21 @@ class VoiceInputDaemon:
         self._refiner_env = ref_env
         self._owns_refiner: bool = refiner is None
         raw_ref_cfg = (cfg.refiner.provider or "auto").strip().lower()
-        self._oauth_hot_reload_enabled: bool = self._owns_refiner and raw_ref_cfg in (
-            "auto",
-            "chatgpt",
-            "codex",
+        explicit_codex_cli_asr = cfg.asr.canonical_provider() == "codex-cli"
+        codex_auto_audio_candidate = (
+            cfg.asr.canonical_provider() == "auto" and raw_ref_cfg == "codex-cli"
+        )
+        self._oauth_hot_reload_enabled: bool = (
+            self._owns_refiner
+            and not explicit_codex_cli_asr
+            and raw_ref_cfg in ("auto", "chatgpt", "codex")
         )
         self._oauth_auth_dir: Path | None = resolve_oauth_auth_dir(ref_env)
         self._oauth_reload_lock = threading.Lock()
         self._oauth_keepalive_lock = threading.Lock()
         self._last_oauth_keepalive_check: float = -1e9
         self._keepalive_thread: threading.Thread | None = None
-        self._oauth_stat_sig: tuple[int, ...] | object | None = None
+        self._oauth_stat_sig: tuple[int, ...] | object | None = _UNSET_OAUTH_SIG
         init_oauth_st: dict[str, Any] | None = None
         init_oauth_snap: tuple[str, str, str, bool, bool, bool] | None = None
         init_pipe_snap: PipelineSnapshot | None = None
@@ -498,7 +509,9 @@ class VoiceInputDaemon:
         self._general_history_identity_mismatch: bool = False
         self.build_id: str = compute_package_build_id()
         need_oauth_inspect = self._oauth_auth_dir is not None and (
-            self._oauth_hot_reload_enabled or raw_ref_cfg in ("auto", "chatgpt", "codex")
+            self._oauth_hot_reload_enabled
+            or raw_ref_cfg in ("auto", "chatgpt", "codex")
+            or codex_auto_audio_candidate
         )
         if not self._owns_refiner:
             if need_oauth_inspect:
@@ -518,7 +531,10 @@ class VoiceInputDaemon:
             for attempt in range(2):
                 candidate: BaseRefiner | None = None
                 try:
-                    if self._oauth_hot_reload_enabled and self._oauth_auth_dir is not None:
+                    if (
+                        (self._oauth_hot_reload_enabled or codex_auto_audio_candidate)
+                        and self._oauth_auth_dir is not None
+                    ):
                         self._oauth_stat_sig = oauth_stat_signature(self._oauth_auth_dir)
                     if need_oauth_inspect:
                         init_oauth_st, init_oauth_snap = self._inspect_oauth_state()
@@ -531,15 +547,22 @@ class VoiceInputDaemon:
                     self.resolved_refiner_provider = init_pipe_snap.provider
                     if self.resolved_refiner_provider == "chatgpt" and self._oauth_snapshot is None:
                         self._oauth_snapshot = init_oauth_snap
-                    candidate = create_refiner(
-                        cfg,
-                        self.creds,
-                        env=ref_env,
-                        runtime_dir=self.runtime_dir,
-                        resolved_provider=self.resolved_refiner_provider,
+                    bypass_for_codex_audio = _is_codex_cli_single_hop_asr(
+                        cfg, asr_provider, resolved_asr_provider=init_pipe_snap.asr_provider
                     )
+                    if bypass_for_codex_audio:
+                        candidate = NoopRefiner()
+                    else:
+                        candidate = create_refiner(
+                            cfg,
+                            self.creds,
+                            env=ref_env,
+                            runtime_dir=self.runtime_dir,
+                            resolved_provider=self.resolved_refiner_provider,
+                        )
                     if (
-                        self._oauth_auth_dir is not None
+                        not bypass_for_codex_audio
+                        and self._oauth_auth_dir is not None
                         and init_oauth_snap is not None
                         and (
                             self._oauth_hot_reload_enabled
@@ -590,10 +613,33 @@ class VoiceInputDaemon:
                 )
             else:
                 self.refiner = built_refiner
-                actual_prov = self._actual_refiner_provider(self.refiner)
-                if actual_prov and actual_prov != self.resolved_refiner_provider:
-                    self.resolved_refiner_provider = actual_prov
-                    self._general_history_identity_mismatch = True
+        self.asr_provider = asr_provider or create_asr_provider(
+            cfg,
+            self.creds,
+            env=self.env,
+            runtime_dir=self.runtime_dir,
+            resolved_provider=(init_pipe_snap.asr_provider if init_pipe_snap is not None else None),
+        )
+        if (
+            not self._oauth_hot_reload_enabled
+            and self._oauth_auth_dir is not None
+            and self.cfg.asr.canonical_provider() == "auto"
+            and self._is_codex_cli_single_hop_asr()
+        ):
+            self._oauth_hot_reload_enabled = True
+            if self._oauth_stat_sig is _UNSET_OAUTH_SIG:
+                self._oauth_stat_sig = _OAUTH_SIG_NEEDS_CONVERGE
+            if self._oauth_snapshot is None and init_oauth_snap is not None:
+                self._oauth_snapshot = init_oauth_snap
+        if (
+            self._owns_refiner
+            and not isinstance(self.refiner, _UnavailableRefiner)
+            and not self._is_codex_cli_single_hop_asr()
+        ):
+            actual_prov = self._actual_refiner_provider(self.refiner)
+            if actual_prov and actual_prov != self.resolved_refiner_provider:
+                self.resolved_refiner_provider = actual_prov
+                self._general_history_identity_mismatch = True
         self._history_persistence = GeneralHistoryPersistence(
             env=self.env,
             log_fn=self._log_info,
@@ -610,6 +656,7 @@ class VoiceInputDaemon:
                 self.creds,
                 ref_env,
                 oauth_status={},
+                resolved_asr_provider=(init_pipe_snap.asr_provider if init_pipe_snap is not None else None),
                 resolved_refiner_provider="off",
             )["asr"]
             self.active_pipeline: dict[str, Any] = self._pipeline_for_unavailable_refiner(
@@ -629,6 +676,7 @@ class VoiceInputDaemon:
         self._asr_key_ready: bool = True if asr_provider is not None else self._compute_asr_key_ready()
         if asr_provider is None and not self._asr_key_ready:
             self.active_pipeline["asr"]["ready"] = False
+        self._codex_audio_paused_by_oauth: bool = False
         self._idle_hold_hint_count: int = 0
         self._last_idle_hold_hint_ts: float = -1e9
         self.clock_fn, self.sleep_fn = clock_fn, sleep_fn
@@ -648,6 +696,7 @@ class VoiceInputDaemon:
         self._hud_lock = threading.Lock()
         self._lock = threading.Lock()
         self._attach_codex_cli_status_listener(self.refiner)
+        self._attach_codex_cli_asr_status_listener(self.asr_provider)
         self._stage1_active: bool = False
         self._stop_evt = threading.Event()
         self._shutdown_urgent_evt = threading.Event()
@@ -724,10 +773,13 @@ class VoiceInputDaemon:
         self._refiner_users: int = 0
         self._refiner_instance_users: dict[int, int] = {}
         self._retiring_refiners: dict[int, BaseRefiner] = {}
+        self._asr_users: int = 0
         self._tracker_users: int = 0
         self._deferred_close_refiner: bool = False
+        self._deferred_close_asr: bool = False
         self._deferred_close_tracker: bool = False
         self._refiner_closed: bool = False
+        self._asr_closed: bool = False
         self._tracker_closed: bool = False
         self._lock_fd: _ZerokitFileLock | None = None
         self._owns_runtime_files: bool = False
@@ -804,37 +856,48 @@ class VoiceInputDaemon:
         st = inspect_chatgpt_oauth_status(self._refiner_env)
         return st, self._oauth_snapshot_from_status(st)
 
+    def _is_codex_cli_single_hop_asr(self) -> bool:
+        return _is_codex_cli_single_hop_asr(self.cfg, self.asr_provider)
+
     def _attach_codex_cli_status_listener(self, refiner: BaseRefiner | None) -> None:
         setter = getattr(refiner, "set_runtime_status_listener", None)
         if callable(setter):
             setter(lambda _st, r=refiner: self._sync_codex_cli_pipeline_status(r))
 
-    def _sync_codex_cli_pipeline_status(self, refiner: BaseRefiner) -> None:
-        """Bidirectionally sync ``active_pipeline['refiner']`` and ``summary`` from ``CodexCliRefiner.runtime_status()``."""
-        runtime_status_fn = getattr(refiner, "runtime_status", None)
+    def _attach_codex_cli_asr_status_listener(self, asr_provider: BaseAsrProvider | None) -> None:
+        setter = getattr(asr_provider, "set_runtime_status_listener", None)
+        if callable(setter):
+            setter(lambda _st, a=asr_provider: self._sync_codex_cli_asr_pipeline_status(a))
+
+    def _sync_codex_cli_stage_status(self, target: Any, *, stage: str) -> None:
+        """Bidirectionally sync ``active_pipeline[stage]`` and ``summary`` from a codex-cli ``runtime_status()``."""
+        runtime_status_fn = getattr(target, "runtime_status", None)
         if not callable(runtime_status_fn):
             return
         with self._lock:
-            if self.refiner is not refiner or not isinstance(self.active_pipeline, dict):
+            if stage == "asr" and self._codex_audio_paused_by_oauth:
                 return
-            ref_info = self.active_pipeline.get("refiner")
+            expected_obj = self.asr_provider if stage == "asr" else self.refiner
+            if expected_obj is not target or not isinstance(self.active_pipeline, dict):
+                return
+            info = self.active_pipeline.get(stage)
             if (
-                not isinstance(ref_info, Mapping)
-                or ref_info.get("provider") != "codex-cli"
-                or bool(ref_info.get("bypassed"))
+                not isinstance(info, Mapping)
+                or info.get("provider") != "codex-cli"
+                or (stage == "refiner" and bool(info.get("bypassed")))
             ):
                 return
             rt = runtime_status_fn()
             if not isinstance(rt, CodexRuntimeStatus):
                 return
-            cur_ready = bool(ref_info.get("ready"))
-            cur_state = str(ref_info.get("codex_cli_state") or "").strip().lower()
-            cur_cat = str(ref_info.get("status_category") or "").strip().lower()
-            cur_model = str(ref_info.get("model") or "").strip()
-            cur_reason = str(ref_info.get("reason") or "")
-            cur_plan_type = _codex_normalize_plan_type(ref_info.get("plan_type"))
-            cur_fast = ref_info.get("fast")
-            cur_bin = str(ref_info.get("codex_cli_bin") or "").strip()
+            cur_ready = bool(info.get("ready"))
+            cur_state = str(info.get("codex_cli_state") or "").strip().lower()
+            cur_cat = str(info.get("status_category") or "").strip().lower()
+            cur_model = str(info.get("model") or "").strip()
+            cur_reason = str(info.get("reason") or "")
+            cur_plan_type = _codex_normalize_plan_type(info.get("plan_type"))
+            cur_fast = info.get("fast")
+            cur_bin = str(info.get("codex_cli_bin") or "").strip()
 
             new_ready = bool(rt.ready)
             new_state = (
@@ -853,16 +916,17 @@ class VoiceInputDaemon:
                 new_bin = cur_bin
             else:
                 new_bin = ""
+            label = "codex-cli audio" if stage == "asr" else "codex-cli"
             if new_ready:
                 if not cur_ready or cur_state != "chatgpt" or cur_cat:
-                    new_reason = "codex-cli ready (verified via app-server handshake)"
+                    new_reason = f"{label} ready (verified via app-server handshake)"
                 elif cur_bin and new_bin and new_bin != cur_bin and cur_bin in cur_reason:
                     new_reason = cur_reason.replace(cur_bin, new_bin)
                 else:
                     new_reason = cur_reason
             else:
                 safe_reason = self._redact_str(rt.reason).strip()
-                new_reason = safe_reason or f"codex-cli runtime failure ({new_cat or new_state})"
+                new_reason = safe_reason or f"{label} runtime failure ({new_cat or new_state})"
 
             if (
                 cur_ready == new_ready
@@ -876,27 +940,42 @@ class VoiceInputDaemon:
             ):
                 return
 
-            updated_ref = dict(ref_info)
-            updated_ref["ready"] = new_ready
-            updated_ref["codex_cli_state"] = new_state
-            updated_ref["status_category"] = new_cat
+            updated = dict(info)
+            updated["ready"] = new_ready
+            updated["codex_cli_state"] = new_state
+            updated["status_category"] = new_cat
             if new_model:
-                updated_ref["model"] = new_model
-            updated_ref["reason"] = new_reason
+                updated["model"] = new_model
+            updated["reason"] = new_reason
             if new_plan_type:
-                updated_ref["plan_type"] = new_plan_type
+                updated["plan_type"] = new_plan_type
             else:
-                updated_ref.pop("plan_type", None)
+                updated.pop("plan_type", None)
             if new_bin:
-                updated_ref["codex_cli_bin"] = new_bin
+                updated["codex_cli_bin"] = new_bin
             else:
-                updated_ref.pop("codex_cli_bin", None)
-            updated_ref["fast"] = new_fast
-            asr_info = self.active_pipeline.get("asr")
-            new_pipeline = {**self.active_pipeline, "refiner": updated_ref}
-            if isinstance(asr_info, Mapping):
-                new_pipeline["summary"] = format_pipeline_summary(asr_info, updated_ref)
+                updated.pop("codex_cli_bin", None)
+            updated["fast"] = new_fast
+            if stage == "asr":
+                updated["quota_estimate"] = build_codex_cli_audio_quota_estimate(new_plan_type)
+            other_key = "refiner" if stage == "asr" else "asr"
+            other_info = self.active_pipeline.get(other_key)
+            new_pipeline = {**self.active_pipeline, stage: updated}
+            if isinstance(other_info, Mapping):
+                new_pipeline["summary"] = (
+                    format_pipeline_summary(updated, other_info)
+                    if stage == "asr"
+                    else format_pipeline_summary(other_info, updated)
+                )
             self.active_pipeline = new_pipeline
+
+    def _sync_codex_cli_asr_pipeline_status(self, asr_provider: BaseAsrProvider) -> None:
+        """Bidirectionally sync ``active_pipeline['asr']`` and ``summary`` from ``CodexCliAudioProvider.runtime_status()``."""
+        self._sync_codex_cli_stage_status(asr_provider, stage="asr")
+
+    def _sync_codex_cli_pipeline_status(self, refiner: BaseRefiner) -> None:
+        """Bidirectionally sync ``active_pipeline['refiner']`` and ``summary`` from ``CodexCliRefiner.runtime_status()``."""
+        self._sync_codex_cli_stage_status(refiner, stage="refiner")
 
     @staticmethod
     def _actual_refiner_provider(ref: BaseRefiner | None) -> str:
@@ -914,6 +993,8 @@ class VoiceInputDaemon:
         return "", ""
 
     def _compute_recent_receiver_identity_locked(self) -> tuple[str, str, str]:
+        if self._is_codex_cli_single_hop_asr():
+            return "codex-cli", "", ""
         if (
             isinstance(self.refiner, _UnavailableRefiner)
             or self._general_history_identity_mismatch
@@ -1160,6 +1241,36 @@ class VoiceInputDaemon:
                         except Exception:
                             reload_sig = _OAUTH_SIG_NEEDS_CONVERGE
                     new_oauth_st, new_snap = self._inspect_oauth_state()
+                    if (
+                        self._is_codex_cli_single_hop_asr()
+                        and self.cfg.asr.canonical_provider() == "auto"
+                    ):
+                        if _chatgpt_oauth_locks_auto(new_oauth_st):
+                            with self._lock:
+                                if not self._stop_evt.is_set() and not self._refiner_closed:
+                                    asr_info_cur = dict(self.active_pipeline.get("asr") or {})
+                                    asr_info_cur["ready"] = False
+                                    asr_info_cur["reason"] = _CODEX_AUDIO_OAUTH_PAUSED_REASON
+                                    ref_info_cur = self.active_pipeline.get("refiner")
+                                    new_pipe_pause = {**self.active_pipeline, "asr": asr_info_cur}
+                                    if isinstance(ref_info_cur, Mapping):
+                                        new_pipe_pause["summary"] = format_pipeline_summary(
+                                            asr_info_cur, ref_info_cur
+                                        )
+                                    self.active_pipeline = new_pipe_pause
+                                    self._codex_audio_paused_by_oauth = True
+                                    self._oauth_stat_sig = reload_sig
+                                    self._oauth_snapshot = new_snap
+                                    self._commit_cv.notify_all()
+                            self._log_info(
+                                "ChatGPT OAuth locked auto routing while codex-cli auto audio is active; "
+                                "paused auto audio - run 'agent-voice-input restart' to re-select pipeline"
+                            )
+                            return False
+                        with self._lock:
+                            self._oauth_stat_sig = reload_sig
+                            self._oauth_snapshot = new_snap
+                        return False
                     if attempt == 0:
                         same_connected_account = (
                             not had_identity_mismatch
@@ -1224,11 +1335,14 @@ class VoiceInputDaemon:
                         oauth_status=new_oauth_st,
                     )
                     new_prov = new_pipe_snap.provider
+                    actual_asr = str(getattr(self.asr_provider, "provider_name", "") or "").strip()
                     new_pipeline = new_pipe_snap.explain(
                         self.cfg,
                         self._refiner_env,
+                        resolved_asr_provider=actual_asr or None,
+                        resolved_provider=new_prov,
                     )
-                    if actual_asr := str(getattr(self.asr_provider, "provider_name", "") or "").strip():
+                    if actual_asr:
                         new_pipeline["asr"]["provider"] = actual_asr
                     new_pipeline["refiner"]["provider"] = new_prov
                     if not self._asr_key_ready:
@@ -2163,10 +2277,17 @@ class VoiceInputDaemon:
 
     def _compute_asr_key_ready(self) -> bool:
         asr_info = self.active_pipeline.get("asr")
-        if not isinstance(asr_info, Mapping) or not bool(asr_info.get("ready")):
+        if not isinstance(asr_info, Mapping):
             return False
         eff_prov = str(asr_info.get("provider") or "").strip().lower()
         if not eff_prov:
+            return False
+        if eff_prov == "codex-cli":
+            # codex-cli uses local ChatGPT subscription rather than an .env API key;
+            # never lock out hotkeys via missing_asr_key so transient startup probe errors
+            # or post-start `codex login` recover automatically at runtime.
+            return True
+        if not bool(asr_info.get("ready")):
             return False
         if (
             not self.cfg.asr.api_key_env.strip()
@@ -3151,6 +3272,16 @@ class VoiceInputDaemon:
         origin_tok_snap: CancelToken | None = None
         origin_shim_id_snap: int = 0
         auto_stop_start_ts: float = eff_arrival
+        if (
+            action in ("toggle", "ptt_start")
+            and self._oauth_hot_reload_enabled
+            and self._is_codex_cli_single_hop_asr()
+            and self.cfg.asr.canonical_provider() == "auto"
+        ):
+            try:
+                self._maybe_hot_reload_oauth_refiner(allow_codex_probe=False)
+            except Exception:
+                pass
         with self._lock:
             if self._stop_evt.is_set():
                 return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
@@ -3225,7 +3356,11 @@ class VoiceInputDaemon:
                 )
                 mode = "cancel"
             elif action in ("toggle", "ptt_start") and not self._recording_active:
-                if eff_from_hotkey and not self._asr_key_ready:
+                if self._codex_audio_paused_by_oauth:
+                    cur_state, cur_seq = self.state, self.seq_id
+                    self._advance_last_trigger_ts_locked(eff_arrival)
+                    mode = "preflight_oauth_paused"
+                elif eff_from_hotkey and not self._asr_key_ready:
                     cur_state, cur_seq = self.state, self.seq_id
                     self._advance_last_trigger_ts_locked(eff_arrival)
                     mode = "preflight_missing_key"
@@ -3312,7 +3447,12 @@ class VoiceInputDaemon:
             else:
                 return {"ok": True, "state": self.state, "seq_id": self.seq_id}
 
-        if mode in ("wayland_scope_unsupported", "preflight_missing_key", "queue_full"):
+        if mode in (
+            "wayland_scope_unsupported",
+            "preflight_oauth_paused",
+            "preflight_missing_key",
+            "queue_full",
+        ):
             return self._finish_rejected_trigger_on_lane(
                 mode=mode,
                 cur_state=cur_state,
@@ -3526,6 +3666,21 @@ class VoiceInputDaemon:
             return {
                 "ok": False,
                 "ignored": "wayland_scope_unsupported",
+                "state": cur_state,
+                "seq_id": cur_seq,
+            }
+        if mode == "preflight_oauth_paused":
+            if not eff_silent:
+                lang_pf = _resolve_effective_ui_language(
+                    self.cfg, env=self.env, platform=self.platform
+                )
+                pf_text = format_config_drift_hud_text(saved_for_retry=False, lang=lang_pf)
+                self._hud("config_drift", text=pf_text, clear_main=False)
+                self.platform.beep("error")
+            return {
+                "ok": False,
+                "ignored": "config_drift",
+                "error": _CODEX_AUDIO_OAUTH_PAUSED_REASON,
                 "state": cur_state,
                 "seq_id": cur_seq,
             }
@@ -3813,6 +3968,15 @@ class VoiceInputDaemon:
                 if should_pref_now:
                     self._maybe_prefetch_remote(win_ready, seq_id=cur_seq)
             self._maybe_hot_reload_oauth_refiner(allow_codex_probe=False)
+            if self._acquire_asr_user():
+                try:
+                    if callable(asr_prep := getattr(self.asr_provider, "prepare_session", None)):
+                        try:
+                            asr_prep("")
+                        except Exception:
+                            pass
+                finally:
+                    self._release_asr_user()
             prep_ref = self._acquire_pinned_refiner()
             if prep_ref is not None:
                 try:
@@ -4708,8 +4872,13 @@ class VoiceInputDaemon:
             saved_retry = hud_st == "error_retry"
             if (
                 st.asr_res is None
-                and _classify_upstream_error(err_str) in ("auth", "quota")
-                and self._has_config_drifted()
+                and (
+                    self._codex_audio_paused_by_oauth
+                    or (
+                        _classify_upstream_error(err_str) in ("auth", "quota")
+                        and self._has_config_drifted()
+                    )
+                )
             ):
                 return format_config_drift_hud_text(
                     saved_for_retry=saved_retry,
@@ -4881,53 +5050,93 @@ class VoiceInputDaemon:
 
             # 2. Stage 1 serialized via self._stage1_active on self._commit_cv (origin -> context -> ASR)
             if gate_ok and run_exc is None and not st.skipped_reason:
+                entered_stage1 = False
                 with self._commit_cv:
                     while (
                         self._stage1_active
                         and not self._stop_evt.is_set()
                         and not task.cancel_token.is_cancelled()
+                        and not self._codex_audio_paused_by_oauth
                     ):
                         self._commit_cv.wait()
                     _raise_if_cancelled(
                         task.cancel_token, cancel_check=cancel_fn, cancel_reason_fn=reason_fn
                     )
-                    self._stage1_active = True
-                try:
-                    _execute_stage1(
-                        st,
-                        task.raw_wav,
-                        cfg=self.cfg,
-                        env=self.env,
-                        tracker=self.tracker,
-                        eff_asr=self.asr_provider,
-                        eff_refiner=utt_refiner,
-                        platform=self.platform,
-                        origin_window=task.origin_win,
-                        window_title_override=None,
-                        audio_source=task.audio_source,
-                        explicit_mode="auto",
-                        seq_id=task.seq_id,
-                        max_chunk_sec=None,
-                        is_current_seq=None,
-                        is_cancelled=cancel_fn,
-                        cancel_token=task.cancel_token,
-                        cancel_check=cancel_fn,
-                        cancel_reason_fn=reason_fn,
-                        archive_sink=self._register_archive_thread,
-                        recorder_lost=task.recorder_lost,
-                        origin_probe=task.origin_probe,
-                        origin_resolve_timeout_sec=self._origin_resolve_timeout_sec,
-                        gate_done=True,
-                    )
-                    task.origin_win = st.win
-                except Exception as exc:
-                    if rsn := reason_fn():
-                        raise OperationCancelled(rsn) from None
-                    run_exc = exc
-                finally:
-                    with self._commit_cv:
-                        self._stage1_active = False
-                        self._commit_cv.notify_all()
+                    if self._codex_audio_paused_by_oauth:
+                        run_exc = AsrError(
+                            _CODEX_AUDIO_OAUTH_PAUSED_REASON,
+                            retry_kind="never",
+                            request_sent=False,
+                        )
+                    else:
+                        self._stage1_active = True
+                        entered_stage1 = True
+                if entered_stage1:
+                    pinned_asr_stage1 = False
+                    try:
+                        if self._oauth_hot_reload_enabled and self._is_codex_cli_single_hop_asr():
+                            try:
+                                self._maybe_hot_reload_oauth_refiner()
+                            except Exception as reload_exc:
+                                self._log_info(f"oauth hot-reload skipped: {self._redact(reload_exc)}")
+                            with self._commit_cv:
+                                _raise_if_cancelled(
+                                    task.cancel_token,
+                                    cancel_check=cancel_fn,
+                                    cancel_reason_fn=reason_fn,
+                                )
+                                paused_now = self._codex_audio_paused_by_oauth
+                            if paused_now:
+                                run_exc = AsrError(
+                                    _CODEX_AUDIO_OAUTH_PAUSED_REASON,
+                                    retry_kind="never",
+                                    request_sent=False,
+                                )
+                        if run_exc is None:
+                            pinned_asr_stage1 = self._acquire_asr_user()
+                            if not pinned_asr_stage1:
+                                raise OperationCancelled("shutdown")
+                            _execute_stage1(
+                                st,
+                                task.raw_wav,
+                                cfg=self.cfg,
+                                env=self.env,
+                                tracker=self.tracker,
+                                eff_asr=self.asr_provider,
+                                eff_refiner=utt_refiner,
+                                platform=self.platform,
+                                origin_window=task.origin_win,
+                                window_title_override=None,
+                                audio_source=task.audio_source,
+                                explicit_mode="auto",
+                                seq_id=task.seq_id,
+                                max_chunk_sec=None,
+                                is_current_seq=None,
+                                is_cancelled=cancel_fn,
+                                cancel_token=task.cancel_token,
+                                cancel_check=cancel_fn,
+                                cancel_reason_fn=reason_fn,
+                                archive_sink=self._register_archive_thread,
+                                recorder_lost=task.recorder_lost,
+                                origin_probe=task.origin_probe,
+                                origin_resolve_timeout_sec=self._origin_resolve_timeout_sec,
+                                gate_done=True,
+                                general_history=utt_history,
+                            )
+                            task.origin_win = st.win
+                    except OperationCancelled:
+                        raise
+                    except Exception as exc:
+                        if rsn := reason_fn():
+                            raise OperationCancelled(rsn) from None
+                        run_exc = exc
+                    finally:
+                        if pinned_asr_stage1:
+                            self._sync_codex_cli_asr_pipeline_status(self.asr_provider)
+                            self._release_asr_user()
+                        with self._commit_cv:
+                            self._stage1_active = False
+                            self._commit_cv.notify_all()
 
             if st.skipped_reason and task.origin_cancel_token is not None:
                 task.origin_cancel_token.cancel(st.skipped_reason)
@@ -5233,6 +5442,9 @@ class VoiceInputDaemon:
             want_hist = raw_hist is not None and not isinstance(raw_hist, bool)
             with self._lock:
                 cur_ref_for_sync = self.refiner
+                cur_asr_for_sync = self.asr_provider
+            if cur_asr_for_sync is not None:
+                self._sync_codex_cli_asr_pipeline_status(cur_asr_for_sync)
             if cur_ref_for_sync is not None:
                 self._sync_codex_cli_pipeline_status(cur_ref_for_sync)
             with self._lock:
@@ -5376,6 +5588,35 @@ class VoiceInputDaemon:
         except Exception:
             pass
 
+    def _safe_close_asr_provider(self) -> None:
+        if (asr_close := getattr(self.asr_provider, "close", None)) is not None:
+            try:
+                asr_close()
+            except Exception:
+                pass
+
+    def _acquire_asr_user(self) -> bool:
+        with self._lock:
+            if self._stop_evt.is_set() or self._asr_closed:
+                return False
+            self._asr_users += 1
+            return True
+
+    def _release_asr_user(self) -> None:
+        do_close_asr = False
+        with self._lock:
+            self._asr_users = max(0, self._asr_users - 1)
+            if (
+                self._deferred_close_asr
+                and self._asr_users == 0
+                and not self._asr_closed
+            ):
+                self._asr_closed = True
+                self._deferred_close_asr = False
+                do_close_asr = True
+        if do_close_asr:
+            self._safe_close_asr_provider()
+
     def _safe_close_tracker(self) -> None:
         if (tr_close := getattr(self.tracker, "close", None)) is not None:
             try:
@@ -5453,10 +5694,14 @@ class VoiceInputDaemon:
             oauth_prof, oauth_sub = self._current_oauth_identity_locked()
             utt_history = self.general_history
             utt_recent: RecentUtteranceBuffer | None = self._recent_utterances
-            if self._owns_refiner and (
-                self._general_history_identity_mismatch
-                or isinstance(ref, _UnavailableRefiner)
-                or (self.resolved_refiner_provider == "chatgpt" and not oauth_sub)
+            if (
+                not self._is_codex_cli_single_hop_asr()
+                and self._owns_refiner
+                and (
+                    self._general_history_identity_mismatch
+                    or isinstance(ref, _UnavailableRefiner)
+                    or (self.resolved_refiner_provider == "chatgpt" and not oauth_sub)
+                )
             ):
                 utt_history = None
                 utt_recent = None
@@ -5537,6 +5782,7 @@ class VoiceInputDaemon:
             self._append_diag(st_snap)
 
         pinned_refiner: BaseRefiner | None = None
+        acquired_asr = False
         acquired_tracker = False
         try:
             self._maybe_hot_reload_oauth_refiner()
@@ -5544,10 +5790,19 @@ class VoiceInputDaemon:
                 if (
                     self._stop_evt.is_set()
                     or self._refiner_closed
+                    or self._asr_closed
                     or (not owns_tracker and self._tracker_closed)
                 ):
                     return {"ok": False, "error": "daemon stopping"}
+                if self._codex_audio_paused_by_oauth:
+                    return {
+                        "ok": False,
+                        "error": _CODEX_AUDIO_OAUTH_PAUSED_REASON,
+                        "ignored": "config_drift",
+                    }
                 pinned_refiner = self._pin_refiner_locked()
+                self._asr_users += 1
+                acquired_asr = True
                 if not owns_tracker:
                     self._tracker_users += 1
                     acquired_tracker = True
@@ -5578,6 +5833,9 @@ class VoiceInputDaemon:
                 record_diag_fn=_record_diag,
             )
         finally:
+            if acquired_asr:
+                self._sync_codex_cli_asr_pipeline_status(self.asr_provider)
+                self._release_asr_user()
             if pinned_refiner is not None:
                 self._sync_codex_cli_pipeline_status(pinned_refiner)
             if acquired_shared:
@@ -5752,6 +6010,12 @@ class VoiceInputDaemon:
             cur_ref = self.refiner
         self._deferred_paste.emit_disarmed_logs(dp_logs)
         shared_evicted = evict_all_keepalive_connections()
+        asr_evicted = 0
+        if callable(asr_evict_fn := getattr(self.asr_provider, "evict_connections", None)):
+            try:
+                asr_evicted = int(asr_evict_fn() or 0)
+            except Exception:
+                pass
         refiner_evicted = 0
         if callable(evict_fn := getattr(cur_ref, "evict_connections", None)):
             try:
@@ -5772,11 +6036,12 @@ class VoiceInputDaemon:
                 self._auto_stop_ts = -1e9
                 self._auto_stop_absorbed = False
         self._log_info(
-            f"power_resume handled (evicted_shared={shared_evicted}, evicted_refiner={refiner_evicted})"
+            f"power_resume handled (evicted_shared={shared_evicted}, evicted_asr={asr_evicted}, evicted_refiner={refiner_evicted})"
         )
         return {
             "ok": True,
             "evicted_shared": shared_evicted,
+            "evicted_asr": asr_evicted,
             "evicted_refiner": refiner_evicted,
         }
 
@@ -6074,6 +6339,19 @@ class VoiceInputDaemon:
             self._log_info(
                 f"daemon ready pid={os.getpid()} version={__version__} build_id={self.build_id}"
             )
+            asr_pipe_ready = (
+                self.active_pipeline.get("asr")
+                if isinstance(self.active_pipeline, Mapping)
+                else None
+            )
+            if (
+                isinstance(asr_pipe_ready, Mapping)
+                and asr_pipe_ready.get("provider") == "codex-cli"
+                and asr_pipe_ready.get("ready") is not False
+            ):
+                self._log_info(
+                    format_codex_cli_audio_quota_notice(asr_pipe_ready.get("quota_estimate"))
+                )
             if (
                 self.cfg.refiner.provider.strip().lower() == "auto"
                 and self.resolved_refiner_provider == "off"
@@ -6171,9 +6449,17 @@ class VoiceInputDaemon:
             except Exception as exc:  # pragma: no cover - defensive shutdown barrier
                 self._log_info(f"general_history close flush skipped: {self._redact(exc)}")
             close_refiners: list[BaseRefiner] = []
+            do_close_asr = False
             do_close_tracker = False
             with self._lock:
                 close_refiners = self._collect_refiners_for_close_locked()
+                if not self._asr_closed:
+                    if self._asr_users == 0:
+                        self._asr_closed = True
+                        self._deferred_close_asr = False
+                        do_close_asr = True
+                    else:
+                        self._deferred_close_asr = True
                 if not self._tracker_closed:
                     if self._tracker_users == 0:
                         self._tracker_closed = True
@@ -6183,6 +6469,8 @@ class VoiceInputDaemon:
                         self._deferred_close_tracker = True
             for obj in close_refiners:
                 self._safe_close_refiner_obj(obj)
+            if do_close_asr:
+                self._safe_close_asr_provider()
             if do_close_tracker:
                 self._safe_close_tracker()
             # Deliberate exception: if an active control worker still holds shared refiner/tracker

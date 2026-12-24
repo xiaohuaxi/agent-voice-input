@@ -93,6 +93,7 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     # Local CLI refiners (agy ACP, codex-cli app-server) & CLI integration manager
     "tests.test_agy_refiner",
     "tests.test_refiner_codex_cli",
+    "tests.test_codex_cli_audio",
     "tests.test_integrate",
 )
 

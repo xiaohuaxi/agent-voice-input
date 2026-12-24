@@ -1135,8 +1135,8 @@ if _SYNC:
         del cfg, env
         return _S89Platform()
 
-    def _fake_create_asr(cfg, creds, *, env=None, resolved_provider=None):
-        del cfg, creds, env, resolved_provider
+    def _fake_create_asr(cfg, creds, *, env=None, runtime_dir=None, resolved_provider=None):
+        del cfg, creds, env, runtime_dir, resolved_provider
         return _S89Asr()
 
     def _fake_create_refiner(cfg, creds=None, *, env=None, runtime_dir=None, resolved_provider=None):

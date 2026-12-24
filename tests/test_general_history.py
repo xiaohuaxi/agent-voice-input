@@ -149,6 +149,7 @@ class _RecordingAsr(BaseAsrProvider):
         self._text = text
         self._missed_chunks = missed_chunks
         self._single_hop = single_hop
+        self.single_hop = bool(single_hop)
         self.seen_contexts: list[AsrContext | None] = []
 
     def transcribe(
@@ -1650,15 +1651,20 @@ class TestPipelineIsolationAdmissionAndConcurrency(unittest.TestCase):
             sh_store = _CountingStore(cfg.refiner.general_history)
             sh_store.append("已有历史", process="WeChat", ts=_ts(2026, 12, 8, 9, 0))
             sh_ref = _SpyRefiner()
+            sh_asr = _RecordingAsr("单跳直出终稿", single_hop=True)
             sum_sh = _run_case(
                 run_cfg=cfg,
                 run_store=sh_store,
-                asr=_RecordingAsr("单跳直出终稿", single_hop=True),
+                asr=sh_asr,
                 ref=sh_ref,
                 win=win_general,
             )
             self.assertTrue(sum_sh.get("ok"))
             self.assertEqual(sh_store.read_calls, 0)
+            self.assertIsNotNone(sh_asr.seen_contexts[0])
+            assert sh_asr.seen_contexts[0] is not None
+            self.assertEqual(sh_asr.seen_contexts[0].general_history, ())
+            self.assertEqual(sh_asr.seen_contexts[0].general_history_eviction_epoch, 0)
             self.assertEqual(sh_ref.calls[0]["general_history"], ())
             self.assertIn("单跳直出终稿", sh_store.snapshot(process="WeChat")[0])
 

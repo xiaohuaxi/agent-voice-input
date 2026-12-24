@@ -19,6 +19,7 @@ from .cli_common import (
     _display_env_file_path,
     _format_agy_opt_in_tip,
     _format_cli_config_flag,
+    _format_codex_cli_audio_quota_notice,
     _format_codex_cli_fast_tip,
     _format_codex_cli_upgrade_tip,
     _format_pipeline_rows,
@@ -181,6 +182,13 @@ def _run_wav_or_live(
             )
             return 1
         if not bool(pipe_pre["asr"]["ready"]):
+            if str(pipe_pre["asr"].get("provider") or "").strip().lower() == "codex-cli":
+                rsn_codex = str(pipe_pre["asr"].get("reason") or "codex-cli audio is not ready")
+                print(
+                    f"error: {rsn_codex} (run 'codex login' with a ChatGPT subscription or 'agent-voice-input doctor')",
+                    file=sys.stderr,
+                )
+                return 1
             env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
             print(
                 f"error: no Stage 1 ASR API key configured (add 1 speech key in {env_path} "
@@ -245,7 +253,8 @@ def _run_wav_or_live(
             res = run_pipeline_once(
                 raw_wav, cfg=cfg, platform=plat, origin_window=win, window_title_override=title,
                 audio_source=src, dry_run=dry_run, clipboard_only=clipboard_only, runtime_dir=rt_dir, env=env,
-                build_id=pkg_build_id, resolved_refiner_provider=resolved_ref_prov,
+                build_id=pkg_build_id, resolved_asr_provider=pipe_snap_pre.asr_provider,
+                resolved_refiner_provider=resolved_ref_prov,
             )
         except Exception as exc:
             creds_err = resolve_credentials(cfg, env)
@@ -584,6 +593,41 @@ def _format_start_missing_key_warning(cfg: Config, env: Mapping[str, str]) -> st
     )
 
 
+def _format_start_unready_asr_warning(
+    cfg: Config,
+    env: Mapping[str, str],
+    pipe_info: Mapping[str, Any] | None,
+) -> str:
+    asr_sec = pipe_info.get("asr") if isinstance(pipe_info, Mapping) else None
+    asr_prov = (
+        str(asr_sec.get("provider") or "").strip().lower()
+        if isinstance(asr_sec, Mapping)
+        else ""
+    )
+    if asr_prov == "codex-cli":
+        c_state = str(asr_sec.get("codex_cli_state") or "").strip().lower() if isinstance(asr_sec, Mapping) else ""
+        c_reason = str(asr_sec.get("reason") or "").strip() if isinstance(asr_sec, Mapping) else ""
+        if c_state == "not_logged_in":
+            return (
+                "codex-cli audio is not logged in; run 'codex login' "
+                "(with a ChatGPT subscription) or run 'agent-voice-input doctor'"
+            )
+        if c_state == "missing_cli":
+            return (
+                "codex CLI not found in PATH; install Codex CLI ('codex'), "
+                "set CODEX_BIN, or run 'agent-voice-input doctor'"
+            )
+        if c_state == "other_auth":
+            return (
+                "codex-cli requires a ChatGPT subscription login (not API-key auth); "
+                "run 'codex login' or 'agent-voice-input doctor'"
+            )
+        if c_reason:
+            return f"codex-cli audio is not ready ({c_reason}); run 'agent-voice-input doctor' for details"
+        return "codex-cli audio is not ready; run 'codex login' or 'agent-voice-input doctor' for details"
+    return _format_start_missing_key_warning(cfg, env)
+
+
 def _format_start_hotkey_row(
     cfg: Config,
     *,
@@ -812,7 +856,17 @@ def _cmd_start(
             reasons.append(drift["config_drift_reason"])
         run_pipe = st.get("pipeline")
         run_asr = run_pipe.get("asr") if isinstance(run_pipe, Mapping) else None
-        if not has_config_drift and isinstance(run_asr, Mapping) and run_asr.get("ready") is False:
+        run_asr_prov = (
+            str(run_asr.get("provider") or "").strip().lower()
+            if isinstance(run_asr, Mapping)
+            else ""
+        )
+        if (
+            not has_config_drift
+            and isinstance(run_asr, Mapping)
+            and run_asr.get("ready") is False
+            and run_asr_prov != "codex-cli"
+        ):
             _, _, _, asr_ready = _compute_local_pipe_info(probe_codex=False)
             if asr_ready is True:
                 has_config_drift = True
@@ -844,6 +898,8 @@ def _cmd_start(
             print(_kv_line("Archive", format_archive_summary(running_arch)))
         elif cfg is not None:
             print(_kv_line("Archive", format_archive_summary(cfg.archive)))
+        if codex_quota := _format_codex_cli_audio_quota_notice(shown_pipe):
+            print(_kv_line("Quota", codex_quota))
         if codex_tip := _format_codex_cli_upgrade_tip(shown_pipe, cfg=cfg, env=env):
             print(_kv_line("Tip", codex_tip))
         if fast_tip := _format_codex_cli_fast_tip(shown_pipe, cfg=cfg, env=env):
@@ -1119,7 +1175,7 @@ def _cmd_start(
                                 )
                             )
                         else:
-                            print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
+                            print(_kv_line("Warning", _format_start_unready_asr_warning(cfg, env, pipe_info)))
                     if ph_state.refiner_key and ph_state.refiner_key != ph_state.asr_key:
                         env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
                         print(
@@ -1199,6 +1255,8 @@ def _cmd_start(
                             )
                 for tip_line in _format_integrate_tip_lines(env):
                     print(tip_line)
+                if codex_quota := _format_codex_cli_audio_quota_notice(pipe_info):
+                    print(_kv_line("Quota", codex_quota))
                 if codex_tip := _format_codex_cli_upgrade_tip(pipe_info, cfg=cfg, env=env):
                     print(_kv_line("Tip", codex_tip))
                 if agy_tip := _format_agy_opt_in_tip(pipe_info, cfg=cfg, env=env):
@@ -1276,9 +1334,11 @@ def _cmd_start(
                     )
                 )
             else:
-                print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
+                print(_kv_line("Warning", _format_start_unready_asr_warning(cfg, env, pipe_info)))
         if hk_row := _format_start_hotkey_row(cfg, hotkey_ready=False, warming_up=True):
             print(_kv_line(hk_row[0], hk_row[1]))
+    if codex_quota := _format_codex_cli_audio_quota_notice(pipe_info):
+        print(_kv_line("Quota", codex_quota))
     if codex_tip := _format_codex_cli_upgrade_tip(pipe_info, cfg=cfg, env=env):
         print(_kv_line("Tip", codex_tip))
     if agy_tip := _format_agy_opt_in_tip(pipe_info, cfg=cfg, env=env):

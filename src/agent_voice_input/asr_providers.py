@@ -17,6 +17,7 @@ from collections import deque
 import io
 import json
 import os
+from pathlib import Path
 import random
 import re
 import time
@@ -48,6 +49,7 @@ from .config import (
     DASHSCOPE_COMPAT_BASE_URL,
     DASHSCOPE_NATIVE_MULTIMODAL_URL,
     OPENAI_DEFAULT_BASE_URL,
+    VALID_ASR_PROVIDERS,
     Config,
     ConfigError,
     CredentialItem,
@@ -55,6 +57,7 @@ from .config import (
     is_dashscope_native_multimodal_model,
     is_dashscope_omni_chat_model,
     is_gemini_native_url,
+    normalize_asr_provider,
     resolve_asr_api,
     resolve_credentials,
     resolve_deepseek_endpoint_url,
@@ -107,6 +110,8 @@ from .prompts import (
     SINGLE_HOP_TASK_REMINDER,
     append_extra_instructions,
 )
+from .refiner_codex_cli import CodexCliAudioError, CodexCliRefiner, CodexRuntimeStatus
+from .refiner_core import format_personal_dictation_chunk
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +528,68 @@ def _resolve_single_hop_system_prompt(
     return append_extra_instructions(base, extra_instructions)
 
 
+def _prepare_single_hop_context(
+    ctx: AsrContext,
+    manual_entries: Sequence[HotwordEntry],
+    *,
+    unprep_max_chars: int = 16000,
+    strip_general_non_vocab: bool = False,
+    keep_empty_session_tag: bool = False,
+) -> tuple[list[str], str, int, int, bool, str, str, bool]:
+    """Assemble prepared/unprepared single-hop context blocks.
+
+    Returns ``(blocks, tail, ctx_chunks, ctx_chars, sent_vocab_hints, tail_vocab, skills_line, is_prepared)``.
+    """
+    is_general = (ctx.mode or "agent").strip().lower() == "general"
+    if ctx.single_hop_prepared or ctx.context_blocks or ctx.git_block:
+        blocks = (
+            [b for b in ctx.context_blocks if _is_vocab_hints_block(b)]
+            if (strip_general_non_vocab and is_general)
+            else list(ctx.context_blocks)
+        )
+        if not any(_is_vocab_hints_block(b) for b in blocks):
+            vocab_source: Sequence[HotwordEntry | str] = manual_entries or ctx.personal_hotwords
+            if vocab_blk := format_stage2_vocabulary_hints(vocab_source):
+                blocks = [vocab_blk, *blocks]
+        sess_blocks = [b for b in blocks if not _is_vocab_hints_block(b)]
+        tail_vocab = _format_single_hop_tail_vocabulary(ctx, blocks, manual_entries=manual_entries)
+        sent_vocab = any(_is_vocab_hints_block(b) for b in blocks)
+        if strip_general_non_vocab and is_general:
+            return blocks, "", len(sess_blocks), sum(len(b) for b in sess_blocks), sent_vocab, tail_vocab, "", True
+        skills = _extract_skills_reference_line(ctx.git_block)
+        tail = "\n\n".join(filter(None, [ctx.git_block, tail_vocab]))
+        return blocks, tail, len(sess_blocks), sum(len(b) for b in sess_blocks), sent_vocab, tail_vocab, skills, True
+
+    vocab_blk, ctx_body, tail_vocab = _compose_single_hop_unprepared_parts(
+        ctx, max_chars=unprep_max_chars, manual_entries=manual_entries
+    )
+    if strip_general_non_vocab:
+        if is_general:
+            return ([vocab_blk] if vocab_blk else []), "", 0, 0, bool(vocab_blk), tail_vocab, "", False
+        blocks = [
+            *([vocab_blk] if vocab_blk else []),
+            *([f"<session_context>\n{ctx_body}\n</session_context>"] if ctx_body else []),
+        ]
+        return blocks, tail_vocab, 0, 0, bool(vocab_blk), tail_vocab, _extract_skills_reference_line(ctx_body), False
+
+    skills = _extract_skills_reference_line(ctx_body)
+    if vocab_blk:
+        blocks = [
+            vocab_blk,
+            *([f"<session_context>\n{ctx_body}\n</session_context>"] if ctx_body else []),
+            *([tail_vocab] if tail_vocab else []),
+        ]
+    else:
+        unprep_body = "\n\n".join(filter(None, [ctx_body, tail_vocab]))
+        if unprep_body:
+            blocks = [f"<session_context>\n{unprep_body}\n</session_context>"]
+        elif keep_empty_session_tag:
+            blocks = ["<session_context>\n</session_context>"]
+        else:
+            blocks = []
+    return blocks, "", 0, 0, bool(vocab_blk), tail_vocab, skills, False
+
+
 class GeminiAudioProvider(BaseAsrProvider):
     provider_name = "gemini"
     single_hop = True
@@ -584,49 +651,12 @@ class GeminiAudioProvider(BaseAsrProvider):
         b64_audio = base64.b64encode(audio_bytes).decode("ascii")
         mime_type = f"audio/{audio_fmt}"
 
-        parts: list[dict[str, Any]] = []
-        ctx_chunks = 0
-        ctx_chars = 0
-        sent_vocab_hints = False
-        if ctx.single_hop_prepared or ctx.context_blocks or ctx.git_block:
-            blocks = list(ctx.context_blocks)
-            if not any(_is_vocab_hints_block(b) for b in blocks):
-                vocab_source: Sequence[HotwordEntry | str] = (
-                    manual_entries if manual_entries else ctx.personal_hotwords
-                )
-                if vocab_blk := format_stage2_vocabulary_hints(vocab_source):
-                    blocks = [vocab_blk, *blocks]
-            sess_blocks = [b for b in blocks if not _is_vocab_hints_block(b)]
-            ctx_chunks = len(sess_blocks)
-            ctx_chars = sum(len(b) for b in sess_blocks)
-            for blk in blocks:
-                parts.append({"text": blk})
-            tail_vocab = _format_single_hop_tail_vocabulary(
-                ctx, blocks, manual_entries=manual_entries
-            )
-            sent_vocab_hints = any(_is_vocab_hints_block(b) for b in blocks)
-            sent_tail_vocab_txt = tail_vocab
-            sent_skills_txt = _extract_skills_reference_line(ctx.git_block)
-            tail = "\n\n".join(filter(None, [ctx.git_block, tail_vocab]))
-            if tail:
-                parts.append({"text": tail})
-        else:
-            vocab_blk, ctx_body, tail_vocab = _compose_single_hop_unprepared_parts(
-                ctx, max_chars=16000, manual_entries=manual_entries
-            )
-            sent_vocab_hints = bool(vocab_blk)
-            sent_tail_vocab_txt = tail_vocab
-            sent_skills_txt = _extract_skills_reference_line(ctx_body)
-            if vocab_blk:
-                parts.append({"text": vocab_blk})
-                if ctx_body:
-                    parts.append({"text": f"<session_context>\n{ctx_body}\n</session_context>"})
-                if tail_vocab:
-                    parts.append({"text": tail_vocab})
-            else:
-                unprep_body = "\n\n".join(filter(None, [ctx_body, tail_vocab]))
-                if unprep_body:
-                    parts.append({"text": f"<session_context>\n{unprep_body}\n</session_context>"})
+        blocks, tail, ctx_chunks, ctx_chars, sent_vocab_hints, sent_tail_vocab_txt, sent_skills_txt, _ = (
+            _prepare_single_hop_context(ctx, manual_entries)
+        )
+        parts: list[dict[str, Any]] = [{"text": blk} for blk in blocks]
+        if tail:
+            parts.append({"text": tail})
         parts.append(
             {
                 "inlineData": {
@@ -1437,72 +1467,28 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             else {"data": b64_audio, "format": audio_fmt}
         )
 
-        ctx_chunks = 0
-        ctx_chars = 0
-        sent_vocab_hints = False
-        if ctx.single_hop_prepared or ctx.context_blocks or ctx.git_block:
-            blocks = list(ctx.context_blocks)
-            if not any(_is_vocab_hints_block(b) for b in blocks):
-                vocab_source: Sequence[HotwordEntry | str] = (
-                    manual_entries if manual_entries else ctx.personal_hotwords
-                )
-                if vocab_blk := format_stage2_vocabulary_hints(vocab_source):
-                    blocks = [vocab_blk, *blocks]
-            sess_blocks = [b for b in blocks if not _is_vocab_hints_block(b)]
-            ctx_chunks = len(sess_blocks)
-            ctx_chars = sum(len(b) for b in sess_blocks)
-            bps = set(openrouter_cache_breakpoints(self.provider_name, model, context_blocks=blocks))
-            ctx_parts: list[dict[str, Any]] = [
-                {
-                    "type": "text",
-                    "text": blk,
-                    **({"cache_control": {"type": "ephemeral"}} if idx in bps else {}),
-                }
-                for idx, blk in enumerate(blocks)
-            ]
-            tail_vocab = _format_single_hop_tail_vocabulary(
-                ctx, blocks, manual_entries=manual_entries
-            )
-            sent_vocab_hints = any(_is_vocab_hints_block(b) for b in blocks)
-            sent_tail_vocab_txt = tail_vocab
-            sent_skills_txt = _extract_skills_reference_line(ctx.git_block)
-            tail = "\n\n".join(filter(None, [ctx.git_block, tail_vocab]))
-            user_content: list[dict[str, Any]] = [
-                *ctx_parts,
-                *([{"type": "text", "text": tail}] if tail else []),
-                {"type": "input_audio", "input_audio": audio_obj},
-                {"type": "text", "text": CHAT_AUDIO_TASK_REMINDER},
-            ]
-        else:
-            vocab_blk, ctx_body, tail_vocab = _compose_single_hop_unprepared_parts(
-                ctx, max_chars=16000, manual_entries=manual_entries
-            )
-            sent_vocab_hints = bool(vocab_blk)
-            sent_tail_vocab_txt = tail_vocab
-            sent_skills_txt = _extract_skills_reference_line(ctx_body)
-            unprep_prefix: list[dict[str, Any]] = []
-            if vocab_blk:
-                unprep_prefix.append({"type": "text", "text": vocab_blk})
-                if ctx_body:
-                    unprep_prefix.append(
-                        {"type": "text", "text": f"<session_context>\n{ctx_body}\n</session_context>"}
-                    )
-                if tail_vocab:
-                    unprep_prefix.append({"type": "text", "text": tail_vocab})
-            else:
-                unprep_body = "\n\n".join(filter(None, [ctx_body, tail_vocab]))
-                session_tag = (
-                    f"<session_context>\n{unprep_body}\n</session_context>"
-                    if unprep_body
-                    else "<session_context>\n</session_context>"
-                )
-                unprep_prefix.append({"type": "text", "text": session_tag})
-            # Anti-hijacking sandwich: <vocabulary_hints> / <session_context> -> input_audio -> <task_reminder>
-            user_content = [
-                *unprep_prefix,
-                {"type": "input_audio", "input_audio": audio_obj},
-                {"type": "text", "text": CHAT_AUDIO_TASK_REMINDER},
-            ]
+        blocks, tail, ctx_chunks, ctx_chars, sent_vocab_hints, sent_tail_vocab_txt, sent_skills_txt, is_prepared = (
+            _prepare_single_hop_context(ctx, manual_entries, keep_empty_session_tag=True)
+        )
+        bps = (
+            set(openrouter_cache_breakpoints(self.provider_name, model, context_blocks=blocks))
+            if is_prepared
+            else set()
+        )
+        ctx_parts: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": blk,
+                **({"cache_control": {"type": "ephemeral"}} if idx in bps else {}),
+            }
+            for idx, blk in enumerate(blocks)
+        ]
+        user_content: list[dict[str, Any]] = [
+            *ctx_parts,
+            *([{"type": "text", "text": tail}] if tail else []),
+            {"type": "input_audio", "input_audio": audio_obj},
+            {"type": "text", "text": CHAT_AUDIO_TASK_REMINDER},
+        ]
 
         payload: dict[str, Any] = {
             "model": model,
@@ -1668,6 +1654,199 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
 
 
 # ---------------------------------------------------------------------------
+# 6. Local Codex CLI Native Audio Single-Hop Provider (codex-cli)
+# ---------------------------------------------------------------------------
+
+CODEX_CLI_ASR_MAX_CHUNK_SEC: float = 180.0
+CODEX_CLI_AUDIO_MP3_BITRATE_KBPS: int = 32
+
+
+class CodexCliAudioProvider(BaseAsrProvider):
+    """Thin single-hop ASR provider delegating native audio turns to ``CodexCliRefiner``."""
+
+    provider_name = "codex-cli"
+    single_hop = True
+    supports_general_history = True
+    supports_deadline = True
+    max_chunk_sec = CODEX_CLI_ASR_MAX_CHUNK_SEC
+    max_chunk_concurrency = 1
+
+    def __init__(
+        self,
+        cfg: Config,
+        creds: ProviderCredentials,
+        *,
+        env: Mapping[str, str] | None = None,
+        transport: HttpTransport | None = None,
+        runtime_dir: Path | None = None,
+        fast: bool | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        rand_fn: Callable[[], float] = random.random,
+    ) -> None:
+        super().__init__(
+            cfg, creds, env=env, transport=transport,
+            clock_fn=clock_fn, sleep_fn=sleep_fn, rand_fn=rand_fn,
+        )
+        if cfg.asr.base_url.strip():
+            raise ConfigError("asr.base_url is not allowed when asr.provider is 'codex-cli'")
+        if cfg.asr.api_key_env.strip():
+            raise ConfigError("asr.api_key_env is not allowed when asr.provider is 'codex-cli'")
+        if cfg.refiner.force_on_single_hop:
+            raise ConfigError("refiner.force_on_single_hop=true is incompatible with asr.provider='codex-cli'")
+        validate_effort_value(cfg.asr.effort, "asr.effort", allow_empty=True)
+        self._engine = CodexCliRefiner(
+            cfg, creds, env=self.env, runtime_dir=runtime_dir, fast=fast,
+            clock_fn=clock_fn, sleep_fn=sleep_fn, rand_fn=rand_fn, audio_mode=True,
+        )
+
+    def transcribe(
+        self,
+        wav_bytes: bytes,
+        context: AsrContext | Mapping[str, Any] | None = None,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
+        allow_fast: bool | None = None,
+    ) -> AsrResult:
+        eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+        requested_model = self.cfg.asr.effective_model("codex-cli")
+        validate_effort_value(self.cfg.asr.effort, "asr.effort", allow_empty=True)
+
+        def _empty(latency_ms: int = 0, ctx_chars: int = 0, ctx_chunks: int = 0) -> AsrResult:
+            return AsrResult(
+                text="", provider=self.provider_name, model=requested_model,
+                latency_ms=latency_ms, is_single_hop_refined=True,
+                context_chars=ctx_chars, context_chunks=ctx_chunks,
+            )
+
+        if not wav_bytes or (eff_cancelled is not None and eff_cancelled()):
+            return _empty()
+        eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
+        t0, overall_deadline = self._resolve_deadline(eff_timeout, deadline, stage="transcribe")
+
+        personal_table = _resolve_single_hop_snapshot(context, env=self.env)
+        ctx = _coerce_context(context, env=self.env, personal_table=personal_table)
+        manual_entries = order_stage2_entries(personal_table.entries) if personal_table is not None else []
+        eff_mode = (ctx.mode or "agent").strip().lower() or "agent"
+
+        personal_log_blocks: list[str] = []
+        if (
+            eff_mode == "general"
+            and self.cfg.refiner.general_history.enabled
+            and not ctx.origin_drifted
+            and not ctx.isolate_session
+        ):
+            for chunk in ctx.general_history:
+                raw_chunk = str(chunk or "").strip()
+                if not raw_chunk:
+                    continue
+                if raw_chunk.lstrip().startswith("<personal_dictation_log"):
+                    personal_log_blocks.append(raw_chunk)
+                elif formatted := format_personal_dictation_chunk(raw_chunk):
+                    personal_log_blocks.append(formatted)
+
+        unprep_cap = min(16000, self.cfg.refiner.context_max_chars) if self.cfg.refiner.context_max_chars > 0 else 0
+        blocks, dynamic_tail, ctx_chunks, ctx_chars, sent_vocab_hints, sent_tail_vocab_txt, sent_skills_txt, is_prepared = (
+            _prepare_single_hop_context(
+                ctx, manual_entries, unprep_max_chars=unprep_cap, strip_general_non_vocab=True
+            )
+        )
+        input_has_prior = (
+            is_prepared and eff_mode != "general"
+            and any(b.startswith("<prior_session_reference") for b in blocks)
+        )
+        if eff_mode == "general" and personal_log_blocks:
+            ctx_chunks, ctx_chars = len(personal_log_blocks), sum(len(b) for b in personal_log_blocks)
+
+        audio_bytes, audio_fmt = _prepare_single_hop_audio(
+            wav_bytes,
+            timeout_sec=min(15.0, max(0.05, overall_deadline - self.clock_fn())),
+            bitrate_kbps=CODEX_CLI_AUDIO_MP3_BITRATE_KBPS,
+            env=self.env,
+            is_cancelled=eff_cancelled,
+            cancel_token=cancel_token,
+        )
+        if eff_cancelled is not None and eff_cancelled():
+            return _empty(max(0, int(round((self.clock_fn() - t0) * 1000))), ctx_chars, ctx_chunks)
+        audio_data_url = f"data:audio/{audio_fmt};base64,{base64.b64encode(audio_bytes).decode('ascii')}"
+
+        try:
+            return self._engine.transcribe_audio(
+                audio_data_url,
+                context_blocks=blocks,
+                personal_log_blocks=personal_log_blocks,
+                dynamic_tail=dynamic_tail,
+                mode=eff_mode,
+                session_key=ctx.session_key,
+                general_app_bucket=ctx.general_app_bucket,
+                general_history_eviction_epoch=ctx.general_history_eviction_epoch,
+                origin_drifted=ctx.origin_drifted,
+                isolate_session=ctx.isolate_session,
+                allow_fast=(allow_fast is not False) and (ctx.allow_fast is not False) and (not ctx.isolate_session),
+                timeout_sec=eff_timeout,
+                deadline=overall_deadline,
+                context_chars=ctx_chars,
+                context_chunks=ctx_chunks,
+                input_has_prior=input_has_prior,
+                has_vocabulary_hints=sent_vocab_hints,
+                normalize_fn=lambda raw: _normalize_single_hop_text(
+                    raw,
+                    strip_vocab_echo=sent_vocab_hints,
+                    sent_tail_vocab=sent_tail_vocab_txt,
+                    sent_skills_line=sent_skills_txt,
+                ),
+                is_cancelled=is_cancelled,
+                cancel_token=cancel_token,
+                t0=t0,
+            )
+        except CodexCliAudioError as exc:
+            raise self._fail(
+                str(exc), retry_kind=exc.retry_kind, retries_used=exc.retries_used,
+                retry_reason=exc.retry_reason, retry_reasons=exc.retry_reasons,
+                request_sent=exc.request_sent,
+            ) from None
+
+    def drop_audio_thread(
+        self, context: AsrContext | Mapping[str, Any] | None = None
+    ) -> bool:
+        """Evict and immediately unsubscribe the ``:audio`` thread slot for ``context``."""
+        ctx = _coerce_context(context, env=self.env)
+        return self._engine.drop_audio_thread(
+            mode=ctx.mode,
+            session_key=ctx.session_key,
+            general_app_bucket=ctx.general_app_bucket,
+            origin_drifted=ctx.origin_drifted,
+            isolate_session=ctx.isolate_session,
+        )
+
+    def prepare_session(self, session_key: str = "") -> None:
+        self._engine.prepare_session(session_key)
+
+    def probe_ping(
+        self, *, timeout_sec: float = 30.0, cancel_token: CancelToken | None = None
+    ) -> tuple[str, int, str]:
+        return self._engine.probe_ping(
+            timeout_sec=timeout_sec, cancel_token=cancel_token, allow_inference=False
+        )
+
+    def runtime_status(self) -> CodexRuntimeStatus | None:
+        return self._engine.runtime_status()
+
+    def set_runtime_status_listener(
+        self, listener: Callable[[CodexRuntimeStatus], None] | None
+    ) -> None:
+        self._engine.set_runtime_status_listener(listener)
+
+    def evict_connections(self) -> int:
+        return self._engine.evict_connections()
+
+    def close(self) -> None:
+        self._engine.close()
+
+
+# ---------------------------------------------------------------------------
 # Factory & top-level convenience entry point
 # ---------------------------------------------------------------------------
 
@@ -1678,6 +1857,8 @@ def create_asr_provider(
     *,
     env: Mapping[str, str] | None = None,
     transport: HttpTransport | None = None,
+    runtime_dir: Path | None = None,
+    resolved_provider: str | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     rand_fn: Callable[[], float] = random.random,
@@ -1685,7 +1866,18 @@ def create_asr_provider(
     eff_env = os.environ if env is None else env
     validate_effort_value(cfg.asr.effort, "asr.effort", allow_empty=True)
     eff_creds = creds if creds is not None else resolve_credentials(cfg, eff_env)
-    provider_name = select_asr_provider(cfg, eff_creds)
+    if resolved_provider is not None and resolved_provider.strip():
+        cand_p = normalize_asr_provider(resolved_provider)
+        if cand_p == "auto":
+            provider_name = select_asr_provider(cfg, eff_creds)
+        elif cand_p not in VALID_ASR_PROVIDERS:
+            raise ConfigError(
+                f"asr.provider must be one of {sorted(VALID_ASR_PROVIDERS)}, got {resolved_provider!r}"
+            )
+        else:
+            provider_name = cand_p
+    else:
+        provider_name = select_asr_provider(cfg, eff_creds)
     if provider_name == "openai-compatible" and not cfg.asr.base_url.strip():
         raise ConfigError(
             "asr.base_url must be explicitly set when asr.provider is 'openai-compatible' "
@@ -1707,6 +1899,8 @@ def create_asr_provider(
         "sleep_fn": sleep_fn,
         "rand_fn": rand_fn,
     }
+    if provider_name == "codex-cli":
+        return CodexCliAudioProvider(cfg, eff_creds, runtime_dir=runtime_dir, **kwargs)
     if provider_name == "dashscope":
         if is_dashscope_omni_chat_model(eff_model, cfg.asr.base_url):
             return ChatAudioAsrProvider(cfg, eff_creds, provider_name="dashscope", **kwargs)
@@ -1752,9 +1946,12 @@ def transcribe(
         sleep_fn=sleep_fn,
         rand_fn=rand_fn,
     )
-    return provider.transcribe(
-        wav_bytes,
-        context=context,
-        is_cancelled=is_cancelled,
-        cancel_token=cancel_token,
-    )
+    try:
+        return provider.transcribe(
+            wav_bytes,
+            context=context,
+            is_cancelled=is_cancelled,
+            cancel_token=cancel_token,
+        )
+    finally:
+        provider.close()

@@ -12,6 +12,8 @@ from .cli_common import (
     _format_agy_opt_in_tip,
     _format_auth_login_cmd,
     _format_cli_config_flag,
+    _format_codex_cli_audio_opt_in_tip,
+    _format_codex_cli_audio_quota_notice,
     _format_codex_cli_upgrade_tip,
     _inspect_hotwords_path_info,
     _is_doubao_single_header_auth,
@@ -353,6 +355,7 @@ class _DoctorState:
     eff_ref_model: str = ""
     eff_ref_url: str = ""
     ref_ping_needed: bool = False
+    asr_unsafe_cli_error: str = ""
     refiner_unsafe_cli_error: str = ""
     oauth_status: Mapping[str, Any] | None = None
     codex_cli_status: Mapping[str, Any] | None = None
@@ -1264,6 +1267,64 @@ def _doctor_check_asr(st: _DoctorState) -> None:
         and not st.asr_ready
         and str(asr_info.get("reason") or "").startswith("auto default fallback")
     )
+    if st.eff_asr == "codex-cli":
+        eff_asr_effort = _format_effort_display(
+            str(asr_info.get("effort") or cfg.asr.effective_effort("codex-cli")),
+            cfg.asr.has_explicit_effort("codex-cli"),
+        )
+        prov_disp = (
+            "auto -> codex-cli"
+            if str(asr_info.get("configured_provider") or "") == "auto"
+            else "codex-cli"
+        )
+        c_st = st.codex_cli_status or {}
+        c_state = str(asr_info.get("codex_cli_state") or c_st.get("state") or "").strip().lower()
+        c_bin = str(asr_info.get("codex_cli_bin") or c_st.get("bin") or "").strip()
+        c_reason = str(c_st.get("reason") or asr_info.get("reason") or "").strip()
+        asr_unsafe_var = str(asr_info.get("unsafe_cli_var") or "").strip()
+        asr_unsafe_err = st.clean(str(asr_info.get("unsafe_cli_error") or "").strip())
+        if asr_unsafe_err:
+            st.asr_unsafe_cli_error = asr_unsafe_err
+        if st.asr_ready and not asr_unsafe_err:
+            bin_tag = f", bin={c_bin}" if c_bin else ""
+            st.emit(
+                f"[asr]       selected={prov_disp} (model={st.eff_asr_model}, api={st.eff_asr_api}, "
+                f"effort={eff_asr_effort}, auth=codex-cli/chatgpt{bin_tag}) -> OK"
+            )
+            if quota_notice := _format_codex_cli_audio_quota_notice(st.pipeline):
+                st.emit(f"[asr]       INFO {quota_notice}")
+        else:
+            asr_info["ready"] = False
+            st.asr_ready = False
+            st.mark_failed("asr")
+            if asr_unsafe_err:
+                detail = f"{asr_unsafe_var or 'CODEX_BIN'}: {asr_unsafe_err}"
+                fix = (
+                    "set CODEX_BIN to a safe absolute executable path (.exe/.com or npm .cmd), "
+                    "unset CODEX_BIN, or switch asr.provider"
+                )
+            elif c_state == "missing_cli":
+                detail = "codex CLI not found in PATH"
+                fix = "install Codex CLI ('codex'), set CODEX_BIN, or configure a Stage 1 ASR API key"
+            elif c_state == "not_logged_in":
+                detail = "Codex CLI is not logged in"
+                fix = "run 'codex login' (with a ChatGPT subscription) or configure a Stage 1 ASR API key"
+            elif c_state == "other_auth":
+                detail = "Codex CLI is authenticated via API key rather than ChatGPT subscription"
+                fix = "re-login via 'codex login' with a ChatGPT subscription or configure a Stage 1 ASR API key"
+            elif c_state == "skipped":
+                detail = "codex CLI probe skipped in isolated environment"
+                fix = "set CODEX_BIN or switch asr.provider"
+            else:
+                detail = c_reason or "codex login status probe failed"
+                fix = "verify 'codex login status' works or configure a Stage 1 ASR API key"
+            st.emit(
+                f"[asr]       selected={prov_disp} (model={st.eff_asr_model}, api={st.eff_asr_api}, "
+                f"effort={eff_asr_effort}) -> FAIL ({detail})"
+            )
+            st.emit_fix(fix)
+        st.emit(f"[keys]      {', '.join(configured_keys) if configured_keys else 'none configured'}")
+        return
     if auto_unconfigured:
         st.emit(
             "[asr]       selected=auto (none configured; no Stage 1 ASR key found) -> FAIL (MISSING KEY)"
@@ -1306,6 +1367,10 @@ def _doctor_check_asr(st: _DoctorState) -> None:
                 f"[asr]       NOTE detected Stage 2 refiner-only key ({key_names}), "
                 "which cannot be used for Stage 1 speech recognition; still add 1 Stage 1 ASR key"
             )
+        if audio_opt_tip := _format_codex_cli_audio_opt_in_tip(
+            st.pipeline, cfg=cfg, env=st.env, codex_cli_status=st.codex_cli_status
+        ):
+            st.emit(f"[asr]       NOTE {audio_opt_tip}")
         from .config import default_env_file_candidates
 
         has_cfg_or_env = bool(cfg.config_path) or any(
@@ -1483,19 +1548,36 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.daemon_shim_error = st.clean(str(dst.get("shim_error") or "").strip())
         run_pipe = dst.get("pipeline")
         run_asr = run_pipe.get("asr") if isinstance(run_pipe, Mapping) else None
-        if not st.daemon_config_drift and st.asr_ready and isinstance(run_asr, Mapping) and run_asr.get("ready") is False:
+        run_asr_prov = (
+            str(run_asr.get("provider") or "").strip().lower()
+            if isinstance(run_asr, Mapping)
+            else ""
+        )
+        if (
+            not st.daemon_config_drift
+            and st.asr_ready
+            and isinstance(run_asr, Mapping)
+            and run_asr.get("ready") is False
+            and run_asr_prov != "codex-cli"
+        ):
             st.daemon_config_drift = True
             st.daemon_config_drift_reason = "running daemon has no Stage 1 ASR key loaded"
         ver_tag = f", version={st.daemon_version}" if st.daemon_version else ""
         st.emit(f"[daemon]    running (pid={st.daemon_pid}, state={st.daemon_state}{ver_tag})")
         mac_hint = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
+        has_unsafe_cli = bool(st.asr_unsafe_cli_error or st.refiner_unsafe_cli_error)
+        unsafe_cli_lbl = (
+            "unsafe local CLI refiner path"
+            if st.refiner_unsafe_cli_error
+            else "unsafe local CLI path"
+        )
         if st.daemon_shim_ok is False:
             st.mark_failed("daemon")
             shim_err_txt = st.daemon_shim_error or "native hotkey/HUD bridge unavailable"
             st.emit(f"[daemon]    FAIL native hotkey/HUD bridge unavailable ({shim_err_txt})")
-            if st.refiner_unsafe_cli_error:
+            if has_unsafe_cli:
                 st.emit_fix(
-                    "fix the native bridge/permission error and the unsafe local CLI refiner path above before restarting"
+                    f"fix the native bridge/permission error and the {unsafe_cli_lbl} above before restarting"
                 )
             else:
                 st.emit_fix(
@@ -1507,9 +1589,9 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         ):
             if not drifted:
                 continue
-            if st.refiner_unsafe_cli_error:
+            if has_unsafe_cli:
                 st.emit(
-                    f"[daemon]    WARN {reason}; fix the unsafe local CLI refiner path below before restarting to {action}"
+                    f"[daemon]    WARN {reason}; fix the {unsafe_cli_lbl} below before restarting to {action}"
                 )
             else:
                 st.emit(
@@ -1520,10 +1602,15 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.daemon_pid = int(dst.get("pid") or 0) or None
         st.daemon_state = "unresponsive"
         st.daemon_error = str(dst.get("error") or "control socket unresponsive")
-        if st.refiner_unsafe_cli_error:
+        if st.asr_unsafe_cli_error or st.refiner_unsafe_cli_error:
+            unsafe_cli_lbl = (
+                "unsafe local CLI refiner path"
+                if st.refiner_unsafe_cli_error
+                else "unsafe local CLI path"
+            )
             st.emit(
                 f"[daemon]    WARN unresponsive (pid={st.daemon_pid or '-'}, {st.daemon_error}; "
-                "run 'agent-voice-input diagnose' and fix the unsafe local CLI refiner path below)"
+                f"run 'agent-voice-input diagnose' and fix the {unsafe_cli_lbl} below)"
             )
         else:
             st.emit(
@@ -1538,8 +1625,13 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.emit(f"[daemon]    FAIL {st.daemon_error}")
     else:
         st.daemon_state = "stopped"
-        if st.refiner_unsafe_cli_error:
-            st.emit("[daemon]    stopped (fix the unsafe local CLI refiner path below before starting)")
+        if st.asr_unsafe_cli_error or st.refiner_unsafe_cli_error:
+            unsafe_cli_lbl = (
+                "unsafe local CLI refiner path"
+                if st.refiner_unsafe_cli_error
+                else "unsafe local CLI path"
+            )
+            st.emit(f"[daemon]    stopped (fix the {unsafe_cli_lbl} below before starting)")
         else:
             st.emit(f"[daemon]    stopped (start via 'agent-voice-input start{cfg_flag}')")
 
@@ -1650,10 +1742,15 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
     ref_unsafe_err = str(ref_info.get("unsafe_cli_error") or "").strip() or st.refiner_unsafe_cli_error
     st.refiner_unsafe_cli_error = st.clean(ref_unsafe_err)
     if ref_info["bypassed"] and not ref_unsafe_err:
-        target_lbl = st.resolved_ref_prov if raw_ref_prov != "auto" else "Stage 2"
-        st.emit(
-            f"[refiner]   bypassed (single-hop ASR passthrough{extra_tag}; set refiner.force_on_single_hop=true to run {target_lbl})"
-        )
+        if st.eff_asr == "codex-cli":
+            st.emit(
+                f"[refiner]   bypassed (single-hop codex-cli audio passthrough{extra_tag})"
+            )
+        else:
+            target_lbl = st.resolved_ref_prov if raw_ref_prov != "auto" else "Stage 2"
+            st.emit(
+                f"[refiner]   bypassed (single-hop ASR passthrough{extra_tag}; set refiner.force_on_single_hop=true to run {target_lbl})"
+            )
         _emit_doctor_pipeline(st)
         return
     if raw_ref_prov == "auto" and st.resolved_ref_prov == "off":
@@ -1926,6 +2023,11 @@ def _ping_failure_fix_hint(
                 "clear openai_base_url in ~/.codex/config.toml, run 'agent-voice-input auth login', "
                 'or set refiner.provider = "openai"'
             )
+        if "no audio" in low_detail or "does not support audio" in low_detail or "no_audio_model" in low_detail:
+            return (
+                "upgrade Codex CLI / verify an audio-capable model is available, "
+                "or configure a dedicated Stage 1 ASR API key"
+            )
         if kind == "quota":
             return (
                 "ChatGPT subscription quota/limit reached — check usage at "
@@ -2141,9 +2243,14 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
     cfg_flag = _format_cli_config_flag(st.config_arg, st.env)
     mac_note = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
     if not st.ok_all:
-        if st.refiner_unsafe_cli_error:
+        if st.asr_unsafe_cli_error or st.refiner_unsafe_cli_error:
+            unsafe_cli_lbl = (
+                "unsafe local CLI refiner path"
+                if st.refiner_unsafe_cli_error
+                else "unsafe local CLI path"
+            )
             return (
-                "Next: fix the unsafe local CLI refiner path above (see Fix:), "
+                f"Next: fix the {unsafe_cli_lbl} above (see Fix:), "
                 f"then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
             )
         if st.daemon_running and st.daemon_config_drift:
@@ -2257,9 +2364,15 @@ def _cmd_doctor(
     ph_state = _resolve_placeholder_state(cfg, env, creds, pipeline)
     inv_state = _resolve_invalid_credential_state(cfg, env, creds, pipeline)
     ref_section = pipeline.get("refiner")
-    init_unsafe_cli_err = (
+    asr_section = pipeline.get("asr")
+    init_ref_unsafe_cli_err = (
         str(ref_section.get("unsafe_cli_error") or "").strip()
         if isinstance(ref_section, Mapping)
+        else ""
+    )
+    init_asr_unsafe_cli_err = (
+        str(asr_section.get("unsafe_cli_error") or "").strip()
+        if isinstance(asr_section, Mapping)
         else ""
     )
     st = _DoctorState(
@@ -2272,7 +2385,8 @@ def _cmd_doctor(
         oauth_status=pipe_snap.oauth_status,
         codex_cli_status=pipe_snap.codex_cli_status,
         pipeline=pipeline,
-        refiner_unsafe_cli_error=init_unsafe_cli_err,
+        asr_unsafe_cli_error=init_asr_unsafe_cli_err,
+        refiner_unsafe_cli_error=init_ref_unsafe_cli_err,
         config_arg=str(config_arg).strip() if config_arg is not None else "",
         placeholder_hits=list(ph_state.hits),
         placeholder_keys=ph_state.keys,

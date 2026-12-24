@@ -85,6 +85,11 @@ class AsrResult:
     duration_ms: int | None = None
     recitation_rescued: bool = False
     retry_reasons: tuple[str, ...] = ()
+    init_ms: int = 0
+    lock_wait_ms: int = 0
+    used_prior_session: bool = False
+    thought_chunks: int = 0
+    thought_chars: int = 0
 
 
 MAX_ASR_RETRY_REASONS: int = 8
@@ -233,6 +238,13 @@ class AsrContext:
     builtin_hotwords: tuple[str, ...] = ()
     hotwords_bucketed: bool = False
     tail_vocabulary: str | None = None
+    session_key: str = ""
+    general_app_bucket: str = ""
+    origin_drifted: bool = False
+    isolate_session: bool = False
+    allow_fast: bool = True
+    general_history: tuple[str, ...] = ()
+    general_history_eviction_epoch: int = 0
 
 
 _TokenUsageTuple = tuple[int | None, int | None, int | None, int | None]

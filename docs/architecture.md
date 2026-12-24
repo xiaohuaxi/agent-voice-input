@@ -24,7 +24,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
        -> RMS normalize (-20 dBFS, <=40 dB gain, 0.99 peak limit)
   2. Stage 1 (`daemon_pipeline.py`, serialized by `_stage1_lock`):
        origin probe -> `SessionTracker` context + hotwords
-       -> split >180s (300s OpenRouter / 115s DeepSeek / 610s single-hop) WAV -> parallel ASR (<=2 chunks)
+       -> split >180s (300s OpenRouter / 115s DeepSeek / 610s other single-hop; 180s serial for codex-cli) WAV -> parallel ASR (<=2 chunks; serial 1 for codex-cli)
   3. Stage 2 (`refiner*.py`, concurrent outside `_stage1_lock`):
        skip if `refiner.provider=off` or single-hop (unless `force_on_single_hop`)
        -> prefix-cached LLM refinement (raw Stage 1 fallback on error)
@@ -121,7 +121,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 ### Runtime & Host Dependencies
 - **Stdlib-only Python 3.10+**: `src/agent_voice_input/` and `bin/agent-voice-input` use zero third-party Python packages; vendored zero-dependency helpers live under `src/agent_voice_input/_vendor/py_zerokit/` (prefer reuse; upgrade/drift-check via `py-zerokit-vendor sync` / `check`).
 - **Host binaries**:
-  - `ffmpeg`: audio capture, decoding, OpenRouter `/audio/transcriptions` & single-hop 64 kbps MP3 pre-compression (graceful WAV fallback when absent), and optional MP3 archive encoding (optional on native Windows where WASAPI captures 16 kHz PCM WAV natively).
+  - `ffmpeg`: audio capture, decoding, OpenRouter `/audio/transcriptions` & single-hop `64 kbps` MP3 (`32 kbps` for `codex-cli` audio) pre-compression (graceful WAV fallback when absent), and optional MP3 archive encoding (optional on native Windows where WASAPI captures 16 kHz PCM WAV natively).
   - `powershell.exe` (Windows / WSL2): Windows PowerShell 5.1 host for native hotkey, WASAPI capture, HUD, and clipboard bridge (hard-pinned to `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` on native Windows; never falls back to `pwsh`).
   - `swiftc` + `osascript` (macOS): on-demand `mac_shim` compilation and Ghostty scripting.
   - `tmux`, `xclip`, `xdotool`, `wl-copy`, `gdbus`, `gsettings` (Linux): delivery, HUD, and shortcuts.
@@ -152,7 +152,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 - **Config vs env vars**: Keep user knobs in `config.toml` (and required CLI flags); do not mirror every setting to `AGENT_VOICE_INPUT_*`.
   - Env vars are reserved for provider credentials (`CREDENTIAL_ENV_ORDER`, suffix form first, legacy prefix aliases second), bootstrap paths (`AGENT_VOICE_INPUT_HOME`, `AGENT_VOICE_INPUT_CONFIG`, `AGENT_VOICE_INPUT_RUNTIME_DIR`), platform cache override (`AGENT_VOICE_INPUT_CACHE_DIR`), and low-level process coordination/diagnostic hooks.
 - **Redlines**:
-  - Refiners run strictly plain-text without invoking or approving tools (`codex-cli` enforces fail-closed event-stream interception on built-in CLI tool declarations).
+  - Refiners (including `codex-cli` native audio single-hop input) run strictly plain-text without invoking or approving tools (`codex-cli` enforces fail-closed event-stream interception on built-in CLI tool declarations).
   - `[refiner] fast` defaults strictly to `false` (user opt-in only; agents must never enable it or edit user config to turn it on). When `false`, `service_tier` / `serviceTier` / `serviceTierForTurn` are completely omitted (`codex-cli` inherits user-configured Codex settings untouched). Only when the user explicitly sets `[refiner] fast = true` does `codex-cli` pass turn-scoped `serviceTierForTurn = "priority"` on `turn/start` (never `-c service_tier`, never `thread/start`, never editing `~/.codex/config.toml`) and `chatgpt` / official OpenAI `/v1/responses` pass `service_tier = "priority"` strictly to official `https://api.openai.com/v1/responses`.
   - Never call or probe any consumer ChatGPT `backend-api/*` route anywhere (unconditionally blocked across config, refiner, and transport layers) and never read or symlink `~/.codex/auth.json`; ChatGPT OAuth (`chatgpt`, alias `codex`) is pinned strictly to `https://api.openai.com/v1/responses`, while `codex-cli` delegates auth/transport strictly to local official `codex app-server` after verifying ChatGPT subscription.
 
