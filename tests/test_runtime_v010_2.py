@@ -846,7 +846,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
 
         self.assertIn("REUSABLE_CALL: ${{ inputs.reusable_call == true && 'true' || 'false' }}", ci_changes)
         self.assertIn('if [ "$REUSABLE_CALL" = "true" ]; then\n            docs_only="false"', ci_changes)
-        self.assertIn("macos-15", ci_changes)
+        self.assertIn("macos-26-intel", ci_changes)
 
         ci_pkg_upload = _extract_step_block(ci_pkg, "Upload built distributions")
         self.assertIn('if: "!inputs.reusable_call || inputs.upload_dist_artifact"', ci_pkg_upload)

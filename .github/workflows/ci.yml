@@ -107,15 +107,17 @@ jobs:
             docs_only="$all_docs"
           fi
 
-          # Note: GitHub's `macos-latest` currently maps to the scarce `macos-26-arm64`
-          # pool (frequently queueing 10-15m or timing out). Pin routine CI runs to
-          # `macos-15` (Apple Silicon ARM64) and run macOS `install.sh` native smoke
-          # sequentially inside the single `macos-15` test runner so concurrent macOS
-          # runner demand drops from 2 to 1; keep `macos-26` opt-in via workflow_dispatch.
+          # Note: GitHub's public macOS ARM64 pools (`macos-latest` -> `macos-26-arm64`,
+          # and `macos-15`) face severe capacity contention (as of 2026-12, queueing 10-15m+
+          # or exhausting capacity). Pin routine CI runs to the independent free
+          # `macos-26-intel` pool (x64 4c/14G; Apple Silicon ARM64 is covered by local host
+          # testing) and keep macOS `install.sh` native smoke sequential inside the single
+          # macOS test runner so concurrent macOS runner demand stays at 1; keep `macos-26`
+          # opt-in via workflow_dispatch, and avoid floating `macos-latest`.
           if [ "$docs_only" = "true" ]; then
             test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.12"}]}'
           else
-            test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-15","python-version":"3.12"}]}'
+            test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-26-intel","python-version":"3.12"}]}'
           fi
 
           if [ "$REUSABLE_CALL" != "true" ] && [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INCLUDE_MACOS_26" = "true" ]; then
