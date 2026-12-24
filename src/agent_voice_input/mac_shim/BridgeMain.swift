@@ -514,6 +514,7 @@ struct MacShimMain {
             guard powerResumeDebouncer.shouldEmit(nowMs: now) else { return }
             let resetStep = engine.resetForPowerResume()
             applyStep(resetStep, now: now)
+            audioMonitor.refreshAfterWake()
             eventEmitQueue.async {
                 writeJsonLine(["event": "power_resume", "ts_ms": now])
             }

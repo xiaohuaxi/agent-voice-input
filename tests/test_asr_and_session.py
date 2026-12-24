@@ -2162,7 +2162,7 @@ class AsrProvidersTests(unittest.TestCase):
         eai_again = getattr(_sock, "EAI_AGAIN", 2)
         self.assertEqual(
             classify_transport_error(_sock.gaierror(eai_noname, "nodename nor servname provided")),
-            "never",
+            "transient",
         )
         self.assertEqual(
             classify_transport_error(_sock.gaierror(eai_again, "Temporary failure in name resolution")),

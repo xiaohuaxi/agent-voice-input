@@ -202,6 +202,7 @@ from .session_registry import prune_stale_session_registry
 
 _LOG_ROTATE_CHECK_INTERVAL_SEC: float = 60.0
 _FAILED_PRUNE_CHECK_INTERVAL_SEC: float = 3600.0
+_SHIM_RECOVERY_CHECK_INTERVAL_SEC: float = 30.0
 _OAUTH_KEEPALIVE_CHECK_INTERVAL_SEC: float = 6 * 3600.0
 _OAUTH_KEEPALIVE_TIMEOUT_SEC: float = 15.0
 _STOP_NOT_SENT_CANCEL_BUDGET_SEC: float = 2.0
@@ -788,6 +789,7 @@ class VoiceInputDaemon:
         self._last_log_rotate_check: float = -1e9
         self._failed_prune_lock = threading.Lock()
         self._last_failed_prune_check: float = -1e9
+        self._last_shim_recovery_check: float = -1e9
         if (setter := getattr(self.platform, "set_recorder_lost_callback", None)) is not None:
             setter(self._on_recorder_lost_async)
         if (rec_setter := getattr(self.platform, "set_recorder_recovered_callback", None)) is not None:
@@ -833,6 +835,25 @@ class VoiceInputDaemon:
             self._last_failed_prune_check = now
         try:
             prune_failed_audio_dir(get_failed_audio_dir(self.runtime_dir, create=False))
+            return True
+        except Exception:
+            return False
+
+    def _maybe_recover_shim(self, *, force: bool = False) -> bool:
+        """Periodically re-arm native shim respawn when burst retries have been exhausted."""
+        if self._stop_evt.is_set():
+            return False
+        now = self.clock_fn()
+        if not force and (now - self._last_shim_recovery_check) < _SHIM_RECOVERY_CHECK_INTERVAL_SEC:
+            return False
+        self._last_shim_recovery_check = now
+        schedule_fn = getattr(self.platform, "_schedule_respawn_if_needed", None)
+        if schedule_fn is None:
+            return False
+        if self.platform.is_shim_ok() or getattr(self.platform, "_shim_disabled", False):
+            return False
+        try:
+            schedule_fn()
             return True
         except Exception:
             return False
@@ -6364,9 +6385,12 @@ class VoiceInputDaemon:
             while not self._stop_evt.is_set() and not sig_stop.is_set():
                 try: conn, _ = ctrl.accept()
                 except socket.timeout:
+                    if self._stop_evt.is_set() or sig_stop.is_set():
+                        break
                     self._maybe_rotate_daemon_log()
                     self._maybe_prune_failed_audio()
                     self._maybe_oauth_keepalive()
+                    self._maybe_recover_shim()
                     continue
                 except (ConnectionAbortedError, ConnectionResetError, InterruptedError):
                     continue
@@ -6410,6 +6434,12 @@ class VoiceInputDaemon:
 
     def close(self) -> None:
         try:
+            self._stop_evt.set()
+            if callable(begin_shutdown := getattr(self.platform, "begin_shutdown", None)):
+                try:
+                    begin_shutdown()
+                except Exception:
+                    pass
             close_dl = self._lock_close_deadline()
             ctrl, self._ctrl_server = self._ctrl_server, None
             if ctrl is not None:

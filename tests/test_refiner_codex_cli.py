@@ -1655,9 +1655,12 @@ class TestCodexCliThreadReuseAndLifecycle(unittest.TestCase):
                 # Prewarm does handshake ONLY (0 thread/start)
                 self.assertEqual(sum(1 for e in _read_log(log_path) if e.get("method") == "thread/start"), 0)
 
-                # Evict stops prewarmed worker cleanly
+                # Evict detaches prewarmed worker immediately and reaps process asynchronously
                 self.assertEqual(ref.evict_connections(), 1)
                 self.assertEqual(ref.evict_connections(), 0)
+                reap_dl = time.monotonic() + 3.0
+                while is_process_group_alive(prewarm_pid) and time.monotonic() < reap_dl:
+                    time.sleep(0.02)
                 self.assertFalse(is_process_group_alive(prewarm_pid))
 
                 # Trigger LRU eviction (> 32 entries) and confirm queued unsubscribe drains on next turn

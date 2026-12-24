@@ -24,6 +24,7 @@ import re
 import secrets
 import selectors
 import shutil
+import socket
 import ssl
 import stat
 import struct
@@ -197,11 +198,51 @@ class OAuthLoginError(OpenAIOAuthError):
 
 
 class OAuthTransientError(OpenAIOAuthError):
-    """Transient network, JWKS, or upstream service error safe to retry."""
+    """Transient network, JWKS, or upstream service error."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable_pre_send: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retryable_pre_send = bool(retryable_pre_send)
+
+
+_PRE_SEND_UNREACHABLE_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ENETDOWN", None),
+        getattr(errno, "EHOSTDOWN", None),
+        # Windows Winsock unreachable/refused codes (portable across platforms).
+        10050,  # WSAENETDOWN
+        10051,  # WSAENETUNREACH
+        10061,  # WSAECONNREFUSED
+        10064,  # WSAEHOSTDOWN
+        10065,  # WSAEHOSTUNREACH
+    )
+    if e is not None
+)
+
+
+def _is_retryable_pre_send_network_error(exc: BaseException) -> bool:
+    """Return True iff *exc* proves failure occurred before any HTTP request bytes were sent."""
+    inner = exc.reason if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException) else exc
+    if isinstance(inner, (ssl.SSLError, http.client.HTTPException)) or isinstance(
+        exc, (ssl.SSLError, http.client.HTTPException)
+    ):
+        return False
+    if isinstance(inner, (socket.gaierror, ConnectionRefusedError)):
+        return True
+    if isinstance(inner, OSError) and getattr(inner, "errno", None) in _PRE_SEND_UNREACHABLE_ERRNOS:
+        return True
+    return False
 
 
 class OAuthStorageError(OpenAIOAuthError):
@@ -1369,6 +1410,9 @@ def _default_http_request(
         raise OAuthTransientError(
             f"Network error contacting {host}: {type(exc).__name__}",
             status_code=status_code,
+            retryable_pre_send=(
+                status_code is None and _is_retryable_pre_send_network_error(exc)
+            ),
         ) from exc
 
 

@@ -284,6 +284,7 @@ public sealed class PowerResumeDebouncer {
     public const int WTS_CONSOLE_DISCONNECT = 0x2;
     public const int WTS_REMOTE_DISCONNECT = 0x4;
     public const int WTS_SESSION_LOCK = 0x7;
+    public const int WTS_SESSION_UNLOCK = 0x8;
     public const ulong DefaultDebounceMs = 2000UL;
 
     private readonly ulong _debounceMs;
@@ -304,6 +305,10 @@ public sealed class PowerResumeDebouncer {
         return val == WTS_SESSION_LOCK || val == WTS_CONSOLE_DISCONNECT || val == WTS_REMOTE_DISCONNECT;
     }
 
+    public static bool IsSessionUnlockWParam(IntPtr wParam) {
+        return wParam.ToInt64() == WTS_SESSION_UNLOCK;
+    }
+
     public bool ShouldEmit(ulong nowMs) {
         if (!_hasEmitted || nowMs < _lastEmitMs || (nowMs - _lastEmitMs) >= _debounceMs) {
             _hasEmitted = true;
@@ -316,12 +321,22 @@ public sealed class PowerResumeDebouncer {
 
 internal sealed class PowerBroadcastWindow : NativeWindow {
     private const int NOTIFY_FOR_THIS_SESSION = 0;
+    private const int DEVICE_NOTIFY_WINDOW_HANDLE = 0;
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSRegisterSessionNotification(IntPtr hWnd, int dwFlags);
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSUnRegisterSessionNotification(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr RegisterSuspendResumeNotification(IntPtr hRecipient, int Flags);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnregisterSuspendResumeNotification(IntPtr Handle);
 
     private bool _wtsRegistered = false;
+    private IntPtr _powerNotifyHandle = IntPtr.Zero;
+    private bool _powerNotifyUnregistered = false;
+
+    public IntPtr PowerNotifyHandle { get { return _powerNotifyHandle; } }
+    public bool PowerNotifyUnregistered { get { return _powerNotifyUnregistered; } }
 
     public PowerBroadcastWindow() {
         CreateParams cp = new CreateParams();
@@ -336,10 +351,20 @@ internal sealed class PowerBroadcastWindow : NativeWindow {
             } catch {
                 _wtsRegistered = false;
             }
+            try {
+                // Required for Modern Standby (S0ix) laptops to receive WM_POWERBROADCAST on wake.
+                _powerNotifyHandle = RegisterSuspendResumeNotification(Handle, DEVICE_NOTIFY_WINDOW_HANDLE);
+            } catch {
+                _powerNotifyHandle = IntPtr.Zero;
+            }
         }
     }
 
     public override void DestroyHandle() {
+        if (_powerNotifyHandle != IntPtr.Zero) {
+            try { _powerNotifyUnregistered = UnregisterSuspendResumeNotification(_powerNotifyHandle); } catch { _powerNotifyUnregistered = false; }
+            _powerNotifyHandle = IntPtr.Zero;
+        }
         if (_wtsRegistered && Handle != IntPtr.Zero) {
             try { WTSUnRegisterSessionNotification(Handle); } catch { }
             _wtsRegistered = false;
@@ -352,6 +377,8 @@ internal sealed class PowerBroadcastWindow : NativeWindow {
             VoiceWinShim.OnPowerResume(VoiceWinShim.GetTickCount64());
         } else if (m.Msg == PowerResumeDebouncer.WM_WTSSESSION_CHANGE && PowerResumeDebouncer.IsSessionInactiveWParam(m.WParam)) {
             VoiceWinShim.OnSessionInactive(VoiceWinShim.GetTickCount64());
+        } else if (m.Msg == PowerResumeDebouncer.WM_WTSSESSION_CHANGE && PowerResumeDebouncer.IsSessionUnlockWParam(m.WParam)) {
+            VoiceWinShim.OnSessionUnlock();
         }
         base.WndProc(ref m);
     }

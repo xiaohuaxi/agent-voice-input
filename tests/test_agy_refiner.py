@@ -1722,6 +1722,9 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertEqual(ref.evict_connections(), 1)
                 self.assertEqual(ref.evict_connections(), 0)
                 self.assertIsNone(ref._worker)
+                reap_dl = time.monotonic() + 3.0
+                while (len(ref._active_procs) > 0 or _agy_group_alive(pid_before)) and time.monotonic() < reap_dl:
+                    time.sleep(0.02)
                 self.assertEqual(len(ref._active_procs), 0)
                 self.assertFalse(_agy_group_alive(pid_before))
                 # Next turn spawns a fresh worker and resumes seamlessly

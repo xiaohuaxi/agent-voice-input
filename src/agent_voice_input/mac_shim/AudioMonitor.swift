@@ -3,25 +3,51 @@ import CoreAudio
 import Foundation
 import Security
 
-private func audioDeviceInputChannelCount(_ devId: AudioDeviceID) -> Int {
+enum AudioPropertyRead<T> {
+    case value(T)
+    case badObject
+    case unknownProperty
+    case failed(OSStatus)
+}
+
+enum DefaultDeviceQueryResult {
+    case ok(AudioDeviceID) // includes legitimate kAudioObjectUnknown when no input exists
+    case failed(OSStatus)
+}
+
+private func classifyAudioPropError<T>(_ status: OSStatus) -> AudioPropertyRead<T> {
+    if status == OSStatus(kAudioHardwareBadObjectError) {
+        return .badObject
+    }
+    if status == OSStatus(kAudioHardwareUnknownPropertyError) {
+        return .unknownProperty
+    }
+    return .failed(status)
+}
+
+private func audioDeviceInputChannelCount(_ devId: AudioDeviceID) -> AudioPropertyRead<Int> {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioDevicePropertyStreamConfiguration,
         mScope: kAudioObjectPropertyScopeInput,
         mElement: kAudioObjectPropertyElementMain
     )
-    if !AudioObjectHasProperty(devId, &addr) { return 0 }
+    if !AudioObjectHasProperty(devId, &addr) { return .unknownProperty }
     var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(devId, &addr, 0, nil, &size) == noErr,
-          size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
-        return 0
+    let sizeStatus = AudioObjectGetPropertyDataSize(devId, &addr, 0, nil, &size)
+    if sizeStatus != noErr {
+        return classifyAudioPropError(sizeStatus)
+    }
+    if size < UInt32(MemoryLayout<AudioBufferList>.size) {
+        return .value(0)
     }
     let rawPtr = UnsafeMutableRawPointer.allocate(
         byteCount: Int(size),
         alignment: MemoryLayout<AudioBufferList>.alignment
     )
     defer { rawPtr.deallocate() }
-    guard AudioObjectGetPropertyData(devId, &addr, 0, nil, &size, rawPtr) == noErr else {
-        return 0
+    let dataStatus = AudioObjectGetPropertyData(devId, &addr, 0, nil, &size, rawPtr)
+    if dataStatus != noErr {
+        return classifyAudioPropError(dataStatus)
     }
     let ablPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
     let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
@@ -29,48 +55,51 @@ private func audioDeviceInputChannelCount(_ devId: AudioDeviceID) -> Int {
     for buf in buffers {
         totalChannels += Int(buf.mNumberChannels)
     }
-    return totalChannels
+    return .value(totalChannels)
 }
 
-private func isAudioDeviceAlive(_ devId: AudioDeviceID) -> Bool {
+private func isAudioDeviceAlive(_ devId: AudioDeviceID) -> AudioPropertyRead<Bool> {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioDevicePropertyDeviceIsAlive,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
     if !AudioObjectHasProperty(devId, &addr) {
-        return true
+        return .value(true)
     }
     var alive: UInt32 = 1
     var size = UInt32(MemoryLayout<UInt32>.size)
     let status = AudioObjectGetPropertyData(devId, &addr, 0, nil, &size, &alive)
     if status != noErr {
-        return true
+        return classifyAudioPropError(status)
     }
-    return alive != 0
+    return .value(alive != 0)
 }
 
-private func readAudioStringProperty(_ devId: AudioObjectID, selector: AudioObjectPropertySelector) -> String {
+private func readAudioStringProperty(_ devId: AudioObjectID, selector: AudioObjectPropertySelector) -> AudioPropertyRead<String> {
     var addr = AudioObjectPropertyAddress(
         mSelector: selector,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
     if !AudioObjectHasProperty(devId, &addr) {
-        return ""
+        return .unknownProperty
     }
     var unmanagedStr: Unmanaged<CFString>?
     var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
     let status = withUnsafeMutablePointer(to: &unmanagedStr) { ptr in
         AudioObjectGetPropertyData(devId, &addr, 0, nil, &size, ptr)
     }
-    guard status == noErr, let cfStr = unmanagedStr?.takeRetainedValue() else {
-        return ""
+    if status != noErr {
+        return classifyAudioPropError(status)
     }
-    return (cfStr as String).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let cfStr = unmanagedStr?.takeRetainedValue() else {
+        return .failed(OSStatus(kAudioHardwareUnspecifiedError))
+    }
+    return .value((cfStr as String).trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
-private func queryDefaultInputDeviceID() -> AudioDeviceID {
+private func queryDefaultInputDeviceID() -> DefaultDeviceQueryResult {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultInputDevice,
         mScope: kAudioObjectPropertyScopeGlobal,
@@ -79,7 +108,10 @@ private func queryDefaultInputDeviceID() -> AudioDeviceID {
     var devId = AudioDeviceID(kAudioObjectUnknown)
     var size = UInt32(MemoryLayout<AudioDeviceID>.size)
     let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devId)
-    return (status == noErr) ? devId : AudioDeviceID(kAudioObjectUnknown)
+    if status != noErr {
+        return .failed(status)
+    }
+    return .ok(devId)
 }
 
 func queryMicrophonePermissionInfo() -> [String: Any] {
@@ -106,54 +138,94 @@ func queryMicrophonePermissionInfo() -> [String: Any] {
     return info
 }
 
-func queryAudioInputStatus() -> [String: Any] {
-    let permInfo = queryMicrophonePermissionInfo()
-    func failedHalStatus() -> [String: Any] {
+func evaluateAudioInputSnapshot(
+    deviceIds: [AudioDeviceID]?,
+    permInfo: [String: Any] = [:],
+    readInputChannels: (AudioDeviceID) -> AudioPropertyRead<Int>,
+    readIsAlive: (AudioDeviceID) -> AudioPropertyRead<Bool>,
+    readUid: (AudioDeviceID) -> AudioPropertyRead<String>,
+    readName: (AudioDeviceID) -> AudioPropertyRead<String>,
+    queryDefaultInput: () -> DefaultDeviceQueryResult
+) -> [String: Any] {
+    func makeSnapshot(
+        halOk: Bool,
+        listComplete: Bool,
+        hasInput: Bool,
+        defaultUid: String = "",
+        defaultName: String = "",
+        defaultNameUnique: Bool = false,
+        aliveUids: [String] = [],
+        uidNames: [String: String] = [:]
+    ) -> [String: Any] {
         var out: [String: Any] = [
-            "hal_ok": false,
-            "has_input": false,
-            "input_count": 0,
-            "default_uid": "",
-            "default_name": "",
-            "default_name_unique": false,
-            "alive_uids": [String](),
-            "uid_names": [String: String](),
+            "hal_ok": halOk,
+            "list_complete": listComplete,
+            "has_input": hasInput,
+            "input_count": aliveUids.count,
+            "default_uid": defaultUid,
+            "default_name": defaultName,
+            "default_name_unique": defaultNameUnique,
+            "alive_uids": aliveUids,
+            "uid_names": uidNames,
         ]
         for (k, v) in permInfo { out[k] = v }
         return out
     }
-    let sysObj = AudioObjectID(kAudioObjectSystemObject)
-    var devicesAddr = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDevices,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    var dataSize: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(sysObj, &devicesAddr, 0, nil, &dataSize) == noErr else {
-        return failedHalStatus()
-    }
-    let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
-    var deviceIds = [AudioDeviceID](repeating: 0, count: count)
-    var actualCount = 0
-    if count > 0 {
-        var actualSize = dataSize
-        guard AudioObjectGetPropertyData(sysObj, &devicesAddr, 0, nil, &actualSize, &deviceIds) == noErr else {
-            return failedHalStatus()
-        }
-        actualCount = min(count, Int(actualSize) / MemoryLayout<AudioDeviceID>.size)
+    guard let deviceIds = deviceIds else {
+        return makeSnapshot(halOk: false, listComplete: false, hasInput: false)
     }
 
     var aliveUids: [String] = []
     var uidNames: [String: String] = [:]
     var aliveById: [AudioDeviceID: (uid: String, name: String)] = [:]
-    for idx in 0..<actualCount {
-        let devId = deviceIds[idx]
+    var hadIncompleteRead = false
+    for devId in deviceIds {
         if devId == AudioDeviceID(kAudioObjectUnknown) { continue }
-        if audioDeviceInputChannelCount(devId) <= 0 { continue }
-        if !isAudioDeviceAlive(devId) { continue }
-        let rawUid = readAudioStringProperty(devId, selector: kAudioDevicePropertyDeviceUID)
-        let uid = rawUid.isEmpty ? "dev-\(devId)" : rawUid
-        let name = readAudioStringProperty(devId, selector: kAudioObjectPropertyName)
+        switch readInputChannels(devId) {
+        case .value(let ch):
+            if ch <= 0 { continue }
+        case .badObject:
+            // Device removed concurrently during enumeration; do not block real unplug events.
+            continue
+        case .unknownProperty:
+            // Output-only devices legitimately lack input stream configuration.
+            continue
+        case .failed:
+            hadIncompleteRead = true
+            continue
+        }
+
+        switch readIsAlive(devId) {
+        case .value(let alive):
+            if !alive { continue }
+        case .badObject:
+            continue
+        case .unknownProperty, .failed:
+            hadIncompleteRead = true
+            continue
+        }
+
+        let uid: String
+        switch readUid(devId) {
+        case .value(let rawUid):
+            if rawUid.isEmpty {
+                hadIncompleteRead = true
+                continue
+            }
+            uid = rawUid
+        case .badObject:
+            continue
+        case .unknownProperty, .failed:
+            hadIncompleteRead = true
+            continue
+        }
+
+        let name: String
+        if case .value(let rawName) = readName(devId) {
+            name = rawName
+        } else {
+            name = ""
+        }
         if !aliveUids.contains(uid) {
             aliveUids.append(uid)
         }
@@ -161,14 +233,30 @@ func queryAudioInputStatus() -> [String: Any] {
         aliveById[devId] = (uid: uid, name: name)
     }
 
-    let defId = queryDefaultInputDeviceID()
+    let defId: AudioDeviceID
+    switch queryDefaultInput() {
+    case .ok(let resolvedId):
+        defId = resolvedId
+    case .failed:
+        hadIncompleteRead = true
+        defId = AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    if aliveUids.isEmpty {
+        if hadIncompleteRead {
+            return makeSnapshot(halOk: false, listComplete: false, hasInput: false)
+        }
+        return makeSnapshot(halOk: true, listComplete: true, hasInput: false)
+    }
+
+    let listComplete = !hadIncompleteRead
     var defaultUid = ""
     var defaultName = ""
     if let entry = aliveById[defId] {
         defaultUid = entry.uid
         defaultName = entry.name
     }
-    var defaultNameUnique = !defaultUid.isEmpty && !defaultName.isEmpty && !defaultName.contains(":")
+    var defaultNameUnique = listComplete && !defaultUid.isEmpty && !defaultName.isEmpty && !defaultName.contains(":")
     if defaultNameUnique {
         for (otherUid, otherName) in uidNames where otherUid != defaultUid {
             if otherName.isEmpty || otherName == defaultName || otherName.hasPrefix(defaultName) || defaultName.hasPrefix(otherName) {
@@ -177,18 +265,50 @@ func queryAudioInputStatus() -> [String: Any] {
             }
         }
     }
-    var result: [String: Any] = [
-        "hal_ok": true,
-        "has_input": !aliveUids.isEmpty,
-        "input_count": aliveUids.count,
-        "default_uid": defaultUid,
-        "default_name": defaultName,
-        "default_name_unique": defaultNameUnique,
-        "alive_uids": aliveUids,
-        "uid_names": uidNames,
-    ]
-    for (k, v) in permInfo { result[k] = v }
-    return result
+    return makeSnapshot(
+        halOk: true,
+        listComplete: listComplete,
+        hasInput: true,
+        defaultUid: defaultUid,
+        defaultName: defaultName,
+        defaultNameUnique: defaultNameUnique,
+        aliveUids: aliveUids,
+        uidNames: uidNames
+    )
+}
+
+func queryAudioInputStatus() -> [String: Any] {
+    let permInfo = queryMicrophonePermissionInfo()
+    let sysObj = AudioObjectID(kAudioObjectSystemObject)
+    var devicesAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var dataSize: UInt32 = 0
+    var enumeratedIds: [AudioDeviceID]? = nil
+    if AudioObjectGetPropertyDataSize(sysObj, &devicesAddr, 0, nil, &dataSize) == noErr {
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIds = [AudioDeviceID](repeating: 0, count: count)
+        if count == 0 {
+            enumeratedIds = []
+        } else {
+            var actualSize = dataSize
+            if AudioObjectGetPropertyData(sysObj, &devicesAddr, 0, nil, &actualSize, &deviceIds) == noErr {
+                let actualCount = min(count, Int(actualSize) / MemoryLayout<AudioDeviceID>.size)
+                enumeratedIds = Array(deviceIds.prefix(actualCount))
+            }
+        }
+    }
+    return evaluateAudioInputSnapshot(
+        deviceIds: enumeratedIds,
+        permInfo: permInfo,
+        readInputChannels: audioDeviceInputChannelCount,
+        readIsAlive: isAudioDeviceAlive,
+        readUid: { readAudioStringProperty($0, selector: kAudioDevicePropertyDeviceUID) },
+        readName: { readAudioStringProperty($0, selector: kAudioObjectPropertyName) },
+        queryDefaultInput: queryDefaultInputDeviceID
+    )
 }
 
 private func audioStatusSnapshotKey(_ st: [String: Any]) -> String {
@@ -208,39 +328,134 @@ final class CoreAudioInputMonitor {
     private var sysDevicesBlock: AudioObjectPropertyListenerBlock?
     private var sysDefaultBlock: AudioObjectPropertyListenerBlock?
     private var devAliveBlock: AudioObjectPropertyListenerBlock?
+    private var sysDevicesRegistered = false
+    private var sysDefaultRegistered = false
+    private var wakeNeedsSysDevicesRebind = false
+    private var wakeNeedsSysDefaultRebind = false
+    private var wakeNeedsAliveRebind = false
+    private var wakeRetryGen: UInt64 = 0
     private var watchedDefaultDevId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var lastSnapshotKey: String = ""
     private var started = false
 
-    private func rebindDefaultDeviceAliveListenerOnQueue() {
-        let newDevId = queryDefaultInputDeviceID()
-        if newDevId == watchedDefaultDevId { return }
+    @discardableResult
+    private func rebindDefaultDeviceAliveListenerOnQueue(forceRebind: Bool = false) -> Bool {
+        guard case .ok(let newDevId) = queryDefaultInputDeviceID() else {
+            return false
+        }
+        if !forceRebind && newDevId == watchedDefaultDevId { return true }
         var aliveAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsAlive,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         if watchedDefaultDevId != AudioDeviceID(kAudioObjectUnknown), let oldBlock = devAliveBlock {
-            _ = AudioObjectRemovePropertyListenerBlock(watchedDefaultDevId, &aliveAddr, queue, oldBlock)
-            watchedDefaultDevId = AudioDeviceID(kAudioObjectUnknown)
+            let rmStatus = AudioObjectRemovePropertyListenerBlock(watchedDefaultDevId, &aliveAddr, queue, oldBlock)
+            if rmStatus == noErr
+                || rmStatus == OSStatus(kAudioHardwareBadObjectError)
+                || rmStatus == OSStatus(kAudioHardwareUnknownPropertyError) {
+                watchedDefaultDevId = AudioDeviceID(kAudioObjectUnknown)
+            } else {
+                // Removal failed transiently; retain watchedDefaultDevId so a later retry can unbind it.
+                return false
+            }
         }
         if newDevId != AudioDeviceID(kAudioObjectUnknown), let block = devAliveBlock, AudioObjectHasProperty(newDevId, &aliveAddr) {
             if AudioObjectAddPropertyListenerBlock(newDevId, &aliveAddr, queue, block) == noErr {
                 watchedDefaultDevId = newDevId
+                return true
             }
+            return false
         }
+        return true
     }
 
-    private func emitIfChangedOnQueue() {
-        if !started { return }
-        rebindDefaultDeviceAliveListenerOnQueue()
+    @discardableResult
+    private func emitIfChangedOnQueue(forceRebindAlive: Bool = false) -> (trusted: Bool, aliveOk: Bool) {
+        if !started { return (true, true) }
         let st = queryAudioInputStatus()
+        let halOk = (st["hal_ok"] as? Bool) ?? true
+        let listComplete = (st["list_complete"] as? Bool) ?? true
+        if !halOk || !listComplete {
+            // HAL unavailable or device enumeration incomplete (e.g. peripheral glitch after wake);
+            // keep last trusted snapshot and never emit an incomplete audio_devices_changed event.
+            return (false, false)
+        }
+        let aliveOk = rebindDefaultDeviceAliveListenerOnQueue(forceRebind: forceRebindAlive)
         let key = audioStatusSnapshotKey(st)
         if key != lastSnapshotKey {
             lastSnapshotKey = key
             var ev = st
             ev["event"] = "audio_devices_changed"
             writeJsonLine(ev)
+        }
+        return (true, aliveOk)
+    }
+
+    private func refreshSystemListenerOnQueue(
+        selector: AudioObjectPropertySelector,
+        block: AudioObjectPropertyListenerBlock?,
+        currentlyRegistered: inout Bool
+    ) -> Bool {
+        guard let blk = block else { return false }
+        let sysObj = AudioObjectID(kAudioObjectSystemObject)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if currentlyRegistered {
+            let rmStatus = AudioObjectRemovePropertyListenerBlock(sysObj, &addr, queue, blk)
+            if rmStatus == noErr
+                || rmStatus == OSStatus(kAudioHardwareBadObjectError)
+                || rmStatus == OSStatus(kAudioHardwareUnknownPropertyError) {
+                currentlyRegistered = false
+            } else {
+                // Removal failed transiently; avoid stacking a duplicate listener registration.
+                return false
+            }
+        }
+        let addStatus = AudioObjectAddPropertyListenerBlock(sysObj, &addr, queue, blk)
+        if addStatus == noErr {
+            currentlyRegistered = true
+            return true
+        }
+        return false
+    }
+
+    private func performWakeRefreshAttemptOnQueue(gen: UInt64, retryIndex: Int) {
+        guard started, gen == wakeRetryGen else { return }
+        if wakeNeedsSysDevicesRebind {
+            if refreshSystemListenerOnQueue(
+                selector: kAudioHardwarePropertyDevices,
+                block: sysDevicesBlock,
+                currentlyRegistered: &sysDevicesRegistered
+            ) {
+                wakeNeedsSysDevicesRebind = false
+            }
+        }
+        if wakeNeedsSysDefaultRebind {
+            if refreshSystemListenerOnQueue(
+                selector: kAudioHardwarePropertyDefaultInputDevice,
+                block: sysDefaultBlock,
+                currentlyRegistered: &sysDefaultRegistered
+            ) {
+                wakeNeedsSysDefaultRebind = false
+            }
+        }
+        let (trusted, aliveOk) = emitIfChangedOnQueue(forceRebindAlive: wakeNeedsAliveRebind)
+        if trusted && aliveOk {
+            wakeNeedsAliveRebind = false
+        }
+        let needsRetry = wakeNeedsSysDevicesRebind || wakeNeedsSysDefaultRebind || wakeNeedsAliveRebind || !trusted || !aliveOk
+        if needsRetry {
+            let delays: [TimeInterval] = [1.0, 2.0]
+            if retryIndex < delays.count {
+                let delay = delays[retryIndex]
+                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.performWakeRefreshAttemptOnQueue(gen: gen, retryIndex: retryIndex + 1)
+                }
+            }
         }
     }
 
@@ -249,10 +464,17 @@ final class CoreAudioInputMonitor {
             let initial = queryAudioInputStatus()
             if started { return initial }
             started = true
-            lastSnapshotKey = audioStatusSnapshotKey(initial)
+            let initialHalOk = (initial["hal_ok"] as? Bool) ?? true
+            let initialListComplete = (initial["list_complete"] as? Bool) ?? true
+            let initialTrusted = initialHalOk && initialListComplete
+            if initialTrusted {
+                lastSnapshotKey = audioStatusSnapshotKey(initial)
+            } else {
+                lastSnapshotKey = ""
+            }
 
             let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.emitIfChangedOnQueue()
+                _ = self?.emitIfChangedOnQueue()
             }
             sysDevicesBlock = listener
             sysDefaultBlock = listener
@@ -264,17 +486,40 @@ final class CoreAudioInputMonitor {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            _ = AudioObjectAddPropertyListenerBlock(sysObj, &devsAddr, queue, listener)
+            sysDevicesRegistered = (AudioObjectAddPropertyListenerBlock(sysObj, &devsAddr, queue, listener) == noErr)
 
             var defAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDefaultInputDevice,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            _ = AudioObjectAddPropertyListenerBlock(sysObj, &defAddr, queue, listener)
+            sysDefaultRegistered = (AudioObjectAddPropertyListenerBlock(sysObj, &defAddr, queue, listener) == noErr)
 
-            rebindDefaultDeviceAliveListenerOnQueue()
+            let aliveOk = rebindDefaultDeviceAliveListenerOnQueue()
+            if !initialTrusted || !sysDevicesRegistered || !sysDefaultRegistered || !aliveOk {
+                wakeRetryGen &+= 1
+                let gen = wakeRetryGen
+                wakeNeedsSysDevicesRebind = !sysDevicesRegistered
+                wakeNeedsSysDefaultRebind = !sysDefaultRegistered
+                wakeNeedsAliveRebind = !aliveOk
+                let delays: [TimeInterval] = [1.0, 2.0]
+                queue.asyncAfter(deadline: .now() + delays[0]) { [weak self] in
+                    self?.performWakeRefreshAttemptOnQueue(gen: gen, retryIndex: 1)
+                }
+            }
             return initial
+        }
+    }
+
+    func refreshAfterWake() {
+        queue.async { [weak self] in
+            guard let self = self, self.started else { return }
+            self.wakeRetryGen &+= 1
+            let gen = self.wakeRetryGen
+            self.wakeNeedsSysDevicesRebind = true
+            self.wakeNeedsSysDefaultRebind = true
+            self.wakeNeedsAliveRebind = true
+            self.performWakeRefreshAttemptOnQueue(gen: gen, retryIndex: 0)
         }
     }
 
@@ -282,6 +527,10 @@ final class CoreAudioInputMonitor {
         queue.sync {
             if !started { return }
             started = false
+            wakeRetryGen &+= 1
+            wakeNeedsSysDevicesRebind = false
+            wakeNeedsSysDefaultRebind = false
+            wakeNeedsAliveRebind = false
             let sysObj = AudioObjectID(kAudioObjectSystemObject)
             if let b1 = sysDevicesBlock {
                 var devsAddr = AudioObjectPropertyAddress(
@@ -308,6 +557,8 @@ final class CoreAudioInputMonitor {
                 _ = AudioObjectRemovePropertyListenerBlock(watchedDefaultDevId, &aliveAddr, queue, b3)
                 watchedDefaultDevId = AudioDeviceID(kAudioObjectUnknown)
             }
+            sysDevicesRegistered = false
+            sysDefaultRegistered = false
             sysDevicesBlock = nil
             sysDefaultBlock = nil
             devAliveBlock = nil

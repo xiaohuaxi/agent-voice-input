@@ -1808,8 +1808,27 @@ public static partial class VoiceWinShim {
             throw new InvalidOperationException("IsWindowsPasteShortcutDown bare Insert must be rejected");
         if (IsWindowsPasteShortcutDown(0x2Du, true, true, false, false))
             throw new InvalidOperationException("IsWindowsPasteShortcutDown Ctrl+Shift+Insert must be rejected");
-        if (!PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_SESSION_LOCK)) || !PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_CONSOLE_DISCONNECT)) || !PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_REMOTE_DISCONNECT)) || PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(0x8)))
+        if (!PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_SESSION_LOCK)) || !PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_CONSOLE_DISCONNECT)) || !PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_REMOTE_DISCONNECT)) || PowerResumeDebouncer.IsSessionInactiveWParam(new IntPtr(PowerResumeDebouncer.WTS_SESSION_UNLOCK)))
             throw new InvalidOperationException("IsSessionInactiveWParam matrix failed");
+        if (!PowerResumeDebouncer.IsSessionUnlockWParam(new IntPtr(PowerResumeDebouncer.WTS_SESSION_UNLOCK)) || PowerResumeDebouncer.IsSessionUnlockWParam(new IntPtr(PowerResumeDebouncer.WTS_SESSION_LOCK)) || PowerResumeDebouncer.IsSessionUnlockWParam(new IntPtr(0)))
+            throw new InvalidOperationException("IsSessionUnlockWParam matrix failed");
+        PowerBroadcastWindow pbWin = new PowerBroadcastWindow();
+        bool hadPowerHandle = false;
+        try {
+            if (pbWin.Handle == IntPtr.Zero)
+                throw new InvalidOperationException("PowerBroadcastWindow failed to create handle");
+            Version osVer = Environment.OSVersion.Version;
+            bool expectSuspendResumeApi = (osVer.Major > 6) || (osVer.Major == 6 && osVer.Minor >= 2);
+            if (expectSuspendResumeApi && pbWin.PowerNotifyHandle == IntPtr.Zero)
+                throw new InvalidOperationException("PowerBroadcastWindow failed to register suspend/resume notification");
+            hadPowerHandle = (pbWin.PowerNotifyHandle != IntPtr.Zero);
+        } finally {
+            pbWin.DestroyHandle();
+        }
+        if (pbWin.PowerNotifyHandle != IntPtr.Zero)
+            throw new InvalidOperationException("PowerBroadcastWindow did not clear power notify handle on DestroyHandle");
+        if (hadPowerHandle && !pbWin.PowerNotifyUnregistered)
+            throw new InvalidOperationException("PowerBroadcastWindow failed to unregister suspend/resume notification");
 
         string segIcon, segMain, segHint; bool segSp;
         SplitHudSegments("\u25CF \u5F55\u97F3\u4E2D\u2026 (\u6309\u53F3 Ctrl \u7ED3\u675F)", out segIcon, out segMain, out segHint, out segSp);

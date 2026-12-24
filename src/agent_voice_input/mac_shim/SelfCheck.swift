@@ -1823,6 +1823,7 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
         let audioSt = queryAudioInputStatus()
         let validMicAuths: Set<String> = ["authorized", "denied", "restricted", "not_determined", "unknown"]
         guard let halOk = audioSt["hal_ok"] as? Bool,
+              let listComplete = audioSt["list_complete"] as? Bool,
               let micAuth = audioSt["mic_auth"] as? String,
               !micAuth.isEmpty,
               validMicAuths.contains(micAuth),
@@ -1830,10 +1831,12 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
               let inputCount = audioSt["input_count"] as? Int,
               let defaultUid = audioSt["default_uid"] as? String,
               let _ = audioSt["default_name"] as? String,
+              let defaultNameUnique = audioSt["default_name_unique"] as? Bool,
               let aliveUids = audioSt["alive_uids"] as? [String] else {
             throw NSError(domain: "SelfCheck", code: 2, userInfo: [NSLocalizedDescriptionKey: "invalid queryAudioInputStatus structure"])
         }
-        _ = halOk
+        try check(halOk || !listComplete, "audio_status hal_ok/list_complete invariant")
+        try check(listComplete || !defaultNameUnique, "audio_status incomplete list must not claim unique name")
         try check(aliveUids.count == inputCount && (inputCount > 0) == hasInput, "audio_status count invariant")
         try check(defaultUid.isEmpty || aliveUids.contains(defaultUid), "audio_status default_uid invariant")
 
@@ -2536,6 +2539,7 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
 
         let hudLayoutCases = try runHudLayoutSelfCheck()
         let pasteGuardChecks = try runPasteGuardSelfCheck()
+        let audioMonitorChecks = try runAudioMonitorSelfCheck()
         if let dumpDir = dumpHudPngDir, !dumpDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try dumpHudPreviewPngs(to: dumpDir)
         }
@@ -2547,7 +2551,7 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
         #else
         let archName = "unknown"
         #endif
-        writeJsonLine(["ok": true, "mode": "self-check", "arch": archName, "rcontrol_vk": String(format: "0x%02X", rctrl.primaryKeyCode), "rcontrol_mask": String(format: "0x%04X", rctrl.deviceMask), "ui_culture": hostUiCulture(), "ax_trusted": AXIsProcessTrusted(), "listen_event_access": CGPreflightListenEventAccess(), "hud_layout_cases": hudLayoutCases, "hotkey_fsm_checks": hotkeyFsmChecks, "paste_guard_checks": pasteGuardChecks, "audio_status": audioSt])
+        writeJsonLine(["ok": true, "mode": "self-check", "arch": archName, "rcontrol_vk": String(format: "0x%02X", rctrl.primaryKeyCode), "rcontrol_mask": String(format: "0x%04X", rctrl.deviceMask), "ui_culture": hostUiCulture(), "ax_trusted": AXIsProcessTrusted(), "listen_event_access": CGPreflightListenEventAccess(), "hud_layout_cases": hudLayoutCases, "hotkey_fsm_checks": hotkeyFsmChecks, "paste_guard_checks": pasteGuardChecks, "audio_monitor_checks": audioMonitorChecks, "audio_status": audioSt])
         return 0
     } catch {
         fputs("self-check error: \(error.localizedDescription)\n", stderr)
@@ -2950,6 +2954,165 @@ private func runPasteGuardSelfCheck() throws -> Int {
     }
     try assertPG(!autoGuard.restorePending, "auto_restore_timer: restorePending must clear automatically without flushPendingRestore")
     try assertPG(autoPb.string(forType: .string) == "auto_restore_prior_clip", "auto_restore_timer: original clipboard must be restored automatically by timer")
+
+    return checks
+}
+
+private func runAudioMonitorSelfCheck() throws -> Int {
+    var checks = 0
+    func assertAM(_ cond: Bool, _ msg: String) throws {
+        if !cond {
+            throw NSError(domain: "SelfCheck", code: 35, userInfo: [NSLocalizedDescriptionKey: "audio monitor self-check failed: \(msg)"])
+        }
+        checks += 1
+    }
+
+    let builtIn: AudioDeviceID = 10
+    let secondary: AudioDeviceID = 20
+    let outputOnly: AudioDeviceID = 30
+    let halErr = OSStatus(kAudioHardwareUnspecifiedError)
+
+    // 1) Dual input devices where secondary peripheral fails at channels / alive / uid (or unknownProperty / empty uid):
+    //    MUST return hal_ok=true, has_input=true (recording never blocked), list_complete=false, default_name_unique=false.
+    for failStage in ["channels", "alive", "alive_unknown", "uid", "uid_unknown", "uid_empty"] {
+        let st = evaluateAudioInputSnapshot(
+            deviceIds: [builtIn, secondary],
+            readInputChannels: { id in
+                if id == builtIn { return .value(1) }
+                return (failStage == "channels") ? .failed(halErr) : .value(1)
+            },
+            readIsAlive: { id in
+                if id == builtIn { return .value(true) }
+                if failStage == "alive" { return .failed(halErr) }
+                if failStage == "alive_unknown" { return .unknownProperty }
+                return .value(true)
+            },
+            readUid: { id in
+                if id == builtIn { return .value("builtin-uid") }
+                if failStage == "uid" { return .failed(halErr) }
+                if failStage == "uid_unknown" { return .unknownProperty }
+                if failStage == "uid_empty" { return .value("") }
+                return .value("usb-uid")
+            },
+            readName: { _ in .value("USB Mic") },
+            queryDefaultInput: { .ok(builtIn) }
+        )
+        try assertAM((st["hal_ok"] as? Bool) == true, "partial_\(failStage): expected hal_ok=true")
+        try assertAM((st["has_input"] as? Bool) == true, "partial_\(failStage): expected has_input=true")
+        try assertAM((st["list_complete"] as? Bool) == false, "partial_\(failStage): expected list_complete=false")
+        try assertAM((st["default_name_unique"] as? Bool) == false, "partial_\(failStage): expected default_name_unique=false")
+        try assertAM((st["default_uid"] as? String) == "builtin-uid", "partial_\(failStage): expected builtin default_uid")
+        try assertAM((st["alive_uids"] as? [String]) == ["builtin-uid"], "partial_\(failStage): expected builtin alive_uids")
+    }
+
+    // 2) Complete enumeration (including output-only .value(0) and .unknownProperty streamConfig):
+    //    hal_ok=true, list_complete=true, accurate default_name_unique.
+    let completeUnique = evaluateAudioInputSnapshot(
+        deviceIds: [builtIn, outputOnly, 40],
+        readInputChannels: { id in
+            if id == builtIn { return .value(1) }
+            if id == outputOnly { return .unknownProperty }
+            return .value(0)
+        },
+        readIsAlive: { _ in .value(true) },
+        readUid: { id in .value(id == builtIn ? "builtin-uid" : "out-\(id)") },
+        readName: { id in .value(id == builtIn ? "Built-in Mic" : "Speakers") },
+        queryDefaultInput: { .ok(builtIn) }
+    )
+    try assertAM((completeUnique["hal_ok"] as? Bool) == true, "complete_unique: expected hal_ok=true")
+    try assertAM((completeUnique["has_input"] as? Bool) == true, "complete_unique: expected has_input=true")
+    try assertAM((completeUnique["list_complete"] as? Bool) == true, "complete_unique: expected list_complete=true")
+    try assertAM((completeUnique["default_name_unique"] as? Bool) == true, "complete_unique: expected default_name_unique=true")
+
+    let completeDupName = evaluateAudioInputSnapshot(
+        deviceIds: [builtIn, secondary],
+        readInputChannels: { _ in .value(1) },
+        readIsAlive: { _ in .value(true) },
+        readUid: { id in .value(id == builtIn ? "usb-1" : "usb-2") },
+        readName: { _ in .value("USB Mic") },
+        queryDefaultInput: { .ok(builtIn) }
+    )
+    try assertAM((completeDupName["hal_ok"] as? Bool) == true, "complete_dup: expected hal_ok=true")
+    try assertAM((completeDupName["list_complete"] as? Bool) == true, "complete_dup: expected list_complete=true")
+    try assertAM((completeDupName["default_name_unique"] as? Bool) == false, "complete_dup: expected default_name_unique=false")
+
+    // 3) Real hot-unplug (.badObject) -> hal_ok=true, list_complete=true, has_input=false
+    for badStage in ["channels", "alive", "uid"] {
+        let st = evaluateAudioInputSnapshot(
+            deviceIds: [builtIn],
+            readInputChannels: { _ in (badStage == "channels") ? .badObject : .value(1) },
+            readIsAlive: { _ in (badStage == "alive") ? .badObject : .value(true) },
+            readUid: { _ in (badStage == "uid") ? .badObject : .value("builtin-uid") },
+            readName: { _ in .value("Built-in Mic") },
+            queryDefaultInput: { .ok(AudioDeviceID(kAudioObjectUnknown)) }
+        )
+        try assertAM((st["hal_ok"] as? Bool) == true, "unplug_badobj_\(badStage): expected hal_ok=true")
+        try assertAM((st["list_complete"] as? Bool) == true, "unplug_badobj_\(badStage): expected list_complete=true")
+        try assertAM((st["has_input"] as? Bool) == false, "unplug_badobj_\(badStage): expected has_input=false")
+        try assertAM((st["default_name_unique"] as? Bool) == false, "unplug_badobj_\(badStage): expected default_name_unique=false")
+    }
+
+    // 4) Zero usable input devices + HAL failure vs genuine no-input
+    let noInputCandidateFail = evaluateAudioInputSnapshot(
+        deviceIds: [secondary],
+        readInputChannels: { _ in .value(1) },
+        readIsAlive: { _ in .failed(halErr) },
+        readUid: { _ in .value("usb-uid") },
+        readName: { _ in .value("USB Mic") },
+        queryDefaultInput: { .ok(AudioDeviceID(kAudioObjectUnknown)) }
+    )
+    try assertAM((noInputCandidateFail["hal_ok"] as? Bool) == false, "no_input_candidate_fail: expected hal_ok=false")
+    try assertAM((noInputCandidateFail["list_complete"] as? Bool) == false, "no_input_candidate_fail: expected list_complete=false")
+    try assertAM((noInputCandidateFail["has_input"] as? Bool) == false, "no_input_candidate_fail: expected has_input=false")
+
+    let noInputDefFail = evaluateAudioInputSnapshot(
+        deviceIds: [outputOnly],
+        readInputChannels: { _ in .value(0) },
+        readIsAlive: { _ in .value(true) },
+        readUid: { _ in .value("out-uid") },
+        readName: { _ in .value("Speakers") },
+        queryDefaultInput: { .failed(halErr) }
+    )
+    try assertAM((noInputDefFail["hal_ok"] as? Bool) == false, "no_input_def_fail: expected hal_ok=false")
+    try assertAM((noInputDefFail["list_complete"] as? Bool) == false, "no_input_def_fail: expected list_complete=false")
+
+    let sysListFail = evaluateAudioInputSnapshot(
+        deviceIds: nil,
+        readInputChannels: { _ in .value(0) },
+        readIsAlive: { _ in .value(false) },
+        readUid: { _ in .value("") },
+        readName: { _ in .value("") },
+        queryDefaultInput: { .ok(AudioDeviceID(kAudioObjectUnknown)) }
+    )
+    try assertAM((sysListFail["hal_ok"] as? Bool) == false, "sys_list_fail: expected hal_ok=false")
+    try assertAM((sysListFail["list_complete"] as? Bool) == false, "sys_list_fail: expected list_complete=false")
+
+    let genuineNoInput = evaluateAudioInputSnapshot(
+        deviceIds: [outputOnly],
+        readInputChannels: { _ in .unknownProperty },
+        readIsAlive: { _ in .value(true) },
+        readUid: { _ in .value("out-uid") },
+        readName: { _ in .value("Speakers") },
+        queryDefaultInput: { .ok(AudioDeviceID(kAudioObjectUnknown)) }
+    )
+    try assertAM((genuineNoInput["hal_ok"] as? Bool) == true, "genuine_no_input: expected hal_ok=true")
+    try assertAM((genuineNoInput["list_complete"] as? Bool) == true, "genuine_no_input: expected list_complete=true")
+    try assertAM((genuineNoInput["has_input"] as? Bool) == false, "genuine_no_input: expected has_input=false")
+
+    // 5) Healthy input device + default-device query .failed -> hal_ok=true, has_input=true, list_complete=false
+    let activeDefFail = evaluateAudioInputSnapshot(
+        deviceIds: [builtIn],
+        readInputChannels: { _ in .value(1) },
+        readIsAlive: { _ in .value(true) },
+        readUid: { _ in .value("builtin-uid") },
+        readName: { _ in .value("Built-in Mic") },
+        queryDefaultInput: { .failed(halErr) }
+    )
+    try assertAM((activeDefFail["hal_ok"] as? Bool) == true, "active_def_fail: expected hal_ok=true")
+    try assertAM((activeDefFail["has_input"] as? Bool) == true, "active_def_fail: expected has_input=true")
+    try assertAM((activeDefFail["list_complete"] as? Bool) == false, "active_def_fail: expected list_complete=false")
+    try assertAM((activeDefFail["default_name_unique"] as? Bool) == false, "active_def_fail: expected default_name_unique=false")
+    try assertAM((activeDefFail["alive_uids"] as? [String]) == ["builtin-uid"], "active_def_fail: expected builtin alive_uids")
 
     return checks
 }

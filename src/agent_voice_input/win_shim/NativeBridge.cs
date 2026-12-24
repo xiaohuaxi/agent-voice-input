@@ -100,6 +100,8 @@ public static partial class VoiceWinShim {
     private static WinHotkeyEngine _hotkeyEngine = null;
     private static System.Windows.Forms.Timer _holdHintTimer = null;
     private static System.Windows.Forms.Timer _holdCancelTimer = null;
+    private static System.Windows.Forms.Timer _hookRetryTimer = null;
+    private const int HookRetryDelayMs = 1500;
     private static ulong _armedTimerGen = 0UL;
     private static readonly Dictionary<string, uint> _keyMap = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase) {
         {"rcontrol",0xA3},{"rctrl",0xA3},{"rightcontrol",0xA3},{"rightctrl",0xA3},
@@ -384,10 +386,36 @@ public static partial class VoiceWinShim {
         }
     }
 
+    private static void StopHookRetryTimer() {
+        if (_hookRetryTimer != null) { try { _hookRetryTimer.Stop(); } catch { } }
+    }
+
+    private static void ScheduleHookReinstallRetry() {
+        if (_procRef == null || _keyTest) return;
+        if (_hookRetryTimer == null) {
+            _hookRetryTimer = new System.Windows.Forms.Timer();
+            _hookRetryTimer.Interval = HookRetryDelayMs;
+            _hookRetryTimer.Tick += (s, e) => {
+                StopHookRetryTimer();
+                if (!_keyTest && _procRef != null) {
+                    ReinstallKeyboardHook();
+                }
+            };
+        }
+        try {
+            _hookRetryTimer.Stop();
+            _hookRetryTimer.Interval = HookRetryDelayMs;
+            _hookRetryTimer.Start();
+        } catch { }
+    }
+
     public static void OnPowerResume(ulong nowMs) {
         if (_keyTest) return;
         if (!_powerResumeDebouncer.ShouldEmit(nowMs)) return;
-        ReinstallKeyboardHook();
+        StopHookRetryTimer();
+        if (!ReinstallKeyboardHook()) {
+            ScheduleHookReinstallRetry();
+        }
         if (_hotkeyEngine != null) {
             HotkeyStepResult resetStep = _hotkeyEngine.ResetForPowerResume();
             ApplyHotkeyStep(resetStep);
@@ -404,6 +432,14 @@ public static partial class VoiceWinShim {
         if (_keyTest) return;
         EvtQueue.Enqueue(new ShimEvent { Kind = "session_inactive", TsMs = nowMs });
         if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static void OnSessionUnlock() {
+        if (_keyTest || _procRef == null) return;
+        StopHookRetryTimer();
+        if (!ReinstallKeyboardHook()) {
+            ScheduleHookReinstallRetry();
+        }
     }
 
     public static void StartHook(uint targetVk, bool isPtt, int tapMaxMs, int debounceMs, bool keyTest, int timerMs, int holdCancelMs = 800, int holdHintMs = 250) {
@@ -596,9 +632,11 @@ public static partial class VoiceWinShim {
         DisposeRecStartWatchdog();
         StopHoldTimers();
         StopHoldPreviewSafetyTimer();
+        StopHookRetryTimer();
         if (_holdHintTimer != null) { try { _holdHintTimer.Dispose(); } catch { } _holdHintTimer = null; }
         if (_holdCancelTimer != null) { try { _holdCancelTimer.Dispose(); } catch { } _holdCancelTimer = null; }
         if (_holdPreviewSafetyTimer != null) { try { _holdPreviewSafetyTimer.Dispose(); } catch { } _holdPreviewSafetyTimer = null; }
+        if (_hookRetryTimer != null) { try { _hookRetryTimer.Dispose(); } catch { } _hookRetryTimer = null; }
         _hotkeyEngine = null;
         FlushPendingClipRestore();
         if (_clipRestoreTimer != null) { try { _clipRestoreTimer.Stop(); _clipRestoreTimer.Dispose(); } catch { } _clipRestoreTimer = null; }

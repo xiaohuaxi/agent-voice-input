@@ -53,12 +53,14 @@ class HttpTransportError(RuntimeError):
         status_code: int | None = None,
         body_too_large: bool = False,
         reason: str = "",
+        pre_send: bool = False,
     ) -> None:
         super().__init__(message)
         self.retry_kind = retry_kind
         self.status_code = status_code
         self.body_too_large = bool(body_too_large)
         self.reason = str(reason or "").strip()
+        self.pre_send = bool(pre_send)
 
 
 @dataclass(frozen=True)
@@ -1849,6 +1851,7 @@ def _execute_keepalive(
 
     redirects = 0
     visited: dict[str, int] = {}
+    request_sent_any = False
 
     while True:
         parsed, origin = _validate_request_url(cur_url)
@@ -1903,6 +1906,7 @@ def _execute_keepalive(
             try:
                 if not reused:
                     conn.connect()
+                request_sent_any = True
                 conn.request(cur_method, wire_target, body=wire_body, headers=wire_headers)
                 rem_resp = wall_deadline - time.monotonic()
                 if rem_resp <= 0:
@@ -1926,6 +1930,11 @@ def _execute_keepalive(
                         raise TimeoutError("HTTP retry exceeded total request deadline") from None
                     eff_timeout = max(0.005, min(float(req.timeout_sec), rem_retry))
                     continue
+                if not request_sent_any and not isinstance(exc, HttpTransportError):
+                    try:
+                        setattr(exc, "_avi_pre_send", True)
+                    except Exception:
+                        pass
                 raise
 
         assert conn is not None and resp is not None
@@ -2102,6 +2111,17 @@ def _execute_keepalive(
         cur_url = resolved_url
 
 
+# Windows Winsock error codes (numeric so classification is identical on POSIX and Windows).
+_WIN_WSA_TIMEOUT_ERRNO: int = 10060  # WSAETIMEDOUT
+_WIN_WSA_UNREACHABLE_ERRNOS: frozenset[int] = frozenset(
+    {
+        10050,  # WSAENETDOWN
+        10051,  # WSAENETUNREACH
+        10064,  # WSAEHOSTDOWN
+        10065,  # WSAEHOSTUNREACH
+    }
+)
+
 _TRANSIENT_OS_ERRNOS = frozenset(
     e
     for e in (
@@ -2114,6 +2134,8 @@ _TRANSIENT_OS_ERRNOS = frozenset(
         getattr(errno, "EHOSTUNREACH", None),
         getattr(errno, "ENETDOWN", None),
         getattr(errno, "EHOSTDOWN", None),
+        _WIN_WSA_TIMEOUT_ERRNO,
+        *_WIN_WSA_UNREACHABLE_ERRNOS,
     )
     if e is not None
 )
@@ -2223,15 +2245,9 @@ def classify_transport_error(exc: BaseException) -> str:
         return "never"
 
     if isinstance(inner, socket.gaierror):
-        eai_again = getattr(socket, "EAI_AGAIN", None)
-        msg_low = str(inner).lower()
-        if (
-            (eai_again is not None and getattr(inner, "errno", None) == eai_again)
-            or "temporary failure" in msg_low
-            or "try again" in msg_low
-        ):
-            return "transient"
-        return "never"
+        # Treat DNS lookup failures as transient (bounded by caller max_retries & deadline)
+        # so wake-from-sleep DHCP/Wi-Fi reconnection windows (Windows 11001, macOS 8) recover.
+        return "transient"
 
     if isinstance(inner, (TimeoutError, socket.timeout, ConnectionError)):
         return "transient"
@@ -2295,7 +2311,10 @@ def classify_transport_reason(exc: BaseException) -> str:
         return "transport_http"
     if isinstance(inner, OSError):
         err_no = getattr(inner, "errno", None)
-        if err_no == getattr(errno, "ETIMEDOUT", None) or "timed out" in str(inner).lower():
+        if (
+            err_no in (getattr(errno, "ETIMEDOUT", None), _WIN_WSA_TIMEOUT_ERRNO)
+            or "timed out" in str(inner).lower()
+        ):
             return "transport_timeout"
         if err_no in (
             getattr(errno, "ECONNRESET", None),
@@ -2310,6 +2329,7 @@ def classify_transport_reason(exc: BaseException) -> str:
             getattr(errno, "EHOSTUNREACH", None),
             getattr(errno, "ENETDOWN", None),
             getattr(errno, "EHOSTDOWN", None),
+            *_WIN_WSA_UNREACHABLE_ERRNOS,
         ):
             return "transport_unreachable"
         return "transport_os_error"
@@ -2401,6 +2421,9 @@ def urllib_http_transport(
             ) from None
         rkind = classify_transport_error(exc)
         treason = classify_transport_reason(exc)
+        is_pre_send = bool(
+            getattr(exc, "_avi_pre_send", False) and rkind == "transient" and st_code is None
+        )
         safe_exc_text = sanitize_transport_exception_text(exc)
         safe_msg = _redact_proxy_error_text(
             f"HTTP transport error for {req.url}: {safe_exc_text}",
@@ -2409,7 +2432,7 @@ def urllib_http_transport(
             caller_proxy_auth=caller_proxy_auth,
         )
         raise HttpTransportError(
-            safe_msg, retry_kind=rkind, status_code=st_code, reason=treason
+            safe_msg, retry_kind=rkind, status_code=st_code, reason=treason, pre_send=is_pre_send
         ) from None
 
 

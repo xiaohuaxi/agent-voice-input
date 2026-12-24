@@ -1001,7 +1001,15 @@ _CODEX_TRANSIENT_MSG_TOKENS: tuple[str, ...] = (
     "network error",
     "timed out",
     "timeout",
+    "dns",
+    "name resolution",
+    "network is unreachable",
+    "host unreachable",
+    "no such host",
+    "broken pipe",
 )
+
+_WORKER_SLEEP_WALL_DRIFT_SEC: float = 15.0
 
 _CODEX_STRUCTURED_AUTH_INFO_TOKENS: tuple[str, ...] = (
     "unauthorized",
@@ -1024,9 +1032,39 @@ _CODEX_AUTH_MSG_TOKENS: tuple[str, ...] = (
     "invalid token",
 )
 
+_CODEX_USAGE_LIMIT_INFO_TOKENS: tuple[str, ...] = (
+    "usagelimit",
+    "usage_limit",
+    "quota",
+)
+
+_CODEX_USAGE_LIMIT_MSG_TOKENS: tuple[str, ...] = (
+    "usagelimit",
+    "usage_limit",
+    "usage limit",
+    "quota exceeded",
+    "quota_exceeded",
+    "quota exhausted",
+    "quota_exhausted",
+    "insufficient_quota",
+    "insufficient quota",
+    "out of quota",
+    "quota reached",
+    "quota limit",
+    "exceeded your current quota",
+    "exceeded its current quota",
+    "exceeded current quota",
+    "exceeded your quota",
+)
+
 _CODEX_HTTP_401_RE = re.compile(
     r"\b(?:(?:http|unexpected)\s+status(?:\s+code)?|http|status(?:\s+code)?)\s*[:=]?\s*401\b"
     r"|\b401\s+(?:unauthorized|unauthenticated)\b",
+    re.IGNORECASE,
+)
+
+_CODEX_HTTP_413_RE = re.compile(
+    r"\b(?:(?:http|unexpected)\s+status(?:\s+code)?|http|status(?:\s+code)?)\s*[:=]?\s*413\b",
     re.IGNORECASE,
 )
 
@@ -1143,7 +1181,7 @@ def _codex_is_audio_unsupported_text(text_low: str) -> bool:
 
 
 def _codex_is_oversized_request_text(text_low: str) -> bool:
-    return any(
+    return bool(_CODEX_HTTP_413_RE.search(text_low)) or any(
         tok in text_low
         for tok in (
             "context_length_exceeded",
@@ -1267,18 +1305,24 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
         )
 
     if method == "account/read":
-        if http_status == 401:
+        if http_status == 401 or any(tok in info_low for tok in _CODEX_STRUCTURED_AUTH_INFO_TOKENS):
+            return _auth_err(combined_low)
+        if (
+            (http_status is not None and (http_status == 429 or 500 <= http_status <= 599))
+            or any(tok in info_low for tok in _CODEX_TRANSIENT_INFO_TOKENS)
+        ):
+            return _CodexCliRpcError(
+                f"codex-cli account/read transient error ({method}{code_bit})",
+                source="status", persistent=False,
+            )
+        if _CODEX_HTTP_401_RE.search(msg_low):
             return _auth_err(combined_low)
         if is_transient:
             return _CodexCliRpcError(
                 f"codex-cli account/read transient error ({method}{code_bit})",
                 source="status", persistent=False,
             )
-        if (
-            any(tok in info_low for tok in _CODEX_STRUCTURED_AUTH_INFO_TOKENS)
-            or any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS)
-            or _CODEX_HTTP_401_RE.search(msg_low)
-        ):
+        if any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS):
             return _auth_err(combined_low)
         return _CodexCliRpcError(
             f"codex-cli account/read failed ({method}{code_bit})", source="auth", persistent=False
@@ -1294,14 +1338,23 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
         )
 
     # Synchronous RPC failures (turn/start, thread/start, model/list): fail fast on usage_limit/auth/config/no_audio.
-    if any(tok in combined_low for tok in ("usagelimit", "usage_limit", "usage limit", "quota")):
+    if info_low and any(tok in info_low for tok in _CODEX_USAGE_LIMIT_INFO_TOKENS):
         return _CodexCliRpcError(
             "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
             source="usage_limit", persistent=True,
         )
     if http_status == 401 or any(tok in info_low for tok in _CODEX_STRUCTURED_AUTH_INFO_TOKENS):
         return _auth_err(combined_low)
-    if http_status is not None and (http_status == 429 or 500 <= http_status <= 599):
+    if http_status == 429:
+        if any(tok in msg_low for tok in _CODEX_USAGE_LIMIT_MSG_TOKENS):
+            return _CodexCliRpcError(
+                "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
+                source="usage_limit", persistent=True,
+            )
+        return _CodexCliRpcError(
+            f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
+        )
+    if http_status is not None and 500 <= http_status <= 599:
         return _CodexCliRpcError(
             f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
         )
@@ -1314,11 +1367,20 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
         )
     ) is not None:
         return classified
-    if is_transient:
+    if info_low and any(tok in info_low for tok in _CODEX_TRANSIENT_INFO_TOKENS):
         return _CodexCliRpcError(
             f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
         )
-    if any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS) or _CODEX_HTTP_401_RE.search(msg_low):
+    if _CODEX_HTTP_5XX_RE.search(msg_low):
+        return _CodexCliRpcError(
+            f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
+        )
+    if any(tok in msg_low for tok in _CODEX_USAGE_LIMIT_MSG_TOKENS):
+        return _CodexCliRpcError(
+            "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
+            source="usage_limit", persistent=True,
+        )
+    if _CODEX_HTTP_401_RE.search(msg_low):
         return _auth_err(msg_low)
     if (
         classified := _codex_classify_oversized_or_audio_unsupported(
@@ -1328,6 +1390,12 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
         )
     ) is not None:
         return classified
+    if is_transient:
+        return _CodexCliRpcError(
+            f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
+        )
+    if any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS):
+        return _auth_err(msg_low)
     if (
         code == -32602
         or http_status == 400
@@ -1366,7 +1434,7 @@ def _codex_error_from_turn_failed(
     suffix = f" ({info_type})" if info_type else ""
 
     # 1. Explicit structured usage_limit takes precedence (even if paired with HTTP 429).
-    if info_low and any(tok in info_low for tok in ("usagelimit", "usage_limit", "quota")):
+    if info_low and any(tok in info_low for tok in _CODEX_USAGE_LIMIT_INFO_TOKENS):
         return _CodexCliRpcError(
             "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
             source="usage_limit",
@@ -1386,7 +1454,7 @@ def _codex_error_from_turn_failed(
             cli_state=cli_state,
         )
     if http_status == 429:
-        if any(tok in msg_low for tok in ("usagelimit", "usage_limit", "usage limit", "quota")):
+        if any(tok in msg_low for tok in _CODEX_USAGE_LIMIT_MSG_TOKENS):
             return _CodexCliRpcError(
                 "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
                 source="usage_limit",
@@ -1427,22 +1495,20 @@ def _codex_error_from_turn_failed(
         )
 
     # 4. Fallback to message inspection only when no structured error type determined the outcome.
-    # Explicit 5xx/server-unavailable transient errors take precedence over auth text,
-    # while explicit usage_limit takes precedence over plain text 429 rate-limit.
-    if any(tok in msg_low for tok in _CODEX_TRANSIENT_MSG_TOKENS) or _CODEX_HTTP_5XX_RE.search(msg_low):
+    # Explicit plain-text HTTP 5xx stays transient (e.g. "HTTP 503 Service Unavailable: quota service timeout");
+    # otherwise deterministic permanent signals (usage_limit/quota-exhausted, HTTP 401, 413/oversized,
+    # audio-unsupported) take precedence over transient network tokens (e.g. "dns"),
+    # while transient server/network/429 errors still take precedence over generic auth wording.
+    if _CODEX_HTTP_5XX_RE.search(msg_low):
         return _CodexCliRpcError(
             f"codex-cli turn failed{suffix}", source="status", persistent=False
         )
-    if any(tok in msg_low for tok in ("usagelimit", "usage_limit", "usage limit", "quota")):
+    if any(tok in msg_low for tok in _CODEX_USAGE_LIMIT_MSG_TOKENS):
         return _CodexCliRpcError(
             "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
             source="usage_limit",
         )
-    if _CODEX_HTTP_429_RE.search(msg_low):
-        return _CodexCliRpcError(
-            f"codex-cli turn failed{suffix}", source="status", persistent=False
-        )
-    if any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS) or _CODEX_HTTP_401_RE.search(msg_low):
+    if _CODEX_HTTP_401_RE.search(msg_low):
         cli_state = (
             "not_logged_in"
             if ("not logged in" in msg_low or "not_logged_in" in msg_low)
@@ -1461,6 +1527,25 @@ def _codex_error_from_turn_failed(
         )
     ) is not None:
         return classified
+    if (
+        any(tok in msg_low for tok in _CODEX_TRANSIENT_MSG_TOKENS)
+        or _CODEX_HTTP_5XX_RE.search(msg_low)
+        or _CODEX_HTTP_429_RE.search(msg_low)
+    ):
+        return _CodexCliRpcError(
+            f"codex-cli turn failed{suffix}", source="status", persistent=False
+        )
+    if any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS):
+        cli_state = (
+            "not_logged_in"
+            if ("not logged in" in msg_low or "not_logged_in" in msg_low)
+            else "error"
+        )
+        return _CodexCliRpcError(
+            "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')",
+            source="auth",
+            cli_state=cli_state,
+        )
     return _CodexCliRpcError(f"codex-cli turn failed{suffix}", source="status", persistent=False)
 
 
@@ -1477,6 +1562,8 @@ class _CodexCliWorker:
         epoch: int,
         on_stopped: Callable[[Any], None],
         active_disabled_features: frozenset[str] = _CODEX_DISABLED_FEATURES_SET,
+        last_active_mono: float | None = None,
+        last_active_wall: float | None = None,
     ) -> None:
         if tree is None:
             assert proc is not None
@@ -1503,6 +1590,12 @@ class _CodexCliWorker:
         self.plan_type = ""
         self.disabled_mcp: dict[str, dict[str, bool]] = {}
         self.models: tuple[_CodexModelInfo, ...] = ()
+        self.last_active_mono: float = (
+            time.monotonic() if last_active_mono is None else float(last_active_mono)
+        )
+        self.last_active_wall: float = (
+            time.time() if last_active_wall is None else float(last_active_wall)
+        )
         self.closed = False
         self.stdin_write_owner: object | None = None
         self._stopped = False
@@ -1751,6 +1844,7 @@ class CodexCliRefiner(BaseRefiner):
         runtime_dir: Path | None = None,
         fast: bool | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
+        wall_clock_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
         rand_fn: Callable[[], float] = random.random,
         idle_ttl_sec: float = _CODEX_IDLE_TTL_SEC,
@@ -1765,6 +1859,7 @@ class CodexCliRefiner(BaseRefiner):
         self._audio_mode: bool = bool(audio_mode)
         self.fast: bool = (cfg.refiner.fast is True) if fast is None else (fast is True)
         self.clock_fn, self.sleep_fn, self.rand_fn = clock_fn, sleep_fn, rand_fn
+        self.wall_clock_fn = wall_clock_fn
         self._idle_ttl_sec = max(0.0, float(idle_ttl_sec))
         self._max_threads_per_worker = max(1, int(max_threads_per_worker))
         self._max_context_input_tokens = max(1, int(max_context_input_tokens))
@@ -1786,6 +1881,7 @@ class CodexCliRefiner(BaseRefiner):
         self._idle_gen = 0
         self._prewarm_active = 0
         self._prewarm_threads: set[threading.Thread] = set()
+        self._bg_stop_threads: set[threading.Thread] = set()
         self._prewarm_retry_after: float = 0.0
         self._runtime_status: CodexRuntimeStatus | None = None
         self._runtime_status_listener: Callable[[CodexRuntimeStatus], None] | None = None
@@ -2507,6 +2603,8 @@ class CodexCliRefiner(BaseRefiner):
                 epoch=epoch,
                 on_stopped=_on_stopped,
                 active_disabled_features=active_features,
+                last_active_mono=float(self.clock_fn()),
+                last_active_wall=float(self.wall_clock_fn()),
             )
         except BaseException:
             try:
@@ -2547,6 +2645,20 @@ class CodexCliRefiner(BaseRefiner):
             self._worker = None
             self._idle_timer = None
         worker.stop(fast=False)
+
+    def _is_worker_stale(self, worker: _CodexCliWorker) -> bool:
+        """Detect sleep/hibernate wall-clock drift or TTL expiry on an idle worker."""
+        now_mono = float(self.clock_fn())
+        now_wall = float(self.wall_clock_fn())
+        mono_age = now_mono - worker.last_active_mono
+        wall_age = now_wall - worker.last_active_wall
+        if mono_age < 0.0:
+            return True
+        if self._idle_ttl_sec > 0.0 and (
+            mono_age >= self._idle_ttl_sec or wall_age >= self._idle_ttl_sec
+        ):
+            return True
+        return abs(wall_age - mono_age) >= _WORKER_SLEEP_WALL_DRIFT_SEC
 
     def _discard_worker(self, target: _CodexCliWorker | None = None, *, fast: bool = True) -> None:
         with self._state_lock:
@@ -2970,6 +3082,8 @@ class CodexCliRefiner(BaseRefiner):
                 cursor = nxt
             worker.models = _codex_parse_model_catalog(all_items)
             worker.handshake_done = True
+            worker.last_active_mono = float(self.clock_fn())
+            worker.last_active_wall = float(self.wall_clock_fn())
 
         def _bind_abort_hook(target_worker: _CodexCliWorker) -> None:
             nonlocal abort_hook_id
@@ -3000,6 +3114,7 @@ class CodexCliRefiner(BaseRefiner):
                     and cand.handshake_done
                     and cand.codex_bin == codex_bin
                     and cand.empty_dir == empty_dir
+                    and not self._is_worker_stale(cand)
                     and cand.drain_idle_events()
                 ):
                     worker = cand
@@ -3527,10 +3642,15 @@ class CodexCliRefiner(BaseRefiner):
                 if not use_reusable:
                     worker.stop(fast=(not turn_ok) or emergency_kill or _is_aborted())
                 elif keep_worker_on_cancel and not emergency_kill and not self._closed:
+                    worker.last_active_mono = float(self.clock_fn())
+                    worker.last_active_wall = float(self.wall_clock_fn())
                     if graceful_cancel_out is not None and graceful_cancel_out:
                         graceful_cancel_out[0] = True
                 elif not turn_ok or emergency_kill or _is_aborted():
                     self._discard_worker(worker, fast=True)
+                else:
+                    worker.last_active_mono = float(self.clock_fn())
+                    worker.last_active_wall = float(self.wall_clock_fn())
 
     def _unsubscribe_thread_on_live_worker(self, worker_epoch: int, thread_id: str) -> bool:
         if not thread_id or self._closed:
@@ -3555,7 +3675,11 @@ class CodexCliRefiner(BaseRefiner):
                 self._closed
                 or self._prewarm_active > 0
                 or self._worker_busy
-                or (self._worker is not None and self._worker.is_alive())
+                or (
+                    self._worker is not None
+                    and self._worker.is_alive()
+                    and not self._is_worker_stale(self._worker)
+                )
                 or (
                     self._prewarm_retry_after > 0.0
                     and float(self.clock_fn()) < self._prewarm_retry_after
@@ -3599,7 +3723,11 @@ class CodexCliRefiner(BaseRefiner):
                 if (
                     self._closed
                     or self._idle_ttl_sec <= 0
-                    or (self._worker is not None and self._worker.is_alive())
+                    or (
+                    self._worker is not None
+                    and self._worker.is_alive()
+                    and not self._is_worker_stale(self._worker)
+                )
                 ):
                     return
                 self._cancel_idle_timer_locked()
@@ -4266,7 +4394,8 @@ class CodexCliRefiner(BaseRefiner):
         )
 
     def evict_connections(self) -> int:
-        """Stop any idle (or background prewarming) reusable ``codex app-server`` worker."""
+        """Detach any idle (or background prewarming) reusable ``codex app-server`` worker and reap asynchronously."""
+        reap_inline: tuple[_CodexCliWorker, bool] | None = None
         with self._state_lock:
             self._cancel_idle_timer_locked()
             if self._worker is None or (self._worker_busy and not self._worker_is_prewarm):
@@ -4274,11 +4403,34 @@ class CodexCliRefiner(BaseRefiner):
             worker = self._worker
             self._worker = None
             was_prewarm = self._worker_is_prewarm
-        if was_prewarm:
-            worker.abort()
-            worker.stop(fast=True)
-        else:
-            worker.stop(fast=False)
+            if self._closed:
+                reap_inline = (worker, was_prewarm)
+            else:
+                def _reap(w: _CodexCliWorker = worker, do_abort: bool = was_prewarm) -> None:
+                    try:
+                        if do_abort:
+                            w.abort()
+                        w.stop(fast=True)
+                    except Exception:
+                        pass
+                    finally:
+                        with self._state_lock:
+                            self._bg_stop_threads.discard(threading.current_thread())
+
+                th = threading.Thread(target=_reap, name="avi-codex-evict", daemon=True)
+                try:
+                    th.start()
+                    self._bg_stop_threads.add(th)
+                except Exception:
+                    reap_inline = (worker, was_prewarm)
+        if reap_inline is not None:
+            w_in, do_abort_in = reap_inline
+            try:
+                if do_abort_in:
+                    w_in.abort()
+                w_in.stop(fast=True)
+            except Exception:
+                pass
         return 1
 
     def close(self) -> None:
@@ -4289,6 +4441,7 @@ class CodexCliRefiner(BaseRefiner):
             worker = self._worker
             self._worker = None
             prewarm_threads = list(self._prewarm_threads)
+            bg_stop_threads = list(self._bg_stop_threads)
         if worker is not None:
             worker.abort()
             worker.stop(fast=True)
@@ -4301,3 +4454,6 @@ class CodexCliRefiner(BaseRefiner):
         for th in prewarm_threads:
             if th is not cur and th.is_alive():
                 th.join(timeout=1.0)
+        for th in bg_stop_threads:
+            if th is not cur and th.is_alive():
+                th.join(timeout=2.0)

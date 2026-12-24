@@ -2329,6 +2329,14 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
             "WM_POWERBROADCAST",
             "PBT_APMRESUMEAUTOMATIC",
             "PBT_APMRESUMESUSPEND",
+            "RegisterSuspendResumeNotification",
+            "UnregisterSuspendResumeNotification",
+            "DEVICE_NOTIFY_WINDOW_HANDLE",
+            "WTS_SESSION_UNLOCK",
+            "IsSessionUnlockWParam",
+            "OnSessionUnlock",
+            "ScheduleHookReinstallRetry",
+            "StopHookRetryTimer",
             "PowerBroadcastWindow",
             "ReinstallKeyboardHook",
             "ResetForPowerResume",
@@ -2342,6 +2350,7 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
         for token in (
             "NSWorkspace.didWakeNotification",
             "resetForPowerResume",
+            "refreshAfterWake",
             "PowerResumeDebouncer",
             '"event": "power_resume"',
         ):
@@ -3490,6 +3499,1459 @@ class TransportExceptionSanitizationTests(unittest.TestCase):
             self.assertNotIn("LEAK/9.9", detail)
         finally:
             ref_e2e.close()
+
+
+class SleepHibernateResilienceTests(unittest.TestCase):
+    """Offline tests covering the 9 sleep/Modern Standby/hibernate wake resilience fixes."""
+
+    def test_transport_dns_and_windows_wsa_transient_classification(self) -> None:
+        import socket as _sock
+        import ssl as _ssl
+        import urllib.error
+
+        from agent_voice_input.http_transport import (
+            classify_transport_error,
+            classify_transport_reason,
+        )
+
+        # Wake-from-sleep DNS errors on Windows (11001), macOS (8), Linux (EAI_AGAIN/EAI_NONAME)
+        for err in (
+            _sock.gaierror(11001, "getaddrinfo failed"),
+            _sock.gaierror(8, "nodename nor servname provided, or not known"),
+            _sock.gaierror(getattr(_sock, "EAI_AGAIN", 2), "Temporary failure in name resolution"),
+            urllib.error.URLError(_sock.gaierror(11001, "getaddrinfo failed")),
+        ):
+            self.assertEqual(classify_transport_error(err), "transient", f"expected transient for {err!r}")
+            self.assertEqual(classify_transport_reason(err), "transport_dns")
+
+        # Windows Winsock unreachable errnos (10050/10051/10064/10065)
+        for wsa_code in (10050, 10051, 10064, 10065):
+            os_err = OSError(wsa_code, f"WinError {wsa_code}")
+            self.assertEqual(classify_transport_error(os_err), "transient", f"WSA {wsa_code}")
+            self.assertEqual(classify_transport_reason(os_err), "transport_unreachable")
+            self.assertEqual(
+                classify_transport_error(urllib.error.URLError(os_err)), "transient"
+            )
+
+        # Windows WSAETIMEDOUT (10060)
+        wsa_to = OSError(10060, "WinError 10060")
+        self.assertEqual(classify_transport_error(wsa_to), "transient")
+        self.assertEqual(classify_transport_reason(wsa_to), "transport_timeout")
+
+        # Permanent TLS / URL errors remain "never"
+        self.assertEqual(
+            classify_transport_error(_ssl.SSLCertVerificationError(1, "cert verify failed")),
+            "never",
+        )
+        self.assertEqual(classify_transport_error(http.client.InvalidURL("bad")), "never")
+
+    def test_codex_cli_and_agy_worker_dual_clock_sleep_eviction_and_fast_evict(self) -> None:
+        from agent_voice_input.refiner_agy import AgyRefiner
+        from agent_voice_input.refiner_codex_cli import CodexCliRefiner
+
+        class _FakeWorker:
+            def __init__(
+                self,
+                *,
+                bin_path: str,
+                workdir: Path,
+                mono: float,
+                wall: float,
+                codex: bool,
+            ) -> None:
+                self.handshake_done = True
+                self.codex_bin = bin_path
+                self.empty_dir = workdir
+                self.agy_bin = bin_path
+                self.workdir = workdir
+                self.epoch = 1
+                self.last_active_mono = mono
+                self.last_active_wall = wall
+                self.stop_calls: list[bool] = []
+                self.abort_calls = 0
+                self._alive = True
+                self.config_fresh_for_next_thread = False
+                self._codex = codex
+                self.stop_entered = threading.Event()
+                self.stop_release: threading.Event | None = None
+                self.stop_done = threading.Event()
+
+            def is_alive(self) -> bool:
+                return self._alive
+
+            def drain_idle_events(self) -> bool:
+                return self._alive
+
+            def clear_stderr(self) -> None:
+                pass
+
+            def abort(self) -> None:
+                self.abort_calls += 1
+
+            def stop(self, *, fast: bool = False) -> None:
+                self.stop_calls.append(bool(fast))
+                self.stop_entered.set()
+                if self.stop_release is not None:
+                    self.stop_release.wait(timeout=3.0)
+                self._alive = False
+                self.stop_done.set()
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mono_now = [1000.0]
+            wall_now = [1700000000.0]
+
+            # 1. CodexCliRefiner (shared by text & audio_mode=True single-hop)
+            for audio_mode in (False, True):
+                cfg = Config()
+                cfg.refiner.provider = "codex-cli"
+                ref = CodexCliRefiner(
+                    cfg,
+                    env={"HOME": td},
+                    runtime_dir=td_path / f"rt_codex_{int(audio_mode)}",
+                    clock_fn=lambda: mono_now[0],
+                    wall_clock_fn=lambda: wall_now[0],
+                    idle_ttl_sec=3600.0,
+                    audio_mode=audio_mode,
+                )
+                try:
+                    w = _FakeWorker(
+                        bin_path="/usr/bin/codex",
+                        workdir=td_path,
+                        mono=1000.0,
+                        wall=1700000000.0,
+                        codex=True,
+                    )
+                    # Normal 10s progress -> fresh
+                    mono_now[0] = 1010.0
+                    wall_now[0] = 1700000010.0
+                    self.assertFalse(ref._is_worker_stale(w))  # type: ignore[arg-type]
+
+                    # Sleep/hibernate drift: wall jumped +25s while mono moved +1s -> stale
+                    mono_now[0] = 1011.0
+                    wall_now[0] = 1700000035.0
+                    self.assertTrue(ref._is_worker_stale(w))  # type: ignore[arg-type]
+
+                    # Reverse wall-clock jump >= 15s -> stale
+                    mono_now[0] = 1010.0
+                    wall_now[0] = 1699999980.0
+                    self.assertTrue(ref._is_worker_stale(w))  # type: ignore[arg-type]
+
+                    # Monotonic regression -> stale
+                    mono_now[0] = 999.0
+                    wall_now[0] = 1700000000.0
+                    self.assertTrue(ref._is_worker_stale(w))  # type: ignore[arg-type]
+
+                    # Wall-clock TTL expiry (e.g. 2h hibernate where both clocks moved) -> stale
+                    mono_now[0] = 5000.0
+                    wall_now[0] = 1700004000.0
+                    self.assertTrue(ref._is_worker_stale(w))  # type: ignore[arg-type]
+
+                    # Reuse path discards stale worker with fast=True and attempts cold spawn
+                    mono_now[0] = 1002.0
+                    wall_now[0] = 1700000060.0
+                    ref._worker = w  # type: ignore[assignment]
+
+                    class _SpawnProbe(RuntimeError):
+                        pass
+
+                    with mock.patch.object(ref, "_spawn_worker", side_effect=_SpawnProbe("cold_spawn")):
+                        with self.assertRaises(_SpawnProbe):
+                            ref._run_app_server_session(
+                                codex_bin="/usr/bin/codex",
+                                empty_dir=td_path,
+                                timeout_sec=5.0,
+                                turn_text_builder=None,
+                            )
+                    self.assertEqual(w.stop_calls, [True])
+                    self.assertIsNone(ref._worker)
+
+                    # P1-2: evict_connections() returns immediately on a slow-stopping worker
+                    # (never blocking the hotkey event thread) and close() converges the bg thread.
+                    w2 = _FakeWorker(
+                        bin_path="/usr/bin/codex",
+                        workdir=td_path,
+                        mono=1002.0,
+                        wall=1700000060.0,
+                        codex=True,
+                    )
+                    w2.stop_release = threading.Event()
+                    ref._worker = w2  # type: ignore[assignment]
+                    ref._worker_busy = False
+                    ref._worker_is_prewarm = False
+                    t_ev0 = time.monotonic()
+                    self.assertEqual(ref.evict_connections(), 1)
+                    self.assertLess(time.monotonic() - t_ev0, 0.25)
+                    self.assertIsNone(ref._worker)
+                    self.assertTrue(w2.stop_entered.wait(timeout=2.0))
+                    self.assertFalse(w2.stop_done.is_set())
+                    self.assertEqual(w2.stop_calls, [True])
+                    self.assertEqual(w2.abort_calls, 0)
+
+                    # Also verify prewarming worker calls abort() + stop(fast=True) asynchronously.
+                    w_pw = _FakeWorker(
+                        bin_path="/usr/bin/codex",
+                        workdir=td_path,
+                        mono=1002.0,
+                        wall=1700000060.0,
+                        codex=True,
+                    )
+                    ref._worker = w_pw  # type: ignore[assignment]
+                    ref._worker_busy = True
+                    ref._worker_is_prewarm = True
+                    self.assertEqual(ref.evict_connections(), 1)
+                    self.assertTrue(w_pw.stop_done.wait(timeout=2.0))
+                    self.assertEqual(w_pw.abort_calls, 1)
+                    self.assertEqual(w_pw.stop_calls, [True])
+
+                    # P2-3: Run close() on a dedicated thread and prove it stays blocked until w2.stop_release is set.
+                    close_started = threading.Event()
+                    close_done = threading.Event()
+
+                    def _run_codex_close() -> None:
+                        close_started.set()
+                        ref.close()
+                        close_done.set()
+
+                    close_th = threading.Thread(target=_run_codex_close, daemon=True)
+                    close_th.start()
+                    self.assertTrue(close_started.wait(timeout=2.0))
+                    self.assertFalse(close_done.wait(timeout=0.05))
+                    self.assertFalse(w2.stop_done.is_set())
+                    w2.stop_release.set()
+                    self.assertTrue(close_done.wait(timeout=2.0))
+                    close_th.join(timeout=2.0)
+                    self.assertTrue(w2.stop_done.is_set())
+                    self.assertEqual(len(ref._bg_stop_threads), 0)
+
+                    # Closed refiner evict_connections() falls back to bounded inline reap.
+                    w_closed = _FakeWorker(
+                        bin_path="/usr/bin/codex",
+                        workdir=td_path,
+                        mono=1002.0,
+                        wall=1700000060.0,
+                        codex=True,
+                    )
+                    ref._worker = w_closed  # type: ignore[assignment]
+                    ref._worker_busy = False
+                    ref._worker_is_prewarm = False
+                    self.assertEqual(ref.evict_connections(), 1)
+                    self.assertEqual(w_closed.stop_calls, [True])
+                finally:
+                    ref.close()
+
+            # 2. AgyRefiner dual-clock drift + fast evict
+            cfg_agy = Config()
+            cfg_agy.refiner.provider = "agy"
+            agy = AgyRefiner(
+                cfg_agy,
+                env={"HOME": td},
+                runtime_dir=td_path / "rt_agy",
+                clock_fn=lambda: mono_now[0],
+                wall_clock_fn=lambda: wall_now[0],
+                idle_ttl_sec=3600.0,
+            )
+            try:
+                mono_now[0] = 2000.0
+                wall_now[0] = 1700010000.0
+                aw = _FakeWorker(
+                    bin_path="/usr/bin/agy",
+                    workdir=td_path,
+                    mono=2000.0,
+                    wall=1700010000.0,
+                    codex=False,
+                )
+                mono_now[0] = 2005.0
+                wall_now[0] = 1700010005.0
+                self.assertFalse(agy._is_worker_stale(aw))  # type: ignore[arg-type]
+
+                # Sleep drift: wall jumped +40s while mono only +1s
+                mono_now[0] = 2006.0
+                wall_now[0] = 1700010045.0
+                self.assertTrue(agy._is_worker_stale(aw))  # type: ignore[arg-type]
+
+                # Monotonic regression -> stale
+                mono_now[0] = 1999.0
+                self.assertTrue(agy._is_worker_stale(aw))  # type: ignore[arg-type]
+
+                # TTL expiry -> stale
+                mono_now[0] = 6000.0
+                wall_now[0] = 1700014000.0
+                self.assertTrue(agy._is_worker_stale(aw))  # type: ignore[arg-type]
+
+                # Reuse path discards stale worker with fast=True and triggers cold spawn
+                mono_now[0] = 2006.0
+                wall_now[0] = 1700010045.0
+                agy._worker = aw  # type: ignore[assignment]
+
+                class _AgySpawnProbe(RuntimeError):
+                    pass
+
+                with mock.patch.object(agy, "_spawn_worker", side_effect=_AgySpawnProbe("cold_agy")):
+                    with self.assertRaises(_AgySpawnProbe):
+                        agy._run_acp_session(
+                            agy_bin="/usr/bin/agy",
+                            workdir=td_path,
+                            timeout_sec=5.0,
+                            prompt_text=None,
+                        )
+                self.assertEqual(aw.stop_calls, [True])
+                self.assertIsNone(agy._worker)
+
+                # P1-2: evict_connections() returns immediately on a slow-stopping agy worker
+                # and close() converges the background reaper thread cleanly.
+                aw2 = _FakeWorker(
+                    bin_path="/usr/bin/agy",
+                    workdir=td_path,
+                    mono=2006.0,
+                    wall=1700010045.0,
+                    codex=False,
+                )
+                aw2.stop_release = threading.Event()
+                agy._worker = aw2  # type: ignore[assignment]
+                agy._worker_busy = False
+                agy._worker_is_prewarm = False
+                t_aev0 = time.monotonic()
+                self.assertEqual(agy.evict_connections(), 1)
+                self.assertLess(time.monotonic() - t_aev0, 0.25)
+                self.assertIsNone(agy._worker)
+                self.assertTrue(aw2.stop_entered.wait(timeout=2.0))
+                self.assertFalse(aw2.stop_done.is_set())
+                self.assertEqual(aw2.stop_calls, [True])
+                self.assertEqual(aw2.abort_calls, 0)
+
+                agy_close_started = threading.Event()
+                agy_close_done = threading.Event()
+
+                def _run_agy_close() -> None:
+                    agy_close_started.set()
+                    agy.close()
+                    agy_close_done.set()
+
+                agy_close_th = threading.Thread(target=_run_agy_close, daemon=True)
+                agy_close_th.start()
+                self.assertTrue(agy_close_started.wait(timeout=2.0))
+                self.assertFalse(agy_close_done.wait(timeout=0.05))
+                self.assertFalse(aw2.stop_done.is_set())
+                aw2.stop_release.set()
+                self.assertTrue(agy_close_done.wait(timeout=2.0))
+                agy_close_th.join(timeout=2.0)
+                self.assertTrue(aw2.stop_done.is_set())
+                self.assertEqual(len(agy._bg_stop_threads), 0)
+
+                # Closed refiner evict_connections() reaps inline without spawning a thread.
+                aw_closed = _FakeWorker(
+                    bin_path="/usr/bin/agy",
+                    workdir=td_path,
+                    mono=2006.0,
+                    wall=1700010045.0,
+                    codex=False,
+                )
+                agy._worker = aw_closed  # type: ignore[assignment]
+                agy._worker_busy = False
+                agy._worker_is_prewarm = False
+                self.assertEqual(agy.evict_connections(), 1)
+                self.assertEqual(aw_closed.stop_calls, [True])
+            finally:
+                agy.close()
+
+    def test_shim_respawn_exhausted_then_daemon_idle_slow_recovery(self) -> None:
+        from agent_voice_input.platform_common import JsonlShimMixin
+
+        # Default respawn schedule extends through 15s and 30s slow retries
+        self.assertGreaterEqual(len(JsonlShimMixin._shim_respawn_delays), 7)
+        self.assertEqual(JsonlShimMixin._shim_respawn_delays[-2:], (15.0, 30.0))
+
+        class _FakeProc:
+            def poll(self) -> int | None:
+                return None
+
+        class _RecoverableShimPlatform(JsonlShimMixin):
+            _shim_respawn_delays = (0.005, 0.005)
+
+            def __init__(self) -> None:
+                self.cfg = Config()
+                self.env = {}
+                self._init_shim_bridge()
+                self._on_event = lambda _msg: None
+                self.ensure_calls = 0
+                self.allow_recover = False
+                self.recovered_evt = threading.Event()
+                self.exhausted_evt = threading.Event()
+
+            def _ensure_shim(
+                self,
+                *,
+                ignore_cooldown: bool = False,
+                stop_evt: threading.Event | None = None,
+            ) -> bool:
+                _ = ignore_cooldown
+                if self._is_respawn_stopped(stop_evt):
+                    return False
+                self.ensure_calls += 1
+                if not self.allow_recover:
+                    if self.ensure_calls % len(self._shim_respawn_delays) == 0:
+                        self.exhausted_evt.set()
+                    return False
+                with self._shim_lock:
+                    self._shim = _FakeProc()  # type: ignore[assignment]
+                    self._spawned_shim = self._shim
+                    self._spawned_ready = True
+                self.recovered_evt.set()
+                return True
+
+            def start_event_listener(
+                self, cb: object, *, stop_evt: threading.Event | None = None
+            ) -> None:
+                self._listener_stop_evt = stop_evt
+                self._on_event = cb  # type: ignore[assignment]
+
+            def close(self, *, deadline: float | None = None) -> None:
+                _ = deadline
+                self._closed = True
+                self._close_evt.set()
+                self._respawn_stop_evt.set()
+
+        def _wait_respawn_idle(target_plat: JsonlShimMixin) -> None:
+            dl = time.monotonic() + 3.0
+            while time.monotonic() < dl:
+                with target_plat._shim_lock:
+                    if not target_plat._respawn_scheduled:
+                        return
+                time.sleep(0.01)
+            self.fail("background respawn did not become idle in time")
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / "rt"
+            now_box = [100.0]
+            plat = _RecoverableShimPlatform()
+            cfg = Config()
+            cfg.asr.provider = "openai"
+            cfg.refiner.provider = "off"
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "XDG_RUNTIME_DIR": str(rt_dir), "OPENAI_API_KEY": "sk-dummy"},
+                runtime_dir=rt_dir,
+                platform=plat,  # type: ignore[arg-type]
+                clock_fn=lambda: now_box[0],
+            )
+            try:
+                plat.start_event_listener(lambda _m: None, stop_evt=daemon._stop_evt)
+
+                # 1. Exhaust initial burst retries while bridge cannot come back yet
+                plat._schedule_respawn_if_needed()
+                self.assertTrue(plat.exhausted_evt.wait(timeout=3.0))
+                _wait_respawn_idle(plat)
+                self.assertFalse(plat.is_shim_ok())
+                self.assertEqual(plat.ensure_calls, 2)
+
+                # 2. First idle recovery check triggers another recovery pass while STILL dead;
+                #    keep allow_recover=False so we can genuinely test the 30s throttle on a dead shim.
+                plat.exhausted_evt.clear()
+                self.assertTrue(daemon._maybe_recover_shim())
+                self.assertTrue(plat.exhausted_evt.wait(timeout=3.0))
+                _wait_respawn_idle(plat)
+                self.assertFalse(plat.is_shim_ok())
+                self.assertEqual(plat.ensure_calls, 4)
+
+                # Throttled within 30s WHILE SHIM IS STILL DEAD (deleting throttle fails this)
+                now_box[0] = 110.0
+                self.assertFalse(daemon._maybe_recover_shim())
+                self.assertFalse(plat._respawn_scheduled)
+                self.assertEqual(plat.ensure_calls, 4)
+
+                # After 30s while still dead -> triggers slow recovery and restores bridge
+                now_box[0] = 135.0
+                plat.allow_recover = True
+                self.assertTrue(daemon._maybe_recover_shim())
+                self.assertTrue(plat.recovered_evt.wait(timeout=3.0))
+                _wait_respawn_idle(plat)
+                self.assertTrue(plat.is_shim_ok())
+
+                # After 30s when shim is healthy -> no-op returns False
+                now_box[0] = 170.0
+                self.assertFalse(daemon._maybe_recover_shim())
+
+                # When shim is disabled -> no-op returns False
+                plat._shim = None
+                plat._shim_disabled = True
+                now_box[0] = 210.0
+                self.assertFalse(daemon._maybe_recover_shim())
+                plat._shim_disabled = False
+
+                # 3. P2-1: Shutdown window blocks in-flight background respawn BEFORE platform.close()
+                plat._shim = None
+                plat._shim_respawn_delays = (0.12, 0.12)
+                plat.allow_recover = True
+                calls_before_stop = plat.ensure_calls
+                plat._schedule_respawn_if_needed()
+                self.assertTrue(plat._respawn_scheduled)
+                # Simulate daemon shutdown start (stop_evt + begin_shutdown) while platform._closed is still False
+                daemon._stop_evt.set()
+                plat.begin_shutdown()
+                _wait_respawn_idle(plat)
+                self.assertFalse(plat._closed)
+                self.assertEqual(plat.ensure_calls, calls_before_stop)
+                self.assertFalse(plat.is_shim_ok())
+                self.assertFalse(daemon._maybe_recover_shim(force=True))
+
+                # Also verify stop_evt alone (without begin_shutdown) suppresses respawn
+                plat._respawn_stop_evt.clear()
+                plat._schedule_respawn_if_needed()
+                self.assertFalse(plat._respawn_scheduled)
+                self.assertEqual(plat.ensure_calls, calls_before_stop)
+            finally:
+                daemon.close()
+
+    def test_responses_oauth_transient_refresh_retry_budget_and_cancel(self) -> None:
+        import errno
+        import http.client
+        import socket
+        import ssl
+
+        from agent_voice_input import _os_compat, http_transport as ht_mod
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.openai_oauth import (
+            REQUIRED_SCOPE,
+            _is_retryable_pre_send_network_error,
+            _write_store,
+        )
+        from agent_voice_input.refiner_core import _RefinerAttemptError
+        from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
+
+        # 0. Unit-verify openai_oauth pre-send network classifier directly
+        self.assertTrue(_is_retryable_pre_send_network_error(socket.gaierror(8, "nodename nor servname")))
+        self.assertTrue(_is_retryable_pre_send_network_error(ConnectionRefusedError("refused")))
+        self.assertTrue(_is_retryable_pre_send_network_error(OSError(10051, "WSAENETUNREACH")))
+        self.assertFalse(_is_retryable_pre_send_network_error(ssl.SSLCertVerificationError("bad cert")))
+        self.assertFalse(_is_retryable_pre_send_network_error(http.client.RemoteDisconnected("eof")))
+        self.assertFalse(_is_retryable_pre_send_network_error(TimeoutError("ambiguous read/write timeout")))
+
+        class _FakeHeaders:
+            def __init__(self, pairs: dict[str, str]) -> None:
+                self._pairs = pairs
+
+            def items(self) -> list[tuple[str, str]]:
+                return list(self._pairs.items())
+
+            def get(self, key: str, default: str | None = None) -> str | None:
+                for k, v in self._pairs.items():
+                    if k.lower() == key.lower():
+                        return v
+                return default
+
+        class _FakeHttpResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self.headers = _FakeHeaders({"Content-Type": "application/json", "Content-Length": str(len(body))})
+                self._buf = body
+                self.length = len(body)
+                self.chunked = False
+                self._closed = False
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self, amt: int | None = None) -> bytes:
+                if amt is None or amt < 0:
+                    out = self._buf
+                    self._buf = b""
+                else:
+                    out = self._buf[:amt]
+                    self._buf = self._buf[amt:]
+                self.length = len(self._buf)
+                return out
+
+            def read1(self, n: int = -1) -> bytes:
+                return self.read(None if n < 0 else n)
+
+            def isclosed(self) -> bool:
+                return self._closed or len(self._buf) == 0
+
+            def close(self) -> None:
+                self._closed = True
+
+        def _seed_expired_store(app_home: Path) -> None:
+            auth_dir = app_home / "auth"
+            auth_dir.mkdir(parents=True, exist_ok=True)
+            _os_compat.chmod_private(auth_dir, 0o700, is_dir=True)
+            now_s = int(time.time())
+            store: dict[str, object] = {
+                "version": 1,
+                "active_profile": "default",
+                "profiles": {
+                    "default": {
+                        "client_id": "oaiapp_resilience_1234",
+                        "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                        "status": "connected",
+                        "access_token": "tok-old",
+                        "refresh_token": "rt-old",
+                        "token_type": "Bearer",
+                        "scope": f"openid profile email offline_access {REQUIRED_SCOPE}",
+                        "expires_at": now_s - 300,
+                        "earliest_refresh_at": now_s - 600,
+                        "obtained_at": now_s - 3600,
+                        "refreshed_at": now_s - 3600,
+                        "account_sub": "sub-resilience-001",
+                        "account_email": "wake@example.com",
+                    }
+                },
+            }
+            _write_store(auth_dir, store)
+
+        ok_token_body = json.dumps(
+            {
+                "access_token": "tok-new",
+                "refresh_token": "rt-new",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": f"openid profile email offline_access {REQUIRED_SCOPE}",
+            }
+        ).encode("utf-8")
+
+        def _run_scenario(
+            actions: list[tuple[str, object]],
+            *,
+            timeout_sec: float = 10.0,
+            max_retries: int = 2,
+            cancel_on_first_sleep: bool = False,
+            attempt_side_effect: object = None,
+        ) -> tuple[object, dict[str, int], list[float]]:
+            counts = {"connect": 0, "post": 0}
+            sleeps: list[float] = []
+            now_box = [100.0]
+            tok = CancelToken()
+            idx_box = [0]
+
+            class _ScriptedConn:
+                def __init__(self, action: tuple[str, object]) -> None:
+                    self._action = action
+                    self.sock = None
+                    self._aborted = False
+
+                def connect(self) -> None:
+                    counts["connect"] += 1
+                    stage, payload = self._action
+                    if stage == "connect_err":
+                        raise payload  # type: ignore[misc]
+
+                def request(
+                    self, method: str, target: str, body: bytes | None = None, headers: object = None
+                ) -> None:
+                    _ = (target, body, headers)
+                    if method.upper() == "POST":
+                        counts["post"] += 1
+
+                def getresponse(self) -> _FakeHttpResp:
+                    stage, payload = self._action
+                    if stage == "resp_err":
+                        raise payload  # type: ignore[misc]
+                    status_i, raw_b = payload  # type: ignore[misc]
+                    return _FakeHttpResp(int(status_i), bytes(raw_b))
+
+                def close(self) -> None:
+                    pass
+
+            def _fake_acquire(*args: object, **kwargs: object) -> tuple[_ScriptedConn, bool]:
+                _ = (args, kwargs)
+                i = min(idx_box[0], len(actions) - 1)
+                idx_box[0] += 1
+                return _ScriptedConn(actions[i]), False
+
+            def _fake_sleep(sec: float) -> None:
+                sleeps.append(sec)
+                if cancel_on_first_sleep:
+                    tok.cancel("cancelled")
+                else:
+                    now_box[0] += sec
+
+            with tempfile.TemporaryDirectory() as td:
+                app_home = Path(td) / "app_home"
+                _seed_expired_store(app_home)
+                cfg = Config()
+                cfg.refiner.provider = "chatgpt"
+                cfg.refiner.max_retries = max_retries
+                cfg.refiner.timeout_sec = timeout_sec
+                ref = OpenAIResponsesRefiner(
+                    cfg,
+                    env={"HOME": td, "AGENT_VOICE_INPUT_HOME": str(app_home)},
+                    clock_fn=lambda: now_box[0],
+                    sleep_fn=_fake_sleep,
+                    rand_fn=lambda: 0.5,
+                )
+                try:
+                    eff_attempt = (
+                        attempt_side_effect
+                        if attempt_side_effect is not None
+                        else (lambda **_kw: ("Cleaned output.", (10, 0, 5, 0), 12))
+                    )
+                    with (
+                        mock.patch.object(ht_mod._KEEPALIVE_POOL, "acquire", side_effect=_fake_acquire),
+                        mock.patch.object(ht_mod._KEEPALIVE_POOL, "release"),
+                        mock.patch.object(ref, "_execute_streaming_attempt", side_effect=eff_attempt),
+                    ):
+                        res = ref.refine("raw draft", cancel_token=tok)
+                    return res, counts, sleeps
+                finally:
+                    ref.close()
+
+        # 1. Pre-send DNS gaierror x2 then HTTP 200 -> 3 connects, 1 POST, retries == 2
+        res_dns_ok, cnt_dns_ok, slp_dns_ok = _run_scenario(
+            [
+                ("connect_err", socket.gaierror(8, "nodename nor servname")),
+                ("connect_err", socket.gaierror(8, "nodename nor servname")),
+                ("resp_ok", (200, ok_token_body)),
+            ]
+        )
+        self.assertEqual(res_dns_ok.text, "Cleaned output.")
+        self.assertEqual(res_dns_ok.used_fallback, "")
+        self.assertEqual(cnt_dns_ok, {"connect": 3, "post": 1})
+        self.assertEqual(len(slp_dns_ok), 2)
+        self.assertEqual(res_dns_ok.retries, 2)
+
+        # 2. Pre-send ConnectionRefusedError x1 + 1 inference retry -> retries sums both (1 + 1 == 2)
+        inf_calls = [0]
+
+        def _flaky_inference(**_kw: object) -> tuple[str, tuple[int, int, int, int], int]:
+            inf_calls[0] += 1
+            if inf_calls[0] == 1:
+                raise _RefinerAttemptError("transient 503", retry_kind="transient")
+            return ("Recovered after both.", (10, 0, 5, 0), 12)
+
+        res_sum, cnt_sum, _ = _run_scenario(
+            [
+                ("connect_err", ConnectionRefusedError("ECONNREFUSED")),
+                ("resp_ok", (200, ok_token_body)),
+            ],
+            attempt_side_effect=_flaky_inference,
+        )
+        self.assertEqual(res_sum.text, "Recovered after both.")
+        self.assertEqual(cnt_sum, {"connect": 2, "post": 1})
+        self.assertEqual(res_sum.retries, 2)
+
+        # 3. Exhausted pre-send DNS errors -> 3 connects, 0 POSTs, retries == 2
+        res_dns_ex, cnt_dns_ex, slp_dns_ex = _run_scenario(
+            [("connect_err", socket.gaierror(8, "offline"))] * 3
+        )
+        self.assertEqual(res_dns_ex.used_fallback, "asr_draft")
+        self.assertEqual(cnt_dns_ex, {"connect": 3, "post": 0})
+        self.assertEqual(len(slp_dns_ex), 2)
+        self.assertEqual(res_dns_ex.retries, 2)
+
+        # 4. P1-1: Post-send RemoteDisconnected MUST NEVER replay refresh_token (1 connect, 1 POST, 0 retries)
+        res_rd, cnt_rd, slp_rd = _run_scenario(
+            [("resp_err", http.client.RemoteDisconnected("closed after POST"))] * 3
+        )
+        self.assertEqual(res_rd.used_fallback, "asr_draft")
+        self.assertEqual(cnt_rd, {"connect": 1, "post": 1})
+        self.assertEqual(slp_rd, [])
+        self.assertEqual(res_rd.retries, 0)
+
+        # 5. P1-1: Permanent TLS SSLCertVerificationError MUST NEVER retry (1 connect, 0 POSTs, 0 retries)
+        res_tls, cnt_tls, slp_tls = _run_scenario(
+            [("connect_err", ssl.SSLCertVerificationError("certificate verify failed"))] * 3
+        )
+        self.assertEqual(res_tls.used_fallback, "asr_draft")
+        self.assertEqual(cnt_tls, {"connect": 1, "post": 0})
+        self.assertEqual(slp_tls, [])
+        self.assertEqual(res_tls.retries, 0)
+
+        # 6. Pre-send ENETUNREACH with tiny remaining budget -> fails fast with 0 retries
+        res_budget, cnt_budget, slp_budget = _run_scenario(
+            [("connect_err", OSError(errno.ENETUNREACH, "Network is unreachable"))] * 3,
+            timeout_sec=0.04,
+        )
+        self.assertEqual(res_budget.used_fallback, "asr_draft")
+        self.assertEqual(cnt_budget, {"connect": 1, "post": 0})
+        self.assertEqual(slp_budget, [])
+        self.assertEqual(res_budget.retries, 0)
+
+        # 7. Cancel during pre-send backoff aborts immediately with 0 retries recorded
+        res_can, cnt_can, _ = _run_scenario(
+            [("connect_err", socket.gaierror(8, "offline"))] * 3,
+            cancel_on_first_sleep=True,
+        )
+        self.assertEqual(res_can.used_fallback, "cancelled")
+        self.assertEqual(cnt_can, {"connect": 1, "post": 0})
+        self.assertEqual(res_can.retries, 0)
+
+        # 8. Non-transient OAuth invalid_grant HTTP 400 -> 1 POST, 0 retries
+        res_reauth, cnt_reauth, slp_reauth = _run_scenario(
+            [("resp_ok", (400, b'{"error":"invalid_grant"}'))]
+        )
+        self.assertEqual(res_reauth.used_fallback, "asr_draft")
+        self.assertEqual(cnt_reauth, {"connect": 1, "post": 1})
+        self.assertEqual(slp_reauth, [])
+        self.assertEqual(res_reauth.retries, 0)
+
+    def test_macos_wake_hal_unavailable_snapshot_does_not_abort_recording(self) -> None:
+        from agent_voice_input.platform_macos import MacOSPlatform, _MacRecSession
+
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "c")
+            try:
+                # Seed last trusted CoreAudio snapshot and an active recording session
+                plat._update_audio_status_cache(
+                    {
+                        "hal_ok": True,
+                        "has_input": True,
+                        "input_count": 1,
+                        "default_uid": "usb-mic-01",
+                        "default_name": "USB Mic",
+                        "alive_uids": ["usb-mic-01"],
+                    },
+                    from_event=True,
+                )
+                session = _MacRecSession(
+                    1,
+                    plat._ff_rec,
+                    Path(td),
+                    active_uid="usb-mic-01",
+                    active_name="USB Mic",
+                    daemon_seq_id=7,
+                )
+                session.active = True
+                session.aborted = False
+                session.busy = False
+                with plat._rec_cond:
+                    plat._cur_session = session
+
+                lost_calls: list[int | None] = []
+                plat.set_recorder_lost_callback(lambda *, seq_id=None: lost_calls.append(seq_id))
+
+                # P1-3: Wake-time hal_ok=False snapshot MUST be ignored (no false disconnect, cache intact)
+                plat._on_shim_internal_event(
+                    {
+                        "event": "audio_devices_changed",
+                        "hal_ok": False,
+                        "has_input": False,
+                        "input_count": 0,
+                        "default_uid": "",
+                        "default_name": "",
+                        "alive_uids": [],
+                    }
+                )
+                self.assertTrue(session.active)
+                self.assertEqual(session.force_lost_reason, "")
+                self.assertEqual(plat.last_audio_error, "")
+                self.assertEqual(lost_calls, [])
+                self.assertTrue(plat._has_audio_input)
+                self.assertEqual(plat._alive_input_uids, {"usb-mic-01"})
+
+                # Confirmed HAL enumeration (hal_ok=True, has_input=False) still aborts active recording
+                plat._on_shim_internal_event(
+                    {
+                        "event": "audio_devices_changed",
+                        "hal_ok": True,
+                        "has_input": False,
+                        "input_count": 0,
+                        "default_uid": "",
+                        "default_name": "",
+                        "alive_uids": [],
+                    }
+                )
+                self.assertFalse(session.active)
+                self.assertEqual(session.force_lost_reason, "coreaudio_device_disconnected")
+                self.assertEqual(plat.last_audio_error, "coreaudio_device_disconnected")
+                self.assertEqual(lost_calls, [7])
+            finally:
+                plat.close()
+
+        # Verify Swift monitor source guards hal_ok=false / list_complete=false with stateless
+        # enumeration, non-stacking listener refresh, and bounded wake/start re-probing.
+        swift_src = (
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "agent_voice_input"
+            / "mac_shim"
+            / "AudioMonitor.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("evaluateAudioInputSnapshot", swift_src)
+        self.assertNotIn("strictKnownInputIds", swift_src)
+        self.assertNotIn("lastKnownInputDevIds", swift_src)
+        self.assertIn('"list_complete": listComplete', swift_src)
+        self.assertIn("hadIncompleteRead", swift_src)
+        self.assertIn("if !halOk || !listComplete", swift_src)
+        self.assertIn("AudioPropertyRead", swift_src)
+        self.assertIn("DefaultDeviceQueryResult", swift_src)
+        self.assertIn("forceRebindAlive", swift_src)
+        self.assertIn("performWakeRefreshAttemptOnQueue", swift_src)
+        self.assertIn("kAudioHardwareBadObjectError", swift_src)
+        self.assertIn("kAudioHardwareUnknownPropertyError", swift_src)
+        self.assertIn("[1.0, 2.0]", swift_src)
+        self_check_src = (
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "agent_voice_input"
+            / "mac_shim"
+            / "SelfCheck.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("runAudioMonitorSelfCheck", self_check_src)
+        self.assertIn("audio_monitor_checks", self_check_src)
+
+    def test_macos_bridge_restart_incomplete_ready_snapshot_never_disconnects_or_allows_unsafe_respawn(self) -> None:
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
+        from agent_voice_input.platform_macos import (
+            MacOSPlatform,
+            _MacRecSession,
+            _is_unique_audio_device_name,
+        )
+
+        # 1) _is_unique_audio_device_name must refuse incomplete or HAL-error snapshots even when
+        #    uid_names contains only a single remaining entry or default_name_unique=True.
+        self.assertFalse(
+            _is_unique_audio_device_name(
+                {
+                    "hal_ok": True,
+                    "list_complete": False,
+                    "default_uid": "usb-1",
+                    "default_name": "USB Mic",
+                    "default_name_unique": True,
+                    "uid_names": {"usb-1": "USB Mic"},
+                },
+                "usb-1",
+                "USB Mic",
+            )
+        )
+        self.assertFalse(
+            _is_unique_audio_device_name(
+                {
+                    "hal_ok": False,
+                    "list_complete": True,
+                    "default_uid": "usb-1",
+                    "default_name": "USB Mic",
+                    "default_name_unique": True,
+                    "uid_names": {"usb-1": "USB Mic"},
+                },
+                "usb-1",
+                "USB Mic",
+            )
+        )
+        self.assertTrue(
+            _is_unique_audio_device_name(
+                {
+                    "hal_ok": True,
+                    "default_uid": "usb-1",
+                    "default_name": "USB Mic",
+                    "uid_names": {"usb-1": "USB Mic"},
+                },
+                "usb-1",
+                "USB Mic",
+            )
+        )
+
+        # 2) Bridge restart during active USB mic recording: ready.audio_status delivered through
+        #    JsonlShimMixin._shim_reader with hal_ok=True, list_complete=False (only built-in visible,
+        #    active USB mic temporarily missing) MUST NOT trigger coreaudio_device_disconnected.
+        #    A subsequent complete snapshot (list_complete=True) without the USB mic MUST trigger it.
+        class _FakeRestartProc:
+            def __init__(self, lines: list[str]) -> None:
+                self.stdout = io.StringIO("".join(lines))
+                self.stdin = io.StringIO()
+                self.stderr = None
+
+            def poll(self) -> int:
+                return 0
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                _ = timeout
+                return 0
+
+            def kill(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "c")
+            try:
+                plat._update_audio_status_cache(
+                    {
+                        "hal_ok": True,
+                        "list_complete": True,
+                        "has_input": True,
+                        "input_count": 2,
+                        "default_uid": "usb-mic-01",
+                        "default_name": "USB Mic",
+                        "alive_uids": ["builtin-mic", "usb-mic-01"],
+                        "uid_names": {"builtin-mic": "Built-in Mic", "usb-mic-01": "USB Mic"},
+                    },
+                    from_event=True,
+                )
+                session = _MacRecSession(
+                    1,
+                    plat._ff_rec,
+                    Path(td),
+                    active_uid="usb-mic-01",
+                    active_name="USB Mic",
+                    active_name_unique=True,
+                    daemon_seq_id=19,
+                )
+                session.active = True
+                session.aborted = False
+                session.busy = False
+                with plat._rec_cond:
+                    plat._cur_session = session
+
+                lost_calls: list[int | None] = []
+                plat.set_recorder_lost_callback(lambda *, seq_id=None: lost_calls.append(seq_id))
+
+                ready_line = json.dumps(
+                    {
+                        "event": "ready",
+                        "caps": ["paste_clip"],
+                        "audio_status": {
+                            "hal_ok": True,
+                            "list_complete": False,
+                            "has_input": True,
+                            "input_count": 1,
+                            "default_uid": "builtin-mic",
+                            "default_name": "Built-in Mic",
+                            "default_name_unique": False,
+                            "alive_uids": ["builtin-mic"],
+                            "uid_names": {"builtin-mic": "Built-in Mic"},
+                        },
+                    }
+                ) + "\n"
+                proc = _FakeRestartProc([ready_line])
+                with plat._shim_lock:
+                    plat._shim = proc  # type: ignore[assignment]
+                plat._shim_reader(proc)  # type: ignore[arg-type]
+
+                self.assertTrue(session.active)
+                self.assertEqual(session.force_lost_reason, "")
+                self.assertEqual(plat.last_audio_error, "")
+                self.assertEqual(lost_calls, [])
+                with plat._audio_cache_lock:
+                    self.assertTrue(plat._hal_ok)
+                    self.assertFalse(plat._list_complete)
+                    self.assertTrue(plat._has_audio_input)
+                    self.assertFalse(plat._default_input_name_unique)
+
+                # Once a complete snapshot confirms usb-mic-01 is truly gone, disconnect fires normally.
+                plat._on_shim_internal_event(
+                    {
+                        "event": "audio_devices_changed",
+                        "hal_ok": True,
+                        "list_complete": True,
+                        "has_input": True,
+                        "input_count": 1,
+                        "default_uid": "builtin-mic",
+                        "default_name": "Built-in Mic",
+                        "default_name_unique": True,
+                        "alive_uids": ["builtin-mic"],
+                        "uid_names": {"builtin-mic": "Built-in Mic"},
+                    }
+                )
+                self.assertFalse(session.active)
+                self.assertEqual(session.force_lost_reason, "coreaudio_device_disconnected")
+                self.assertEqual(plat.last_audio_error, "coreaudio_device_disconnected")
+                self.assertEqual(lost_calls, [19])
+            finally:
+                plat.close()
+
+        # 3) Active query with list_complete=False still allows start_recording() (never blocks
+        #    healthy mic), marks active_name_unique=False, and blocks unsafe :name FFmpeg respawn.
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            spawns: list[tuple[str, str]] = []
+            ok_pcm_src = "import os, time; os.write(1, b'\\x01\\x00' * 320); time.sleep(2.0)"
+            cur_st: dict[str, object] = {
+                "hal_ok": True,
+                "list_complete": False,
+                "has_input": True,
+                "input_count": 1,
+                "default_uid": "usb-1",
+                "default_name": "USB Mic",
+                "default_name_unique": False,
+                "alive_uids": ["usb-1"],
+                "uid_names": {"usb-1": "USB Mic"},
+                "mic_auth": "authorized",
+                "has_graphic_session": True,
+            }
+            plat2 = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "c2")
+            plat2._ff_rec = FfmpegWavRecorder(
+                cmd_factory=lambda fmt, src: (spawns.append((fmt, src)) or [sys.executable, "-c", ok_pcm_src])
+            )
+            plat2._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat2._shim_rpc = lambda payload, timeout_sec=0.8, **_kw: (  # type: ignore[method-assign]
+                {"ok": True, "reply": True, "audio_status": dict(cur_st)}
+                if payload.get("cmd") == "audio_status"
+                else {"ok": True}
+            )
+            try:
+                # 3a) Live query returns list_complete=False -> recording starts, active_name_unique=False
+                plat2.start_recording(rt)
+                self.assertEqual(len(spawns), 1)
+                self.assertIsNotNone(plat2._cur_session)
+                assert plat2._cur_session is not None
+                self.assertFalse(plat2._cur_session.active_name_unique)
+                plat2.cancel_recording()
+
+                # 3b) Cached fallback with list_complete=False still allows start_recording()
+                plat2._shim_rpc = lambda payload, timeout_sec=0.8, **_kw: None  # type: ignore[method-assign]
+                plat2.start_recording(rt)
+                self.assertEqual(len(spawns), 2)
+                self.assertIsNotNone(plat2._cur_session)
+                assert plat2._cur_session is not None
+                self.assertFalse(plat2._cur_session.active_name_unique)
+                plat2.cancel_recording()
+
+                # 3c) Session started under complete list (active_name_unique=True), then FFmpeg exits
+                #     unexpectedly while live query returns list_complete=False with a single "USB Mic"
+                #     entry -> MUST refuse :USB Mic respawn and notify recorder lost.
+                cur_st["list_complete"] = True
+                cur_st["default_name_unique"] = True
+                plat2._shim_rpc = lambda payload, timeout_sec=0.8, **_kw: (  # type: ignore[method-assign]
+                    {"ok": True, "reply": True, "audio_status": dict(cur_st)}
+                    if payload.get("cmd") == "audio_status"
+                    else {"ok": True}
+                )
+                plat2.start_recording(rt)
+                self.assertEqual(len(spawns), 3)
+                assert plat2._cur_session is not None
+                self.assertTrue(plat2._cur_session.active_name_unique)
+                active_sess = plat2._cur_session
+                # Simulate incomplete enumeration when FFmpeg exits unexpectedly
+                cur_st["list_complete"] = False
+                cur_st["default_name_unique"] = True  # even if spoofed True, Python must reject
+                lost_events: list[int | None] = []
+                plat2.set_recorder_lost_callback(lambda *, seq_id=None: lost_events.append(seq_id))
+                plat2._on_ffmpeg_unexpected_exit(active_sess)
+                self.assertEqual(len(spawns), 3, "Incomplete snapshot must block unsafe :name FFmpeg respawn")
+                self.assertFalse(active_sess.active)
+                self.assertEqual(len(lost_events), 1)
+            finally:
+                plat2.close()
+
+    def test_committed_delivery_reuses_live_shim_after_begin_shutdown_and_blocks_respawn(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.platform_common import ForegroundWindow
+        from agent_voice_input.platform_macos import MacOSPlatform
+
+        class _LiveFakeProc:
+            def __init__(self) -> None:
+                self.alive = True
+                self.terminated = False
+                self.stdin = io.StringIO()
+                self.stdout = None
+                self.stderr = None
+                self._shim_instance_id = 7
+
+            def poll(self) -> int | None:
+                return None if self.alive else 1
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.alive = False
+
+            def wait(self, timeout: float | None = None) -> int:
+                _ = timeout
+                self.alive = False
+                return 0
+
+            def kill(self) -> None:
+                self.alive = False
+
+        class _InlineReplyWriter:
+            def __init__(self, proc: _LiveFakeProc, plat: MacOSPlatform) -> None:
+                self.proc = proc
+                self._plat = plat
+                self.is_open = True
+                self.rpc_cmds: list[str] = []
+
+            def write_sync(
+                self,
+                line: str,
+                deadline: float,
+                *,
+                cancel_token: CancelToken | None = None,
+            ) -> tuple[str, str]:
+                _ = (deadline, cancel_token)
+                req = json.loads(line)
+                self.rpc_cmds.append(str(req.get("cmd") or ""))
+                sid = int(req.get("seq_id") or 0)
+                with self._plat._shim_lock:
+                    entry = self._plat._pending.get(sid)
+                if entry is not None:
+                    entry[1].put(
+                        {
+                            "seq_id": sid,
+                            "ok": True,
+                            "clipboard": True,
+                            "reason": "clipboard_only",
+                            "clipboard_seq": 42,
+                        }
+                    )
+                return "sent", ""
+
+            def close_nonblocking(self) -> None:
+                self.is_open = False
+
+            def close(self, *, send_quit: bool = False, timeout_sec: float = 0.0) -> bool:
+                _ = (send_quit, timeout_sec)
+                self.is_open = False
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "c")
+            try:
+                stop_evt = threading.Event()
+                proc = _LiveFakeProc()
+                writer = _InlineReplyWriter(proc, plat)
+                plat._listener_stop_evt = stop_evt
+                plat._on_event = lambda _m: None
+                with plat._shim_lock:
+                    plat._shim = proc  # type: ignore[assignment]
+                    plat._shim_writer = writer  # type: ignore[assignment]
+                    plat._spawned_shim = proc  # type: ignore[assignment]
+                    plat._spawned_ready = True
+                    plat._shim_instance_id = 7
+                    plat._shim_caps = frozenset({"paste_clip"})
+                    plat._ready.set()
+
+                spawn_calls = 0
+
+                def _fail_if_spawned(*_a: object, **_kw: object) -> list[str]:
+                    nonlocal spawn_calls
+                    spawn_calls += 1
+                    raise AssertionError("must not spawn new shim after begin_shutdown()")
+
+                tok = CancelToken()
+
+                def _before_commit() -> bool:
+                    return tok.is_committed() or ((not stop_evt.is_set()) and tok.try_commit())
+
+                def _fake_osascript(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+                    # Shutdown begins mid-JXA AFTER commit; JXA then returns focus_changed -> clipboard fallback.
+                    stop_evt.set()
+                    plat.begin_shutdown()
+                    return subprocess.CompletedProcess(args=["osascript"], returncode=0, stdout="focus_changed\n", stderr="")
+
+                ghostty_win = ForegroundWindow(
+                    hwnd=101,
+                    title="ghostty",
+                    process="Ghostty",
+                    bundle_id="com.mitchellh.ghostty",
+                    surface_id="surf-1",
+                )
+                with (
+                    mock.patch.object(plat, "_build_shim_cmd", side_effect=_fail_if_spawned),
+                    mock.patch.object(plat, "_run_osascript", side_effect=_fake_osascript),
+                ):
+                    out = plat.deliver_text(
+                        "committed dictation text",
+                        seq_id=1,
+                        target_hwnd=101,
+                        origin_window=ghostty_win,
+                        suppress_beep=True,
+                        is_cancelled=lambda: (not tok.is_committed() and stop_evt.is_set()) or tok.is_cancelled(),
+                        before_commit=_before_commit,
+                    )
+
+                self.assertTrue(tok.is_committed())
+                self.assertFalse(out.pasted)
+                self.assertTrue(out.clipboard)
+                self.assertEqual(out.reason, "focus_changed")
+                self.assertEqual(out.clipboard_seq, 42)
+                self.assertEqual(writer.rpc_cmds, ["paste_cmd_v"])
+                self.assertEqual(spawn_calls, 0)
+
+                # Once the live shim exits during shutdown, neither deadline nor sync _ensure_shim
+                # nor clipboard RPC may respawn a new bridge subprocess.
+                proc.alive = False
+                writer.is_open = False
+                with mock.patch.object(plat, "_build_shim_cmd", side_effect=_fail_if_spawned):
+                    self.assertFalse(plat._ensure_shim(deadline=time.monotonic() + 0.3))
+                    self.assertFalse(plat._ensure_shim())
+                    clip_ok, clip_reason, *_rest = plat._copy_via_shim_clip("after shim exit")
+                    self.assertFalse(clip_ok)
+                    self.assertEqual(clip_reason, "paste_not_sent")
+                self.assertEqual(spawn_calls, 0)
+            finally:
+                plat.close()
+
+    def test_codex_cli_dns_transient_tokens_and_precedence(self) -> None:
+        from agent_voice_input.refiner_codex_cli import (
+            _codex_error_from_rpc_error,
+            _codex_error_from_turn_failed,
+        )
+
+        # Wake-time DNS / unreachable messages paired with generic auth wording stay transient (not auth_error)
+        for msg in (
+            "authentication failed: dns lookup failed for chatgpt.com",
+            "token refresh failed: temporary failure in name resolution",
+            "authentication failed: network is unreachable",
+            "auth request failed: host unreachable",
+            "invalid token check failed: dial tcp: no such host",
+            "authentication failed: broken pipe",
+        ):
+            turn_err = _codex_error_from_turn_failed({"error": {"message": msg}})
+            self.assertEqual(turn_err.source, "status", f"turn_failed {msg!r}")
+            self.assertFalse(turn_err.persistent, f"turn_failed {msg!r}")
+            rpc_err = _codex_error_from_rpc_error("turn/start", {"code": -32000, "message": msg})
+            self.assertEqual(rpc_err.source, "status", f"rpc_error {msg!r}")
+            self.assertFalse(rpc_err.persistent, f"rpc_error {msg!r}")
+
+        # P2-2: Plain-text (unstructured) permanent errors mixed with "dns" MUST NOT be preempted
+        for msg, exp_source, exp_persistent, exp_substr in (
+            ("dns context: quota exceeded", "usage_limit", True, ""),
+            ("dns gateway 401 unauthorized", "auth", True, ""),
+            ("dns proxy: request entity too large", "config", False, "oversized"),
+            ("dns proxy: audio payload too large", "config", False, "oversized"),
+            ("dns proxy: HTTP 413", "config", False, "oversized"),
+            ("dns node: model does not support audio input", "no_audio_model", True, ""),
+        ):
+            t_err = _codex_error_from_turn_failed({"error": {"message": msg}}, require_audio=True)
+            self.assertEqual(t_err.source, exp_source, f"plain turn_failed {msg!r}")
+            self.assertEqual(t_err.persistent, exp_persistent, f"plain turn_failed {msg!r}")
+            if exp_substr:
+                self.assertIn(exp_substr, str(t_err).lower(), f"plain turn_failed {msg!r}")
+
+            r_err = _codex_error_from_rpc_error("turn/start", {"code": -32000, "message": msg})
+            self.assertEqual(r_err.source, exp_source, f"plain rpc_error {msg!r}")
+            self.assertEqual(r_err.persistent, exp_persistent, f"plain rpc_error {msg!r}")
+            if exp_substr:
+                self.assertIn(exp_substr, str(r_err).lower(), f"plain rpc_error {msg!r}")
+
+        # Structured usage_limit / 401 / 413 / no_audio_model precedence MUST NOT be broken by DNS tokens
+        ul_err = _codex_error_from_turn_failed(
+            {"error": {"codexErrorInfo": "usageLimitExceeded", "message": "dns context: quota exceeded"}}
+        )
+        self.assertEqual(ul_err.source, "usage_limit")
+        self.assertTrue(ul_err.persistent)
+
+        auth_401 = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 401}},
+                    "message": "dns gateway 401 unauthorized",
+                }
+            }
+        )
+        self.assertEqual(auth_401.source, "auth")
+        self.assertTrue(auth_401.persistent)
+
+        ov_413 = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 413}},
+                    "message": "dns proxy: request entity too large",
+                }
+            },
+            require_audio=True,
+        )
+        self.assertEqual(ov_413.source, "config")
+        self.assertIn("oversized", str(ov_413).lower())
+
+        no_aud_400 = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}},
+                    "message": "dns node: model does not support audio input",
+                }
+            },
+            require_audio=True,
+        )
+        self.assertEqual(no_aud_400.source, "no_audio_model")
+
+        rpc_ul = _codex_error_from_rpc_error(
+            "turn/start", {"code": -32000, "message": "ChatGPT usage limit reached (dns hint)"}
+        )
+        self.assertEqual(rpc_ul.source, "usage_limit")
+
+        # P2-2: account/read MUST prioritize HTTP 401 and structured auth errors over transient tokens.
+        acct_401 = _codex_error_from_rpc_error(
+            "account/read", {"code": -32000, "message": "dns gateway 401 unauthorized"}
+        )
+        self.assertEqual(acct_401.source, "auth")
+        self.assertTrue(acct_401.persistent)
+
+        acct_struct_auth = _codex_error_from_rpc_error(
+            "account/read",
+            {"code": -32000, "message": "dns lookup failed", "data": {"codexErrorInfo": "unauthorized"}},
+        )
+        self.assertEqual(acct_struct_auth.source, "auth")
+        self.assertTrue(acct_struct_auth.persistent)
+
+        acct_generic_dns = _codex_error_from_rpc_error(
+            "account/read",
+            {"code": -32000, "message": "authentication failed: dns lookup failed"},
+        )
+        self.assertEqual(acct_generic_dns.source, "status")
+        self.assertFalse(acct_generic_dns.persistent)
+
+        # P2-2: Transient upstream 503 mentioning "quota" (e.g. quota service timeout) MUST stay transient.
+        for quota_503_msg in (
+            "HTTP 503 Service Unavailable: quota service timeout",
+            "quota service temporarily unavailable",
+        ):
+            t_503 = _codex_error_from_turn_failed({"error": {"message": quota_503_msg}})
+            self.assertEqual(t_503.source, "status", f"turn_failed {quota_503_msg!r}")
+            self.assertFalse(t_503.persistent, f"turn_failed {quota_503_msg!r}")
+            r_503 = _codex_error_from_rpc_error("turn/start", {"code": -32000, "message": quota_503_msg})
+            self.assertEqual(r_503.source, "status", f"rpc_error {quota_503_msg!r}")
+            self.assertFalse(r_503.persistent, f"rpc_error {quota_503_msg!r}")
+
+        # Structured 429 with non-exhaustion quota service wording stays transient; explicit exhaustion stays usage_limit.
+        t_429_busy = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}},
+                    "message": "quota service busy, retry later",
+                }
+            }
+        )
+        self.assertEqual(t_429_busy.source, "status")
+        self.assertFalse(t_429_busy.persistent)
+        r_429_ex = _codex_error_from_rpc_error(
+            "turn/start",
+            {
+                "code": 429,
+                "message": "insufficient_quota for this account",
+            },
+        )
+        self.assertEqual(r_429_ex.source, "usage_limit")
+        self.assertTrue(r_429_ex.persistent)
+
+        # Reverse-word-order exhaustion phrases ("You exceeded your current quota") MUST classify as usage_limit
+        # across plain-text, mixed DNS/connection, and structured HTTP 429 in both RPC and turn_failed paths.
+        quota_exhausted_msgs = (
+            "HTTP 429 Too Many Requests: You exceeded your current quota, please check your plan and billing details.",
+            "dns connection error: HTTP 429 Too Many Requests: You exceeded your current quota",
+            "account exceeded its current quota; billing required",
+            "exceeded current quota on organization",
+        )
+        for qmsg in quota_exhausted_msgs:
+            t_q = _codex_error_from_turn_failed({"error": {"message": qmsg}})
+            self.assertEqual(t_q.source, "usage_limit", f"plain turn_failed {qmsg!r}")
+            self.assertTrue(t_q.persistent, f"plain turn_failed {qmsg!r}")
+            r_q = _codex_error_from_rpc_error("turn/start", {"code": -32000, "message": qmsg})
+            self.assertEqual(r_q.source, "usage_limit", f"plain rpc_error {qmsg!r}")
+            self.assertTrue(r_q.persistent, f"plain rpc_error {qmsg!r}")
+
+        t_429_rev = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}},
+                    "message": "You exceeded your current quota, please check your plan and billing details.",
+                }
+            }
+        )
+        self.assertEqual(t_429_rev.source, "usage_limit")
+        self.assertTrue(t_429_rev.persistent)
+        r_429_rev = _codex_error_from_rpc_error(
+            "turn/start",
+            {
+                "code": -32000,
+                "message": "You exceeded your current quota, please check your plan and billing details.",
+                "data": {"httpStatusCode": 429},
+            },
+        )
+        self.assertEqual(r_429_rev.source, "usage_limit")
+        self.assertTrue(r_429_rev.persistent)
 
 
 if __name__ == "__main__":

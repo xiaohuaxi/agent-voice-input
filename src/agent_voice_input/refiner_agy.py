@@ -768,6 +768,7 @@ def _agy_close_pipes(proc: subprocess.Popen[str]) -> None:
 
 
 _agy_acquire_lock_until = acquire_lock_until
+_WORKER_SLEEP_WALL_DRIFT_SEC: float = 15.0
 
 
 class _AgyWorker:
@@ -781,6 +782,8 @@ class _AgyWorker:
         tree: _os_compat.ChildProcessTree | None = None,
         proc: subprocess.Popen[str] | None = None,
         on_stopped: Callable[[Any], None],
+        last_active_mono: float | None = None,
+        last_active_wall: float | None = None,
     ) -> None:
         if tree is None:
             assert proc is not None
@@ -797,6 +800,12 @@ class _AgyWorker:
         self.next_req_id = 1
         self.loaded_sessions: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
         self.supports_system_prompt_append: bool = False
+        self.last_active_mono: float = (
+            time.monotonic() if last_active_mono is None else float(last_active_mono)
+        )
+        self.last_active_wall: float = (
+            time.time() if last_active_wall is None else float(last_active_wall)
+        )
         self.closed = False
         self._stopped = False
         self._stop_lock = threading.Lock()
@@ -938,6 +947,7 @@ class AgyRefiner(BaseRefiner):
         env: Mapping[str, str] | None = None,
         runtime_dir: Path | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
+        wall_clock_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
         rand_fn: Callable[[], float] = random.random,
         idle_ttl_sec: float = _AGY_IDLE_TTL_SEC,
@@ -947,6 +957,7 @@ class AgyRefiner(BaseRefiner):
         self.creds = creds or resolve_credentials(cfg, self.env)
         self._runtime_dir = runtime_dir
         self.clock_fn, self.sleep_fn, self.rand_fn = clock_fn, sleep_fn, rand_fn
+        self.wall_clock_fn = wall_clock_fn
         self._idle_ttl_sec = max(0.0, float(idle_ttl_sec))
         self._closed = False
         self._threads_lock = threading.Lock()
@@ -963,6 +974,7 @@ class AgyRefiner(BaseRefiner):
         self._idle_gen = 0
         self._prewarm_active = 0
         self._prewarm_threads: set[threading.Thread] = set()
+        self._bg_stop_threads: set[threading.Thread] = set()
 
     def _ensure_agent_workdir(self) -> Path:
         with self._workdir_lock:
@@ -1056,7 +1068,14 @@ class AgyRefiner(BaseRefiner):
                 self._active_procs.discard(t)
 
         try:
-            return _AgyWorker(agy_bin=agy_bin, workdir=workdir, tree=tree, on_stopped=_on_stopped)
+            return _AgyWorker(
+                agy_bin=agy_bin,
+                workdir=workdir,
+                tree=tree,
+                on_stopped=_on_stopped,
+                last_active_mono=float(self.clock_fn()),
+                last_active_wall=float(self.wall_clock_fn()),
+            )
         except BaseException:
             try:
                 _agy_stop_process_group(tree, fast=True)
@@ -1097,6 +1116,20 @@ class AgyRefiner(BaseRefiner):
             self._worker = None
             self._idle_timer = None
         worker.stop(fast=False)
+
+    def _is_worker_stale(self, worker: _AgyWorker) -> bool:
+        """Detect sleep/hibernate wall-clock drift or TTL expiry on an idle worker."""
+        now_mono = float(self.clock_fn())
+        now_wall = float(self.wall_clock_fn())
+        mono_age = now_mono - worker.last_active_mono
+        wall_age = now_wall - worker.last_active_wall
+        if mono_age < 0.0:
+            return True
+        if self._idle_ttl_sec > 0.0 and (
+            mono_age >= self._idle_ttl_sec or wall_age >= self._idle_ttl_sec
+        ):
+            return True
+        return abs(wall_age - mono_age) >= _WORKER_SLEEP_WALL_DRIFT_SEC
 
     def _discard_worker(self, target: _AgyWorker | None = None, *, fast: bool = True) -> None:
         with self._state_lock:
@@ -1405,6 +1438,7 @@ class AgyRefiner(BaseRefiner):
                     cand is not None
                     and cand.agy_bin == agy_bin
                     and cand.workdir == workdir
+                    and not self._is_worker_stale(cand)
                     and cand.drain_idle_events()
                 ):
                     worker = cand
@@ -1698,6 +1732,9 @@ class AgyRefiner(BaseRefiner):
                     worker.stop(fast=(not turn_ok) or emergency_kill or _is_aborted())
                 elif not turn_ok or emergency_kill or _is_aborted():
                     self._discard_worker(worker, fast=True)
+                else:
+                    worker.last_active_mono = float(self.clock_fn())
+                    worker.last_active_wall = float(self.wall_clock_fn())
 
     def prepare_session(self, session_key: str = "") -> None:
         """Asynchronously prewarm ``agy acp`` worker + read-only backend boot (``initialize`` + ``session/list``)."""
@@ -1708,7 +1745,11 @@ class AgyRefiner(BaseRefiner):
                 self._closed
                 or self._prewarm_active > 0
                 or self._worker_busy
-                or (self._worker is not None and self._worker.is_alive())
+                or (
+                    self._worker is not None
+                    and self._worker.is_alive()
+                    and not self._is_worker_stale(self._worker)
+                )
             ):
                 return
             self._prewarm_active += 1
@@ -1742,7 +1783,11 @@ class AgyRefiner(BaseRefiner):
                 if (
                     self._closed
                     or self._idle_ttl_sec <= 0
-                    or (self._worker is not None and self._worker.is_alive())
+                    or (
+                    self._worker is not None
+                    and self._worker.is_alive()
+                    and not self._is_worker_stale(self._worker)
+                )
                 ):
                     return
                 self._cancel_idle_timer_locked()
@@ -2429,7 +2474,8 @@ class AgyRefiner(BaseRefiner):
                     thread_state.lock.release()
 
     def evict_connections(self) -> int:
-        """Stop any idle (or background prewarming) reusable ``agy acp`` worker (e.g. on ``power_resume``)."""
+        """Detach any idle (or background prewarming) reusable ``agy acp`` worker and reap asynchronously."""
+        reap_inline: tuple[_AgyWorker, bool] | None = None
         with self._state_lock:
             self._cancel_idle_timer_locked()
             if self._worker is None or (self._worker_busy and not self._worker_is_prewarm):
@@ -2437,11 +2483,34 @@ class AgyRefiner(BaseRefiner):
             worker = self._worker
             self._worker = None
             was_prewarm = self._worker_is_prewarm
-        if was_prewarm:
-            worker.abort()
-            worker.stop(fast=True)
-        else:
-            worker.stop(fast=False)
+            if self._closed:
+                reap_inline = (worker, was_prewarm)
+            else:
+                def _reap(w: _AgyWorker = worker, do_abort: bool = was_prewarm) -> None:
+                    try:
+                        if do_abort:
+                            w.abort()
+                        w.stop(fast=True)
+                    except Exception:
+                        pass
+                    finally:
+                        with self._state_lock:
+                            self._bg_stop_threads.discard(threading.current_thread())
+
+                th = threading.Thread(target=_reap, name="avi-agy-evict", daemon=True)
+                try:
+                    th.start()
+                    self._bg_stop_threads.add(th)
+                except Exception:
+                    reap_inline = (worker, was_prewarm)
+        if reap_inline is not None:
+            w_in, do_abort_in = reap_inline
+            try:
+                if do_abort_in:
+                    w_in.abort()
+                w_in.stop(fast=True)
+            except Exception:
+                pass
         return 1
 
     def close(self) -> None:
@@ -2451,6 +2520,7 @@ class AgyRefiner(BaseRefiner):
             worker = self._worker
             self._worker = None
             prewarm_threads = list(self._prewarm_threads)
+            bg_stop_threads = list(self._bg_stop_threads)
         if worker is not None:
             worker.abort()
             worker.stop(fast=True)
@@ -2463,3 +2533,6 @@ class AgyRefiner(BaseRefiner):
         for th in prewarm_threads:
             if th is not cur and th.is_alive():
                 th.join(timeout=1.0)
+        for th in bg_stop_threads:
+            if th is not cur and th.is_alive():
+                th.join(timeout=2.0)

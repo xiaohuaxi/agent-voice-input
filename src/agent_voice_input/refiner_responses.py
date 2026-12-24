@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from .cancel import CancelToken, OperationCancelled
+from .cancel import CancelToken, OperationCancelled, sleep_cooperative
 from .config import (
     Config,
     ConfigError,
@@ -35,6 +35,7 @@ from .config import (
 from .http_retry import (
     classify_http_error_category,
     classify_http_failure,
+    compute_retry_delay,
     format_http_error_summary,
     make_rate_pacer_key,
 )
@@ -1427,42 +1428,82 @@ class OpenAIResponsesRefiner(BaseRefiner):
                     )
             self._prewarm_lock.release()
 
-        rem_auth = logical_deadline - self.clock_fn()
-        if rem_auth <= 0.02:
-            return _fallback_result(
-                clean_draft, self.provider_name, model, t0, self.clock_fn, "asr_draft",
-                f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
-                context_chars=ctx_chars, context_chunks=ctx_chunks,
-            )
-        auth_wall_dl = (time.monotonic() + rem_auth) if self.clock_fn is time.monotonic else None
-
+        # Pre-send OAuth refresh retries are budgeted separately (max 2) from inference
+        # retries so post-wake DNS recovery does not starve inference; both are summed
+        # into RefinerResult.retries for accurate latency diagnostics.
+        max_auth_retries = min(2, max(0, int(self.cfg.refiner.max_retries)))
+        auth_retries_used = 0
         try:
-            auth_box = [
-                self._resolve_endpoint_and_auth(
-                    force_refresh=False,
-                    pinned_profile=pinned_profile or None,
-                    expected_account_sub=expected_account_sub or None,
-                    is_cancelled=eff_cancelled,
-                    cancel_token=cancel_token,
-                    timeout_sec=rem_auth,
-                    deadline=auth_wall_dl,
-                )
-            ]
-            self._sync_auth_identity(auth_box[0])
+            while True:
+                rem_auth = logical_deadline - self.clock_fn()
+                if rem_auth <= 0.02:
+                    return _fallback_result(
+                        clean_draft, self.provider_name, model, t0, self.clock_fn, "asr_draft",
+                        f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
+                        retries=auth_retries_used,
+                        context_chars=ctx_chars, context_chunks=ctx_chunks,
+                    )
+                auth_wall_dl = (time.monotonic() + rem_auth) if self.clock_fn is time.monotonic else None
+                try:
+                    auth_box = [
+                        self._resolve_endpoint_and_auth(
+                            force_refresh=False,
+                            pinned_profile=pinned_profile or None,
+                            expected_account_sub=expected_account_sub or None,
+                            is_cancelled=eff_cancelled,
+                            cancel_token=cancel_token,
+                            timeout_sec=rem_auth,
+                            deadline=auth_wall_dl,
+                        )
+                    ]
+                    self._sync_auth_identity(auth_box[0])
+                    break
+                except OAuthTransientError as auth_exc:
+                    if eff_cancelled():
+                        return _fallback_result(
+                            clean_draft, self.provider_name, model, t0, self.clock_fn, _cancel_kind(),
+                            retries=auth_retries_used,
+                            context_chars=ctx_chars, context_chunks=ctx_chunks,
+                        )
+                    if not auth_exc.retryable_pre_send or auth_retries_used >= max_auth_retries:
+                        raise
+                    next_attempt = auth_retries_used + 1
+                    rem_wait = logical_deadline - self.clock_fn()
+                    delay = compute_retry_delay("transient", next_attempt, rand_fn=self.rand_fn)
+                    if rem_wait <= 0.05 or delay >= rem_wait - 0.02:
+                        raise
+                    sleep_cooperative(
+                        delay,
+                        sleep_fn=self.sleep_fn,
+                        is_cancelled=eff_cancelled,
+                        cancel_token=cancel_token,
+                    )
+                    if eff_cancelled():
+                        return _fallback_result(
+                            clean_draft, self.provider_name, model, t0, self.clock_fn, _cancel_kind(),
+                            retries=auth_retries_used,
+                            context_chars=ctx_chars, context_chunks=ctx_chunks,
+                        )
+                    if (logical_deadline - self.clock_fn()) <= 0.02:
+                        raise
+                    auth_retries_used = next_attempt
         except OAuthCancelledError:
             return _fallback_result(
                 clean_draft, self.provider_name, model, t0, self.clock_fn, _cancel_kind(),
+                retries=auth_retries_used,
                 context_chars=ctx_chars, context_chunks=ctx_chunks,
             )
         except Exception as exc:
             if eff_cancelled():
                 return _fallback_result(
                     clean_draft, self.provider_name, model, t0, self.clock_fn, _cancel_kind(),
+                    retries=auth_retries_used,
                     context_chars=ctx_chars, context_chunks=ctx_chunks,
                 )
             warn = redact_secrets(str(exc), self.env, cfg=self.cfg, extra_secrets=self._extra_redaction_secrets(None))
             return _fallback_result(
                 clean_draft, self.provider_name, model, t0, self.clock_fn, "asr_draft", warn,
+                retries=auth_retries_used,
                 context_chars=ctx_chars, context_chunks=ctx_chunks,
             )
 
@@ -1573,6 +1614,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             on_401_refresh=(_refresh_401 if auth_box[0].can_refresh_on_401 else None),
             context_chars=ctx_chars,
             context_chunks=ctx_chunks,
+            prior_retries=auth_retries_used,
             used_prior_session=turn.used_prior_session,
             cancel_token=cancel_token,
             has_vocabulary_hints=turn.has_vocabulary_hints,

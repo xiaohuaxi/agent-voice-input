@@ -866,6 +866,7 @@ def make_oauth_http_request_fn(
         OAuthTransientError,
         _HttpBodyTooLargeError,
         _MAX_HTTP_BODY_BYTES,
+        _is_retryable_pre_send_network_error,
     )
 
     eff_transport = transport if transport is not None else make_urllib_http_transport(env)
@@ -923,15 +924,20 @@ def make_oauth_http_request_fn(
                 "cancelled" in str(exc).lower()
             ):
                 raise OAuthCancelledError("OAuth operation cancelled.") from None
+            can_retry_pre_send = bool(
+                exc.pre_send and exc.retry_kind == "transient" and exc.status_code is None
+            )
             raise OAuthTransientError(
                 f"Network error contacting {host}: {exc}",
                 status_code=exc.status_code,
+                retryable_pre_send=can_retry_pre_send,
             ) from None
         except Exception as exc:
             if cancel_token is not None and cancel_token.is_cancelled():
                 raise OAuthCancelledError("OAuth operation cancelled.") from None
             raise OAuthTransientError(
-                f"Network error contacting {host}: {type(exc).__name__}"
+                f"Network error contacting {host}: {type(exc).__name__}",
+                retryable_pre_send=_is_retryable_pre_send_network_error(exc),
             ) from None
         if resp.status != 200 and cancel_token is not None and cancel_token.is_cancelled():
             raise OAuthCancelledError("OAuth operation cancelled.")
@@ -1006,9 +1012,11 @@ def _run_refiner_retry_loop(
     has_personal_history: bool = False,
     inline_hotwords_recent_utterances: Sequence[RecentUtterance] = (),
     inline_hotwords_recent_fn: Callable[[], Sequence[RecentUtterance]] | None = None,
+    prior_retries: int = 0,
 ) -> RefinerResult:
     deadline = t0 + tsec
     max_retries = max(0, int(cfg.refiner.max_retries))
+    base_retries = max(0, int(prior_retries))
     retries_used = 0
     refreshed_401 = False
     first_attempt = True
@@ -1027,7 +1035,7 @@ def _run_refiner_retry_loop(
             clock_fn,
             kind,
             warn,
-            retries=retries_used,
+            retries=base_retries + retries_used,
             init_ms=total_init_ms,
             context_chars=context_chars,
             context_chunks=context_chunks,
@@ -1191,7 +1199,7 @@ def _run_refiner_retry_loop(
                     provider_name,
                     _cur_model(),
                     _ms(t0, clock_fn),
-                    retries=retries_used,
+                    retries=base_retries + retries_used,
                     input_tokens=usage[0],
                     cached_input_tokens=usage[1],
                     output_tokens=usage[2],

@@ -1293,6 +1293,8 @@ class _MacRecSession:
 def _is_unique_audio_device_name(st: Mapping[str, Any], uid: str, name: str) -> bool:
     if not uid or not name or ":" in name:
         return False
+    if st.get("hal_ok") is False or st.get("list_complete") is False:
+        return False
     raw_uid_names = st.get("uid_names")
     if isinstance(raw_uid_names, Mapping):
         if str(raw_uid_names.get(uid) or "").strip() != name:
@@ -1354,6 +1356,7 @@ class MacOSPlatform(JsonlShimMixin):
         self._audio_event_ver: int = 0
         self._audio_status_known: bool = False
         self._hal_ok: bool = True
+        self._list_complete: bool = True
         self._has_audio_input: bool = True
         self._default_input_uid: str = ""
         self._default_input_name: str = ""
@@ -1497,6 +1500,13 @@ class MacOSPlatform(JsonlShimMixin):
             else set()
         )
         hal_ok = bool(st["hal_ok"]) if ("hal_ok" in st and st["hal_ok"] is not None) else True
+        list_complete = (
+            bool(st["list_complete"])
+            if ("list_complete" in st and st["list_complete"] is not None)
+            else True
+        )
+        if not hal_ok:
+            list_complete = False
         has_input = bool(st["has_input"]) if "has_input" in st else bool(alive_uids)
         default_uid = str(st.get("default_uid") or "").strip()
         default_name = str(st.get("default_name") or "").strip()
@@ -1508,6 +1518,9 @@ class MacOSPlatform(JsonlShimMixin):
         raw_remote = st.get("is_remote_session")
         is_remote = raw_remote if isinstance(raw_remote, bool) else None
         with self._audio_cache_lock:
+            if not hal_ok:
+                # Never overwrite a previously trusted cache with a HAL-error snapshot.
+                return has_input, default_uid, alive_uids
             if from_event:
                 self._audio_event_ver += 1
             elif expected_event_ver is not None and self._audio_event_ver != expected_event_ver:
@@ -1515,6 +1528,7 @@ class MacOSPlatform(JsonlShimMixin):
                 return has_input, default_uid, alive_uids
             self._audio_status_known = True
             self._hal_ok = hal_ok
+            self._list_complete = list_complete
             self._has_audio_input = has_input
             self._default_input_uid = default_uid
             self._default_input_name = default_name
@@ -1537,6 +1551,13 @@ class MacOSPlatform(JsonlShimMixin):
         )
         default_name = str(st.get("default_name") or "").strip()
         hal_ok = bool(st["hal_ok"]) if ("hal_ok" in st and st["hal_ok"] is not None) else True
+        list_complete = (
+            bool(st["list_complete"])
+            if ("list_complete" in st and st["list_complete"] is not None)
+            else True
+        )
+        if not hal_ok:
+            list_complete = False
         mic_auth = str(st.get("mic_auth") or "").strip().lower()
         raw_graphic = st.get("has_graphic_session")
         has_graphic = raw_graphic if isinstance(raw_graphic, bool) else None
@@ -1545,6 +1566,7 @@ class MacOSPlatform(JsonlShimMixin):
         return {
             **st,
             "hal_ok": hal_ok,
+            "list_complete": list_complete,
             "has_input": has_input,
             "default_uid": default_uid,
             "default_name": default_name,
@@ -1636,7 +1658,12 @@ class MacOSPlatform(JsonlShimMixin):
     def _on_shim_internal_event(self, msg: dict[str, Any]) -> None:
         if str(msg.get("event") or "") != "audio_devices_changed":
             return
+        if msg.get("hal_ok") is False:
+            # CoreAudio HAL enumeration temporarily failed (e.g. right after macOS wake);
+            # preserve the last trusted cache snapshot and never abort active recording.
+            return
         has_input, _default_uid, alive_uids = self._update_audio_status_cache(msg, from_event=True)
+        list_complete = msg.get("list_complete") is not False
         with self._audio_cache_lock:
             ev_ver = self._audio_event_ver
         notify_seq: int | None = None
@@ -1644,6 +1671,11 @@ class MacOSPlatform(JsonlShimMixin):
         with self._rec_cond:
             if ev_ver > self._rec_audio_event_ver:
                 self._rec_audio_event_ver = ev_ver
+            if not list_complete:
+                # Partial enumeration (e.g. ready.audio_status during bridge restart while one
+                # peripheral transiently failed): keep recording check & unique-name protection
+                # accurate in cache, but never treat an incomplete list as a device disconnect.
+                return
             session = self._cur_session
             if (
                 session is not None
@@ -2887,8 +2919,13 @@ class MacOSPlatform(JsonlShimMixin):
         """Inspect cached CoreAudio input state outside _rec_cond (never nest locks)."""
         with self._audio_cache_lock:
             cur_ver = self._audio_event_ver
-            if not (has_known_input or locked_uid) or not self._audio_status_known:
-                return False, True, cur_ver
+            if (
+                not (has_known_input or locked_uid)
+                or not self._audio_status_known
+                or not self._hal_ok
+                or not self._list_complete
+            ):
+                return False, (bool(self._has_audio_input) if self._audio_status_known else True), cur_ver
             if not self._has_audio_input:
                 return True, False, cur_ver
             if (
@@ -2968,14 +3005,16 @@ class MacOSPlatform(JsonlShimMixin):
                 with self._audio_cache_lock:
                     known = self._audio_status_known
                     hal_ok = self._hal_ok
+                    list_complete = self._list_complete
                     has_in = self._has_audio_input
                     def_uid = self._default_input_uid
                     def_name = self._default_input_name
-                    def_uniq = self._default_input_name_unique
+                    def_uniq = self._default_input_name_unique and hal_ok and list_complete
                     init_alive = set(self._alive_input_uids)
                     eff_st = (
                         {
                             "hal_ok": hal_ok,
+                            "list_complete": list_complete,
                             "has_input": has_in,
                             "mic_auth": self._mic_auth,
                             "has_graphic_session": self._has_graphic_session,
@@ -3523,6 +3562,7 @@ class MacOSPlatform(JsonlShimMixin):
             hw_gone = (
                 isinstance(post_st, Mapping)
                 and bool(post_st.get("hal_ok", True))
+                and bool(post_st.get("list_complete", True))
                 and not bool(post_st.get("has_input", True))
             )
             if not hw_gone and (perm_err := classify_macos_mic_permission(post_st, self.env)) is not None:
