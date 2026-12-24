@@ -107,15 +107,15 @@ jobs:
             docs_only="$all_docs"
           fi
 
-          # Note: GitHub's `macos-latest` currently maps to the scarce `macos-26-arm64`
-          # pool (frequently queueing 10-15m or timing out). Pin routine CI runs to
-          # `macos-15` (Apple Silicon ARM64) and run macOS `install.sh` native smoke
-          # sequentially inside the single `macos-15` test runner so concurrent macOS
-          # runner demand drops from 2 to 1; keep `macos-26` opt-in via workflow_dispatch.
+          # Note: Pin routine CI runs to the latest GA Apple Silicon ARM64 image
+          # `macos-26` (avoiding the floating `macos-latest` tag) and keep macOS
+          # `install.sh` native smoke sequential inside the single `macos-26` test
+          # runner so concurrent macOS runner demand stays at 1; keep standalone
+          # `macos-26` install-sh-native opt-in via workflow_dispatch.
           if [ "$docs_only" = "true" ]; then
             test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.12"}]}'
           else
-            test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-15","python-version":"3.12"}]}'
+            test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-26","python-version":"3.12"}]}'
           fi
 
           if [ "$REUSABLE_CALL" != "true" ] && [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INCLUDE_MACOS_26" = "true" ]; then
