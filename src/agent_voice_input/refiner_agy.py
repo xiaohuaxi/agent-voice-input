@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from . import _os_compat, __version__
+from . import _os_compat, __version__, local_cli
 from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io
 from ._remote_probe import (
     PRIOR_SESSION_PREFIX,
@@ -1019,7 +1019,7 @@ class AgyRefiner(BaseRefiner):
 
     def _spawn_worker(self, *, agy_bin: str, workdir: Path) -> _AgyWorker:
         try:
-            argv_prefix = _os_compat.resolve_local_cli_command(
+            argv_prefix = local_cli.resolve_local_cli_command(
                 agy_bin, env=self.env, allow_js_entry=True
             )
         except FileNotFoundError:

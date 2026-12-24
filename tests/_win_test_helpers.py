@@ -237,7 +237,7 @@ def write_fake_python_cli(
     ``directory / "node_modules" / "_avi_fake_cli" / f"{stem}.js"`` alongside ``pyvenv.cfg``
     and CPython's Windows venv redirector launcher (``venvlauncher.exe`` on 3.13+,
     ``Lib/venv/scripts/nt/python.exe`` on 3.10-3.12) copied as ``node.exe``. This passes
-    ``_os_compat.resolve_local_cli_command`` end-to-end without mocks, runs cleanly under
+    ``local_cli.resolve_local_cli_command`` end-to-end without mocks, runs cleanly under
     empty/hermetic ``PATH``, preserves ``os.getppid() == Popen.pid``, and forces UTF-8/LF stdio.
     """
     directory.mkdir(parents=True, exist_ok=True)

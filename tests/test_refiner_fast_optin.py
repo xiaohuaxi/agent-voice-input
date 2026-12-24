@@ -26,6 +26,7 @@ if str(SRC_DIR) not in sys.path:
 
 from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
+from agent_voice_input import local_cli  # noqa: E402
 from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input import cli_run as cli_run_mod
 from agent_voice_input.config import (
@@ -102,7 +103,7 @@ def _fake_codex_cli_env(
 
     On POSIX, emits an executable shebang script directly.
     On Windows, emits a real local ``codex.exe`` target so ``validate_local_cli_refiner_config`` and
-    real ``_os_compat.resolve_local_cli_command`` BatBadBut checks execute unmocked, then delegates
+    real ``local_cli.resolve_local_cli_command`` BatBadBut checks execute unmocked, then delegates
     only that verified stub's argv to ``[sys.executable, "-I", "-X", "utf8", fake_codex.py]``.
     """
     cfg_path = base_dir / "fake_codex_cfg.json"
@@ -205,7 +206,7 @@ sys.exit(2)
         bin_path = base_dir / "codex.exe"
         bin_path.write_bytes(b"MZ-fake-codex-stub")
         abs_bin = os.path.abspath(str(bin_path))
-        real_resolve = _os_compat.resolve_local_cli_command
+        real_resolve = local_cli.resolve_local_cli_command
 
         def _win_resolve_wrapper(target: str, *args, **kwargs) -> list[str]:
             argv = real_resolve(target, *args, **kwargs)
@@ -214,7 +215,7 @@ sys.exit(2)
             return argv
 
         env = _python_child_base_env(base_dir, {"CODEX_BIN": str(bin_path), **(extra_env or {})})
-        with mock.patch.object(_os_compat, "resolve_local_cli_command", side_effect=_win_resolve_wrapper):
+        with mock.patch.object(local_cli, "resolve_local_cli_command", side_effect=_win_resolve_wrapper):
             yield bin_path, cfg_path, log_path, env
     else:
         bin_path = base_dir / "fake-codex"

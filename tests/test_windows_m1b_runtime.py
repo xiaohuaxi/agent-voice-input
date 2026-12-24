@@ -43,6 +43,7 @@ from agent_voice_input import daemon  # noqa: E402
 from agent_voice_input import daemon_pipeline  # noqa: E402
 from agent_voice_input import hotwords  # noqa: E402
 from agent_voice_input import hotwords_edit  # noqa: E402
+from agent_voice_input import local_cli  # noqa: E402
 from agent_voice_input import platform_common  # noqa: E402
 from agent_voice_input import platform_win_shim  # noqa: E402
 from agent_voice_input import platform_windows  # noqa: E402
@@ -2887,7 +2888,7 @@ class TestWindowsM1HealthFixes(unittest.TestCase):
                 for label, bad_val, secret_needle in sensitive_cli_inputs:
                     # 3a. inspect_explicit_local_cli_bin + inspect_codex_bin / inspect_agy_bin
                     with self.subTest(stage="inspect_explicit", case=label):
-                        res_p, res_err = _os_compat.inspect_explicit_local_cli_bin(Path(bad_val), env=base_env)
+                        res_p, res_err = local_cli.inspect_explicit_local_cli_bin(Path(bad_val), env=base_env)
                         self.assertIsNone(res_p)
                         self.assertIsNotNone(res_err)
                         assert res_err is not None
@@ -3174,7 +3175,7 @@ class TestWindowsM1HealthFixes(unittest.TestCase):
                                 mock_run = stack.enter_context(
                                     mock.patch("subprocess.run", side_effect=AssertionError("must not run subprocess"))
                                 )
-                                resolved, err = _os_compat.inspect_explicit_local_cli_bin(
+                                resolved, err = local_cli.inspect_explicit_local_cli_bin(
                                     entry_path, env=case_env
                                 )
                                 self.assertIsNone(resolved)

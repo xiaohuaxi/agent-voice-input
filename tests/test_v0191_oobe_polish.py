@@ -1783,7 +1783,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                     mock.patch.dict(os.environ, env, clear=True),
                     mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
-                    mock.patch("agent_voice_input._os_compat._discover_windows_store_codex_candidates", return_value=[]),
+                    mock.patch("agent_voice_input.local_cli._discover_windows_store_codex_candidates", return_value=[]),
                     mock.patch.object(cli_common_mod, "_format_integrate_tip_lines", return_value=[]),
                     mock.patch("sys.stdout", out),
                 ):

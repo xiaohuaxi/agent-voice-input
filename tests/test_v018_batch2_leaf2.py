@@ -98,7 +98,7 @@ class TestM1InitEnvProtectionAndIgnoredFlags(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch(
-                    "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                    "agent_voice_input.local_cli._discover_windows_store_codex_candidates",
                     side_effect=AssertionError("offline init test must not touch Windows Store registry"),
                 ),
                 mock.patch("sys.stdout", out1),
@@ -118,7 +118,7 @@ class TestM1InitEnvProtectionAndIgnoredFlags(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch(
-                    "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                    "agent_voice_input.local_cli._discover_windows_store_codex_candidates",
                     side_effect=AssertionError("offline init test must not touch Windows Store registry"),
                 ),
                 mock.patch("sys.stdout", out_warn),
@@ -143,7 +143,7 @@ class TestM1InitEnvProtectionAndIgnoredFlags(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch(
-                    "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                    "agent_voice_input.local_cli._discover_windows_store_codex_candidates",
                     side_effect=AssertionError("offline init test must not touch Windows Store registry"),
                 ),
                 mock.patch("sys.stdout", out_force),

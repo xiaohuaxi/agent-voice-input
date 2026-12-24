@@ -23,7 +23,7 @@ import sys
 from typing import Any, Callable, Iterable, Mapping, Sequence
 import urllib.parse
 
-from . import _os_compat
+from . import _os_compat, local_cli
 from .config_toml import TomlParseError, _INT_RE, loads as _loads_toml
 
 
@@ -3469,7 +3469,7 @@ def _inspect_local_cli_bin(
     hermetic = is_hermetic_env(env)
     eff_home = _os_compat.resolve_isolated_home(src) if hermetic else src_home
     if raw_bin := (_os_compat.env_lookup_ci(src, env_var) or "").strip():
-        bin_path, tilde_err = _os_compat.expand_explicit_local_cli_path(
+        bin_path, tilde_err = local_cli.expand_explicit_local_cli_path(
             raw_bin,
             env=src,
             explicit=explicit,
@@ -3481,7 +3481,7 @@ def _inspect_local_cli_bin(
             return None, redact_secrets(tilde_err, src)
         if bin_path is None:
             return None, None
-        resolved, err = _os_compat.inspect_explicit_local_cli_bin(
+        resolved, err = local_cli.inspect_explicit_local_cli_bin(
             bin_path, env=src, which_fn=shutil.which
         )
         if resolved:
@@ -3493,7 +3493,7 @@ def _inspect_local_cli_bin(
     if hermetic_explicit_only and hermetic:
         return None, None
     raw_path = _os_compat.env_lookup_ci(src, "PATH")
-    found_in_path, first_broken_err = _os_compat.inspect_local_cli_in_path(
+    found_in_path, first_broken_err = local_cli.inspect_local_cli_in_path(
         name, raw_path=raw_path, hermetic=hermetic, env=src, which_fn=shutil.which
     )
     if found_in_path:
@@ -3501,11 +3501,11 @@ def _inspect_local_cli_bin(
     if hermetic and not eff_home:
         return None, (redact_secrets(first_broken_err, src) if first_broken_err else None)
     home = Path(eff_home) if (hermetic and eff_home) else expand_user_path("~", env=src)
-    cands = _os_compat.local_cli_fallback_candidates(
+    cands = local_cli.local_cli_fallback_candidates(
         name, home=home, env=src, hermetic=hermetic
     )
     for p in cands:
-        resolved, err = _os_compat.inspect_local_cli_candidate(
+        resolved, err = local_cli.inspect_local_cli_candidate(
             p, env=src, which_fn=shutil.which
         )
         if resolved:

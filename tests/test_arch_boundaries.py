@@ -69,6 +69,7 @@ LAYER_1_MODULES: tuple[str, ...] = (
 _WIN_BRANCH_ALLOWLIST: frozenset[str] = frozenset(
     {
         "_os_compat.py",
+        "local_cli.py",
         "platform_windows.py",
         "control_ipc.py",
         "_entry.py",

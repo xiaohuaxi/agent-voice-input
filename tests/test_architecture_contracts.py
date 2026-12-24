@@ -680,6 +680,11 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "_os_compat.py (Layer 4) must have zero intra-package dependencies",
         )
         self.assertEqual(
+            edges["local_cli"],
+            {"_os_compat"},
+            "local_cli.py must depend solely on _os_compat.py",
+        )
+        self.assertEqual(
             edges["_shim_transport"],
             {"cancel"},
             "_shim_transport.py must depend solely on cancel.py",

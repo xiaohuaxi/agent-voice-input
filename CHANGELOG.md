@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Extracted local CLI discovery, Windows npm `cmd-shim` unpacking, and Microsoft Store Codex detection into `local_cli.py` (`_os_compat.py`, `local_cli.py`, `config.py`, `refiner_agy.py`, `refiner_codex_cli.py`)**:
+  - Behavior-preserving structural refactor moving the 28 local CLI resolution, anti-BatBadBut npm `.cmd` shim unpacking, and read-only Store AppModel package discovery symbols out of Layer-4 `_os_compat.py` into dedicated `local_cli.py` (with zero re-export shims and a locked one-way DAG edge `local_cli -> _os_compat`), returning `_os_compat.py` to narrow OS primitives.
 - **32 kbps MP3 upload pre-compression for OpenRouter, DashScope, and official OpenAI STT (`asr_base.py`, `asr_providers.py`)**:
   - Lowered OpenRouter `/audio/transcriptions` MP3 upload bitrate from `64 kbps` to `32 kbps` (`STT_UPLOAD_MP3_BITRATE_KBPS = 32`, preserving `encode_wav_to_mp3_bytes` and `_prepare_single_hop_audio` `64 kbps` defaults) with zero new config options.
   - Added deadline- and cancel-bounded `32 kbps` MP3 pre-compression with silent WAV fallback for DashScope STT (`>= 96 KB` / `3s`, sending `data:audio/mpeg;base64,...` on both `compatible-mode` and native routes with `parameters.format = "mp3"` on native, reused across recitation rescues, keeping the `180s` chunk ceiling) and official OpenAI `/audio/transcriptions` endpoints (`>= 480 KB` / `15s`, `audio.mp3` + `audio/mpeg` across both `gpt-transcribe*` and Whisper paths; custom proxies, `openai-compatible`, `groq`, `siliconflow`, and DeepSeek remain unchanged on WAV).

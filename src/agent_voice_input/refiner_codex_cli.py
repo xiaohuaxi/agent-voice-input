@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from . import _os_compat, __version__
+from . import _os_compat, __version__, local_cli
 from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
 from .config import (
     Config,
@@ -572,7 +572,7 @@ def resolve_codex_cli_status(
         target_verified = True
 
     try:
-        argv_prefix = _os_compat.resolve_local_cli_command(
+        argv_prefix = local_cli.resolve_local_cli_command(
             eff_bin, env=eff_env, allow_js_entry=True
         )
     except FileNotFoundError:
@@ -2549,7 +2549,7 @@ class CodexCliRefiner(BaseRefiner):
         pruned_features = self._get_pruned_disabled_features(codex_bin)
         active_features = _CODEX_DISABLED_FEATURES_SET - pruned_features
         try:
-            argv_prefix = _os_compat.resolve_local_cli_command(
+            argv_prefix = local_cli.resolve_local_cli_command(
                 codex_bin, env=self.env, allow_js_entry=True
             )
         except FileNotFoundError:

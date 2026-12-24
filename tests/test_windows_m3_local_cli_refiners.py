@@ -26,6 +26,7 @@ if str(SRC_ROOT) not in sys.path:
 from agent_voice_input import _os_compat  # noqa: E402
 from agent_voice_input import config as config_mod  # noqa: E402
 from agent_voice_input import daemon as daemon_mod  # noqa: E402
+from agent_voice_input import local_cli  # noqa: E402
 from agent_voice_input import refiner_codex_cli  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     AsrConfig,
@@ -160,50 +161,50 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
             with mock.patch("agent_voice_input._os_compat.is_windows", return_value=True):
                 # 1. Native .exe / .com resolve directly without cmd.exe or node.exe
                 self.assertEqual(
-                    _os_compat.resolve_local_cli_command(str(native_exe), env=win_env),
+                    local_cli.resolve_local_cli_command(str(native_exe), env=win_env),
                     [os.path.abspath(str(native_exe))],
                 )
                 self.assertEqual(
-                    _os_compat.resolve_local_cli_command(str(native_com), env=win_env),
+                    local_cli.resolve_local_cli_command(str(native_com), env=win_env),
                     [os.path.abspath(str(native_com))],
                 )
 
                 # 2. PATH search prioritizes native .exe even when npm .cmd is earlier in PATH
-                found_in_path = _os_compat.find_local_cli_in_path(
+                found_in_path = local_cli.find_local_cli_in_path(
                     "codex", raw_path=win_env["Path"], hermetic=False, env=win_env
                 )
                 self.assertEqual(found_in_path, os.path.abspath(str(native_exe)))
 
                 # When only npm dir is in PATH, safe .cmd is discovered and unpacked to [node.exe, entry.js]
                 npm_only_env = {"Path": f"{npm_dir};{node_dir}", "UserProfile": str(root)}
-                found_npm = _os_compat.find_local_cli_in_path(
+                found_npm = local_cli.find_local_cli_in_path(
                     "codex", raw_path=npm_only_env["Path"], hermetic=False, env=npm_only_env
                 )
                 self.assertEqual(found_npm, os.path.abspath(str(modern_cmd)))
                 self.assertEqual(
-                    _os_compat.resolve_local_cli_command(str(modern_cmd), env=npm_only_env),
+                    local_cli.resolve_local_cli_command(str(modern_cmd), env=npm_only_env),
                     [os.path.abspath(str(node_exe)), os.path.abspath(str(codex_js))],
                 )
                 self.assertEqual(
-                    _os_compat.resolve_local_cli_command(str(legacy_cmd), env=npm_only_env),
+                    local_cli.resolve_local_cli_command(str(legacy_cmd), env=npm_only_env),
                     [os.path.abspath(str(node_exe)), os.path.abspath(str(codex_js))],
                 )
 
                 # 3. package.json fixed layout fallback prefers sibling <dp0>\node.exe over PATH
                 self.assertEqual(
-                    _os_compat.resolve_local_cli_command(str(pkg_cmd), env=npm_only_env),
+                    local_cli.resolve_local_cli_command(str(pkg_cmd), env=npm_only_env),
                     [os.path.abspath(str(sibling_node)), os.path.abspath(str(pkg_js))],
                 )
 
                 # 4. Explicit *_BIN allows direct .js/.cjs/.mjs; non-explicit rejects it
                 self.assertEqual(
-                    _os_compat.resolve_local_cli_command(
+                    local_cli.resolve_local_cli_command(
                         str(codex_js), env=npm_only_env, allow_js_entry=True
                     ),
                     [os.path.abspath(str(node_exe)), os.path.abspath(str(codex_js))],
                 )
                 with self.assertRaises(ValueError):
-                    _os_compat.resolve_local_cli_command(
+                    local_cli.resolve_local_cli_command(
                         str(codex_js), env=npm_only_env, allow_js_entry=False
                     )
 
@@ -327,13 +328,13 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
                 ):
                     with self.subTest(rejected=bad):
                         with self.assertRaises(ValueError):
-                            _os_compat.resolve_local_cli_command(
+                            local_cli.resolve_local_cli_command(
                                 bad, env=win_env, allow_js_entry=True
                             )
 
                 # Missing node.exe (even when node.cmd exists) fails closed
                 with self.assertRaises(ValueError):
-                    _os_compat.resolve_local_cli_command(str(good_cmd), env=no_node_env)
+                    local_cli.resolve_local_cli_command(str(good_cmd), env=no_node_env)
 
                 # Simulated reparse point on .cmd fails closed
                 real_lstat = os.lstat
@@ -350,9 +351,9 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
                         )
                     return st
 
-                with mock.patch("agent_voice_input._os_compat.os.lstat", side_effect=_fake_reparse_lstat):
+                with mock.patch("agent_voice_input.local_cli.os.lstat", side_effect=_fake_reparse_lstat):
                     with self.assertRaises(ValueError):
-                        _os_compat.resolve_local_cli_command(str(good_cmd), env=win_env)
+                        local_cli.resolve_local_cli_command(str(good_cmd), env=win_env)
 
     def test_windows_parent_dir_reparse_unc_and_extensionless_unc_rejected_before_fs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-m3-p13-") as td:
@@ -395,26 +396,26 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
             with mock.patch("agent_voice_input._os_compat.is_windows", return_value=True):
                 # 1. Parent dir reparse point pointing to UNC is rejected for both .cmd and explicit .js
                 with (
-                    mock.patch("agent_voice_input._os_compat.os.lstat", side_effect=_parent_junction_lstat),
-                    mock.patch("agent_voice_input._os_compat.os.path.realpath", side_effect=_parent_unc_realpath),
+                    mock.patch("agent_voice_input.local_cli.os.lstat", side_effect=_parent_junction_lstat),
+                    mock.patch("agent_voice_input.local_cli.os.path.realpath", side_effect=_parent_unc_realpath),
                 ):
                     with self.assertRaises(ValueError):
-                        _os_compat.resolve_local_cli_command(str(cmd_f), env=win_env)
+                        local_cli.resolve_local_cli_command(str(cmd_f), env=win_env)
                     with self.assertRaises(ValueError):
-                        _os_compat.resolve_local_cli_command(str(entry_js), env=win_env, allow_js_entry=True)
+                        local_cli.resolve_local_cli_command(str(entry_js), env=win_env, allow_js_entry=True)
 
                 # 2. Even if lstat passed, realpath resolving to UNC is rejected for .cmd and explicit .js
-                with mock.patch("agent_voice_input._os_compat.os.path.realpath", side_effect=_parent_unc_realpath):
+                with mock.patch("agent_voice_input.local_cli.os.path.realpath", side_effect=_parent_unc_realpath):
                     with self.assertRaises(ValueError):
-                        _os_compat.resolve_local_cli_command(str(cmd_f), env=win_env)
+                        local_cli.resolve_local_cli_command(str(cmd_f), env=win_env)
                     with self.assertRaises(ValueError):
-                        _os_compat.resolve_local_cli_command(str(entry_js), env=win_env, allow_js_entry=True)
+                        local_cli.resolve_local_cli_command(str(entry_js), env=win_env, allow_js_entry=True)
 
                 # 3. Extensionless UNC path MUST be rejected purely by string before exists()/lstat()
                 unc_noext = r"\\evil-server\share\codex"
                 with (
                     mock.patch(
-                        "agent_voice_input._os_compat.os.lstat",
+                        "agent_voice_input.local_cli.os.lstat",
                         side_effect=AssertionError("must never stat UNC path"),
                     ),
                     mock.patch(
@@ -422,14 +423,14 @@ class TestWindowsM3CliCommandResolution(unittest.TestCase):
                         side_effect=AssertionError("must never call exists() on UNC path"),
                     ),
                 ):
-                    resolved, err = _os_compat.inspect_explicit_local_cli_bin(Path(unc_noext), env=win_env)
+                    resolved, err = local_cli.inspect_explicit_local_cli_bin(Path(unc_noext), env=win_env)
                     self.assertIsNone(resolved)
                     self.assertIsNotNone(err)
                     assert err is not None
                     self.assertIn("unsafe Windows CLI path", err)
                     self.assertNotIn(unc_noext, err)
                     with self.assertRaises(ValueError) as cm_unc:
-                        _os_compat.resolve_local_cli_command(unc_noext, env=win_env, allow_js_entry=True)
+                        local_cli.resolve_local_cli_command(unc_noext, env=win_env, allow_js_entry=True)
                     self.assertNotIn(unc_noext, str(cm_unc.exception))
 
     def test_explicit_unsafe_cli_env_fails_closed_no_path_or_paid_api_fallback(self) -> None:
@@ -1800,7 +1801,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
             env = _python_child_base_env({"HOME": str(root), "USERPROFILE": str(root), "CODEX_BIN": stub_bin})
 
             with (
-                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                 mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(stub_bin, None)),
             ):
                 # 1. resolve_codex_cli_status probes cleanly via spawn_process_tree
@@ -1940,7 +1941,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
             env = _python_child_base_env({"HOME": str(root), "USERPROFILE": str(root), "AGY_BIN": stub_bin})
 
             with (
-                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                 mock.patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=(stub_bin, None)),
             ):
                 ref = AgyRefiner(
@@ -2086,7 +2087,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                 return res
 
             with (
-                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                 mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(stub_bin, None)),
                 mock.patch("agent_voice_input.refiner_codex_cli._codex_unwrap_rpc", side_effect=_spy_unwrap),
             ):
@@ -2210,7 +2211,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                 return orig_writer_cls(proc, **kw)
 
             with (
-                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                 mock.patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=(stub_bin, None)),
                 mock.patch("agent_voice_input.refiner_agy._os_compat.StdinPipeWriter", side_effect=_threaded_writer),
             ):
@@ -2347,10 +2348,10 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
             }
             with (
                 mock.patch("agent_voice_input._os_compat.is_windows", return_value=False),
-                mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_perm_denied),
+                mock.patch("agent_voice_input.local_cli.os.stat", side_effect=_stat_perm_denied),
                 mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn subprocess")),
             ):
-                res_p, res_err = _os_compat.inspect_explicit_local_cli_bin(blocked_codex, env=env)
+                res_p, res_err = local_cli.inspect_explicit_local_cli_bin(blocked_codex, env=env)
                 self.assertIsNone(res_p)
                 self.assertIsNotNone(res_err)
                 assert res_err is not None
@@ -2360,7 +2361,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
 
                 # Missing path still returns (None, None) on POSIX (preserving missing_cli contract)
                 self.assertEqual(
-                    _os_compat.inspect_explicit_local_cli_bin(root / "does_not_exist", env=env),
+                    local_cli.inspect_explicit_local_cli_bin(root / "does_not_exist", env=env),
                     (None, None),
                 )
 
@@ -2420,11 +2421,11 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
-                mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_denying_windowsapps),
+                mock.patch("agent_voice_input.local_cli.os.stat", side_effect=_stat_denying_windowsapps),
             ):
                 # 1. Inaccessible first PATH dir (e.g. WindowsApps) MUST NOT block valid later nodejs\node.exe
                 env_ok = {"PATH": f"{blocked_dir};{good_node_dir}"}
-                argv = _os_compat.resolve_local_cli_command(str(cmd_f), env=env_ok)
+                argv = local_cli.resolve_local_cli_command(str(cmd_f), env=env_ok)
                 self.assertEqual(
                     argv,
                     [os.path.abspath(str(good_node_dir / "node.exe")), os.path.abspath(str(entry_js))],
@@ -2433,7 +2434,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                 # 2. When NO valid node.exe exists and an entry hit PermissionError -> fail closed without path echo
                 env_fail = {"PATH": f"{blocked_dir};{empty_dir}"}
                 with self.assertRaises(ValueError) as cm:
-                    _os_compat.resolve_local_cli_command(str(cmd_f), env=env_fail)
+                    local_cli.resolve_local_cli_command(str(cmd_f), env=env_fail)
                 err = str(cm.exception)
                 self.assertIn("unable to verify Windows node.exe", err)
                 self.assertIn("Permission denied", err)
@@ -2443,12 +2444,12 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                 exe_f = npm_dir / "native.exe"
                 exe_f.write_bytes(b"MZ-exe")
                 with mock.patch(
-                    "agent_voice_input._os_compat.os.path.realpath",
+                    "agent_voice_input.local_cli.os.path.realpath",
                     side_effect=PermissionError(errno.EACCES, "Permission denied", str(exe_f)),
                 ):
                     for target, allow_js in ((str(exe_f), False), (str(cmd_f), False), (str(entry_js), True)):
                         with self.assertRaises(ValueError) as cm_rp:
-                            _os_compat.resolve_local_cli_command(target, env=env_ok, allow_js_entry=allow_js)
+                            local_cli.resolve_local_cli_command(target, env=env_ok, allow_js_entry=allow_js)
                         self.assertIn("Permission denied", str(cm_rp.exception))
                         self.assertNotIn(str(npm_dir), str(cm_rp.exception))
 
@@ -2478,14 +2479,14 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                 return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
 
             with mock.patch("agent_voice_input._os_compat.is_windows", return_value=True):
-                with mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_denying_exe):
+                with mock.patch("agent_voice_input.local_cli.os.stat", side_effect=_stat_denying_exe):
                     # Both resolve_local_cli_command and inspect_explicit_local_cli_bin fail closed immediately
                     with self.assertRaises(ValueError) as cm:
-                        _os_compat.resolve_local_cli_command(str(cli_dir / "codex"), env=win_env)
+                        local_cli.resolve_local_cli_command(str(cli_dir / "codex"), env=win_env)
                     self.assertIn("Permission denied", str(cm.exception))
                     self.assertNotIn(str(cli_dir), str(cm.exception))
 
-                    res_p, res_err = _os_compat.inspect_explicit_local_cli_bin(cli_dir / "codex", env=win_env)
+                    res_p, res_err = local_cli.inspect_explicit_local_cli_bin(cli_dir / "codex", env=win_env)
                     self.assertIsNone(res_p)
                     self.assertIsNotNone(res_err)
                     assert res_err is not None
@@ -2496,12 +2497,12 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                 # consistently resolve the safe .cmd shim
                 (cli_dir / "codex.exe").unlink()
                 (cli_dir / "codex.com").unlink()
-                argv = _os_compat.resolve_local_cli_command(str(cli_dir / "codex"), env=win_env)
+                argv = local_cli.resolve_local_cli_command(str(cli_dir / "codex"), env=win_env)
                 self.assertEqual(
                     argv,
                     [os.path.abspath(str(node_dir / "node.exe")), os.path.abspath(str(entry_js))],
                 )
-                res_p2, res_err2 = _os_compat.inspect_explicit_local_cli_bin(cli_dir / "codex", env=win_env)
+                res_p2, res_err2 = local_cli.inspect_explicit_local_cli_bin(cli_dir / "codex", env=win_env)
                 self.assertEqual(res_p2, os.path.abspath(str(cli_dir / "codex.cmd")))
                 self.assertIsNone(res_err2)
 
@@ -2544,7 +2545,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                     can_symlink = False
 
                 if can_symlink:
-                    argv_ok = _os_compat.resolve_local_cli_command(str(nodejs_link / "codex.cmd"), env=win_env)
+                    argv_ok = local_cli.resolve_local_cli_command(str(nodejs_link / "codex.cmd"), env=win_env)
                     self.assertEqual(
                         argv_ok,
                         [
@@ -2552,7 +2553,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                             os.path.abspath(str(nodejs_link / "node_modules" / "codex" / "bin" / "cli.js")),
                         ],
                     )
-                    argv_js = _os_compat.resolve_local_cli_command(
+                    argv_js = local_cli.resolve_local_cli_command(
                         str(nodejs_link / "node_modules" / "codex" / "bin" / "cli.js"),
                         env={"PATH": str(nodejs_link)},
                         allow_js_entry=True,
@@ -2566,7 +2567,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                     )
                     # Symlink escaping node_modules MUST still be rejected
                     with self.assertRaises(ValueError) as cm_esc:
-                        _os_compat.resolve_local_cli_command(str(nodejs_link / "evil.cmd"), env=win_env)
+                        local_cli.resolve_local_cli_command(str(nodejs_link / "evil.cmd"), env=win_env)
                     self.assertIn("escapes node_modules", str(cm_esc.exception))
 
                 # 2. Simulated NTFS junction metadata (runs on unprivileged Windows CI too)
@@ -2598,8 +2599,8 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                         )
                     return st
 
-                with mock.patch("agent_voice_input._os_compat.os.lstat", side_effect=_sim_junction_lstat):
-                    argv_sim = _os_compat.resolve_local_cli_command(str(sim_cmd), env=win_env)
+                with mock.patch("agent_voice_input.local_cli.os.lstat", side_effect=_sim_junction_lstat):
+                    argv_sim = local_cli.resolve_local_cli_command(str(sim_cmd), env=win_env)
                     self.assertEqual(
                         argv_sim,
                         [os.path.abspath(str(sim_dir / "node.exe")), os.path.abspath(str(sim_js))],
@@ -2611,9 +2612,9 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                             return r"\\evil-host\share\scoop\cli.js"
                         return real_rp(p)  # type: ignore[arg-type]
 
-                    with mock.patch("agent_voice_input._os_compat.os.path.realpath", side_effect=_unc_rp):
+                    with mock.patch("agent_voice_input.local_cli.os.path.realpath", side_effect=_unc_rp):
                         with self.assertRaises(ValueError):
-                            _os_compat.resolve_local_cli_command(str(sim_cmd), env=win_env)
+                            local_cli.resolve_local_cli_command(str(sim_cmd), env=win_env)
 
     def test_agy_send_rpc_fails_fast_when_stdin_writer_returns_false(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-m3c2-agy-stdin-false-") as td:
@@ -2627,7 +2628,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
             cfg = Config(refiner=RefinerConfig(provider="agy", timeout_sec=12.0, max_retries=0))
 
             with (
-                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                 mock.patch("agent_voice_input.refiner_agy.inspect_agy_bin", return_value=(stub_bin, None)),
                 mock.patch.object(_os_compat.StdinPipeWriter, "write", return_value=False),
             ):
@@ -2669,7 +2670,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
                 orig_stop(tree, **kwargs)
 
             with (
-                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                 mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(stub_bin, None)),
                 mock.patch("agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree", side_effect=_tracked_spawn),
                 mock.patch("agent_voice_input.refiner_codex_cli.stop_process_group", side_effect=_tracked_stop),
@@ -2734,11 +2735,11 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
             with (
                 mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
                 mock.patch(
-                    "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                    "agent_voice_input.local_cli._discover_windows_store_codex_candidates",
                     return_value=[],
                 ),
-                mock.patch("agent_voice_input._os_compat.os.stat", side_effect=_stat_denying_node),
-                mock.patch("agent_voice_input._os_compat.os.lstat", side_effect=_lstat_denying_winapps),
+                mock.patch("agent_voice_input.local_cli.os.stat", side_effect=_stat_denying_node),
+                mock.patch("agent_voice_input.local_cli.os.lstat", side_effect=_lstat_denying_winapps),
             ):
                 # 1. Broken PATH npm shims (missing node.exe, PermissionError on node.exe) & default %APPDATA%\npm
                 for label, path_val, exp_substr in (
@@ -2833,7 +2834,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
             # 1. Verified target failing at spawn_process_tree with FileNotFoundError -> state="error", no openai fallback
             with (
                 mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(str(fake_codex), None)),
-                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=[str(fake_codex)]),
+                mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=[str(fake_codex)]),
                 mock.patch(
                     "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
                     side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory", "/nonexistent/interp"),
@@ -2849,7 +2850,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
             with (
                 mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(str(fake_codex), None)),
                 mock.patch(
-                    "agent_voice_input._os_compat.resolve_local_cli_command",
+                    "agent_voice_input.local_cli.resolve_local_cli_command",
                     side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory", str(fake_codex)),
                 ),
             ):
@@ -2875,7 +2876,7 @@ class TestWindowsM3Cycle2Cleanup(unittest.TestCase):
             bad_path = f"/tmp/SecretNulTok991\x00codex"
             env = {"HOME": td, "PATH": "", "CODEX_BIN": bad_path}
             with mock.patch("agent_voice_input._os_compat.is_windows", return_value=False):
-                resolved, err = _os_compat.inspect_explicit_local_cli_bin(Path(bad_path), env=env)
+                resolved, err = local_cli.inspect_explicit_local_cli_bin(Path(bad_path), env=env)
                 self.assertIsNone(resolved)
                 self.assertIsNotNone(err)
                 assert err is not None
@@ -2953,7 +2954,7 @@ class TestWinTestHelpersLauncherContract(unittest.TestCase):
                     if val:
                         min_env[key] = val
 
-            argv = _os_compat.resolve_local_cli_command(str(cli_path), env=min_env)
+            argv = local_cli.resolve_local_cli_command(str(cli_path), env=min_env)
             proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.DEVNULL,
@@ -3109,7 +3110,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                 # 1. Exact candidate list excludes non-REG_SZ (98.0.0.0), UNC, relative, blank,
                 #    forged PublisherId/prefixes/segments and sorts numerically descending.
                 self.assertEqual(
-                    _os_compat._discover_windows_store_codex_candidates(host_env),
+                    local_cli._discover_windows_store_codex_candidates(host_env),
                     [exe_new, exe_old, exe_chat],
                 )
                 self.assertEqual(
@@ -3126,8 +3127,8 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                     with self.subTest(explicit_var=var_name), mock.patch.dict(os.environ, env_missing_exp, clear=True):
                         open_calls.clear()
                         self.assertEqual(config_mod.inspect_codex_bin(env_missing_exp), (None, None))
-                        self.assertEqual(_os_compat._discover_windows_store_codex_candidates(env_missing_exp), [])
-                        self.assertEqual(_os_compat._discover_windows_store_codex_candidates(), [])
+                        self.assertEqual(local_cli._discover_windows_store_codex_candidates(env_missing_exp), [])
+                        self.assertEqual(local_cli._discover_windows_store_codex_candidates(), [])
                         self.assertEqual(open_calls, [])
 
                 # Whitespace-only CODEX_BIN is treated as unset and still allows Store fallback.
@@ -3184,13 +3185,13 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
 
                 # 6. hermetic=True and non-codex CLI names strictly skip Store registry queries
                 open_calls.clear()
-                cands_herm = _os_compat.local_cli_fallback_candidates(
+                cands_herm = local_cli.local_cli_fallback_candidates(
                     "codex", home=user_home, env=host_env, hermetic=True
                 )
                 self.assertEqual(open_calls, [])
                 self.assertFalse(any("WindowsApps" in str(p) for p in cands_herm))
 
-                cands_agy = _os_compat.local_cli_fallback_candidates(
+                cands_agy = local_cli.local_cli_fallback_candidates(
                     "agy", home=user_home, env=host_env, hermetic=False
                 )
                 self.assertEqual(open_calls, [])
@@ -3202,16 +3203,16 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                 mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
                 mock.patch.dict(sys.modules, {"winreg": fake_err_reg}),
             ):
-                self.assertEqual(_os_compat._discover_windows_store_codex_candidates({}), [])
+                self.assertEqual(local_cli._discover_windows_store_codex_candidates({}), [])
 
             with (
                 mock.patch("agent_voice_input._os_compat.is_windows", return_value=True),
                 mock.patch.dict(sys.modules, {"winreg": None}),
             ):
-                self.assertEqual(_os_compat._discover_windows_store_codex_candidates({}), [])
+                self.assertEqual(local_cli._discover_windows_store_codex_candidates({}), [])
 
             with mock.patch("agent_voice_input._os_compat.is_windows", return_value=False):
-                self.assertEqual(_os_compat._discover_windows_store_codex_candidates({}), [])
+                self.assertEqual(local_cli._discover_windows_store_codex_candidates({}), [])
 
     def test_codex_cli_refiner_refreshes_store_path_once_on_silent_upgrade(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-store-refresh-") as td:
@@ -3256,7 +3257,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
             try:
                 with (
                     mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", side_effect=_inspect_seq),
-                    mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", side_effect=_resolve_fnf_old),
+                    mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", side_effect=_resolve_fnf_old),
                 ):
                     res = ref.refine("测试升级刷新", session_key="store-upgrade-1")
                 self.assertEqual(res.used_fallback, "")
@@ -3318,7 +3319,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                     mock.patch("agent_voice_input._os_compat.harden_private_acl"),
                     mock.patch.dict(sys.modules, {"winreg": fake_reg_upgrade}),
                     mock.patch.dict(os.environ, store_host_env, clear=True),
-                    mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", side_effect=_resolve_tagged),
+                    mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", side_effect=_resolve_tagged),
                     mock.patch(
                         "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
                         side_effect=_spawn_fail_first_then_real,
@@ -3352,7 +3353,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                 empty_dir = ref2._ensure_empty_workdir()
                 with (
                     mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(str(new_bin), None)) as m_insp,
-                    mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", side_effect=_resolve_record),
+                    mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", side_effect=_resolve_record),
                 ):
                     ref2._run_app_server_session(
                         codex_bin=str(old_bin),
@@ -3387,7 +3388,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                 with (
                     mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", side_effect=_inspect_both_vanish),
                     mock.patch(
-                        "agent_voice_input._os_compat.resolve_local_cli_command",
+                        "agent_voice_input.local_cli.resolve_local_cli_command",
                         side_effect=FileNotFoundError(errno.ENOENT, "vanished"),
                     ),
                 ):
@@ -3432,7 +3433,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                 with (
                     mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", return_value=(str(old_bin), None)) as m_exp_insp,
                     mock.patch(
-                        "agent_voice_input._os_compat.resolve_local_cli_command",
+                        "agent_voice_input.local_cli.resolve_local_cli_command",
                         side_effect=FileNotFoundError(errno.ENOENT, "explicit missing"),
                     ),
                 ):
@@ -3455,7 +3456,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                 with (
                     mock.patch("agent_voice_input.refiner_codex_cli.inspect_codex_bin", side_effect=_inspect_then_unsafe),
                     mock.patch(
-                        "agent_voice_input._os_compat.resolve_local_cli_command",
+                        "agent_voice_input.local_cli.resolve_local_cli_command",
                         side_effect=FileNotFoundError(errno.ENOENT, "old gone"),
                     ),
                 ):
@@ -3548,7 +3549,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                             "resolve_codex_cli_status",
                             return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
                         ),
-                        mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                        mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                         mock.patch(
                             "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
                             side_effect=_spawn_cross_platform,
@@ -3690,7 +3691,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                             "resolve_codex_cli_status",
                             return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
                         ),
-                        mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                        mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                         mock.patch(
                             "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
                             side_effect=_spawn_cross_platform,
@@ -3911,7 +3912,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                     "resolve_codex_cli_status",
                     return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
                 ),
-                mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub) as m_resolve,
+                mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub) as m_resolve,
                 mock.patch(
                     "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
                     side_effect=_spawn_cross_platform,
@@ -4012,7 +4013,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                                 "resolve_codex_cli_status",
                                 return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
                             ),
-                            mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                            mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                             mock.patch(
                                 "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
                                 side_effect=_spawn_cross_platform,
@@ -4131,7 +4132,7 @@ class TestWindowsStoreCodexFallbackAndInstallPs1(unittest.TestCase):
                             "resolve_codex_cli_status",
                             return_value={"state": "chatgpt", "bin": old_abs, "reason": ""},
                         ),
-                        mock.patch("agent_voice_input._os_compat.resolve_local_cli_command", return_value=argv_stub),
+                        mock.patch("agent_voice_input.local_cli.resolve_local_cli_command", return_value=argv_stub),
                         mock.patch(
                             "agent_voice_input.refiner_codex_cli._os_compat.spawn_process_tree",
                             side_effect=_spawn_with_missing_race,

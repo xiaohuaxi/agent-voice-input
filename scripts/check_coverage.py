@@ -96,6 +96,7 @@ TIER_2_MODULES: tuple[str, ...] = (
 
 TIER_3_MODULES: tuple[str, ...] = (
     "_os_compat",
+    "local_cli",
     "_shim_transport",
     "platform_common",
     "ffmpeg_recorder",

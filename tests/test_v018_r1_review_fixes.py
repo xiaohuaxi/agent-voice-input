@@ -24,7 +24,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from agent_voice_input import _os_compat
+from agent_voice_input import local_cli
 from agent_voice_input import audio_proc as audio_mod
 from agent_voice_input import cli as cli_mod
 from agent_voice_input import cli_run as cli_run_mod
@@ -1711,7 +1711,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             self.assertIsNotNone(resolved_codex)
             assert resolved_codex is not None
             self.assertEqual(Path(resolved_codex).resolve(), fake_codex.resolve())
-            self.assertTrue(_os_compat.resolve_local_cli_command(resolved_codex, env=env))
+            self.assertTrue(local_cli.resolve_local_cli_command(resolved_codex, env=env))
             creds = resolve_credentials(cfg, env)
             pipe_info = {
                 "asr": {"provider": "deepseek", "model": "deepseek-asr", "ready": True},

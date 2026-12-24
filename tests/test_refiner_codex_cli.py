@@ -900,7 +900,7 @@ class TestCodexCliConfigAndFingerprints(unittest.TestCase):
             # Non-hermetic (host) env still resolves via PATH and ~/.local/bin
             with (
                 mock.patch("agent_voice_input.config.is_hermetic_env", return_value=False),
-                mock.patch("agent_voice_input._os_compat._discover_windows_store_codex_candidates", return_value=[]),
+                mock.patch("agent_voice_input.local_cli._discover_windows_store_codex_candidates", return_value=[]),
             ):
                 self.assertEqual(find_codex_bin({"HOME": str(td_path), "PATH": str(td_path)}), str(fake_bin))
                 self.assertEqual(find_codex_bin({"HOME": str(td_path), "PATH": ""}), str(local_bin))

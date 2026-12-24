@@ -58,6 +58,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `platform_common.py` | `ForegroundWindow`, `PasteOutcome`, `PasteHoldDeadlineTracker`, `JsonlShimMixin`, `_ShimWriter`, `silence_peak_threshold`. |
 | `_shim_transport.py` | Unified non-blocking 3-state frame writer (`write_nonblocking_frame`) and single-owner authenticated reverse-TCP shim transport (`ReverseTcpShimTransport`, `spawn_reverse_tcp_shim_transport`). |
 | `_os_compat.py` | Layer-4 narrow cross-platform OS primitives (reparse/symlink checks, POSIX private permissions & Windows NTFS protected SDDL DACL / owner-SID verification, PID liveness, directory mutex). |
+| `local_cli.py` | Local CLI binary discovery (`codex`/`agy`), Windows npm `cmd-shim` static unpacking (anti-BatBadBut), and read-only Microsoft Store Codex package detection (depends solely on `_os_compat.py`). |
 | `platform_macos.py` | macOS adapter: `swiftc` compile/cache, AVFoundation capture, Ghostty/tmux/Cmd+V, TCC. |
 | `mac_shim/*.swift` | Swift helper (`BridgeMain`, `HotkeyEngine`, `WindowProbe`, `ClipboardGuard`, `AudioMonitor`, `HudPanel`, `HudLayout`, `SelfCheck`). |
 | `platform_win_shim.py` | Shared `win_shim` JSONL RPC base (`WinShimPlatformBase`): WASAPI capture generation tracking, HUD/beep dispatch, clipboard protection, `SendInput` paste choreography, anti-cross-talk foreground rechecks. |

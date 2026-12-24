@@ -1045,7 +1045,7 @@ class TestA4BadEncodingHotwordsDegradation(unittest.TestCase):
                 with (
                     mock.patch.dict(os.environ, cli_env, clear=True),
                     mock.patch(
-                        "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                        "agent_voice_input.local_cli._discover_windows_store_codex_candidates",
                         side_effect=AssertionError("offline hotwords CLI test must not touch Windows Store registry"),
                     ),
                     redirect_stderr(err_cli),
@@ -1134,7 +1134,7 @@ class TestA4BadEncodingHotwordsDegradation(unittest.TestCase):
                 with (
                     mock.patch.dict(os.environ, cli_env, clear=True),
                     mock.patch(
-                        "agent_voice_input._os_compat._discover_windows_store_codex_candidates",
+                        "agent_voice_input.local_cli._discover_windows_store_codex_candidates",
                         side_effect=AssertionError("offline hotwords CLI test must not touch Windows Store registry"),
                     ),
                     redirect_stderr(err_cli),
