@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-25
+
 ### Fixed
 - **Laptop sleep (Modern Standby S0ix) & hibernate wake resilience across Windows, macOS, WSL2, and Linux**:
   - **Windows Modern Standby wake notifications & hook self-healing (`win_shim/HotkeyEngine.cs`, `win_shim/NativeBridge.cs`, `win_shim/SelfCheck.cs`)**: Registered `RegisterSuspendResumeNotification(Handle, 0)` (with safe `UnregisterSuspendResumeNotification` teardown and legacy fallback) in `PowerBroadcastWindow` so Modern Standby S0ix laptops reliably receive `WM_POWERBROADCAST` wake events; added a single 1.5s delayed retry when `ReinstallKeyboardHook()` fails transiently on wake, and idempotent `WH_KEYBOARD_LL` verification on `WTS_SESSION_UNLOCK` (`0x8`).
@@ -774,7 +776,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.1...HEAD
+[0.29.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.17...v0.28.0
