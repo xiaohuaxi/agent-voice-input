@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.28.1`（2026-12-24；在 `v0.28.0` 基础上统一创建期私有原子替换原语（Windows `CreateFileW` 保护私有 DACL + POSIX `O_CREAT|O_EXCL`+`fchmod` + 瞬态共享冲突重试），收口 Linux D-Bus 失败/退避后有限时长主通知残影清理、会话注册表暂不可读与损坏条目区分及 `codex_cli_bin` 状态沿用规则，收敛 `WinShimPlatformBase` 每代录音状态对象，并将原生 Windows CI 测试矩阵扩充至 65 模块与只读 Win32 DACL 校验；此前 `v0.28.0`、`v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.29.0`（2026-12-25；新增基于本机官方 `codex app-server` 的零 API Key 原生音频单跳模式 `asr.provider = "codex-cli"`（默认 `gpt-6.3-astra`、`32 kbps` MP3 内存直传与 `180s` 串行切分）、保守零 Key `asr.provider = "auto"` 自动路由、隔离 `:audio` 线程缓存与双跳↔单跳 `general_history` 双向衔接、含密即弃护栏、守护进程生命周期联动及 CLI/`--json` 透明订阅额度估算，并将原生 Windows CI 测试矩阵扩充至 66 模块；此前 `v0.28.1`、`v0.28.0`、`v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
@@ -273,7 +273,7 @@
    - **配套 AI-native 热词维护 Skill & 预算持续校准**：`.agents/skills/manage-hotwords/` 已升级支持四态提案裁决、单/双端增量复盘、凌晨无人值守 Dreaming 与 6 渠道精确投影 diff；后续基于真人录音回放持续校准强 ASR 配额上限与分桶比例。
    - **百炼 `qwen3-asr-flash` 高词数偶发背词幻觉专项治理**：实机捕捉到百炼 `qwen3-asr-flash` 在 `250 词` + `常用技术术语：A、B、C` 顿号串联下低概率触发“头部命中 → 单调背词吞音”的机理（当前保守维持 Stage 1 上限 `150 词 / 1,800 字`，由 Stage 2 `350 条 + 别名` 兜底长尾）；三层方案进展：① 后置确定性背词熔断 + 0 上下文单次重跑（已于 `v0.19.0` 落地）；② 拆掉顿号改为换行隔离格式 + `\n\n` 段间分隔以切断列举惯性，并补齐 `diagnose` 的 `RECITATION_RESCUED` 标记与摘要计数（已于 `v0.26.0` 正式发布）；③ 待层①②经线上实机稳定观察后，再重新评估是否放宽 `150 词 / 1,800 字` 上限。
 2. **本地 CLI 订阅精修与零 Key 单跳音频演进**：
-   - `asr.provider = "codex-cli"` 零 API Key 原生音频单跳（`gpt-6.3-astra`，已合入主干 `[Unreleased]`）：复用本机官方 `codex app-server` 实现 `32 kbps` MP3 内存直传、`180s` 串行切分、`:audio` 线程缓存与双跳↔单跳 `general_history` 双向衔接、含密即弃护栏及 CLI/`--json` 透明订阅额度提示；长期观察项包括：① 单跳 vs 两阶段在未来轻量原生音频模型（如 `terra`/`sol`）开放后的性价比与延迟演化；② 为 `codex-cli` 单跳音频单独配置较紧上下文上限（如 `8K–16K` token）以压低大上下文冷切消耗；③ 运行期多渠道热切（含 `auto` 零 Key 单跳音频与后续 ChatGPT OAuth 登录之间的无重启切换）是否值得引入额外状态机复杂度。
+   - `asr.provider = "codex-cli"` 零 API Key 原生音频单跳（`gpt-6.3-astra`，已于 `v0.29.0` 正式发布）：复用本机官方 `codex app-server` 实现 `32 kbps` MP3 内存直传、`180s` 串行切分、`:audio` 线程缓存与双跳↔单跳 `general_history` 双向衔接、含密即弃护栏及 CLI/`--json` 透明订阅额度提示；长期观察项包括：① 单跳 vs 两阶段在未来轻量原生音频模型（如 `terra`/`sol`）开放后的性价比与延迟演化；② 为 `codex-cli` 单跳音频单独配置较紧上下文上限（如 `8K–16K` token）以压低大上下文冷切消耗；③ 运行期多渠道热切（含 `auto` 零 Key 单跳音频与后续 ChatGPT OAuth 登录之间的无重启切换）是否值得引入额外状态机复杂度。
    - `refiner.provider = "claude"`（`规划中`）：待本机 Claude Code 环境就绪后实测落地无工具精修渠道（`agy` 已于 `v0.12.0` 正式发布）。
 3. **起录初始静音提醒（防蓝牙耳机未佩戴 / 系统挂空麦静默录空，已于 `v0.23.1` 正式发布，并于 `v0.27.13` 升级为屏幕正中醒目告警与单 toast 防挤掉保护；呼吸/闪烁动效明确裁剪不实施）**：在全平台实时采集路径（FFmpeg `InitialSilenceMonitor` 与 Windows WASAPI `InitialSilenceTracker`）统一按 10 ms 固定子帧跳过前 0.25 s 敲键抖动后执行分层监测——连续 2.0 s 全 0 静音或 5.0 s 低底噪未达有效人声时弹出单槽双语非打断 `initial_silence` 居中琥珀告警（三端静态持续驻留：`autoHideMs = 0` / Linux `expire_ms = 0` + `urgency=2` + `CloseNotification`，无蜂鸣防声学回授；`mic_no_stream` 同步升至居中 `4500ms`），受 `_hud_lock` 单 toast 保护不被后台完成、主槽刷新、延迟粘贴或过期 `mic_no_stream` 挤掉，直至开口累计 0.12 s 有效人声自动收起并永久闩锁（不再干扰后续录音中途停顿）或停录/取消/断连/超时/恢复/关机收起，同时旁路 loopback 与 `*.monitor` 回放源；呼吸/闪烁动效明确裁剪不实施（三端静态持久居中琥珀告警已解决真痛点，跨 AppKit/WinForms 新增动画定时器徒增复杂度与耗电，Linux `gdbus` 亦不支持）。
 4. **面向非 Python 技术栈用户的极简安装与开箱演进**：单命令安装脚本已落地（POSIX `install.sh` 于 `v0.18.3`、Windows 零 UAC `install.ps1`/`uninstall.ps1` 于 `v0.27.0` 正式发布，配套 [docs/agent-setup.md](docs/agent-setup.md)）；仅保留 Homebrew tap / Scoop 等额外分发渠道按需评估。
@@ -395,7 +395,7 @@
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 
-`v1.0` 不预设硬性时间表，待当前已发布基线（`v0.10.0`–`v0.28.x`）核心能力在真实日常高频口述中完成长稳验证、满足以下四项准入标准后正式打标：
+`v1.0` 不预设硬性时间表，待当前已发布基线（`v0.10.0`–`v0.29.x`）核心能力在真实日常高频口述中完成长稳验证、满足以下四项准入标准后正式打标：
 
 1. **外部用户零门槛开箱**：仅配置任意单一支持语音转写的主流渠道 API Key（可自动搭配本地 CLI 登录态或独立二阶段凭据），即可通过 `init` 与 `doctor --ping` 完成体检并稳定投入日常使用。
 2. **全场景安全投递与零串台**：本地终端、跨机 SSH 远端 Linux、主流桌面 IDE、普通桌面 GUI 应用与远程桌面自动让行均长期稳定运行；跨场景上下文严格隔离，系统剪贴板零意外污染，全链路严守不自动发送回车。
@@ -409,4 +409,4 @@
   - **Cursor / DeepSeek Harness（前期调研已记录待办条件）**：Cursor 待实装环境获取真实 transcript 样本后再推进评估；DeepSeek Harness 待官方提供稳定 TUI/会话标识与 `zstd` 零依赖读取方案后再推进。
 - **配置热加载（F2 · 已裁剪 / 列为 Non-goal）**：`personal.txt` 与 OAuth 凭据已支持轻量热加载、`restart` 已有录音与在途避让；全量配置热加载会破坏跨线程 `Config` 不可变假设且带来多模块状态重置与并发切换复杂度，明确裁剪不予实施。
 - **ChatGPT OAuth 无浏览器 / Device Code Flow 跨机登录认证调研（远期 · 低优先级）**：面向 SSH、无头 Linux 与 CI 远端验收等本机无图形浏览器场景，调研在官方 OpenAI OAuth 协议支持范围内提供 Device Code Flow 或跨设备授权流（打印登录链接与设备码，在其他设备完成授权后回填凭据，继续严守独立 `0600` `<app_home>/auth/chatgpt.json` 存储与绝不读取 `~/.codex/auth.json` 红线）。
-- **跟踪 ChatGPT 订阅 OAuth（`/v1/responses` 或 OpenAI API）及 `codex-cli`（`app-server`）是否开放订阅内可用语音转写（ASR）模型（长期追踪）**：持续关注官方 ChatGPT 订阅 OAuth 直连端点与本地 `codex app-server` 未来是否开放纳入订阅配额的音频输入/语音转写（ASR）模型；若后续正式开放，可让 ChatGPT 订阅用户无需额外配置 OpenRouter 或其他独立 Stage 1 ASR API Key，进一步降低零门槛开箱成本。
+- **跟踪 ChatGPT 订阅 OAuth（`/v1/responses` 或 OpenAI API）及 `codex-cli`（`app-server`）开放订阅内语音转写（长期追踪）**：`codex-cli`（`app-server`）原生音频单跳路径已于 `v0.29.0` 正式落地（默认 `gpt-6.3-astra`），现持续跟踪官方 ChatGPT 订阅 OAuth `/v1/responses`（当前传入 `input_audio` 仍返回 `subscription_sharing_unsupported_capability`）与轻/中量模型（Terra / Sol）开放 `audio` 模态的进展，以进一步降低订阅额度消耗与单跳延迟。

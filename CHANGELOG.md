@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-25
+
 ### Added
 - **Zero-API-key native audio single-hop via local `codex-cli` (`asr.provider = "codex-cli"`, default `gpt-6.3-astra`)**:
   - Extended `refiner_codex_cli.py` (`CodexCliRefiner.transcribe_audio`, pure 4-level `select_codex_audio_model`, `inputModalities` / `isDefault` parsing, `allow_empty_output` silence handling, and fail-closed RPC error classification) and added `CodexCliAudioProvider` in `asr_providers.py` (`single_hop = True`, `32 kbps` MP3 in-memory `data:audio/...;base64,...` transport with WAV fallback, `180s` serial chunking via `max_chunk_concurrency = 1`, unified `redact_secrets` scrubbing of `data:audio` payloads, and zero-token `probe_ping` with `fast=False`).
@@ -765,7 +767,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.1...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.17...v0.28.0
 [0.27.17]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.27.16...v0.27.17
