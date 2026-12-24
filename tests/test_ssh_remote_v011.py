@@ -1402,19 +1402,30 @@ sys.exit(p.returncode)
                 prev_lines = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 r_st_slow = daemon.handle_trigger("ptt_start", fg_win)
                 self.assertTrue(r_st_slow["ok"])
-                cur_lines: list[str] = []
+                cur_recs: list[dict] = []
                 deadline_sp = time.monotonic() + 2.0
                 while time.monotonic() < deadline_sp:
-                    cur_lines = invocations_log.read_text(encoding="utf-8").splitlines()
-                    if len(cur_lines) > prev_lines:
+                    parsed: list[dict] = []
+                    for ln in invocations_log.read_text(encoding="utf-8").splitlines(keepends=True):
+                        if not ln.endswith("\n"):
+                            continue
+                        s = ln.strip()
+                        if not s:
+                            continue
+                        try:
+                            parsed.append(json.loads(s))
+                        except json.JSONDecodeError:
+                            continue
+                    cur_recs = parsed
+                    if len(cur_recs) > prev_lines:
                         break
                     time.sleep(0.02)
                 self.assertGreater(
-                    len(cur_lines),
+                    len(cur_recs),
                     prev_lines,
                     "slow SSH prefetch did not record a new invocation before cancel",
                 )
-                slow_pid = int(json.loads(cur_lines[prev_lines:][-1])["pid"])
+                slow_pid = int(cur_recs[prev_lines:][-1]["pid"])
                 r_can = daemon.handle_cancel()
                 self.assertTrue(r_can["ok"])
 

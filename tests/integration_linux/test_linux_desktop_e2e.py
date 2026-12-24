@@ -1307,6 +1307,26 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _read_jsonl_polling(path: Path) -> list[dict[str, Any]]:
+    """Read complete newline-terminated JSONL records while a live subprocess may still append."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for ln in raw.splitlines(keepends=True):
+        if not ln.endswith("\n"):
+            continue
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            out.append(json.loads(s))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
 def _write_claude_session_jsonl(home_dir: Path, sid: str, cwd: str, marker: str) -> Path:
     encs = encode_claude_project_dir(cwd)
     pdir = home_dir / ".claude" / "projects" / (encs[0] if encs else "-proj")
@@ -2562,7 +2582,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         plat.hud("recording", "正在录音测试")
 
         def _got_first_notify() -> dict[str, Any] | None:
-            for rec in _read_jsonl(notify_log):
+            for rec in _read_jsonl_polling(notify_log):
                 if rec.get("method") == "Notify" and rec.get("summary") == "正在录音测试":
                     return rec
             return None
@@ -2579,7 +2599,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         plat.hud("recognizing", "识别中测试")
 
         def _got_second_notify() -> dict[str, Any] | None:
-            for rec in _read_jsonl(notify_log):
+            for rec in _read_jsonl_polling(notify_log):
                 if rec.get("method") == "Notify" and rec.get("summary") == "识别中测试":
                     return rec
             return None
@@ -2592,7 +2612,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         plat.hud("hide")
 
         def _got_close() -> dict[str, Any] | None:
-            for rec in _read_jsonl(notify_log):
+            for rec in _read_jsonl_polling(notify_log):
                 if rec.get("method") == "CloseNotification" and rec.get("id") == nid1:
                     return rec
             return None
@@ -3224,7 +3244,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         plat.hud("recording")
 
         def _got_red_dot() -> dict[str, Any] | None:
-            for rec in _read_jsonl(notify_log):
+            for rec in _read_jsonl_polling(notify_log):
                 if rec.get("method") == "Notify" and rec.get("summary") == "🔴 录音中… (按 F9 结束)":
                     return rec
             return None
@@ -3258,7 +3278,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
             plat.hud("recording")
 
             def _got_throttled() -> dict[str, Any] | None:
-                for rec in _read_jsonl(notify_log):
+                for rec in _read_jsonl_polling(notify_log):
                     if rec.get("method") == "NotifyThrottled":
                         return rec
                 return None
@@ -3275,7 +3295,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         plat.hud("recognizing")
 
         def _got_recog() -> dict[str, Any] | None:
-            for rec in _read_jsonl(notify_log):
+            for rec in _read_jsonl_polling(notify_log):
                 if rec.get("method") == "Notify" and "语音识别" in str(rec.get("summary") or ""):
                     return rec
             return None

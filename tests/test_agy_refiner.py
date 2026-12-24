@@ -104,6 +104,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
         payload = (json.dumps(entry, ensure_ascii=False) + "\\n").encode("utf-8")
         with open(log_path, "ab") as fh:
             fh.write(payload)
+            fh.flush()
 
     def _load_state():
         if state_path and os.path.exists(state_path):
@@ -550,6 +551,26 @@ def _read_jsonl(path: Path) -> list[dict]:
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _read_jsonl_polling(path: Path) -> list[dict]:
+    """Read complete newline-terminated JSONL records while a subprocess may still be appending."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out: list[dict] = []
+    for line in raw.splitlines(keepends=True):
+        if not line.endswith("\n"):
+            continue
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            out.append(json.loads(s))
+        except json.JSONDecodeError:
+            continue
+    return out
 
 
 class TestAgyConfigAndContracts(unittest.TestCase):
@@ -1160,7 +1181,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             while time.monotonic() < deadline:
                 if ref_obj._active_procs and any(
                     ev.get("event") == "rpc" and ev.get("method") == "session/prompt"
-                    for ev in _read_jsonl(log_file)
+                    for ev in _read_jsonl_polling(log_file)
                 ):
                     return True
                 time.sleep(0.01)
@@ -1765,10 +1786,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                             ) -> None:
                                 dl_p2 = time.monotonic() + 3.0
                                 while time.monotonic() < dl_p2:
-                                    try:
-                                        evs = _read_jsonl(lf)
-                                    except (OSError, json.JSONDecodeError):
-                                        evs = []
+                                    evs = _read_jsonl_polling(lf)
                                     if sum(1 for e in evs if e.get("event") == "rpc" and e.get("method") == "session/prompt") >= 2:
                                         seen.set()
                                         break
@@ -2161,7 +2179,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 while time.monotonic() < dl:
                     if ref._worker_is_prewarm and any(
                         e.get("event") == "rpc" and e.get("method") == "session/list"
-                        for e in _read_jsonl(log_file)
+                        for e in _read_jsonl_polling(log_file)
                     ):
                         entered_list = True
                         break
@@ -2170,7 +2188,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     entered_list and ref._worker_is_prewarm,
                     f"prewarm thread did not enter session/list "
                     f"(worker_is_prewarm={ref._worker_is_prewarm}, prewarm_active={ref._prewarm_active}, "
-                    f"events={_read_jsonl(log_file)})",
+                    f"events={_read_jsonl_polling(log_file)})",
                 )
                 r1 = ref.refine("并发重叠到达", session_key="sess-overlap")
                 self.assertTrue(prewarm_gate.exists(), "refine() did not overlap with in-flight prewarm")
@@ -2204,7 +2222,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     while time.monotonic() < dl:
                         if ref._worker is not None and any(
                             e.get("event") == "rpc" and e.get("method") == "session/list"
-                            for e in _read_jsonl(log_file)
+                            for e in _read_jsonl_polling(log_file)
                         ):
                             entered_hang = True
                             break
@@ -2212,7 +2230,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     self.assertTrue(
                         entered_hang and ref._worker is not None,
                         f"hang_prewarm did not enter session/list "
-                        f"(worker={ref._worker}, events={_read_jsonl(log_file)})",
+                        f"(worker={ref._worker}, events={_read_jsonl_polling(log_file)})",
                     )
                     pid = ref._worker.proc.pid  # type: ignore[union-attr]
                     t0 = time.monotonic()

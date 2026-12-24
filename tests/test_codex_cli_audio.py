@@ -108,8 +108,10 @@ FAKE_AUDIO_CODEX_SCRIPT = textwrap.dedent(
             return json.load(fh)
 
     def _log(entry):
-        with open(LOG_PATH, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\\n")
+        payload = (json.dumps(entry, ensure_ascii=False) + "\\n").encode("utf-8")
+        with open(LOG_PATH, "ab") as fh:
+            fh.write(payload)
+            fh.flush()
 
     def _load_state():
         if os.path.exists(STATE_PATH):
@@ -419,6 +421,26 @@ def _read_log(log_path: Path) -> list[dict[str, object]]:
     if not log_path.exists():
         return []
     return [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def _read_log_polling(log_path: Path) -> list[dict[str, object]]:
+    """Read complete newline-terminated JSONL entries while fake codex subprocess is running."""
+    try:
+        raw = log_path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out: list[dict[str, object]] = []
+    for ln in raw.splitlines(keepends=True):
+        if not ln.endswith("\n"):
+            continue
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            out.append(json.loads(s))
+        except json.JSONDecodeError:
+            continue
+    return out
 
 
 class TestCodexCliAudioContracts(unittest.TestCase):
@@ -3608,7 +3630,7 @@ class TestCodexCliAudioStage2Integration(unittest.TestCase):
                 th_a1.start()
                 dl_a1 = time.monotonic() + 5.0
                 while time.monotonic() < dl_a1:
-                    if any(e.get("event") == "commentary_sent" for e in _read_log(log_a1)):
+                    if any(e.get("event") == "commentary_sent" for e in _read_log_polling(log_a1)):
                         break
                     time.sleep(0.01)
                 # Give worker reader loop a brief beat to process the commentary item before cancel
@@ -3644,7 +3666,7 @@ class TestCodexCliAudioStage2Integration(unittest.TestCase):
                 th_a1o.start()
                 dl_a1o = time.monotonic() + 5.0
                 while time.monotonic() < dl_a1o:
-                    if any(e.get("event") == "commentary_sent" for e in _read_log(log_a1o)):
+                    if any(e.get("event") == "commentary_sent" for e in _read_log_polling(log_a1o)):
                         break
                     time.sleep(0.01)
                 time.sleep(0.05)
@@ -3727,7 +3749,7 @@ class TestCodexCliAudioStage2Integration(unittest.TestCase):
                 th_b1.start()
                 dl_b1 = time.monotonic() + 5.0
                 while time.monotonic() < dl_b1:
-                    if any(e.get("event") == "turn_waiting_gate" for e in _read_log(log_b1)):
+                    if any(e.get("event") == "turn_waiting_gate" for e in _read_log_polling(log_b1)):
                         break
                     time.sleep(0.01)
 

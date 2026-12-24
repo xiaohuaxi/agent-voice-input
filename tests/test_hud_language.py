@@ -1458,20 +1458,37 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             try:
                 plat.start_event_listener(lambda _e: None)
                 plat.hud("recording")
+                def _read_shim_log_polling() -> list[dict]:
+                    try:
+                        raw_txt = log_path.read_text(encoding="utf-8")
+                    except OSError:
+                        return []
+                    rows: list[dict] = []
+                    for ln in raw_txt.splitlines(keepends=True):
+                        if not ln.endswith("\n"):
+                            continue
+                        s = ln.strip()
+                        if not s:
+                            continue
+                        try:
+                            rows.append(json.loads(s))
+                        except json.JSONDecodeError:
+                            continue
+                    return rows
+
                 # Direct one-way hud_level clamping & concurrent RPC safety
                 # (wait for each single-slot level to flush before overwriting with the next test point)
                 for raw_lvl, exp_lvl in ((-0.5, 0.0), (0.654321, 0.654), (1.8, 1.0)):
                     plat.hud_level(raw_lvl)
                     dl_lvl = time.monotonic() + 3.0
                     while time.monotonic() < dl_lvl:
-                        if log_path.exists():
-                            cur_lvls = [
-                                json.loads(ln)["level"]
-                                for ln in log_path.read_text(encoding="utf-8").splitlines()
-                                if ln.strip() and json.loads(ln).get("cmd") == "hud_level"
-                            ]
-                            if cur_lvls and cur_lvls[-1] == exp_lvl:
-                                break
+                        cur_lvls = [
+                            m["level"]
+                            for m in _read_shim_log_polling()
+                            if m.get("cmd") == "hud_level"
+                        ]
+                        if cur_lvls and cur_lvls[-1] == exp_lvl:
+                            break
                         time.sleep(0.005)
 
                 rpc_errors: list[Exception] = []
@@ -1490,18 +1507,10 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 plat.start_recording(tmp_dir)
                 dl_stream = time.monotonic() + 5.0
                 while time.monotonic() < dl_stream:
-                    if log_path.exists():
-                        try:
-                            cur_msgs = [
-                                json.loads(ln)
-                                for ln in log_path.read_text(encoding="utf-8").splitlines()
-                                if ln.strip()
-                            ]
-                        except (OSError, json.JSONDecodeError):
-                            cur_msgs = []
-                        cur_lvls = [m for m in cur_msgs if m.get("cmd") == "hud_level"]
-                        if len(cur_lvls) >= 5 and any(0.65 < m["level"] < 0.95 for m in cur_lvls[3:]):
-                            break
+                    cur_msgs = _read_shim_log_polling()
+                    cur_lvls = [m for m in cur_msgs if m.get("cmd") == "hud_level"]
+                    if len(cur_lvls) >= 5 and any(0.65 < m["level"] < 0.95 for m in cur_lvls[3:]):
+                        break
                     time.sleep(0.01)
                 t_rpc.join(timeout=5.0)
                 self.assertEqual(rpc_errors, [])
