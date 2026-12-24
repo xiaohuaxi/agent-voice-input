@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.2] - 2026-12-25
+
 ### Changed
 - **Extracted local CLI discovery, Windows npm `cmd-shim` unpacking, and Microsoft Store Codex detection into `local_cli.py` (`_os_compat.py`, `local_cli.py`, `config.py`, `refiner_agy.py`, `refiner_codex_cli.py`)**:
   - Behavior-preserving structural refactor moving the 28 local CLI resolution, anti-BatBadBut npm `.cmd` shim unpacking, and read-only Store AppModel package discovery symbols out of Layer-4 `_os_compat.py` into dedicated `local_cli.py` (with zero re-export shims and a locked one-way DAG edge `local_cli -> _os_compat`), returning `_os_compat.py` to narrow OS primitives.
@@ -788,7 +790,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.1...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.2...HEAD
+[0.29.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.1...v0.29.2
 [0.29.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.0...v0.28.1
