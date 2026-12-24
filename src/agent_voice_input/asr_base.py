@@ -603,6 +603,37 @@ def _prepare_single_hop_audio(
     return wav_bytes, "wav"
 
 
+STT_UPLOAD_MP3_BITRATE_KBPS: int = 32
+OPENAI_STT_MP3_MIN_WAV_BYTES: int = 480_000
+
+
+def _prepare_stt_upload_audio(
+    wav_bytes: bytes,
+    *,
+    min_wav_bytes: int = 0,
+    bitrate_kbps: int = STT_UPLOAD_MP3_BITRATE_KBPS,
+    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    timeout_sec: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
+) -> tuple[bytes, str]:
+    """Pre-compress STT upload WAV to mono MP3 (default 32 kbps) when eligible; silently fall back to WAV."""
+    if wav_bytes and len(wav_bytes) >= min_wav_bytes:
+        mp3_bytes = encode_wav_to_mp3_bytes(
+            wav_bytes,
+            ffmpeg_bin=ffmpeg_bin,
+            timeout_sec=timeout_sec,
+            bitrate_kbps=bitrate_kbps,
+            env=env,
+            is_cancelled=is_cancelled,
+            cancel_token=cancel_token,
+        )
+        if mp3_bytes is not None:
+            return mp3_bytes, "mp3"
+    return wav_bytes, "wav"
+
+
 def _prepare_openrouter_stt_audio(
     wav_bytes: bytes,
     *,
@@ -612,18 +643,17 @@ def _prepare_openrouter_stt_audio(
     is_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
 ) -> tuple[bytes, str]:
-    """Pre-compress OpenRouter /audio/transcriptions WAV to 64 kbps mono MP3 when ffmpeg is available."""
-    mp3_bytes = encode_wav_to_mp3_bytes(
+    """Pre-compress OpenRouter /audio/transcriptions WAV to 32 kbps mono MP3 when ffmpeg is available."""
+    return _prepare_stt_upload_audio(
         wav_bytes,
+        min_wav_bytes=0,
+        bitrate_kbps=STT_UPLOAD_MP3_BITRATE_KBPS,
         ffmpeg_bin=ffmpeg_bin,
         timeout_sec=timeout_sec,
         env=env,
         is_cancelled=is_cancelled,
         cancel_token=cancel_token,
     )
-    if mp3_bytes is not None:
-        return mp3_bytes, "mp3"
-    return wav_bytes, "wav"
 
 
 def effective_single_hop_timeout_sec(configured_sec: float, wav_bytes: bytes) -> float:
@@ -905,6 +935,52 @@ class BaseAsrProvider:
                 )
             return now, min(deadline, now + eff_timeout)
         return now, now + eff_timeout
+
+    def _precompress_stt_audio(
+        self,
+        wav_bytes: bytes,
+        *,
+        min_wav_bytes: int,
+        stage: str,
+        eff_timeout: float,
+        deadline: float | None,
+        extra_secrets: Sequence[str],
+        is_cancelled: Callable[[], bool] | None,
+        cancel_token: CancelToken | None,
+        prepare_fn: Callable[..., tuple[bytes, str]] | None = None,
+    ) -> tuple[bytes, str, bool]:
+        """Run deadline- and cancel-bounded 32 kbps MP3 pre-compression for STT uploads."""
+        if len(wav_bytes) < min_wav_bytes:
+            return wav_bytes, "wav", False
+        pre_budget = (
+            max(0.0, deadline - self.clock_fn()) if deadline is not None else eff_timeout
+        )
+        if deadline is not None and pre_budget <= 0.0:
+            raise self._fail(
+                f"{self.provider_name} {stage} timed out before audio pre-compression",
+                extra_secrets=extra_secrets,
+                retry_kind="never",
+                retry_reason="budget_timeout",
+                request_sent=False,
+            )
+        audio_bytes, audio_fmt = (prepare_fn or _prepare_stt_upload_audio)(
+            wav_bytes,
+            timeout_sec=min(15.0, max(0.005, pre_budget)),
+            env=self.env,
+            is_cancelled=is_cancelled,
+            cancel_token=cancel_token,
+        )
+        if is_cancelled is not None and is_cancelled():
+            return wav_bytes, "wav", True
+        if deadline is not None and self.clock_fn() >= deadline:
+            raise self._fail(
+                f"{self.provider_name} {stage} timed out after audio pre-compression",
+                extra_secrets=extra_secrets,
+                retry_kind="never",
+                retry_reason="budget_timeout",
+                request_sent=False,
+            )
+        return audio_bytes, audio_fmt, False
 
     def _resolve_custom_or_vendor_key(
         self, vendor_item: CredentialItem | None, missing_hint: str

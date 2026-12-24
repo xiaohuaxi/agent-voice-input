@@ -126,7 +126,7 @@ provider = "auto"
 # - gemini            -> "gemini-3.7-flash" (native :generateContent single-hop; skips Stage 2 by default)
 # - codex-cli         -> "gpt-6.3-astra" (native single-hop via local `codex app-server` ChatGPT subscription; 32 kbps MP3, 180s serial chunks, skips Stage 2)
 # - groq              -> "whisper-large-v3-turbo"
-# - openrouter        -> "microsoft/mai-transcribe-2.5" (STT with 64kbps MP3 pre-compression & native keyterms up to 1,000 terms, ~$0.10/hr)
+# - openrouter        -> "microsoft/mai-transcribe-2.5" (STT with 32kbps MP3 pre-compression & native keyterms up to 1,000 terms, ~$0.10/hr)
 # - siliconflow       -> "FunAudioLLM/SenseVoiceSmall"
 # - openai-compatible -> "gpt-4o-mini-transcribe" (requires explicit base_url)
 model = ""

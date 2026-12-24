@@ -1091,9 +1091,9 @@ class AsrProvidersTests(unittest.TestCase):
                 self.assertNotIn("reasoning", payload)
 
         # 2. Default OpenRouter model (microsoft/mai-transcribe-2.5) & other verified keyterms-capable STT models
-        #    pre-compress to 64kbps MP3 when ffmpeg succeeds, send raw Base64 mp3 + keyterms[] and NO prompt;
+        #    pre-compress to 32kbps MP3 when ffmpeg succeeds, send raw Base64 mp3 + keyterms[] and NO prompt;
         #    deepgram/nova-3 is excluded (HTTP 400 on OpenRouter).
-        fake_mp3 = b"ID3\x03\x00FAKE_64K_MP3_PAYLOAD"
+        fake_mp3 = b"ID3\x03\x00FAKE_32K_MP3_PAYLOAD"
         with mock.patch(
             "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
             return_value=fake_mp3,
@@ -1124,6 +1124,8 @@ class AsrProvidersTests(unittest.TestCase):
                 self.assertNotIn("prompt", payload_kt)
                 self.assertNotIn("reasoning", payload_kt)
             self.assertEqual(mp3_mock.call_count, 6)
+            for call in mp3_mock.call_args_list:
+                self.assertEqual(call.kwargs.get("bitrate_kbps"), 32)
 
         # 3. High-capacity keyterms (1,000 cap) on microsoft/mai-transcribe-2.5 vs 50 cap on other verified models,
         #    preserving CI dedupe, oversized-term filtering, and single MP3 encode across transient retries.
@@ -2543,6 +2545,396 @@ class AsrProvidersTests(unittest.TestCase):
                 sleep_fn=lambda _s: None,
             ).transcribe(wav)
         self.assertEqual(to_cnt[0], 1)
+
+    def test_dashscope_stt_32k_mp3_precompression_dual_route_rescue_budget_and_cancel(self) -> None:
+        import inspect
+        from agent_voice_input import asr_base, asr_providers, audio_proc
+        from agent_voice_input.cancel import CancelToken
+
+        # Verify constants and untouched 64 kbps single-hop / audio_proc defaults
+        self.assertEqual(asr_base.STT_UPLOAD_MP3_BITRATE_KBPS, 32)
+        self.assertEqual(asr_base.OPENAI_STT_MP3_MIN_WAV_BYTES, 480_000)
+        self.assertEqual(
+            inspect.signature(audio_proc.encode_wav_to_mp3_bytes).parameters["bitrate_kbps"].default,
+            64,
+        )
+        self.assertEqual(
+            inspect.signature(asr_base._prepare_single_hop_audio).parameters["bitrate_kbps"].default,
+            64,
+        )
+
+        # Direct _prepare_stt_upload_audio helper checks
+        fake_mp3 = b"ID3\x03\x00FAKE_32K_MP3"
+        b64_mp3 = base64.b64encode(fake_mp3).decode("ascii")
+        short_wav = b"RIFF" + (b"\x01" * (audio_proc.SINGLE_HOP_MP3_MIN_WAV_BYTES - 5))
+        long_wav = b"RIFF" + (b"\x01" * audio_proc.SINGLE_HOP_MP3_MIN_WAV_BYTES)
+        b64_short = base64.b64encode(short_wav).decode("ascii")
+        b64_long = base64.b64encode(long_wav).decode("ascii")
+
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=fake_mp3) as m_enc:
+            self.assertEqual(asr_base._prepare_stt_upload_audio(b"", min_wav_bytes=0), (b"", "wav"))
+            self.assertEqual(
+                asr_base._prepare_stt_upload_audio(short_wav, min_wav_bytes=audio_proc.SINGLE_HOP_MP3_MIN_WAV_BYTES),
+                (short_wav, "wav"),
+            )
+            m_enc.assert_not_called()
+            self.assertEqual(
+                asr_base._prepare_stt_upload_audio(long_wav, min_wav_bytes=audio_proc.SINGLE_HOP_MP3_MIN_WAV_BYTES),
+                (fake_mp3, "mp3"),
+            )
+            self.assertEqual(m_enc.call_args.kwargs["bitrate_kbps"], 32)
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=None):
+            self.assertEqual(
+                asr_base._prepare_stt_upload_audio(long_wav, min_wav_bytes=audio_proc.SINGLE_HOP_MP3_MIN_WAV_BYTES),
+                (long_wav, "wav"),
+            )
+
+        env = {"DASHSCOPE_API_KEY": "ali_" + ("m" * 16), "PATH": "/custom/bin"}
+        captured: list[HttpRequest] = []
+
+        def _compat_tx(req: HttpRequest) -> HttpResponse:
+            captured.append(req)
+            return HttpResponse(
+                200,
+                {"content-type": "application/json"},
+                json.dumps({"choices": [{"message": {"content": "百炼兼容结果"}}]}, ensure_ascii=False).encode("utf-8"),
+            )
+
+        def _native_tx(req: HttpRequest) -> HttpResponse:
+            captured.append(req)
+            return HttpResponse(
+                200,
+                {"content-type": "application/json"},
+                json.dumps({"output": {"text": "百炼原生结果"}}, ensure_ascii=False).encode("utf-8"),
+            )
+
+        # 1. >= 96 KB on compat & native routes sends data:audio/mpeg;base64,... (32 kbps) and native parameters.format="mp3"
+        for route_kind, model_id, tx in (
+            ("compat", "qwen3-asr-flash", _compat_tx),
+            ("native", "paraformer-v2", _native_tx),
+        ):
+            with self.subTest(route=route_kind, case="ge_96kb_mp3"):
+                captured.clear()
+                cfg = Config()
+                cfg.asr.provider = "dashscope"
+                cfg.asr.model = model_id
+                with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=fake_mp3) as m_ds:
+                    res = transcribe(long_wav, cfg, env=env, transport=tx)
+                self.assertTrue(res.text)
+                self.assertEqual(m_ds.call_count, 1)
+                self.assertEqual(m_ds.call_args.kwargs["bitrate_kbps"], 32)
+                self.assertEqual(m_ds.call_args.kwargs["env"], env)
+                body = json.loads(captured[0].body.decode("utf-8"))
+                if route_kind == "compat":
+                    self.assertEqual(
+                        body["messages"][-1]["content"][0]["input_audio"]["data"],
+                        f"data:audio/mpeg;base64,{b64_mp3}",
+                    )
+                else:
+                    self.assertEqual(
+                        body["input"]["messages"][-1]["content"][0]["audio"],
+                        f"data:audio/mpeg;base64,{b64_mp3}",
+                    )
+                    self.assertEqual(body["parameters"]["format"], "mp3")
+
+            # 2. < 96 KB skips ffmpeg and sends WAV on both routes
+            with self.subTest(route=route_kind, case="lt_96kb_wav"):
+                captured.clear()
+                cfg = Config()
+                cfg.asr.provider = "dashscope"
+                cfg.asr.model = model_id
+                with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=fake_mp3) as m_ds:
+                    transcribe(short_wav, cfg, env=env, transport=tx)
+                m_ds.assert_not_called()
+                body = json.loads(captured[0].body.decode("utf-8"))
+                if route_kind == "compat":
+                    self.assertEqual(
+                        body["messages"][-1]["content"][0]["input_audio"]["data"],
+                        f"data:audio/wav;base64,{b64_short}",
+                    )
+                else:
+                    self.assertEqual(
+                        body["input"]["messages"][-1]["content"][0]["audio"],
+                        f"data:audio/wav;base64,{b64_short}",
+                    )
+                    self.assertEqual(body["parameters"]["format"], "wav")
+
+            # 3. Missing ffmpeg / encode failure falls back silently to WAV on both routes
+            with self.subTest(route=route_kind, case="no_ffmpeg_fallback_wav"):
+                captured.clear()
+                cfg = Config()
+                cfg.asr.provider = "dashscope"
+                cfg.asr.model = model_id
+                with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=None) as m_ds:
+                    transcribe(long_wav, cfg, env=env, transport=tx)
+                self.assertEqual(m_ds.call_count, 1)
+                body = json.loads(captured[0].body.decode("utf-8"))
+                if route_kind == "compat":
+                    self.assertEqual(
+                        body["messages"][-1]["content"][0]["input_audio"]["data"],
+                        f"data:audio/wav;base64,{b64_long}",
+                    )
+                else:
+                    self.assertEqual(
+                        body["input"]["messages"][-1]["content"][0]["audio"],
+                        f"data:audio/wav;base64,{b64_long}",
+                    )
+                    self.assertEqual(body["parameters"]["format"], "wav")
+
+        # 4. Recitation rescue re-run reuses already-encoded MP3 data_uri & audio_fmt (strictly 1 ffmpeg call)
+        recite_ctx = AsrContext(
+            hotwords=("AlphaTerm", "BetaTerm", "GammaTerm", "DeltaTerm", "EpsilonTerm", "ZetaTerm", "EtaTerm", "ThetaTerm")
+        )
+        recite_text = "AlphaTerm, BetaTerm, GammaTerm, DeltaTerm, EpsilonTerm, ZetaTerm, EtaTerm, ThetaTerm"
+        for route_kind, model_id in (("compat", "qwen3-asr-flash"), ("native", "paraformer-v2")):
+            with self.subTest(route=route_kind, case="recitation_rescue_single_encode"):
+                captured.clear()
+                call_n = [0]
+
+                def _rescue_tx(req: HttpRequest) -> HttpResponse:
+                    captured.append(req)
+                    call_n[0] += 1
+                    txt = recite_text if call_n[0] == 1 else "正常口述文本"
+                    if route_kind == "compat":
+                        payload_out = {"choices": [{"message": {"content": txt}}]}
+                    else:
+                        payload_out = {"output": {"text": txt}}
+                    return HttpResponse(200, {"content-type": "application/json"}, json.dumps(payload_out).encode("utf-8"))
+
+                cfg_r = Config()
+                cfg_r.asr.provider = "dashscope"
+                cfg_r.asr.model = model_id
+                with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=fake_mp3) as m_r:
+                    res_r = transcribe(long_wav, cfg_r, env=env, context=recite_ctx, transport=_rescue_tx)
+                self.assertEqual(res_r.text, "正常口述文本")
+                self.assertTrue(res_r.recitation_rescued)
+                self.assertEqual(m_r.call_count, 1)
+                self.assertEqual(len(captured), 2)
+                for req in captured:
+                    b = json.loads(req.body.decode("utf-8"))
+                    if route_kind == "compat":
+                        self.assertEqual(b["messages"][-1]["content"][0]["input_audio"]["data"], f"data:audio/mpeg;base64,{b64_mp3}")
+                    else:
+                        self.assertEqual(b["input"]["messages"][-1]["content"][0]["audio"], f"data:audio/mpeg;base64,{b64_mp3}")
+                        self.assertEqual(b["parameters"]["format"], "mp3")
+
+        # 5. Pre-compression exhausting deadline -> budget_timeout, request_sent=False, 0 HTTP calls
+        ds_clock = [100.0]
+        captured.clear()
+        cfg_t = Config()
+        cfg_t.asr.provider = "dashscope"
+        prov_t = create_asr_provider(
+            cfg_t, resolve_credentials(cfg_t, env), env=env, transport=_compat_tx, clock_fn=lambda: ds_clock[0]
+        )
+
+        def _burn_budget(_wav: bytes, **_kw: object) -> bytes:
+            ds_clock[0] += 1.5
+            return fake_mp3
+
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", side_effect=_burn_budget):
+            with self.assertRaises(AsrError) as exc_after:
+                prov_t.transcribe(long_wav, deadline=101.0)
+        self.assertFalse(exc_after.exception.request_sent)
+        self.assertEqual(exc_after.exception.retry_kind, "never")
+        self.assertEqual(exc_after.exception.retry_reason, "budget_timeout")
+        self.assertEqual(captured, [])
+
+        # Deadline exhausted before pre-compression -> 0 ffmpeg calls, 0 HTTP calls
+        ds_clock[0] = 200.0
+        orig_coerce = asr_providers._coerce_context
+
+        def _slow_coerce(*a: object, **kw: object) -> object:
+            ds_clock[0] += 1.2
+            return orig_coerce(*a, **kw)  # type: ignore[arg-type]
+
+        with (
+            mock.patch("agent_voice_input.asr_providers._coerce_context", side_effect=_slow_coerce),
+            mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes") as m_never,
+        ):
+            with self.assertRaises(AsrError) as exc_before:
+                prov_t.transcribe(long_wav, deadline=201.0)
+        m_never.assert_not_called()
+        self.assertFalse(exc_before.exception.request_sent)
+        self.assertEqual(exc_before.exception.retry_reason, "budget_timeout")
+        self.assertEqual(captured, [])
+
+        # 6. Cancellation during pre-compression aborts immediately before Base64 & HTTP
+        ds_clock[0] = 300.0
+        tok = CancelToken()
+
+        def _cancel_in_enc(_wav: bytes, **_kw: object) -> bytes:
+            ds_clock[0] += 0.4
+            tok.cancel("user_cancel")
+            return fake_mp3
+
+        with (
+            mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", side_effect=_cancel_in_enc),
+            mock.patch("agent_voice_input.asr_providers.base64.b64encode") as b64_mock,
+        ):
+            res_c = prov_t.transcribe(long_wav, cancel_token=tok)
+        self.assertEqual(res_c.text, "")
+        self.assertEqual(res_c.latency_ms, 400)
+        self.assertEqual(captured, [])
+        b64_mock.assert_not_called()
+
+    def test_openai_official_vs_third_party_32k_mp3_precompression_and_budget(self) -> None:
+        from agent_voice_input import asr_base, asr_providers
+        from agent_voice_input.cancel import CancelToken
+
+        # 1. Exact _is_official_openai_audio_endpoint contract
+        for prov_name, base_url in (
+            ("openai", "https://api.openai.com/v1"),
+            ("openai", "https://api.openai.com/v1/"),
+            ("openai", "https://api.openai.com/v1/audio/transcriptions"),
+            ("openai", "https://api.openai.com/v1/audio/transcriptions/"),
+            ("openai", "https://api.openai.com:443/v1/audio/transcriptions"),
+            ("OPENAI", "HTTPS://API.OPENAI.COM/v1/audio/transcriptions"),
+        ):
+            self.assertTrue(
+                asr_providers._is_official_openai_audio_endpoint(prov_name, base_url),
+                f"expected True for ({prov_name!r}, {base_url!r})",
+            )
+        for prov_name, base_url in (
+            ("openai", ""),
+            ("openai", "https://api.openai.com/v1//"),
+            ("openai", "https://api.openai.com/v1//audio/transcriptions"),
+            ("openai", "https://api.openai.com/v1/audio/transcriptions//"),
+            ("openai", "https://api.openai.com/V1/audio/transcriptions"),
+            ("openai", "https://api.openai.com/v1/AUDIO/TRANSCRIPTIONS"),
+            ("openai", "https://api.openai.com/v1?foo=bar"),
+            ("openai", "https://api.openai.com/v1/audio/transcriptions?foo=bar"),
+            ("openai", "https://user:pass@api.openai.com/v1"),
+            ("openai", "https://user@api.openai.com/v1/audio/transcriptions"),
+            ("openai", "https://api.openai.com/v1/responses"),
+            ("openai", "https://api.openai.com/v1/responses/"),
+            ("openai", "https://api.openai.com/v1/responses/audio/transcriptions"),
+            ("openai", "https://api.openai.com/v1/responses//audio/transcriptions"),
+            ("openai", "https://api.openai.com:8443/v1"),
+            ("openai", "http://api.openai.com/v1"),
+            ("openai", "https://proxy.example.com/v1"),
+            ("openai-compatible", "https://api.openai.com/v1"),
+            ("groq", "https://api.groq.com/openai/v1"),
+            ("siliconflow", "https://api.siliconflow.cn/v1"),
+        ):
+            self.assertFalse(
+                asr_providers._is_official_openai_audio_endpoint(prov_name, base_url),
+                f"expected False for ({prov_name!r}, {base_url!r})",
+            )
+
+        fake_mp3 = b"ID3\x03\x00OAI_32K_MP3_BYTES"
+        short_wav = b"RIFF" + (b"\x02" * (asr_base.OPENAI_STT_MP3_MIN_WAV_BYTES - 5))
+        long_wav = b"RIFF" + (b"\x02" * asr_base.OPENAI_STT_MP3_MIN_WAV_BYTES)
+        env = {
+            "OPENAI_API_KEY": "sk-oai-" + ("a" * 16),
+            "GROQ_API_KEY": "gsk-" + ("b" * 16),
+            "SILICONFLOW_API_KEY": "sk-sf-" + ("c" * 16),
+            "DEEPSEEK_API_KEY": "sk-ds-" + ("d" * 16),
+        }
+        ctx = AsrContext(hotwords=["OpenAI", "Whisper"], dialog_text="recent context")
+        captured: list[HttpRequest] = []
+
+        def _ok_tx(req: HttpRequest) -> HttpResponse:
+            captured.append(req)
+            return HttpResponse(200, {"content-type": "application/json"}, b'{"text":"ok"}')
+
+        # 2. Official OpenAI (default empty base_url, /v1, /v1/audio/transcriptions) >= 480 KB
+        #    uploads audio.mp3 + audio/mpeg on BOTH gpt-transcribe* and generic Whisper paths
+        for base_url in ("", "https://api.openai.com/v1", "https://api.openai.com/v1/audio/transcriptions"):
+            for model_id in ("gpt-transcribe", "whisper-1", "gpt-4o-transcribe"):
+                with self.subTest(base_url=base_url, model=model_id):
+                    captured.clear()
+                    cfg = Config()
+                    cfg.asr.provider = "openai"
+                    cfg.asr.base_url = base_url
+                    cfg.asr.model = model_id
+                    with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=fake_mp3) as m_enc:
+                        res = transcribe(long_wav, cfg, env=env, context=ctx, transport=_ok_tx)
+                    self.assertEqual(res.text, "ok")
+                    self.assertEqual(m_enc.call_count, 1)
+                    self.assertEqual(m_enc.call_args.kwargs["bitrate_kbps"], 32)
+                    body = captured[0].body
+                    self.assertIn(b'filename="audio.mp3"\r\nContent-Type: audio/mpeg\r\n\r\n' + fake_mp3, body)
+                    self.assertNotIn(b'filename="audio.wav"', body)
+                    if model_id == "gpt-transcribe":
+                        self.assertIn(b'name="keywords[]"\r\n\r\nOpenAI', body)
+                    else:
+                        self.assertIn(b'name="prompt"\r\n\r\n', body)
+
+        # 3. Official OpenAI < 480 KB skips ffmpeg; >= 480 KB with no ffmpeg falls back to audio.wav
+        for case_name, wav_in, enc_ret, exp_calls in (
+            ("lt_480kb", short_wav, fake_mp3, 0),
+            ("no_ffmpeg", long_wav, None, 1),
+        ):
+            with self.subTest(case=case_name):
+                captured.clear()
+                cfg = Config()
+                cfg.asr.provider = "openai"
+                cfg.asr.model = "gpt-transcribe"
+                with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=enc_ret) as m_enc:
+                    transcribe(wav_in, cfg, env=env, context=ctx, transport=_ok_tx)
+                self.assertEqual(m_enc.call_count, exp_calls)
+                self.assertIn(b'filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n', captured[0].body)
+                self.assertNotIn(b'filename="audio.mp3"', captured[0].body)
+
+        # 4. Non-official OpenAI proxy, openai-compatible, groq, siliconflow, and deepseek
+        #    MUST stay on audio.wav even when >= 480 KB (0 ffmpeg calls)
+        for prov_name, base_url, model_id in (
+            ("openai", "https://proxy.example.com/v1", "gpt-transcribe"),
+            ("openai", "https://proxy.example.com/v1", "whisper-1"),
+            ("openai-compatible", "https://api.openai.com/v1", "whisper-1"),
+            ("openai-compatible", "https://proxy.example.com/v1", "gpt-4o-mini-transcribe"),
+            ("groq", "", "whisper-large-v3-turbo"),
+            ("siliconflow", "", "FunAudioLLM/SenseVoiceSmall"),
+            ("deepseek", "", "deepseek-asr"),
+        ):
+            with self.subTest(provider=prov_name, base_url=base_url, model=model_id):
+                captured.clear()
+                cfg = Config()
+                cfg.asr.provider = prov_name
+                cfg.asr.base_url = base_url
+                cfg.asr.model = model_id
+                with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=fake_mp3) as m_enc:
+                    transcribe(long_wav, cfg, env=env, context=ctx, transport=_ok_tx)
+                m_enc.assert_not_called()
+                self.assertIn(b'filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n', captured[0].body)
+                self.assertNotIn(b'filename="audio.mp3"', captured[0].body)
+
+        # 5. Official OpenAI pre-compression exhausting deadline -> budget_timeout, request_sent=False, 0 HTTP calls
+        oai_clock = [500.0]
+        captured.clear()
+        cfg_b = Config()
+        cfg_b.asr.provider = "openai"
+        cfg_b.asr.model = "gpt-transcribe"
+        prov_b = create_asr_provider(
+            cfg_b, resolve_credentials(cfg_b, env), env=env, transport=_ok_tx, clock_fn=lambda: oai_clock[0]
+        )
+
+        def _oai_burn(_wav: bytes, **_kw: object) -> bytes:
+            oai_clock[0] += 1.5
+            return fake_mp3
+
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", side_effect=_oai_burn):
+            with self.assertRaises(AsrError) as exc_b:
+                prov_b.transcribe(long_wav, deadline=501.0)
+        self.assertFalse(exc_b.exception.request_sent)
+        self.assertEqual(exc_b.exception.retry_kind, "never")
+        self.assertEqual(exc_b.exception.retry_reason, "budget_timeout")
+        self.assertEqual(captured, [])
+
+        # Cancellation during official OpenAI pre-compression -> empty result, 0 HTTP calls
+        oai_clock[0] = 600.0
+        tok = CancelToken()
+
+        def _oai_cancel(_wav: bytes, **_kw: object) -> bytes:
+            oai_clock[0] += 0.3
+            tok.cancel("user_cancel")
+            return fake_mp3
+
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", side_effect=_oai_cancel):
+            res_c = prov_b.transcribe(long_wav, cancel_token=tok)
+        self.assertEqual(res_c.text, "")
+        self.assertEqual(res_c.latency_ms, 300)
+        self.assertEqual(captured, [])
 
 
 class SessionCtxTests(unittest.TestCase):

@@ -8,10 +8,10 @@
 
 | 渠道 | 默认模型 | 热词 / 上下文能力 | 核心特点与适用场景 |
 | :--- | :--- | :--- | :--- |
-| **阿里百炼 (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 词 / 1,800 字**热词 + 近期对话 | 中文与中英混排主力；热词容量宽裕、延迟稳（[取 Key 控制台](https://bailian.console.aliyun.com/)） |
-| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2.5` | 原生 `keyterms`（`mai-transcribe-2.5` **1,000 词**；其余已验证模型 50 词） | 约 **`$0.10/小时`**；64 kbps MP3 预压缩（无 `ffmpeg` 自动回退 WAV），综合准确率高且原生吃全量热词，`auto` 首位优先（[取 Key 控制台](https://openrouter.ai/keys)） |
+| **阿里百炼 (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 词 / 1,800 字**热词 + 近期对话 | 中文与中英混排主力；`>= 3s` 启用 32 kbps MP3 预压缩（无 `ffmpeg` 自动回退 WAV），热词容量宽裕、延迟稳（[取 Key 控制台](https://bailian.console.aliyun.com/)） |
+| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2.5` | 原生 `keyterms`（`mai-transcribe-2.5` **1,000 词**；其余已验证模型 50 词） | 约 **`$0.10/小时`**；32 kbps MP3 预压缩（无 `ffmpeg` 自动回退 WAV），综合准确率高且原生吃全量热词，`auto` 首位优先（[取 Key 控制台](https://openrouter.ai/keys)） |
 | **豆包语音 (`doubao`)** `✅` | `bigmodel` | **50 词 / 1,000 字**热词 + 对话 | 国内低延迟替代；单头 `DOUBAO_SPEECH_API_KEY` 免填 `APP_ID` |
-| **OpenAI (`openai`)** `✅` | `gpt-transcribe` *（亦支持 `gpt-4o-transcribe`）* | 原生 `keywords[]`（`gpt-transcribe` 支持 **50 词**） | 纯英文与多语种主力；可同源搭配 `gpt-6.1-terra` 精修 |
+| **OpenAI (`openai`)** `✅` | `gpt-transcribe` *（亦支持 `gpt-4o-transcribe`）* | 原生 `keywords[]`（`gpt-transcribe` 支持 **50 词**） | 纯英文与多语种主力；官方端点 `>= 15s` 启用 32 kbps MP3 预压缩（无 `ffmpeg` 自动回退 WAV），可同源搭配 `gpt-6.1-terra` 精修 |
 | **DeepSeek (`deepseek`)** `✅` | `deepseek-asr` | 不支持热词 *（依赖二阶段精修）* | 官方 `/v1/tools/asr`，21 语言自动识别；极低成本单 Key 两段式 |
 | **Google Gemini (`gemini`)** `✅` | `gemini-3.7-flash` | 二阶段同级 **350 条 / 3,000 字** + 50K 上下文 | 原生**单跳**多模态音频 + 上下文精修直出（自动跳过二阶段） |
 
@@ -50,7 +50,7 @@
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *（或单跳 `qwen3.8-omni-flash`）* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *（兼容 `ALI_API_KEY`）* |
 | **`doubao`** | `asr` | `✅` | `bigmodel` | — | `DOUBAO_SPEECH_API_KEY` *（单头 `X-Api-Key` 免 `APP_ID`；兼容旧 `DOUBAO_ASR_API_KEY` 或双头 `DOUBAO_ASR_APP_ID` + `DOUBAO_ASR_API_KEY`；`asr.doubao_resource_id = "auto"` 优先同步 `volc.bigasr.auc_turbo`，未开通时自动回退并缓存 `volc.seedasr.auc` / `volc.bigasr.auc`）* |
 | **`volcengine`** | `refiner` | `✅` | — | `doubao-seed-2-0-mini-260428` | `ARK_API_KEY` *（兼容 `VOLCENGINE_API_KEY`, `HUOSHAN_API_KEY`）* |
-| **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2.5` *（约 `$0.10/小时`，64 kbps MP3 预压缩，原生 `keyterms` 最高 1,000 词）* | `google/gemini-3.8-flash` *（默认 `effort = "low"`）* | `OPENROUTER_API_KEY` |
+| **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2.5` *（约 `$0.10/小时`，32 kbps MP3 预压缩，原生 `keyterms` 最高 1,000 词）* | `google/gemini-3.8-flash` *（默认 `effort = "low"`）* | `OPENROUTER_API_KEY` |
 | **`gemini`** | `asr`, `refiner` | `✅` | `gemini-3.7-flash` *（单跳）* | `gemini-3.7-flash` | `GEMINI_API_KEY` |
 | **`openai`** | `asr`, `refiner` | `✅` | `gpt-transcribe` *（或单跳 `gpt-audio-1.5` / `gpt-audio-mini`）* | `gpt-6.1-terra` *（默认 `effort = "low"`）* | `OPENAI_API_KEY` |
 | **`groq`** | `asr`, `refiner` | `🧪` | `whisper-large-v3-turbo` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |

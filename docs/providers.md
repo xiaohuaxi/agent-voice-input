@@ -8,10 +8,10 @@
 
 | Provider | Default Model | Hotwords / Context | Highlights & Best Fit |
 | :--- | :--- | :--- | :--- |
-| **Alibaba Bailian (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 terms / 1,800 chars** + recent dialogue | Top choice for Chinese & mixed CN/EN dictation; wide hotword capacity and low latency ([API Key Console](https://bailian.console.aliyun.com/)) |
-| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2.5` | Native `keyterms` (**1,000 terms** on `mai-transcribe-2.5`; 50 on other verified models) | ~`$0.10/hr` base rate; 64 kbps MP3 pre-compression (WAV fallback); top accuracy + native keyterms; preferred `auto` default ([API Keys](https://openrouter.ai/keys)) |
+| **Alibaba Bailian (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 terms / 1,800 chars** + recent dialogue | Top choice for Chinese & mixed CN/EN dictation; 32 kbps MP3 pre-compression (`>= 3s`, WAV fallback); wide hotword capacity and low latency ([API Key Console](https://bailian.console.aliyun.com/)) |
+| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2.5` | Native `keyterms` (**1,000 terms** on `mai-transcribe-2.5`; 50 on other verified models) | ~`$0.10/hr` base rate; 32 kbps MP3 pre-compression (WAV fallback); top accuracy + native keyterms; preferred `auto` default ([API Keys](https://openrouter.ai/keys)) |
 | **Doubao (`doubao`)** `✅` | `bigmodel` | **50 terms / 1,000 chars** + dialogue | Fast Mainland China alternative; single-header `DOUBAO_SPEECH_API_KEY` (no `APP_ID` required) |
-| **OpenAI (`openai`)** `✅` | `gpt-transcribe` *(also `gpt-4o-transcribe`)* | Native `keywords[]` (**50 terms** on `gpt-transcribe`) | Strong English & multilingual STT; pairs natively with `gpt-6.1-terra` refinement |
+| **OpenAI (`openai`)** `✅` | `gpt-transcribe` *(also `gpt-4o-transcribe`)* | Native `keywords[]` (**50 terms** on `gpt-transcribe`) | Strong English & multilingual STT; 32 kbps MP3 pre-compression on official endpoints (`>= 15s`, WAV fallback); pairs natively with `gpt-6.1-terra` refinement |
 | **DeepSeek (`deepseek`)** `✅` | `deepseek-asr` | None *(rely on Stage 2 refiner)* | Official `/v1/tools/asr` with 21-language auto-detect; ultra-low cost single-key two-stage |
 | **Google Gemini (`gemini`)** `✅` | `gemini-3.7-flash` | Stage 2-grade **350 items / 3,000 chars** + 50K context | Native **single-hop** multimodal audio + context refinement (skips Stage 2) |
 
@@ -50,7 +50,7 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *(or single-hop `qwen3.8-omni-flash`)* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *(compat: `ALI_API_KEY`)* |
 | **`doubao`** | `asr` | `✅` | `bigmodel` | — | `DOUBAO_SPEECH_API_KEY` *(single-header `X-Api-Key`, no `APP_ID` needed; compat: `DOUBAO_ASR_API_KEY` or legacy `DOUBAO_ASR_APP_ID` + `DOUBAO_ASR_API_KEY`; `asr.doubao_resource_id = "auto"` prefers sync `volc.bigasr.auc_turbo` with cached fallback to `volc.seedasr.auc` / `volc.bigasr.auc`)* |
 | **`volcengine`** | `refiner` | `✅` | — | `doubao-seed-2-0-mini-260428` | `ARK_API_KEY` *(compat: `VOLCENGINE_API_KEY`, `HUOSHAN_API_KEY`)* |
-| **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2.5` *(~$0.10/hr, 64 kbps MP3 upload, native `keyterms` up to 1,000 terms)* | `google/gemini-3.8-flash` *(default `effort = "low"`)* | `OPENROUTER_API_KEY` |
+| **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2.5` *(~$0.10/hr, 32 kbps MP3 upload, native `keyterms` up to 1,000 terms)* | `google/gemini-3.8-flash` *(default `effort = "low"`)* | `OPENROUTER_API_KEY` |
 | **`gemini`** | `asr`, `refiner` | `✅` | `gemini-3.7-flash` *(single-hop)* | `gemini-3.7-flash` | `GEMINI_API_KEY` |
 | **`openai`** | `asr`, `refiner` | `✅` | `gpt-transcribe` *(or single-hop `gpt-audio-1.5` / `gpt-audio-mini`)* | `gpt-6.1-terra` *(default `effort = "low"`)* | `OPENAI_API_KEY` |
 | **`groq`** | `asr`, `refiner` | `🧪` | `whisper-large-v3-turbo` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |

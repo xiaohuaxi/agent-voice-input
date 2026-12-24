@@ -27,6 +27,7 @@ import uuid
 import wave
 
 from .asr_base import (
+    OPENAI_STT_MP3_MIN_WAV_BYTES,
     AsrError,
     BaseAsrProvider,
     _coerce_context,
@@ -44,6 +45,7 @@ from .asr_base import (
     effective_single_hop_timeout_sec,
 )
 from .asr_doubao import DoubaoAsrProvider
+from .audio_proc import SINGLE_HOP_MP3_MIN_WAV_BYTES
 from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
 from .config import (
     DASHSCOPE_COMPAT_BASE_URL,
@@ -57,6 +59,7 @@ from .config import (
     is_dashscope_native_multimodal_model,
     is_dashscope_omni_chat_model,
     is_gemini_native_url,
+    is_openai_official_url,
     normalize_asr_provider,
     resolve_asr_api,
     resolve_credentials,
@@ -229,9 +232,6 @@ class DashScopeAsrProvider(BaseAsrProvider):
         ctx_text, kept_terms = _compose_context_text_with_kept(
             ctx, max_chars=3800, max_dialog_chars=2000
         )
-        b64_wav = base64.b64encode(wav_bytes).decode("ascii")
-        data_uri = f"data:audio/wav;base64,{b64_wav}"
-
         use_native = is_dashscope_native_multimodal_model(model, self.cfg.asr.base_url)
         url = _resolve_dashscope_url(self.cfg.asr.base_url, use_native=use_native)
         headers = {
@@ -240,11 +240,35 @@ class DashScopeAsrProvider(BaseAsrProvider):
         }
         pacer_key = make_rate_pacer_key(self.provider_name, url, cred.value)
 
+        t0 = self.clock_fn()
         eff_timeout = float(self.cfg.asr.timeout_sec)
-        t0, eff_deadline = self._resolve_deadline(
+        audio_bytes, audio_fmt, pre_cancelled = self._precompress_stt_audio(
+            wav_bytes,
+            min_wav_bytes=SINGLE_HOP_MP3_MIN_WAV_BYTES,
+            stage="transcribe",
+            eff_timeout=eff_timeout,
+            deadline=deadline,
+            extra_secrets=(cred.value,),
+            is_cancelled=eff_cancelled,
+            cancel_token=cancel_token,
+        )
+        if pre_cancelled:
+            return AsrResult(
+                text="",
+                provider=self.provider_name,
+                model=model,
+                latency_ms=max(0, int(round((self.clock_fn() - t0) * 1000))),
+                is_single_hop_refined=False,
+            )
+        mime_type = "audio/mpeg" if audio_fmt == "mp3" else "audio/wav"
+        b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+        data_uri = f"data:{mime_type};base64,{b64_audio}"
+
+        _, eff_deadline = self._resolve_deadline(
             eff_timeout, deadline, stage="transcribe", extra_secrets=(cred.value,)
         )
         route_fn = self._call_native_route if use_native else self._call_compat_route
+        route_extra: dict[str, Any] = {"audio_fmt": audio_fmt} if use_native else {}
         retry_reasons: list[str] = []
         raw_text, retries_used, cancelled = self._execute_with_retry(
             deadline=eff_deadline,
@@ -264,6 +288,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
                 pacer_key=pacer_key,
                 is_cancelled=eff_cancelled,
                 cancel_token=cancel_token,
+                **route_extra,
             ),
         )
         text = "" if cancelled else strip_lenticular_artifacts(raw_text).strip()
@@ -300,6 +325,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
                         pacer_key=pacer_key,
                         is_cancelled=eff_cancelled,
                         cancel_token=cancel_token,
+                        **route_extra,
                     ),
                 )
                 retries_used += rescue_retries
@@ -434,6 +460,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
         ctx_text: str,
         secret: str,
         *,
+        audio_fmt: str = "wav",
         timeout_sec: float | None = None,
         deadline: float | None = None,
         pacer_key: str = "",
@@ -448,7 +475,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
             "model": model,
             "input": {"messages": messages},
             "parameters": {
-                "format": "wav",
+                "format": audio_fmt,
                 "sample_rate": 16000,
                 "asr_options": {"enable_itn": True},
             },
@@ -896,6 +923,17 @@ def _is_openai_gpt_transcribe_model(provider_name: str, model: str) -> bool:
     return slug == "gpt-transcribe" or slug.startswith("gpt-transcribe-")
 
 
+def _is_official_openai_audio_endpoint(provider_name: str, base: str) -> bool:
+    if (provider_name or "").strip().lower() != "openai":
+        return False
+    b = (base or "").strip(" ")
+    if b.endswith("/"):
+        b = b[:-1]
+    if b.endswith("/audio/transcriptions"):
+        b = b[: -len("/audio/transcriptions")]
+    return not b.endswith("/") and is_openai_official_url(b, allow_empty=False) and not b.endswith("/responses")
+
+
 OPENROUTER_ASR_MAX_CHUNK_SEC = 300.0
 
 
@@ -959,40 +997,25 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
         if self.provider_name == "openrouter":
             # OpenRouter /api/v1/audio/transcriptions accepts JSON input_audio (raw Base64 mp3/wav),
             # ignores Whisper 'prompt', and supports 'keyterms' on verified upstream STT models.
-            # Pre-compress to 64 kbps mono MP3 when ffmpeg is available; gracefully fall back to WAV.
-            pre_budget = (
-                max(0.0, deadline - self.clock_fn()) if deadline is not None else eff_timeout
-            )
-            if deadline is not None and pre_budget <= 0.0:
-                raise self._fail(
-                    f"{self.provider_name} audio/transcriptions timed out before audio pre-compression",
-                    extra_secrets=secrets,
-                    retry_kind="never",
-                    retry_reason="budget_timeout",
-                    request_sent=False,
-                )
-            audio_bytes, audio_fmt = _prepare_openrouter_stt_audio(
+            # Pre-compress to 32 kbps mono MP3 when ffmpeg is available; gracefully fall back to WAV.
+            audio_bytes, audio_fmt, pre_cancelled = self._precompress_stt_audio(
                 wav_bytes,
-                timeout_sec=min(15.0, max(0.005, pre_budget)),
-                env=self.env,
+                min_wav_bytes=0,
+                stage="audio/transcriptions",
+                eff_timeout=eff_timeout,
+                deadline=deadline,
+                extra_secrets=secrets,
                 is_cancelled=eff_cancelled,
                 cancel_token=cancel_token,
+                prepare_fn=_prepare_openrouter_stt_audio,
             )
-            if eff_cancelled is not None and eff_cancelled():
+            if pre_cancelled:
                 return AsrResult(
                     text="",
                     provider=self.provider_name,
                     model=model,
                     latency_ms=max(0, int(round((self.clock_fn() - t0) * 1000))),
                     is_single_hop_refined=False,
-                )
-            if deadline is not None and self.clock_fn() >= deadline:
-                raise self._fail(
-                    f"{self.provider_name} audio/transcriptions timed out after audio pre-compression",
-                    extra_secrets=secrets,
-                    retry_kind="never",
-                    retry_reason="budget_timeout",
-                    request_sent=False,
                 )
             b64_audio = base64.b64encode(audio_bytes).decode("ascii")
             json_payload: dict[str, Any] = {
@@ -1008,39 +1031,57 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
                     json_payload["keyterms"] = list(kt_budget.kept)
             headers["Content-Type"] = "application/json"
             body = json.dumps(json_payload, ensure_ascii=False).encode("utf-8")
-        elif _is_openai_gpt_transcribe_model(self.provider_name, model):
-            # Native OpenAI gpt-transcribe accepts repeated multipart keywords[] (<=50 sanitized terms)
-            # separately from concise dialog/git prompt context.
-            fields: list[tuple[str, str]] = [
-                ("model", model),
-                ("response_format", "json"),
-            ]
-            if _has_any_hotwords(ctx):
-                kw_budget = project_stage1_hotwords(
-                    ctx, "openai", model=model, api="audio-transcriptions"
-                )
-                for kw in kw_budget.kept:
-                    fields.append(("keywords[]", kw))
-            prompt = _compose_stt_prompt_text(ctx, max_chars=2000, include_hotwords=False)
-            if prompt:
-                fields.append(("prompt", prompt))
-            content_type, body = _encode_multipart_formdata(
-                fields,
-                ("file", "audio.wav", "audio/wav", wav_bytes),
-            )
-            headers["Content-Type"] = content_type
         else:
-            prompt = _compose_stt_prompt_text(ctx, max_chars=2000)
-            fields = [
-                ("model", model),
-                ("response_format", "json"),
-            ]
-            if prompt:
-                fields.append(("prompt", prompt))
-            content_type, body = _encode_multipart_formdata(
-                fields,
-                ("file", "audio.wav", "audio/wav", wav_bytes),
+            upload_bytes, upload_fmt = wav_bytes, "wav"
+            if _is_official_openai_audio_endpoint(self.provider_name, base):
+                upload_bytes, upload_fmt, pre_cancelled = self._precompress_stt_audio(
+                    wav_bytes,
+                    min_wav_bytes=OPENAI_STT_MP3_MIN_WAV_BYTES,
+                    stage="audio/transcriptions",
+                    eff_timeout=eff_timeout,
+                    deadline=deadline,
+                    extra_secrets=secrets,
+                    is_cancelled=eff_cancelled,
+                    cancel_token=cancel_token,
+                )
+                if pre_cancelled:
+                    return AsrResult(
+                        text="",
+                        provider=self.provider_name,
+                        model=model,
+                        latency_ms=max(0, int(round((self.clock_fn() - t0) * 1000))),
+                        is_single_hop_refined=False,
+                    )
+            file_field = (
+                ("file", "audio.mp3", "audio/mpeg", upload_bytes)
+                if upload_fmt == "mp3"
+                else ("file", "audio.wav", "audio/wav", upload_bytes)
             )
+            if _is_openai_gpt_transcribe_model(self.provider_name, model):
+                # Native OpenAI gpt-transcribe accepts repeated multipart keywords[] (<=50 sanitized terms)
+                # separately from concise dialog/git prompt context.
+                fields: list[tuple[str, str]] = [
+                    ("model", model),
+                    ("response_format", "json"),
+                ]
+                if _has_any_hotwords(ctx):
+                    kw_budget = project_stage1_hotwords(
+                        ctx, "openai", model=model, api="audio-transcriptions"
+                    )
+                    for kw in kw_budget.kept:
+                        fields.append(("keywords[]", kw))
+                prompt = _compose_stt_prompt_text(ctx, max_chars=2000, include_hotwords=False)
+                if prompt:
+                    fields.append(("prompt", prompt))
+            else:
+                prompt = _compose_stt_prompt_text(ctx, max_chars=2000)
+                fields = [
+                    ("model", model),
+                    ("response_format", "json"),
+                ]
+                if prompt:
+                    fields.append(("prompt", prompt))
+            content_type, body = _encode_multipart_formdata(fields, file_field)
             headers["Content-Type"] = content_type
 
         _, eff_deadline = self._resolve_deadline(
