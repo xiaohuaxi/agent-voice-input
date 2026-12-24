@@ -10528,7 +10528,15 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             def close(self) -> None:
                 pass
 
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            unittest.mock.patch(
+                "agent_voice_input.session_registry.ps_proc_info",
+                side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
+                if p == os.getpid()
+                else None,
+            ),
+        ):
             tmp = Path(td)
             home = tmp / "private_home"
             rt = tmp / "rt"
@@ -10922,7 +10930,15 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 self.fg_calls += 1
                 return self.fg
 
-        with tempfile.TemporaryDirectory(prefix="avi-pr-", dir="/tmp") as td:
+        with (
+            tempfile.TemporaryDirectory(prefix="avi-pr-", dir="/tmp") as td,
+            unittest.mock.patch(
+                "agent_voice_input.session_registry.ps_proc_info",
+                side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
+                if p == os.getpid()
+                else None,
+            ),
+        ):
             tmp = Path(td)
             os.chmod(tmp, 0o700)
             home = tmp / "home"
@@ -11723,7 +11739,15 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
     def test_probe_route_isolated_tracker_does_not_pollute_ide_disambiguation(self) -> None:
         from agent_voice_input.daemon import _Stage1State, _resolve_stage1_context
 
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            unittest.mock.patch(
+                "agent_voice_input.session_registry.ps_proc_info",
+                side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
+                if p == os.getpid()
+                else None,
+            ),
+        ):
             tmp = Path(td)
             home = tmp / "home"
             rt = tmp / "rt"
@@ -12011,7 +12035,15 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     daemon.close()
 
     def test_probe_route_uses_readonly_active_cwds_snapshot_without_mutating_tracker(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            unittest.mock.patch(
+                "agent_voice_input.session_registry.ps_proc_info",
+                side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
+                if p == os.getpid()
+                else None,
+            ),
+        ):
             tmp = Path(td)
             home = tmp / "home"
             rt = tmp / "rt"
@@ -12427,7 +12459,15 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 daemon.close()
 
     def test_selftest_wav_no_telemetry_isolates_tracker_and_preserves_live_ssh_prefetch(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            unittest.mock.patch(
+                "agent_voice_input.session_registry.ps_proc_info",
+                side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
+                if p == os.getpid()
+                else None,
+            ),
+        ):
             tmp = Path(td)
             home = tmp / "home"
             rt = tmp / "rt"

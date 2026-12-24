@@ -1351,12 +1351,41 @@ def _classify_interactive_cli(comm: str, argv: Sequence[str]) -> str | None:
     return cli_kind
 
 
+def _classify_proc_cli_with_status(proc_pid_dir: Path) -> tuple[str, str | None]:
+    """Return ``('ok', cli_or_none)``, ``('gone', None)``, or ``('error', None)`` for ``/proc/<pid>``."""
+    try:
+        stat_txt = (proc_pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return "error", None
+    else:
+        rpar = stat_txt.rfind(")")
+        if rpar != -1:
+            fields = stat_txt[rpar + 2 :].split()
+            if fields and fields[0] in ("Z", "X", "x"):
+                return "ok", None
+    try:
+        comm = (proc_pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        comm = ""
+    except OSError:
+        return "error", None
+    try:
+        raw_cmd = (proc_pid_dir / "cmdline").read_bytes()
+    except FileNotFoundError:
+        return "gone", None
+    except OSError:
+        return "error", None
+    argv = [a.decode("utf-8", errors="ignore") for a in raw_cmd.split(b"\x00") if a]
+    if not argv:
+        return "ok", None
+    return "ok", _classify_interactive_cli(comm, argv)
+
+
 def _classify_proc_cli(proc_pid_dir: Path) -> str | None:
-    comm = _read_proc_comm(proc_pid_dir)
-    argv = _read_proc_cmdline_args(proc_pid_dir)
-    if not comm and not argv:
-        return None
-    return _classify_interactive_cli(comm, argv)
+    status, cli = _classify_proc_cli_with_status(proc_pid_dir)
+    return cli if status == "ok" else None
 
 
 def _read_proc_tty_mtime(pdir: Path) -> float:
@@ -1978,17 +2007,16 @@ def _inspect_remote_agy_lock(
 
     if proc_root.is_dir() and owner_pid > 0:
         pid_dir = proc_root / str(owner_pid)
-        if not pid_dir.exists():
+        try:
+            os.stat(pid_dir)
+        except FileNotFoundError:
             return "lock_released"
-        cli_k = _classify_proc_cli(pid_dir)
+        except OSError:
+            return "owner_unverified"
+        cli_status, cli_k = _classify_proc_cli_with_status(pid_dir)
+        if cli_status == "error":
+            return "owner_unverified"
         if cli_k != "agy":
-            if cli_k is None:
-                try:
-                    (pid_dir / "comm").read_bytes()
-                except FileNotFoundError:
-                    return "lock_released"
-                except OSError:
-                    return "owner_unverified"
             return "lock_released"
         fd_dir = pid_dir / "fd"
         try:
@@ -2042,8 +2070,12 @@ def _validate_remote_registry_entry(
                 return None, "hard_reject", 0
             if raw_p and not _validate_remote_agy_transcript(home, sid, raw_p)[0]:
                 return None, "hard_reject", 0
-            if rpid > 0 and has_proc and _classify_proc_cli(proc_root / str(rpid)) == "agy":
-                return None, "lock_released", rpid
+            if rpid > 0 and has_proc:
+                rcli_status, rcli_k = _classify_proc_cli_with_status(proc_root / str(rpid))
+                if rcli_status == "error":
+                    return None, "hard_reject", 0
+                if rcli_k == "agy":
+                    return None, "lock_released", rpid
             return None, "", 0
         ok_tp, safe_p = _validate_remote_agy_transcript(home, sid, raw_p)
         if not ok_tp:
@@ -2343,13 +2375,12 @@ def _collect_remote_claimed_claude_sids(
                     agent_pid = int(raw_pid) if raw_pid is not None else 0
                 except (TypeError, ValueError):
                     agent_pid = 0
-                if (
-                    sid
-                    and agent_pid > 0
-                    and sid not in claimed
-                    and _classify_proc_cli(proc_root / str(agent_pid)) == "claude"
-                ):
-                    claimed[sid] = agent_pid
+                if sid and agent_pid > 0 and sid not in claimed:
+                    cli_status, cli_k = _classify_proc_cli_with_status(
+                        proc_root / str(agent_pid)
+                    )
+                    if cli_status == "error" or cli_k == "claude":
+                        claimed[sid] = agent_pid
     try:
         for name in os.listdir(proc_root):
             if not name.isdigit():

@@ -575,15 +575,20 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             env_t = {"HOME": str(home), "DASHSCOPE_API_KEY": "sk-test"}
             asr_term = _SpyAsr("检查 secret bg cli symbol", env=env_t)
             ref_term = _SpyRefiner()
-            win_pid_ctx = (
+            pid_ctx = (
                 mock.patch(
                     "agent_voice_input.session_registry._is_windows_record_pid_live",
                     side_effect=lambda rec, cli: rec.get("agent_pid") == os.getpid() and cli == "codex",
                 )
                 if os.name == "nt"
-                else contextlib.nullcontext()
+                else mock.patch(
+                    "agent_voice_input.session_registry.ps_proc_info",
+                    side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
+                    if p == os.getpid()
+                    else None,
+                )
             )
-            with win_pid_ctx:
+            with pid_ctx:
                 res_term = run_pipeline_once(
                     _voiced_wav(),
                     cfg=cfg,

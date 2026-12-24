@@ -18,6 +18,7 @@ from ._remote_probe import (
     PROC_START_TOLERANCE_SEC,
     _classify_interactive_cli,
     _classify_proc_cli,
+    _classify_proc_cli_with_status,
     _cwd_match_rank,
     _extract_agy_cwd,
     _extract_claude_cmdline_intent,
@@ -576,7 +577,10 @@ def _inspect_agy_root_meta(
     if proc_root is not None and proc_root.is_dir():
         if owner_pid > 0:
             pid_dir = proc_root / str(owner_pid)
-            if _classify_proc_cli(pid_dir) != "agy":
+            cli_status, cli_k = _classify_proc_cli_with_status(pid_dir)
+            if cli_status == "error":
+                return "owner_unverified", "", 0.0
+            if cli_k != "agy":
                 return "lock_released", "", 0.0
             files_by_pid, cwd_by_pid, observed_pids = _query_pids_open_files_cwds_and_observed(
                 (owner_pid,), proc_root

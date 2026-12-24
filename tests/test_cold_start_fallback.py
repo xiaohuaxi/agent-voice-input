@@ -7387,7 +7387,8 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             with (
                 patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2),
                 patch.object(sc, "_is_pid_alive", return_value=True),
-                patch.object(sreg, "_is_pid_alive", return_value=True),
+                patch.object(sreg, "_is_same_user_pid_alive", return_value=True),
+                patch.object(sreg, "_probe_nonproc_cli_pid_state", return_value="alive"),
             ):
                 hit1, auth_empty1 = mgr._resolve_tmux_active_pane_detailed(pane2, [rt_dir], window_title="")
             self.assertIsNone(hit1)
@@ -7399,7 +7400,8 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             with (
                 patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2),
                 patch.object(sc, "_is_pid_alive", return_value=True),
-                patch.object(sreg, "_is_pid_alive", return_value=True),
+                patch.object(sreg, "_is_same_user_pid_alive", return_value=True),
+                patch.object(sreg, "_probe_nonproc_cli_pid_state", return_value="alive"),
             ):
                 hit2, auth_empty2 = mgr._resolve_tmux_active_pane_detailed(pane2, [rt_dir], window_title="")
             self.assertIsNone(hit2)
@@ -7439,7 +7441,8 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             with (
                 patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane1),
                 patch.object(sc, "_is_pid_alive", return_value=True),
-                patch.object(sreg, "_is_pid_alive", return_value=True),
+                patch.object(sreg, "_is_same_user_pid_alive", return_value=True),
+                patch.object(sreg, "_probe_nonproc_cli_pid_state", return_value="alive"),
             ):
                 hit4, _ = mgr._resolve_tmux_active_pane_detailed(pane1, [rt_dir], window_title="")
             self.assertIsNotNone(hit4)

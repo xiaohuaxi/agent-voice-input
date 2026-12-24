@@ -38,6 +38,10 @@ _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
 _ERROR_ACCESS_DENIED = 5
+_ERROR_INVALID_HANDLE = 6
+_ERROR_NO_MORE_FILES = 18
+_ERROR_INVALID_PARAMETER = 87
+_WAIT_OBJECT_0 = 0
 _WAIT_TIMEOUT = 0x00000102
 _WIN32_MAX_PID = 0xFFFFFFFF
 
@@ -217,6 +221,8 @@ class _Win32SnapshotApi:
     close_handle: Any
     make_entry: Callable[[], Any]
     byref: Any
+    get_last_error: Any
+    set_last_error: Any
     invalid_handle_value: int
 
 
@@ -1995,32 +2001,41 @@ def _probe_pid_liveness_windows(pid: int) -> str:
     handle = api.open_process(_PROCESS_QUERY_LIMITED_INFORMATION | _SYNCHRONIZE, 0, int(pid))
     if not handle:
         err = int(api.get_last_error())
-        if err != _ERROR_ACCESS_DENIED:
+        if err == _ERROR_INVALID_PARAMETER:
             return "gone"
+        if err != _ERROR_ACCESS_DENIED:
+            return "error"
         has_sync = False
         api.set_last_error(0)
         handle = api.open_process(_PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
         if not handle:
             err = int(api.get_last_error())
-            return "perm" if err == _ERROR_ACCESS_DENIED else "gone"
+            if err == _ERROR_ACCESS_DENIED:
+                return "perm"
+            return "gone" if err == _ERROR_INVALID_PARAMETER else "error"
     try:
         exit_code = api.c_uint32(0)
         api.set_last_error(0)
         ok = api.get_exit_code_process(handle, api.byref(exit_code))
         if not ok:
             err = int(api.get_last_error())
-            return "perm" if err == _ERROR_ACCESS_DENIED else "gone"
+            if err == _ERROR_ACCESS_DENIED:
+                return "perm"
+            return "gone" if err in (_ERROR_INVALID_HANDLE, _ERROR_INVALID_PARAMETER) else "error"
         if int(exit_code.value) != _STILL_ACTIVE:
             return "gone"
         if has_sync:
-            return "alive" if int(api.wait_for_single_object(handle, 0)) == _WAIT_TIMEOUT else "gone"
+            rc = int(api.wait_for_single_object(handle, 0))
+            if rc == _WAIT_TIMEOUT:
+                return "alive"
+            return "gone" if rc == _WAIT_OBJECT_0 else "error"
         return "alive"
     finally:
         api.close_handle(handle)
 
 
 def probe_pid_liveness(pid: int) -> str:
-    """Return ``'gone'``, ``'alive'``, or ``'perm'`` for ``pid`` without terminating it."""
+    """Return ``'gone'``, ``'alive'``, ``'perm'``, or ``'error'`` for ``pid`` without terminating it."""
     if pid <= 0:
         return "gone"
     if is_windows():
@@ -3456,6 +3471,8 @@ def _load_win32_snapshot_api() -> _Win32SnapshotApi:  # pragma: no cover - Windo
         close_handle=_bind("CloseHandle", [c_vp], c_int),
         make_entry=_make_entry,
         byref=ctypes.byref,
+        get_last_error=ctypes.get_last_error,
+        set_last_error=ctypes.set_last_error,
         invalid_handle_value=int(invalid_h if invalid_h is not None else -1),
     )
     _WIN32_SNAPSHOT_API = api
@@ -3476,14 +3493,20 @@ def _snapshot_windows_process_parents() -> dict[int, tuple[int, str]]:
     table: dict[int, tuple[int, str]] = {}
     try:
         entry = api.make_entry()
+        api.set_last_error(0)
         ok = api.process32_first(snap, api.byref(entry))
+        if not ok:
+            return {}
         while ok:
             pid = int(getattr(entry, "th32ProcessID", 0) or 0)
             ppid = int(getattr(entry, "th32ParentProcessID", 0) or 0)
             exe = str(getattr(entry, "szExeFile", "") or "").strip()
             if pid > 0:
                 table[pid] = (ppid, exe)
+            api.set_last_error(0)
             ok = api.process32_next(snap, api.byref(entry))
+        if int(api.get_last_error()) != _ERROR_NO_MORE_FILES:
+            return {}
     except Exception:
         return {}
     finally:
@@ -3600,6 +3623,41 @@ def _exe_stem_matches_windows_cli(exe_stem: str, expected_cli: str) -> bool:
     return False
 
 
+def probe_windows_cli_process(
+    pid: int,
+    expected_cli: str,
+    *,
+    expected_created_at: int = 0,
+) -> str:
+    """Probe a Windows CLI PID and return ``'alive'``, ``'dead'``, or ``'indeterminate'``."""
+    if (
+        not is_windows()
+        or pid <= 0
+        or expected_created_at <= 0
+        or expected_cli not in ("claude", "codex", "agy")
+    ):
+        return "dead"
+    liveness = probe_pid_liveness(pid)
+    if liveness == "gone":
+        return "dead"
+    if liveness != "alive":
+        return "indeterminate"
+    actual_ct = get_windows_process_creation_time(pid)
+    if actual_ct <= 0:
+        return "indeterminate"
+    if actual_ct != expected_created_at:
+        return "dead"
+    table = _snapshot_windows_process_parents()
+    if not table:
+        return "indeterminate"
+    info = table.get(int(pid))
+    if info is None:
+        return "dead"
+    exe_base = info[1].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    exe_stem = exe_base[:-4] if exe_base.endswith(".exe") else exe_base
+    return "alive" if _exe_stem_matches_windows_cli(exe_stem, expected_cli) else "dead"
+
+
 def verify_windows_cli_process(
     pid: int,
     expected_cli: str,
@@ -3607,27 +3665,10 @@ def verify_windows_cli_process(
     expected_created_at: int = 0,
 ) -> bool:
     """Fail-closed Windows PID liveness, mandatory creation-time, and executable identity check."""
-    if (
-        not is_windows()
-        or pid <= 0
-        or expected_created_at <= 0
-        or expected_cli not in ("claude", "codex", "agy")
-    ):
-        return False
-    if probe_pid_liveness(pid) != "alive":
-        return False
-    actual_ct = get_windows_process_creation_time(pid)
-    if actual_ct <= 0 or actual_ct != expected_created_at:
-        return False
-    table = _snapshot_windows_process_parents()
-    if not table:
-        return False
-    info = table.get(int(pid))
-    if info is None:
-        return False
-    exe_base = info[1].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    exe_stem = exe_base[:-4] if exe_base.endswith(".exe") else exe_base
-    return _exe_stem_matches_windows_cli(exe_stem, expected_cli)
+    return (
+        probe_windows_cli_process(pid, expected_cli, expected_created_at=expected_created_at)
+        == "alive"
+    )
 
 
 def _load_win32_lock_probe_api() -> _Win32LockProbeApi:  # pragma: no cover - Windows Win32 DLL loader

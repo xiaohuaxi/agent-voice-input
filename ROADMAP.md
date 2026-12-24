@@ -391,7 +391,7 @@
     - **`_os_compat.py` 本地 CLI 发现簇迁出至 `local_cli.py`**：Microsoft Store `codex.exe` 注册表发现已触发既有拆离条件；待 Win32 ACL 统一完成后，择机将本地 CLI 发现、Store 包版本排序与 npm `cmd-shim` 解包器整体迁出至独立 `local_cli.py`，使 `_os_compat.py` 回归窄 Layer-4 OS 原语。
     - **`CodexCliRefiner._run_app_server_session` 下次协议变更时顺手局部减法**：公共 Worker 基类统一延后至新增 `claude` 等第 3 条本地 CLI 渠道前再抽取；`codex-cli` 协议层仅留待下次改动 `codex app-server` 协议时，顺手提取可选配置拒绝分类纯函数并收敛重复的 JSON 行读取/工具拦截循环。
     - **Windows CI 跨平台测试纪律**：原生 Windows 不执行的 POSIX/WSL 专用路径（如 `FfmpegWavRecorder` / `platform_wsl`，模块导入本身仍保持跨平台兼容）在测试侧使用 `skipIf` 隔离，不为迁就 Windows CI 向不会在原生 Windows 执行的生产代码追加兼容分支。
-    - **超 7 天活跃会话清理路径的进程探测瞬态故障三态区分（既有低频缺陷 · 择机补齐）**：`prune_stale_session_registry()` 已对暂不可读的注册表文件跳过清理，但对超 7 天且 JSON 可读的条目，若 Windows 进程快照/创建时间查询或 Linux `/proc/<pid>` 遇到瞬态探测失败，现有二值存活判定仍会将其归入清理候选；后续按需在清理路径区分「确认死亡 / 身份不符 / 暂无法核实」（暂无法核实留待下次清理，路由查询继续保持严格身份校验）。
+    - **超 7 天活跃会话清理路径的进程探测瞬态故障三态区分（已于主干收口）**：已为 `prune_stale_session_registry()`（`session_registry.py` / `_os_compat.py::probe_windows_cli_process`）补齐跨平台三态判定（`alive` / `dead` / `indeterminate`）——Linux `/proc/<pid>` 非 `ENOENT`/`ESRCH`/`ENOTDIR` 的权限或 I/O 错、Windows `OpenProcess` 资源错（如 `8`/`1450`）与 Toolhelp 中途截断快照（非 `ERROR_NO_MORE_FILES`）及创建时间/`perm` 瞬态失败、macOS `ps` 超时均判为暂无法核实并跳过本轮删除，仅对确认死亡（含 Linux `Z`/`X`/`x` 僵尸进程）或 PID 复用/身份不符条目执行清理；同时收紧三端路由查询与排他保护（Linux 拒绝 `cmdline` 缺失/读失败/空值，识别并拒绝 `/proc/<pid>/stat` 的 `Z`/`X`/`x` 僵尸态及 `stat` 瞬态读取错误并校验 UID，同时兼容无 `stat` 文件的轻夹具；TTY 路径不走 `ps` 预筛选且本地无标签 TTY 与远端 `agy` 锁主瞬态读错均保持 `owner_unverified` 阻断全局回捞；本地与远端 Claude 排他集合均保留瞬态探测失败条目防跨窗误认领；macOS/非 `/proc` 校验同用户交互式 CLI 身份并在主路由与 `tmux`/回退路径贯通复用 `pid_state_cache` 且对缓存 `'alive'` 命中补零子进程实时存活复核；Windows 经 `verify_windows_cli_process` 仅放行 `alive`）。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

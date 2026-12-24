@@ -3001,6 +3001,7 @@ class SessionCtxTests(unittest.TestCase):
                     p100 = proc / "100"
                     (p100 / "fd").mkdir(parents=True)
                     (p100 / "comm").write_text("agy\n", encoding="utf-8")
+                    (p100 / "cmdline").write_bytes(b"agy\x00")
                     os.symlink(str(root), p100 / "cwd")
                     os.symlink(str(agy_lock), p100 / "fd" / "5")
 
@@ -3435,6 +3436,7 @@ class SessionCtxTests(unittest.TestCase):
             p101 = proc / "101"
             (p101 / "fd").mkdir(parents=True)
             (p101 / "comm").write_text("agy\n", encoding="utf-8")
+            (p101 / "cmdline").write_bytes(b"agy\x00")
             os.symlink(str(repo_dir), p101 / "cwd")
             os.symlink(str(pts_agy), p101 / "fd" / "0")
             os.symlink(str(live_lock), p101 / "fd" / "5")
@@ -3481,6 +3483,7 @@ class SessionCtxTests(unittest.TestCase):
             p202 = proc / "202"
             (p202 / "fd").mkdir(parents=True)
             (p202 / "comm").write_text("codex\n", encoding="utf-8")
+            (p202 / "cmdline").write_bytes(b"codex\x00")
             os.symlink("/tmp/other", p202 / "cwd")
             os.symlink(str(pts_cx), p202 / "fd" / "0")
             os.symlink(str(cx_root_f), p202 / "fd" / "3")
@@ -3969,7 +3972,14 @@ class SessionCtxTests(unittest.TestCase):
                     pid_rows[9999] = "9999 1 S ?? /Applications/Ghostty.app/Contents/MacOS/ghostty\n"
                     with (
                         mock.patch("agent_voice_input.session_ctx._is_pid_alive", side_effect=lambda p: p == 5020),
-                        mock.patch("agent_voice_input.session_registry._is_pid_alive", side_effect=lambda p: p == 5020),
+                        mock.patch(
+                            "agent_voice_input.session_registry._is_same_user_pid_alive",
+                            side_effect=lambda p: p == 5020,
+                        ),
+                        mock.patch(
+                            "agent_voice_input.session_registry._probe_nonproc_cli_pid_state",
+                            side_effect=lambda p, _c, **_kw: "alive" if p == 5020 else "dead",
+                        ),
                     ):
                         # 5. Priority 1: Explicit #tag in window title still takes top precedence over window_tty
                         m_explicit = tracker.resolve_session(

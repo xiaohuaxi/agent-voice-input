@@ -218,7 +218,10 @@ class AgyResumeGapATests(unittest.TestCase):
                 return lp.name == f"{cid_b}.lock"
 
             with (
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if p == pid_p else "dead"
+                ),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", side_effect=fake_flock_held),
                 mock.patch.object(
                     sreg,
@@ -288,7 +291,10 @@ class AgyResumeGapATests(unittest.TestCase):
             # Tab 2's PID Q concurrently reopened A so flock(lock_a) is True,
             # while lsof for Tab 1's PID P shows P only holds lock_b (NOT lock_a).
             with (
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if p == pid_p else "dead"
+                ),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
                     sdisc,
@@ -398,7 +404,10 @@ class AgyResumeGapATests(unittest.TestCase):
             # When lsof times out/fails (observed_pids empty), resolve_session MUST fail closed to None
             # and MUST NOT bypass via title disk lookup + global flock back to A!
             with (
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if p == pid_p else "dead"
+                ),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
                     sdisc,
@@ -479,7 +488,10 @@ class AgyResumeGapATests(unittest.TestCase):
                 [(pid_p, 1, "agy", 1500.0, ["agy"])],
             )
             with (
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if p == pid_p else "dead"
+                ),
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda p: p == pid_p),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
@@ -516,7 +528,10 @@ class AgyResumeGapATests(unittest.TestCase):
 
             # Positive PID lock evidence inside Stage 2b still succeeds even when Stage 1a was unverified.
             with (
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda p: p == pid_p),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if p == pid_p else "dead"
+                ),
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda p: p == pid_p),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
@@ -1958,7 +1973,8 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             )
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
-                mock.patch.object(sreg, "_is_pid_alive", return_value=True),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", return_value=True),
+                mock.patch.object(sreg, "_probe_nonproc_cli_pid_state", return_value="alive"),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
                     sdisc,
@@ -1975,7 +1991,8 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             # 2. Stage 1b owner_unverified (lsof cannot observe PID 701 -> observed_pids=set()) -> blocked!
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
-                mock.patch.object(sreg, "_is_pid_alive", return_value=True),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", return_value=True),
+                mock.patch.object(sreg, "_probe_nonproc_cli_pid_state", return_value="alive"),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
                     sdisc,
@@ -1992,7 +2009,8 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             # 3. Stage 1b lock_released when PID 701 actually holds new lock B -> per-PID lsof finds B!
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
-                mock.patch.object(sreg, "_is_pid_alive", return_value=True),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", return_value=True),
+                mock.patch.object(sreg, "_probe_nonproc_cli_pid_state", return_value="alive"),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
                     sdisc,
@@ -2023,7 +2041,8 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             )
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
-                mock.patch.object(sreg, "_is_pid_alive", return_value=True),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", return_value=True),
+                mock.patch.object(sreg, "_probe_nonproc_cli_pid_state", return_value="alive"),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
                     sdisc,
@@ -2536,7 +2555,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             )
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if _alive_701_702(p) else "dead"
+                ),
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=_alive_701_702),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
@@ -2564,7 +2586,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             )
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if _alive_701_702(p) else "dead"
+                ),
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=_alive_701_702),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
@@ -2602,7 +2627,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             )
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if _alive_701_702(p) else "dead"
+                ),
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=_alive_701_702),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
@@ -2623,7 +2651,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             # 2d. Positive control in Darwin tmux: when PID 701 holds its own lock_b, Stage 2b binds B!
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if _alive_701_702(p) else "dead"
+                ),
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=_alive_701_702),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
@@ -3028,7 +3059,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             )
             with (
                 mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda pid: pid in (911, 912)),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda pid: pid in (911, 912)),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda pid, _c, **_kw: "alive" if pid in (911, 912) else "dead"
+                ),
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda pid: pid in (911, 912)),
                 mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                 mock.patch.object(
@@ -3414,7 +3448,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                 # 1. Active pane P runs unlocked agy in same repo -> Darwin Stage 2b blocks global lock fallback!
                 with (
                     mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
-                    mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda pid: pid in (931, 932)),
+                    mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda pid: pid in (931, 932)),
+                    mock.patch.object(
+                        sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda pid, _c, **_kw: "alive" if pid in (931, 932) else "dead"
+                    ),
                     mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda pid: pid in (931, 932)),
                     mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                     mock.patch.object(
@@ -3439,7 +3476,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                 # 2. Active pane P holds its own session B lock -> resolves B via tmux_proc_scan!
                 with (
                     mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
-                    mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda pid: pid in (931, 932)),
+                    mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda pid: pid in (931, 932)),
+                    mock.patch.object(
+                        sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda pid, _c, **_kw: "alive" if pid in (931, 932) else "dead"
+                    ),
                     mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda pid: pid in (931, 932)),
                     mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
                     mock.patch.object(
@@ -4107,7 +4147,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             # Same check on Darwin (stale single registry record + dual live Darwin agents in %7)
             with (
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if p in (800, 801, 802) else "dead"
+                ),
                 mock.patch(
                     "agent_voice_input.session_ctx._query_pids_open_files_and_cwds",
                     return_value=({}, {801: str(repo_a), 802: str(repo_a)}),
@@ -4183,7 +4226,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             )
             with (
                 mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
-                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
+                mock.patch.object(sreg, "_is_same_user_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
+                mock.patch.object(
+                    sreg, "_probe_nonproc_cli_pid_state", side_effect=lambda p, _c, **_kw: "alive" if p in (800, 801, 802) else "dead"
+                ),
                 mock.patch(
                     "agent_voice_input.session_ctx._query_pids_open_files_and_cwds",
                     return_value=({}, {801: str(repo_a), 802: str(repo_a)}),

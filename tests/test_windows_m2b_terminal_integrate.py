@@ -839,6 +839,1354 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
             self.assertFalse(p_nondict.exists())
             self.assertFalse(p_oversize.exists())
 
+    def test_prune_tristate_linux_proc_transient_errors_vs_dead_and_strict_routing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-prune-proc-tristate-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            fake_proc = root / "proc"
+            home.mkdir()
+            fake_proc.mkdir()
+            old_ts = 1_700_000_000.0
+            now_ts = old_ts + 8 * 86400.0
+
+            def _mk_proc(pid: int, comm: str, cmdline: bytes) -> Path:
+                pdir = fake_proc / str(pid)
+                pdir.mkdir()
+                (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+                (pdir / "cmdline").write_bytes(cmdline)
+                return pdir
+
+            # Live matching claude PID
+            _mk_proc(61001, "claude", b"claude\x00--resume\x0051000001-aaaa-bbbb-cccc-ddddeeeeffff\x00")
+            # Transient PermissionError on stat(pdir)
+            _mk_proc(61002, "claude", b"claude\x00")
+            # Transient OSError(EIO) on reading comm/cmdline
+            _mk_proc(61003, "codex", b"codex\x00")
+            # Transient PermissionError on reading cmdline (comm succeeds)
+            _mk_proc(61004, "node", b"node\x00/usr/bin/claude\x00")
+            # Confirmed dead via ENOENT (PID 61005 does not exist in fake_proc)
+            # Confirmed dead via ENOENT while reading cmdline (process vanished mid-probe)
+            p_vanish = fake_proc / "61006"
+            p_vanish.mkdir()
+            (p_vanish / "comm").write_text("codex\n", encoding="utf-8")
+            # Confirmed PID reuse: non-CLI cmdline (`bash`)
+            _mk_proc(61007, "bash", b"-bash\x00")
+            # Confirmed PID reuse: headless `claude -p`
+            _mk_proc(61008, "claude", b"claude\x00-p\x00hello\x00")
+            # Confirmed non-directory entry under /proc/<pid>
+            (fake_proc / "61009").write_text("not-a-dir", encoding="utf-8")
+            # Confirmed empty comm & cmdline
+            _mk_proc(61010, "", b"")
+            # Confirmed zombie (Z) retaining CLI comm with empty cmdline
+            p_zombie_empty = _mk_proc(61011, "codex", b"")
+            (p_zombie_empty / "stat").write_text("61011 (codex) Z 1 1 1 0 -1\n", encoding="utf-8")
+            # Confirmed zombie (Z) retaining CLI comm & cmdline (stat reports Z)
+            p_zombie_stat = _mk_proc(61012, "claude", b"claude\x00")
+            (p_zombie_stat / "stat").write_text("61012 (claude) Z 1 1 1 0 -1\n", encoding="utf-8")
+            # Confirmed dead (X) process via stat
+            p_dead_x = _mk_proc(61013, "codex", b"codex\x00")
+            (p_dead_x / "stat").write_text("61013 (codex) X 1 1 1 0 -1\n", encoding="utf-8")
+            # Transient PermissionError reading /proc/<pid>/stat
+            p_stat_err = _mk_proc(61014, "codex", b"codex\x00")
+            (p_stat_err / "stat").write_text("61014 (codex) S 1 1 1 0 -1\n", encoding="utf-8")
+            # Live process where comm="codex" succeeds but cmdline ALONE raises EACCES
+            _mk_proc(61015, "codex", b"codex\x00app-server\x00")
+
+            cl_sid_stat_err = "51000002-aaaa-bbbb-cccc-ddddeeeeffff"
+            cl_tp_stat_err = home / ".claude" / "projects" / "repo" / f"{cl_sid_stat_err}.jsonl"
+            _write_claude_jsonl(cl_tp_stat_err, cl_sid_stat_err, "/tmp/repo")
+            cx_sid_cmd_only = "51000015-aaaa-bbbb-cccc-ddddeeeeffff"
+            cx_tp_cmd_only = home / ".codex" / "sessions" / "2026" / f"rollout-2026-{cx_sid_cmd_only}.jsonl"
+            cx_tp_cmd_only.parent.mkdir(parents=True, exist_ok=True)
+            cx_tp_cmd_only.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": cx_sid_cmd_only, "source": "cli", "cwd": "/tmp/repo"}}) + "\n",
+                encoding="utf-8",
+            )
+            cl_sid_zombie = "51000012-aaaa-bbbb-cccc-ddddeeeeffff"
+            cl_tp_zombie = home / ".claude" / "projects" / "repo" / f"{cl_sid_zombie}.jsonl"
+            _write_claude_jsonl(cl_tp_zombie, cl_sid_zombie, "/tmp/repo")
+
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                entries: dict[str, Path] = {}
+                specs = [
+                    ("live", "claude", "51000001-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/1.jsonl", 61001),
+                    ("stat_perm", "claude", cl_sid_stat_err, str(cl_tp_stat_err), 61002),
+                    ("comm_eio", "codex", "51000003-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/3.jsonl", 61003),
+                    ("cmd_perm", "claude", "51000004-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/4.jsonl", 61004),
+                    ("enoent_dir", "codex", "51000005-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/5.jsonl", 61005),
+                    ("enoent_cmd", "codex", "51000006-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/6.jsonl", 61006),
+                    ("reused_bash", "claude", "51000007-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/7.jsonl", 61007),
+                    ("headless", "claude", "51000008-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/8.jsonl", 61008),
+                    ("non_dir", "claude", "51000009-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/9.jsonl", 61009),
+                    ("empty_proc", "claude", "51000010-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/10.jsonl", 61010),
+                    ("zombie_empty", "codex", "51000011-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/11.jsonl", 61011),
+                    ("zombie_stat", "claude", cl_sid_zombie, str(cl_tp_zombie), 61012),
+                    ("dead_x", "codex", "51000013-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/13.jsonl", 61013),
+                    ("stat_read_err", "codex", "51000014-aaaa-bbbb-cccc-ddddeeeeffff", "/tmp/14.jsonl", 61014),
+                    ("cmd_only_perm", "codex", cx_sid_cmd_only, str(cx_tp_cmd_only), 61015),
+                ]
+                for key, cli_name, sid, tp, pid in specs:
+                    p = session_registry.write_session_registry_entry(
+                        rt, cli=cli_name, session_id=sid, jsonl_path=tp, cwd="/tmp/repo", agent_pid=pid
+                    )
+                    os.utime(p, (old_ts, old_ts))
+                    entries[key] = p
+
+                orig_stat = os.stat
+                orig_read_text = Path.read_text
+                orig_read_bytes = Path.read_bytes
+
+                def _flaky_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                    if Path(os.fspath(path)) == fake_proc / "61002":
+                        raise PermissionError(errno.EACCES, "transient /proc stat permission error")
+                    return orig_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+                def _flaky_read_text(self_p: Path, *args: object, **kwargs: object) -> str:
+                    if self_p == fake_proc / "61003" / "comm":
+                        raise OSError(errno.EIO, "transient /proc comm I/O error")
+                    if self_p == fake_proc / "61014" / "stat":
+                        raise PermissionError(errno.EACCES, "transient /proc stat read error")
+                    return orig_read_text(self_p, *args, **kwargs)
+
+                def _flaky_read_bytes(self_p: Path) -> bytes:
+                    if self_p in (fake_proc / "61004" / "cmdline", fake_proc / "61015" / "cmdline"):
+                        raise PermissionError(errno.EACCES, "transient /proc cmdline permission error")
+                    return orig_read_bytes(self_p)
+
+                with (
+                    mock.patch.object(session_registry.os, "stat", side_effect=_flaky_stat),
+                    mock.patch.object(Path, "read_text", autospec=True, side_effect=_flaky_read_text),
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_flaky_read_bytes),
+                ):
+                    removed = session_registry.prune_stale_session_registry(
+                        rt, now_ts=now_ts, proc_root=fake_proc
+                    )
+
+                # Preserved: live, stat_perm, comm_eio, cmd_perm, stat_read_err, cmd_only_perm (6)
+                # Pruned: enoent_dir, enoent_cmd, reused_bash, headless, non_dir, empty_proc,
+                #         zombie_empty, zombie_stat, dead_x (9)
+                self.assertEqual(removed, 9)
+                for kept in ("live", "stat_perm", "comm_eio", "cmd_perm", "stat_read_err", "cmd_only_perm"):
+                    self.assertTrue(entries[kept].is_file(), f"expected {kept} to be preserved")
+                for pruned in (
+                    "enoent_dir",
+                    "enoent_cmd",
+                    "reused_bash",
+                    "headless",
+                    "non_dir",
+                    "empty_proc",
+                    "zombie_empty",
+                    "zombie_stat",
+                    "dead_x",
+                ):
+                    self.assertFalse(entries[pruned].exists(), f"expected {pruned} to be pruned")
+
+                # Direct check: UID mismatch, malformed stat (no ')'), and empty cli
+                self.assertEqual(
+                    session_registry._probe_proc_cli_pid_state(
+                        fake_proc, 61001, "", expected_uid=None
+                    ),
+                    "dead",
+                )
+                (fake_proc / "61001" / "stat").write_text("malformed-stat-no-rparen", encoding="utf-8")
+                self.assertEqual(
+                    session_registry._probe_proc_cli_pid_state(
+                        fake_proc, 61001, "claude", expected_uid=None
+                    ),
+                    "alive",
+                )
+                fake_other_uid = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555, st_uid=999999)
+                with mock.patch.object(session_registry.os, "stat", return_value=fake_other_uid):
+                    self.assertEqual(
+                        session_registry._probe_proc_cli_pid_state(
+                            fake_proc, 61001, "claude", expected_uid=1000
+                        ),
+                        "dead",
+                    )
+
+                # Red line 1: comm="codex" succeeds while cmdline ALONE raises EACCES ->
+                # pruning keeps ('indeterminate'), routing & _classify_proc_cli MUST fail closed!
+                def _flaky_cmdline_only(self_p: Path) -> bytes:
+                    if self_p == fake_proc / "61015" / "cmdline":
+                        raise PermissionError(errno.EACCES, "transient /proc cmdline error")
+                    return orig_read_bytes(self_p)
+
+                hint_cmd = TitleHint(
+                    session_token=cx_sid_cmd_only[:8], is_full_uuid=False, cli="codex", explicit_cli=True
+                )
+                with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_flaky_cmdline_only):
+                    self.assertIsNone(session_registry._classify_proc_cli(fake_proc / "61015"))
+                    hit_cmd, verdict_cmd = session_registry._lookup_in_registry_detailed(
+                        hint_cmd, [rt], home, fake_proc
+                    )
+                self.assertIsNone(hit_cmd)
+                self.assertTrue(verdict_cmd.stale_exited)
+
+                # Red line 2: Zombie (Z) & empty-cmdline processes MUST be rejected by _classify_proc_cli & routing!
+                self.assertIsNone(session_registry._classify_proc_cli(fake_proc / "61011"))
+                self.assertIsNone(session_registry._classify_proc_cli(fake_proc / "61012"))
+                self.assertIsNone(session_registry._classify_proc_cli(fake_proc / "61013"))
+                # Re-write zombie registry entry to verify routing rejects it directly
+                with mock.patch.object(session_registry, "_try_claim_prune_slot", return_value=False):
+                    p_zombie_route = session_registry.write_session_registry_entry(
+                        rt,
+                        cli="claude",
+                        session_id=cl_sid_zombie,
+                        jsonl_path=str(cl_tp_zombie),
+                        cwd="/tmp/repo",
+                        agent_pid=61012,
+                    )
+                self.assertTrue(p_zombie_route.is_file())
+                hint_z = TitleHint(
+                    session_token=cl_sid_zombie[:8], is_full_uuid=False, cli="claude", explicit_cli=True
+                )
+                hit_z, verdict_z = session_registry._lookup_in_registry_detailed(
+                    hint_z, [rt], home, fake_proc
+                )
+                self.assertIsNone(hit_z)
+                self.assertTrue(verdict_z.stale_exited)
+
+                # Red line 3: transient EACCES on /proc/<pid>/stat also fails closed on routing & _classify_proc_cli
+                def _flaky_stat_text(self_p: Path, *args: object, **kwargs: object) -> str:
+                    if self_p == fake_proc / "61014" / "stat":
+                        raise PermissionError(errno.EACCES, "transient /proc stat error")
+                    return orig_read_text(self_p, *args, **kwargs)
+
+                with mock.patch.object(Path, "read_text", autospec=True, side_effect=_flaky_stat_text):
+                    self.assertIsNone(session_registry._classify_proc_cli(fake_proc / "61014"))
+                    self.assertEqual(
+                        session_registry._probe_proc_cli_pid_state(
+                            fake_proc, 61014, "codex", expected_uid=None
+                        ),
+                        "indeterminate",
+                    )
+
+                # Red line 4: transient EACCES on /proc/<pid>/comm fails closed on _classify_proc_cli
+                def _flaky_comm_only(self_p: Path, *args: object, **kwargs: object) -> str:
+                    if self_p == fake_proc / "61002" / "comm":
+                        raise PermissionError(errno.EACCES, "transient /proc comm error")
+                    return orig_read_text(self_p, *args, **kwargs)
+
+                with mock.patch.object(Path, "read_text", autospec=True, side_effect=_flaky_comm_only):
+                    self.assertIsNone(session_registry._classify_proc_cli(fake_proc / "61002"))
+
+                # Red line 5: cross-UID /proc entry fails closed on routing
+                hint_uid = TitleHint(
+                    session_token=cl_sid_stat_err[:8], is_full_uuid=False, cli="claude", explicit_cli=True
+                )
+
+                def _other_uid_stat(path: object, *args: object, **kwargs: object) -> object:
+                    if Path(os.fspath(path)) == fake_proc / "61002":
+                        return fake_other_uid
+                    return orig_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    mock.patch.object(session_registry, "_is_trusted_local_runtime_dir", return_value=True),
+                    mock.patch.object(session_registry._os_compat, "current_posix_uid", return_value=1000),
+                    mock.patch.object(session_registry.os, "stat", side_effect=_other_uid_stat),
+                ):
+                    hit_uid, verdict_uid = session_registry._lookup_in_registry_detailed(
+                        hint_uid, [rt], home, fake_proc
+                    )
+                self.assertIsNone(hit_uid)
+                self.assertTrue(verdict_uid.stale_exited)
+
+    def test_prune_tristate_windows_and_macos_nonproc_and_strict_routing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-prune-nonproc-tristate-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt_win = root / "rt_win"
+            rt_mac = root / "rt_mac"
+            nonproc = root / "nonproc"
+            home.mkdir()
+            old_ts = 1_700_000_000.0
+            now_ts = old_ts + 8 * 86400.0
+
+            # --- Part A: Native Windows three-state pruning + strict routing ---
+            cl_sid_ct_fail = "62000002-aaaa-bbbb-cccc-ddddeeeeffff"
+            cl_sid_snap_fail = "62000003-aaaa-bbbb-cccc-ddddeeeeffff"
+            cl_tp_ct = home / ".claude" / "projects" / "w" / f"{cl_sid_ct_fail}.jsonl"
+            cl_tp_snap = home / ".claude" / "projects" / "w" / f"{cl_sid_snap_fail}.jsonl"
+            _write_claude_jsonl(cl_tp_ct, cl_sid_ct_fail, r"C:\repos\App")
+            _write_claude_jsonl(cl_tp_snap, cl_sid_snap_fail, r"C:\repos\App")
+
+            win32_created: list[Path] = []
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd(win32_created),
+                ),
+            ):
+                win_specs = [
+                    ("live", "claude", "62000001-aaaa-bbbb-cccc-ddddeeeeffff", str(cl_tp_ct), 71001, 1001001),
+                    ("ct_zero", "claude", cl_sid_ct_fail, str(cl_tp_ct), 71002, 1001002),
+                    ("snap_empty", "claude", cl_sid_snap_fail, str(cl_tp_snap), 71003, 1001003),
+                    ("perm", "codex", "62000004-aaaa-bbbb-cccc-ddddeeeeffff", str(cl_tp_ct), 71004, 1001004),
+                    ("gone", "codex", "62000005-aaaa-bbbb-cccc-ddddeeeeffff", str(cl_tp_ct), 71005, 1001005),
+                    ("ct_mismatch", "claude", "62000006-aaaa-bbbb-cccc-ddddeeeeffff", str(cl_tp_ct), 71006, 1001006),
+                    ("exe_mismatch", "claude", "62000007-aaaa-bbbb-cccc-ddddeeeeffff", str(cl_tp_ct), 71007, 1001007),
+                    ("not_in_snap", "codex", "62000008-aaaa-bbbb-cccc-ddddeeeeffff", str(cl_tp_ct), 71008, 1001008),
+                ]
+                win_entries: dict[str, Path] = {}
+                for key, cli_name, sid, tp, pid, ctime in win_specs:
+                    p = session_registry.write_session_registry_entry(
+                        rt_win,
+                        cli=cli_name,
+                        session_id=sid,
+                        jsonl_path=tp,
+                        cwd=r"C:\repos\App",
+                        agent_pid=pid,
+                        pid_created_at=ctime,
+                    )
+                    os.utime(p, (old_ts, old_ts))
+                    win_entries[key] = p
+
+                def _win_liveness(pid: int) -> str:
+                    if pid == 71004:
+                        return "perm"
+                    if pid == 71005:
+                        return "gone"
+                    return "alive"
+
+                def _win_ctime(pid: int) -> int:
+                    if pid == 71002:
+                        return 0  # transient GetProcessTimes failure
+                    if pid == 71006:
+                        return 9999999  # confirmed PID reuse (creation time mismatch)
+                    return 1001000 + (pid - 71000)
+
+                def _win_snapshot_for_prune() -> dict[int, tuple[int, str]]:
+                    # Return empty only when called for 71003; tracked via current_pid
+                    if snap_pid[0] == 71003:
+                        return {}
+                    return {
+                        71001: (1, "claude.exe"),
+                        71002: (1, "claude.exe"),
+                        71006: (1, "claude.exe"),
+                        71007: (1, "notepad.exe"),
+                        # 71008 intentionally absent from live snapshot
+                    }
+
+                snap_pid = [0]
+                orig_probe_win = _os_compat.probe_windows_cli_process
+
+                def _wrap_probe_win(pid: int, expected_cli: str, *, expected_created_at: int = 0) -> str:
+                    snap_pid[0] = pid
+                    return orig_probe_win(pid, expected_cli, expected_created_at=expected_created_at)
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", side_effect=_win_liveness),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", side_effect=_win_ctime),
+                    mock.patch.object(
+                        _os_compat, "_snapshot_windows_process_parents", side_effect=_win_snapshot_for_prune
+                    ),
+                    mock.patch.object(_os_compat, "probe_windows_cli_process", side_effect=_wrap_probe_win),
+                ):
+                    removed_win = session_registry.prune_stale_session_registry(
+                        rt_win, now_ts=now_ts, proc_root=nonproc
+                    )
+
+                self.assertEqual(removed_win, 4)
+                for kept in ("live", "ct_zero", "snap_empty", "perm"):
+                    self.assertTrue(win_entries[kept].is_file(), f"Windows {kept} must be preserved")
+                for pruned in ("gone", "ct_mismatch", "exe_mismatch", "not_in_snap"):
+                    self.assertFalse(win_entries[pruned].exists(), f"Windows {pruned} must be pruned")
+
+                # Red line: routing lookup MUST fail closed on transient creation-time=0 and empty snapshot!
+                for tok, liveness, ctime, table in (
+                    (cl_sid_ct_fail[:8], "alive", 0, {71002: (1, "claude.exe")}),
+                    (cl_sid_snap_fail[:8], "alive", 1001003, {}),
+                ):
+                    hint = TitleHint(session_token=tok, is_full_uuid=False, cli="claude", explicit_cli=True)
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value=liveness),
+                        mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=ctime),
+                        mock.patch.object(_os_compat, "_snapshot_windows_process_parents", return_value=table),
+                    ):
+                        hit, verdict = session_registry._lookup_in_registry_detailed(
+                            hint, [rt_win], home, nonproc
+                        )
+                    self.assertIsNone(hit)
+                    self.assertTrue(verdict.stale_exited)
+
+                # Invalid inputs to probe_windows_cli_process -> confirmed dead
+                self.assertEqual(
+                    _os_compat.probe_windows_cli_process(0, "claude", expected_created_at=1), "dead"
+                )
+                self.assertEqual(
+                    _os_compat.probe_windows_cli_process(71001, "claude", expected_created_at=0), "dead"
+                )
+                self.assertEqual(
+                    _os_compat.probe_windows_cli_process(71001, "unknown", expected_created_at=1), "dead"
+                )
+
+            # --- Part B: macOS / non-/proc POSIX three-state pruning ---
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                mac_specs = [
+                    ("live", "codex", "63000001-aaaa-bbbb-cccc-ddddeeeeffff", 81001),
+                    ("ps_timeout", "codex", "63000002-aaaa-bbbb-cccc-ddddeeeeffff", 81002),
+                    ("ps_vanished", "codex", "63000003-aaaa-bbbb-cccc-ddddeeeeffff", 81003),
+                    ("reused_zsh", "codex", "63000004-aaaa-bbbb-cccc-ddddeeeeffff", 81004),
+                    ("dead", "codex", "63000005-aaaa-bbbb-cccc-ddddeeeeffff", 81005),
+                    ("other_uid", "codex", "63000006-aaaa-bbbb-cccc-ddddeeeeffff", 81006),
+                ]
+                mac_entries: dict[str, Path] = {}
+                for key, cli_name, sid, pid in mac_specs:
+                    p = session_registry.write_session_registry_entry(
+                        rt_mac,
+                        cli=cli_name,
+                        session_id=sid,
+                        jsonl_path=f"/tmp/{key}.jsonl",
+                        cwd="/tmp/repo",
+                        agent_pid=pid,
+                    )
+                    os.utime(p, (old_ts, old_ts))
+                    mac_entries[key] = p
+
+                vanish_calls = [0]
+
+                def _mac_liveness(pid: int) -> str:
+                    if pid == 81005:
+                        return "gone"
+                    if pid == 81006:
+                        return "perm"
+                    if pid == 81003:
+                        vanish_calls[0] += 1
+                        return "alive" if vanish_calls[0] == 1 else "gone"
+                    return "alive"
+
+                def _mac_ps(pid: int) -> tuple[str, int, str, list[str], bool] | None:
+                    if pid == 81001:
+                        return ("codex", 1, "/dev/ttys001", ["codex"], True)
+                    if pid == 81004:
+                        return ("zsh", 1, "/dev/ttys002", ["-zsh"], True)
+                    return None  # 81002 transient ps failure; 81003 exited between kill and ps
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", side_effect=_mac_liveness),
+                    mock.patch.object(session_registry, "ps_proc_info", side_effect=_mac_ps),
+                ):
+                    removed_mac = session_registry.prune_stale_session_registry(
+                        rt_mac, now_ts=now_ts, proc_root=None
+                    )
+                    self.assertEqual(session_registry._probe_nonproc_cli_pid_state(81001, ""), "dead")
+
+                self.assertEqual(removed_mac, 4)
+                self.assertTrue(mac_entries["live"].is_file())
+                self.assertTrue(mac_entries["ps_timeout"].is_file())
+                for pruned in ("ps_vanished", "reused_zsh", "dead", "other_uid"):
+                    self.assertFalse(mac_entries[pruned].exists(), f"macOS {pruned} must be pruned")
+
+                # --- Part C: macOS / non-/proc POSIX routing MUST strictly verify CLI identity ---
+                cl_sid_mac = "64000001-aaaa-bbbb-cccc-ddddeeeeffff"
+                cl_tp_mac = home / ".claude" / "projects" / "mac" / f"{cl_sid_mac}.jsonl"
+                _write_claude_jsonl(cl_tp_mac, cl_sid_mac, "/tmp/repo")
+                session_registry.write_session_registry_entry(
+                    rt_mac,
+                    cli="claude",
+                    session_id=cl_sid_mac,
+                    jsonl_path=str(cl_tp_mac),
+                    cwd="/tmp/repo",
+                    agent_pid=82001,
+                )
+                mac_hint = TitleHint(
+                    session_token=cl_sid_mac[:8], is_full_uuid=False, cli="claude", explicit_cli=True
+                )
+                # 1) PID reused as zsh, 2) cross-UID perm, 3) ps returns None -> ALL rejected fail-closed!
+                for liveness_val, ps_val in (
+                    ("alive", ("zsh", 1, "/dev/ttys002", ["-zsh"], True)),
+                    ("perm", ("claude", 1, "/dev/ttys002", ["claude"], True)),
+                    ("alive", None),
+                ):
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value=liveness_val),
+                        mock.patch.object(session_registry, "ps_proc_info", return_value=ps_val),
+                    ):
+                        hit_bad, verdict_bad = session_registry._lookup_in_registry_detailed(
+                            mac_hint, [rt_mac], home, nonproc
+                        )
+                    self.assertIsNone(hit_bad)
+                    self.assertTrue(verdict_bad.stale_exited)
+
+                # 4) Positive control: same-user live interactive claude -> accepted with a SINGLE ps call
+                ps_calls: list[int] = []
+
+                def _counting_ps(pid: int) -> tuple[str, int, str, list[str], bool]:
+                    ps_calls.append(pid)
+                    return ("claude", 1, "/dev/ttys001", ["claude"], True)
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_registry, "ps_proc_info", side_effect=_counting_ps),
+                ):
+                    hit_ok, verdict_ok = session_registry._lookup_in_registry_detailed(
+                        mac_hint, [rt_mac], home, nonproc
+                    )
+                self.assertIsNotNone(hit_ok)
+                self.assertFalse(verdict_ok.stale_exited)
+                self.assertEqual(ps_calls, [82001])
+
+                # 5) Reusing known_cli_by_pid avoids spawning ps, yet MUST still verify same-user liveness
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(
+                        session_registry, "ps_proc_info", side_effect=AssertionError("must reuse known_cli_by_pid")
+                    ),
+                ):
+                    hit_cached, _ = session_registry._lookup_in_registry_detailed(
+                        mac_hint, [rt_mac], home, nonproc, known_cli_by_pid={82001: "claude"}
+                    )
+                    hit_wrong_cached, verdict_wrong_cached = session_registry._lookup_in_registry_detailed(
+                        mac_hint, [rt_mac], home, nonproc, known_cli_by_pid={82001: "codex"}
+                    )
+                self.assertIsNotNone(hit_cached)
+                self.assertIsNone(hit_wrong_cached)
+                self.assertTrue(verdict_wrong_cached.stale_exited)
+
+                for bad_liveness in ("perm", "gone"):
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value=bad_liveness),
+                        mock.patch.object(
+                            session_registry,
+                            "ps_proc_info",
+                            side_effect=AssertionError("must not spawn ps on cached PID"),
+                        ),
+                    ):
+                        hit_bad_cache, verdict_bad_cache = session_registry._lookup_in_registry_detailed(
+                            mac_hint, [rt_mac], home, nonproc, known_cli_by_pid={82001: "claude"}
+                        )
+                        tty_hit_bad, _ = session_registry._lookup_tty_in_registry(
+                            "/dev/ttys001",
+                            {82001},
+                            {"claude"},
+                            [rt_mac],
+                            home,
+                            nonproc,
+                            known_cli_by_pid={82001: "claude"},
+                        )
+                    self.assertIsNone(hit_bad_cache, f"known_cli_by_pid must reject {bad_liveness}")
+                    self.assertTrue(verdict_bad_cache.stale_exited)
+                    self.assertIsNone(tty_hit_bad, f"tty known_cli_by_pid must reject {bad_liveness}")
+
+    def test_r2_remote_agy_eacces_claude_exclusive_claim_linux_spaced_path_and_ps_memo(self) -> None:
+        """Regressions for R2 P1-1..P2-2: remote agy EACCES, Claude claim protection, Linux spaced path & ps memo."""
+        from agent_voice_input import _remote_probe, session_discovery
+
+        with tempfile.TemporaryDirectory(prefix="avi-r2-reg-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            proc = root / "proc"
+            proj = root / "repo"
+            nonproc = root / "nonproc"
+            for d in (home, proc, proj):
+                d.mkdir(parents=True)
+
+            # --- 1. P1-1: _classify_proc_cli returns None on missing cmdline (FileNotFoundError),
+            #        and remote agy lock owner EACCES on cmdline/stat returns owner_unverified -> hard_reject ---
+            p_missing_cmd = proc / "300"
+            p_missing_cmd.mkdir()
+            (p_missing_cmd / "comm").write_text("agy\n", encoding="utf-8")
+            self.assertIsNone(_remote_probe._classify_proc_cli(p_missing_cmd))
+            self.assertEqual(_remote_probe._classify_proc_cli_with_status(p_missing_cmd), ("gone", None))
+
+            cid_a = "77771111-1111-4111-8111-111111111111"
+            pres_dir = home / ".gemini" / "antigravity-cli" / "presence"
+            pres_dir.mkdir(parents=True)
+            lock_a = pres_dir / f"{cid_a}.lock"
+            lock_a.write_text("", encoding="utf-8")
+            tp_a = _write_agy_transcript(home, cid_a, str(proj))
+
+            # Process P (301) released lock_a; Process Q (302) currently holds lock_a in fd/5
+            p301 = proc / "301"
+            (p301 / "fd").mkdir(parents=True)
+            (p301 / "stat").write_text("301 (agy) S 1 1 1 0 -1\n", encoding="utf-8")
+            (p301 / "comm").write_text("agy\n", encoding="utf-8")
+            (p301 / "cmdline").write_bytes(b"agy\x00")
+            p302 = proc / "302"
+            (p302 / "fd").mkdir(parents=True)
+            (p302 / "stat").write_text("302 (agy) S 1 1 1 0 -1\n", encoding="utf-8")
+            (p302 / "comm").write_text("agy\n", encoding="utf-8")
+            (p302 / "cmdline").write_bytes(b"agy\x00")
+            if os.name != "nt":
+                os.symlink(str(lock_a), p302 / "fd" / "5")
+                os.symlink(str(proj), p302 / "cwd")
+
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                session_registry.write_session_registry_entry(
+                    rt, cli="agy", session_id=cid_a, jsonl_path=str(tp_a), cwd=str(proj), agent_pid=301
+                )
+
+            orig_read_bytes = Path.read_bytes
+            orig_read_text = Path.read_text
+
+            def _p301_cmdline_eacces(self_p: Path) -> bytes:
+                if self_p == p301 / "cmdline":
+                    raise PermissionError(errno.EACCES, "cmdline denied")
+                return orig_read_bytes(self_p)
+
+            def _p301_stat_eacces(self_p: Path, *args: object, **kwargs: object) -> str:
+                if self_p == p301 / "stat":
+                    raise PermissionError(errno.EACCES, "stat denied")
+                return orig_read_text(self_p, *args, **kwargs)
+
+            with (
+                mock.patch.object(_remote_probe, "_is_trusted_runtime_dir", return_value=True),
+                mock.patch.object(_remote_probe, "_read_trusted_registry_json", side_effect=session_registry._read_trusted_local_registry_json),
+                mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True),
+                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_p301_cmdline_eacces),
+            ):
+                self.assertEqual(
+                    _remote_probe._inspect_remote_agy_lock(home, proc, cid_a, 301),
+                    "owner_unverified",
+                )
+                self.assertEqual(
+                    session_discovery._inspect_agy_root_meta(cid_a, home, proc, owner_pid=301)[0],
+                    "owner_unverified",
+                )
+                self.assertIsNone(
+                    _remote_probe._lookup_by_token(cid_a[:8], "agy", True, home, proc, [rt], {})
+                )
+
+            with (
+                mock.patch.object(_remote_probe, "_is_trusted_runtime_dir", return_value=True),
+                mock.patch.object(_remote_probe, "_read_trusted_registry_json", side_effect=session_registry._read_trusted_local_registry_json),
+                mock.patch.object(Path, "read_text", autospec=True, side_effect=_p301_stat_eacces),
+            ):
+                self.assertEqual(
+                    _remote_probe._inspect_remote_agy_lock(home, proc, cid_a, 301),
+                    "owner_unverified",
+                )
+                self.assertIsNone(
+                    _remote_probe._lookup_by_token(cid_a[:8], "agy", True, home, proc, [rt], {})
+                )
+
+            # Lock file gone -> _validate_remote_registry_entry still returns hard_reject on P cmdline EACCES
+            lock_a.unlink()
+            rec_a = {"session_id": cid_a, "jsonl_path": str(tp_a), "cwd": str(proj), "agent_pid": 301}
+            with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_p301_cmdline_eacces):
+                cand_a, reason_a, _ = _remote_probe._validate_remote_registry_entry(
+                    "agy", cid_a, rec_a, home, proc, {}, matched_by="remote_registry"
+                )
+            self.assertIsNone(cand_a)
+            self.assertEqual(reason_a, "hard_reject")
+
+            # --- 2. P1-2: Claude exclusive claim protection keeps 'indeterminate' across macOS/Linux/Windows
+            #        and blocks fresh window Q from stealing P's session via mtime fallback ---
+            rt_cl = root / "rt_cl"
+            cl_sid_p = "88881111-2222-3333-4444-555566667777"
+            cl_sid_dead = "88882222-2222-3333-4444-555566667777"
+            cl_proj_dir = (
+                home / ".claude" / "projects" / session_discovery.encode_claude_project_dir(str(proj))[0]
+            )
+            cl_tp_p = cl_proj_dir / f"{cl_sid_p}.jsonl"
+            _write_claude_jsonl(cl_tp_p, cl_sid_p, str(proj))
+            now_t = time.time()
+            os.utime(cl_tp_p, (now_t, now_t))
+
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                session_registry.write_session_registry_entry(
+                    rt_cl, cli="claude", session_id=cl_sid_p, jsonl_path=str(cl_tp_p), cwd=str(proj), agent_pid=83001
+                )
+                session_registry.write_session_registry_entry(
+                    rt_cl, cli="claude", session_id=cl_sid_dead, jsonl_path=str(cl_tp_p), cwd=str(proj), agent_pid=83002
+                )
+
+                # macOS: PID 83001 alive + ps returns None ('indeterminate') -> KEPT in claimed;
+                # PID 83002 gone ('dead') -> EXCLUDED!
+                def _cl_live(pid: int) -> str:
+                    return "alive" if pid == 83001 else "gone"
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", side_effect=_cl_live),
+                    mock.patch.object(session_registry, "ps_proc_info", return_value=None),
+                ):
+                    claimed_mac = session_registry._collect_live_claimed_claude_sids([rt_cl], nonproc)
+                self.assertEqual(claimed_mac, {cl_sid_p: 83001})
+
+                # Fresh window Q (PID 83999) in same repo MUST NOT steal P's session via mtime!
+                stolen = session_discovery._find_storage_session_for_cli(
+                    "claude",
+                    home=home,
+                    proc_root=nonproc,
+                    eff_cwd=str(proj),
+                    window_title="claude",
+                    agent_pid=83999,
+                    matched_by="tty_ps",
+                    claimed_claude_sids=claimed_mac,
+                    proc_start_ts=now_t - 5.0,
+                )
+                self.assertIsNone(stolen)
+
+                # Linux /proc: cmdline EACCES ('indeterminate') -> KEPT in claimed
+                p83001 = proc / "83001"
+                p83001.mkdir()
+                (p83001 / "comm").write_text("claude\n", encoding="utf-8")
+                (p83001 / "cmdline").write_bytes(b"claude\x00")
+
+                def _p83001_eacces(self_p: Path) -> bytes:
+                    if self_p == p83001 / "cmdline":
+                        raise PermissionError(errno.EACCES, "transient cmdline error")
+                    return orig_read_bytes(self_p)
+
+                with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_p83001_eacces):
+                    claimed_linux = session_registry._collect_live_claimed_claude_sids([rt_cl], proc)
+                self.assertEqual(claimed_linux, {cl_sid_p: 83001})
+
+            # Windows: get_windows_process_creation_time == 0 ('indeterminate') -> KEPT in claimed
+            rt_cl_win = root / "rt_cl_win"
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch.object(
+                    _os_compat,
+                    "_win32_create_private_file_fd",
+                    side_effect=_mock_win32_create_private_file_fd([]),
+                ),
+            ):
+                session_registry.write_session_registry_entry(
+                    rt_cl_win,
+                    cli="claude",
+                    session_id=cl_sid_p,
+                    jsonl_path=str(cl_tp_p),
+                    cwd=str(proj),
+                    agent_pid=83001,
+                    pid_created_at=999111,
+                )
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=0),
+                ):
+                    claimed_win = session_registry._collect_live_claimed_claude_sids([rt_cl_win], nonproc)
+                self.assertEqual(claimed_win, {cl_sid_p: 83001})
+
+            # --- 3. P2-1: Linux TTY routing skips ps-based known_cli_by_pid pre-filter
+            #        so spaced executable paths (/opt/CLI Tools/claude) validate via /proc ---
+            rt_sp = root / "rt_sp"
+            sp_sid = "89891111-2222-3333-4444-555566667777"
+            sp_tp = cl_proj_dir / f"{sp_sid}.jsonl"
+            _write_claude_jsonl(sp_tp, sp_sid, str(proj))
+            p63001 = proc / "63001"
+            p63001.mkdir()
+            (p63001 / "comm").write_text("claude\n", encoding="utf-8")
+            (p63001 / "cmdline").write_bytes(b"/opt/CLI Tools/claude\x00")
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                session_registry.write_session_registry_entry(
+                    rt_sp,
+                    cli="claude",
+                    session_id=sp_sid,
+                    jsonl_path=str(sp_tp),
+                    cwd=str(proj),
+                    tty="/dev/pts/9",
+                    agent_pid=63001,
+                )
+                # Simulate ps failing to classify spaced argv[0] -> interactive_agents=[] while live_pids={63001}
+                with mock.patch.object(
+                    session_registry,
+                    "_list_tty_processes_detailed",
+                    return_value=({63001}, [], False, {}, {}, []),
+                ):
+                    sp_hit, sp_stop, _ = session_registry._resolve_by_window_tty_detailed(
+                        "/dev/pts/9",
+                        norm_cwd=str(proj),
+                        window_title="claude",
+                        runtime_dirs=[rt_sp],
+                        home=home,
+                        proc_root=proc,
+                    )
+                self.assertTrue(sp_stop)
+                self.assertIsNotNone(sp_hit)
+                assert sp_hit is not None
+                self.assertEqual((sp_hit.session_id, sp_hit.matched_by), (sp_sid, "tty_registry"))
+
+            # --- 4. P2-2: macOS single-turn per-PID memoization across 5 records + title lookup <= 1 ps call ---
+            rt_memo = root / "rt_memo"
+            memo_sids: list[str] = []
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                for idx in range(5):
+                    sid_i = f"{(0x91000000 + idx):08x}-2222-3333-4444-555566667777"
+                    tp_i = cl_proj_dir / f"{sid_i}.jsonl"
+                    _write_claude_jsonl(tp_i, sid_i, str(proj))
+                    session_registry.write_session_registry_entry(
+                        rt_memo,
+                        cli="claude",
+                        session_id=sid_i,
+                        jsonl_path=str(tp_i),
+                        cwd=str(proj),
+                        agent_pid=84001,
+                    )
+                    memo_sids.append(sid_i)
+
+                ps_seen: list[int] = []
+
+                def _memo_ps(pid: int) -> tuple[str, int, str, list[str], bool]:
+                    ps_seen.append(pid)
+                    return ("claude", 1, "/dev/ttys009", ["claude"], True)
+
+                shared_cache: dict[tuple[int, str], str] = {}
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_registry, "ps_proc_info", side_effect=_memo_ps),
+                ):
+                    claimed_memo = session_registry._collect_live_claimed_claude_sids(
+                        [rt_memo], nonproc, pid_state_cache=shared_cache
+                    )
+                    hint_memo = TitleHint(
+                        session_token=memo_sids[0][:8], is_full_uuid=False, cli="claude", explicit_cli=True
+                    )
+                    hit_memo, _ = session_registry._lookup_in_registry_detailed(
+                        hint_memo, [rt_memo], home, nonproc, pid_state_cache=shared_cache
+                    )
+                self.assertEqual(len(claimed_memo), 5)
+                self.assertIsNotNone(hit_memo)
+                self.assertEqual(ps_seen, [84001])
+
+                # Reusing known_cli_by_pid in _collect_live_claimed_claude_sids invokes 0 ps calls
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(
+                        session_registry, "ps_proc_info", side_effect=AssertionError("must reuse known_cli_by_pid")
+                    ),
+                ):
+                    claimed_snap = session_registry._collect_live_claimed_claude_sids(
+                        [rt_memo], nonproc, known_cli_by_pid={84001: "claude"}
+                    )
+                self.assertEqual(len(claimed_snap), 5)
+
+    def test_session_registry_r3_seam_guards_and_cache_recheck(self) -> None:
+        """Round-3 seam guards: local untagged TTY agy EACCES, remote Claude claim error,
+        cached 'alive' live re-check, and tmux pid_state_cache reuse."""
+        from agent_voice_input import _remote_probe
+        from agent_voice_input import _tmux
+
+        with tempfile.TemporaryDirectory(prefix="avi-r3-seam-") as td:
+            root = Path(td)
+            home = root / "home"
+            proc = root / "proc"
+            proj = root / "repo"
+            nonproc = root / "nonproc"
+            for d in (home, proc, proj):
+                d.mkdir(parents=True)
+
+            orig_read_bytes = Path.read_bytes
+            orig_read_text = Path.read_text
+
+            # --- 1. P1-1: Local untagged TTY agy stat/cmdline EACCES preserves agy_owner_unverified
+            #        and blocks tty_ps global lock fallback from stealing another window Q ---
+            rt_agy = root / "rt_agy"
+            cid_q = "a3a31111-1111-4111-8111-111111111111"
+            pres_dir = home / ".gemini" / "antigravity-cli" / "presence"
+            pres_dir.mkdir(parents=True)
+            (pres_dir / f"{cid_q}.lock").write_text("", encoding="utf-8")
+            tp_q = _write_agy_transcript(home, cid_q, str(proj))
+
+            p70101 = proc / "70101"
+            p70101.mkdir()
+            (p70101 / "stat").write_text("70101 (agy) S 1 1 1 0 -1\n", encoding="utf-8")
+            (p70101 / "comm").write_text("agy\n", encoding="utf-8")
+            (p70101 / "cmdline").write_bytes(b"agy\x00")
+
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                session_registry.write_session_registry_entry(
+                    rt_agy,
+                    cli="agy",
+                    session_id=cid_q,
+                    jsonl_path=str(tp_q),
+                    cwd=str(proj),
+                    tty="/dev/pts/1",
+                    agent_pid=70101,
+                )
+
+                # Control: unhooked (empty runtime_dirs) DOES hit Q via global presence/*.lock
+                with (
+                    mock.patch.object(
+                        session_registry,
+                        "_list_tty_processes_detailed",
+                        return_value=({70101}, [(70101, "agy")], False, {}, {}, []),
+                    ),
+                    mock.patch.object(session_registry, "_read_proc_cwd", return_value=str(proj)),
+                    mock.patch.object(session_discovery, "_query_pid_agy_lock_cids", return_value=[]),
+                    mock.patch.object(
+                        session_discovery,
+                        "_collect_open_agy_presence_cids",
+                        return_value=(True, {cid_q: (70102, str(proj), 0.0)}),
+                    ),
+                ):
+                    ctrl_hit, ctrl_stop, _ = session_registry._resolve_by_window_tty_detailed(
+                        "/dev/pts/1",
+                        norm_cwd=str(proj),
+                        window_title="agy",
+                        runtime_dirs=[],
+                        home=home,
+                        proc_root=proc,
+                    )
+                self.assertTrue(ctrl_stop)
+                self.assertIsNotNone(ctrl_hit)
+                assert ctrl_hit is not None
+                self.assertEqual((ctrl_hit.session_id, ctrl_hit.matched_by), (cid_q, "tty_ps"))
+
+                # With P registered and stat OR cmdline EACCES -> blocks global fallback to Q!
+                def _p70101_stat_eacces(self_p: Path, *args: object, **kwargs: object) -> str:
+                    if self_p == p70101 / "stat":
+                        raise PermissionError(errno.EACCES, "stat denied")
+                    return orig_read_text(self_p, *args, **kwargs)
+
+                def _p70101_cmd_eacces(self_p: Path) -> bytes:
+                    if self_p == p70101 / "cmdline":
+                        raise PermissionError(errno.EACCES, "cmdline denied")
+                    return orig_read_bytes(self_p)
+
+                for patch_ctx in (
+                    mock.patch.object(Path, "read_text", autospec=True, side_effect=_p70101_stat_eacces),
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_p70101_cmd_eacces),
+                ):
+                    with (
+                        patch_ctx,
+                        mock.patch.object(
+                            session_registry,
+                            "_list_tty_processes_detailed",
+                            return_value=({70101}, [(70101, "agy")], False, {}, {}, []),
+                        ),
+                        mock.patch.object(session_registry, "_read_proc_cwd", return_value=str(proj)),
+                        mock.patch.object(session_discovery, "_query_pid_agy_lock_cids", return_value=[]),
+                        mock.patch.object(
+                            session_discovery,
+                            "_collect_open_agy_presence_cids",
+                            return_value=(True, {cid_q: (70102, str(proj), 0.0)}),
+                        ),
+                    ):
+                        blk_hit, blk_stop, _ = session_registry._resolve_by_window_tty_detailed(
+                            "/dev/pts/1",
+                            norm_cwd=str(proj),
+                            window_title="agy",
+                            runtime_dirs=[rt_agy],
+                            home=home,
+                            proc_root=proc,
+                        )
+                        self.assertIsNone(blk_hit)
+                        self.assertTrue(blk_stop)
+
+                        hint_agy = TitleHint(
+                            session_token=cid_q[:8], is_full_uuid=False, cli="agy", explicit_cli=True
+                        )
+                        reg_hit_agy, reg_v_agy = session_registry._lookup_in_registry_detailed(
+                            hint_agy, [rt_agy], home, proc
+                        )
+                        self.assertIsNone(reg_hit_agy)
+                        self.assertTrue(reg_v_agy.agy_owner_unverified)
+                        self.assertTrue(reg_v_agy.blocks_agy_global_lock_fallback)
+
+            # --- 2. P1-2: Remote _collect_remote_claimed_claude_sids preserves SID on cmdline/stat EACCES
+            #        and blocks fresh window Q from stealing P's session via _scan_proc_candidates ---
+            rt_rem = root / "rt_rem"
+            cl_proj_dir = (
+                home / ".claude" / "projects" / session_discovery.encode_claude_project_dir(str(proj))[0]
+            )
+            cl_proj_dir.mkdir(parents=True)
+            cl_sid_p = "b3b31111-1111-4111-8111-111111111111"
+            cl_sid_dead = "b3b32222-2222-4222-8222-222222222222"
+            tp_p = cl_proj_dir / f"{cl_sid_p}.jsonl"
+            tp_dead = cl_proj_dir / f"{cl_sid_dead}.jsonl"
+            _write_claude_jsonl(tp_p, cl_sid_p, str(proj))
+            _write_claude_jsonl(tp_dead, cl_sid_dead, str(proj))
+
+            p70201 = proc / "70201"
+            p70201.mkdir()
+            (p70201 / "stat").write_text("70201 (claude) S 1 1 1 0 -1\n", encoding="utf-8")
+            (p70201 / "comm").write_text("claude\n", encoding="utf-8")
+            (p70201 / "cmdline").write_bytes(b"claude\x00")
+            p70203 = proc / "70203"
+            (p70203 / "fd").mkdir(parents=True)
+            (p70203 / "stat").write_text("70203 (claude) S 1 1 1 0 -1\n", encoding="utf-8")
+            (p70203 / "comm").write_text("claude\n", encoding="utf-8")
+            (p70203 / "cmdline").write_bytes(b"claude\x00")
+
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                session_registry.write_session_registry_entry(
+                    rt_rem, cli="claude", session_id=cl_sid_p, jsonl_path=str(tp_p), cwd=str(proj), agent_pid=70201
+                )
+                session_registry.write_session_registry_entry(
+                    rt_rem,
+                    cli="claude",
+                    session_id=cl_sid_dead,
+                    jsonl_path=str(tp_dead),
+                    cwd=str(proj),
+                    agent_pid=70202,
+                )
+
+            def _p70201_cmd_eacces(self_p: Path) -> bytes:
+                if self_p == p70201 / "cmdline":
+                    raise PermissionError(errno.EACCES, "remote cmdline denied")
+                return orig_read_bytes(self_p)
+
+            def _p70201_stat_eacces(self_p: Path, *args: object, **kwargs: object) -> str:
+                if self_p == p70201 / "stat":
+                    raise PermissionError(errno.EACCES, "remote stat denied")
+                return orig_read_text(self_p, *args, **kwargs)
+
+            def _fake_rem_readlink(p: Path) -> str:
+                if p == p70203 / "cwd":
+                    return str(proj)
+                return ""
+
+            for patch_ctx in (
+                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_p70201_cmd_eacces),
+                mock.patch.object(Path, "read_text", autospec=True, side_effect=_p70201_stat_eacces),
+            ):
+                with (
+                    patch_ctx,
+                    mock.patch.object(_remote_probe, "_is_trusted_runtime_dir", return_value=True),
+                    mock.patch.object(
+                        _remote_probe,
+                        "_read_trusted_registry_json",
+                        side_effect=session_registry._read_trusted_local_registry_json,
+                    ),
+                    mock.patch.object(_remote_probe, "_readlink_clean", side_effect=_fake_rem_readlink),
+                ):
+                    rem_claimed = _remote_probe._collect_remote_claimed_claude_sids(proc, [rt_rem])
+                    self.assertEqual(rem_claimed, {cl_sid_p: 70201})
+                    q_cands = _remote_probe._scan_proc_candidates(
+                        home, proc, allowed_pids={70203}, rt_dirs=[rt_rem]
+                    )
+                    self.assertEqual([c["session_id"] for c in q_cands], [cl_sid_dead])
+
+            # --- 3. P1-3: pid_state_cache hitting 'alive' re-checks live status and rejects immediately
+            #        when PID exits ('gone') or flips to cross-UID ('perm') ---
+            rt_cache = root / "rt_cache"
+            sid_c1 = "c3c31111-1111-4111-8111-111111111111"
+            sid_c2 = "c3c32222-2222-4222-8222-222222222222"
+            tp_c1 = cl_proj_dir / f"{sid_c1}.jsonl"
+            tp_c2 = cl_proj_dir / f"{sid_c2}.jsonl"
+            _write_claude_jsonl(tp_c1, sid_c1, str(proj))
+            _write_claude_jsonl(tp_c2, sid_c2, str(proj))
+
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                session_registry.write_session_registry_entry(
+                    rt_cache,
+                    cli="claude",
+                    session_id=sid_c1,
+                    jsonl_path=str(tp_c1),
+                    cwd=str(proj),
+                    tty="/dev/ttys011",
+                    agent_pid=70301,
+                )
+                session_registry.write_session_registry_entry(
+                    rt_cache,
+                    cli="claude",
+                    session_id=sid_c2,
+                    jsonl_path=str(tp_c2),
+                    cwd=str(proj),
+                    tty="/dev/pts/11",
+                    agent_pid=70302,
+                )
+
+                # macOS / non-proc: warm cache -> flip liveness to gone / perm -> 0 extra ps calls, immediate reject
+                for flipped in ("gone", "perm"):
+                    mac_cache: dict[tuple[int, str], str] = {}
+                    ps_calls: list[int] = []
+                    live_state = ["alive"]
+
+                    def _ps_c(pid: int, seen=ps_calls) -> tuple[str, int, str, list[str], bool]:
+                        seen.append(pid)
+                        return ("claude", 1, "/dev/ttys011", ["claude"], True)
+
+                    with (
+                        mock.patch.object(
+                            _os_compat, "probe_pid_liveness", side_effect=lambda _p, ls=live_state: ls[0]
+                        ),
+                        mock.patch.object(session_registry, "ps_proc_info", side_effect=_ps_c),
+                    ):
+                        claimed_c = session_registry._collect_live_claimed_claude_sids(
+                            [rt_cache], nonproc, pid_state_cache=mac_cache
+                        )
+                        self.assertIn(sid_c1, claimed_c)
+                        self.assertEqual(mac_cache.get((70301, "claude")), "alive")
+                        self.assertEqual(ps_calls.count(70301), 1)
+
+                        live_state[0] = flipped
+                        hint_c1 = TitleHint(
+                            session_token=sid_c1[:8], is_full_uuid=False, cli="claude", explicit_cli=True
+                        )
+                        hit_c1, verdict_c1 = session_registry._lookup_in_registry_detailed(
+                            hint_c1, [rt_cache], home, nonproc, pid_state_cache=mac_cache
+                        )
+                        self.assertIsNone(hit_c1)
+                        self.assertTrue(verdict_c1.stale_exited)
+                        self.assertEqual(mac_cache.get((70301, "claude")), "dead")
+                        self.assertEqual(ps_calls.count(70301), 1)
+
+                        # TTY lookup path also rejects stale cached 'alive' with 0 extra ps calls
+                        mac_cache[(70301, "claude")] = "alive"
+                        tty_hit_c1, _ = session_registry._lookup_tty_in_registry(
+                            "/dev/ttys011",
+                            set(),
+                            set(),
+                            [rt_cache],
+                            home,
+                            nonproc,
+                            pid_state_cache=mac_cache,
+                        )
+                        self.assertIsNone(tty_hit_c1)
+                        self.assertEqual(mac_cache.get((70301, "claude")), "dead")
+                        self.assertEqual(ps_calls.count(70301), 1)
+
+                # Linux /proc: warm cache -> remove /proc/70302 -> immediate reject + cache refreshed to 'dead'
+                p70302 = proc / "70302"
+                p70302.mkdir()
+                (p70302 / "comm").write_text("claude\n", encoding="utf-8")
+                (p70302 / "cmdline").write_bytes(b"claude\x00")
+                lin_cache: dict[tuple[int, str], str] = {}
+                claimed_lin = session_registry._collect_live_claimed_claude_sids(
+                    [rt_cache], proc, pid_state_cache=lin_cache
+                )
+                self.assertIn(sid_c2, claimed_lin)
+                self.assertEqual(lin_cache.get((70302, "claude")), "alive")
+
+                shutil.rmtree(p70302)
+                hint_c2 = TitleHint(
+                    session_token=sid_c2[:8], is_full_uuid=False, cli="claude", explicit_cli=True
+                )
+                hit_c2, verdict_c2 = session_registry._lookup_in_registry_detailed(
+                    hint_c2, [rt_cache], home, proc, pid_state_cache=lin_cache
+                )
+                self.assertIsNone(hit_c2)
+                self.assertTrue(verdict_c2.stale_exited)
+                self.assertEqual(lin_cache.get((70302, "claude")), "dead")
+
+            # --- 4. P2-1: tmux path reuses rctx.pid_state_cache without duplicate ps calls ---
+            rt_tmux = root / "rt_tmux"
+            sid_tm = "d3d31111-1111-4111-8111-111111111111"
+            tp_tm = cl_proj_dir / f"{sid_tm}.jsonl"
+            _write_claude_jsonl(tp_tm, sid_tm, str(proj))
+            with mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True):
+                session_registry.write_session_registry_entry(
+                    rt_tmux,
+                    cli="claude",
+                    session_id=sid_tm,
+                    jsonl_path=str(tp_tm),
+                    cwd=str(proj),
+                    tty="/dev/ttys012",
+                    tmux_pane="%1",
+                    tmux_socket="/tmp/tmux-r3/default",
+                    agent_pid=70401,
+                )
+
+                snap = _tmux.TmuxServerSnapshot(
+                    clients=(
+                        _tmux.TmuxClientInfo(
+                            session_id="$1",
+                            window_id="@1",
+                            pane_id="%1",
+                            client_tty="/dev/ttys012",
+                            focused=True,
+                            socket_path="/tmp/tmux-r3/default",
+                        ),
+                    ),
+                    panes=(
+                        _tmux.TmuxPaneInfo(
+                            pane_id="%1",
+                            session_id="$1",
+                            window_id="@1",
+                            pane_pid=70400,
+                            pane_tty="/dev/ttys012",
+                            socket_path="/tmp/tmux-r3/default",
+                            current_path=str(proj),
+                            pane_title="claude",
+                        ),
+                    ),
+                )
+                tracker = session_ctx.SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt_tmux,
+                    proc_root=nonproc,
+                    env={"HOME": str(home)},
+                    tmux_probe_fn=lambda: snap,
+                )
+                tm_ps_seen: list[int] = []
+
+                def _tm_ps(pid: int) -> tuple[str, int, str, list[str], bool]:
+                    tm_ps_seen.append(pid)
+                    return ("claude", 70400, "/dev/ttys012", ["claude"], True)
+
+                with (
+                    mock.patch.object(session_ctx._os_compat, "is_wsl_or_posix_host", return_value=True),
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_ctx, "_is_pid_alive", return_value=True),
+                    mock.patch.object(tracker, "_find_tty_ssh_target", return_value=None),
+                    mock.patch.object(session_registry, "ps_proc_info", side_effect=_tm_ps),
+                    mock.patch.object(
+                        session_ctx,
+                        "_list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                ):
+                    tm_hit = tracker.resolve_session(
+                        window_title="claude",
+                        window_cwd=str(proj),
+                        window_tty="/dev/ttys012",
+                    )
+                self.assertIsNotNone(tm_hit)
+                assert tm_hit is not None
+                self.assertEqual((tm_hit.session_id, tm_hit.matched_by), (sid_tm, "tmux_registry"))
+                self.assertEqual(tm_ps_seen, [70401])
+
+    def test_windows_win32_transient_openprocess_and_partial_toolhelp_snapshot(self) -> None:
+        """Win32 API-level fault injection for OpenProcess errors 8/1450 & partial Toolhelp snapshots."""
+        import ctypes
+
+        with mock.patch.object(_os_compat, "is_windows", return_value=True):
+            # 1) OpenProcess transient resource errors (8, 1450) -> probe_pid_liveness == "error"
+            #    -> probe_windows_cli_process == "indeterminate", verify_windows_cli_process == False!
+            for open_seq in (
+                [(0, 8)],
+                [(0, 1450)],
+                [(0, 5), (0, 1450)],
+            ):
+                last_err = [0]
+                seq_it = iter(open_seq * 3)
+
+                def _open_proc(_acc: int, _inh: int, _pid: int, it=seq_it, le=last_err) -> int:
+                    h, err = next(it)
+                    le[0] = err
+                    return h
+
+                api = _os_compat._Win32ProcessApi(
+                    open_process=_open_proc,
+                    get_exit_code_process=lambda _h, _p: 1,
+                    wait_for_single_object=lambda _h, _ms: 0x00000102,
+                    close_handle=lambda _h: 1,
+                    get_last_error=lambda le=last_err: le[0],
+                    set_last_error=lambda v, le=last_err: le.__setitem__(0, v),
+                    c_uint32=ctypes.c_uint32,
+                    byref=ctypes.byref,
+                )
+                with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                    self.assertEqual(_os_compat.probe_pid_liveness(5001), "error")
+                    self.assertEqual(
+                        _os_compat.probe_windows_cli_process(5001, "claude", expected_created_at=999),
+                        "indeterminate",
+                    )
+                    self.assertFalse(
+                        _os_compat.verify_windows_cli_process(5001, "claude", expected_created_at=999)
+                    )
+
+            # 2) GetExitCodeProcess transient error (1450) & WaitForSingleObject WAIT_FAILED -> "error"
+            for exit_ok, exit_err, wait_rc in (
+                (0, 1450, 0x00000102),
+                (1, 0, 0xFFFFFFFF),
+            ):
+                last_err = [0]
+
+                def _get_exit(_h: int, out_p: object, ok=exit_ok, err=exit_err, le=last_err) -> int:
+                    le[0] = err
+                    if ok:
+                        ctypes.cast(out_p, ctypes.POINTER(ctypes.c_uint32)).contents.value = 259
+                    return ok
+
+                api = _os_compat._Win32ProcessApi(
+                    open_process=lambda _a, _i, _p: 123,
+                    get_exit_code_process=_get_exit,
+                    wait_for_single_object=lambda _h, _ms, wrc=wait_rc: wrc,
+                    close_handle=lambda _h: 1,
+                    get_last_error=lambda le=last_err: le[0],
+                    set_last_error=lambda v, le=last_err: le.__setitem__(0, v),
+                    c_uint32=ctypes.c_uint32,
+                    byref=ctypes.byref,
+                )
+                with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                    self.assertEqual(_os_compat.probe_pid_liveness(5001), "error")
+
+            # 3) Toolhelp _snapshot_windows_process_parents: mid-enumeration error (non-18)
+            #    MUST discard the partial table and return {}, triggering "indeterminate" & fail-closed!
+            def _make_snap_api(rows: list[tuple[int, int, str]], final_err: int, *, first_ok: bool = True):
+                idx = [0]
+                last_err = [0]
+                closed: list[int] = []
+
+                def _first(_snap: int, entry: object) -> int:
+                    if not first_ok or not rows:
+                        last_err[0] = final_err
+                        return 0
+                    pid, ppid, exe = rows[0]
+                    entry.th32ProcessID = pid  # type: ignore[attr-defined]
+                    entry.th32ParentProcessID = ppid  # type: ignore[attr-defined]
+                    entry.szExeFile = exe  # type: ignore[attr-defined]
+                    idx[0] = 1
+                    return 1
+
+                def _next(_snap: int, entry: object) -> int:
+                    if idx[0] >= len(rows):
+                        last_err[0] = final_err
+                        return 0
+                    pid, ppid, exe = rows[idx[0]]
+                    entry.th32ProcessID = pid  # type: ignore[attr-defined]
+                    entry.th32ParentProcessID = ppid  # type: ignore[attr-defined]
+                    entry.szExeFile = exe  # type: ignore[attr-defined]
+                    idx[0] += 1
+                    return 1
+
+                snap_api = _os_compat._Win32SnapshotApi(
+                    create_toolhelp32_snapshot=lambda _f, _p: 777,
+                    process32_first=_first,
+                    process32_next=_next,
+                    close_handle=lambda h: closed.append(h) or 1,
+                    make_entry=lambda: SimpleNamespace(
+                        th32ProcessID=0, th32ParentProcessID=0, szExeFile=""
+                    ),
+                    byref=lambda obj: obj,
+                    get_last_error=lambda: last_err[0],
+                    set_last_error=lambda v: last_err.__setitem__(0, v),
+                    invalid_handle_value=-1,
+                )
+                return snap_api, closed
+
+            # Mid-stream failure (err=8 != ERROR_NO_MORE_FILES 18) after collecting PID 1 -> discard partial dict!
+            partial_api, closed_p = _make_snap_api([(1, 0, "System")], final_err=8)
+            with (
+                mock.patch.object(_os_compat, "_load_win32_snapshot_api", return_value=partial_api),
+                mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=999),
+            ):
+                self.assertEqual(_os_compat._snapshot_windows_process_parents(), {})
+                self.assertEqual(
+                    _os_compat.probe_windows_cli_process(5001, "claude", expected_created_at=999),
+                    "indeterminate",
+                )
+                self.assertFalse(
+                    _os_compat.verify_windows_cli_process(5001, "claude", expected_created_at=999)
+                )
+            self.assertEqual(closed_p, [777, 777, 777])
+
+            # Process32FirstW fails immediately -> {}
+            first_fail_api, _ = _make_snap_api([], final_err=18, first_ok=False)
+            with mock.patch.object(_os_compat, "_load_win32_snapshot_api", return_value=first_fail_api):
+                self.assertEqual(_os_compat._snapshot_windows_process_parents(), {})
+
+            # Clean termination with ERROR_NO_MORE_FILES (18) returns full table
+            ok_api, _ = _make_snap_api([(1, 0, "System"), (5001, 1, "claude.exe")], final_err=18)
+            with (
+                mock.patch.object(_os_compat, "_load_win32_snapshot_api", return_value=ok_api),
+                mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                mock.patch.object(_os_compat, "get_windows_process_creation_time", return_value=999),
+            ):
+                self.assertEqual(
+                    _os_compat._snapshot_windows_process_parents(),
+                    {1: (0, "System"), 5001: (1, "claude.exe")},
+                )
+                self.assertEqual(
+                    _os_compat.probe_windows_cli_process(5001, "claude", expected_created_at=999),
+                    "alive",
+                )
+                self.assertTrue(
+                    _os_compat.verify_windows_cli_process(5001, "claude", expected_created_at=999)
+                )
+
     def test_session_title_short_cwd_and_conout_without_polluting_agy_stdout(self) -> None:
         self.assertEqual(session_title._short_cwd(r"C:\Users\Alice", r"C:\Users\Alice"), "~")
         self.assertEqual(session_title._short_cwd(r"c:\users\alice\repos\my-app", r"C:\Users\Alice"), "~/repos/my-app")

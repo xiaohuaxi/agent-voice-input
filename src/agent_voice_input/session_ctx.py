@@ -480,6 +480,7 @@ class _ResolveCtx:
     pinned_tmux: bool = False
     is_native_windows: bool = False
     route_evidence: RouteEvidence = field(default_factory=RouteEvidence)
+    pid_state_cache: dict[tuple[int, str], str] = field(default_factory=dict)
 
 
 DEFAULT_SESSION_STATES_MAX = 64
@@ -916,6 +917,7 @@ class SessionTracker:
         evidence_out: list[RouteEvidence] | None = None,
         allow_claude_mtime_heuristic: bool = True,
         allow_agy_global_lock_fallback: bool = True,
+        pid_state_cache: dict[tuple[int, str], str] | None = None,
     ) -> tuple[SessionMatch | None, bool]:
         """Two-stage resolution scoped strictly to ``active_pane``; returns ``(match, authoritative_empty)``."""
         has_proc = self.proc_root is not None and self.proc_root.is_dir()
@@ -929,13 +931,13 @@ class SessionTracker:
         darwin_argvs: dict[int, list[str]] = {}
         darwin_agent_rows: list[tuple[int, int, str, float, list[str]]] = []
 
-        eff_claimed = (
-            claimed_claude
-            if claimed_claude is not None
-            else _collect_live_claimed_claude_sids(rt_dirs, self.proc_root)
-        )
-
+        pane_pid_cache = pid_state_cache if pid_state_cache is not None else {}
+        eff_claimed = claimed_claude
         if has_proc and self.proc_root is not None:
+            if eff_claimed is None:
+                eff_claimed = _collect_live_claimed_claude_sids(
+                    rt_dirs, self.proc_root, pid_state_cache=pane_pid_cache
+                )
             pane_pids = _collect_pane_pids(
                 self.proc_root, active_pane.pane_pid, active_pane.pane_tty
             )
@@ -962,6 +964,18 @@ class SessionTracker:
                 )
 
         darwin_active_clis = {cli_k for _pid, cli_k in darwin_agents}
+        darwin_cli_by_pid: dict[int, str] | None = (
+            {pid: cli_k for pid, cli_k in darwin_agents}
+            if (not has_proc and use_ps and darwin_agents)
+            else None
+        )
+        if eff_claimed is None:
+            eff_claimed = _collect_live_claimed_claude_sids(
+                rt_dirs,
+                self.proc_root,
+                known_cli_by_pid=darwin_cli_by_pid,
+                pid_state_cache=pane_pid_cache,
+            )
         eff_wsl = _effective_is_wsl(env=self.env)
         pane_cwd = _normalize_cwd(active_pane.current_path, wsl=eff_wsl)
         pane_focus_id = (
@@ -1122,6 +1136,8 @@ class SessionTracker:
                 self.home,
                 self.proc_root,
                 matched_by="tmux_registry",
+                known_cli_by_pid=darwin_cli_by_pid,
+                pid_state_cache=pane_pid_cache,
             )
             pane_verdict = pane_verdict.merge(hint_verdict)
             saw_stale_exited = hint_verdict.stale_exited
@@ -1206,6 +1222,8 @@ class SessionTracker:
                 home=self.home,
                 proc_root=self.proc_root,
                 matched_by="tmux_registry",
+                known_cli_by_pid=darwin_cli_by_pid,
+                pid_state_cache=pane_pid_cache,
             )
             pane_verdict = pane_verdict.merge(rec_verdict)
             if validated is None:
@@ -1402,6 +1420,7 @@ class SessionTracker:
         evidence_out: list[RouteEvidence] | None = None,
         allow_claude_mtime_heuristic: bool = True,
         allow_agy_global_lock_fallback: bool = True,
+        pid_state_cache: dict[tuple[int, str], str] | None = None,
     ) -> SessionMatch | None:
         hit, _ = self._resolve_tmux_active_pane_detailed(
             active_pane,
@@ -1411,6 +1430,7 @@ class SessionTracker:
             evidence_out=evidence_out,
             allow_claude_mtime_heuristic=allow_claude_mtime_heuristic,
             allow_agy_global_lock_fallback=allow_agy_global_lock_fallback,
+            pid_state_cache=pid_state_cache,
         )
         return hit
 
@@ -2237,6 +2257,7 @@ class SessionTracker:
                 and not tmux_bound_window
             ),
             excluded_pids=rctx.all_tmux_pids or None,
+            pid_state_cache=rctx.pid_state_cache,
         )
         if reg_hit is not None:
             if (
@@ -2608,6 +2629,7 @@ class SessionTracker:
                 proc_root=self.proc_root,
                 claimed_claude_sids=rctx.claimed_claude,
                 allow_agy_global_lock_fallback=not rctx.agy_reg_rejected,
+                pid_state_cache=rctx.pid_state_cache,
             )
             if tty_ev is not None:
                 rctx.route_evidence = tty_ev
@@ -2658,12 +2680,14 @@ class SessionTracker:
             excluded_ttys = self._collect_tmux_ttys(rctx.tmux_snap)
             pids_by_tty: dict[str, set[int]] = {}
             clis_by_tty: dict[str, set[str]] = {}
+            cli_by_pid: dict[int, str] = {}
             for r_pid, _ppid, _stat, r_tty, r_argv in rctx.darwin_ps_rows:
                 if r_pid in rctx.darwin_win_desc_pids and r_tty and r_tty not in excluded_ttys:
                     pids_by_tty.setdefault(r_tty, set()).add(r_pid)
                     a0 = os.path.basename(r_argv[0].replace("\\", "/")).lstrip("-").lower() if r_argv else ""
                     if cli_k := _classify_interactive_cli(a0, r_argv):
                         clis_by_tty.setdefault(r_tty, set()).add(cli_k)
+                        cli_by_pid[r_pid] = cli_k
             for tab_tty in sorted(rctx.darwin_win_tab_ttys):
                 if tab_tty in excluded_ttys:
                     continue
@@ -2675,6 +2699,8 @@ class SessionTracker:
                     self.home,
                     self.proc_root,
                     fallback_cwd=rctx.norm_cwd,
+                    known_cli_by_pid=cli_by_pid,
+                    pid_state_cache=rctx.pid_state_cache,
                 )
                 if reg_cand is not None:
                     scoped_cands[reg_cand.session_key] = reg_cand
@@ -2728,6 +2754,7 @@ class SessionTracker:
                 evidence_out=pane_ev_box,
                 allow_claude_mtime_heuristic=not rctx.stale_full_uuid_tmux_only,
                 allow_agy_global_lock_fallback=not rctx.agy_reg_rejected,
+                pid_state_cache=rctx.pid_state_cache,
             )
             if not tmux_is_scoped and not self._tmux_target_matches_unscoped_title(
                 rctx.eff_title, active_pane, pane_res
@@ -2750,6 +2777,7 @@ class SessionTracker:
                 evidence_out=pane_ev_box2,
                 allow_claude_mtime_heuristic=not rctx.stale_full_uuid_tmux_only,
                 allow_agy_global_lock_fallback=not rctx.agy_reg_rejected,
+                pid_state_cache=rctx.pid_state_cache,
             )
         )
         if rctx.outer_hint_owned_by_tmux or rctx.tty_matches_tmux_client:
@@ -2789,6 +2817,7 @@ class SessionTracker:
             rctx.rt_dirs,
             window_cwd=rctx.norm_cwd,
             check_pid_alive=(self.proc_root is not None),
+            pid_state_cache=rctx.pid_state_cache,
         )
         non_tmux_cands = self._filter_by_title_affinity(
             [
@@ -2918,6 +2947,7 @@ class SessionTracker:
                 window_cwd=rctx.norm_cwd,
                 check_pid_alive=True,
                 include_unhooked_storage=False,
+                pid_state_cache=rctx.pid_state_cache,
             )
             by_k: dict[str, SessionMatch] = {c.session_key: c for c in live_cands}
             for c in reg_cands:
@@ -2932,6 +2962,7 @@ class SessionTracker:
             rctx.rt_dirs,
             window_cwd=rctx.norm_cwd,
             check_pid_alive=(self.proc_root is not None),
+            pid_state_cache=rctx.pid_state_cache,
         )
         fallback_cands = self._filter_by_title_affinity(
             fallback_cands, rctx.eff_title, scoped=bool(rctx.norm_cwd)
@@ -3130,8 +3161,11 @@ class SessionTracker:
                 is_real_darwin = (
                     sys.platform == "darwin" and not has_proc and self.proc_root == Path("/proc")
                 )
+                pid_state_cache: dict[tuple[int, str], str] = {}
                 claimed_claude = (
-                    _collect_live_claimed_claude_sids(rt_dirs, self.proc_root)
+                    _collect_live_claimed_claude_sids(
+                        rt_dirs, self.proc_root, pid_state_cache=pid_state_cache
+                    )
                     if self.proc_root is not None
                     else {}
                 )
@@ -3164,6 +3198,7 @@ class SessionTracker:
                     all_tmux_pids=all_tmux_pids,
                     allow_unscoped_fallback=allow_unscoped_fallback,
                     pinned_tmux=(pinned_tmux_target is not None),
+                    pid_state_cache=pid_state_cache,
                 )
 
                 if not rctx.norm_tty and window_pid > 0 and (hint is None or bool(tmux_snap.clients)):
