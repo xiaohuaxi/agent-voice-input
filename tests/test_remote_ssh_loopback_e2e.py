@@ -1259,23 +1259,23 @@ class RemoteSshLoopbackE2ETests(unittest.TestCase):
             return out
 
         osc_a = _run_remote_hook(pane_a_id, sid_a, real_a)
-        self.assertIn(f"[#{sid_a[:8]}] [@loopbox]".encode("utf-8"), osc_a)
+        self.assertIn(f"claude [#{sid_a[:8]}] · repo-alpha [@loopbox]".encode("utf-8"), osc_a)
 
         states_after_a = _read_pane_states()
         self.assertEqual(states_after_a[pane_a_id][0], "1")
         self.assertTrue(states_after_a[pane_a_id][1].startswith("claude "), states_after_a)
-        self.assertIn(f"repo-alpha [#{sid_a[:8]}] [@loopbox]", states_after_a[pane_a_id][1])
+        self.assertIn(f"claude [#{sid_a[:8]}] · repo-alpha [@loopbox]", states_after_a[pane_a_id][1])
         self.assertNotIn(sid_a[:8], states_after_a[pane_b_id][1])
 
         # 2b. While Pane A is STILL active, run remote-title-hook.sh targeting NON-ACTIVE Pane B!
         #     Verifies $TMUX_PANE targets Pane B specifically without disturbing Pane A's title or focus.
         osc_b = _run_remote_hook(pane_b_id, sid_b, real_b)
-        self.assertIn(f"[#{sid_b[:8]}] [@loopbox]".encode("utf-8"), osc_b)
+        self.assertIn(f"claude [#{sid_b[:8]}] · repo-beta [@loopbox]".encode("utf-8"), osc_b)
         states_after_bg_b = _read_pane_states()
         self.assertEqual(states_after_bg_b[pane_a_id][0], "1", "non-active hook must not steal focus from Pane A")
         self.assertEqual(states_after_bg_b[pane_b_id][0], "0")
-        self.assertIn(f"repo-alpha [#{sid_a[:8]}] [@loopbox]", states_after_bg_b[pane_a_id][1])
-        self.assertIn(f"repo-beta [#{sid_b[:8]}] [@loopbox]", states_after_bg_b[pane_b_id][1])
+        self.assertIn(f"claude [#{sid_a[:8]}] · repo-alpha [@loopbox]", states_after_bg_b[pane_a_id][1])
+        self.assertIn(f"claude [#{sid_b[:8]}] · repo-beta [@loopbox]", states_after_bg_b[pane_b_id][1])
 
         # 3. Query via real loopback sshd: active Pane A resolves sid_a via remote_tmux_title
         fixture.start()
@@ -1329,7 +1329,7 @@ class RemoteSshLoopbackE2ETests(unittest.TestCase):
         _run_remote_hook(pane_a_id, sid_b, real_b)
         states_after_poison = _read_pane_states()
         self.assertEqual(states_after_poison[pane_a_id][0], "1")
-        self.assertIn(f"[#{sid_b[:8]}] [@loopbox]", states_after_poison[pane_a_id][1])
+        self.assertIn(f"claude [#{sid_b[:8]}] · repo-beta [@loopbox]", states_after_poison[pane_a_id][1])
 
         resp_iso = mgr.fetch_with_budget(
             host_cfg,
