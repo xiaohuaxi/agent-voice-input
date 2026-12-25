@@ -1,6 +1,8 @@
 """Offline unit tests for macOS Grok Bot (com.anysphere.sand) read-only session context support."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -67,6 +69,7 @@ from agent_voice_input.workspace_grokbot import (  # noqa: E402
     _REPLICA_MAX_BYTES,
     _SLICE_MAX_BYTES,
     encode_grokbot_blob_name,
+    encode_grokbot_kblob_name,
     parse_grokbot_replica,
     read_grokbot_replica_if_changed,
     read_grokbot_selection,
@@ -92,6 +95,35 @@ def _write_blob_atomic(root: Path, logical_key: str, payload: object) -> Path:
     target = root / name
     tmp = root / f".tmp-{os.getpid()}-{time.monotonic_ns()}"
     raw = payload if isinstance(payload, bytes) else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    tmp.write_bytes(raw)
+    os.replace(tmp, target)
+    return target
+
+
+def _write_kblob_atomic(
+    root: Path,
+    logical_key: str,
+    payload: object,
+    *,
+    header_key: object = None,
+    raw_bytes: bytes | None = None,
+    line_sep: str = "\n",
+    trailing: str = "\n",
+) -> Path:
+    name = encode_grokbot_kblob_name(logical_key)
+    assert name is not None, f"failed to encode kblob key: {logical_key!r}"
+    target = root / name
+    tmp = root / f".tmp-{os.getpid()}-{time.monotonic_ns()}"
+    if raw_bytes is not None:
+        raw = raw_bytes
+    else:
+        hdr = json.dumps(logical_key if header_key is None else header_key, separators=(",", ":"))
+        body = (
+            payload.decode("utf-8")
+            if isinstance(payload, bytes)
+            else json.dumps(payload, separators=(",", ":"))
+        )
+        raw = f"{hdr}{line_sep}{body}{trailing}".encode("utf-8")
     tmp.write_bytes(raw)
     os.replace(tmp, target)
     return target
@@ -310,6 +342,260 @@ class TestGrokbotBase32AndAppScope(unittest.TestCase):
         self.assertIsNone(encode_grokbot_blob_name(""))
         self.assertIsNone(encode_grokbot_blob_name("\ud800"))
         self.assertIsNone(encode_grokbot_blob_name("x" * 200))  # > 255 base32 chars
+        self.assertIsNone(encode_grokbot_kblob_name(""))
+        self.assertIsNone(encode_grokbot_kblob_name("\ud800"))
+
+    def test_kblob_exact_sha256_base32_hash_and_long_key_support(self) -> None:
+        key = "sand.client.slice.client-meta.account-slot"
+        expected = (
+            base64.b32encode(hashlib.sha256(key.encode("utf-8")).digest())
+            .decode("ascii")
+            .lower()
+            .rstrip("=")
+            + ".kblob"
+        )
+        encoded = encode_grokbot_kblob_name(key)
+        self.assertEqual(encoded, expected)
+        assert encoded is not None
+        self.assertEqual(len(encoded), 58)  # 52 unpadded SHA-256 base32 chars + ".kblob"
+        # Long keys (>255 raw base32 bytes) still produce fixed 58-char .kblob filenames
+        long_key = f"sand.client.slice.account.{'a' * 200}.transcript.replicas.{_UUID_A}"
+        self.assertIsNone(encode_grokbot_blob_name(long_key))
+        long_kblob = encode_grokbot_kblob_name(long_key)
+        self.assertIsNotNone(long_kblob)
+        assert long_kblob is not None
+        self.assertEqual(len(long_kblob), 58)
+
+    def test_kblob_mixed_layout_precedence_header_validation_and_corrupt_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            root = _persist_dir(home)
+            acct = urllib.parse.quote(_SLOT_A, safe="!'()*")
+            sel_key = f"sand.client.slice.account.{acct}.selection.last-agent"
+            rep_key_a = f"sand.client.slice.account.{acct}.transcript.replicas.{_UUID_A}"
+            rep_key_b = f"sand.client.slice.account.{acct}.transcript.replicas.{_UUID_B}"
+
+            # 1) Real v1.15 mixed layout: account-slot still in .blob, selection & replica in .kblob
+            #    with CRLF + blank line + trailing newline tolerance
+            _write_blob_atomic(
+                root,
+                "sand.client.slice.client-meta.account-slot",
+                {"schemaVersion": 1, "value": _SLOT_A},
+            )
+            _write_kblob_atomic(
+                root,
+                sel_key,
+                {"schemaVersion": 1, "value": {"agentId": _UUID_A}},
+                line_sep="\r\n\r\n",
+                trailing="\r\n\n",
+            )
+            rep_kblob = _write_kblob_atomic(
+                root,
+                rep_key_a,
+                _make_replica_doc([_user_entry(1, "kblob mixed user"), _bot_entry(2, "kblob reply")], epoch="ep-kb"),
+                line_sep="\n\n",
+                trailing="\n\n",
+            )
+
+            # Seed stale legacy .blob files pointing to Bot B and stale turns -> .kblob MUST win!
+            _write_blob_atomic(
+                root,
+                sel_key,
+                {"schemaVersion": 1, "value": {"agentId": _UUID_B}},
+            )
+            _write_blob_atomic(
+                root,
+                rep_key_a,
+                _make_replica_doc([_user_entry(1, "stale legacy blob turn")], epoch="ep-stale"),
+            )
+
+            with mock.patch("os.scandir", side_effect=AssertionError("must not scan dir")), mock.patch(
+                "os.listdir", side_effect=AssertionError("must not list dir")
+            ):
+                sel = read_grokbot_selection(home=home)
+                match = resolve_grokbot_desktop_session(home=home)
+
+            self.assertIsNotNone(sel)
+            assert sel is not None
+            self.assertEqual(sel.agent_id, _UUID_A)
+            self.assertEqual(sel.replica_path, rep_kblob)
+            self.assertIsNotNone(match)
+            assert match is not None
+            self.assertEqual(match.session_id, _UUID_A)
+            self.assertEqual(Path(match.jsonl_path), rep_kblob)
+
+            # SessionTracker ingests .kblob replica, enforces O(1) stat cache, and tracks updates
+            tracker = SessionTracker(home_dir=home, env={"HOME": str(home)})
+            snap1 = tracker.sync_ide_session(match, include_git_info=False)
+            self.assertEqual(
+                snap1.clean_turns,
+                (("user", "kblob mixed user"), ("assistant", "kblob reply")),
+            )
+            with mock.patch(
+                "agent_voice_input.session_ctx.parse_grokbot_replica",
+                side_effect=AssertionError("O(1) stat shortcut must skip kblob re-parse"),
+            ):
+                snap_cached = tracker.sync_ide_session(match, include_git_info=False)
+            self.assertEqual(snap_cached.clean_turns, snap1.clean_turns)
+
+            # Update .kblob replica atomically -> incremental sync picks up new turn
+            _write_kblob_atomic(
+                root,
+                rep_key_a,
+                _make_replica_doc(
+                    [
+                        _user_entry(1, "kblob mixed user"),
+                        _bot_entry(2, "kblob reply"),
+                        _user_entry(3, "kblob follow-up"),
+                    ],
+                    epoch="ep-kb",
+                ),
+            )
+            snap2 = tracker.sync_ide_session(match, include_git_info=False)
+            self.assertEqual(len(snap2.clean_turns), 3)
+            self.assertEqual(snap2.clean_turns[-1], ("user", "kblob follow-up"))
+
+            # Direct parse_grokbot_replica strict .kblob vs legacy .blob separation (P2-3)
+            kblob_raw = rep_kblob.read_bytes()
+            # Unverified default / is_kblob=False / is_kblob=True without key/filename MUST reject .kblob
+            self.assertIsNone(parse_grokbot_replica(kblob_raw))
+            self.assertIsNone(parse_grokbot_replica(kblob_raw, is_kblob=False))
+            self.assertIsNone(parse_grokbot_replica(kblob_raw, is_kblob=True))
+            rep_by_key = parse_grokbot_replica(kblob_raw, is_kblob=True, expected_key=rep_key_a)
+            self.assertIsNotNone(rep_by_key)
+            assert rep_by_key is not None
+            self.assertEqual(len(rep_by_key.turns), 3)
+            self.assertIsNotNone(
+                parse_grokbot_replica(kblob_raw, is_kblob=True, expected_filename=rep_kblob.name)
+            )
+            self.assertIsNotNone(parse_grokbot_replica(kblob_raw, expected_key=rep_key_a))
+            self.assertIsNotNone(parse_grokbot_replica(kblob_raw, expected_filename=rep_kblob.name))
+            # Key or filename hash mismatch rejected
+            self.assertIsNone(parse_grokbot_replica(kblob_raw, is_kblob=True, expected_key=rep_key_b))
+            self.assertIsNone(
+                parse_grokbot_replica(
+                    kblob_raw,
+                    is_kblob=True,
+                    expected_filename=encode_grokbot_kblob_name(rep_key_b),
+                )
+            )
+            # Raw 1-line .blob content masquerading inside a .kblob file is rejected when filename checked
+            raw_blob_doc = json.dumps(
+                _make_replica_doc([_user_entry(1, "no header line")])
+            ).encode("utf-8")
+            self.assertIsNone(
+                parse_grokbot_replica(raw_blob_doc, is_kblob=True, expected_filename=rep_kblob.name)
+            )
+
+            # Corrupt .kblob replica preserves prior SessionTracker state safely
+            _write_kblob_atomic(
+                root,
+                rep_key_a,
+                _make_replica_doc([_user_entry(1, "wrong header")]),
+                header_key=rep_key_b,
+            )
+            snap_after_mismatch = tracker.sync_ide_session(match, include_git_info=False)
+            self.assertEqual(snap_after_mismatch.clean_turns, snap2.clean_turns)
+
+            # Legacy .blob path MUST NOT accept 2-line .kblob content (e.g. Bot B header injected into Bot A .blob)
+            blob_only_home = Path(td) / "blob_rejects_kblob_home"
+            blob_only_root = _persist_dir(blob_only_home)
+            _write_blob_atomic(
+                blob_only_root,
+                "sand.client.slice.client-meta.account-slot",
+                {"schemaVersion": 1, "value": _SLOT_A},
+            )
+            _write_blob_atomic(
+                blob_only_root,
+                sel_key,
+                {"schemaVersion": 1, "value": {"agentId": _UUID_A}},
+            )
+            b_kblob_bytes = (
+                json.dumps(rep_key_b)
+                + "\n"
+                + json.dumps(_make_replica_doc([_user_entry(1, "Bot B secret in A .blob")]))
+                + "\n"
+            ).encode("utf-8")
+            _write_blob_atomic(blob_only_root, rep_key_a, b_kblob_bytes)
+            blob_match = resolve_grokbot_desktop_session(home=blob_only_home)
+            self.assertIsNotNone(blob_match)
+            assert blob_match is not None
+            self.assertTrue(blob_match.jsonl_path.endswith(".blob"))
+            blob_tracker = SessionTracker(home_dir=blob_only_home, env={"HOME": str(blob_only_home)})
+            blob_snap = blob_tracker.sync_ide_session(blob_match, include_git_info=False)
+            self.assertEqual(blob_snap.clean_turns, ())
+
+            # 2) Line-1 header mismatch on selection .kblob MUST be rejected (does NOT fall back to stale .blob!)
+            _write_kblob_atomic(
+                root,
+                sel_key,
+                {"schemaVersion": 1, "value": {"agentId": _UUID_A}},
+                header_key="sand.client.slice.account.wrong.selection.last-agent",
+            )
+            self.assertIsNone(read_grokbot_selection(home=home))
+
+            # 3) Malformed .kblob payloads & non-regular/symlink .kblob rejected cleanly
+            bad_kblobs: list[bytes] = [
+                b'"only-one-line"',
+                json.dumps(sel_key).encode("utf-8") + b"\n   \n",
+                b'123\n{"schemaVersion":1,"value":{"agentId":"' + _UUID_A.encode("ascii") + b'"}}',
+                b'""\n{"schemaVersion":1,"value":{"agentId":"' + _UUID_A.encode("ascii") + b'"}}',
+                b"\xff\xfe\n{}",
+                json.dumps(sel_key).encode("utf-8") + b"\n{corrupt",
+                json.dumps(sel_key).encode("utf-8") + b"\n[1,2,3]",
+                json.dumps(sel_key).encode("utf-8")
+                + b'\n{"schemaVersion":1,"value":{"agentId":"'
+                + _UUID_A.encode("ascii")
+                + b'"}}\nextra_garbage',
+            ]
+            for bad_raw in bad_kblobs:
+                _write_kblob_atomic(root, sel_key, {}, raw_bytes=bad_raw)
+                self.assertIsNone(read_grokbot_selection(home=home), msg=repr(bad_raw))
+
+            sel_kpath = root / (encode_grokbot_kblob_name(sel_key) or "")
+            # Empty 0-byte .kblob rejected (no fallback to stale .blob)
+            sel_kpath.write_bytes(b"")
+            self.assertIsNone(read_grokbot_selection(home=home))
+            # Symlinked .kblob rejected (no fallback to stale .blob)
+            real_sel = Path(td) / "outside_sel.kblob"
+            real_sel.write_bytes(
+                (json.dumps(sel_key) + '\n{"schemaVersion":1,"value":{"agentId":"' + _UUID_A + '"}}\n').encode("utf-8")
+            )
+            sel_kpath.unlink()
+            sel_kpath.symlink_to(real_sel)
+            self.assertIsNone(read_grokbot_selection(home=home))
+            # Removing .kblob cleanly falls back to legacy .blob
+            sel_kpath.unlink()
+            sel_fallback = read_grokbot_selection(home=home)
+            self.assertIsNotNone(sel_fallback)
+            assert sel_fallback is not None
+            self.assertEqual(sel_fallback.agent_id, _UUID_B)
+
+            # 4) Account-slot in .kblob with long account name (>255 raw base32 bytes) works end-to-end
+            long_home = Path(td) / "long_acct_home"
+            long_root = _persist_dir(long_home)
+            long_slot = "grok|" + ("u" * 200)
+            long_acct = urllib.parse.quote(long_slot, safe="!'()*")
+            _write_kblob_atomic(
+                long_root,
+                "sand.client.slice.client-meta.account-slot",
+                {"schemaVersion": 1, "value": long_slot},
+            )
+            _write_kblob_atomic(
+                long_root,
+                f"sand.client.slice.account.{long_acct}.selection.last-agent",
+                {"schemaVersion": 1, "value": {"agentId": _UUID_A}},
+            )
+            _write_kblob_atomic(
+                long_root,
+                f"sand.client.slice.account.{long_acct}.transcript.replicas.{_UUID_A}",
+                _make_replica_doc([_user_entry(1, "long account kblob works")]),
+            )
+            long_match = resolve_grokbot_desktop_session(home=long_home)
+            self.assertIsNotNone(long_match)
+            assert long_match is not None
+            self.assertEqual(long_match.session_id, _UUID_A)
+            self.assertTrue(long_match.jsonl_path.endswith(".kblob"))
 
     def test_app_scope_grokbot_classification(self) -> None:
         grok_bid = ForegroundWindow(10, "Grok Bot", "Grok Bot", bundle_id=GROKBOT_BUNDLE_ID)
@@ -2520,14 +2806,21 @@ class TestGrokbotRealWorldScenarios(unittest.TestCase):
             self.assertTrue(res_probe_sw.paste.clipboard)
             self.assertEqual(res_probe_sw.paste.reason, "focus_changed")
 
-            # (2) Unreadable selection at BOTH recording start and Stage 1 (e.g. missing
-            #     selection.last-agent), followed by selecting Bot B mid-ASR -> stays on clipboard!
+            # (2) Unreadable selection at recording start (e.g. unlogged-in, empty state, or
+            #     future storage change):
+            #     - If unreadable throughout (origin=None, Stage 1=None, delivery=None): stays in
+            #       general mode without forcing origin_drifted=True, allowing standard foreground
+            #       window (bundle_id + hwnd) focus checks to auto-paste.
+            #     - If a conversation becomes selected by Stage 1 (origin=None -> Stage 1=B):
+            #       immediately marks origin_drifted=True and falls back to clipboard!
+            #     - If still None at Stage 1, then a conversation becomes selected before delivery
+            #       (origin=None -> Stage 1=None -> delivery=B): same_window_verifier blocks paste!
             empty_home = Path(td) / "unreadable_home"
             empty_home.mkdir()
             empty_env = {"HOME": str(empty_home), "AGENT_VOICE_INPUT_HOME": str(empty_home / ".avi")}
             empty_tracker = SessionTracker(home_dir=empty_home, env=empty_env)
 
-            # 2a) sand-client-persistence does not exist at all (e.g. unlogged-in Grok Bot)
+            # 2a-i) Unreadable throughout (origin=None, Stage 1=None, delivery=None) -> pastes!
             u_sel, u_checked = _capture_grokbot_origin_selection(
                 grok_win, home=empty_home, env=empty_env
             )
@@ -2543,23 +2836,13 @@ class TestGrokbotRealWorldScenarios(unittest.TestCase):
                 initial_grokbot_checked=u_checked,
             )
 
-            class _SelectBotBMidAsr(_DummyAsr):
-                def transcribe(self, wav_bytes, context, **kwargs):  # type: ignore[override]
-                    _setup_grokbot_env(
-                        empty_home,
-                        slot=_SLOT_A,
-                        agent_id=_UUID_B,
-                        entries=[_user_entry(1, "Bot B selected during ASR")],
-                    )
-                    return super().transcribe(wav_bytes, context, **kwargs)
-
             plat_unavail = _RecordingPlatform(grok_win)
             res_unavail = run_pipeline_once(
                 _voiced_wav(),
                 cfg=cfg,
                 env=empty_env,
                 tracker=empty_tracker,
-                asr_provider=_SelectBotBMidAsr("起录无身份期间选中B"),
+                asr_provider=_DummyAsr("全程无身份降级general正常粘贴"),
                 refiner=NoopRefiner(),
                 platform=plat_unavail,
                 origin_window=grok_win,
@@ -2570,11 +2853,118 @@ class TestGrokbotRealWorldScenarios(unittest.TestCase):
             self.assertEqual(res_unavail.mode, "general")
             self.assertIsNone(res_unavail.session)
             assert res_unavail.paste is not None
-            self.assertFalse(res_unavail.paste.pasted)
-            self.assertTrue(res_unavail.paste.clipboard)
-            self.assertEqual(res_unavail.paste.reason, "focus_changed")
+            self.assertTrue(res_unavail.paste.pasted)
+            self.assertEqual(res_unavail.paste.reason, "pasted")
+            self.assertFalse(plat_unavail.deliver_calls[-1][1].origin_drifted)
 
-            # 2b) No origin_probe (e.g. selftest_wav / direct pipeline) and persistence dir absent
+            # 2a-ii) origin=None -> Stage 1 sees Bot B selected -> origin_drifted=True (clipboard!)
+            stage1_appear_home = Path(td) / "stage1_appear_home"
+            stage1_appear_home.mkdir()
+            stage1_appear_env = {
+                "HOME": str(stage1_appear_home),
+                "AGENT_VOICE_INPUT_HOME": str(stage1_appear_home / ".avi"),
+            }
+            stage1_appear_tracker = SessionTracker(home_dir=stage1_appear_home, env=stage1_appear_env)
+            u_sel2, u_checked2 = _capture_grokbot_origin_selection(
+                grok_win, home=stage1_appear_home, env=stage1_appear_env
+            )
+            self.assertTrue(u_checked2)
+            self.assertIsNone(u_sel2)
+            probe_stage1_appear = _OriginWindowProbe(
+                _RecordingPlatform(grok_win),
+                grok_win,
+                seq_id=80,
+                grokbot_home=stage1_appear_home,
+                grokbot_env=stage1_appear_env,
+                initial_grokbot_selection=u_sel2,
+                initial_grokbot_checked=u_checked2,
+            )
+            # User clicks into Bot B before Stage 1 runs
+            _setup_grokbot_env(
+                stage1_appear_home,
+                slot=_SLOT_A,
+                agent_id=_UUID_B,
+                entries=[_user_entry(1, "Bot B entered before Stage 1")],
+            )
+            plat_s1_app = _RecordingPlatform(grok_win)
+            res_s1_app = run_pipeline_once(
+                _voiced_wav(),
+                cfg=cfg,
+                env=stage1_appear_env,
+                tracker=stage1_appear_tracker,
+                asr_provider=_DummyAsr("起录无身份Stage1切入B防误贴"),
+                refiner=NoopRefiner(),
+                platform=plat_s1_app,
+                origin_window=grok_win,
+                origin_probe=probe_stage1_appear,
+                audio_source="ptt",
+            )
+            self.assertTrue(res_s1_app.ok)
+            self.assertEqual(res_s1_app.mode, "general")
+            self.assertIsNone(res_s1_app.session)
+            assert res_s1_app.paste is not None
+            self.assertFalse(res_s1_app.paste.pasted)
+            self.assertTrue(res_s1_app.paste.clipboard)
+            self.assertEqual(res_s1_app.paste.reason, "focus_changed")
+            self.assertTrue(plat_s1_app.deliver_calls[-1][1].origin_drifted)
+
+            # 2a-iii) origin=None -> Stage 1=None -> delivery sees Bot B entered mid-ASR -> verifier blocks!
+            deliv_appear_home = Path(td) / "deliv_appear_home"
+            deliv_appear_home.mkdir()
+            deliv_appear_env = {
+                "HOME": str(deliv_appear_home),
+                "AGENT_VOICE_INPUT_HOME": str(deliv_appear_home / ".avi"),
+            }
+            deliv_appear_tracker = SessionTracker(home_dir=deliv_appear_home, env=deliv_appear_env)
+            u_sel3, u_checked3 = _capture_grokbot_origin_selection(
+                grok_win, home=deliv_appear_home, env=deliv_appear_env
+            )
+            self.assertTrue(u_checked3)
+            self.assertIsNone(u_sel3)
+            probe_deliv_appear = _OriginWindowProbe(
+                _RecordingPlatform(grok_win),
+                grok_win,
+                seq_id=81,
+                grokbot_home=deliv_appear_home,
+                grokbot_env=deliv_appear_env,
+                initial_grokbot_selection=u_sel3,
+                initial_grokbot_checked=u_checked3,
+            )
+
+            class _SelectBotBMidAsr(_DummyAsr):
+                def transcribe(self, wav_bytes, context, **kwargs):  # type: ignore[override]
+                    _setup_grokbot_env(
+                        deliv_appear_home,
+                        slot=_SLOT_A,
+                        agent_id=_UUID_B,
+                        entries=[_user_entry(1, "Bot B selected before delivery")],
+                    )
+                    return super().transcribe(wav_bytes, context, **kwargs)
+
+            plat_deliv_app = _RecordingPlatform(grok_win)
+            res_deliv_app = run_pipeline_once(
+                _voiced_wav(),
+                cfg=cfg,
+                env=deliv_appear_env,
+                tracker=deliv_appear_tracker,
+                asr_provider=_SelectBotBMidAsr("起录与Stage1无身份投递前切入B拦截"),
+                refiner=NoopRefiner(),
+                platform=plat_deliv_app,
+                origin_window=grok_win,
+                origin_probe=probe_deliv_appear,
+                audio_source="ptt",
+            )
+            self.assertTrue(res_deliv_app.ok)
+            self.assertEqual(res_deliv_app.mode, "general")
+            self.assertIsNone(res_deliv_app.session)
+            assert res_deliv_app.paste is not None
+            self.assertFalse(res_deliv_app.paste.pasted)
+            self.assertTrue(res_deliv_app.paste.clipboard)
+            self.assertEqual(res_deliv_app.paste.reason, "focus_changed")
+            self.assertFalse(plat_deliv_app.deliver_calls[-1][1].origin_drifted)
+
+            # 2b) No origin_probe (e.g. selftest_wav / direct pipeline) and persistence dir absent:
+            #     stays general & pastes if still absent at delivery, yet blocks if Bot B enters before delivery
             no_persist_home = Path(td) / "no_persist"
             no_persist_home.mkdir()
             no_persist_env = {
@@ -2588,7 +2978,7 @@ class TestGrokbotRealWorldScenarios(unittest.TestCase):
                 cfg=cfg,
                 env=no_persist_env,
                 tracker=no_persist_tracker,
-                asr_provider=_DummyAsr("无持久化目录安全留剪贴板"),
+                asr_provider=_DummyAsr("无持久化目录降级general正常粘贴"),
                 refiner=NoopRefiner(),
                 platform=plat_np,
                 origin_window=grok_win,
@@ -2598,9 +2988,98 @@ class TestGrokbotRealWorldScenarios(unittest.TestCase):
             self.assertEqual(res_np.mode, "general")
             self.assertIsNone(res_np.session)
             assert res_np.paste is not None
-            self.assertFalse(res_np.paste.pasted)
-            self.assertTrue(res_np.paste.clipboard)
-            self.assertEqual(res_np.paste.reason, "focus_changed")
+            self.assertTrue(res_np.paste.pasted)
+            self.assertEqual(res_np.paste.reason, "pasted")
+            self.assertFalse(plat_np.deliver_calls[-1][1].origin_drifted)
+
+            class _SelectBotBNoProbeAsr(_DummyAsr):
+                def transcribe(self, wav_bytes, context, **kwargs):  # type: ignore[override]
+                    _setup_grokbot_env(
+                        no_persist_home,
+                        slot=_SLOT_A,
+                        agent_id=_UUID_B,
+                        entries=[_user_entry(1, "Bot B entered during direct pipeline")],
+                    )
+                    return super().transcribe(wav_bytes, context, **kwargs)
+
+            plat_np_sw = _RecordingPlatform(grok_win)
+            res_np_sw = run_pipeline_once(
+                _voiced_wav(),
+                cfg=cfg,
+                env=no_persist_env,
+                tracker=no_persist_tracker,
+                asr_provider=_SelectBotBNoProbeAsr("无probe投递前切入B拦截"),
+                refiner=NoopRefiner(),
+                platform=plat_np_sw,
+                origin_window=grok_win,
+                audio_source="ptt",
+            )
+            self.assertTrue(res_np_sw.ok)
+            self.assertEqual(res_np_sw.mode, "general")
+            assert res_np_sw.paste is not None
+            self.assertFalse(res_np_sw.paste.pasted)
+            self.assertTrue(res_np_sw.paste.clipboard)
+            self.assertEqual(res_np_sw.paste.reason, "focus_changed")
+
+            # 2b-bis) Concrete origin agent_A captured at recording start, then selection DISAPPEARS
+            #         before Stage 1 -> MUST still strictly set origin_drifted=True (clipboard fallback)!
+            disappear_home = Path(td) / "disappear_home"
+            disappear_home.mkdir()
+            disappear_env = {
+                "HOME": str(disappear_home),
+                "AGENT_VOICE_INPUT_HOME": str(disappear_home / ".avi"),
+            }
+            disappear_tracker = SessionTracker(home_dir=disappear_home, env=disappear_env)
+            _setup_grokbot_env(
+                disappear_home,
+                slot=_SLOT_A,
+                agent_id=_UUID_A,
+                entries=[_user_entry(1, "Bot A before disappear")],
+            )
+            d_sel, d_checked = _capture_grokbot_origin_selection(
+                grok_win, home=disappear_home, env=disappear_env
+            )
+            self.assertTrue(d_checked)
+            self.assertIsNotNone(d_sel)
+            probe_disappear = _OriginWindowProbe(
+                _RecordingPlatform(grok_win),
+                grok_win,
+                seq_id=79,
+                grokbot_home=disappear_home,
+                grokbot_env=disappear_env,
+                initial_grokbot_selection=d_sel,
+                initial_grokbot_checked=d_checked,
+            )
+            # Remove selection file so cur_sel becomes None before Stage 1
+            acct_a = urllib.parse.quote(_SLOT_A, safe="!'()*")
+            sel_blob_path = _persist_dir(disappear_home) / (
+                encode_grokbot_blob_name(
+                    f"sand.client.slice.account.{acct_a}.selection.last-agent"
+                )
+                or ""
+            )
+            sel_blob_path.unlink()
+            plat_dis = _RecordingPlatform(grok_win)
+            res_dis = run_pipeline_once(
+                _voiced_wav(),
+                cfg=cfg,
+                env=disappear_env,
+                tracker=disappear_tracker,
+                asr_provider=_DummyAsr("起点有A终点消失必须防误贴"),
+                refiner=NoopRefiner(),
+                platform=plat_dis,
+                origin_window=grok_win,
+                origin_probe=probe_disappear,
+                audio_source="ptt",
+            )
+            self.assertTrue(res_dis.ok)
+            self.assertEqual(res_dis.mode, "general")
+            self.assertIsNone(res_dis.session)
+            assert res_dis.paste is not None
+            self.assertFalse(res_dis.paste.pasted)
+            self.assertTrue(res_dis.paste.clipboard)
+            self.assertEqual(res_dis.paste.reason, "focus_changed")
+            self.assertTrue(plat_dis.deliver_calls[-1][1].origin_drifted)
 
             # 2c) Explicit general via run_selftest_wav_request(deliver=True, mode="general"):
             #     switching Bot A -> Bot B mid-ASR is intercepted and kept on clipboard!

@@ -3749,7 +3749,13 @@ class SessionTracker:
             return
         if status != "read" or raw is None or start_stat is None or end_stat is None:
             return
-        rep = parse_grokbot_replica(raw)
+        rep = (
+            parse_grokbot_replica(
+                raw, is_kblob=True, expected_filename=Path(state.jsonl_path).name
+            )
+            if state.jsonl_path.endswith(".kblob")
+            else parse_grokbot_replica(raw, is_kblob=False)
+        )
         if rep is None:
             return
 

@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `"error_retry"`, `"error"`, `"asr_empty_retry"`, and `"paste_failed_retry"` to `CENTER_HUD_STATES` (13 → 17 states), routing terminal failure alerts to the centered high-salience capsule on macOS/Windows and escalating them to D-Bus Critical `urgency=2` on Linux (`error_retry` / `asr_empty_retry` / `paste_failed_retry` remain on Linux's detached non-transient `alert` slot with `replaces_id=0` and stay exempted from `initial_silence` single-toast suppression; `"error"` stays on the transient `toast` slot with `urgency=2`).
   - Added a soft translucent circular vector badge (`alpha ~0.16` fill + `alpha ~0.28` ring) with optically centered inner `warning` (`!`) and `cross` (`✕`) strokes and softened centered palette (`#E5E7EB` foreground text, muted warm amber/coral icon & border accents) for centered HUD capsules in both `mac_shim/HudPanel.swift` and `win_shim/HudPill.cs`.
 
+### Fixed
+- **macOS Grok Bot v1.15 `.kblob` persistence & graceful degradation (`workspace_grokbot.py`, `session_ctx.py`, `daemon_pipeline.py`)**:
+  - Added `encode_grokbot_kblob_name()` (`base32(sha256(logical_key)).lower().rstrip("=") + ".kblob"`) and strict format-separated `.kblob` / `.blob` parsing (`parse_grokbot_replica(..., is_kblob=...)` enforcing verified line-1 JSON key header on `.kblob` and rejecting 2-line `.kblob` payloads on legacy `.blob` paths), preferring `.kblob` over legacy `.blob` fallback so v1.15 mixed directories (`account-slot` in `.blob`, `selection`/`replica` in `.kblob`) and legacy `.blob` layouts both resolve O(1).
+  - Stopped forcing `origin_drifted = True` in `_resolve_stage1_context()` when no Grok Bot origin selection can be read throughout the turn (keeping delivery in `general` mode under standard foreground window focus checks), while still re-checking at Stage 1 and arming an unselected-origin `same_window_verifier` so entering a concrete conversation mid-recording or before delivery strictly falls back to clipboard alongside concrete origin switches/disappearances.
+
 ## [0.29.3] - 2026-12-25
 
 ### Fixed

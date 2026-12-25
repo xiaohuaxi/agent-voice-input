@@ -76,6 +76,18 @@ def encode_grokbot_blob_name(logical_key: str) -> str | None:
     return name
 
 
+def encode_grokbot_kblob_name(logical_key: str) -> str | None:
+    """Encode a ``sand.client.slice.*`` logical key into its v1.15 SHA-256 Base32 ``.kblob`` name."""
+    if not isinstance(logical_key, str) or not logical_key:
+        return None
+    try:
+        raw = logical_key.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return None
+    digest = hashlib.sha256(raw).digest()
+    return base64.b32encode(digest).decode("ascii").lower().rstrip("=") + ".kblob"
+
+
 def _encode_account_slot(slot: Any) -> str | None:
     if not isinstance(slot, str):
         return None
@@ -235,19 +247,76 @@ def read_grokbot_replica_if_changed(
             pass
 
 
-def _read_slice_value(root: Path, logical_key: str, max_bytes: int) -> Any | None:
-    fname = encode_grokbot_blob_name(logical_key)
-    if fname is None:
+def _path_exists_lstat(path: Path) -> bool:
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _parse_kblob_object(
+    raw: bytes,
+    *,
+    expected_key: str | None = None,
+    expected_filename: str | None = None,
+) -> dict[str, Any] | None:
+    """Parse a v1.15 2-line ``.kblob`` file (line 1 JSON key string, line 2 JSON object)."""
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
         return None
-    raw = _read_bounded_regular_bytes(root / fname, max_bytes)
-    if raw is None:
+    head, sep, rest = text.partition("\n")
+    if not sep:
+        return None
+    rest = rest.strip()
+    if not rest:
         return None
     try:
-        obj = json.loads(raw.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
+        header_key = json.loads(head)
+        if not isinstance(header_key, str) or not header_key:
+            return None
+        if expected_key is not None and header_key != expected_key:
+            return None
+        if (
+            expected_filename is not None
+            and encode_grokbot_kblob_name(header_key) != expected_filename
+        ):
+            return None
+        obj = json.loads(rest)
+    except (ValueError, RecursionError):
         return None
-    if not isinstance(obj, dict):
-        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _read_slice_value(root: Path, logical_key: str, max_bytes: int) -> Any | None:
+    obj: dict[str, Any] | None = None
+    kfname = encode_grokbot_kblob_name(logical_key)
+    if kfname is not None:
+        kpath = root / kfname
+        kraw = _read_bounded_regular_bytes(kpath, max_bytes)
+        if kraw is not None:
+            obj = _parse_kblob_object(kraw, expected_key=logical_key)
+            if obj is None:
+                return None
+        elif _path_exists_lstat(kpath):
+            return None
+    if obj is None:
+        fname = encode_grokbot_blob_name(logical_key)
+        if fname is None:
+            return None
+        raw = _read_bounded_regular_bytes(root / fname, max_bytes)
+        if raw is None:
+            return None
+        try:
+            loaded = json.loads(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        obj = loaded
     if type(obj.get("schemaVersion")) is not int or obj["schemaVersion"] != _SUPPORTED_SCHEMA_VERSION:
         return None
     if "value" not in obj:
@@ -282,13 +351,20 @@ def read_grokbot_selection(
     rep_key = _KEY_ACCOUNT_FMT.format(
         acct=acct, suffix=_SUFFIX_REPLICA_FMT.format(agent_id=raw_aid)
     )
-    rep_name = encode_grokbot_blob_name(rep_key)
-    if rep_name is None:
+    krep_name = encode_grokbot_kblob_name(rep_key)
+    if krep_name is None:
         return None
+    rep_path = root / krep_name
+    if not _path_exists_lstat(rep_path):
+        brep_name = encode_grokbot_blob_name(rep_key)
+        if brep_name is not None:
+            brep_path = root / brep_name
+            if _path_exists_lstat(brep_path):
+                rep_path = brep_path
     return GrokbotSelection(
         account_encoded=acct,
         agent_id=raw_aid.lower(),
-        replica_path=root / rep_name,
+        replica_path=rep_path,
     )
 
 
@@ -358,13 +434,39 @@ def _extract_grokbot_turn(entry: Mapping[str, Any]) -> tuple[str, str] | None:
     return role, cleaned
 
 
-def parse_grokbot_replica(raw: bytes) -> GrokbotReplica | None:
-    """Parse a Grok Bot ``transcript.replicas.<uuid>`` JSON blob into strict-seq turns."""
-    try:
-        obj = json.loads(raw.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return None
-    if not isinstance(obj, dict):
+def parse_grokbot_replica(
+    raw: bytes,
+    *,
+    is_kblob: bool | None = None,
+    expected_key: str | None = None,
+    expected_filename: str | None = None,
+) -> GrokbotReplica | None:
+    """Parse a Grok Bot ``transcript.replicas.<uuid>`` ``.kblob`` or legacy ``.blob`` into strict-seq turns.
+
+    - ``is_kblob=True`` (or ``is_kblob=None`` with ``expected_key``/``expected_filename``):
+      requires 2-line ``.kblob`` format with verified line-1 key/filename hash.
+    - ``is_kblob=False`` (or ``is_kblob=None`` with no key/filename expectation):
+      accepts strictly legacy single-object ``.blob`` JSON (never unverified 2-line ``.kblob``).
+    """
+    use_kblob = (is_kblob is True) or (
+        is_kblob is None and (expected_key is not None or expected_filename is not None)
+    )
+    obj: dict[str, Any] | None
+    if use_kblob:
+        if expected_key is None and expected_filename is None:
+            return None
+        obj = _parse_kblob_object(
+            raw,
+            expected_key=expected_key,
+            expected_filename=expected_filename,
+        )
+    else:
+        try:
+            loaded = json.loads(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        obj = loaded if isinstance(loaded, dict) else None
+    if obj is None:
         return None
     if type(obj.get("schemaVersion")) is not int or obj["schemaVersion"] != _SUPPORTED_SCHEMA_VERSION:
         return None
@@ -423,6 +525,7 @@ __all__ = [
     "_REPLICA_MAX_BYTES",
     "_SLICE_MAX_BYTES",
     "encode_grokbot_blob_name",
+    "encode_grokbot_kblob_name",
     "parse_grokbot_replica",
     "read_grokbot_replica_if_changed",
     "read_grokbot_selection",

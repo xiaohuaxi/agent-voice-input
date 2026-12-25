@@ -1252,6 +1252,7 @@ class _Stage1State:
     agy_bound_sid: str = ""
     grokbot_bound_sid: str = ""
     grokbot_bound_account: str = ""
+    grokbot_guard_unselected: bool = False
     utterance_id: str = ""
     record_ts: float = 0.0
     record_ts_iso: str = ""
@@ -1274,11 +1275,13 @@ def _make_desktop_same_window_verifier(
     agy_sid = st.agy_bound_sid
     grokbot_sid = st.grokbot_bound_sid
     grokbot_account = st.grokbot_bound_account
+    grokbot_unselected = bool(st.grokbot_guard_unselected)
     if (
         not codex_sid
         and not claude_sid
         and not agy_sid
         and not grokbot_sid
+        and not grokbot_unselected
     ) or orig_win.origin_drifted:
         return None
     if codex_sid:
@@ -1290,9 +1293,12 @@ def _make_desktop_same_window_verifier(
     elif agy_sid:
         kind = "agy"
         bound_sid = agy_sid
-    else:
+    elif grokbot_sid:
         kind = "grokbot"
         bound_sid = grokbot_sid
+    else:
+        kind = "grokbot_unselected"
+        bound_sid = ""
     orig_title = (orig_win.title or "").strip()
     orig_bundle = (orig_win.bundle_id or "").strip().lower()
 
@@ -1356,7 +1362,7 @@ def _make_desktop_same_window_verifier(
             if deadline is not None and time.monotonic() >= deadline:
                 return False
             return bool(re_match is not None and re_match.session_id == bound_sid)
-        if kind == "grokbot":
+        if kind in ("grokbot", "grokbot_unselected"):
             try:
                 cur_sel = read_grokbot_selection(
                     home=tracker.home, env=env, deadline=deadline
@@ -1365,6 +1371,8 @@ def _make_desktop_same_window_verifier(
                 return False
             if deadline is not None and time.monotonic() >= deadline:
                 return False
+            if kind == "grokbot_unselected":
+                return cur_sel is None
             if cur_sel is None:
                 return False
             if grokbot_account and cur_sel.account_encoded != grokbot_account:
@@ -2059,12 +2067,7 @@ def _resolve_stage1_context(
         if not origin_drifted and is_grokbot_desktop_window(win):
             _checkpoint()
             if grokbot_origin_checked:
-                if grokbot_origin_selection is None:
-                    # Recording started in Grok Bot without a verifiable selected bot identity:
-                    # keep delivery on clipboard so mid-ASR bot selection cannot mis-paste.
-                    st.win = replace(win, origin_drifted=True)
-                    origin_drifted = True
-                else:
+                if grokbot_origin_selection is not None:
                     st.grokbot_bound_sid = grokbot_origin_selection.agent_id
                     st.grokbot_bound_account = grokbot_origin_selection.account_encoded
                     if not _opt_expired(opt_dl):
@@ -2085,8 +2088,23 @@ def _resolve_stage1_context(
                                 home=tracker.home,
                                 env=env,
                                 deadline=opt_dl,
-                                selection=grokbot_origin_selection,
+                                selection=cur_sel,
                             )
+                else:
+                    cur_sel = (
+                        read_grokbot_selection(
+                            home=tracker.home,
+                            env=env,
+                            deadline=opt_dl,
+                        )
+                        if not _opt_expired(opt_dl)
+                        else None
+                    )
+                    if cur_sel is not None:
+                        st.win = replace(win, origin_drifted=True)
+                        origin_drifted = True
+                    else:
+                        st.grokbot_guard_unselected = True
             else:
                 grok_sel = (
                     read_grokbot_selection(
@@ -2108,8 +2126,7 @@ def _resolve_stage1_context(
                             selection=grok_sel,
                         )
                 else:
-                    st.win = replace(win, origin_drifted=True)
-                    origin_drifted = True
+                    st.grokbot_guard_unselected = True
         elif not origin_drifted and allow_desktop_context and not _opt_expired(opt_dl):
             _checkpoint()
             if is_codex_desktop_window(win):
