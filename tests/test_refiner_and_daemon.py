@@ -1,9 +1,12 @@
 """Unit tests for Stage 2 refiners, host shim invariants, packaging, and VoiceInputDaemon."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
+import shutil
+import socket as _socket_mod
 import sys
 import tempfile
 import threading
@@ -13,8 +16,9 @@ import unittest.mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_ROOT = _REPO_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
+for _p in (str(_SRC_ROOT), str(_REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 
 def _is_ci() -> bool:
@@ -59,13 +63,142 @@ from agent_voice_input.refiner_core import RefinerResult, effective_refiner_time
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
+from tests._win_test_helpers import (  # noqa: E402
+    assert_private_dir_mode,
+    assert_private_file_mode,
+    harden_private_path,
+    win_live_registry_pid_context,
+    write_fake_exe_stub,
+)
 
 import base64
 import http.server
 
 
+def _short_tempdir(prefix: str) -> tempfile.TemporaryDirectory[str]:
+    """Use short ``/tmp`` on POSIX (AF_UNIX sun_path 104B limit) and default ``%TEMP%`` on Windows."""
+    if os.name != "nt":
+        return tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp")
+    return tempfile.TemporaryDirectory(prefix=prefix)
+
+
+def _win_base_subproc_env() -> dict[str, str]:
+    """Minimal OS/UTF-8 env vars required to launch subprocesses cleanly on Windows (POSIX: empty)."""
+    if os.name != "nt":
+        return {}
+    base = {
+        k: os.environ[k]
+        for k in (
+            "SYSTEMROOT",
+            "WINDIR",
+            "SYSTEMDRIVE",
+            "COMSPEC",
+            "PATH",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+        )
+        if k in os.environ
+    }
+    base["PYTHONUTF8"] = "1"
+    base["PYTHONIOENCODING"] = "utf-8"
+    return base
+
+
+def _win_isolated_os_env(env: dict[str, str]) -> dict[str, str]:
+    """Wrap an isolated ``os.environ`` override for ``clear=True`` patches (POSIX unchanged; Windows keeps OS vars)."""
+    if os.name != "nt":
+        return dict(env)
+    out = {
+        k: os.environ[k]
+        for k in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "TEMP", "TMP")
+        if k in os.environ
+    }
+    out["PYTHONUTF8"] = "1"
+    out["PYTHONIOENCODING"] = "utf-8"
+    out.update(env)
+    if "HOME" in env and "USERPROFILE" not in env:
+        out["USERPROFILE"] = env["HOME"]
+    return out
+
+
+def _isolated_git_env(home: Path) -> dict[str, str]:
+    """Hermetic Git subprocess env blocking host ``GIT_*`` overrides, global/system gitconfig, and hooks."""
+    env = {
+        k: v
+        for k, v in _win_base_subproc_env().items()
+        if not k.upper().startswith("GIT_")
+    }
+    env.update(
+        {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+    )
+    if os.name == "nt" and "PATHEXT" in os.environ:
+        env["PATHEXT"] = os.environ["PATHEXT"]
+    return env
+
+
+@contextlib.contextmanager
+def _isolated_git_os_environ():
+    """Temporarily scrub host ``GIT_*`` overrides from ``os.environ`` for in-process git readers."""
+    cleaned = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith("GIT_")
+    }
+    cleaned["GIT_CONFIG_NOSYSTEM"] = "1"
+    cleaned["GIT_CONFIG_GLOBAL"] = os.devnull
+    cleaned["GIT_ATTR_NOSYSTEM"] = "1"
+    with unittest.mock.patch.dict(os.environ, cleaned, clear=True):
+        yield
+
+
+def _write_test_registry_entry(runtime_dir: str | Path, **kwargs: object) -> Path:
+    """Write a session registry entry, supplying ``agent_pid=os.getpid()`` on native Windows when omitted."""
+    if os.name == "nt" and not kwargs.get("agent_pid") and not kwargs.get("pid"):
+        kwargs = {**kwargs, "agent_pid": os.getpid()}
+    return write_session_registry_entry(runtime_dir, **kwargs)  # type: ignore[arg-type]
+
+
+def _open_raw_control_socket(
+    runtime_dir: Path, timeout_sec: float = 3.0
+) -> tuple[_socket_mod.socket, dict[str, str]]:
+    """Open a raw daemon control socket (POSIX ``AF_UNIX`` ``control.sock``; Windows loopback TCP ``control.json``)."""
+    if os.name != "nt":
+        s = _socket_mod.socket(_socket_mod.AF_UNIX, _socket_mod.SOCK_STREAM)
+        try:
+            s.settimeout(timeout_sec)
+            s.connect(str(runtime_dir / "control.sock"))
+        except BaseException:
+            s.close()
+            raise
+        return s, {}
+    ep = json.loads((runtime_dir / "control.json").read_text(encoding="utf-8"))
+    port = int(ep["port"])
+    token = str(ep["token"])
+    s = _socket_mod.socket(_socket_mod.AF_INET, _socket_mod.SOCK_STREAM)
+    try:
+        s.setsockopt(_socket_mod.IPPROTO_TCP, _socket_mod.TCP_NODELAY, 1)
+        s.settimeout(timeout_sec)
+        s.connect(("127.0.0.1", port))
+    except BaseException:
+        s.close()
+        raise
+    return s, {"auth_token": token}
+
+
 def _wait_for_control_socket(runtime_dir: Path, timeout_sec: float = 3.0) -> dict[str, object]:
-    """Wait until the daemon control socket finishes bind -> chmod(0o600) -> listen and answers status."""
+    """Wait until the daemon control endpoint finishes setup and answers status."""
     deadline = time.monotonic() + timeout_sec
     last_err: Exception | None = None
     while time.monotonic() < deadline:
@@ -76,8 +209,9 @@ def _wait_for_control_socket(runtime_dir: Path, timeout_sec: float = 3.0) -> dic
         except Exception as exc:
             last_err = exc
         time.sleep(0.02)
+    ep_name = "control.json" if os.name == "nt" else "control.sock"
     raise AssertionError(
-        f"daemon control socket at {runtime_dir / 'control.sock'} did not become ready within {timeout_sec}s: {last_err!r}"
+        f"daemon control endpoint at {runtime_dir / ep_name} did not become ready within {timeout_sec}s: {last_err!r}"
     )
 
 
@@ -122,7 +256,7 @@ def _write_chatgpt_oauth_store(
 
     auth_dir = home_dir / ".agent-voice-input" / "auth"
     auth_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(auth_dir, 0o700)
+    harden_private_path(auth_dir, mode=0o700, is_dir=True)
     now = int(time.time())
     exp = (now + 3600) if expires_at is None else expires_at
     er = (now + 1800) if earliest_refresh_at is None else earliest_refresh_at
@@ -154,7 +288,7 @@ def _write_chatgpt_oauth_store(
         ),
         encoding="utf-8",
     )
-    os.chmod(store_file, 0o600)
+    harden_private_path(store_file, mode=0o600, is_dir=False)
     return store_file
 
 
@@ -757,7 +891,7 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
 
 class RefinerProtocolAndFallbackTests(unittest.TestCase):
     def test_responses_luna_incremental_delta_rotation_and_generation_reset(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, win_live_registry_pid_context():
             tmp = Path(td)
             _write_chatgpt_oauth_store(tmp, account_sub="sub-stateless-01")
             env_oai = {"HOME": str(tmp), "OPENAI_API_KEY": "sk-oai-stateless-01"}
@@ -772,7 +906,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            write_session_registry_entry(tmp, cli="codex", session_id=sid, jsonl_path=str(rollout), cwd=str(tmp))
+            _write_test_registry_entry(tmp, cli="codex", session_id=sid, jsonl_path=str(rollout), cwd=str(tmp))
             tracker = SessionTracker(home_dir=tmp, env={}, runtime_dir=tmp, proc_root=tmp / "empty_proc")
             snap = tracker.sync_session(window_title="codex [#abcd1234]")
             self.assertIsNotNone(snap)
@@ -1688,48 +1822,53 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             )
             t = threading.Thread(target=daemon.serve_forever, daemon=True)
             t.start()
-            _wait_for_control_socket(rt, timeout_sec=3.0)
-            self.assertEqual(daemon.sock_path.stat().st_mode & 0o777, 0o600)
+            try:
+                _wait_for_control_socket(rt, timeout_sec=3.0)
+                assert_private_file_mode(self, daemon.control_endpoint_path, 0o600)
 
-            # Client disconnecting before reading reply must NOT crash serve_forever with BrokenPipeError
-            import socket as _sock
-            with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s_abrupt:
-                s_abrupt.connect(str(daemon.sock_path))
-                s_abrupt.sendall(b'{"cmd":"status"}\n')
-            st = send_control_command(rt, {"cmd": "status"})
-            self.assertEqual(st["state"], "idle")
+                # Client disconnecting before reading reply must NOT crash serve_forever with BrokenPipeError
+                s_abrupt, auth_abrupt = _open_raw_control_socket(rt, timeout_sec=2.0)
+                with s_abrupt:
+                    abrupt_wire = (json.dumps({"cmd": "status", **auth_abrupt}) + "\n").encode("utf-8")
+                    s_abrupt.sendall(abrupt_wire)
+                st = send_control_command(rt, {"cmd": "status"})
+                self.assertEqual(st["state"], "idle")
 
-            t1 = send_control_command(rt, {"cmd": "toggle"})
-            self.assertEqual(t1["state"], "recording")
-            t2 = send_control_command(rt, {"cmd": "toggle"})
-            self.assertEqual(t2["state"], "recognizing")
+                t1 = send_control_command(rt, {"cmd": "toggle"})
+                self.assertEqual(t1["state"], "recording")
+                t2 = send_control_command(rt, {"cmd": "toggle"})
+                self.assertEqual(t2["state"], "recognizing")
 
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                cur = send_control_command(rt, {"cmd": "status"})
-                if cur["state"] == "idle" and cur["last_result"].get("seq_id") == t2["seq_id"]:
-                    break
-                time.sleep(0.02)
-            self.assertEqual(plat.deliveries[-1][0], "通过控制套接字上屏")
-            self.assertEqual(plat.huds, ["recording", "recognizing", "done"])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    cur = send_control_command(rt, {"cmd": "status"})
+                    if cur["state"] == "idle" and cur["last_result"].get("seq_id") == t2["seq_id"]:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(plat.deliveries[-1][0], "通过控制套接字上屏")
+                self.assertEqual(plat.huds, ["recording", "recognizing", "done"])
 
-            # Empty audio cycle emits 'empty' HUD state
-            plat.wav_bytes = _zero_wav(0.5)
-            send_control_command(rt, {"cmd": "toggle"})
-            t4 = send_control_command(rt, {"cmd": "toggle"})
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                cur = send_control_command(rt, {"cmd": "status"})
-                if cur["state"] == "idle" and cur["last_result"].get("seq_id") == t4["seq_id"]:
-                    break
-                time.sleep(0.02)
-            self.assertEqual(plat.huds[-1], "empty")
+                # Empty audio cycle emits 'empty' HUD state
+                plat.wav_bytes = _zero_wav(0.5)
+                send_control_command(rt, {"cmd": "toggle"})
+                t4 = send_control_command(rt, {"cmd": "toggle"})
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    cur = send_control_command(rt, {"cmd": "status"})
+                    if cur["state"] == "idle" and cur["last_result"].get("seq_id") == t4["seq_id"]:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(plat.huds[-1], "empty")
 
-            bye = send_control_command(rt, {"cmd": "shutdown"})
-            self.assertTrue(bye["stopping"])
-            t.join(timeout=3.0)
-            self.assertFalse(t.is_alive())
-            self.assertFalse(daemon.sock_path.exists())
+                bye = send_control_command(rt, {"cmd": "shutdown"})
+                self.assertTrue(bye["stopping"])
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive())
+                self.assertFalse(daemon.control_endpoint_path.exists())
+            finally:
+                daemon.close()
+                if t.is_alive():
+                    t.join(timeout=3.0)
 
     def test_wsl_shim_crash_self_healing_and_rpc_recovery(self) -> None:
         from agent_voice_input.platform_wsl import WslPlatform
@@ -1753,14 +1892,14 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
         def factory() -> list[str]:
             spawns[0] += 1
-            return [sys.executable, "-u", "-c", crashed_THEN_healthy, str(spawns[0])]
+            return [sys.executable, "-X", "utf8", "-u", "-c", crashed_THEN_healthy, str(spawns[0])]
 
         def on_evt(msg: dict) -> None:
             events.append(msg)
             if msg.get("event") == "toggle":
                 evt_done.set()
 
-        plat = WslPlatform(Config(), env={}, shim_cmd_factory=factory)
+        plat = WslPlatform(Config(), env=_win_base_subproc_env(), shim_cmd_factory=factory)
         try:
             plat.start_event_listener(on_evt)
             self.assertEqual(spawns[0], 1)
@@ -1793,7 +1932,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             "    sys.stdout.write(json.dumps({'reply': req['cmd'], 'seq_id': req['seq_id'], 'ok': True, 'pasted': True, 'clipboard': True}) + '\\n')\n"
             "    sys.stdout.flush()\n"
         )
-        plat = WslPlatform(Config(), env={})
+        plat = WslPlatform(Config(), env=_win_base_subproc_env())
         done = threading.Event()
         seen_sids: list[int] = []
         errors: list[Exception] = []
@@ -1814,7 +1953,15 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
         plat._on_event = on_evt
         plat._ensure_event_worker()
-        proc = subprocess.Popen([sys.executable, "-u", "-c", mock_shim], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-u", "-c", mock_shim],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
         plat._shim = proc
         threading.Thread(target=plat._shim_reader, args=(proc,), daemon=True).start()
         try:
@@ -1951,6 +2098,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             buf = io.StringIO()
             with (
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf),
@@ -1982,6 +2130,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             buf_doc_codex = io.StringIO()
             with (
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_doc_codex),
@@ -2012,6 +2161,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             buf_loop_ok = io.StringIO()
             with (
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_loop_ok),
@@ -2026,6 +2176,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             buf_asr_miss = io.StringIO()
             with (
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_asr_miss),
@@ -2047,6 +2198,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             buf_ref_miss = io.StringIO()
             with (
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_ref_miss),
@@ -2070,7 +2222,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             )
             err_buf = io.StringIO()
             with (
-                mock.patch.dict(os.environ, {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, clear=True),
+                mock.patch.dict(os.environ, _win_isolated_os_env({"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}), clear=True),
                 mock.patch.object(cli_doctor_mod, "_cmd_doctor", side_effect=RuntimeError(f"boom {custom_uuid_secret}")),
                 mock.patch("sys.stderr", err_buf),
             ):
@@ -2081,7 +2233,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             err_cfg_buf = io.StringIO()
             with (
-                mock.patch.dict(os.environ, {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, clear=True),
+                mock.patch.dict(os.environ, _win_isolated_os_env({"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}), clear=True),
                 mock.patch.object(cli_doctor_mod, "_cmd_doctor", side_effect=ConfigError(f"bad cfg {custom_uuid_secret}")),
                 mock.patch("sys.stderr", err_cfg_buf),
             ):
@@ -3244,7 +3396,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             # 5. CLI 'retry --list' & 'retry post-studio --dry-run' recover the exact target recording cleanly
             iso_home = Path(td) / "home"
             iso_home.mkdir(parents=True)
-            cli_env = {"HOME": str(iso_home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            cli_env = _win_isolated_os_env({"HOME": str(iso_home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)})
             out_list = io.StringIO()
             with unittest.mock.patch.dict(os.environ, cli_env, clear=True), redirect_stdout(out_list):
                 rc_l = cli_mod.main(["retry", "--list"])
@@ -3287,9 +3439,10 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
+            ff_env = _win_isolated_os_env({"HOME": td})
             hud_events: list[tuple[str, int]] = []
             beeps: list[str] = []
-            mplat = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "cache", shim_cmd_factory=lambda: None)
+            mplat = MacOSPlatform(Config(), env=ff_env, cache_dir=Path(td) / "cache", shim_cmd_factory=lambda: None)
             mplat._ff_rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", no_dev_src])
             mplat.hud = lambda st, text="", duration_ms=0, **_kw: hud_events.append((st, duration_ms))  # type: ignore[method-assign]
             mplat.beep = lambda kind: beeps.append(kind)  # type: ignore[method-assign]
@@ -3298,7 +3451,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             cfg_off = Config(refiner=RefinerConfig(provider="off"))
             daemon = VoiceInputDaemon(
                 cfg_off,
-                env={"HOME": td},
+                env=ff_env,
                 runtime_dir=rt,
                 platform=mplat,
                 asr_provider=_FakeAsr("unused"),
@@ -3349,14 +3502,14 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             )
             hud_short: list[tuple[str, int]] = []
             beep_short: list[str] = []
-            mplat_short = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "cache_short", shim_cmd_factory=lambda: None)
+            mplat_short = MacOSPlatform(Config(), env=ff_env, cache_dir=Path(td) / "cache_short", shim_cmd_factory=lambda: None)
             mplat_short._ff_rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", short_drop_src])
             mplat_short.hud = lambda st, text="", duration_ms=0, **_kw: hud_short.append((st, duration_ms))  # type: ignore[method-assign]
             mplat_short.beep = lambda kind: beep_short.append(kind)  # type: ignore[method-assign]
             mplat_short.resolve_foreground_window = lambda win=None: ForegroundWindow(0, "Ghostty", "agy", "com.mitchellh.ghostty")  # type: ignore[method-assign]
             daemon_short = VoiceInputDaemon(
                 cfg_off,
-                env={"HOME": td},
+                env=ff_env,
                 runtime_dir=rt,
                 platform=mplat_short,
                 asr_provider=_FakeAsr("unused"),
@@ -3415,7 +3568,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             hud_mid: list[str] = []
             beep_mid: list[str] = []
             pasted_mid: list[str] = []
-            mplat2 = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "cache2", shim_cmd_factory=lambda: None)
+            mplat2 = MacOSPlatform(Config(), env=ff_env, cache_dir=Path(td) / "cache2", shim_cmd_factory=lambda: None)
             mplat2._ff_rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", mid_drop_src])
             mplat2.hud = lambda st, text="", duration_ms=0, **_kw: hud_mid.append(st)  # type: ignore[method-assign]
             mplat2.beep = lambda kind: beep_mid.append(kind)  # type: ignore[method-assign]
@@ -3424,7 +3577,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             daemon2 = VoiceInputDaemon(
                 cfg_off,
-                env={"HOME": td},
+                env=ff_env,
                 runtime_dir=rt,
                 platform=mplat2,
                 asr_provider=_SlowRescueAsr(),
@@ -3492,7 +3645,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             beep_max: list[str] = []
             pasted_max: list[str] = []
             levels_seen: list[float] = []
-            mplat_max = MacOSPlatform(cfg_max, env={"HOME": td}, cache_dir=Path(td) / "cache_max", shim_cmd_factory=lambda: None)
+            mplat_max = MacOSPlatform(cfg_max, env=ff_env, cache_dir=Path(td) / "cache_max", shim_cmd_factory=lambda: None)
             mplat_max._ff_rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", live_stream_src])
             mplat_max._has_managed_shim = lambda: True  # type: ignore[method-assign]
             mplat_max.hud_level = lambda lvl: levels_seen.append(lvl)  # type: ignore[method-assign]
@@ -3503,7 +3656,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             daemon_max = VoiceInputDaemon(
                 cfg_max,
-                env={"HOME": td},
+                env=ff_env,
                 runtime_dir=rt,
                 platform=mplat_max,
                 asr_provider=_FakeAsr("最长录音自动完成不误报断麦"),
@@ -3787,11 +3940,12 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 "sys.exit(0)\n"
             )
             rec_eof = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", eof_src])
+            ff_env = _win_isolated_os_env({"HOME": td})
             rec_eof.start(
                 "avfoundation",
                 ":default",
                 rt,
-                {"HOME": td},
+                ff_env,
                 verify_startup=True,
                 startup_timeout_sec=5.0,
                 stall_timeout_sec=1.2,
@@ -3818,7 +3972,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 "avfoundation",
                 ":default",
                 rt,
-                {"HOME": td},
+                ff_env,
                 verify_startup=True,
                 startup_timeout_sec=5.0,
                 stall_timeout_sec=0.12,
@@ -3835,7 +3989,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             # FfmpegWavRecorder: 0-frame hang during verify_startup fails fast with MicrophoneUnavailableError
             zero_hang = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", "import time; time.sleep(5)"])
             with self.assertRaises(MicrophoneUnavailableError) as zh_ctx:
-                zero_hang.start("avfoundation", ":default", rt, {"HOME": td}, verify_startup=True, startup_timeout_sec=0.08)
+                zero_hang.start("avfoundation", ":default", rt, ff_env, verify_startup=True, startup_timeout_sec=0.08)
             self.assertEqual(zh_ctx.exception.hud_state, "mic_unavailable")
             self.assertIn("startup_timeout_no_frames", zero_hang.last_stderr)
             self.assertFalse(zero_hang.is_running)
@@ -4011,8 +4165,9 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             # 2. `restart` in main(): stops then starts cleanly; bad config fails BEFORE stopping live daemon
             call_seq: list[str] = []
+            iso_env = _win_isolated_os_env(env)
             with (
-                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(os.environ, iso_env, clear=True),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                 mock.patch.object(cli_run_mod, "_macos_gui_preflight", return_value=cli_run_mod._MacosGuiPreflight(checked=False)),
@@ -4030,7 +4185,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             call_seq.clear()
             err_buf = io.StringIO()
             with (
-                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(os.environ, iso_env, clear=True),
                 mock.patch.object(cli_run_mod, "_cmd_stop", side_effect=lambda _e, **_kw: (call_seq.append("stop") or 0)),
                 mock.patch("sys.stderr", err_buf),
             ):
@@ -4038,34 +4193,44 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertEqual(rc_bad, 2)
             self.assertEqual(call_seq, [])
 
-            # 3. `stop` cleans stale daemon.pid and control.sock when process is gone, preserves if PermissionError
+            # 3. `stop` cleans stale daemon.pid and control endpoint when process is gone, preserves if PermissionError
             pid_file = rt / "daemon.pid"
-            sock_file = rt / "control.sock"
+            sock_file = rt / ("control.json" if os.name == "nt" else "control.sock")
             pid_file.write_text("999991\n", encoding="utf-8")
             sock_file.write_text("stale", encoding="utf-8")
 
             def fake_kill_dead(pid: int, sig: int) -> None:
                 raise ProcessLookupError(3, "No such process")
 
+            dead_probe_patch = (
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="gone")
+                if os.name == "nt"
+                else mock.patch.object(cli_run_mod.os, "kill", side_effect=fake_kill_dead)
+            )
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=ConnectionRefusedError("dead")),
-                mock.patch.object(cli_run_mod.os, "kill", side_effect=fake_kill_dead),
+                dead_probe_patch,
                 mock.patch("sys.stdout", io.StringIO()),
             ):
                 self.assertEqual(cli_run_mod._cmd_stop(env), 0)
             self.assertFalse(pid_file.exists())
             self.assertFalse(sock_file.exists())
 
-            # Alive process (PermissionError on kill(pid, 0)) does NOT unlink active files
+            # Alive process (PermissionError on kill(pid, 0) / perm liveness) does NOT unlink active files
             pid_file.write_text("999992\n", encoding="utf-8")
             sock_file.write_text("alive", encoding="utf-8")
 
             def fake_kill_perm(pid: int, sig: int) -> None:
                 raise PermissionError(1, "Operation not permitted")
 
+            perm_probe_patch = (
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="perm")
+                if os.name == "nt"
+                else mock.patch.object(cli_run_mod.os, "kill", side_effect=fake_kill_perm)
+            )
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value={"ok": True}),
-                mock.patch.object(cli_run_mod.os, "kill", side_effect=fake_kill_perm),
+                perm_probe_patch,
                 mock.patch("sys.stdout", io.StringIO()),
             ):
                 self.assertEqual(cli_run_mod._cmd_stop(env), 0)
@@ -4073,6 +4238,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertTrue(sock_file.exists())
 
             # 4. `_trim_log_file_if_needed`: <=1 MiB untouched; >1 MiB keeps ~256 KiB line-aligned 0600; symlink ignored
+            harden_private_path(rt, mode=0o700, is_dir=True)
             log_path = rt / "daemon.log"
             small_payload = b"small line\n" * 100
             log_path.write_bytes(small_payload)
@@ -4083,7 +4249,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             big_payload = b"".join(lines)
             self.assertGreater(len(big_payload), 1_048_576)
             log_path.write_bytes(big_payload)
-            os.chmod(log_path, 0o644)
+            if os.name != "nt":
+                os.chmod(log_path, 0o644)
             cli_run_mod._trim_log_file_if_needed(log_path)
 
             trimmed = log_path.read_bytes()
@@ -4092,17 +4259,18 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             decoded = trimmed.decode("utf-8")  # Must be valid UTF-8 starting cleanly on a line boundary!
             self.assertTrue(decoded.startswith("line-"))
             self.assertTrue(decoded.endswith("line-024999 中文日志内容校验不截半个UTF8字符\n"))
-            self.assertEqual(os.stat(log_path).st_mode & 0o777, 0o600)
+            assert_private_file_mode(self, log_path, 0o600, allow_inherited_from_private_parent=True)
             self.assertEqual([p.name for p in rt.iterdir() if ".trim." in p.name], [])
 
             # Symlink guard: target file > 1 MiB MUST NOT be truncated or replaced via symlink
-            target_big = root / "external_target.log"
-            target_big.write_bytes(big_payload)
-            sym_log = rt / "sym_daemon.log"
-            sym_log.symlink_to(target_big)
-            cli_run_mod._trim_log_file_if_needed(sym_log)
-            self.assertTrue(sym_log.is_symlink())
-            self.assertEqual(target_big.stat().st_size, len(big_payload))
+            if os.name != "nt":
+                target_big = root / "external_target.log"
+                target_big.write_bytes(big_payload)
+                sym_log = rt / "sym_daemon.log"
+                sym_log.symlink_to(target_big)
+                cli_run_mod._trim_log_file_if_needed(sym_log)
+                self.assertTrue(sym_log.is_symlink())
+                self.assertEqual(target_big.stat().st_size, len(big_payload))
 
             # 5. Daemon `status` reports shim_ok & redacted shim_error; `_cmd_start` surfaces degraded shim & early-exit log tail
             sec = "sk-super-secret-start-diag-token"
@@ -4165,14 +4333,22 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     return 1
 
             def fake_early_popen(_cmd, *, stdout=None, stderr=None, **_kw):
-                assert stdout is not None
-                stdout.write(f"RuntimeError: Add-Type C# compile failed with key={sec}\n")
-                stdout.flush()
+                msg = f"RuntimeError: Add-Type C# compile failed with key={sec}\n"
+                if os.name == "nt":
+                    self.assertEqual(stdout, cli_run_mod.subprocess.DEVNULL)
+                    self.assertEqual(stderr, cli_run_mod.subprocess.DEVNULL)
+                    with open(early_log, "a", encoding="utf-8") as lf:
+                        lf.write(msg)
+                else:
+                    assert stdout is not None
+                    stdout.write(msg)
+                    stdout.flush()
                 return _DeadProc()
 
             early_err = io.StringIO()
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=ConnectionRefusedError("down")),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -4216,7 +4392,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             toggle_out = io.StringIO()
             with (
-                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(os.environ, iso_env, clear=True),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=fake_toggle_ok),
                 mock.patch("sys.stdout", toggle_out),
             ):
@@ -4228,7 +4404,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             toggle_human = io.StringIO()
             with (
-                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(os.environ, iso_env, clear=True),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=fake_toggle_ok),
                 mock.patch("sys.stdout", toggle_human),
             ):
@@ -4239,7 +4415,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             for timeout_exc in (TimeoutError("timed out"), sock_mod.timeout("socket timed out")):
                 tog_to_err = io.StringIO()
                 with (
-                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.dict(os.environ, iso_env, clear=True),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=timeout_exc),
                     mock.patch("sys.stderr", tog_to_err),
                 ):
@@ -4250,7 +4426,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             tog_down_err = io.StringIO()
             with (
-                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(os.environ, iso_env, clear=True),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=ConnectionRefusedError("refused")),
                 mock.patch("sys.stderr", tog_down_err),
             ):
@@ -4260,7 +4436,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             st_to_out = io.StringIO()
             with (
-                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(os.environ, iso_env, clear=True),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=TimeoutError("status timeout")),
                 mock.patch("sys.stdout", st_to_out),
             ):
@@ -6058,172 +6234,193 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         self.assertEqual(c_evicted[1], c_after[2])
 
         # 2. End-to-end wire payload verification: single user message + git status tail + zero assistant messages
-        with tempfile.TemporaryDirectory() as td:
+        from agent_voice_input import session_ctx as session_ctx_mod
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            win_live_registry_pid_context(),
+            _isolated_git_os_environ(),
+        ):
             tmp = Path(td)
-            subprocess.run(["git", "init", "-q"], cwd=str(tmp), check=True)
             (tmp / "feature_alpha.py").write_text("x = 1\n", encoding="utf-8")
 
-            sid = "ef012345-0000-0000-0000-000000000099"
-            sdir = tmp / ".codex" / "sessions" / "2026" / "11" / "16"
-            sdir.mkdir(parents=True)
-            rollout = sdir / f"rollout-2026-{sid}.jsonl"
-            rollout.write_text(
-                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(tmp)}})
-                + "\n"
-                + json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "先看下旧逻辑" + ("x" * 30000)}]}}})
-                + "\n"
-                + json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "旧逻辑已读完" + ("y" * 30000)}]}}})
-                + "\n",
-                encoding="utf-8",
-            )
-            write_session_registry_entry(tmp, cli="codex", session_id=sid, jsonl_path=str(rollout), cwd=str(tmp))
-            tracker = SessionTracker(home_dir=tmp, env={}, runtime_dir=tmp, proc_root=tmp / "empty_proc")
-            snap = tracker.sync_session(window_title="codex [#ef012345]")
-            assert snap is not None
+            if shutil.which("git"):
+                subprocess.run(["git", "init", "-q"], cwd=str(tmp), env=_isolated_git_env(tmp), check=True)
+                git_status_ctx: contextlib.AbstractContextManager[object] = contextlib.nullcontext()
+            else:
+                def _fake_git_status(cwd: str, **_kw: object) -> tuple[str, list[str]]:
+                    if Path(cwd).resolve() == tmp.resolve() and (tmp / "feature_alpha.py").is_file():
+                        return "?? feature_alpha.py", ["feature_alpha.py"]
+                    return "", []
 
-            # Verify config parsing & validation for include_git_status and context_max_chars
-            cfg_toml = tmp / "ctx.toml"
-            cfg_toml.write_text(
-                "[refiner]\n"
-                'provider = "openai-compatible"\n'
-                'base_url = "http://127.0.0.1:8080/v1"\n'
-                'model = "qwen-local"\n'
-                "include_git_status = true\n"
-                "context_max_chars = 200000\n",
-                encoding="utf-8",
-            )
-            cfg_on, _ = load_config(config_path=cfg_toml, env={"HOME": str(tmp)}, home_dir=tmp)
-            self.assertIs(cfg_on.refiner.include_git_status, True)
-            self.assertEqual(cfg_on.refiner.context_max_chars, 200000)
-
-            bad_ctx = tmp / "bad_ctx.toml"
-            bad_ctx.write_text("[refiner]\ncontext_max_chars = -1\n", encoding="utf-8")
-            with self.assertRaises(ConfigError):
-                load_config(config_path=bad_ctx, env={"HOME": str(tmp)}, home_dir=tmp)
-
-            # OpenAI-compatible wire payload: strictly 1 system + 1 user message (zero consecutive user / assistant msgs)
-            oai_reqs: list[HttpRequest] = []
-            oai_ref = create_refiner(
-                cfg_on,
-                env={},
-                transport=lambda req: (
-                    oai_reqs.append(req)
-                    or HttpResponse(
-                        200,
-                        {"content-type": "application/json"},
-                        json.dumps({"choices": [{"message": {"content": "修好的结果"}}]}).encode("utf-8"),
-                    )
-                ),
-            )
-            oai_ref.refine("feature alpha 点 py 怎么样了？", session_key=snap.session_key, tracker=tracker)
-            body_on = json.loads(oai_reqs[-1].body.decode("utf-8"))
-            msgs_on = body_on["messages"]
-            self.assertEqual([m["role"] for m in msgs_on], ["system", "user"])
-            user_on = msgs_on[1]["content"]
-            self.assertEqual(user_on.count('<session_reference_log read_only="true">'), 2)
-            final_pos_on = user_on.index("<workspace_git_status")
-            prefix_on = user_on[:final_pos_on]
-            # git_status sits inside the final block right before <asr_draft_to_clean>, never in the leading 50K prefix!
-            self.assertNotIn("feature_alpha.py", prefix_on)
-            self.assertIn("<workspace_git_status", user_on[final_pos_on:])
-            self.assertIn("feature_alpha.py", user_on[final_pos_on:])
-            self.assertLess(
-                user_on.index("</workspace_git_status>"),
-                user_on.index("<asr_draft_to_clean>"),
-            )
-            self.assertLess(
-                user_on.index("</asr_draft_to_clean>"),
-                user_on.index("<task_reminder>"),
-            )
-
-            # Flip include_git_status=False -> leading prefix stays 100% byte-identical, git block omitted!
-            cfg_off = Config(
-                refiner=RefinerConfig(
-                    provider="openai-compatible",
-                    base_url="http://127.0.0.1:8080/v1",
-                    model="qwen-local",
-                    include_git_status=False,
-                    context_max_chars=200000,
+                git_status_ctx = unittest.mock.patch.object(
+                    session_ctx_mod,
+                    "read_git_status_summary",
+                    side_effect=_fake_git_status,
                 )
-            )
-            oai_ref_off = create_refiner(
-                cfg_off,
-                env={},
-                transport=lambda req: (
-                    oai_reqs.append(req)
-                    or HttpResponse(
-                        200,
-                        {"content-type": "application/json"},
-                        json.dumps({"choices": [{"message": {"content": "无 git 状态结果"}}]}).encode("utf-8"),
-                    )
-                ),
-            )
-            oai_ref_off.refine("第二句提问？", session_key=snap.session_key, tracker=tracker)
-            msgs_off = json.loads(oai_reqs[-1].body.decode("utf-8"))["messages"]
-            self.assertEqual([m["role"] for m in msgs_off], ["system", "user"])
-            user_off = msgs_off[1]["content"]
-            self.assertEqual(prefix_on, user_off[: user_off.index("<asr_draft_to_clean>")])
-            self.assertNotIn('<workspace_git_status read_only="true">', user_off)
-            self.assertNotIn("</workspace_git_status>", user_off)
-            self.assertNotIn("feature_alpha.py", user_off)
 
-            # Gemini native wire payload uses 3-turn stateless implicit-cache layout when stable prefix blocks exist
-            gem_reqs: list[HttpRequest] = []
-            gem_env = {"GEMINI_API_KEY": "gem_boundary_" + ("z" * 16)}
-            cfg_gem = Config(refiner=RefinerConfig(provider="gemini", include_git_status=True))
-            gem_ref = create_refiner(
-                cfg_gem,
-                resolve_credentials(cfg_gem, gem_env),
-                env=gem_env,
-                transport=lambda req: (
-                    gem_reqs.append(req)
-                    or HttpResponse(
-                        200,
-                        {"content-type": "application/json"},
-                        json.dumps({"candidates": [{"content": {"parts": [{"text": "gem boundary ok"}]}}]}).encode("utf-8"),
-                    )
-                ),
-            )
-            gem_ref.refine("检查一下 feature alpha", session_key=snap.session_key, tracker=tracker)
-            gem_body = json.loads(gem_reqs[-1].body.decode("utf-8"))
-            self.assertEqual([c["role"] for c in gem_body["contents"]], ["user"])
-            self.assertEqual(len(gem_body["contents"][0]["parts"]), 3)
-            self.assertIn('<session_reference_log read_only="true">', gem_body["contents"][0]["parts"][0]["text"])
-            self.assertIn('<session_reference_log read_only="true">', gem_body["contents"][0]["parts"][1]["text"])
-            self.assertIn("<workspace_git_status", gem_body["contents"][0]["parts"][2]["text"])
+            with git_status_ctx:
+                sid = "ef012345-0000-0000-0000-000000000099"
+                sdir = tmp / ".codex" / "sessions" / "2026" / "11" / "16"
+                sdir.mkdir(parents=True)
+                rollout = sdir / f"rollout-2026-{sid}.jsonl"
+                rollout.write_text(
+                    json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(tmp)}})
+                    + "\n"
+                    + json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "先看下旧逻辑" + ("x" * 30000)}]}}})
+                    + "\n"
+                    + json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "旧逻辑已读完" + ("y" * 30000)}]}}})
+                    + "\n",
+                    encoding="utf-8",
+                )
+                _write_test_registry_entry(tmp, cli="codex", session_id=sid, jsonl_path=str(rollout), cwd=str(tmp))
+                tracker = SessionTracker(home_dir=tmp, env=_win_base_subproc_env(), runtime_dir=tmp, proc_root=tmp / "empty_proc")
+                snap = tracker.sync_session(window_title="codex [#ef012345]")
+                assert snap is not None
 
-            # 3. Stateless Responses wire layout: N developer <session_reference_log> items + 1 trailing user draft+git item,
-            #    plus safe concurrent same-session execution!
-            srv_ov = _LocalResponsesServer()
-            ref_ov = OpenAIResponsesRefiner(
-                Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_ov.base_url, include_git_status=True, timeout_sec=5.0)),
-                env={"HOME": str(tmp), "OPENAI_API_KEY": "sk-unit-dummy-000001"},
-            )
-            try:
-                r_wire = ref_ov.refine("检查多块 developer 布局", session_key=snap.session_key, tracker=tracker)
-                self.assertEqual(r_wire.used_fallback, "")
-                w_body = srv_ov.requests[-1]["body"]
-                assert isinstance(w_body, dict)
-                w_in = w_body["input"]
-                self.assertEqual([it["role"] for it in w_in], ["developer", "developer", "user"])
-                self.assertNotIn("feature_alpha.py", w_in[0]["content"][0]["text"])
-                self.assertNotIn("feature_alpha.py", w_in[1]["content"][0]["text"])
-                self.assertIn("<workspace_git_status", w_in[2]["content"][0]["text"])
-                self.assertIn("feature_alpha.py", w_in[2]["content"][0]["text"])
+                # Verify config parsing & validation for include_git_status and context_max_chars
+                cfg_toml = tmp / "ctx.toml"
+                cfg_toml.write_text(
+                    "[refiner]\n"
+                    'provider = "openai-compatible"\n'
+                    'base_url = "http://127.0.0.1:8080/v1"\n'
+                    'model = "qwen-local"\n'
+                    "include_git_status = true\n"
+                    "context_max_chars = 200000\n",
+                    encoding="utf-8",
+                )
+                cfg_on, _ = load_config(config_path=cfg_toml, env={"HOME": str(tmp)}, home_dir=tmp)
+                self.assertIs(cfg_on.refiner.include_git_status, True)
+                self.assertEqual(cfg_on.refiner.context_max_chars, 200000)
+
+                bad_ctx = tmp / "bad_ctx.toml"
+                bad_ctx.write_text("[refiner]\ncontext_max_chars = -1\n", encoding="utf-8")
+                with self.assertRaises(ConfigError):
+                    load_config(config_path=bad_ctx, env={"HOME": str(tmp)}, home_dir=tmp)
+
+                # OpenAI-compatible wire payload: strictly 1 system + 1 user message (zero consecutive user / assistant msgs)
+                oai_reqs: list[HttpRequest] = []
+                oai_ref = create_refiner(
+                    cfg_on,
+                    env={},
+                    transport=lambda req: (
+                        oai_reqs.append(req)
+                        or HttpResponse(
+                            200,
+                            {"content-type": "application/json"},
+                            json.dumps({"choices": [{"message": {"content": "修好的结果"}}]}).encode("utf-8"),
+                        )
+                    ),
+                )
+                oai_ref.refine("feature alpha 点 py 怎么样了？", session_key=snap.session_key, tracker=tracker)
+                body_on = json.loads(oai_reqs[-1].body.decode("utf-8"))
+                msgs_on = body_on["messages"]
+                self.assertEqual([m["role"] for m in msgs_on], ["system", "user"])
+                user_on = msgs_on[1]["content"]
+                self.assertEqual(user_on.count('<session_reference_log read_only="true">'), 2)
+                final_pos_on = user_on.index("<workspace_git_status")
+                prefix_on = user_on[:final_pos_on]
+                # git_status sits inside the final block right before <asr_draft_to_clean>, never in the leading 50K prefix!
+                self.assertNotIn("feature_alpha.py", prefix_on)
+                self.assertIn("<workspace_git_status", user_on[final_pos_on:])
+                self.assertIn("feature_alpha.py", user_on[final_pos_on:])
                 self.assertLess(
-                    w_in[2]["content"][0]["text"].index("</workspace_git_status>"),
-                    w_in[2]["content"][0]["text"].index("<asr_draft_to_clean>"),
+                    user_on.index("</workspace_git_status>"),
+                    user_on.index("<asr_draft_to_clean>"),
+                )
+                self.assertLess(
+                    user_on.index("</asr_draft_to_clean>"),
+                    user_on.index("<task_reminder>"),
                 )
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                    fa = pool.submit(ref_ov.refine, "同会话并发A", session_key="sess-same")
-                    fb = pool.submit(ref_ov.refine, "同会话并发B", session_key="sess-same")
-                    ra, rb = fa.result(timeout=5.0), fb.result(timeout=5.0)
-                self.assertTrue(ra.text.endswith(":同会话并发A"))
-                self.assertTrue(rb.text.endswith(":同会话并发B"))
-            finally:
-                ref_ov.close()
-                srv_ov.close()
+                # Flip include_git_status=False -> leading prefix stays 100% byte-identical, git block omitted!
+                cfg_off = Config(
+                    refiner=RefinerConfig(
+                        provider="openai-compatible",
+                        base_url="http://127.0.0.1:8080/v1",
+                        model="qwen-local",
+                        include_git_status=False,
+                        context_max_chars=200000,
+                    )
+                )
+                oai_ref_off = create_refiner(
+                    cfg_off,
+                    env={},
+                    transport=lambda req: (
+                        oai_reqs.append(req)
+                        or HttpResponse(
+                            200,
+                            {"content-type": "application/json"},
+                            json.dumps({"choices": [{"message": {"content": "无 git 状态结果"}}]}).encode("utf-8"),
+                        )
+                    ),
+                )
+                oai_ref_off.refine("第二句提问？", session_key=snap.session_key, tracker=tracker)
+                msgs_off = json.loads(oai_reqs[-1].body.decode("utf-8"))["messages"]
+                self.assertEqual([m["role"] for m in msgs_off], ["system", "user"])
+                user_off = msgs_off[1]["content"]
+                self.assertEqual(prefix_on, user_off[: user_off.index("<asr_draft_to_clean>")])
+                self.assertNotIn('<workspace_git_status read_only="true">', user_off)
+                self.assertNotIn("</workspace_git_status>", user_off)
+                self.assertNotIn("feature_alpha.py", user_off)
+
+                # Gemini native wire payload uses 3-turn stateless implicit-cache layout when stable prefix blocks exist
+                gem_reqs: list[HttpRequest] = []
+                gem_env = {"GEMINI_API_KEY": "gem_boundary_" + ("z" * 16)}
+                cfg_gem = Config(refiner=RefinerConfig(provider="gemini", include_git_status=True))
+                gem_ref = create_refiner(
+                    cfg_gem,
+                    resolve_credentials(cfg_gem, gem_env),
+                    env=gem_env,
+                    transport=lambda req: (
+                        gem_reqs.append(req)
+                        or HttpResponse(
+                            200,
+                            {"content-type": "application/json"},
+                            json.dumps({"candidates": [{"content": {"parts": [{"text": "gem boundary ok"}]}}]}).encode("utf-8"),
+                        )
+                    ),
+                )
+                gem_ref.refine("检查一下 feature alpha", session_key=snap.session_key, tracker=tracker)
+                gem_body = json.loads(gem_reqs[-1].body.decode("utf-8"))
+                self.assertEqual([c["role"] for c in gem_body["contents"]], ["user"])
+                self.assertEqual(len(gem_body["contents"][0]["parts"]), 3)
+                self.assertIn('<session_reference_log read_only="true">', gem_body["contents"][0]["parts"][0]["text"])
+                self.assertIn('<session_reference_log read_only="true">', gem_body["contents"][0]["parts"][1]["text"])
+                self.assertIn("<workspace_git_status", gem_body["contents"][0]["parts"][2]["text"])
+
+                # 3. Stateless Responses wire layout: N developer <session_reference_log> items + 1 trailing user draft+git item,
+                #    plus safe concurrent same-session execution!
+                srv_ov = _LocalResponsesServer()
+                ref_ov = OpenAIResponsesRefiner(
+                    Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_ov.base_url, include_git_status=True, timeout_sec=5.0)),
+                    env={"HOME": str(tmp), "OPENAI_API_KEY": "sk-unit-dummy-000001"},
+                )
+                try:
+                    r_wire = ref_ov.refine("检查多块 developer 布局", session_key=snap.session_key, tracker=tracker)
+                    self.assertEqual(r_wire.used_fallback, "")
+                    w_body = srv_ov.requests[-1]["body"]
+                    assert isinstance(w_body, dict)
+                    w_in = w_body["input"]
+                    self.assertEqual([it["role"] for it in w_in], ["developer", "developer", "user"])
+                    self.assertNotIn("feature_alpha.py", w_in[0]["content"][0]["text"])
+                    self.assertNotIn("feature_alpha.py", w_in[1]["content"][0]["text"])
+                    self.assertIn("<workspace_git_status", w_in[2]["content"][0]["text"])
+                    self.assertIn("feature_alpha.py", w_in[2]["content"][0]["text"])
+                    self.assertLess(
+                        w_in[2]["content"][0]["text"].index("</workspace_git_status>"),
+                        w_in[2]["content"][0]["text"].index("<asr_draft_to_clean>"),
+                    )
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                        fa = pool.submit(ref_ov.refine, "同会话并发A", session_key="sess-same")
+                        fb = pool.submit(ref_ov.refine, "同会话并发B", session_key="sess-same")
+                        ra, rb = fa.result(timeout=5.0), fb.result(timeout=5.0)
+                    self.assertTrue(ra.text.endswith(":同会话并发A"))
+                    self.assertTrue(rb.text.endswith(":同会话并发B"))
+                finally:
+                    ref_ov.close()
+                    srv_ov.close()
 
     def test_refiner_general_mode_strips_code_context_and_switches_prompt(self) -> None:
         import subprocess
@@ -6244,9 +6441,10 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         self.assertTrue(gen_with_extra.startswith(REFINER_GENERAL_SYSTEM_PROMPT))
         self.assertIn("- Keep replies concise", gen_with_extra)
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _isolated_git_os_environ():
             tmp = Path(td)
-            subprocess.run(["git", "init", "-q"], cwd=str(tmp), check=True)
+            if shutil.which("git"):
+                subprocess.run(["git", "init", "-q"], cwd=str(tmp), env=_isolated_git_env(tmp), check=True)
             (tmp / "secret_repo_module.py").write_text("x = 1\n", encoding="utf-8")
             jpath = tmp / "rollout-gen.jsonl"
             jpath.write_text(
@@ -6408,7 +6606,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             # 1. OpenAIResponsesRefiner (both API-key openai and official ChatGPT OAuth)
             auth_dir = tmp / ".agent-voice-input" / "auth"
             auth_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, mode=0o700, is_dir=True)
             now = int(time.time())
             store_file = auth_dir / STORE_FILENAME
             store_file.write_text(
@@ -6437,7 +6635,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            os.chmod(store_file, 0o600)
+            harden_private_path(store_file, mode=0o600, is_dir=False)
 
             for prov, extra_env, extra_kwargs in (
                 ("openai", {"HOME": str(tmp), "OPENAI_API_KEY": "sk-resp-scope-0001"}, {}),
@@ -6547,20 +6745,27 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
 
     def test_responses_parallel_asr_socket_prewarm_and_hermetic_oauth_dir(self) -> None:
         from agent_voice_input.config import resolve_oauth_auth_dir
-        import fcntl
 
         # Hermetic empty env={} MUST NEVER leak into host HOME!
         self.assertIsNone(resolve_oauth_auth_dir({}))
 
-        with tempfile.TemporaryDirectory() as td:
+        with contextlib.ExitStack() as stack:
+            td = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(win_live_registry_pid_context())
             tmp = Path(td)
             home_p = tmp / "home"
             env_p = {"HOME": str(home_p), "OPENAI_API_KEY": "sk-unit-dummy-000001"}
             agy_cid = "fedcba98-0000-4000-8000-000000000001"
             agy_pres = home_p / ".gemini" / "antigravity-cli" / "presence"
             agy_pres.mkdir(parents=True)
-            agy_lock_fd = os.open(str(agy_pres / f"{agy_cid}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(agy_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.name != "nt":
+                import fcntl
+
+                agy_lock_fd = os.open(str(agy_pres / f"{agy_cid}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+                stack.callback(os.close, agy_lock_fd)
+                fcntl.flock(agy_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                (agy_pres / f"{agy_cid}.lock").write_bytes(b"")
             agy_logs = home_p / ".gemini" / "antigravity-cli" / "brain" / agy_cid / ".system_generated" / "logs"
             agy_logs.mkdir(parents=True)
             agy_file = agy_logs / "transcript_full.jsonl"
@@ -6570,12 +6775,14 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             )
             rt_pre = tmp / "rt_pre"
             rt_pre.mkdir(mode=0o700)
-            write_session_registry_entry(rt_pre, cli="agy", session_id=agy_cid, jsonl_path=str(agy_file), cwd=str(tmp))
+            _write_test_registry_entry(rt_pre, cli="agy", session_id=agy_cid, jsonl_path=str(agy_file), cwd=str(tmp))
             tracker = SessionTracker(home_dir=home_p, runtime_dir=rt_pre, proc_root=None)
 
             srv_pre = _LocalResponsesServer()
+            stack.callback(srv_pre.close)
             cfg_pre = Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_pre.base_url, timeout_sec=5.0))
             ref_pre = OpenAIResponsesRefiner(cfg_pre, env=env_p)
+            stack.callback(ref_pre.close)
             saw_tcp_prewarm_during_asr = [False]
 
             class _SlowInspectAsr(BaseAsrProvider):
@@ -6594,27 +6801,22 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                         time.sleep(0.01)
                     return AsrResult(text="并行预热语音草稿", provider="dashscope", model="qwen3-asr-flash", latency_ms=80)
 
-            try:
-                pipe_res = run_pipeline_once(
-                    _voiced_wav(),
-                    cfg=cfg_pre,
-                    tracker=tracker,
-                    asr_provider=_SlowInspectAsr(),
-                    refiner=ref_pre,
-                    window_title_override="[agy:#fedcba98]",
-                    dry_run=True,
-                    env={"HOME": str(home_p)},
-                )
-                self.assertTrue(pipe_res.ok)
-                self.assertTrue(saw_tcp_prewarm_during_asr[0])
-                self.assertEqual(pipe_res.final_text, "CLEAN#1:并行预热语音草稿")
-                # Only 1 TCP connection total (reused from prepare_session prewarm)!
-                self.assertEqual(srv_pre.accepted_conns, 1)
-                self.assertLessEqual(pipe_res.refined.init_ms if pipe_res.refined else 999, 15)
-            finally:
-                ref_pre.close()
-                srv_pre.close()
-                os.close(agy_lock_fd)
+            pipe_res = run_pipeline_once(
+                _voiced_wav(),
+                cfg=cfg_pre,
+                tracker=tracker,
+                asr_provider=_SlowInspectAsr(),
+                refiner=ref_pre,
+                window_title_override="[agy:#fedcba98]",
+                dry_run=True,
+                env={"HOME": str(home_p)},
+            )
+            self.assertTrue(pipe_res.ok)
+            self.assertTrue(saw_tcp_prewarm_during_asr[0])
+            self.assertEqual(pipe_res.final_text, "CLEAN#1:并行预热语音草稿")
+            # Only 1 TCP connection total (reused from prepare_session prewarm)!
+            self.assertEqual(srv_pre.accepted_conns, 1)
+            self.assertLessEqual(pipe_res.refined.init_ms if pipe_res.refined else 999, 15)
 
     def test_pipeline_forwards_ui_language_to_builtin_hotword_filter(self) -> None:
         from agent_voice_input.config import AsrConfig, UiConfig
@@ -6841,7 +7043,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                     context_chunks=2,
                 )
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, win_live_registry_pid_context():
             tmp = Path(td)
             rt = tmp / "rt"
             sid = "99887766-0000-4000-8000-000000000099"
@@ -6856,7 +7058,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                 encoding="utf-8",
             )
             rt.mkdir(parents=True, mode=0o700)
-            write_session_registry_entry(rt, cli="codex", session_id=sid, jsonl_path=str(rollout), cwd="")
+            _write_test_registry_entry(rt, cli="codex", session_id=sid, jsonl_path=str(rollout), cwd="")
             env = {"OPENAI_API_KEY": secret_api_key, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
             cfg = Config(refiner=RefinerConfig(provider="codex"))
             plat = _FakePlatform()
@@ -6908,7 +7110,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
 
                 tpath = rt / "diag.jsonl"
                 self.assertTrue(tpath.is_file())
-                self.assertEqual(stat.S_IMODE(tpath.stat().st_mode), 0o600)
+                assert_private_file_mode(self, tpath, 0o600, allow_inherited_from_private_parent=True)
                 raw_diag = tpath.read_text(encoding="utf-8")
                 combined_dump = json.dumps(
                     {"last": lr, "recent": list(daemon.recent_results)},
@@ -6954,7 +7156,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
             self.assertLessEqual(st_trim.st_size, trim_cap)
             # 80% tail retention (~204 KB) minus at most one split line, plus subsequent appends up to trim_cap
             self.assertGreater(st_trim.st_size, int(trim_cap * 0.75))
-            self.assertEqual(stat.S_IMODE(st_trim.st_mode), 0o600)
+            assert_private_file_mode(self, trim_file, 0o600)
             self.assertEqual([p.name for p in rt_trim.iterdir() if ".tmp" in p.name], [])
 
             raw_lines = trim_file.read_bytes().splitlines()
@@ -6999,7 +7201,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                 )
             small_diag = rt_small / "diag.jsonl"
             sz = small_diag.stat().st_size
-            self.assertEqual(stat.S_IMODE(small_diag.stat().st_mode), 0o600)
+            assert_private_file_mode(self, small_diag, 0o600)
             self.assertLessEqual(sz, (small_cap * 4) // 5)
             self.assertGreater(sz, (small_cap * 4) // 5 - line_len * 2)
             rows_small = read_diag_history(rt_small, limit=500)
@@ -7230,7 +7432,8 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                     while time.monotonic() < w_dl and daemon.last_result.get("seq_id") != rs["seq_id"]:
                         time.sleep(0.01)
 
-                with unittest.mock.patch.dict(os.environ, env_patch, clear=True):
+                iso_env_patch = _win_isolated_os_env(env_patch)
+                with unittest.mock.patch.dict(os.environ, iso_env_patch, clear=True):
                     # 1. Default `status --json` without --history omits recent_results
                     buf_plain = io.StringIO()
                     with unittest.mock.patch("sys.stdout", buf_plain):
@@ -7271,7 +7474,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                 srv_thread.join(timeout=2.0)
 
             # 4. Offline daemon fallback: plain `status --json` stays compact; `status --history 2 --json` reads diag.jsonl
-            with unittest.mock.patch.dict(os.environ, env_patch, clear=True):
+            with unittest.mock.patch.dict(os.environ, _win_isolated_os_env(env_patch), clear=True):
                 buf_off_plain = io.StringIO()
                 with unittest.mock.patch("sys.stdout", buf_off_plain):
                     rc_off_plain = cli_mod.main(["--config", str(cfg_file), "status", "--json"])
@@ -7352,7 +7555,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
             self.assertFalse((rt / "codex-home" / "logs_2.sqlite").exists())
             buf = io.StringIO()
             with (
-                unittest.mock.patch.dict(os.environ, {"HOME": str(tmp), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, clear=True),
+                unittest.mock.patch.dict(os.environ, _win_isolated_os_env({"HOME": str(tmp), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}), clear=True),
                 unittest.mock.patch("sys.stdout", buf),
             ):
                 rc = mod.main(["--config", str(cfg_file), "--runtime-dir", str(rt), "--last", "5", "--json"])
@@ -7656,15 +7859,18 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
             fake_home = tmp / "fake_home"
             local_bin = fake_home / ".local" / "bin"
             local_bin.mkdir(parents=True)
-            fake_agy = local_bin / "agy"
-            fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_agy.chmod(0o755)
-            with unittest.mock.patch.dict(os.environ, {"HOME": str(fake_home), "PATH": "/nonexistent-dir"}, clear=True):
+            fake_agy = write_fake_exe_stub(local_bin, "agy")
+            nonexistent_dir = str(tmp / "nonexistent-dir") if os.name == "nt" else "/nonexistent-dir"
+            fake_os_env = _win_isolated_os_env({"HOME": str(fake_home), "PATH": nonexistent_dir})
+            with unittest.mock.patch.dict(os.environ, fake_os_env, clear=True):
                 copied_prod_env = dict(os.environ)
                 self.assertEqual(find_agy_bin(copied_prod_env), str(fake_agy))
                 other_home = tmp / "other_isolated_home"
                 other_home.mkdir()
-                self.assertIsNone(find_agy_bin({"HOME": str(other_home), "PATH": "/nonexistent-dir"}))
+                other_env = {"HOME": str(other_home), "PATH": nonexistent_dir}
+                if os.name == "nt":
+                    other_env["USERPROFILE"] = str(other_home)
+                self.assertIsNone(find_agy_bin(other_env))
 
     def test_save_recordings_mp3_archive_permissions_ring_prune_and_ffmpeg_restore(self) -> None:
         import inspect
@@ -7691,7 +7897,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
         except AudioError:
             ffmpeg_exe = None
         has_ffmpeg = ffmpeg_exe is not None
-        if not has_ffmpeg and _is_ci():
+        if not has_ffmpeg and _is_ci() and os.name != "nt":
             self.fail("ffmpeg must be installed in CI for recording archive test (silent downgrade forbidden)")
         has_mp3_encoder = False
         if has_ffmpeg:
@@ -7763,11 +7969,11 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                     self.assertEqual(out_p.suffix, ".wav")
                 created_names.append(out_p.name)
 
-            self.assertEqual(stat.S_IMODE(rec_dir.stat().st_mode), 0o700)
+            assert_private_dir_mode(self, rec_dir, 0o700)
             kept = list_saved_recordings(rec_dir)
             self.assertEqual([p.name for p in kept], list(reversed(created_names[-3:])))
             for p in kept:
-                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+                assert_private_file_mode(self, p, 0o600, allow_inherited_from_private_parent=True)
                 if has_ffmpeg:
                     if has_mp3_encoder:
                         # 0.6s @ 64 kbps CBR MP3 (~8 KB/s) yields ~4.8 KB (> 4000 B vs ~2.4 KB at 32 kbps)
@@ -7800,7 +8006,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                     )
                 assert fb_out is not None
                 self.assertEqual(fb_out.suffix, ".wav")
-                self.assertEqual(stat.S_IMODE(fb_out.stat().st_mode), 0o600)
+                assert_private_file_mode(self, fb_out, 0o600, allow_inherited_from_private_parent=True)
                 self.assertEqual(fb_out.read_bytes(), speech_band_wav)
             else:
                 gate_restored = process_wav(kept[0].read_bytes(), cfg_rec.audio)
@@ -7866,11 +8072,13 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
             self.assertEqual(len(d_saved), 2)
             if has_ffmpeg:
                 expected_exts = (".mp3",) if has_mp3_encoder else (".mp3", ".m4a")
-                self.assertTrue(
-                    all(p.suffix in expected_exts and stat.S_IMODE(p.stat().st_mode) == 0o600 for p in d_saved)
-                )
+                for p in d_saved:
+                    self.assertIn(p.suffix, expected_exts)
+                    assert_private_file_mode(self, p, 0o600, allow_inherited_from_private_parent=True)
             else:
-                self.assertTrue(all(p.suffix == ".wav" and stat.S_IMODE(p.stat().st_mode) == 0o600 for p in d_saved))
+                for p in d_saved:
+                    self.assertEqual(p.suffix, ".wav")
+                    assert_private_file_mode(self, p, 0o600, allow_inherited_from_private_parent=True)
 
     def test_wsl_wasapi_startup_no_frames_and_reopen_contracts(self) -> None:
         from agent_voice_input.config import AudioConfig, HotkeyConfig, UiConfig
@@ -7916,6 +8124,9 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
         #    (c) Direct concurrent cancel_recording() both AFTER and BEFORE rec_start stdin write preserves order & stops device.
         mock_shim_code = (
             "import json, sys, threading\n"
+            "for _s in (sys.stdin, sys.stdout):\n"
+            "    if hasattr(_s, 'reconfigure'):\n"
+            "        _s.reconfigure(encoding='utf-8')\n"
             "lock = threading.Lock()\n"
             "def emit(obj):\n"
             "    with lock:\n"
@@ -7993,8 +8204,8 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
             )
             wplat = WslPlatform(
                 cfg,
-                env={"HOME": td},
-                shim_cmd_factory=lambda: [sys.executable, "-u", "-c", mock_shim_code],
+                env=_win_isolated_os_env({"HOME": td}),
+                shim_cmd_factory=lambda: [sys.executable, "-X", "utf8", "-u", "-c", mock_shim_code],
             )
             wplat._primary_winmm = True
             wplat._use_winmm = True
@@ -8382,6 +8593,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
             no_codex_env = {"HOME": str(root / "empty_home"), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(root / "rt_doc"), "DASHSCOPE_API_KEY": env["DASHSCOPE_API_KEY"], "PATH": ""}
             with (
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_doc_sh),
@@ -8471,7 +8683,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
                     failed_wavs = list_failed_audios(rt)
                     self.assertEqual(len(failed_wavs), 1)
-                    self.assertEqual(failed_wavs[0].stat().st_mode & 0o777, 0o600)
+                    assert_private_file_mode(self, failed_wavs[0], 0o600, allow_inherited_from_private_parent=True)
 
                     # Immediately run utterance #2 on the SAME OpenAIResponsesRefiner pool -> MUST open a fresh socket
                     daemon.asr_provider = _FakeAsr("第二句语音")
@@ -10154,9 +10366,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             with conc_lock:
                 conc_spawns[0] += 1
             all_waiting.wait(timeout=3.0)
-            return [sys.executable, "-u", "-c", slow_ready_shim]
+            return [sys.executable, "-X", "utf8", "-u", "-c", slow_ready_shim]
 
-        plat_conc = WslPlatform(Config(), env={}, shim_cmd_factory=conc_factory)
+        plat_conc = WslPlatform(Config(), env=_win_base_subproc_env(), shim_cmd_factory=conc_factory)
         orig_cond_wait = plat_conc._shim_cond.wait
 
         def _track_cond_wait(timeout: float | None = None) -> bool:
@@ -10228,8 +10440,8 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             rt = Path(td)
             plat_hang = WslPlatform(
                 Config(audio=AudioConfig(wsl_source="auto")),
-                env={},
-                shim_cmd_factory=lambda: [sys.executable, "-u", "-c", hung_then_healthy, shim_mode[0]],
+                env=_win_base_subproc_env(),
+                shim_cmd_factory=lambda: [sys.executable, "-X", "utf8", "-u", "-c", hung_then_healthy, shim_mode[0]],
             )
             plat_hang._primary_winmm = True
             plat_hang._use_winmm = True
@@ -10303,7 +10515,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 extra_spawn_evt.set()
             return [sys.executable, "-u", "-c", "import sys; sys.exit(1)"]
 
-        plat_bound = WslPlatform(Config(), env={}, shim_cmd_factory=always_fail_factory)
+        plat_bound = WslPlatform(Config(), env=_win_base_subproc_env(), shim_cmd_factory=always_fail_factory)
         plat_bound._shim_ready_timeout = 0.5
         plat_bound._shim_respawn_delays = (0.02, 0.02, 0.02, 0.02, 0.02)
         try:
@@ -10364,9 +10576,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 return None
             if graceful_mode[0] == "oserror":
                 return ["/nonexistent/avi_missing_shim_binary"]
-            return [sys.executable, "-u", "-c", slow_ready_shim]
+            return [sys.executable, "-X", "utf8", "-u", "-c", slow_ready_shim]
 
-        plat_grace = MacOSPlatform(Config(), env={}, shim_cmd_factory=graceful_factory)
+        plat_grace = MacOSPlatform(Config(), env=_win_base_subproc_env(), shim_cmd_factory=graceful_factory)
         try:
             plat_grace.start_event_listener(lambda _e: None)
             self.assertFalse(plat_grace._spawning_shim)
@@ -10387,60 +10599,62 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             plat_grace.close()
 
         # 6. Ready shim freezing with full stdin pipe never deadlocks close() against concurrent _shim_rpc
-        frozen_stdin_shim = (
-            "import json, sys, time\n"
-            "sys.stdout.write(json.dumps({'event': 'ready'}) + '\\n'); sys.stdout.flush()\n"
-            "time.sleep(30.0)\n"
-        )
-        plat_frozen = WslPlatform(
-            Config(),
-            env={},
-            shim_cmd_factory=lambda: [sys.executable, "-u", "-c", frozen_stdin_shim],
-        )
-        try:
-            self.assertTrue(plat_frozen._ensure_shim())
-            assert plat_frozen._shim is not None and plat_frozen._shim.stdin is not None
-            shim_fd = int(plat_frozen._shim.stdin.fileno())
-            big_blob = "X" * (512 * 1024)
-            rpc_finished = threading.Event()
-            flood_backpressured = threading.Event()
-            orig_write_pipe = plat_frozen._shim_rpc
+        #    (POSIX non-blocking pipe fd + select() backpressure; native Windows uses ReverseTcpShimTransport)
+        if os.name != "nt":
+            frozen_stdin_shim = (
+                "import json, sys, time\n"
+                "sys.stdout.write(json.dumps({'event': 'ready'}) + '\\n'); sys.stdout.flush()\n"
+                "time.sleep(30.0)\n"
+            )
+            plat_frozen = WslPlatform(
+                Config(),
+                env={},
+                shim_cmd_factory=lambda: [sys.executable, "-u", "-c", frozen_stdin_shim],
+            )
+            try:
+                self.assertTrue(plat_frozen._ensure_shim())
+                assert plat_frozen._shim is not None and plat_frozen._shim.stdin is not None
+                shim_fd = int(plat_frozen._shim.stdin.fileno())
+                big_blob = "X" * (512 * 1024)
+                rpc_finished = threading.Event()
+                flood_backpressured = threading.Event()
+                orig_write_pipe = plat_frozen._shim_rpc
 
-            def _flood_rpc() -> None:
-                try:
-                    orig_write_pipe({"cmd": "hud", "text": big_blob}, timeout_sec=10.0, allow_retry=False)
-                except Exception:
-                    pass
-                finally:
-                    rpc_finished.set()
+                def _flood_rpc() -> None:
+                    try:
+                        orig_write_pipe({"cmd": "hud", "text": big_blob}, timeout_sec=10.0, allow_retry=False)
+                    except Exception:
+                        pass
+                    finally:
+                        rpc_finished.set()
 
-            from agent_voice_input import _shim_transport as st_mod
+                from agent_voice_input import _shim_transport as st_mod
 
-            real_select = st_mod.select.select
+                real_select = st_mod.select.select
 
-            def _spy_select(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
-                res = real_select(rlist, wlist, xlist, timeout)
-                if shim_fd in wlist and not res[1]:
-                    flood_backpressured.set()
-                return res
+                def _spy_select(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
+                    res = real_select(rlist, wlist, xlist, timeout)
+                    if shim_fd in wlist and not res[1]:
+                        flood_backpressured.set()
+                    return res
 
-            with mock.patch.object(st_mod.select, "select", side_effect=_spy_select):
-                flood_t = threading.Thread(target=_flood_rpc, daemon=True)
-                flood_t.start()
-                self.assertTrue(
-                    flood_backpressured.wait(timeout=3.0),
-                    "flood RPC did not observe full-pipe select backpressure",
-                )
-                t_close0 = time.monotonic()
+                with mock.patch.object(st_mod.select, "select", side_effect=_spy_select):
+                    flood_t = threading.Thread(target=_flood_rpc, daemon=True)
+                    flood_t.start()
+                    self.assertTrue(
+                        flood_backpressured.wait(timeout=3.0),
+                        "flood RPC did not observe full-pipe select backpressure",
+                    )
+                    t_close0 = time.monotonic()
+                    plat_frozen.close()
+                    self.assertLess(time.monotonic() - t_close0, 3.0)
+                    rem_budget = max(0.0, 3.0 - (time.monotonic() - t_close0))
+                    self.assertTrue(rpc_finished.wait(timeout=rem_budget))
+                    flood_t.join(timeout=max(0.0, 3.0 - (time.monotonic() - t_close0)))
+                    self.assertFalse(flood_t.is_alive())
+                    self.assertLess(time.monotonic() - t_close0, 3.0)
+            finally:
                 plat_frozen.close()
-                self.assertLess(time.monotonic() - t_close0, 3.0)
-                rem_budget = max(0.0, 3.0 - (time.monotonic() - t_close0))
-                self.assertTrue(rpc_finished.wait(timeout=rem_budget))
-                flood_t.join(timeout=max(0.0, 3.0 - (time.monotonic() - t_close0)))
-                self.assertFalse(flood_t.is_alive())
-                self.assertLess(time.monotonic() - t_close0, 3.0)
-        finally:
-            plat_frozen.close()
 
 
 class ControlProbeAndSelftestWavTests(unittest.TestCase):
@@ -10530,6 +10744,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as td,
+            win_live_registry_pid_context(),
             unittest.mock.patch(
                 "agent_voice_input.session_registry.ps_proc_info",
                 side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
@@ -10770,7 +10985,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     if cancel_token is not None:
                         cancel_token.unbind_event(ev)
 
-        with tempfile.TemporaryDirectory(prefix="avi-st-", dir="/tmp") as td:
+        with _short_tempdir("avi-st-") as td:
             rt = Path(td)
             os.chmod(rt, 0o700)
             wav_file = rt / "sample.wav"
@@ -10931,7 +11146,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 return self.fg
 
         with (
-            tempfile.TemporaryDirectory(prefix="avi-pr-", dir="/tmp") as td,
+            _short_tempdir("avi-pr-") as td,
+            win_live_registry_pid_context(),
             unittest.mock.patch(
                 "agent_voice_input.session_registry.ps_proc_info",
                 side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
@@ -11741,6 +11957,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as td,
+            win_live_registry_pid_context(),
             unittest.mock.patch(
                 "agent_voice_input.session_registry.ps_proc_info",
                 side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
@@ -11866,7 +12083,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             def close(self) -> None:
                 order.append("refiner_close")
 
-        with tempfile.TemporaryDirectory(prefix="avi-cl-", dir="/tmp") as td:
+        with _short_tempdir("avi-cl-") as td:
             rt = Path(td)
             os.chmod(rt, 0o700)
             wav_file = rt / "sample.wav"
@@ -12037,6 +12254,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
     def test_probe_route_uses_readonly_active_cwds_snapshot_without_mutating_tracker(self) -> None:
         with (
             tempfile.TemporaryDirectory() as td,
+            win_live_registry_pid_context(),
             unittest.mock.patch(
                 "agent_voice_input.session_registry.ps_proc_info",
                 side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
@@ -12169,7 +12387,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             def close(self) -> None:
                 closed_components.append("refiner")
 
-        with tempfile.TemporaryDirectory(prefix="avi-stuck-", dir="/tmp") as td:
+        with _short_tempdir("avi-stuck-") as td:
             rt = Path(td)
             os.chmod(rt, 0o700)
             wav_file = rt / "sample.wav"
@@ -12461,6 +12679,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
     def test_selftest_wav_no_telemetry_isolates_tracker_and_preserves_live_ssh_prefetch(self) -> None:
         with (
             tempfile.TemporaryDirectory() as td,
+            win_live_registry_pid_context(),
             unittest.mock.patch(
                 "agent_voice_input.session_registry.ps_proc_info",
                 side_effect=lambda p: ("codex", 1, "/dev/ttys001", ["codex"], True)
@@ -12606,7 +12825,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 self.deliver_calls.append(text)
                 return PasteOutcome(True, True, "ok", self.fg.process, used_clipboard_paste=True)
 
-        with tempfile.TemporaryDirectory(prefix="avi-disc-", dir="/tmp") as td:
+        with _short_tempdir("avi-disc-") as td:
             rt = Path(td)
             os.chmod(rt, 0o700)
             wav_file = rt / "sample.wav"
@@ -12665,10 +12884,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 daemon._handle_control_client = _spy_handle_client  # type: ignore[method-assign]
                 asr.entered.clear()
                 asr.release.clear()
-                raw_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                raw_sock, auth_c2 = _open_raw_control_socket(rt, timeout_sec=2.0)
                 try:
-                    raw_sock.settimeout(2.0)
-                    raw_sock.connect(str(rt / "control.sock"))
                     req_bytes = (
                         json.dumps(
                             {
@@ -12678,6 +12895,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                                 "deliver": True,
                                 "no_diag": True,
                                 "timeout_sec": 10.0,
+                                **auth_c2,
                             }
                         )
                         + "\n"
@@ -12712,35 +12930,31 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     return orig_deliver_st(*args, **kwargs)  # type: ignore[arg-type]
 
                 daemon._deliver_for_selftest = _spy_deliver_st  # type: ignore[method-assign]
-                daemon._deliver_lock.acquire()
-                raw_sock2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                try:
-                    raw_sock2.settimeout(2.0)
-                    raw_sock2.connect(str(rt / "control.sock"))
-                    raw_sock2.sendall(
-                        (
-                            json.dumps(
-                                {
-                                    "cmd": "selftest_wav",
-                                    "wav_path": str(wav_file),
-                                    "use_live_window": True,
-                                    "deliver": True,
-                                    "no_diag": True,
-                                    "timeout_sec": 10.0,
-                                }
-                            )
-                            + "\n"
-                        ).encode("utf-8")
-                    )
-                    self.assertTrue(selftest_reached_deliver.wait(timeout=3.0))
-                    raw_sock2.close()
-                    dl_eof2 = time.monotonic() + 2.0
-                    while time.monotonic() < dl_eof2 and not _is_control_peer_disconnected(last_srv_conn[-1]):
-                        time.sleep(0.005)
-                    self.assertTrue(_is_control_peer_disconnected(last_srv_conn[-1]))
-                finally:
-                    raw_sock2.close()
-                    daemon._deliver_lock.release()
+                with daemon._deliver_lock:
+                    raw_sock2, auth_c3 = _open_raw_control_socket(rt, timeout_sec=2.0)
+                    with raw_sock2:
+                        raw_sock2.sendall(
+                            (
+                                json.dumps(
+                                    {
+                                        "cmd": "selftest_wav",
+                                        "wav_path": str(wav_file),
+                                        "use_live_window": True,
+                                        "deliver": True,
+                                        "no_diag": True,
+                                        "timeout_sec": 10.0,
+                                        **auth_c3,
+                                    }
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                        self.assertTrue(selftest_reached_deliver.wait(timeout=3.0))
+                        raw_sock2.close()
+                        dl_eof2 = time.monotonic() + 2.0
+                        while time.monotonic() < dl_eof2 and not _is_control_peer_disconnected(last_srv_conn[-1]):
+                            time.sleep(0.005)
+                        self.assertTrue(_is_control_peer_disconnected(last_srv_conn[-1]))
 
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
@@ -12845,7 +13059,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             def close(self) -> None:
                 closed_components.append("refiner")
 
-        with tempfile.TemporaryDirectory(prefix="avi-prcl-", dir="/tmp") as td:
+        with _short_tempdir("avi-prcl-") as td:
             rt = Path(td)
             os.chmod(rt, 0o700)
             tracker = _isolated_tracker(rt)
@@ -12916,23 +13130,34 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 daemon.close()
 
     def test_control_socket_loops_recv_until_newline_handles_chunks_large_and_oversize_frames(self) -> None:
-        import socket
         from agent_voice_input.daemon import CONTROL_REQUEST_MAX_BYTES
 
-        def _raw_exchange(sock_path: Path, chunks: list[bytes], delay_sec: float = 0.0) -> dict[str, object]:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(3.0)
-                s.connect(str(sock_path))
+        def _raw_exchange_bytes(runtime_dir: Path, chunks: list[bytes], delay_sec: float = 0.0) -> bytes:
+            s, _ = _open_raw_control_socket(runtime_dir, timeout_sec=3.0)
+            with s:
                 for idx, ch in enumerate(chunks):
-                    s.sendall(ch)
+                    try:
+                        s.sendall(ch)
+                    except (BrokenPipeError, ConnectionResetError):
+                        break
                     if delay_sec > 0 and idx + 1 < len(chunks):
                         time.sleep(delay_sec)
                 buf = b""
-                while b"\n" not in buf and (piece := s.recv(16384)):
+                while b"\n" not in buf:
+                    try:
+                        piece = s.recv(16384)
+                    except ConnectionResetError:
+                        break
+                    if not piece:
+                        break
                     buf += piece
+            return buf
+
+        def _raw_exchange(runtime_dir: Path, chunks: list[bytes], delay_sec: float = 0.0) -> dict[str, object]:
+            buf = _raw_exchange_bytes(runtime_dir, chunks, delay_sec=delay_sec)
             return json.loads(buf.decode("utf-8").strip())
 
-        with tempfile.TemporaryDirectory(prefix="avi-sock-", dir="/tmp") as td:
+        with _short_tempdir("avi-sock-") as td:
             rt = Path(td)
             os.chmod(rt, 0o700)
             cfg = Config(refiner=RefinerConfig(provider="off"))
@@ -12949,28 +13174,48 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             srv_th.start()
             try:
                 _wait_for_control_socket(rt)
-                sock_path = rt / "control.sock"
+                if os.name == "nt":
+                    ep = json.loads((rt / "control.json").read_text(encoding="utf-8"))
+                    auth_fields: dict[str, str] = {"auth_token": str(ep["token"])}
+                    frag_wire = (json.dumps({"cmd": "status", **auth_fields}) + "\n").encode("utf-8")
+                    frag_chunks = [frag_wire[:6], frag_wire[6:14], frag_wire[14:]]
+                else:
+                    auth_fields = {}
+                    frag_chunks = [b'{"cm', b'd": "sta', b'tus"}\n']
 
                 # 1. Fragmented multi-chunk JSON send across multiple TCP/AF_UNIX writes
-                r_frag = _raw_exchange(sock_path, [b'{"cm', b'd": "sta', b'tus"}\n'], delay_sec=0.02)
+                r_frag = _raw_exchange(rt, frag_chunks, delay_sec=0.02)
                 self.assertTrue(r_frag.get("ok"), r_frag)
                 self.assertEqual(r_frag.get("state"), "idle")
 
                 # 2. Valid JSON larger than 16 KiB (e.g., ~24 KiB title/padding)
                 large_title = "X" * 24000
                 large_payload = (
-                    json.dumps({"cmd": "probe_route", "process": "WeChat.exe", "title": large_title}) + "\n"
+                    json.dumps({"cmd": "probe_route", "process": "WeChat.exe", "title": large_title, **auth_fields}) + "\n"
                 ).encode("utf-8")
                 self.assertGreater(len(large_payload), 16384)
-                r_large = _raw_exchange(sock_path, [large_payload[:9000], large_payload[9000:]], delay_sec=0.01)
+                r_large = _raw_exchange(rt, [large_payload[:9000], large_payload[9000:]], delay_sec=0.01)
                 self.assertTrue(r_large.get("ok"), r_large)
                 self.assertEqual(r_large.get("mode"), "general")
 
                 # 3. Oversize request (> CONTROL_REQUEST_MAX_BYTES) rejected cleanly without killing server
-                oversize = b'{"cmd":"status","pad":"' + (b"A" * (CONTROL_REQUEST_MAX_BYTES + 1024)) + b'"}\n'
-                r_over = _raw_exchange(sock_path, [oversize])
-                self.assertFalse(r_over.get("ok"), r_over)
-                self.assertIn("exceeds", str(r_over.get("error") or "").lower())
+                if os.name == "nt":
+                    # Include valid auth_token so Windows TCP fail-closed rejection is proven to be from frame size,
+                    # not auth failure (and confirm an identical short frame with the same token succeeds).
+                    short_auth = (json.dumps({"cmd": "status", **auth_fields}) + "\n").encode("utf-8")
+                    r_short = _raw_exchange(rt, [short_auth])
+                    self.assertTrue(r_short.get("ok"), r_short)
+                    oversize = (
+                        json.dumps({"cmd": "status", **auth_fields, "pad": "A" * (CONTROL_REQUEST_MAX_BYTES + 1024)})
+                        + "\n"
+                    ).encode("utf-8")
+                    self.assertGreater(len(oversize), CONTROL_REQUEST_MAX_BYTES)
+                    self.assertEqual(_raw_exchange_bytes(rt, [oversize]), b"")
+                else:
+                    oversize = b'{"cmd":"status","pad":"' + (b"A" * (CONTROL_REQUEST_MAX_BYTES + 1024)) + b'"}\n'
+                    r_over = _raw_exchange(rt, [oversize])
+                    self.assertFalse(r_over.get("ok"), r_over)
+                    self.assertIn("exceeds", str(r_over.get("error") or "").lower())
 
                 # Server remains healthy after oversize rejection
                 r_after = send_control_command(rt, {"cmd": "status"}, timeout_sec=1.5)
@@ -12986,7 +13231,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         release_probes = threading.Event()
         fail_first = [True]
 
-        with tempfile.TemporaryDirectory(prefix="avi-psem-", dir="/tmp") as td:
+        with _short_tempdir("avi-psem-") as td:
             rt = Path(td)
             os.chmod(rt, 0o700)
             cfg = Config(refiner=RefinerConfig(provider="off"))
@@ -13069,6 +13314,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 daemon.close()
                 srv_th.join(timeout=2.0)
 
+    @unittest.skipIf(os.name == "nt", "POSIX AF_UNIX SHUT_WR vs close() kqueue/poll semantics only")
     def test_control_peer_disconnected_distinguishes_shut_wr_from_close_and_e2e_delivery(self) -> None:
         import select
         import socket
@@ -13311,7 +13557,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
     def test_selftest_wav_invalid_or_overflow_timeout_sec_rejects_cleanly_without_locking_gate(self) -> None:
         from unittest import mock
 
-        with tempfile.TemporaryDirectory(prefix="avi-to-", dir="/tmp") as td:
+        with _short_tempdir("avi-to-") as td:
             rt = Path(td)
             os.chmod(rt, 0o700)
             wav_file = rt / "sample.wav"
@@ -13398,7 +13644,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         from agent_voice_input.session_model import SessionSnapshot, SessionState
         from agent_voice_input.workspace_ctx import SessionMatch
 
-        with tempfile.TemporaryDirectory(prefix="avi-iso-ref-", dir="/tmp") as td:
+        with _short_tempdir("avi-iso-ref-") as td:
             root = Path(td)
             rt = root / "rt"
             rt.mkdir(mode=0o700)
@@ -13579,7 +13825,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         from agent_voice_input.session_model import SessionSnapshot, SessionState
         from agent_voice_input.workspace_ctx import SessionMatch
 
-        with tempfile.TemporaryDirectory(prefix="avi-r3-d-", dir="/tmp") as td:
+        with _short_tempdir("avi-r3-d-") as td:
             root = Path(td)
             home = root / "home"
             rt = root / "rt"
@@ -14909,7 +15155,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             env3 = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt3)}
             err_buf = io.StringIO()
             with (
-                unittest.mock.patch.dict(os.environ, env3, clear=True),
+                unittest.mock.patch.dict(os.environ, _win_isolated_os_env(env3), clear=True),
                 unittest.mock.patch("agent_voice_input.daemon.create_platform", return_value=_FakePlatform()),
                 unittest.mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_ChunkFail429Asr()),
                 unittest.mock.patch("sys.stderr", err_buf),

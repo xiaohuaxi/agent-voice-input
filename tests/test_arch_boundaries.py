@@ -99,7 +99,6 @@ POSIX_ONLY_TEST_MODULES: frozenset[str] = frozenset(
         "tests.test_linux_platform",
         "tests.test_macos_platform",
         "tests.test_pipeline_e2e",
-        "tests.test_refiner_and_daemon",
         "tests.test_remote_agy_lock",
         "tests.test_remote_ssh_loopback_e2e",
         "tests.test_runtime_v010_2",
