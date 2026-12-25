@@ -221,6 +221,7 @@ class TestRegressMatrixLayerB(unittest.TestCase):
             finally:
                 srv.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX AF_UNIX/symlink only")
     def test_deliver_live_rejects_clipboard_only_fallback(self) -> None:
         checks = self._run_layer_b_with_stub(
             {
@@ -239,6 +240,7 @@ class TestRegressMatrixLayerB(unittest.TestCase):
         self.assertIn("focus_changed", b3["detail"])
         self.assertIn("clipboard", b3["detail"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX AF_UNIX/symlink only")
     def test_deliver_live_rejects_zero_final_chars(self) -> None:
         checks = self._run_layer_b_with_stub(
             {
@@ -256,6 +258,7 @@ class TestRegressMatrixLayerB(unittest.TestCase):
         self.assertEqual(b3["status"], "FAIL")
         self.assertIn("final_chars=0", b3["detail"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX AF_UNIX/symlink only")
     def test_deliver_live_passes_only_when_pasted_and_nonempty(self) -> None:
         checks = self._run_layer_b_with_stub(
             {
@@ -274,6 +277,7 @@ class TestRegressMatrixLayerB(unittest.TestCase):
         self.assertTrue(b3["metrics"]["pasted"])
         self.assertEqual(b3["metrics"]["final_chars"], 14)
 
+    @unittest.skipIf(os.name == "nt", "POSIX AF_UNIX/symlink only")
     def test_b3_rejects_silent_refiner_fallback_and_distinguishes_single_hop_and_expect_refiner(self) -> None:
         # 1. Silent Stage 2 fallback to ASR draft MUST FAIL even when ok=True and pasted=True
         for deliver_live, cid in ((False, "B3_selftest_wav"), (True, "B3_deliver_live")):
@@ -536,39 +540,41 @@ class TestRegressMatrixLayerB(unittest.TestCase):
             self.assertIs(payload["draft_backfilled"], bf)
 
     def test_cli_expect_refiner_rejects_layer_b_warn_and_invalid_flag_combos(self) -> None:
-        # 1. --expect-refiner rejects missing --live-daemon, --skip-selftest-wav, explicit empty/whitespace, auto, and typos
-        for argv in (
-            ["--expect-refiner", "agy"],
-            ["--live-daemon", "--skip-selftest-wav", "--expect-refiner", "agy"],
-            ["--live-daemon", "--expect-refiner", ""],
-            ["--live-daemon", "--expect-refiner", "   "],
-            ["--live-daemon", "--expect-refiner", "auto"],
-            ["--live-daemon", "--expect-refiner", "nonexistent-provider"],
-        ):
-            with self.subTest(argv=argv):
-                err_buf = io.StringIO()
-                with contextlib.redirect_stderr(err_buf):
-                    with self.assertRaises(SystemExit) as ctx:
-                        rm.main(argv)
-                self.assertNotEqual(ctx.exception.code, 0)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            # 1. --expect-refiner rejects missing --live-daemon, --skip-selftest-wav, explicit empty/whitespace, auto, and typos
+            for argv in (
+                ["--expect-refiner", "agy"],
+                ["--live-daemon", "--skip-selftest-wav", "--expect-refiner", "agy"],
+                ["--live-daemon", "--expect-refiner", ""],
+                ["--live-daemon", "--expect-refiner", "   "],
+                ["--live-daemon", "--expect-refiner", "auto"],
+                ["--live-daemon", "--expect-refiner", "nonexistent-provider"],
+            ):
+                with self.subTest(argv=argv):
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf):
+                        with self.assertRaises(SystemExit) as ctx:
+                            rm.main(argv)
+                    self.assertNotEqual(ctx.exception.code, 0)
 
-        # 2. When --expect-refiner is set and B1 reports WARN (--allow-drift), report["ok"] MUST be False (rc=1)
-        fake_b_checks = [
-            rm._make_check("B1_daemon_status", "B", "WARN", "code_drift detected"),
-            rm._make_check("B3_selftest_wav", "B", "PASS", "ok=True refiner=agy fallback=-"),
-        ]
-        out_buf = io.StringIO()
-        with (
-            mock.patch.object(rm, "load_config", return_value=(Config(), {})),
-            mock.patch.object(rm, "run_layer_b_live_daemon", return_value=fake_b_checks),
-            contextlib.redirect_stdout(out_buf),
-        ):
-            rc = rm.main(["--no-matrix", "--live-daemon", "--allow-drift", "--expect-refiner", "agy", "--json"])
-        self.assertEqual(rc, 1)
-        payload = json.loads(out_buf.getvalue())
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["counts"]["WARN"], 1)
+            # 2. When --expect-refiner is set and B1 reports WARN (--allow-drift), report["ok"] MUST be False (rc=1)
+            fake_b_checks = [
+                rm._make_check("B1_daemon_status", "B", "WARN", "code_drift detected"),
+                rm._make_check("B3_selftest_wav", "B", "PASS", "ok=True refiner=agy fallback=-"),
+            ]
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(rm, "load_config", return_value=(Config(), {})),
+                mock.patch.object(rm, "run_layer_b_live_daemon", return_value=fake_b_checks),
+                contextlib.redirect_stdout(out_buf),
+            ):
+                rc = rm.main(["--no-matrix", "--live-daemon", "--allow-drift", "--expect-refiner", "agy", "--json"])
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["counts"]["WARN"], 1)
 
+    @unittest.skipIf(os.name == "nt", "POSIX AF_UNIX/symlink only")
     def test_probe_live_window_runs_after_delay_sec(self) -> None:
         events: list[str] = []
         checks = self._run_layer_b_with_stub(
@@ -1274,17 +1280,18 @@ class TestRegressMatrixLayerC(unittest.TestCase):
             self.assertIn("antigravity-ide", c4_corrupt["detail"])
 
             # 4) First root healthy, second root is symlink -> FAIL!
-            ext_db = Path(raw_td) / "ext_c4.db"
-            _create_sqlite(
-                ext_db,
-                [("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)", ())],
-            )
-            db2.unlink()
-            os.symlink(ext_db, db2)
-            checks_sym = rm.run_layer_c_real_clis({"HOME": str(home)}, lambda s: str(s))
-            c4_sym = next(c for c in checks_sym if c["id"] == "C4_real_agy2_db")
-            self.assertEqual(c4_sym["status"], "FAIL")
-            self.assertIn("antigravity-ide", c4_sym["detail"])
+            if os.name != "nt":
+                ext_db = Path(raw_td) / "ext_c4.db"
+                _create_sqlite(
+                    ext_db,
+                    [("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)", ())],
+                )
+                db2.unlink()
+                os.symlink(ext_db, db2)
+                checks_sym = rm.run_layer_c_real_clis({"HOME": str(home)}, lambda s: str(s))
+                c4_sym = next(c for c in checks_sym if c["id"] == "C4_real_agy2_db")
+                self.assertEqual(c4_sym["status"], "FAIL")
+                self.assertIn("antigravity-ide", c4_sym["detail"])
 
 
 class TestRegressMatrixIsolationAndCli(unittest.TestCase):
@@ -1345,6 +1352,7 @@ class TestRegressMatrixIsolationAndCli(unittest.TestCase):
             fake_home.mkdir()
             env_patch = {
                 "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
                 "AGENT_VOICE_INPUT_CONFIG": str(bad_cfg),
                 "XDG_CONFIG_HOME": str(td / "cfg"),
             }
@@ -1356,6 +1364,7 @@ class TestRegressMatrixIsolationAndCli(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(len(payload["checks"]), 5)
 
+    @unittest.skipIf(os.name == "nt", "POSIX AF_UNIX/symlink only")
     def test_layer_a_daemon_startup_timeout_recorded_as_redacted_fail_and_valid_json(self) -> None:
         canary = "sk-canarysecret9876543210"
         with mock.patch.object(
@@ -1383,30 +1392,31 @@ class TestRegressMatrixIsolationAndCli(unittest.TestCase):
             self.assertLess(len(os.path.join(os.path.realpath(td), "rt", "control.sock")), 96)
 
     def test_cli_rejects_invalid_option_combinations_and_empty_checks(self) -> None:
-        invalid_argvs = [
-            ["--live-daemon", "--skip-selftest-wav", "--deliver-live"],
-            ["--deliver-live"],
-            ["--skip-selftest-wav"],
-            ["--allow-drift"],
-            ["--wav", "/tmp/sample.wav"],
-            ["--show-text"],
-        ]
-        for argv in invalid_argvs:
-            with self.subTest(argv=argv):
-                err_buf = io.StringIO()
-                with contextlib.redirect_stderr(err_buf):
-                    with self.assertRaises(SystemExit) as ctx:
-                        rm.main(argv)
-                self.assertNotEqual(ctx.exception.code, 0)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            invalid_argvs = [
+                ["--live-daemon", "--skip-selftest-wav", "--deliver-live"],
+                ["--deliver-live"],
+                ["--skip-selftest-wav"],
+                ["--allow-drift"],
+                ["--wav", "/tmp/sample.wav"],
+                ["--show-text"],
+            ]
+            for argv in invalid_argvs:
+                with self.subTest(argv=argv):
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf):
+                        with self.assertRaises(SystemExit) as ctx:
+                            rm.main(argv)
+                    self.assertNotEqual(ctx.exception.code, 0)
 
-        # Empty checks (--no-matrix alone) -> rc=1 and JSON ok=false
-        out_buf = io.StringIO()
-        with contextlib.redirect_stdout(out_buf):
-            rc = rm.main(["--no-matrix", "--json"])
-        self.assertEqual(rc, 1)
-        payload = json.loads(out_buf.getvalue())
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["checks"], [])
+            # Empty checks (--no-matrix alone) -> rc=1 and JSON ok=false
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc = rm.main(["--no-matrix", "--json"])
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["checks"], [])
 
 
 if __name__ == "__main__":

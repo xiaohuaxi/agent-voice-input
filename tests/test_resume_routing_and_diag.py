@@ -178,6 +178,7 @@ class AgyResumeGapATests(unittest.TestCase):
         for p in (
             mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=_block_host_ps),
             mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+            mock.patch.object(sctx._os_compat, "is_wsl_or_posix_host", return_value=True),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -346,7 +347,7 @@ class AgyResumeGapATests(unittest.TestCase):
                     cid_a, home, missing_proc, owner_pid=pid_p
                 )
             self.assertEqual(st_ok, "valid")
-            self.assertEqual(cwd_ok, str(proj))
+            self.assertEqual(Path(cwd_ok), proj)
 
             # When lsof fails/times out (pid_p not in observed_pids), fail closed as "owner_unverified".
             with (
@@ -564,6 +565,7 @@ class AgyResumeGapATests(unittest.TestCase):
             assert hit_pos is not None
             self.assertEqual((hit_pos.cli, hit_pos.session_id, hit_pos.matched_by), ("agy", cid_b, "tmux_proc_scan"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_linux_agy_in_process_resume_no_tty_beats_bg_tmux_and_blocks_tab2_reopen_a(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -688,6 +690,7 @@ class AgyResumeGapATests(unittest.TestCase):
             )
             self.assertIsNone(hit_strict_ssh)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_invalid_agy_records_never_flagged_as_stale_exited_and_ambiguous_locks_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -905,6 +908,7 @@ class AgyResumeGapATests(unittest.TestCase):
             )
             self.assertIsNone(tracker_empty.resolve_session(f"agy · ~/repo [#{cid_dead[:8]}]"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_bg_tmux_pane_agy_resume_never_hijacks_focused_pane(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -963,6 +967,7 @@ class AgyResumeGapATests(unittest.TestCase):
             assert hit is not None
             self.assertEqual((hit.cli, hit.session_id, hit.matched_by), ("codex", cx_focus, "tmux_proc_scan"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_multi_runtime_dir_dead_pid_never_overrides_live_agy_unresolved_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1084,9 +1089,11 @@ class FullUuidStaleRegistryGapBTests(unittest.TestCase):
         for p in (
             mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=_block_host_ps),
             mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+            mock.patch.object(sctx._os_compat, "is_wsl_or_posix_host", return_value=True),
         ):
             p.start()
             self.addCleanup(p.stop)
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_linux_no_tty_full_uuid_live_recovery_agy_codex_claude_and_anti_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1225,6 +1232,7 @@ class FullUuidStaleRegistryGapBTests(unittest.TestCase):
             )
             self.assertIsNone(tracker.resolve_session(f"agy · ~/repo [#{uid_short[:8]}]"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_dead_cold_disk_claude_mtime_heuristic_fork_and_ssh_veto_strictly_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1395,6 +1403,7 @@ class FullUuidStaleRegistryGapBTests(unittest.TestCase):
             assert m_tm is not None
             self.assertEqual((m_tm.cli, m_tm.session_id, m_tm.matched_by), ("codex", cx_pane, "tmux_proc_scan"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_gap_b_zero_hit_with_active_tmux_skips_non_tmux_competition_and_tier3_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1646,7 +1655,11 @@ class DiagMatchedByTests(unittest.TestCase):
             append_diag_record(rt, {"seq_id": 2, "ok": True, "total_ms": 150})  # legacy without matched_by
             append_diag_record(rt, {"seq_id": 3, "ok": True, "matched_by": "private_client_name", "total_ms": 180})
 
-            env = {"HOME": td, "AGENT_VOICE_INPUT_HOME": str(Path(td) / "avi_home")}
+            env = {
+                "HOME": td,
+                "USERPROFILE": td,
+                "AGENT_VOICE_INPUT_HOME": str(Path(td) / "avi_home"),
+            }
             cfg = Config()
 
             remote_bad_snap = _make_snapshot(
@@ -1725,10 +1738,12 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
         for p in (
             mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=_block_host_ps),
             mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+            mock.patch.object(sctx._os_compat, "is_wsl_or_posix_host", return_value=True),
         ):
             p.start()
             self.addCleanup(p.stop)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_plain_tty_agy_negative_evidence_blocks_global_lock_fallback_and_preserves_unhooked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2076,6 +2091,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             self.assertEqual((hit_unhooked.cli, hit_unhooked.matched_by), ("agy", "tmux_proc_scan"))
             self.assertFalse(auth_empty_u)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_short_6_and_7_char_tags_enforce_8_char_registry_owner_and_ambiguity_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2352,6 +2368,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                 ("agy", cid_unreg, "title_prefix"),
             )
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_rejected_agy_registry_blocks_global_lock_fallback_across_tty_darwin_tmux_and_multi_rt(
         self,
     ) -> None:
@@ -2673,6 +2690,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                     )
                     self.assertFalse(auth_empty_db)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_plain_tty_rejects_detached_tmux_pane_registry_and_resolves_own_session(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2928,6 +2946,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             assert hit_unscoped is not None
             self.assertEqual((hit_unscoped.cli, hit_unscoped.session_id, hit_unscoped.matched_by), ("agy", cid_a, "registry"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_tmux_client_rejects_foreign_tmux_server_registry_and_resolves_active_pane(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -3118,6 +3137,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                     ("agy", cid_b, "tmux_registry"),
                 )
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_plain_tty_unhooked_stale_tag_rejects_foreign_tmux_and_preserves_control(self) -> None:
         """Regression A (Astra R2 P1 #1): plain non-tmux TTY with unhooked stale tag matching another window's tmux pane."""
         with tempfile.TemporaryDirectory() as td:
@@ -3507,6 +3527,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                             ("agy", cid_b, "tmux_proc_scan"),
                         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_wsl_unknown_tty_multi_tmux_clients_keeps_first_client_on_sibling_stale_tag(self) -> None:
         """Regression (Astra R3): WSL2 unknown TTY keeps project-matched client P instead of reselecting busier Q."""
         with tempfile.TemporaryDirectory() as td:
@@ -3684,6 +3705,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                         f"WSL2 unlocked agy on P must return None, never steal A or reselect Q->C (same_server={same_server}, tag={tag})",
                     )
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_short_6_and_7_char_tags_unregistered_proc_storage_and_pane_ambiguity(self) -> None:
         from agent_voice_input.session_model import SessionState
 
@@ -3921,6 +3943,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             assert cached_8 is not None
             self.assertEqual(cached_8.session_id, sid_a)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_local_tmux_same_pane_registry_and_darwin_short_tag_ambiguity(self) -> None:
         """When a 6/7-char pane title tag is ambiguous in the registry, Stage 1b/2a/2b must block
         picking by mtime/order if >1 distinct matching (cli, session_id) live inside active_pane
