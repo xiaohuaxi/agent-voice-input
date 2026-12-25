@@ -213,6 +213,8 @@ def probe_wsl_host(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=eff_env,
             timeout=5,
             check=False,

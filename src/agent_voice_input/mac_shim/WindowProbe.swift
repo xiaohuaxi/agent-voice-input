@@ -587,7 +587,7 @@ private let kTermSpinnerInlineRe = try! NSRegularExpression(
     pattern: "[\\u2800-\\u28ff\\u25d0-\\u25d3\\u2733\\u2734\\u2722\\u2736\\u273b\\u273d]+[ \\t\\r\\n\\x0b\\x0c]*"
 )
 private let kShellTabPrefixRe = try! NSRegularExpression(
-    pattern: "^(?:\\[[0-9]+/[0-9]+\\]\\s+|[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?\\s+|[\\u25cf\\u2022*]\\s+)+"
+    pattern: "^(?:\\[[0-9]+/[0-9]+\\]\\s+|\\[[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?\\]\\s+|[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?\\s+|[\\u25cf\\u2022*]\\s+)+"
 )
 private let kShellElevPrefixRe = try! NSRegularExpression(
     pattern: "^(?:Administrator:\\s+|\\u7ba1\\u7406\\u5458:\\s*)",
@@ -597,7 +597,6 @@ private let kExplicitWinShellPromptRe = try! NSRegularExpression(
     pattern: "^(?:(?:pwsh|powershell|cmd)\\s*[\\u00b7|]\\s*|PS\\s+(?:[A-Za-z]:[/\\\\]|~(?:[/\\\\]|$)|[/\\\\]{2})|[A-Za-z]:[/\\\\])",
     options: [.caseInsensitive]
 )
-private let kHostTagStripRe = try! NSRegularExpression(pattern: "\\s*\\[@[^\\]]*\\]")
 private let kPrefixedTagRe = try! NSRegularExpression(
     pattern: "\\[(?:agy|claude|codex):#?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8,36})\\]",
     options: [.caseInsensitive]
@@ -685,15 +684,49 @@ func isExplicitWindowsShellTitle(_ title: String) -> Bool {
     return kExplicitWinShellPromptRe.firstMatch(in: body, range: full) != nil
 }
 
+func stripHostTagsFromTitle(_ title: String) -> String {
+    guard title.contains("[@") else {
+        return title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let ns = title as NSString
+    let total = ns.length
+    var out = ""
+    out.reserveCapacity(total)
+    var pos = 0
+    while pos < total {
+        let lbRange = ns.range(of: "[@", options: .literal, range: NSRange(location: pos, length: total - pos))
+        if lbRange.location == NSNotFound {
+            out.append(ns.substring(from: pos))
+            break
+        }
+        let afterLb = lbRange.location + 2
+        let rbRange = ns.range(of: "]", options: .literal, range: NSRange(location: afterLb, length: total - afterLb))
+        if rbRange.location == NSNotFound {
+            out.append(ns.substring(from: pos))
+            break
+        }
+        var cut = lbRange.location
+        while cut > pos {
+            let cu = ns.character(at: cut - 1)
+            if let scalar = UnicodeScalar(cu), CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                cut -= 1
+            } else {
+                break
+            }
+        }
+        if cut > pos {
+            out.append(ns.substring(with: NSRange(location: pos, length: cut - pos)))
+        }
+        pos = rbRange.location + 1
+    }
+    return out.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 func extractTitleSessionToken(_ title: String) -> String {
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return "" }
     if isExplicitWindowsShellTitle(trimmed) { return "" }
-    let clean = trimmed.contains("[@")
-        ? kHostTagStripRe.stringByReplacingMatches(
-            in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length), withTemplate: ""
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-        : trimmed
+    let clean = stripHostTagsFromTitle(trimmed)
     let ns = clean as NSString
     let full = NSRange(location: 0, length: ns.length)
     for re in [kPrefixedTagRe, kHashTagRe, kFullUuidRe] {

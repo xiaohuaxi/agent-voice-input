@@ -62,6 +62,8 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     # Cross-platform general history, persistence, refiner cache, ASR/audio, HUD, diagnose, routing & archive suites
     "tests.test_general_history",
     "tests.test_general_history_persistence",
+    "tests.test_linux_env",
+    "tests.test_title_hooks",
     "tests.test_wave1_bundle3_asr_audio",
     "tests.test_wave1_bundle4_refiner_cache",
     "tests.test_refiner_fast_optin",

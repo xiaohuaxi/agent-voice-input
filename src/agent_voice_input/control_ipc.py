@@ -251,7 +251,7 @@ class ManagedDaemonLogStream:
                     pass
             rotated = False
             try:
-                os.replace(self.log_path, backup_path)
+                _os_compat.replace_file(self.log_path, backup_path)
                 rotated = True
                 try:
                     _os_compat.chmod_private(backup_path, 0o600)
@@ -338,7 +338,7 @@ def _rotate_daemon_log_windows_standalone(log_path: Path, *, max_bytes: int) -> 
                 return False
         except FileNotFoundError:
             pass
-        os.replace(log_path, backup_path)
+        _os_compat.replace_file(log_path, backup_path)
         try:
             _os_compat.chmod_private(backup_path, 0o600)
         except OSError:
@@ -559,7 +559,7 @@ def append_diag_record(
                     tail = line_bytes if len(line_bytes) <= max_bytes else b""
             else:
                 tail = raw_tail
-            _zerokit_atomic_io.atomic_write_bytes(diag_path, tail, mode=0o600)
+            _os_compat.atomic_write_private_bytes(diag_path, tail, mode=0o600)
     except Exception:
         pass
 

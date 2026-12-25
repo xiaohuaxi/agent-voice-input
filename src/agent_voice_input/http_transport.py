@@ -1063,13 +1063,49 @@ def _is_idle_socket_stale(sock: Any) -> bool:
         return True
 
 
-_ANY_SCHEME_USERINFO_SECRET_RE = re.compile(
-    r"([a-z][a-z0-9+.-]*://[^/\s:@]*:)[^/\s@]+(@)", re.IGNORECASE
-)
+_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _RAW_PROXY_PASSWORD_RE = re.compile(
     r"^(?:[a-z][a-z0-9+.-]*://)?[^/\s:@]*:([^/\s@]+)@", re.IGNORECASE
 )
 _SAFE_PROXY_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{0,15}$")
+
+
+def _redact_scheme_userinfo_secrets(text: str) -> str:
+    """Linear-time O(N) equivalent of ``re.sub(r'([a-z][a-z0-9+.-]*://[^/\\s:@]*:)[^/\\s@]+(@)', r'\\1[REDACTED]\\2', text, flags=re.I)``."""
+    if "://" not in text or "@" not in text:
+        return text
+    n = len(text)
+    parts: list[str] = []
+    emit_pos = 0
+    scan_pos = 0
+    while True:
+        sep = text.find("://", scan_pos)
+        if sep == -1:
+            break
+        s = sep
+        while s > emit_pos and text[s - 1] in _SCHEME_CHARS:
+            s -= 1
+        while s < sep and not ("a" <= text[s].lower() <= "z"):
+            s += 1
+        if s < sep:
+            i = sep + 3
+            while i < n and text[i] not in "/:@" and not text[i].isspace():
+                i += 1
+            if i < n and text[i] == ":":
+                j = i + 1
+                while j < n and text[j] not in "/@" and not text[j].isspace():
+                    j += 1
+                if j > i + 1 and j < n and text[j] == "@":
+                    parts.append(text[emit_pos : i + 1])
+                    parts.append("[REDACTED]")
+                    emit_pos = j
+                    scan_pos = j + 1
+                    continue
+        scan_pos = sep + 3
+    if not parts:
+        return text
+    parts.append(text[emit_pos:])
+    return "".join(parts)
 
 
 @dataclass(frozen=True)
@@ -1240,7 +1276,7 @@ def _redact_proxy_error_text(
 ) -> str:
     if not text:
         return text
-    out = _ANY_SCHEME_USERINFO_SECRET_RE.sub(r"\1[REDACTED]\2", text)
+    out = _redact_scheme_userinfo_secrets(text)
     auth_secrets: set[str] = set()
     for auth_val in (
         proxy_route.proxy_auth_header if proxy_route is not None else "",

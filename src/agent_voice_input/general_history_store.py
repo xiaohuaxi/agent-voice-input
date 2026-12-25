@@ -685,8 +685,7 @@ class GeneralHistoryPersistence:
 
         try:
             ensure_secure_dir(self._general_dir, expected_uid=self._uid)
-            _zerokit_atomic_io.atomic_write_bytes(hist_path, raw, mode=0o600)
-            _os_compat.chmod_private(hist_path, 0o600)
+            _os_compat.atomic_write_private_bytes(hist_path, raw, mode=0o600)
         except _zerokit_atomic_io.DirectorySyncError as exc:
             self._log(f"general_history directory fsync warning after atomic replace: {exc}")
             self._dirty = False

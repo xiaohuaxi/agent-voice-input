@@ -516,6 +516,8 @@ class PendingDeliveryMailbox:
         item = _PendingItem(seq_id, origin_win, text, fb_id, sid, now_mono + float(timeout_sec), self._wall_clock_fn() + float(timeout_sec), now_mono)
         evicted_logs: list[tuple[int, str]] = []
         thread_to_start: threading.Thread | None = None
+        prev_slot_state: tuple[str, str] | None = None
+        prev_wake_immediate = False
         with self._dp_lock:
             if self._closed or seq_id <= self._invalid_through_seq:
                 return False
@@ -523,6 +525,7 @@ class PendingDeliveryMailbox:
             evicted_logs.extend(self._filter_items_locked(lambda it: it.shim_instance_id != sid, "shim_restarted")[0])
             if key in self._slots:
                 slot = self._slots[key]
+                prev_slot_state = (slot.mode, slot.away_title)
                 self._slots.move_to_end(key)
                 while len(slot.items) >= self.MAX_ITEMS_PER_TARGET:
                     di = 1 if (slot.items[0] is self._inflight_item and len(slot.items) > 1) else 0
@@ -546,13 +549,36 @@ class PendingDeliveryMailbox:
                 del self._slots[vk].items[vi]
                 if not self._slots[vk].items:
                     del self._slots[vk]
+            prev_wake_immediate = self._wake_immediate
             self._wake_immediate = self._wake_immediate or force_same_slot
             if self._thread is None:
                 thread_to_start = threading.Thread(target=self._worker_loop, name="avi-deferred-paste", daemon=True)
                 self._thread = thread_to_start
             self._dp_cv.notify_all()
         if thread_to_start is not None:
-            thread_to_start.start()
+            try:
+                thread_to_start.start()
+            except BaseException as exc:
+                with self._dp_lock:
+                    if self._thread is thread_to_start:
+                        self._thread = None
+                    cur_slot = self._slots.get(key)
+                    if cur_slot is not None:
+                        for idx, queued in enumerate(cur_slot.items):
+                            if queued is item:
+                                del cur_slot.items[idx]
+                                break
+                        if not cur_slot.items:
+                            del self._slots[key]
+                        elif prev_slot_state is not None:
+                            cur_slot.mode, cur_slot.away_title = prev_slot_state
+                    if not prev_wake_immediate and not self._slots:
+                        self._wake_immediate = False
+                self.emit_disarmed_logs(evicted_logs)
+                if isinstance(exc, Exception):
+                    self._log(f"deferred_paste worker start failed (seq={seq_id}): {exc}")
+                    return False
+                raise
 
         self.emit_disarmed_logs(evicted_logs)
         self._log(f"deferred_paste armed (seq={seq_id}, target={_deferred_target_label(origin_win, channel)}, timeout_sec={timeout_sec}, mode={mode})")

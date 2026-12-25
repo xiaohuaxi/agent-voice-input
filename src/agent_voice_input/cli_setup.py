@@ -125,8 +125,6 @@ _INIT_GITIGNORE_CONTENT = "/*\n!/.gitignore\n!/hotwords/\n"
 def _write_init_file_0600(cfg_dir: Path, target: Path, content: str, *, force: bool) -> str:
     from .config import ConfigError
 
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    binary = getattr(os, "O_BINARY", 0)
     try:
         st = os.lstat(target)
     except FileNotFoundError:
@@ -137,26 +135,22 @@ def _write_init_file_0600(cfg_dir: Path, target: Path, content: str, *, force: b
     if st is not None and stat.S_ISDIR(st.st_mode):
         raise ConfigError(f"cannot overwrite directory: {target}")
 
+    raw_bytes = content.encode("utf-8")
     if not force:
         if st is not None:
             return "kept"
         try:
-            fd = os.open(
-                str(target),
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary,
-                0o600,
-            )
+            fd = _os_compat.create_private_exclusive_fd(target, 0o600)
         except FileExistsError:
             return "kept"
         except OSError as exc:
             raise ConfigError(f"cannot create {target}: {exc}") from None
         closed = False
         try:
-            _os_compat.fchmod_private(fd, 0o600, path=target)
-            fobj = os.fdopen(fd, "w", encoding="utf-8")
+            fobj = os.fdopen(fd, "wb")
             closed = True
             with fobj as f:
-                f.write(content)
+                f.write(raw_bytes)
                 f.flush()
         except Exception:
             if not closed:
@@ -171,32 +165,34 @@ def _write_init_file_0600(cfg_dir: Path, target: Path, content: str, *, force: b
             raise
         return "created"
 
-    tmp_path = cfg_dir / f".{target.name}.init.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    fd = os.open(
-        str(tmp_path),
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary,
-        0o600,
-    )
-    closed = False
-    try:
-        _os_compat.fchmod_private(fd, 0o600, path=tmp_path)
-        fobj = os.fdopen(fd, "w", encoding="utf-8")
-        closed = True
-        with fobj as f:
-            f.write(content)
-            f.flush()
-        os.replace(tmp_path, target)
-    except Exception:
-        if not closed:
+    if st is not None and _os_compat.is_reparse_link(st):
+        # Deliberate exception: `init --force` replaces a symlink target entry itself
+        # (never following it to overwrite the pointed-to victim), whereas
+        # `atomic_write_private_bytes` refuses symlink targets.
+        tmp_path = cfg_dir / f".{target.name}.init.{os.getpid()}.{time.monotonic_ns()}.tmp"
+        fd = _os_compat.create_private_exclusive_fd(tmp_path, 0o600)
+        closed = False
+        try:
+            fobj = os.fdopen(fd, "wb")
+            closed = True
+            with fobj as f:
+                f.write(raw_bytes)
+                f.flush()
+            _os_compat.replace_file(tmp_path, target)
+        except Exception:
+            if not closed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
-                os.close(fd)
+                tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            raise
+        return "overwritten"
+
+    _os_compat.atomic_write_private_bytes(target, raw_bytes, mode=0o600, dir_sync=False)
     return "overwritten" if st is not None else "created"
 
 
@@ -262,7 +258,7 @@ def _ensure_init_parent_dir(cfg_dir: Path, *, preserve_existing_mode: bool) -> N
 
     dir_st = _lstat_or_none(cfg_dir)
     if dir_st is not None and preserve_existing_mode:
-        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        if _os_compat.is_reparse_link(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
             raise ConfigError(f"unsafe config parent directory (not a real directory): {cfg_dir}")
         return
     ensure_secure_dir(cfg_dir)

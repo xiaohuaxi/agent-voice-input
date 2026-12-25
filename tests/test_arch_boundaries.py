@@ -87,6 +87,30 @@ _CTYPES_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+# Explicit complement to ``scripts/run_windows_ci_tests.py::WINDOWS_CI_TEST_MODULES``.
+# Every ``tests/test_*.py`` module MUST belong to exactly one of the two sets so newly
+# added cross-platform tests cannot silently escape native Windows CI.
+POSIX_ONLY_TEST_MODULES: frozenset[str] = frozenset(
+    {
+        "tests.test_cli_pipeline_diagnose_v010",
+        "tests.test_cold_start_fallback",
+        "tests.test_daemon_multiprocess_e2e",
+        "tests.test_grokbot_session",  # macOS-only Grok Bot paths exceed Win32 MAX_PATH under %TEMP%
+        "tests.test_linux_cli_and_entry",
+        "tests.test_linux_platform",
+        "tests.test_macos_platform",
+        "tests.test_pipeline_e2e",
+        "tests.test_refiner_and_daemon",
+        "tests.test_regress_matrix",
+        "tests.test_remote_agy_lock",
+        "tests.test_remote_ssh_loopback_e2e",
+        "tests.test_resume_routing_and_diag",
+        "tests.test_runtime_v010_2",
+        "tests.test_ssh_remote_v011",
+        "tests.test_tmux",
+    }
+)
+
 
 def _extract_str_constants(node: ast.AST) -> list[str]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -487,6 +511,134 @@ class TestArchitectureBoundaries(unittest.TestCase):
             for lineno in _find_top_level_module_imports(tree, "fcntl"):
                 violations.append(f"tests/{rel}:{lineno} top-level fcntl import")
         self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_windows_ci_and_posix_only_test_modules_partition_all_tests(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "_avi_run_windows_ci_tests", REPO_ROOT / "scripts" / "run_windows_ci_tests.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            win_list = list(mod.WINDOWS_CI_TEST_MODULES)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        win_set = set(win_list)
+        self.assertEqual(len(win_list), len(win_set), "duplicate entries in WINDOWS_CI_TEST_MODULES")
+        overlap = sorted(win_set & POSIX_ONLY_TEST_MODULES)
+        self.assertEqual(overlap, [], f"modules in both WINDOWS_CI_TEST_MODULES and POSIX_ONLY_TEST_MODULES: {overlap}")
+
+        all_discovered = {f"tests.{p.stem}" for p in TESTS_DIR.glob("test_*.py")}
+        unclassified = sorted(all_discovered - (win_set | POSIX_ONLY_TEST_MODULES))
+        stale = sorted((win_set | POSIX_ONLY_TEST_MODULES) - all_discovered)
+        self.assertEqual(
+            unclassified,
+            [],
+            f"unclassified test module(s) — add to scripts/run_windows_ci_tests.py or POSIX_ONLY_TEST_MODULES: {unclassified}",
+        )
+        self.assertEqual(stale, [], f"stale test module(s) no longer present in tests/: {stale}")
+
+    def test_private_atomic_write_and_replace_file_routing(self) -> None:
+        """T1-4: general_history_store, control_ipc, and cli_setup route through _os_compat private atomic/replace APIs."""
+        from agent_voice_input import cli_setup, control_ipc, general_history, general_history_store
+
+        with tempfile.TemporaryDirectory(prefix="avi-t14-routing-") as td:
+            root = Path(td)
+            # 1. general_history_store.save_snapshot -> _os_compat.atomic_write_private_bytes
+            store = general_history.GeneralHistoryStore()
+            pers = general_history_store.GeneralHistoryPersistence(
+                env={"AGENT_VOICE_INPUT_HOME": str(root / "app")}
+            )
+            try:
+                self.assertTrue(
+                    pers.startup_after_lock(
+                        enabled=True,
+                        persist_mode="always",
+                        store=store,
+                        receiver_fingerprint="fp-1234567890",
+                    )
+                )
+                store.append("hello general history", process="Notes")
+                with mock.patch(
+                    "agent_voice_input.general_history_store._os_compat.atomic_write_private_bytes",
+                    wraps=_os_compat.atomic_write_private_bytes,
+                ) as m_aw:
+                    ok = pers.save_snapshot(store, receiver_fingerprint="fp-1234567890")
+                self.assertTrue(ok)
+                self.assertEqual(m_aw.call_count, 1)
+                self.assertEqual(m_aw.call_args.args[0], root / "app" / "general" / "history.json")
+            finally:
+                pers.close_and_release()
+
+            # 2. control_ipc.append_diag_record truncation -> _os_compat.atomic_write_private_bytes
+            rt = root / "rt"
+            rt.mkdir()
+            with mock.patch(
+                "agent_voice_input.control_ipc._os_compat.atomic_write_private_bytes",
+                wraps=_os_compat.atomic_write_private_bytes,
+            ) as m_diag_aw:
+                control_ipc.append_diag_record(rt, {"seq_id": 1, "ok": True, "pad": "x" * 200}, max_bytes=128)
+            self.assertEqual(m_diag_aw.call_count, 1)
+            self.assertEqual(m_diag_aw.call_args.args[0], rt / control_ipc.DIAG_FILENAME)
+
+            # 3. control_ipc daemon.log rotation (managed + standalone) -> _os_compat.replace_file
+            log1 = rt / "managed.log"
+            stream = control_ipc.ManagedDaemonLogStream(log1)
+            try:
+                stream.write("a" * 200 + "\n")
+                stream.flush()
+                with mock.patch(
+                    "agent_voice_input.control_ipc._os_compat.replace_file",
+                    wraps=_os_compat.replace_file,
+                ) as m_rep1:
+                    self.assertTrue(stream.rotate_if_needed(max_bytes=64))
+                self.assertEqual(m_rep1.call_count, 1)
+            finally:
+                stream.close()
+
+            log2 = rt / "standalone.log"
+            log2.write_text("b" * 200 + "\n", encoding="utf-8")
+            with mock.patch(
+                "agent_voice_input.control_ipc._os_compat.replace_file",
+                wraps=_os_compat.replace_file,
+            ) as m_rep2:
+                self.assertTrue(control_ipc._rotate_daemon_log_windows_standalone(log2, max_bytes=64))
+            self.assertEqual(m_rep2.call_count, 1)
+
+            # 4. cli_setup._write_init_file_0600 -> create_private_exclusive_fd (force=False) & atomic_write_private_bytes (force=True)
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir()
+            init_target = cfg_dir / "config.toml"
+            with mock.patch(
+                "agent_voice_input.cli_setup._os_compat.create_private_exclusive_fd",
+                wraps=_os_compat.create_private_exclusive_fd,
+            ) as m_excl:
+                st_new = cli_setup._write_init_file_0600(cfg_dir, init_target, "k = 1\n", force=False)
+            self.assertEqual(st_new, "created")
+            self.assertEqual(m_excl.call_count, 1)
+            self.assertEqual(init_target.read_text(encoding="utf-8"), "k = 1\n")
+
+            with mock.patch(
+                "agent_voice_input.cli_setup._os_compat.atomic_write_private_bytes",
+                wraps=_os_compat.atomic_write_private_bytes,
+            ) as m_force_aw:
+                st_ov = cli_setup._write_init_file_0600(cfg_dir, init_target, "k = 2\n", force=True)
+            self.assertEqual(st_ov, "overwritten")
+            self.assertEqual(m_force_aw.call_count, 1)
+            self.assertEqual(init_target.read_text(encoding="utf-8"), "k = 2\n")
+
+            # 5. P2-1: cli_setup._ensure_init_parent_dir rejects Windows junctions via _os_compat.is_reparse_link
+            fake_junc = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0xA0000003)
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch("agent_voice_input.cli_setup.os.lstat", return_value=fake_junc),
+            ):
+                with self.assertRaises(ConfigError):
+                    cli_setup._ensure_init_parent_dir(cfg_dir, preserve_existing_mode=True)
 
 
 class TestOsCompatPrimitives(unittest.TestCase):

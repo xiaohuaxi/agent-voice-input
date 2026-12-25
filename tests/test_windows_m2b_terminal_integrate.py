@@ -3039,14 +3039,14 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
         self.assertIn(r"[A-Za-z]:[/\\]", fn_body)
 
         # Simulate PowerShell Get-TitleSessionToken using the exact regex literals extracted from win_shim.ps1
-        tab_re = re.compile(r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+")
+        tab_re = re.compile(r"^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+")
         elev_re = re.compile(r"^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)", re.IGNORECASE)
         shell_re = re.compile(
             r"^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
             re.IGNORECASE,
         )
         # Ensure the exact regex strings appear verbatim in win_shim.ps1
-        self.assertIn(r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+", fn_body)
+        self.assertIn(r"^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+", fn_body)
         self.assertIn(r"(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)", fn_body)
         self.assertIn(
             r"(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",

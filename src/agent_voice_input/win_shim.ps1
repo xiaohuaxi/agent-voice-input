@@ -354,7 +354,7 @@ function Get-NormalizedWindowsShellTitle([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return "" }
     $body = $title.Trim()
     while ($body.Length -gt 0) {
-        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
         $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
         if ($next -eq $body) { break }
         $body = $next
@@ -365,11 +365,37 @@ function Get-NormalizedWindowsShellTitle([string]$title) {
     }
     return (Get-NormalizedTerminalTitle $title).Replace('\', '/').ToLowerInvariant()
 }
+function Remove-TitleHostTags([string]$title) {
+    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
+    if (-not $title.Contains("[@")) { return $title.Trim() }
+    $sb = New-Object 'System.Text.StringBuilder' $title.Length
+    $pos = 0
+    $len = $title.Length
+    while ($pos -lt $len) {
+        $lb = $title.IndexOf("[@", $pos, [System.StringComparison]::Ordinal)
+        if ($lb -lt 0) {
+            [void]$sb.Append($title, $pos, $len - $pos)
+            break
+        }
+        $rb = $title.IndexOf("]", $lb + 2, [System.StringComparison]::Ordinal)
+        if ($rb -lt 0) {
+            [void]$sb.Append($title, $pos, $len - $pos)
+            break
+        }
+        $cut = $lb
+        while ($cut -gt $pos -and [char]::IsWhiteSpace($title[$cut - 1])) { $cut-- }
+        if ($cut -gt $pos) {
+            [void]$sb.Append($title, $pos, $cut - $pos)
+        }
+        $pos = $rb + 1
+    }
+    return $sb.ToString().Trim()
+}
 function Get-TitleSessionToken([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return "" }
     $body = $title.Trim()
     while ($body.Length -gt 0) {
-        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
         $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
         if ($next -eq $body) { break }
         $body = $next
@@ -378,7 +404,7 @@ function Get-TitleSessionToken([string]$title) {
     if ([regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
         return ""
     }
-    $clean = [regex]::Replace($title, '\s*\[@[^\]]*\]', '').Trim()
+    $clean = Remove-TitleHostTags $title
     if ([string]::IsNullOrWhiteSpace($clean)) { return "" }
     $m1 = [regex]::Matches($clean, '(?i)\[(agy|claude|codex):#?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,36})\]')
     if ($m1.Count -gt 0) { return $m1[$m1.Count - 1].Groups[2].Value.ToLowerInvariant() }
@@ -392,7 +418,7 @@ function Get-TitleSessionCli([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return "" }
     $body = $title.Trim()
     while ($body.Length -gt 0) {
-        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
         $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
         if ($next -eq $body) { break }
         $body = $next
@@ -401,7 +427,7 @@ function Get-TitleSessionCli([string]$title) {
     if ([regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
         return ""
     }
-    $clean = [regex]::Replace($title, '\s*\[@[^\]]*\]', '').Trim()
+    $clean = Remove-TitleHostTags $title
     if ([string]::IsNullOrWhiteSpace($clean)) { return "" }
     $m1 = [regex]::Matches($clean, '(?i)\[(agy|claude|codex):#?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,36})\]')
     if ($m1.Count -gt 0) { return $m1[$m1.Count - 1].Groups[1].Value.ToLowerInvariant() }
@@ -414,7 +440,7 @@ function Get-TitleSessionCli([string]$title) {
     }
     $cleanBody = $clean
     while ($cleanBody.Length -gt 0) {
-        $nextClean = [regex]::Replace($cleanBody, '^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $nextClean = [regex]::Replace($cleanBody, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
         $nextClean = [regex]::Replace($nextClean, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
         if ($nextClean -eq $cleanBody) { break }
         $cleanBody = $nextClean

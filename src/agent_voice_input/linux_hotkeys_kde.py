@@ -84,6 +84,8 @@ def _run_gdbus(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=dict(env),
             timeout=timeout,
             check=False,

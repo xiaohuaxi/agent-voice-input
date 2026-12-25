@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import posixpath
 import re
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
@@ -252,12 +253,12 @@ def resolve_wayland_socket_path(wayland_display: str, xdg_runtime_dir: str = "")
     wd = (wayland_display or "").strip()
     if not wd:
         return ""
-    if os.path.isabs(wd):
+    if posixpath.isabs(wd):
         return wd
     rt = (xdg_runtime_dir or "").strip()
     if not rt:
         return ""
-    return os.path.join(rt, wd)
+    return posixpath.join(rt, wd)
 
 
 def detect_linux_session(

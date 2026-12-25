@@ -861,16 +861,16 @@ class TestReceiverFingerprintAndPersistenceStore(unittest.TestCase):
 
             # DirectorySyncError still marks saved; generic OSError marks dirty for retry on close
             s_red.append("新内容A", process="Notes", ts=_ts(2026, 12, 15, 10, 0))
-            with mock.patch.object(
-                _zerokit_atomic_io,
-                "atomic_write_bytes",
+            with mock.patch(
+                "agent_voice_input.general_history_store._os_compat.atomic_write_private_bytes",
                 side_effect=_zerokit_atomic_io.DirectorySyncError(errno.EIO, "fsync failed"),
             ):
                 self.assertTrue(p_red.save_snapshot(s_red, receiver_fingerprint=fp, generation=0))
 
             s_red.append("新内容B", process="Notes", ts=_ts(2026, 12, 15, 10, 1))
-            with mock.patch.object(
-                _zerokit_atomic_io, "atomic_write_bytes", side_effect=OSError(errno.ENOSPC, "disk full")
+            with mock.patch(
+                "agent_voice_input.general_history_store._os_compat.atomic_write_private_bytes",
+                side_effect=OSError(errno.ENOSPC, "disk full"),
             ):
                 self.assertFalse(p_red.save_snapshot(s_red, receiver_fingerprint=fp, generation=0))
             # On close, dirty state is retried and succeeds!

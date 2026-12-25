@@ -1582,8 +1582,27 @@ def _without_os_fchmod() -> Iterator[None]:
     orig = getattr(os, "fchmod", None)
     if has_orig:
         delattr(os, "fchmod")
+
+    def _sim_win_create_exclusive(path: str | os.PathLike[str]) -> int:
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        return os.open(os.fspath(path), flags, 0o600)
+
     try:
-        yield
+        if has_orig:
+            with mock.patch.object(
+                _os_compat._zerokit_private_fs,
+                "create_private_exclusive_fd",
+                side_effect=_sim_win_create_exclusive,
+            ):
+                yield
+        else:
+            yield
     finally:
         if has_orig:
             setattr(os, "fchmod", orig)
@@ -1597,18 +1616,23 @@ class TestWindowsM1HealthFixes(unittest.TestCase):
             local_app = Path(td) / "LocalAppData"
             local_app.mkdir()
             env_base = {"LOCALAPPDATA": str(local_app), "PATH": ""}
-            acl_paths: list[Path] = []
+            private_created: list[Path] = []
+            real_create_excl = _os_compat.create_private_exclusive_fd
 
-            def _record_acl(path: os.PathLike[str] | str, *, is_dir: bool = False) -> None:
-                del is_dir
-                acl_paths.append(Path(path))
+            def _record_excl(path: os.PathLike[str] | str, mode: int = 0o600) -> int:
+                private_created.append(Path(path))
+                return real_create_excl(path, mode)
 
             with (
                 _without_os_fchmod(),
                 mock.patch.object(sys, "platform", "win32"),
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(_os_compat, "is_owned_by_current_user", return_value=True),
-                mock.patch.object(_os_compat, "harden_private_acl", side_effect=_record_acl),
+                mock.patch.object(_os_compat, "harden_private_acl"),
+                mock.patch(
+                    "agent_voice_input.cli_setup._os_compat.create_private_exclusive_fd",
+                    side_effect=_record_excl,
+                ),
                 mock.patch.object(cli_setup, "_init_linux_desktop_shortcuts") as mock_linux_sc,
                 mock.patch.object(cli_common, "_format_integrate_tip_lines") as mock_integ_tip,
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")),
@@ -1626,9 +1650,9 @@ class TestWindowsM1HealthFixes(unittest.TestCase):
                 hw_file = app_home / "hotwords" / "personal.txt"
                 for p in (cfg_file, env_file, gi_file, hw_file):
                     self.assertTrue(p.is_file(), f"missing {p}")
-                self.assertIn(env_file, acl_paths)
-                self.assertIn(cfg_file, acl_paths)
-                self.assertNotIn(gi_file, acl_paths)
+                self.assertIn(env_file, private_created)
+                self.assertIn(cfg_file, private_created)
+                self.assertNotIn(gi_file, private_created)
                 self.assertNotIn("sudo apt install ffmpeg", out1)
                 self.assertIn("optional on Windows", out1)
                 self.assertNotIn("&&", out1)

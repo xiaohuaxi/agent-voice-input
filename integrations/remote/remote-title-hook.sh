@@ -34,8 +34,14 @@ try:
         tok = cid if emit_json else (sid or cid)
         cli = "agy" if emit_json else "claude"
         if re.match(r"^[0-9a-f]{8}[0-9a-f-]{0,56}$", tok):
-            host = (os.environ.get("AGENT_VOICE_INPUT_HOST_TAG") or socket.gethostname()).strip().lower().split(".", 1)[0]
-            host = re.sub(r"[^a-z0-9._-]", "", host)[:64]
+            host_re = re.compile(r"^[a-z0-9_][a-z0-9._-]{0,63}$")
+            override = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", (os.environ.get("AGENT_VOICE_INPUT_HOST_TAG") or "").strip()).lower().rstrip(".")
+            if override and host_re.match(override):
+                host = override
+            else:
+                raw_h = (os.environ.get("HOSTNAME") or "").strip() or socket.gethostname()
+                short = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", raw_h.strip()).lower().rstrip(".").split(".", 1)[0]
+                host = short if (short and host_re.match(short)) else ""
             wp = d.get("workspacePaths")
             raw_cwd = str(d.get("cwd") or (wp[0] if isinstance(wp, list) and wp else "") or "").strip()
             home_s = os.path.expanduser("~").rstrip("/")
@@ -73,6 +79,8 @@ try:
                 pane = (os.environ.get("TMUX_PANE") or "").strip()
                 if re.match(r"^%\d+$", pane):
                     esc = title.replace("#", "##")
+                    if esc.endswith(";"):
+                        esc = esc[:-1] + r"\;"
                     tbin = shutil.which("tmux") or next((p for p in ("/usr/bin/tmux", "/usr/local/bin/tmux", "/opt/homebrew/bin/tmux", os.path.expanduser("~/.local/bin/tmux")) if os.path.isfile(p) and os.access(p, os.X_OK)), "tmux")
                     subprocess.run([tbin, "select-pane", "-t", pane, "-T", esc], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.4)
 except Exception:

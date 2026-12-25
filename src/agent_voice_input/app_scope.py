@@ -782,7 +782,10 @@ def parse_ide_window_title(win: WindowLike) -> IdeTitleInfo | None:
 _MANAGED_HOOK_MARKER_RE = re.compile(
     r"(?:^|[^A-Za-z0-9_])"
     r"(?:claude|agy|antigravity|codex)\s+"
-    r"\[(?:#|(?:claude|agy|codex):)[0-9a-f]{6,16}(?:-[0-9a-f-]{0,27})?\]"
+    r"\[(?:"
+    r"[#\u00a7](?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{6,36})"
+    r"|(?:claude|agy|codex):#?(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,36})"
+    r")\]"
     r"\s*·",
     re.IGNORECASE,
 )

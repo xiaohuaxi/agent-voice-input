@@ -150,7 +150,7 @@ _EMPTY_DRAFT_SHELL_RE = re.compile(
     r"<asr_draft_to_clean\b[^>]*>\s*</asr_draft_to_clean\s*>", re.IGNORECASE | re.DOTALL
 )
 _EMPTY_CODE_FENCE_RE = re.compile(
-    r"(?:^|\n)[ \t]*```[^\n`]*[ \t]*(?:\n[ \t]*)*```[ \t]*(?=\n|\Z)|```[ \t]*```"
+    r"(?:^|\n)[ \t]*```[^\n`]*(?:\n[ \t]*)*```[ \t]*(?=\n|\Z)|```[ \t]*```"
 )
 _RECENT_PROSE_PUNCT_RE = re.compile(
     r"(?<![A-Za-z0-9，。！？、；：])[，。！？、；：]+|"

@@ -299,13 +299,29 @@ function readUtf8Stdin() {
     var unwrapped = ObjC.unwrap(text);
     return typeof unwrapped === "string" ? unwrapped : "";
 }
+function stripHostTags(s) {
+    if (s.indexOf("[@") === -1) return s.trim();
+    var parts = [];
+    var pos = 0;
+    while (true) {
+        var lb = s.indexOf("[@", pos);
+        if (lb === -1) { parts.push(s.slice(pos)); break; }
+        var rb = s.indexOf("]", lb + 2);
+        if (rb === -1) { parts.push(s.slice(pos)); break; }
+        var cut = lb;
+        while (cut > pos && /\s/.test(s.charAt(cut - 1))) cut--;
+        parts.push(s.slice(pos, cut));
+        pos = rb + 1;
+    }
+    return parts.join("").trim();
+}
 function extractTitleSessionToken(title) {
     if (typeof title !== "string") return "";
     var trimmed = title.trim();
     if (!trimmed) return "";
     var body = trimmed;
     while (body) {
-        var nxt = body.replace(/^(?:\[\d+\/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+/, "").trim();
+        var nxt = body.replace(/^(?:\[\d+\/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+/, "").trim();
         nxt = nxt.replace(/^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)/i, "").trim();
         if (nxt === body) break;
         body = nxt;
@@ -313,7 +329,7 @@ function extractTitleSessionToken(title) {
     if (body && /^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[\/\\]|~(?:[\/\\]|$)|[\/\\]{2})|[A-Za-z]:[\/\\])/i.test(body)) {
         return "";
     }
-    var clean = trimmed.indexOf("[@") !== -1 ? trimmed.replace(/\s*\[@[^\]]*\]/g, "").trim() : trimmed;
+    var clean = stripHostTags(trimmed);
     if (!clean) return "";
     var res = [
         /\[(?:agy|claude|codex):#?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8,36})\]/gi,
@@ -630,6 +646,8 @@ def check_macos_clt_ready(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=dict(src_env),
             timeout=3,
             check=False,
@@ -943,6 +961,8 @@ def compile_mac_shim(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=dict(src_env),
                 start_new_session=True,
             )
@@ -1217,6 +1237,8 @@ def _run_mac_shim_json_mode(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=dict(env),
             timeout=timeout,
             check=False,
@@ -1287,7 +1309,7 @@ def probe_macos_host(
     try:
         p = subprocess.run(
             [resolve_ffmpeg_bin(), "-nostdin", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=eff_env, timeout=8, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", env=eff_env, timeout=8, check=False,
         )
         combined = f"{p.stdout or ''}\n{p.stderr or ''}"
         devs = parse_avfoundation_audio_devices(combined)
@@ -2454,7 +2476,7 @@ class MacOSPlatform(JsonlShimMixin):
                 try:
                     tp = subprocess.run(
                         [tmux_exe, "list-clients", "-F", f"#{{client_tty}}{_TMUX_FIELD_SEP}#{{pane_title}}"],
-                        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=tmux_env, timeout=pane_to, check=False,
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", env=tmux_env, timeout=pane_to, check=False,
                     )
                 except (OSError, subprocess.SubprocessError):
                     return win_title
@@ -2477,7 +2499,7 @@ class MacOSPlatform(JsonlShimMixin):
             try:
                 tp = subprocess.run(
                     [tmux_exe, "display-message", "-p", "#{pane_title}"],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, env=tmux_env, timeout=pane_to, check=False,
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", env=tmux_env, timeout=pane_to, check=False,
                 )
                 if tp.returncode == 0 and tp.stdout.strip(_TITLE_ASCII_WS):
                     pane_t = tp.stdout.strip(_TITLE_ASCII_WS)
@@ -3777,7 +3799,7 @@ class MacOSPlatform(JsonlShimMixin):
         exe = pb_bin if os.path.sep in pb_bin and Path(pb_bin).name == "pbcopy" else "pbcopy"
         try:
             p = subprocess.run(
-                [exe], input=text, text=True, encoding="utf-8", env=self.env,
+                [exe], input=text, text=True, encoding="utf-8", errors="replace", env=self.env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False,
             )
             return p.returncode == 0

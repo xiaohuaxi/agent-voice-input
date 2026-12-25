@@ -222,17 +222,17 @@ def _compact_git_hotwords(
 # ---------------------------------------------------------------------------
 
 _WIN_EXPLICIT_NON_WSL_TITLE_RE = re.compile(
-    r"^(?:Command Prompt|命令提示符|(?:pwsh|powershell|cmd)\s*[·|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$))|[A-Za-z]:[/\\])",
+    r"^(?:Command Prompt|命令提示符|(?:pwsh|powershell|cmd)\s*[·|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
     re.IGNORECASE,
 )
 _GENERIC_LOCAL_TERM_TITLE_RE = re.compile(
-    r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)*"
+    r"^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)*"
     r"(?:-?(?:bash|zsh|fish|sh|dash|ash|ksh|tcsh|csh|nu|pwsh|powershell|login)"
     r"|windows\s+powershell|windows\s+terminal|terminal|ghostty|iterm2?|alacritty|kitty"
     r"|wezterm|warp|konsole|gnome[- ]terminal|foot|tilix|terminator"
     r"|ubuntu(?:[- ][0-9.]+)?(?:\s+lts)?|debian(?:[- ][0-9.]+)?|arch(?:\s*linux)?|fedora"
     r"|kali(?:\s*linux)?|alpine|nixos|opensuse|wsl2?|linux)"
-    r"(?:\s*(?:[—–-]|\s)\s*\d+\s*[×x]\s*\d+)?\s*$",
+    r"(?:(?:\s*[—–-]\s*|\s+)\d+\s*[×x]\s*\d+)?\s*$",
     re.IGNORECASE,
 )
 _WORD_TMUX_RE = re.compile(

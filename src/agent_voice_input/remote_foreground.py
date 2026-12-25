@@ -50,7 +50,9 @@ _ET_NON_INTERACTIVE_FLAGS = frozenset({"--help", "--version", "--list", "--kill"
 _HOST_TAG_RE = re.compile(r"\[@([A-Za-z0-9_][A-Za-z0-9._-]{0,63})\](?=$|[^0-9A-Za-z_])")
 _BRACKET_AT_START_RE = re.compile(r"\[@")
 _SSH_IDE_HOST_RE = re.compile(r"\[\s*SSH\s*:\s*([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\s*\]", re.IGNORECASE)
-_TAB_PREFIX_RE = re.compile(r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+")
+_TAB_PREFIX_RE = re.compile(
+    r"^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+"
+)
 _ELEVATION_PREFIX_RE = re.compile(r"^(?:Administrator:\s+|管理员:\s*)", re.IGNORECASE)
 _WIN_SHELL_TAG_PREFIX_RE = re.compile(r"^(?:(?:PS|pwsh|powershell|cmd)\s*(?:[·|]\s*|\s+))", re.IGNORECASE)
 _EXPLICIT_WIN_SHELL_PROMPT_RE = re.compile(
@@ -272,7 +274,8 @@ def parse_window_host_tag(window_title: str) -> tuple[str | None, bool, bool]:
     """
     if not window_title or "[@" not in window_title:
         return None, False, False
-    valid_tags: list[str] = []
+    first_tag: str | None = None
+    valid_tags: set[str] = set()
     has_malformed = False
     for start_m in _BRACKET_AT_START_RE.finditer(window_title):
         tag_m = _HOST_TAG_RE.match(window_title, start_m.start())
@@ -281,20 +284,39 @@ def parse_window_host_tag(window_title: str) -> tuple[str | None, bool, bool]:
             continue
         tag = tag_m.group(1).strip().lower().rstrip(".")
         if tag not in valid_tags:
-            valid_tags.append(tag)
+            valid_tags.add(tag)
+            if first_tag is None:
+                first_tag = tag
     if has_malformed:
         return None, bool(valid_tags), True
     if len(valid_tags) > 1:
         return None, True, False
-    return valid_tags[0], False, False
+    return first_tag, False, False
 
 
 def strip_host_tags_from_title(window_title: str) -> str:
+    """Linear-time single-pass equivalent of ``re.sub(r'\\s*\\[@[^\\]]*\\]', '', window_title).strip()``."""
     if not window_title:
         return ""
     if "[@" not in window_title:
         return window_title.strip()
-    return re.sub(r"\s*\[@[^\]]*\]", "", window_title).strip()
+    parts: list[str] = []
+    pos = 0
+    while True:
+        lb = window_title.find("[@", pos)
+        if lb == -1:
+            parts.append(window_title[pos:])
+            break
+        rb = window_title.find("]", lb + 2)
+        if rb == -1:
+            parts.append(window_title[pos:])
+            break
+        cut = lb
+        while cut > pos and window_title[cut - 1].isspace():
+            cut -= 1
+        parts.append(window_title[pos:cut])
+        pos = rb + 1
+    return "".join(parts).strip()
 
 
 def _extract_et_target_from_argv(argv: Sequence[str]) -> tuple[str, bool]:
@@ -554,14 +576,20 @@ def _parse_title_remote_hints(
 
 
 _WIN_SHELL_DRIVE_TITLE_RE = re.compile(
-    r"^(?:PS\s+)?(?P<cwd>[A-Za-z]:[/\\][^\x00-\x1f\x7f-\x9f]*?)(?:\s*>+)?$",
+    r"^(?:PS\s+)?(?P<cwd>[A-Za-z]:[/\\][^\x00-\x1f\x7f-\x9f]*)$",
     re.IGNORECASE,
 )
 _WIN_SHELL_PREFIXED_CWD_RE = re.compile(
     r"^(?:pwsh|powershell|cmd)\s*[·|]\s*"
-    r"(?P<cwd>(?:~(?:[/\\][^\x00-\x1f\x7f-\x9f]*)?|[A-Za-z]:[/\\][^\x00-\x1f\x7f-\x9f]*?))(?:\s*>+)?$",
+    r"(?P<cwd>(?:~(?:[/\\][^\x00-\x1f\x7f-\x9f]*)?|[A-Za-z]:[/\\][^\x00-\x1f\x7f-\x9f]*))$",
     re.IGNORECASE,
 )
+
+
+def _strip_win_shell_prompt_gt(text: str) -> str:
+    if text.endswith(">"):
+        return text.rstrip(">").rstrip()
+    return text
 
 
 def extract_local_prompt_cwd(
@@ -582,7 +610,8 @@ def extract_local_prompt_cwd(
         if h_low in local_hostnames:
             return _clean_extracted_cwd(m_uh.group("cwd"))
     if allow_windows_shell:
-        m_win = _WIN_SHELL_PREFIXED_CWD_RE.match(prefixed) or _WIN_SHELL_DRIVE_TITLE_RE.match(prefixed)
+        win_body = _strip_win_shell_prompt_gt(prefixed)
+        m_win = _WIN_SHELL_PREFIXED_CWD_RE.match(win_body) or _WIN_SHELL_DRIVE_TITLE_RE.match(win_body)
         if m_win:
             cand = (m_win.group("cwd") or "").strip()
             if (

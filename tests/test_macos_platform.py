@@ -10771,6 +10771,37 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         finally:
             plat.close()
 
+    def test_append_tmux_pane_title_passes_utf8_replace_under_c_locale(self) -> None:
+        """T1-2: tmux list-clients and display-message pass encoding='utf-8', errors='replace'."""
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "LC_ALL": "C", "LANG": "C", "TMUX": "/tmp/tmux-501/default,1,0"}
+            plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td))
+            try:
+                seen_kwargs: list[dict[str, object]] = []
+
+                def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                    seen_kwargs.append(dict(kwargs))
+                    if "list-clients" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd, 0, "/dev/ttys001|AVI_FS|claude [#a1b2c3d4] · 中文标题\n", ""
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, "agy [#deadbeef] · 调试会话\n", "")
+
+                with (
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                    mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_run),
+                ):
+                    out1 = plat._append_tmux_pane_title("Terminal", "Terminal", APPLE_TERMINAL_BUNDLE_ID, client_tty="/dev/ttys001")
+                    out2 = plat._append_tmux_pane_title("Terminal", "Terminal", APPLE_TERMINAL_BUNDLE_ID, client_tty="")
+                self.assertIn("· 中文标题", out1)
+                self.assertIn("· 调试会话", out2)
+                self.assertEqual(len(seen_kwargs), 2)
+                for kw in seen_kwargs:
+                    self.assertEqual(kw.get("encoding"), "utf-8")
+                    self.assertEqual(kw.get("errors"), "replace")
+            finally:
+                plat.close()
+
 
 if __name__ == "__main__":
     unittest.main()

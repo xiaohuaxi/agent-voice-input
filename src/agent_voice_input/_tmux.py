@@ -566,6 +566,7 @@ def deliver_via_tmux_buffer(
                 input=text,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 env=env_dict,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

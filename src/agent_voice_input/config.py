@@ -1316,6 +1316,8 @@ def _is_macbook_laptop(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=0.5,
             check=False,
         )
@@ -1333,6 +1335,8 @@ def _is_macbook_laptop(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=0.5,
             check=False,
         )

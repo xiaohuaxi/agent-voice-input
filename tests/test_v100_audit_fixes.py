@@ -492,13 +492,14 @@ class TestV100AuditFixes(unittest.TestCase):
         # When powershell.exe is present (WSL2 host), also execute the real PowerShell Get-TitleSessionToken
         ps_exe = resolve_powershell_exe(os.environ)
         if ps_exe:
-            start_idx = ps1_text.index("function Get-TitleSessionToken([string]$title) {")
+            start_idx = ps1_text.index("function Remove-TitleHostTags([string]$title) {")
             end_idx = ps1_text.index("\ntry {", start_idx)
             fn_src = ps1_text[start_idx:end_idx]
             with tempfile.TemporaryDirectory() as td:
                 harness = Path(td) / "check_tokens.ps1"
                 harness.write_text(
-                    fn_src
+                    '$ErrorActionPreference = "Stop"\n'
+                    + fn_src
                     + "\n$raw = [Console]::In.ReadToEnd()\n"
                     + "$items = ConvertFrom-Json $raw\n"
                     + "$out = @()\n"

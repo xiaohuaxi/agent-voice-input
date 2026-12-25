@@ -2282,15 +2282,33 @@ def _read_trusted_registry_json(reg_file: Path) -> dict[str, Any] | None:
     return obj if isinstance(obj, dict) else None
 
 
+def _strip_host_tags_linear(title: str) -> str:
+    if "[@" not in title:
+        return title.strip()
+    parts: list[str] = []
+    pos = 0
+    while True:
+        lb = title.find("[@", pos)
+        if lb == -1:
+            parts.append(title[pos:])
+            break
+        rb = title.find("]", lb + 2)
+        if rb == -1:
+            parts.append(title[pos:])
+            break
+        cut = lb
+        while cut > pos and title[cut - 1].isspace():
+            cut -= 1
+        parts.append(title[pos:cut])
+        pos = rb + 1
+    return "".join(parts).strip()
+
+
 def _parse_title_hint(title: str) -> tuple[str, bool, str | None, bool]:
     """Return ``(token, is_full_uuid, cli, explicit_cli)``."""
     if not title:
         return "", False, None, False
-    clean = (
-        re.sub(r"\s*\[@[^\]]*\]", "", title).strip()
-        if "[@" in title
-        else title.strip()
-    )
+    clean = _strip_host_tags_linear(title)
     if not clean:
         return "", False, None, False
     pm = list(_PREFIXED_TAG_RE.finditer(clean))

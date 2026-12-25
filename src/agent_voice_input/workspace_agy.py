@@ -80,10 +80,10 @@ _AGY_WIN_QUOTED_PATH_RE = re.compile(
     r"""(?:"((?:[A-Za-z]:[/\\]|[/\\]{2})[^"\r\n<>]+)"|'((?:[A-Za-z]:[/\\]|[/\\]{2})[^'\r\n<>]+)'|`((?:[A-Za-z]:[/\\]|[/\\]{2})[^`\r\n<>]+)`)"""
 )
 _AGY_WIN_LINE_PATH_RE = re.compile(
-    r"^\s*(?:[-*]\s+|[A-Za-z][A-Za-z0-9 _-]{0,40}:\s+)?((?:[A-Za-z]:[/\\]|[/\\]{2})[^\r\n<>\"'`]+?)\s*$"
+    r"^\s*(?:[-*]\s+|[A-Za-z][A-Za-z0-9 _-]{0,40}:\s+)?((?:[A-Za-z]:[/\\]|[/\\]{2})[^\r\n<>\"'`]+)$"
 )
 _AGY_WIN_LIST_SEP_RE = re.compile(
-    r"\s*[,;]\s*(?=[A-Za-z]:[/\\]|[/\\]{2}|file://|vscode-remote://)",
+    r"(?<!\s)\s*[,;]\s*(?=[A-Za-z]:[/\\]|[/\\]{2}|file://|vscode-remote://)",
     re.IGNORECASE,
 )
 _AGY_WIN_EMBEDDED_PATH_START_RE = re.compile(r"[\s,;\"'=\[({`](?:[A-Za-z]:[/\\]|[/\\])")
@@ -91,7 +91,7 @@ _AGY_WIN_TRAILING_PROSE_AFTER_EXT_RE = re.compile(
     r"(?:\.[A-Za-z][A-Za-z0-9]{0,7}|#L\d+(?:-L?\d+)?)[ \t]+\S"
 )
 _AGY_WIN_TRAILING_PROSE_WORD_RE = re.compile(
-    r"[ \t]+(?:(?i:and|or)\b|[—–|]|->|=>)"
+    r"(?<![ \t])[ \t]+(?:(?i:and|or)\b|[—–|]|->|=>)"
 )
 _AGY_WIN_DRIVE_START_RE = re.compile(r"(?:^|[\s,;\"'=\[({`])[A-Za-z]:[/\\]")
 _AGY_WIN_INLINE_PROSE_TAIL_OK_RE = re.compile(
@@ -316,7 +316,7 @@ def _extract_paths_from_metadata_block(
             if qval:
                 line_quoted.append(qval)
         work = _AGY_WIN_QUOTED_PATH_RE.sub(" ", work)
-        if not line_uris and not line_quoted and (m_line := _AGY_WIN_LINE_PATH_RE.match(work)):
+        if not line_uris and not line_quoted and (m_line := _AGY_WIN_LINE_PATH_RE.match(work.rstrip())):
             cand = m_line.group(1)
             parts = _AGY_WIN_LIST_SEP_RE.split(cand)
             if parts and all(

@@ -2926,6 +2926,79 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 finally:
                     ctrl.close()
 
+    def test_enqueue_thread_start_failure_rolls_back_thread_slot(self) -> None:
+        """T2-3 / P1-2: Thread.start() failure rolls back self._thread AND queued item so failed text never ghost-pastes."""
+        win = _ghostty_win()
+        delivered_evt = threading.Event()
+        delivered: list[str] = []
+        probe_state = {"returned": False}
+
+        def _probe(*_a, **_kw):
+            if not probe_state["returned"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=11, key_down_count=1)
+
+        ctrl = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=_probe,
+            deliver_fn=lambda txt, _w, **_kw: (delivered.append(txt), "pasted")[1],
+            root_cancel_token=CancelToken(),
+            on_pasted_after=lambda *_a: delivered_evt.set(),
+            poll_interval_sec=0.01,
+            settle_sec=0.0,
+        )
+        try:
+            # 1. RuntimeError during Thread.start(): returns False (preserves clipboard fallback),
+            #    clears _thread AND removes the failed item + empty slot cleanly.
+            with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                ok_first = ctrl.enqueue(
+                    origin_win=win,
+                    text="first",
+                    seq_id=1,
+                    fallback_id=10,
+                    shim_instance_id=1,
+                    timeout_sec=60,
+                )
+            self.assertFalse(ok_first)
+            self.assertIsNone(ctrl._thread)
+            self.assertEqual(ctrl.pending_count(), 0)
+            self.assertFalse(ctrl.is_armed())
+
+            # 2. Non-Exception BaseException (e.g. KeyboardInterrupt) also rolls back state and re-raises.
+            with mock.patch.object(threading.Thread, "start", side_effect=KeyboardInterrupt("interrupted")):
+                with self.assertRaises(KeyboardInterrupt):
+                    ctrl.enqueue(
+                        origin_win=win,
+                        text="interrupted-item",
+                        seq_id=2,
+                        fallback_id=10,
+                        shim_instance_id=1,
+                        timeout_sec=60,
+                    )
+            self.assertIsNone(ctrl._thread)
+            self.assertEqual(ctrl.pending_count(), 0)
+
+            # 3. Subsequent enqueue starts a fresh worker and delivers ONLY "second" (never "first").
+            self.assertTrue(
+                ctrl.enqueue(
+                    origin_win=win,
+                    text="second",
+                    seq_id=3,
+                    fallback_id=11,
+                    shim_instance_id=1,
+                    timeout_sec=60,
+                )
+            )
+            self.assertIsNotNone(ctrl._thread)
+            self.assertEqual(ctrl.pending_count(), 1)
+            probe_state["returned"] = True
+            ctrl.wake()
+            self.assertTrue(delivered_evt.wait(timeout=3.0))
+            self.assertEqual(delivered, ["second"])
+        finally:
+            ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

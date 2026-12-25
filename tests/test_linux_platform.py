@@ -8897,6 +8897,48 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
             finally:
                 plat.close()
 
+    def test_xprop_and_pactl_decode_utf8_and_invalid_bytes_under_c_locale(self) -> None:
+        """T1-2: _run_xprop and _probe_pulse_with_pactl pass encoding='utf-8', errors='replace' under LC_ALL=C."""
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "bin"
+            fake_bin.mkdir()
+            fake_xprop = fake_bin / "xprop"
+            fake_xprop.write_bytes(
+                b"#!/bin/sh\n"
+                b"printf 'WM_NAME = \"claude [#a1b2c3d4] \xc2\xb7 \xe4\xb8\xad\xe6\x96\x87\xe6\xa0\x87\xe9\xa2\x98\"\\n\\377\\376\\n'\n"
+            )
+            os.chmod(fake_xprop, 0o755)
+            fake_pactl = fake_bin / "pactl"
+            fake_pactl.write_bytes(
+                b"#!/bin/sh\n"
+                b'if [ "$1" = "get-default-source" ]; then\n'
+                b"  printf 'bluez_input.01\\n'\n"
+                b'elif [ "$1" = "list" ]; then\n'
+                b"  printf 'Source #1\\n\\tName: bluez_input.01\\n\\tDescription: \xe5\xbc\xa0\xe4\xb8\x89\xe7\x9a\x84 AirPods \xc2\xb7 \xe8\x93\x9d\xe7\x89\x99\\n\\tState: RUNNING\\n\\377\\n'\n"
+                b"fi\n"
+            )
+            os.chmod(fake_pactl, 0o755)
+
+            c_env = {**_X11_ENV, "PATH": f"{fake_bin}:/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"}
+            plat = platform_linux.LinuxPlatform(Config(), env=c_env)
+            try:
+                # Guard against 0.25s _probe_pulse_with_pactl step cap flaking under heavy CI CPU load.
+                with mock.patch(
+                    "agent_voice_input.platform_linux._step_timeout",
+                    side_effect=lambda cap_sec, deadline, **kwargs: max(float(cap_sec), 5.0),
+                ):
+                    xprop_out = plat._run_xprop(["-id", "0x1", "_NET_WM_NAME"], deadline=None, cap_sec=2.0)
+                    self.assertIn("· 中文标题", xprop_out)
+                    self.assertIn("\ufffd", xprop_out)
+
+                    ok, def_src, sources, err = platform_linux._probe_pulse_with_pactl(str(fake_pactl), env=c_env)
+                    self.assertTrue(ok, err)
+                    self.assertEqual(def_src, "bluez_input.01")
+                    self.assertEqual(len(sources), 1)
+                    self.assertIn("AirPods · 蓝牙", sources[0].description)
+            finally:
+                plat.close()
+
 
 if __name__ == "__main__":
     unittest.main()
