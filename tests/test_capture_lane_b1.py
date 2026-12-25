@@ -1542,7 +1542,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 from_shim=True,
                 ax_trusted=True,
             )
-            plat1._query_ghostty_terminal_ex = lambda *, deadline=None: (  # type: ignore[method-assign]
+            plat1._query_ghostty_terminal_ex = lambda *, deadline=None, **_kw: (  # type: ignore[method-assign]
                 "ok_front",
                 (
                     cur_split[0],
@@ -1625,7 +1625,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 from_shim=True,
                 ax_trusted=True,
             )
-            plat2._query_ghostty_terminal_ex = lambda *, deadline=None: (  # type: ignore[method-assign]
+            plat2._query_ghostty_terminal_ex = lambda *, deadline=None, **_kw: (  # type: ignore[method-assign]
                 ("ok_front", ("surf-B", "zsh", "/dev/ttys917", str(tmp), 956))
                 if ghostty_ready[0]
                 else ("unavailable", None)
@@ -1887,7 +1887,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat1._has_managed_shim = lambda: True  # type: ignore[method-assign]
             plat1._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
             plat1._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: p2_probe  # type: ignore[method-assign]
-            plat1._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
+            plat1._run_osascript = lambda args, *, timeout=2.5, **_kw: mock.Mock(  # type: ignore[method-assign]
                 returncode=0,
                 stdout=_APPLE_SEP.join(["surf-p1", "p1", "/dev/ttys918", str(tmp), "955", "0"]) + "\n",
                 stderr="",
@@ -1949,7 +1949,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat2 = MacOSPlatform(cfg, env=env, cache_dir=tmp / "c2")
             clip2: list[str] = []
             plat2._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: p2_probe  # type: ignore[method-assign]
-            plat2._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
+            plat2._run_osascript = lambda args, *, timeout=2.5, **_kw: mock.Mock(  # type: ignore[method-assign]
                 returncode=1, stdout="", stderr="Not authorized (-1743)"
             )
             plat2._copy_to_clipboard = lambda txt, **_kw: (clip2.append(txt), True)[1]  # type: ignore[method-assign]
@@ -2002,7 +2002,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat3._has_managed_shim = lambda: True  # type: ignore[method-assign]
             plat3._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
             plat3._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: p2_probe  # type: ignore[method-assign]
-            plat3._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
+            plat3._run_osascript = lambda args, *, timeout=2.5, **_kw: mock.Mock(  # type: ignore[method-assign]
                 returncode=0,
                 stdout="not_frontmost\n",
                 stderr="",
@@ -2129,7 +2129,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 plat4._has_managed_shim = lambda: True  # type: ignore[method-assign]
                 plat4._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
                 plat4._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: p2_probe  # type: ignore[method-assign]
-                plat4._run_osascript = lambda args, *, timeout=2.5, _r=osa_res: _r  # type: ignore[method-assign]
+                plat4._run_osascript = lambda args, *, timeout=2.5, _r=osa_res, **_kw: _r  # type: ignore[method-assign]
                 plat4._resolve_tmux_exe = lambda: "/opt/homebrew/bin/tmux"  # type: ignore[method-assign]
                 plat4._deliver_via_tmux_buffer = lambda *a, **kw: (tmux_calls4.append(dict(kw)), True)[1]  # type: ignore[method-assign]
                 plat4._shim_rpc = lambda payload, **_kw: (  # type: ignore[method-assign]
@@ -2211,7 +2211,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 app_instances=1,
             )
             plat5._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p1_probe  # type: ignore[method-assign]
-            plat5._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
+            plat5._run_osascript = lambda args, *, timeout=2.5, **_kw: mock.Mock(  # type: ignore[method-assign]
                 returncode=0,
                 stdout=_APPLE_SEP.join(["surf-p1", "zsh", "/dev/ttys001", str(tmp), "0", "1"]) + "\n",
                 stderr="",

@@ -3730,7 +3730,7 @@ class _OriginWindowProbe:
         self._platform = platform
         self._trigger_win = trigger_win
         self._resolver = getattr(platform, "resolve_foreground_window", None)
-        self._cancel_token = cancel_token
+        self._cancel_token: CancelToken = cancel_token if cancel_token is not None else CancelToken()
         self._immediate: ForegroundWindow | None = None
         self._box: list[ForegroundWindow | None] = [None]
         self._err: list[BaseException | None] = [None]
@@ -3761,13 +3761,20 @@ class _OriginWindowProbe:
         def _bg() -> None:
             final_win: ForegroundWindow | None = None
             try:
-                if self._cancel_token is not None and self._cancel_token.is_cancelled():
+                if self._cancel_token.is_cancelled():
                     return
                 if res_fn is not None:
-                    sampled = res_fn(trigger_win)
+                    if getattr(res_fn, "_accepts_cancel_token", False) is True:
+                        sampled = res_fn(trigger_win, cancel_token=self._cancel_token)
+                    else:
+                        sampled = res_fn(trigger_win)
                     final_win = self._finalize_sampled(sampled, require_identity=True)
                 else:
-                    sampled = self._platform.get_foreground_window()
+                    get_fg = self._platform.get_foreground_window
+                    if getattr(get_fg, "_accepts_cancel_token", False) is True:
+                        sampled = get_fg(cancel_token=self._cancel_token)
+                    else:
+                        sampled = get_fg()
                     final_win = self._finalize_sampled(sampled, require_identity=False)
                 self._capture_grokbot_origin(final_win)
                 self._box[0] = final_win
@@ -3778,7 +3785,7 @@ class _OriginWindowProbe:
             if (
                 final_win is not None
                 and on_resolved is not None
-                and (self._cancel_token is None or not self._cancel_token.is_cancelled())
+                and not self._cancel_token.is_cancelled()
             ):
                 try:
                     on_resolved(final_win)
@@ -3860,8 +3867,7 @@ class _OriginWindowProbe:
         return None
 
     def cancel(self, reason: str = "cancelled") -> None:
-        if self._cancel_token is not None:
-            self._cancel_token.cancel(reason)
+        self._cancel_token.cancel(reason)
 
     def resolve(
         self, timeout_sec: float, *, cancel_token: CancelToken | None = None
@@ -3875,7 +3881,7 @@ class _OriginWindowProbe:
             return self._drifted_fallback()
         if not done.is_set():
             eff_tok = cancel_token if cancel_token is not None else self._cancel_token
-            if eff_tok is not None and self._cancel_token is not None and eff_tok is not self._cancel_token:
+            if eff_tok is not self._cancel_token:
                 hid = eff_tok.register_abort(lambda: self._cancel_token.cancel(eff_tok.reason or "cancelled"))
                 try:
                     finished = wait_event(done, timeout=timeout_sec, cancel_token=eff_tok)
@@ -3884,6 +3890,8 @@ class _OriginWindowProbe:
             else:
                 finished = wait_event(done, timeout=timeout_sec, cancel_token=eff_tok)
             if not finished:
+                reason = (eff_tok.reason or "cancelled") if eff_tok.is_cancelled() else "timeout"
+                self.cancel(reason)
                 return self._drifted_fallback()
         if self._err[0] is not None or self._box[0] is None:
             return self._drifted_fallback()

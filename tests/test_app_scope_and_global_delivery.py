@@ -1079,6 +1079,37 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
                 },
                 cache_dir=Path(td) / "cache",
             )
+            orig_run_osa = plat._run_osascript
+
+            def fake_osa(
+                args: list[str],
+                *,
+                timeout: float = 2.5,
+                language: str | None = None,
+                input_text: str | None = None,
+                cancel_token: object = None,
+                cancellable: bool = False,
+                respect_shutdown: bool | None = None,
+            ) -> subprocess.CompletedProcess[str] | None:
+                if cancellable:
+                    w = cur_fg[0]
+                    return subprocess.CompletedProcess(
+                        ["osascript", *args],
+                        0,
+                        _APPLE_SEP.join([w.process, w.bundle_id, str(w.pid), w.title]) + "\n",
+                        "",
+                    )
+                return orig_run_osa(
+                    args,
+                    timeout=timeout,
+                    language=language,
+                    input_text=input_text,
+                    cancel_token=cancel_token,  # type: ignore[arg-type]
+                    cancellable=False,
+                    respect_shutdown=respect_shutdown,
+                )
+
+            plat._run_osascript = fake_osa  # type: ignore[method-assign]
             plat.beep = lambda kind: beeps.append(kind)  # type: ignore[method-assign]
             plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
 

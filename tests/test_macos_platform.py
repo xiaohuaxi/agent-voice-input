@@ -1,11 +1,14 @@
 """Offline isolated unit tests (plus Swift --self-check compile guard) for macOS + Ghostty support."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +29,63 @@ def _is_ci() -> bool:
         os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
         or os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}
     )
+
+
+def _make_fake_popen_from_run(fake_run: Callable[..., Any]) -> Callable[..., Any]:
+    """Adapt a test's ``subprocess.run`` stub for cancellable ``subprocess.Popen`` osascript calls."""
+    orig_popen = subprocess.Popen
+
+    def _fake_popen(cmd: list[str], **kw: Any) -> Any:
+        exe = Path(cmd[0]).name if cmd else ""
+        if exe != "osascript":
+            return orig_popen(cmd, **kw)
+        res = fake_run(
+            cmd,
+            stdin=kw.get("stdin"),
+            input=None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=kw.get("env"),
+            timeout=2.5,
+            check=False,
+        )
+        out_r, out_w = os.pipe()
+        err_r, err_w = os.pipe()
+        out_b = res.stdout.encode("utf-8") if isinstance(res.stdout, str) else (res.stdout or b"")
+        err_b = res.stderr.encode("utf-8") if isinstance(res.stderr, str) else (res.stderr or b"")
+        if out_b:
+            os.write(out_w, out_b)
+        os.close(out_w)
+        if err_b:
+            os.write(err_w, err_b)
+        os.close(err_w)
+        proc = mock.Mock(
+            pid=0,
+            returncode=res.returncode,
+            stdin=None,
+            stdout=os.fdopen(out_r, "rb", 0),
+            stderr=os.fdopen(err_r, "rb", 0),
+        )
+        proc.poll.side_effect = lambda: proc.returncode
+        proc.wait.side_effect = lambda timeout=None: proc.returncode
+        return proc
+
+    return _fake_popen
+
+
+@contextlib.contextmanager
+def _patch_macos_subproc(side_effect: Callable[..., Any], *, global_run: bool = False):
+    run_target = "subprocess.run" if global_run else "agent_voice_input.platform_macos.subprocess.run"
+    with (
+        mock.patch(run_target, side_effect=side_effect),
+        mock.patch(
+            "agent_voice_input.platform_macos.subprocess.Popen",
+            side_effect=_make_fake_popen_from_run(side_effect),
+        ),
+    ):
+        yield
 
 from agent_voice_input import __version__, cli as cli_mod  # noqa: E402
 from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
@@ -240,8 +300,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, "", "")
                 raise AssertionError(f"unexpected subprocess call: {cmd}")
 
-            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), mock.patch(
-                "agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run
+            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), _patch_macos_subproc(
+                fake_run
             ):
                 plat = MacOSPlatform(
                     Config(refiner=RefinerConfig(provider="off")),
@@ -361,7 +421,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td, mock.patch(
             "agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"
-        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run):
+        ), _patch_macos_subproc(fake_run):
             plat = MacOSPlatform(cfg, env={"HOME": td}, cache_dir=Path(td) / "cache")
             plat.beep = lambda kind: beeps.append(kind)  # type: ignore[method-assign]
 
@@ -449,7 +509,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, mock.patch(
             "agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"
-        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run):
+        ), _patch_macos_subproc(fake_run):
             # 1. Missing Accessibility when reading AXTitle -> gracefully returns empty title without raising
             cur_app[:] = ["iTerm2", "com.googlecode.iterm2", "512", ""]
             plat = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "cache")
@@ -867,8 +927,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 raise AssertionError(f"unexpected cmd: {cmd}")
 
             origin_g = ForegroundWindow(0, "Ghostty", "codex", GHOSTTY_BUNDLE_ID, surface_id="surf-priv-1")
-            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), mock.patch(
-                "agent_voice_input.platform_macos.subprocess.run", side_effect=fake_osa_leak
+            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), _patch_macos_subproc(
+                fake_osa_leak
             ):
                 plat_priv = MacOSPlatform(Config(refiner=RefinerConfig(provider="off")), env=env, cache_dir=tmp / "cache")
                 out_priv = plat_priv.deliver_text(sensitive_speech, seq_id=1, origin_window=origin_g)
@@ -927,8 +987,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 0, "claude [#11111111]\n", "")
                 raise AssertionError(f"unexpected cmd: {cmd}")
 
-            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), mock.patch(
-                "agent_voice_input.platform_macos.subprocess.run", side_effect=fake_ghostty_fallback
+            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), _patch_macos_subproc(
+                fake_ghostty_fallback
             ):
                 plat_fb = MacOSPlatform(Config(), env=env, cache_dir=tmp / "cache")
                 # Unknown instance count (no shim, app_instances==0) + -1743 fails closed
@@ -1052,8 +1112,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, "", "")
                 raise AssertionError(f"unexpected cmd: {cmd}")
 
-            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), mock.patch(
-                "agent_voice_input.platform_macos.subprocess.run", side_effect=fake_iterm_once
+            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), _patch_macos_subproc(
+                fake_iterm_once
             ):
                 plat_once = MacOSPlatform(Config(refiner=RefinerConfig(provider="off")), env=env, cache_dir=tmp / "cache")
                 real_win = plat_once.get_foreground_window()
@@ -1176,8 +1236,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             # 1. run_pipeline_once wires win.tty / win.cwd / win.pid into SessionTracker.sync_session
             stub_asr = _StubAsr("检查 split_alpha_router.py")
-            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), mock.patch(
-                "subprocess.run", side_effect=fake_subproc
+            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), _patch_macos_subproc(
+                fake_subproc, global_run=True
             ):
                 plat = MacOSPlatform(Config(refiner=RefinerConfig(provider="off")), env=env, cache_dir=tmp / "cache")
                 tracker = SessionTracker(home_dir=home, env=env, runtime_dir=rt, proc_root=tmp / "noproc")
@@ -1314,8 +1374,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, empty, empty)
                 raise AssertionError(f"unexpected subprocess call: {cmd}")
 
-            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), mock.patch(
-                "agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run
+            with mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"), _patch_macos_subproc(
+                fake_run
             ):
                 plat = MacOSPlatform(
                     Config(audio=AudioConfig(beep=True), refiner=RefinerConfig(provider="off")),
@@ -3364,7 +3424,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"),
-                mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_term_run),
+                _patch_macos_subproc(fake_term_run),
             ):
                 plat = MacOSPlatform(Config(), env=env, cache_dir=tmp / "cache")
 
@@ -4438,7 +4498,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, mock.patch(
             "agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"
-        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run):
+        ), _patch_macos_subproc(fake_run):
             tmp = Path(td)
             env = {"HOME": str(tmp), "AGENT_VOICE_INPUT_SWIFTC": "none"}
             plat = MacOSPlatform(Config(refiner=RefinerConfig(provider="off")), env=env, cache_dir=tmp / "cache")
@@ -4562,7 +4622,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, mock.patch(
             "agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"
-        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run):
+        ), _patch_macos_subproc(fake_run):
             plat = MacOSPlatform(
                 Config(),
                 env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"},
@@ -5000,7 +5060,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, mock.patch(
             "agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"
-        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run):
+        ), _patch_macos_subproc(fake_run):
             plat = MacOSPlatform(
                 Config(),
                 env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"},
@@ -5281,7 +5341,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 osa_mode = ["denied"]
                 fake_now = [100.0]
 
-                def _fake_osa(_args: list[str], *, timeout: float = 2.5) -> subprocess.CompletedProcess[str]:
+                def _fake_osa(_args: list[str], *, timeout: float = 2.5, **_kw: Any) -> subprocess.CompletedProcess[str]:
                     del timeout
                     if osa_mode[0] == "denied":
                         return subprocess.CompletedProcess(["osascript"], 1, "", "execution error: Not authorized (-1743)")
@@ -5418,7 +5478,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"),
-                mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run),
+                _patch_macos_subproc(fake_run),
                 mock.patch("agent_voice_input.platform_macos.time.monotonic", side_effect=lambda: fake_now[0]),
                 mock.patch("agent_voice_input.platform_macos.time.sleep", side_effect=fake_sleep),
             ):
@@ -5955,7 +6015,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     try:
                         with (
                             mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"),
-                            mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run),
+                            _patch_macos_subproc(fake_run),
                         ):
                             out_cancel = plat_flush.deliver_text(
                                 f"排空前禁止提前粘贴_{case_idx}",
@@ -6054,7 +6114,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 plat._shim_rpc = alt_fail_rpc  # type: ignore[method-assign]
                 with (
                     mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"),
-                    mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run),
+                    _patch_macos_subproc(fake_run),
                     mock.patch("agent_voice_input.platform_macos.time.monotonic", side_effect=lambda: fake_now[0]),
                     mock.patch("agent_voice_input.platform_macos.time.sleep", side_effect=fake_sleep),
                 ):
@@ -6108,7 +6168,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 plat._shim_rpc = recover_rpc  # type: ignore[method-assign]
                 with (
                     mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"),
-                    mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_run),
+                    _patch_macos_subproc(fake_run),
                     mock.patch("agent_voice_input.platform_macos.time.monotonic", side_effect=lambda: fake_now[0]),
                     mock.patch("agent_voice_input.platform_macos.time.sleep", side_effect=fake_sleep),
                 ):
@@ -6468,6 +6528,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     timeout: float = 2.5,
                     language: str | None = None,
                     input_text: str | None = None,
+                    **_kw: Any,
                 ):
                     del timeout, language, input_text
                     script = args[1] if len(args) > 1 else ""
@@ -7147,13 +7208,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 #          and accepts both ok_front and ok_unknown for single-instance Ghostty.
                 stub_info = ("surf-stub", "zsh", "/dev/ttys009", str(tmp), 1234)
                 with mock.patch.object(
-                    plat, "_query_ghostty_terminal_ex", side_effect=lambda *, deadline=None: ("ok_front", stub_info)
+                    plat, "_query_ghostty_terminal_ex", side_effect=lambda *, deadline=None, **_kw: ("ok_front", stub_info)
                 ):
                     res_kw = plat._resolve_ghostty_focus(app_pid=901, app_hwnd=101, app_instances=1, deadline=999.0)
                 self.assertEqual(res_kw.kind, "surface")
                 self.assertEqual(res_kw.info, stub_info)
                 with mock.patch.object(
-                    plat, "_query_ghostty_terminal_ex", side_effect=lambda *, deadline=None: ("ok_unknown", stub_info)
+                    plat, "_query_ghostty_terminal_ex", side_effect=lambda *, deadline=None, **_kw: ("ok_unknown", stub_info)
                 ):
                     res_unk = plat._resolve_ghostty_focus(app_pid=901, app_hwnd=101, app_instances=1, deadline=999.0)
                 self.assertEqual(res_unk.kind, "surface")
@@ -10799,6 +10860,779 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 for kw in seen_kwargs:
                     self.assertEqual(kw.get("encoding"), "utf-8")
                     self.assertEqual(kw.get("errors"), "replace")
+            finally:
+                plat.close()
+
+
+_FAKE_OSASCRIPT_WORKER_PY = r"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+mode = os.environ.get("FAKE_OSA_MODE", "block_with_grandchild")
+ready_file = os.environ.get("FAKE_OSA_READY_FILE", "")
+release_file = os.environ.get("FAKE_OSA_RELEASE_FILE", "")
+marker_file = os.environ.get("FAKE_OSA_MARKER_FILE", "")
+done_file = os.environ.get("FAKE_OSA_DONE_FILE", "")
+
+
+def _write_json_atomic(path: str, payload: dict) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    os.replace(tmp, path)
+
+
+if mode == "marker":
+    if marker_file:
+        _write_json_atomic(marker_file, {"pid": os.getpid()})
+    sys.stdout.write("unexpected\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+if mode == "delayed_ok":
+    if ready_file:
+        _write_json_atomic(ready_file, {"pid": os.getpid(), "pgid": os.getpgrp()})
+    deadline = time.monotonic() + 10.0
+    while release_file and not os.path.exists(release_file) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if not sys.stdin.isatty():
+        try:
+            _ = sys.stdin.read()
+        except Exception:
+            pass
+    sys.stdout.write("ok\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+if mode == "block_solo":
+    if ready_file:
+        _write_json_atomic(ready_file, {"pid": os.getpid(), "pgid": os.getpgrp()})
+    time.sleep(30.0)
+    if done_file:
+        _write_json_atomic(done_file, {"pid": os.getpid()})
+    sys.exit(0)
+
+if mode == "hold_pipe_escaped_descendant":
+    escaped_code = (
+        "import os, sys, time; "
+        "rf = sys.argv[1]; "
+        "dl = time.monotonic() + 10.0; "
+        "exec('while not os.path.exists(rf) and time.monotonic() < dl: time.sleep(0.01)')"
+    )
+    esc = subprocess.Popen(
+        [sys.executable, "-c", escaped_code, release_file],
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    if ready_file:
+        _write_json_atomic(
+            ready_file,
+            {"pid": os.getpid(), "pgid": os.getpgrp(), "escaped_pid": esc.pid},
+        )
+    time.sleep(30.0)
+    sys.exit(0)
+
+gc = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30.0)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+try:
+    if ready_file:
+        _write_json_atomic(
+            ready_file,
+            {"pid": os.getpid(), "pgid": os.getpgrp(), "grandchild_pid": gc.pid},
+        )
+    time.sleep(30.0)
+    if done_file:
+        _write_json_atomic(done_file, {"pid": os.getpid()})
+finally:
+    try:
+        gc.kill()
+        gc.wait(timeout=1.0)
+    except Exception:
+        pass
+"""
+
+
+@unittest.skipIf(os.name == "nt", "POSIX process groups required")
+class MacOSOsaScriptCancellableTests(unittest.TestCase):
+    """T3-1: Cancellable process-group isolation for read-only osascript & _OriginWindowProbe."""
+
+    @staticmethod
+    def _make_fake_osascript_bin(root: Path) -> Path:
+        bin_dir = root / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        worker_py = root / "fake_osascript_worker.py"
+        worker_py.write_text(_FAKE_OSASCRIPT_WORKER_PY, encoding="utf-8")
+        osa_sh = bin_dir / "osascript"
+        osa_sh.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(worker_py))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        osa_sh.chmod(0o755)
+        return bin_dir
+
+    @staticmethod
+    def _wait_ready_json(path: Path, timeout: float = 5.0) -> dict[str, Any]:
+        dl = time.monotonic() + timeout
+        while time.monotonic() < dl:
+            if path.is_file():
+                try:
+                    return json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+            time.sleep(0.01)
+        raise AssertionError(f"timed out waiting for fake osascript ready file: {path}")
+
+    @staticmethod
+    def _wait_pid_dead(pid: int, timeout: float = 5.0) -> bool:
+        dl = time.monotonic() + timeout
+        while time.monotonic() < dl:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            time.sleep(0.01)
+        return False
+
+    @staticmethod
+    def _cleanup_live_pids(live_pids: set[int]) -> None:
+        # Only signal PIDs that were never confirmed exited in the test body.
+        for pid in list(live_pids):
+            if pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                live_pids.discard(pid)
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            live_pids.discard(pid)
+
+    def test_osascript_cancellable_cancel_token_kills_pgroup_and_grandchild(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            ready_file = root / "ready.json"
+            done_file = root / "done.json"
+            env = {
+                "HOME": td,
+                "PATH": str(bin_dir),
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "FAKE_OSA_MODE": "block_with_grandchild",
+                "FAKE_OSA_READY_FILE": str(ready_file),
+                "FAKE_OSA_DONE_FILE": str(done_file),
+            }
+            plat = MacOSPlatform(Config(), env=env, cache_dir=root / "cache")
+            tok = CancelToken()
+            box: list[Any] = []
+            live_pids: set[int] = set()
+            th: threading.Thread | None = None
+            try:
+                th = threading.Thread(
+                    target=lambda: box.append(
+                        plat._run_osascript(
+                            ["-e", _FRONTMOST_APP_SCRIPT],
+                            timeout=20.0,
+                            cancel_token=tok,
+                            cancellable=True,
+                        )
+                    ),
+                    daemon=True,
+                )
+                th.start()
+                info = self._wait_ready_json(ready_file, timeout=5.0)
+                child_pid = int(info["pid"])
+                pgid = int(info["pgid"])
+                gc_pid = int(info["grandchild_pid"])
+                live_pids.update((child_pid, gc_pid))
+                self.assertEqual(pgid, child_pid)
+
+                t0 = time.monotonic()
+                tok.cancel("user_cancelled")
+                th.join(timeout=5.0)
+                elapsed = time.monotonic() - t0
+
+                self.assertFalse(th.is_alive())
+                self.assertEqual(box, [None])
+                self.assertLess(elapsed, 2.0)
+                self.assertFalse(done_file.exists())
+                self.assertTrue(self._wait_pid_dead(child_pid, timeout=5.0))
+                live_pids.discard(child_pid)
+                self.assertTrue(self._wait_pid_dead(gc_pid, timeout=5.0))
+                live_pids.discard(gc_pid)
+                self.assertEqual(len(tok._hooks), 0)
+                self.assertEqual(len(plat._shutdown_cancel_token._hooks), 0)
+            finally:
+                tok.cancel("test_cleanup")
+                plat.close()
+                if th is not None and th.is_alive():
+                    th.join(timeout=10.0)
+                self._cleanup_live_pids(live_pids)
+
+    def test_osascript_cancellable_begin_shutdown_and_close_kill_inflight_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            for idx, trigger in enumerate(("begin_shutdown", "close")):
+                ready_file = root / f"ready_{idx}.json"
+                done_file = root / f"done_{idx}.json"
+                env = {
+                    "HOME": td,
+                    "PATH": str(bin_dir),
+                    "AGENT_VOICE_INPUT_SWIFTC": "none",
+                    "FAKE_OSA_MODE": "block_with_grandchild",
+                    "FAKE_OSA_READY_FILE": str(ready_file),
+                    "FAKE_OSA_DONE_FILE": str(done_file),
+                }
+                plat = MacOSPlatform(Config(), env=env, cache_dir=root / f"cache_{idx}")
+                box: list[Any] = []
+                live_pids: set[int] = set()
+                seen_timeouts: list[float] = []
+                orig_run_osa = plat._run_osascript
+                th: threading.Thread | None = None
+
+                def _spy_run_osa(
+                    args: list[str],
+                    *,
+                    timeout: float = 2.5,
+                    language: str | None = None,
+                    input_text: str | None = None,
+                    cancel_token: Any = None,
+                    cancellable: bool = False,
+                    respect_shutdown: bool | None = None,
+                    _orig: Any = orig_run_osa,
+                    _seen: list[float] = seen_timeouts,
+                ) -> Any:
+                    _seen.append(float(timeout))
+                    return _orig(
+                        args,
+                        timeout=timeout,
+                        language=language,
+                        input_text=input_text,
+                        cancel_token=cancel_token,
+                        cancellable=cancellable,
+                        respect_shutdown=respect_shutdown,
+                    )
+
+                try:
+                    # Widen internal probe timeout to 15.0s so natural timeout can NEVER masquerade as fast cancellation.
+                    with (
+                        mock.patch("agent_voice_input.platform_macos._remaining_fg_timeout", return_value=15.0),
+                        mock.patch.object(plat, "_run_osascript", side_effect=_spy_run_osa),
+                    ):
+                        if trigger == "begin_shutdown":
+                            target = lambda p=plat, b=box: b.append(p._query_frontmost_probe(deadline=time.monotonic() + 20.0))
+                        else:
+                            target = lambda p=plat, b=box: b.append(p._query_ghostty_terminal_ex(deadline=time.monotonic() + 20.0))
+                        t_start = time.monotonic()
+                        th = threading.Thread(target=target, daemon=True)
+                        th.start()
+                        info = self._wait_ready_json(ready_file, timeout=5.0)
+                        child_pid = int(info["pid"])
+                        gc_pid = int(info["grandchild_pid"])
+                        live_pids.update((child_pid, gc_pid))
+
+                        t0 = time.monotonic()
+                        if trigger == "begin_shutdown":
+                            plat.begin_shutdown()
+                        else:
+                            plat.close()
+                        th.join(timeout=5.0)
+                        elapsed = time.monotonic() - t0
+                        total_elapsed = time.monotonic() - t_start
+
+                    self.assertFalse(th.is_alive(), trigger)
+                    self.assertEqual(seen_timeouts, [15.0], trigger)
+                    self.assertLess(elapsed, 2.0, trigger)
+                    self.assertLess(total_elapsed, 8.0, trigger)
+                    self.assertFalse(done_file.exists(), trigger)
+                    if trigger == "begin_shutdown":
+                        self.assertEqual(box, [_FrontmostProbeResult()])
+                    else:
+                        self.assertEqual(box, [("unavailable", None)])
+                    self.assertTrue(self._wait_pid_dead(child_pid, timeout=5.0), trigger)
+                    live_pids.discard(child_pid)
+                    self.assertTrue(self._wait_pid_dead(gc_pid, timeout=5.0), trigger)
+                    live_pids.discard(gc_pid)
+                    self.assertEqual(len(plat._shutdown_cancel_token._hooks), 0)
+                finally:
+                    plat.close()
+                    if th is not None and th.is_alive():
+                        th.join(timeout=10.0)
+                    self._cleanup_live_pids(live_pids)
+
+    def test_osascript_cancellable_timeout_kills_pgroup_and_reaps_cleanly(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            ready_file = root / "ready_timeout.json"
+            done_file = root / "done_timeout.json"
+            env = {
+                "HOME": td,
+                "PATH": str(bin_dir),
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "FAKE_OSA_MODE": "block_with_grandchild",
+                "FAKE_OSA_READY_FILE": str(ready_file),
+                "FAKE_OSA_DONE_FILE": str(done_file),
+            }
+            plat = MacOSPlatform(Config(), env=env, cache_dir=root / "cache")
+            tok = CancelToken()
+            live_pids: set[int] = set()
+            try:
+                # 1.5s timeout decouples POSIX Python cold-start latency from timeout target (blocked baseline = 30s).
+                res = plat._run_osascript(
+                    ["-e", _GHOSTTY_QUERY_SCRIPT],
+                    timeout=1.5,
+                    cancel_token=tok,
+                    cancellable=True,
+                )
+                self.assertIsNone(res)
+                self.assertFalse(done_file.exists())
+                self.assertTrue(ready_file.is_file(), "fake osascript must have started before timeout")
+                info = json.loads(ready_file.read_text(encoding="utf-8"))
+                child_pid = int(info["pid"])
+                gc_pid = int(info["grandchild_pid"])
+                live_pids.update((child_pid, gc_pid))
+
+                self.assertTrue(self._wait_pid_dead(child_pid, timeout=5.0))
+                live_pids.discard(child_pid)
+                self.assertTrue(self._wait_pid_dead(gc_pid, timeout=5.0))
+                live_pids.discard(gc_pid)
+                self.assertEqual(len(tok._hooks), 0)
+                self.assertEqual(len(plat._shutdown_cancel_token._hooks), 0)
+            finally:
+                plat.close()
+                self._cleanup_live_pids(live_pids)
+
+    def test_osascript_cancellable_killpg_error_falls_back_to_proc_kill_with_bounded_drain(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            ready_file = root / "ready_killpg_err.json"
+            done_file = root / "done_killpg_err.json"
+            env = {
+                "HOME": td,
+                "PATH": str(bin_dir),
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "FAKE_OSA_MODE": "block_solo",
+                "FAKE_OSA_READY_FILE": str(ready_file),
+                "FAKE_OSA_DONE_FILE": str(done_file),
+            }
+            plat = MacOSPlatform(Config(), env=env, cache_dir=root / "cache")
+            tok = CancelToken()
+            live_pids: set[int] = set()
+            try:
+                t0 = time.monotonic()
+                with mock.patch(
+                    "agent_voice_input.platform_macos.os.killpg",
+                    side_effect=PermissionError("simulated killpg EPERM"),
+                ):
+                    res = plat._run_osascript(
+                        ["-e", _FRONTMOST_APP_SCRIPT],
+                        timeout=1.5,
+                        cancel_token=tok,
+                        cancellable=True,
+                    )
+                elapsed = time.monotonic() - t0
+                self.assertIsNone(res)
+                self.assertFalse(done_file.exists())
+                self.assertLess(elapsed, 5.0)
+                self.assertTrue(ready_file.is_file())
+                child_pid = int(json.loads(ready_file.read_text(encoding="utf-8"))["pid"])
+                live_pids.add(child_pid)
+                self.assertTrue(self._wait_pid_dead(child_pid, timeout=5.0))
+                live_pids.discard(child_pid)
+                self.assertEqual(len(tok._hooks), 0)
+                self.assertEqual(len(plat._shutdown_cancel_token._hooks), 0)
+            finally:
+                plat.close()
+                self._cleanup_live_pids(live_pids)
+
+    def test_osascript_cancellable_cancel_with_held_pipe_exits_within_bounded_drain(self) -> None:
+        """P2-2: even if an escaped descendant keeps stdout write-end open after cancel, return within unified 0.5s drain."""
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            ready_file = root / "ready_held_pipe.json"
+            release_file = root / "release_escaped.flag"
+            env = {
+                "HOME": td,
+                "PATH": str(bin_dir),
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "FAKE_OSA_MODE": "hold_pipe_escaped_descendant",
+                "FAKE_OSA_READY_FILE": str(ready_file),
+                "FAKE_OSA_RELEASE_FILE": str(release_file),
+            }
+            plat = MacOSPlatform(Config(), env=env, cache_dir=root / "cache")
+            tok = CancelToken()
+            box: list[Any] = []
+            live_pids: set[int] = set()
+            th: threading.Thread | None = None
+            try:
+                th = threading.Thread(
+                    target=lambda: box.append(
+                        plat._run_osascript(
+                            ["-e", _FRONTMOST_APP_SCRIPT],
+                            timeout=15.0,
+                            cancel_token=tok,
+                            cancellable=True,
+                        )
+                    ),
+                    daemon=True,
+                )
+                th.start()
+                info = self._wait_ready_json(ready_file, timeout=5.0)
+                child_pid = int(info["pid"])
+                escaped_pid = int(info["escaped_pid"])
+                live_pids.update((child_pid, escaped_pid))
+
+                t0 = time.monotonic()
+                tok.cancel("user_cancelled")
+                th.join(timeout=5.0)
+                elapsed = time.monotonic() - t0
+
+                self.assertFalse(th.is_alive())
+                self.assertEqual(box, [None])
+                # Must cut to unified 0.5s drain rather than waiting out the 15.0s probe timeout.
+                self.assertLess(elapsed, 2.0)
+                self.assertTrue(self._wait_pid_dead(child_pid, timeout=5.0))
+                live_pids.discard(child_pid)
+                self.assertEqual(len(tok._hooks), 0)
+                self.assertEqual(len(plat._shutdown_cancel_token._hooks), 0)
+
+                release_file.write_text("go", encoding="utf-8")
+                self.assertTrue(self._wait_pid_dead(escaped_pid, timeout=5.0))
+                live_pids.discard(escaped_pid)
+            finally:
+                release_file.write_text("go", encoding="utf-8")
+                tok.cancel("test_cleanup")
+                plat.close()
+                if th is not None and th.is_alive():
+                    th.join(timeout=10.0)
+                self._cleanup_live_pids(live_pids)
+
+    def test_osascript_cancellable_pre_cancelled_does_not_spawn_subprocess(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            marker_file = root / "spawned.json"
+            env = {
+                "HOME": td,
+                "PATH": str(bin_dir),
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "FAKE_OSA_MODE": "marker",
+                "FAKE_OSA_MARKER_FILE": str(marker_file),
+            }
+            plat = MacOSPlatform(Config(), env=env, cache_dir=root / "cache")
+            try:
+                tok = CancelToken()
+                tok.cancel("already_cancelled")
+                self.assertIsNone(
+                    plat._run_osascript(
+                        ["-e", _FRONTMOST_APP_SCRIPT],
+                        timeout=5.0,
+                        cancel_token=tok,
+                        cancellable=True,
+                    )
+                )
+                self.assertFalse(marker_file.exists())
+
+                fg = plat.get_foreground_window(cancel_token=tok)
+                self.assertTrue(fg.origin_drifted)
+                fg_res = plat.resolve_foreground_window(None, cancel_token=tok)
+                self.assertTrue(fg_res.origin_drifted)
+                self.assertFalse(marker_file.exists())
+
+                plat.begin_shutdown()
+                self.assertIsNone(
+                    plat._run_osascript(
+                        ["-e", _FRONTMOST_AXTITLE_SCRIPT],
+                        timeout=5.0,
+                        cancellable=True,
+                    )
+                )
+                self.assertFalse(marker_file.exists())
+            finally:
+                plat.close()
+
+    def test_osascript_non_cancellable_side_effect_not_killed_by_cancel_or_shutdown(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            # Verify BOTH input_text!=None (Ghostty inputText) AND input_text=None (Cmd+V keystroke) stay non-cancellable.
+            for idx, (lang, inp) in enumerate((("JavaScript", "dictated text"), (None, None))):
+                ready_file = root / f"ready_se_{idx}.json"
+                release_file = root / f"release_se_{idx}.flag"
+                env = {
+                    "HOME": td,
+                    "PATH": str(bin_dir),
+                    "AGENT_VOICE_INPUT_SWIFTC": "none",
+                    "FAKE_OSA_MODE": "delayed_ok",
+                    "FAKE_OSA_READY_FILE": str(ready_file),
+                    "FAKE_OSA_RELEASE_FILE": str(release_file),
+                }
+                plat = MacOSPlatform(Config(), env=env, cache_dir=root / f"cache_se_{idx}")
+                tok = CancelToken()
+                box: list[Any] = []
+                live_pids: set[int] = set()
+                th: threading.Thread | None = None
+                try:
+                    th = threading.Thread(
+                        target=lambda p=plat, b=box, l=lang, i=inp, t=tok: b.append(
+                            p._run_osascript(
+                                ["-e", _CMD_V_SCRIPT if i is None else _GHOSTTY_INPUT_SCRIPT],
+                                timeout=10.0,
+                                language=l,
+                                input_text=i,
+                                cancel_token=t,
+                                cancellable=False,
+                            )
+                        ),
+                        daemon=True,
+                    )
+                    th.start()
+                    info = self._wait_ready_json(ready_file, timeout=5.0)
+                    child_pid = int(info["pid"])
+                    live_pids.add(child_pid)
+
+                    tok.cancel("cancelled")
+                    plat.begin_shutdown()
+                    # Side-effect osascript MUST remain alive until it completes on its own.
+                    os.kill(child_pid, 0)
+                    release_file.write_text("go", encoding="utf-8")
+                    th.join(timeout=5.0)
+
+                    self.assertFalse(th.is_alive())
+                    self.assertEqual(len(box), 1)
+                    self.assertIsNotNone(box[0])
+                    self.assertEqual(box[0].returncode, 0)
+                    self.assertEqual(box[0].stdout.strip(), "ok")
+                    self.assertTrue(self._wait_pid_dead(child_pid, timeout=5.0))
+                    live_pids.discard(child_pid)
+                finally:
+                    release_file.write_text("go", encoding="utf-8")
+                    plat.close()
+                    if th is not None and th.is_alive():
+                        th.join(timeout=10.0)
+                    self._cleanup_live_pids(live_pids)
+
+    def test_origin_window_probe_timeout_cancels_token_and_reaps_inflight_osascript(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.daemon_pipeline import _OriginWindowProbe
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            for idx, with_explicit_tokens in enumerate((False, True)):
+                ready_file = root / f"ready_probe_{idx}.json"
+                done_file = root / f"done_probe_{idx}.json"
+                env = {
+                    "HOME": td,
+                    "PATH": str(bin_dir),
+                    "AGENT_VOICE_INPUT_SWIFTC": "none",
+                    "FAKE_OSA_MODE": "block_with_grandchild",
+                    "FAKE_OSA_READY_FILE": str(ready_file),
+                    "FAKE_OSA_DONE_FILE": str(done_file),
+                }
+                plat = MacOSPlatform(Config(), env=env, cache_dir=root / f"cache_probe_{idx}")
+                live_pids: set[int] = set()
+                seen_timeouts: list[float] = []
+                orig_run_osa = plat._run_osascript
+                probe: Any = None
+
+                def _spy_run_osa(
+                    args: list[str],
+                    *,
+                    timeout: float = 2.5,
+                    language: str | None = None,
+                    input_text: str | None = None,
+                    cancel_token: Any = None,
+                    cancellable: bool = False,
+                    respect_shutdown: bool | None = None,
+                    _orig: Any = orig_run_osa,
+                    _seen: list[float] = seen_timeouts,
+                ) -> Any:
+                    _seen.append(float(timeout))
+                    return _orig(
+                        args,
+                        timeout=timeout,
+                        language=language,
+                        input_text=input_text,
+                        cancel_token=cancel_token,
+                        cancellable=cancellable,
+                        respect_shutdown=respect_shutdown,
+                    )
+
+                try:
+                    # Widen internal probe timeout to 15.0s so natural timeout can NEVER masquerade as active cancel.
+                    with (
+                        mock.patch("agent_voice_input.platform_macos._remaining_fg_timeout", return_value=15.0),
+                        mock.patch.object(plat, "_run_osascript", side_effect=_spy_run_osa),
+                    ):
+                        origin_tok = CancelToken() if with_explicit_tokens else None
+                        task_tok = CancelToken() if with_explicit_tokens else None
+                        t_start = time.monotonic()
+                        probe = _OriginWindowProbe(plat, None, seq_id=70 + idx, cancel_token=origin_tok)
+                        info = self._wait_ready_json(ready_file, timeout=5.0)
+                        child_pid = int(info["pid"])
+                        gc_pid = int(info["grandchild_pid"])
+                        live_pids.update((child_pid, gc_pid))
+
+                        t0 = time.monotonic()
+                        win = probe.resolve(0.05, cancel_token=task_tok)
+                        self.assertTrue(win.origin_drifted)
+                        self.assertTrue(probe._cancel_token.is_cancelled())
+                        self.assertEqual(probe._cancel_token.reason, "timeout")
+                        if origin_tok is not None:
+                            self.assertTrue(origin_tok.is_cancelled())
+                            self.assertEqual(origin_tok.reason, "timeout")
+                        if task_tok is not None:
+                            self.assertFalse(task_tok.is_cancelled())
+
+                        self.assertIsNotNone(probe._done)
+                        assert probe._done is not None
+                        self.assertTrue(probe._done.wait(timeout=5.0))
+                        elapsed = time.monotonic() - t0
+                        total_elapsed = time.monotonic() - t_start
+
+                    self.assertEqual(seen_timeouts, [15.0])
+                    self.assertLess(elapsed, 2.0)
+                    self.assertLess(total_elapsed, 8.0)
+                    self.assertFalse(done_file.exists())
+                    self.assertTrue(self._wait_pid_dead(child_pid, timeout=5.0))
+                    live_pids.discard(child_pid)
+                    self.assertTrue(self._wait_pid_dead(gc_pid, timeout=5.0))
+                    live_pids.discard(gc_pid)
+                finally:
+                    if probe is not None:
+                        probe.cancel("test_cleanup")
+                    plat.close()
+                    if probe is not None and probe._done is not None:
+                        probe._done.wait(timeout=10.0)
+                    self._cleanup_live_pids(live_pids)
+
+    def test_deliver_text_committed_tmux_failure_during_shutdown_rechecks_fg_and_pastes(self) -> None:
+        """P2-1: committed utterance whose $TMUX load-buffer fails while begin_shutdown() fires still rechecks fg and pastes."""
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = {
+                "HOME": td,
+                "TMUX": "/tmp/tmux-mock/default,123,0",
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+            }
+            plat = MacOSPlatform(Config(), env=env, cache_dir=root / "cache")
+            try:
+                stop_evt = threading.Event()
+                tok = CancelToken()
+                pbcopy_texts: list[str] = []
+                cmd_v_calls = [0]
+
+                def _before_commit() -> bool:
+                    return tok.is_committed() or ((not stop_evt.is_set()) and tok.try_commit())
+
+                def _is_cancelled() -> bool:
+                    return (not tok.is_committed() and stop_evt.is_set()) or tok.is_cancelled()
+
+                def _fake_run(
+                    cmd: list[str],
+                    *,
+                    stdin: Any = None,
+                    input: Any = None,
+                    capture_output: bool = False,
+                    text: bool = False,
+                    env: Any = None,
+                    timeout: Any = None,
+                    check: bool = False,
+                    **kw: Any,
+                ) -> subprocess.CompletedProcess[Any]:
+                    del stdin, capture_output, env, timeout, check
+                    exe = Path(cmd[0]).name
+                    empty: Any = "" if (text or kw.get("encoding")) else b""
+                    if exe == "tmux":
+                        if "load-buffer" in cmd:
+                            # Shutdown begins right after commit while tmux load-buffer fails.
+                            stop_evt.set()
+                            plat.begin_shutdown()
+                            return subprocess.CompletedProcess(cmd, 1, empty, "load-buffer failed" if text else b"err")
+                        return subprocess.CompletedProcess(cmd, 0, empty, empty)
+                    if exe == "pbcopy":
+                        raw = input.decode("utf-8") if isinstance(input, (bytes, bytearray)) else str(input or "")
+                        pbcopy_texts.append(raw)
+                        return subprocess.CompletedProcess(cmd, 0, empty, empty)
+                    if exe == "osascript":
+                        script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
+                        if 'keystroke "v"' in script:
+                            cmd_v_calls[0] += 1
+                            return subprocess.CompletedProcess(cmd, 0, "", "")
+                        if 'tell application "System Events"' in script:
+                            return subprocess.CompletedProcess(
+                                cmd,
+                                0,
+                                _APPLE_SEP.join(["iTerm2", ITERM2_BUNDLE_ID, "512", "claude [#abcd1234]"]) + "\n",
+                                "",
+                            )
+                        return subprocess.CompletedProcess(cmd, 1, "", "")
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+
+                origin_iterm = ForegroundWindow(0, "iTerm2", "claude [#abcd1234]", ITERM2_BUNDLE_ID, pid=512)
+                with (
+                    mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"),
+                    _patch_macos_subproc(_fake_run),
+                ):
+                    out = plat.deliver_text(
+                        "已提交回退粘贴",
+                        seq_id=1,
+                        origin_window=origin_iterm,
+                        suppress_beep=True,
+                        is_cancelled=_is_cancelled,
+                        before_clipboard_write=lambda: True,
+                        before_commit=_before_commit,
+                    )
+
+                self.assertTrue(tok.is_committed())
+                self.assertTrue(out.pasted, f"committed fallback must paste instead of degrading: {out}")
+                self.assertEqual(out.reason, "ok")
+                self.assertEqual(cmd_v_calls[0], 1)
+                self.assertEqual(pbcopy_texts, ["已提交回退粘贴"])
+
+                # Mirror negative check: an UNCOMMITTED delivery during shutdown MUST NOT paste (cancelled).
+                tok_uncommitted = CancelToken()
+                out_uncommitted = plat.deliver_text(
+                    "未提交应取消",
+                    seq_id=2,
+                    origin_window=origin_iterm,
+                    suppress_beep=True,
+                    is_cancelled=lambda: (not tok_uncommitted.is_committed() and stop_evt.is_set()) or tok_uncommitted.is_cancelled(),
+                    before_commit=lambda: tok_uncommitted.is_committed() or ((not stop_evt.is_set()) and tok_uncommitted.try_commit()),
+                )
+                self.assertFalse(out_uncommitted.pasted)
+                self.assertFalse(out_uncommitted.clipboard)
+                self.assertEqual(out_uncommitted.reason, "cancelled")
             finally:
                 plat.close()
 

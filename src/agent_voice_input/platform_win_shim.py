@@ -797,6 +797,8 @@ class WinShimPlatformBase(JsonlShimMixin):
             return ForegroundWindow(origin_drifted=True)
         return ForegroundWindow(hwnd, proc, title, pid=pid)
 
+    get_foreground_window._accepts_cancel_token = True  # type: ignore[attr-defined]
+
     def capture_lightweight_origin(
         self,
         *,

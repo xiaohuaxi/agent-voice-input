@@ -261,6 +261,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 timeout: float = 2.5,
                 language: str | None = None,
                 input_text: str | None = None,
+                **_kw: Any,
             ) -> subprocess.CompletedProcess[str]:
                 del timeout
                 if len(args) >= 4 and args[2] == "--":
@@ -284,7 +285,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat,
                     "_query_ghostty_terminal_ex",
-                    side_effect=lambda *, deadline=None: ("ok_front", ghostty_query_box[0]),
+                    side_effect=lambda *, deadline=None, **_kw: ("ok_front", ghostty_query_box[0]),
                 ), mock.patch.object(
                     plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"
                 ), mock.patch.object(
@@ -1244,7 +1245,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 tracker=tracker,
             )
             try:
-                def _query_ghostty_after_switch(*, deadline: float | None = None) -> tuple[str, tuple[str, str, str, str, int]]:
+                def _query_ghostty_after_switch(*, deadline: float | None = None, **_kw: Any) -> tuple[str, tuple[str, str, str, str, int]]:
                     del deadline
                     # Wait until mid-start switch happened to verify title conflict catches B even when concurrent
                     start_switched.wait(timeout=2.0)
@@ -1268,7 +1269,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat,
                     "_run_osascript",
-                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None: (
+                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None, **_kw: (
                         ghostty_direct_calls.append((args[3], input_text or ""))
                         if len(args) >= 4 and args[2] == "--"
                         else None,
@@ -1906,7 +1907,7 @@ class TestV100AuditFixes(unittest.TestCase):
             start_rec_entered = threading.Event()
             tmux_deliveries: list[tuple[str, str]] = []
 
-            def _slow_ghostty_query(*, deadline: float | None = None) -> tuple[str, tuple[str, str, str, str, int]]:
+            def _slow_ghostty_query(*, deadline: float | None = None, **_kw: Any) -> tuple[str, tuple[str, str, str, str, int]]:
                 del deadline
                 fg_probe_entered.set()
                 release_fg_probe.wait(timeout=30.0)
@@ -2065,7 +2066,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat_a,
                     "_run_osascript",
-                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None: (
+                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None, **_kw: (
                         ghostty_paste_calls_a.append((args[3], input_text or ""))
                         if len(args) >= 4 and args[2] == "--"
                         else None,
@@ -2210,7 +2211,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat_c,
                     "_run_osascript",
-                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None: (
+                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None, **_kw: (
                         ghostty_paste_calls_c.append((args[3], input_text or ""))
                         if len(args) >= 4 and args[2] == "--"
                         else None,

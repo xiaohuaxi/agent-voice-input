@@ -2374,9 +2374,37 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     )
                 raise AssertionError(f"unexpected {cmd}")
 
+            orig_popen = subprocess.Popen
+
+            def fake_mac_popen(cmd, **kw):
+                if not cmd or Path(cmd[0]).name != "osascript":
+                    return orig_popen(cmd, **kw)
+                res = fake_mac_run(cmd, env=kw.get("env"), timeout=2.5)
+                out_r, out_w = os.pipe()
+                err_r, err_w = os.pipe()
+                out_b = res.stdout.encode("utf-8") if isinstance(res.stdout, str) else (res.stdout or b"")
+                err_b = res.stderr.encode("utf-8") if isinstance(res.stderr, str) else (res.stderr or b"")
+                if out_b:
+                    os.write(out_w, out_b)
+                os.close(out_w)
+                if err_b:
+                    os.write(err_w, err_b)
+                os.close(err_w)
+                proc = mock.Mock(
+                    pid=0,
+                    returncode=res.returncode,
+                    stdin=None,
+                    stdout=os.fdopen(out_r, "rb", 0),
+                    stderr=os.fdopen(err_r, "rb", 0),
+                )
+                proc.poll.side_effect = lambda: proc.returncode
+                proc.wait.side_effect = lambda timeout=None: proc.returncode
+                return proc
+
             with (
                 mock.patch("agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/mock"),
                 mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=fake_mac_run),
+                mock.patch("agent_voice_input.platform_macos.subprocess.Popen", side_effect=fake_mac_popen),
             ):
                 mplat = MacOSPlatform(
                     Config(),

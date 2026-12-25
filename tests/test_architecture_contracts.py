@@ -2152,7 +2152,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
             clock1 = {"t": 0.0}
             seen1: list[tuple[str, float]] = []
 
-            def _fake_osa1(args: list[str], timeout: float = 2.5) -> object:
+            def _fake_osa1(args: list[str], timeout: float = 2.5, **_kw: object) -> object:
                 del args
                 seen1.append(("osa", float(timeout)))
                 clock1["t"] += 2.5
@@ -2189,7 +2189,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
             clock2 = {"t": 0.0}
             seen2: list[tuple[str, float]] = []
 
-            def _fake_osa2(args: list[str], timeout: float = 2.5) -> object:
+            def _fake_osa2(args: list[str], timeout: float = 2.5, **_kw: object) -> object:
                 del args
                 seen2.append(("osa", float(timeout)))
                 clock2["t"] += 3.4
@@ -2249,7 +2249,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
             clock3 = {"t": 0.0}
             seen_ps: list[float] = []
 
-            def _fake_osa_no_tty(args: list[str], timeout: float = 2.5) -> object:
+            def _fake_osa_no_tty(args: list[str], timeout: float = 2.5, **_kw: object) -> object:
                 del args, timeout
                 clock3["t"] += 2.5
                 return type("P", (), {"returncode": 0, "stdout": "at1\x1f42\x1f\x1fTerminal\x1f", "stderr": ""})()
@@ -2280,7 +2280,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
             # 3b: Remaining budget 0.02s (< 0.05s) -> ps lookup is skipped entirely
             clock4 = {"t": 0.0}
 
-            def _fake_osa_heavy(args: list[str], timeout: float = 2.5) -> object:
+            def _fake_osa_heavy(args: list[str], timeout: float = 2.5, **_kw: object) -> object:
                 del args, timeout
                 clock4["t"] += 3.0
                 return type("P", (), {"returncode": 0, "stdout": "at1\x1f42\x1f\x1fTerminal\x1f", "stderr": ""})()
