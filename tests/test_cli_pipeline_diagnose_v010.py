@@ -1177,7 +1177,7 @@ class OfficialDiagnoseSubcommandTests(unittest.TestCase):
                 rlist, _, _ = select.select([master_fd], [], [], 0.3)
                 self.assertTrue(rlist, "remote-title-hook.sh must still find python3 and write OSC 2 under PATH=''")
                 osc = os.read(master_fd, 4096).decode("utf-8")
-                self.assertEqual(osc, "\033]2;agy · demo-repo [#abcdef12] [@srv1]\007")
+                self.assertEqual(osc, "\033]2;agy [#abcdef12] · demo-repo [@srv1]\007")
             finally:
                 os.close(master_fd)
                 os.close(slave_fd)

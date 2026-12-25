@@ -499,6 +499,13 @@ if ($Mode -eq "self-check") {
         $hudLayoutCases = [VoiceWinShim]::RunHeadlessSelfCheck([ref]$hotkeyFsmChecks)
         $t1 = "agy " + ([char]0x00B7) + " ~/repo [#a1b2c3d4]"
         if ((Get-TitleSessionToken $t1) -ne "a1b2c3d4") { throw "Get-TitleSessionToken hash tag failed" }
+        $tNewAgy = "agy [#a1b2c3d4] " + ([char]0x00B7) + " agent-voice-input " + ([char]0x00B7) + " " + ([char]0x4F1A) + ([char]0x8BDD) + ([char]0x6807) + ([char]0x9898)
+        if ((Get-TitleSessionToken $tNewAgy) -ne "a1b2c3d4") { throw "Get-TitleSessionToken new agy title format failed" }
+        if ((Get-TitleSessionCli $tNewAgy) -ne "agy") { throw "Get-TitleSessionCli new agy title format failed" }
+        $tNewCl = "claude [#a1b2c3d4] " + ([char]0x00B7) + " agent-voice-input " + ([char]0x00B7) + " fix agy hook [@devbox]"
+        if ((Get-TitleSessionToken $tNewCl) -ne "a1b2c3d4") { throw "Get-TitleSessionToken new claude title format failed" }
+        if ((Get-TitleSessionCli $tNewCl) -ne "claude") { throw "Get-TitleSessionCli new claude title format failed" }
+        if ((Get-TitleHostTag $tNewCl) -ne "devbox") { throw "Get-TitleHostTag new claude title format failed" }
         $tSec = "claude [" + ([char]0x00A7) + "AbCdEf] [@devbox]"
         if ((Get-TitleSessionToken $tSec) -ne "abcdef") { throw "Get-TitleSessionToken section 6-hex tag failed" }
         if ((Get-TitleSessionToken "codex [#1a2b3c][@devbox]") -ne "1a2b3c") { throw "Get-TitleSessionToken 6-hex host suffix failed" }

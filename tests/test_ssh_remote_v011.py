@@ -996,7 +996,7 @@ aliases = ["gpu01", "prod-linux"]
                 rlist, _, _ = select.select([master_fd], [], [], 0.2)
                 self.assertTrue(rlist)
                 osc_bytes = os.read(master_fd, 4096).decode("utf-8")
-                self.assertEqual(osc_bytes, f"\033]2;claude · ~/repos/svc-alpha [#{cl_new_a[:8]}] [@gpu-box]\007")
+                self.assertEqual(osc_bytes, f"\033]2;claude [#{cl_new_a[:8]}] · svc-alpha [@gpu-box]\007")
             finally:
                 os.close(master_fd)
                 os.close(slave_fd)
@@ -1536,7 +1536,7 @@ sys.exit(p.returncode)
                 rlist, _, _ = select.select([master_fd], [], [], 0.3)
                 self.assertTrue(rlist, "standalone remote-title-hook.sh must write OSC 2 to PTY!")
                 osc_cl = os.read(master_fd, 4096).decode("utf-8")
-                self.assertEqual(osc_cl, "\033]2;claude · svc-alpha [#12345678] [@gpu-box]\007")
+                self.assertEqual(osc_cl, "\033]2;claude [#12345678] · svc-alpha [@gpu-box]\007")
 
                 agy_cid = "abcdef12-1111-4222-8333-444455556666"
                 p_agy = subprocess.run(
@@ -1557,7 +1557,7 @@ sys.exit(p.returncode)
                 rlist2, _, _ = select.select([master_fd], [], [], 0.3)
                 self.assertTrue(rlist2)
                 osc_agy = os.read(master_fd, 4096).decode("utf-8")
-                self.assertEqual(osc_agy, "\033]2;agy · svc-beta [#abcdef12] [@gpu-box]\007")
+                self.assertEqual(osc_agy, "\033]2;agy [#abcdef12] · svc-beta [@gpu-box]\007")
             finally:
                 os.close(master_fd)
                 os.close(slave_fd)

@@ -53,7 +53,7 @@ Codex appends the root session's `thread-id` UUID to the terminal title, allowin
 
 ### 2. Claude Code (`~/.claude/settings.json`)
 
-Add `SessionStart` and `UserPromptSubmit` hooks in `~/.claude/settings.json` (or run `agent-voice-input integrate --cli claude`; see also [`claude/settings.hooks.json`](claude/settings.hooks.json) and [`claude/voice-title.sh`](claude/voice-title.sh)). The recommended inline command checks `PATH` and `$HOME/.local/bin`, runs silently, and never errors if the binary is absent:
+Add `SessionStart`, `UserPromptSubmit`, and `Stop` hooks in `~/.claude/settings.json` (or run `agent-voice-input integrate --cli claude`; see also [`claude/settings.hooks.json`](claude/settings.hooks.json) and [`claude/voice-title.sh`](claude/voice-title.sh)). The recommended inline command checks `PATH` and `$HOME/.local/bin`, runs silently, and never errors if the binary is absent:
 
 ```json
 {
@@ -77,6 +77,16 @@ Add `SessionStart` and `UserPromptSubmit` hooks in `~/.claude/settings.json` (or
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'b=$(command -v agent-voice-input 2>/dev/null || true); [ -x \"$b\" ] || b=\"$HOME/.local/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/opt/homebrew/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/usr/local/bin/agent-voice-input\"; [ -x \"$b\" ] && \"$b\" session-hook --cli claude --quiet >/dev/null 2>&1 || true'"
+          }
+        ]
+      }
     ]
   }
 }
@@ -85,13 +95,13 @@ Add `SessionStart` and `UserPromptSubmit` hooks in `~/.claude/settings.json` (or
 What the hook does:
 1. Automatically ignores background subagents carrying `agent_id` or `isSidechain` as well as headless `claude -p` / `--print` invocations (via `/proc` on Linux or `ps` parent-chain inspection on macOS);
 2. Atomically writes root session metadata (including `agent_pid`/`pid`, normalized controlling `tty`, and `tmux_pane` / `tmux_socket` when inside `tmux`) to `<runtime_dir>/sessions/claude-<id8>.json` (`0600` permissions);
-3. Walks the parent process chain to locate the controlling TTY character device (`/dev/pts/*` or `/dev/ttys*`) and writes an OSC 2 title (`claude · <short_cwd> [#<id8>]`)—and syncs the target pane's `#{pane_title}` inside `tmux` without switching pane focus—while keeping `stdout` empty so Claude's prompt context is never polluted.
+3. Walks the parent process chain to locate the controlling TTY character device (`/dev/pts/*` or `/dev/ttys*`) and writes an OSC 2 title (`claude [#<id8>] · <repo>` or `claude [#<id8>] · <repo> · <title>` by reading the latest local `custom-title`/`ai-title` from the session transcript)—and syncs the target pane's `#{pane_title}` inside `tmux` without switching pane focus—while keeping `stdout` empty so Claude's prompt context is never polluted.
 
 ---
 
 ### 3. Antigravity CLI (`~/.gemini/config/hooks.json`)
 
-Add `voice-session-title` to `~/.gemini/config/hooks.json` (or run `agent-voice-input integrate --cli agy`; see also [`gemini/hooks.json`](gemini/hooks.json); legacy `~/.gemini/hooks.json` and `~/.gemini/settings.json` remain recognized by `doctor`). The recommended inline command guarantees `{}` is always printed even if `agent-voice-input` is uninstalled:
+Add `voice-session-title` (`SessionStart`, `PreInvocation`, and `Stop`) to `~/.gemini/config/hooks.json` (or run `agent-voice-input integrate --cli agy`; see also [`gemini/hooks.json`](gemini/hooks.json); legacy `~/.gemini/hooks.json` and `~/.gemini/settings.json` remain recognized by `doctor`). The recommended inline command guarantees `{}` is always printed even if `agent-voice-input` is uninstalled:
 
 ```json
 {
@@ -109,12 +119,19 @@ Add `voice-session-title` to `~/.gemini/config/hooks.json` (or run `agent-voice-
         "command": "sh -c 'b=$(command -v agent-voice-input 2>/dev/null || true); [ -x \"$b\" ] || b=\"$HOME/.local/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/opt/homebrew/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/usr/local/bin/agent-voice-input\"; if [ -x \"$b\" ]; then \"$b\" session-hook --cli agy --quiet >/dev/null 2>&1 || true; fi; printf \"{}\\n\"'",
         "timeout": 5
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh -c 'b=$(command -v agent-voice-input 2>/dev/null || true); [ -x \"$b\" ] || b=\"$HOME/.local/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/opt/homebrew/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/usr/local/bin/agent-voice-input\"; if [ -x \"$b\" ]; then \"$b\" session-hook --cli agy --quiet >/dev/null 2>&1 || true; fi; printf \"{}\\n\"'",
+        "timeout": 5
+      }
     ]
   }
 }
 ```
 
-The hook checks `presence/<cid>.lock` file locks, the opening JSONL record, and the parent process chain (`/proc` on Linux or `ps` on macOS) to filter out background subagents and headless `agy -p` invocations—recording the normalized `tty` (and `tmux_pane` metadata when inside `tmux`) in `<runtime_dir>/sessions/agy-<cid8>.json`, updating the controlling TTY / pane title (`agy · <short_cwd> [#<cid8>]`) without changing pane focus only for foreground interactive sessions, and always returning a clean `{}` JSON response.
+The hook checks `presence/<cid>.lock` file locks, the opening JSONL record, and the parent process chain (`/proc` on Linux or `ps` on macOS) to filter out background subagents and headless `agy -p` invocations—recording the normalized `tty` (and `tmux_pane` metadata when inside `tmux`) in `<runtime_dir>/sessions/agy-<cid8>.json`, updating the controlling TTY / pane title (`agy [#<cid8>] · <repo>` or `agy [#<cid8>] · <repo> · <title>` from local `annotations/<cid>.pbtxt`) without changing pane focus only for foreground interactive sessions, and always returning a clean `{}` JSON response.
 
 ---
 

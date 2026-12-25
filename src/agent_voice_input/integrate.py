@@ -19,7 +19,7 @@ from .config import ConfigError, ensure_secure_dir, expand_user_path, parse_toml
 CLIS: tuple[str, ...] = ("claude", "codex", "agy")
 WINDOWS_CLIS: tuple[str, ...] = ("claude", "codex", "agy", "powershell")
 ALL_CLIS: tuple[str, ...] = WINDOWS_CLIS
-CLAUDE_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "UserPromptSubmit")
+CLAUDE_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "UserPromptSubmit", "Stop")
 _LEGACY_WINDOWS_CLAUDE_INLINE_HOOK_COMMAND = (
     'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '
     '"$raw = [Console]::In.ReadToEnd(); '
@@ -51,7 +51,7 @@ CLAUDE_HOOK_COMMAND = (
     '[ -x "$b" ] || b="/usr/local/bin/agent-voice-input"; '
     '[ -x "$b" ] && "$b" session-hook --cli claude --quiet >/dev/null 2>&1 || true\''
 )
-AGY_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "PreInvocation")
+AGY_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "PreInvocation", "Stop")
 AGY_NAMESPACE_KEY = "voice-session-title"
 _LEGACY_WINDOWS_AGY_INLINE_HOOK_COMMAND = (
     'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '
@@ -525,40 +525,69 @@ def _is_any_voice_hook(val: Any, *, managed_script_path: Path | None = None) -> 
 
 
 def _event_entries_have_voice_hook(
-    entries: Any, *, managed_script_path: Path | None = None
+    entries: Any, *, managed_script_path: Path | None = None, managed_only: bool = False
 ) -> bool:
     if not isinstance(entries, list):
         return False
+    matcher = _is_managed_voice_hook if managed_only else _is_any_voice_hook
     for item in entries:
         if not isinstance(item, Mapping):
             continue
-        if _is_any_voice_hook(item.get("command"), managed_script_path=managed_script_path):
+        if matcher(item.get("command"), managed_script_path=managed_script_path):
             return True
         nested = item.get("hooks")
         if isinstance(nested, list) and any(
             isinstance(sub, Mapping)
-            and _is_any_voice_hook(sub.get("command"), managed_script_path=managed_script_path)
+            and matcher(sub.get("command"), managed_script_path=managed_script_path)
             for sub in nested
         ):
             return True
     return False
 
 
-def _hook_map_has_voice_hook(obj: Any, *, managed_script_path: Path | None = None) -> bool:
+def _hook_map_has_voice_hook(
+    obj: Any, *, managed_script_path: Path | None = None, managed_only: bool = False
+) -> bool:
     if not isinstance(obj, Mapping):
         return False
     for key, val in obj.items():
         if key in _KNOWN_HOOK_EVENTS and _event_entries_have_voice_hook(
-            val, managed_script_path=managed_script_path
+            val, managed_script_path=managed_script_path, managed_only=managed_only
         ):
             return True
         if isinstance(val, Mapping) and any(
             sk in _KNOWN_HOOK_EVENTS
-            and _event_entries_have_voice_hook(sv, managed_script_path=managed_script_path)
+            and _event_entries_have_voice_hook(
+                sv, managed_script_path=managed_script_path, managed_only=managed_only
+            )
             for sk, sv in val.items()
         ):
             return True
     return False
+
+
+def _hook_map_has_event_voice_hook(
+    obj: Any, event: str, *, managed_script_path: Path | None = None
+) -> bool:
+    if not isinstance(obj, Mapping):
+        return False
+    if _event_entries_have_voice_hook(obj.get(event), managed_script_path=managed_script_path):
+        return True
+    return any(
+        isinstance(val, Mapping)
+        and _event_entries_have_voice_hook(val.get(event), managed_script_path=managed_script_path)
+        for val in obj.values()
+    )
+
+
+def _agy_has_event_voice_hook(
+    data: Mapping[str, Any], event: str, *, managed_script_path: Path | None = None
+) -> bool:
+    return _hook_map_has_event_voice_hook(
+        data, event, managed_script_path=managed_script_path
+    ) or _hook_map_has_event_voice_hook(
+        data.get("hooks"), event, managed_script_path=managed_script_path
+    )
 
 
 def has_codex_voice_title(parsed_toml: Mapping[str, Any]) -> bool:
@@ -1086,54 +1115,106 @@ def _agy_namespace_entry(hook_command: str = AGY_HOOK_COMMAND) -> dict[str, Any]
     }
 
 
+def _agy_merge_into_namespace(
+    ns_name: str,
+    ns: dict[str, Any],
+    *,
+    root_data: Mapping[str, Any],
+    hook_command: str,
+    legacy_commands: frozenset[str],
+    managed_script_path: Path | None,
+) -> tuple[bool, str]:
+    changed = False
+    for event in AGY_HOOK_EVENTS:
+        entries = ns.get(event)
+        if entries is not None and not isinstance(entries, list):
+            return False, f"'{ns_name}.{event}' in hooks.json must be a JSON array"
+        if isinstance(entries, list) and _upgrade_legacy_hook_entries(
+            entries, legacy_commands, hook_command, managed_script_path=managed_script_path
+        ):
+            changed = True
+        if _agy_has_event_voice_hook(
+            root_data, event, managed_script_path=managed_script_path
+        ):
+            continue
+        new_entry = {"type": "command", "command": hook_command, "timeout": 5}
+        if entries is None:
+            ns[event] = [new_entry]
+        else:
+            entries.append(new_entry)
+        changed = True
+    return changed, ""
+
+
 def _agy_merge(
     data: dict[str, Any],
     *,
     hook_command: str = AGY_HOOK_COMMAND,
     legacy_commands: frozenset[str] = _LEGACY_AGY_HOOK_COMMANDS,
     managed_script_path: Path | None = None,
-) -> tuple[dict[str, Any] | None, bool, str]:
+) -> tuple[dict[str, Any] | None, bool, str, str]:
     out = json.loads(json.dumps(data))
     if AGY_NAMESPACE_KEY not in out:
         if _hook_map_has_voice_hook(
             out, managed_script_path=managed_script_path
         ) or _hook_map_has_voice_hook(out.get("hooks"), managed_script_path=managed_script_path):
-            upgraded = _upgrade_legacy_hook_map(
+            changed = _upgrade_legacy_hook_map(
                 out, legacy_commands, hook_command, managed_script_path=managed_script_path
             )
             if _upgrade_legacy_hook_map(
                 out.get("hooks"), legacy_commands, hook_command, managed_script_path=managed_script_path
             ):
-                upgraded = True
-            return out, upgraded, ""
+                changed = True
+            managed_ns = [
+                (k, v)
+                for k, v in out.items()
+                if k != "hooks"
+                and k not in _KNOWN_HOOK_EVENTS
+                and isinstance(v, dict)
+                and _hook_map_has_voice_hook(
+                    v, managed_script_path=managed_script_path, managed_only=True
+                )
+            ]
+            target_ns = ""
+            if len(managed_ns) == 1:
+                ns_key, ns_obj = managed_ns[0]
+                target_ns = ns_key
+                ns_changed, err = _agy_merge_into_namespace(
+                    ns_key,
+                    ns_obj,
+                    root_data=out,
+                    hook_command=hook_command,
+                    legacy_commands=legacy_commands,
+                    managed_script_path=managed_script_path,
+                )
+                if err:
+                    return None, False, err, ""
+                if ns_changed:
+                    changed = True
+            return out, changed, "", target_ns
         out[AGY_NAMESPACE_KEY] = _agy_namespace_entry(hook_command)
-        return out, True, ""
+        return out, True, "", AGY_NAMESPACE_KEY
     ns = out[AGY_NAMESPACE_KEY]
     if not isinstance(ns, dict):
-        return None, False, f"'{AGY_NAMESPACE_KEY}' in hooks.json must be a JSON object"
+        return None, False, f"'{AGY_NAMESPACE_KEY}' in hooks.json must be a JSON object", ""
     if ns and not _hook_map_has_voice_hook(ns, managed_script_path=managed_script_path):
         return (
             None,
             False,
             f"conflict: '{AGY_NAMESPACE_KEY}' already exists with non-managed configuration; refusing to overwrite",
+            "",
         )
-    changed = False
-    for event in AGY_HOOK_EVENTS:
-        entries = ns.get(event)
-        if entries is None:
-            ns[event] = [{"type": "command", "command": hook_command, "timeout": 5}]
-            changed = True
-        elif not isinstance(entries, list):
-            return None, False, f"'{AGY_NAMESPACE_KEY}.{event}' in hooks.json must be a JSON array"
-        else:
-            if _upgrade_legacy_hook_entries(
-                entries, legacy_commands, hook_command, managed_script_path=managed_script_path
-            ):
-                changed = True
-            if not _event_entries_have_voice_hook(entries, managed_script_path=managed_script_path):
-                entries.append({"type": "command", "command": hook_command, "timeout": 5})
-                changed = True
-    return out, changed, ""
+    changed, err = _agy_merge_into_namespace(
+        AGY_NAMESPACE_KEY,
+        ns,
+        root_data=out,
+        hook_command=hook_command,
+        legacy_commands=legacy_commands,
+        managed_script_path=managed_script_path,
+    )
+    if err:
+        return None, False, err, ""
+    return out, changed, "", AGY_NAMESPACE_KEY
 
 
 def _remove_managed_hooks_from_entries(
@@ -1650,7 +1731,19 @@ def inspect_integrations(
                 ) or _hook_map_has_voice_hook(
                     parsed.get("hooks"), managed_script_path=win_hook_script
                 ):
-                    configured, detected_via = True, "config/hooks.json"
+                    configured = True
+                    missing = [
+                        ev
+                        for ev in AGY_HOOK_EVENTS
+                        if not _agy_has_event_voice_hook(
+                            parsed, ev, managed_script_path=win_hook_script
+                        )
+                    ]
+                    detected_via = (
+                        f"config/hooks.json (partial: missing {', '.join(missing)})"
+                        if missing
+                        else "config/hooks.json"
+                    )
             if not configured and not err and (
                 hit := _find_legacy_agy_hook(legacy_files, managed_script_path=win_hook_script)
             ) is not None:
@@ -1918,7 +2011,7 @@ def apply_integrations(
                         _ensure_windows_hook_script(win_hook_script)
                     actions.append(_act("not_configured" if uninstall else "already_configured"))
                 else:
-                    detail = "removed managed SessionStart/UserPromptSubmit hooks" if uninstall else "ensured SessionStart and UserPromptSubmit hooks"
+                    detail = "removed managed SessionStart/UserPromptSubmit/Stop hooks" if uninstall else "ensured SessionStart, UserPromptSubmit, and Stop hooks"
                     actions.append(_commit(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", detail))
             elif cli == "agy":
                 if not uninstall and (agy_cmd_err or agy_cmd is None):
@@ -1961,7 +2054,7 @@ def apply_integrations(
                 ):
                     actions.append(_act("already_configured", f"already configured in legacy {legacy_hit}; not duplicating"))
                 else:
-                    updated, changed, aerr = _agy_merge(
+                    updated, changed, aerr, target_ns = _agy_merge(
                         data,
                         hook_command=agy_cmd or AGY_HOOK_COMMAND,
                         legacy_commands=agy_legacy,
@@ -1974,10 +2067,15 @@ def apply_integrations(
                             _ensure_windows_hook_script(win_hook_script)
                         actions.append(_act("already_configured"))
                     else:
+                        detail = (
+                            f"ensured '{target_ns}' ({' + '.join(AGY_HOOK_EVENTS)})"
+                            if target_ns
+                            else "upgraded managed voice hooks"
+                        )
                         actions.append(
                             _commit(
                                 json.dumps(updated, indent=2, ensure_ascii=False) + "\n",
-                                f"ensured '{AGY_NAMESPACE_KEY}' (SessionStart + PreInvocation)",
+                                detail,
                             )
                         )
             else:  # codex

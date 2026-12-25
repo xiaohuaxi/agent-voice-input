@@ -53,7 +53,7 @@ Codex 会在终端窗口标题末尾输出当前根会话的 `thread-id` UUID，
 
 ### 2. Claude Code (`~/.claude/settings.json`)
 
-在 `~/.claude/settings.json` 中添加 `SessionStart` 与 `UserPromptSubmit` 钩子（或执行 `agent-voice-input integrate --cli claude`；另见 [`claude/settings.hooks.json`](claude/settings.hooks.json) 与 [`claude/voice-title.sh`](claude/voice-title.sh)）。推荐的内联命令自带 `PATH` 与 `$HOME/.local/bin` 兜底，卸载后静默退避不报错：
+在 `~/.claude/settings.json` 中添加 `SessionStart`、`UserPromptSubmit` 与 `Stop` 钩子（或执行 `agent-voice-input integrate --cli claude`；另见 [`claude/settings.hooks.json`](claude/settings.hooks.json) 与 [`claude/voice-title.sh`](claude/voice-title.sh)）。推荐的内联命令自带 `PATH` 与 `$HOME/.local/bin` 兜底，卸载后静默退避不报错：
 
 ```json
 {
@@ -77,6 +77,16 @@ Codex 会在终端窗口标题末尾输出当前根会话的 `thread-id` UUID，
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'b=$(command -v agent-voice-input 2>/dev/null || true); [ -x \"$b\" ] || b=\"$HOME/.local/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/opt/homebrew/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/usr/local/bin/agent-voice-input\"; [ -x \"$b\" ] && \"$b\" session-hook --cli claude --quiet >/dev/null 2>&1 || true'"
+          }
+        ]
+      }
     ]
   }
 }
@@ -85,13 +95,13 @@ Codex 会在终端窗口标题末尾输出当前根会话的 `thread-id` UUID，
 钩子会：
 1. 自动忽略带有 `agent_id` 或 `isSidechain` 的后台 subagent，并通过 `/proc`（Linux）或 `ps` 祖先链（macOS）拦截无头 `claude -p` / `--print` 调用；
 2. 将主会话元数据（含 `agent_pid`/`pid`、规范化后的控制终端 `tty`，在 `tmux` 内时一并记录 `tmux_pane` 与 `tmux_socket`）原子写入 `<runtime_dir>/sessions/claude-<id8>.json`（权限 `0600`）；
-3. 沿父进程链定位控制终端字符设备（`/dev/pts/*` 或 `/dev/ttys*`）写入 OSC 2 标题 `claude · <short_cwd> [#<id8>]`（在 `tmux` 分屏内同时同步该窗格的 `#{pane_title}`，不改变当前焦点窗格），保持标准输出为空，绝不污染 Claude 上下文。
+3. 沿父进程链定位控制终端字符设备（`/dev/pts/*` 或 `/dev/ttys*`）写入 OSC 2 标题 `claude [#<id8>] · <repo>` 或 `claude [#<id8>] · <repo> · <会话标题>`（从本地会话 `.jsonl` 逆向读取最新 `custom-title`/`ai-title`；在 `tmux` 分屏内同时同步该窗格的 `#{pane_title}`，不改变当前焦点窗格），保持标准输出为空，绝不污染 Claude 上下文。
 
 ---
 
 ### 3. Antigravity CLI (`~/.gemini/config/hooks.json`)
 
-在 `~/.gemini/config/hooks.json` 中加入 `voice-session-title`（或执行 `agent-voice-input integrate --cli agy`；另见 [`gemini/hooks.json`](gemini/hooks.json)，`doctor` 同时兼容旧路径 `~/.gemini/hooks.json` 与 `~/.gemini/settings.json`）。推荐的内联命令保证即便卸载工具也恒输出标准 `{}`：
+在 `~/.gemini/config/hooks.json` 中加入 `voice-session-title`（含 `SessionStart`、`PreInvocation` 与 `Stop`；或执行 `agent-voice-input integrate --cli agy`；另见 [`gemini/hooks.json`](gemini/hooks.json)，`doctor` 同时兼容旧路径 `~/.gemini/hooks.json` 与 `~/.gemini/settings.json`）。推荐的内联命令保证即便卸载工具也恒输出标准 `{}`：
 
 ```json
 {
@@ -109,12 +119,19 @@ Codex 会在终端窗口标题末尾输出当前根会话的 `thread-id` UUID，
         "command": "sh -c 'b=$(command -v agent-voice-input 2>/dev/null || true); [ -x \"$b\" ] || b=\"$HOME/.local/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/opt/homebrew/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/usr/local/bin/agent-voice-input\"; if [ -x \"$b\" ]; then \"$b\" session-hook --cli agy --quiet >/dev/null 2>&1 || true; fi; printf \"{}\\n\"'",
         "timeout": 5
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh -c 'b=$(command -v agent-voice-input 2>/dev/null || true); [ -x \"$b\" ] || b=\"$HOME/.local/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/opt/homebrew/bin/agent-voice-input\"; [ -x \"$b\" ] || b=\"/usr/local/bin/agent-voice-input\"; if [ -x \"$b\" ]; then \"$b\" session-hook --cli agy --quiet >/dev/null 2>&1 || true; fi; printf \"{}\\n\"'",
+        "timeout": 5
+      }
     ]
   }
 }
 ```
 
-钩子会结合 `presence/<cid>.lock` 文件锁、首行 JSONL 校验以及 `/proc`（Linux）或 `ps` 祖先进程链（macOS）严格拦截后台 subagent 与无头 `agy -p` 进程，将规范化 `tty`（及在 `tmux` 内时的 `tmux_pane` 元数据）记入 `<runtime_dir>/sessions/agy-<cid8>.json`，仅在前台交互式主会话中更新控制终端及窗格标题 `agy · <short_cwd> [#<cid8>]`（不改变分屏焦点）并恒返回标准空 JSON `{}`。
+钩子会结合 `presence/<cid>.lock` 文件锁、首行 JSONL 校验以及 `/proc`（Linux）或 `ps` 祖先进程链（macOS）严格拦截后台 subagent 与无头 `agy -p` 进程，将规范化 `tty`（及在 `tmux` 内时的 `tmux_pane` 元数据）记入 `<runtime_dir>/sessions/agy-<cid8>.json`，仅在前台交互式主会话中更新控制终端及窗格标题 `agy [#<cid8>] · <repo>` 或 `agy [#<cid8>] · <repo> · <会话标题>`（从本地 `annotations/<cid>.pbtxt` 读取，不改变分屏焦点）并恒返回标准空 JSON `{}`。
 
 ---
 

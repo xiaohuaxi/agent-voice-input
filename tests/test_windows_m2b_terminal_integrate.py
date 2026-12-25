@@ -2179,9 +2179,9 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
 
     def test_session_title_short_cwd_and_conout_without_polluting_agy_stdout(self) -> None:
         self.assertEqual(session_title._short_cwd(r"C:\Users\Alice", r"C:\Users\Alice"), "~")
-        self.assertEqual(session_title._short_cwd(r"c:\users\alice\repos\my-app", r"C:\Users\Alice"), "~/repos/my-app")
-        self.assertEqual(session_title._short_cwd(r"C:\Users\Alice\a\b\my-app", r"C:\Users\Alice"), "~/…/my-app")
-        self.assertEqual(session_title._short_cwd(r"C:\repos\my-app", r"C:\Users\Alice"), "…/my-app")
+        self.assertEqual(session_title._short_cwd(r"c:\users\alice\repos\my-app", r"C:\Users\Alice"), "my-app")
+        self.assertEqual(session_title._short_cwd(r"C:\Users\Alice\a\b\my-app", r"C:\Users\Alice"), "my-app")
+        self.assertEqual(session_title._short_cwd(r"C:\repos\my-app", r"C:\Users\Alice"), "my-app")
         self.assertEqual(session_title._short_cwd("C:\\", r"C:\Users\Alice"), "C:/")
 
         with tempfile.TemporaryDirectory(prefix="avi-m2b-hook-") as td:
@@ -2850,6 +2850,7 @@ class TestWindowsPowerShellAndIntegrate(unittest.TestCase):
 
                 claude_cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
                 cl_cmd = claude_cfg["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+                self.assertEqual(claude_cfg["hooks"]["Stop"][0]["hooks"][0]["command"], cl_cmd)
                 # P0-3 & P0-4: zero `$` in command string, invokes managed -File script, no `-m agent_voice_input`
                 self.assertNotIn("$", cl_cmd)
                 self.assertNotIn("sh -c", cl_cmd)
@@ -2860,6 +2861,7 @@ class TestWindowsPowerShellAndIntegrate(unittest.TestCase):
 
                 agy_cfg = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
                 ag_cmd = agy_cfg[integrate_mod.AGY_NAMESPACE_KEY]["SessionStart"][0]["command"]
+                self.assertEqual(agy_cfg[integrate_mod.AGY_NAMESPACE_KEY]["Stop"][0]["command"], ag_cmd)
                 self.assertNotIn("$", ag_cmd)
                 self.assertNotIn("sh -c", ag_cmd)
                 self.assertIn("-InputFormat None", ag_cmd)

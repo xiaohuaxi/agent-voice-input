@@ -1249,6 +1249,10 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 after_c["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
                 expected_claude_cmd,
             )
+            self.assertEqual(
+                after_c["hooks"]["Stop"][0]["hooks"][0]["command"],
+                expected_claude_cmd,
+            )
             res_c2 = integrate_mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=lambda _: None)
             self.assertEqual(res_c2[0].action, "already_configured")
 
@@ -1282,6 +1286,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             )
             self.assertEqual(ns["SessionStart"][1]["command"], chained_agy)
             self.assertEqual(ns["PreInvocation"][0]["command"], expected_agy_cmd)
+            self.assertEqual(ns["Stop"][0]["command"], expected_agy_cmd)
             res_a2 = integrate_mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=lambda _: None)
             self.assertEqual(res_a2[0].action, "already_configured")
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -128,7 +129,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
             (REPO_ROOT / "integrations" / "claude" / "settings.hooks.json").read_text(encoding="utf-8")
         )
         hooks = claude_cfg["hooks"]
-        for ev in ("SessionStart", "UserPromptSubmit"):
+        for ev in ("SessionStart", "UserPromptSubmit", "Stop"):
             self.assertIn(ev, hooks)
             self.assertEqual(
                 hooks[ev][0]["hooks"][0]["command"],
@@ -139,7 +140,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
             (REPO_ROOT / "integrations" / "gemini" / "hooks.json").read_text(encoding="utf-8")
         )
         vst_hook = agy_hooks["voice-session-title"]
-        for ev in ("SessionStart", "PreInvocation"):
+        for ev in ("SessionStart", "PreInvocation", "Stop"):
             self.assertIsInstance(vst_hook[ev], list)
             self.assertNotIn("matcher", vst_hook[ev][0])
             self.assertEqual(
@@ -297,7 +298,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                 )
                 self.assertTrue(ok_root)
                 pty_out = _drain_pty_master(master_fd).decode("utf-8")
-                self.assertEqual(pty_out, "\033]2;agy · ~/repos/demo-app [#0a23bc89]\007")
+                self.assertEqual(pty_out, "\033]2;agy [#0a23bc89] · demo-app\007")
                 self.assertEqual(agy_stdout_log.read_bytes(), b"")
 
                 reg_file = rt / "sessions" / "agy-0a23bc89.json"
@@ -306,7 +307,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
 
                 # Verify SessionTracker O(1) resolution against the exact emitted window title
                 tracker = SessionTracker(home_dir=home, runtime_dir=rt, proc_root=proc_root)
-                match = tracker.resolve_session("agy · ~/repos/demo-app [#0a23bc89]")
+                match = tracker.resolve_session("agy [#0a23bc89] · demo-app")
                 self.assertIsNotNone(match)
                 assert match is not None
                 self.assertEqual(match.cli, "agy")
@@ -531,7 +532,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
             proc, pty_bytes = _run_with_fresh_pty(["bash", hook_sh], payload)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout, b"")
-            self.assertEqual(pty_bytes.decode("utf-8"), "\033]2;claude · ~/work/my-svc [#a1b2c3d4]\007")
+            self.assertEqual(pty_bytes.decode("utf-8"), "\033]2;claude [#a1b2c3d4] · my-svc\007")
 
             # 2. Subagent payload (agent_id set) MUST NOT emit OSC 2 or create registry
             sub_payload = json.dumps(
@@ -548,13 +549,13 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
             self.assertEqual(proc_auto.stdout, b"")
             self.assertEqual(
                 auto_pty_bytes.decode("utf-8"),
-                "\033]2;claude · ~/work/my-svc [#a1b2c3d4]\007",
+                "\033]2;claude [#a1b2c3d4] · my-svc\007",
             )
 
             # 4. Resolve the registered 0-message Claude session via SessionTracker
             rt_dir = xdg / "agent-voice-input"
             tracker = SessionTracker(home_dir=home, runtime_dir=rt_dir, proc_root=base / "no_proc")
-            match = tracker.resolve_session("claude · ~/work/my-svc [#a1b2c3d4]")
+            match = tracker.resolve_session("claude [#a1b2c3d4] · my-svc")
             self.assertIsNotNone(match)
             assert match is not None
             self.assertEqual(match.cli, "claude")
@@ -639,7 +640,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                 _read_pty_nonblocking(master_fd, pty_buf)
                 self.assertEqual(
                     b"".join(pty_buf).decode("utf-8"),
-                    "\033]2;claude · ~/repos/voice-app [#12345678]\007",
+                    "\033]2;claude [#12345678] · voice-app\007",
                 )
                 cl_reg = json.loads((rt / "sessions" / "claude-12345678.json").read_text(encoding="utf-8"))
                 self.assertEqual(cl_reg["tty"], slave_name)
@@ -723,7 +724,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                     self.assertEqual(agy_reg["tty"], "/dev/ttys019")
                     self.assertEqual(agy_reg["pid"], 7100)
                     self.assertEqual(agy_reg["cwd"], str(proj))
-                    self.assertEqual(osc2_calls[-1], ("/dev/ttys019", "agy · ~/repos/voice-app [#abcdef12]"))
+                    self.assertEqual(osc2_calls[-1], ("/dev/ttys019", "agy [#abcdef12] · voice-app"))
 
                     # Headless agy -p blocked even when presence lock is held!
                     before_n = len(osc2_calls)
@@ -782,6 +783,613 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
             self.assertEqual(VST._find_ancestor_cli(8011, proc_sl, "claude"), (0, []))
             self.assertEqual(VST._find_ancestor_cli(8021, proc_sl, "claude"), (0, []))
             self.assertEqual(VST._find_ancestor_cli(8030, proc_sl, "claude")[0], 8000)
+
+    def test_short_cwd_basename_and_title_sanitization_truncation(self) -> None:
+        # _short_cwd: roots vs basenames
+        self.assertEqual(VST._short_cwd("", "/Users/alice"), "~")
+        self.assertEqual(VST._short_cwd("~", "/Users/alice"), "~")
+        self.assertEqual(VST._short_cwd("/Users/alice", "/Users/alice"), "~")
+        self.assertEqual(VST._short_cwd("/Users/alice/", "/Users/alice"), "~")
+        self.assertEqual(VST._short_cwd("/", "/Users/alice"), "/")
+        self.assertEqual(VST._short_cwd("///", "/Users/alice"), "/")
+        self.assertEqual(VST._short_cwd("/Users/alice/repos/agent-voice-input", "/Users/alice"), "agent-voice-input")
+        self.assertEqual(VST._short_cwd("/Users/alice/a/b/myrepo", "/Users/alice"), "myrepo")
+        self.assertEqual(VST._short_cwd("~/repos/myrepo", "/Users/alice"), "myrepo")
+        self.assertEqual(VST._short_cwd(r"C:\Users\Alice", r"C:\Users\Alice"), "~")
+        self.assertEqual(VST._short_cwd(r"C:\\", r"C:\Users\Alice"), "C:/")
+        self.assertEqual(VST._short_cwd("C:/", r"C:\Users\Alice"), "C:/")
+        self.assertEqual(VST._short_cwd("C:", r"C:\Users\Alice"), "C:/")
+        self.assertEqual(VST._short_cwd(r"C:\Users\u\repos\myrepo", r"C:\Users\u"), "myrepo")
+        self.assertEqual(VST._short_cwd(r"C:\repos\中文项目", r"C:\Users\u"), "中文项目")
+        # Directory name containing injection brackets/middots is sanitized
+        self.assertEqual(VST._short_cwd("/tmp/repo-[#deadbeef]·[@evil]", "/Users/alice"), "repo-(#deadbeef)-(@evil)")
+
+        # _sanitize_title_segment: control chars, whitespace folding, metachar neutralization, 36-char truncation
+        self.assertEqual(VST._sanitize_title_segment(""), "")
+        self.assertEqual(VST._sanitize_title_segment("   \x00\x07\x1b\x7f\x9f  "), "")
+        self.assertEqual(
+            VST._sanitize_title_segment("Fix\t\n  [#deadbeef] · [@evil] · [@ok"),
+            "Fix (#deadbeef) - (@evil) - (@ok",
+        )
+        self.assertEqual(
+            VST._sanitize_title_segment("Fix [@unclosed"),
+            "Fix (@unclosed",
+        )
+        # Exactly 36 chars stays intact
+        s36 = "a" * 36
+        self.assertEqual(VST._sanitize_title_segment(s36), s36)
+        # 37 chars truncates to 35 + '…' (total 36 chars)
+        s37 = "a" * 37
+        out37 = VST._sanitize_title_segment(s37)
+        self.assertEqual(len(out37), 36)
+        self.assertEqual(out37, "a" * 35 + "…")
+        # Trailing space before truncation point is stripped before appending '…'
+        out_sp = VST._sanitize_title_segment("a" * 34 + " bcdef")
+        self.assertEqual(out_sp, "a" * 34 + "…")
+        # Single-char max_chars edge
+        self.assertEqual(VST._sanitize_title_segment("hello", max_chars=1), "h")
+
+    def test_agy_pbtxt_title_reading_and_security_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            ann_dir = home / ".gemini" / "antigravity-cli" / "annotations"
+            ann_dir.mkdir(parents=True)
+            cid = "a1b2c3d4-1111-4222-8333-444455556666"
+            pb = ann_dir / f"{cid}.pbtxt"
+
+            # 1. Missing file -> silent ""
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+
+            # 2. Real agy format: inline UTF-8 Chinese + sibling message fields
+            pb.write_bytes(
+                'title:"读取交接书并准备就绪"  last_user_view_time:{seconds:1798201795  nanos:10986000}  marked_as_unread:false'.encode("utf-8")
+            )
+            self.assertEqual(VST._read_agy_session_title(home, cid), "读取交接书并准备就绪")
+
+            # 3. Protobuf escapes: octal UTF-8 bytes, hex, unicode, quotes, backslash, newline, tab, adjacent literals, comments, nested title ignored
+            pb.write_bytes(
+                b'# title: "commented out"\n'
+                b'nested { title: "nested-ignored" }\n'
+                b'note: "title: \\"inside-string\\""\n'
+                b'title: "\\350\\257\\273\\345\\217\\226" " \\"A\\\\B\\"\\t\\n\\x21\\u4e2d\\U00006587"\n'
+            )
+            self.assertEqual(VST._read_agy_session_title(home, cid), '读取 "A\\B"\t\n!中文')
+
+            # 4. Rename (later top-level title overwrites earlier) & single-quoted literal
+            pb.write_bytes(b"title: 'First'\ntitle: 'Renamed Session'\n")
+            self.assertEqual(VST._read_agy_session_title(home, cid), "Renamed Session")
+
+            # 4b. UTF-16 \u surrogate pairs merge to full code point; isolated surrogates degrade consistently to U+FFFD
+            pb.write_bytes(b'title: "\\uD83D\\uDE80 launch"\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "\U0001f680 launch")
+            pb.write_bytes(b'title: "\\U0001F680 launch"\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "\U0001f680 launch")
+            pb.write_bytes(b'title: "\\uD83D launch"\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "\ufffd launch")
+            pb.write_bytes(b'title: "\\uDE80 launch"\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "\ufffd launch")
+            pb.write_bytes(b'title: "\\uD83D\\u4e2d"\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "\ufffd中")
+            pb.write_bytes(b'title: "\\uD83D\\uD83D\\uDE80"\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "\ufffd\U0001f680")
+            pb.write_bytes(b'title: "\\U0000D83D"\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "\ufffd")
+            pb.write_bytes(b'title: "\\uD83D\\uZZZZ"\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+
+            # 5. Malformed / unterminated pbtxt degrades silently
+            pb.write_bytes(b'title: "unterminated\n')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+            pb.write_bytes(b'title: "\\xZZ"')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+            pb.write_bytes(b'title: "\\u12"')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+            pb.write_bytes(b'title: "\\uZZZZ"')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+            pb.write_bytes(b'title: "\\q"')
+            self.assertEqual(VST._read_agy_session_title(home, cid), "q")
+
+            # 6. Oversized (> 64 KiB) rejected
+            pb.write_bytes(b'title: "ok"\n' + b" " * 70000)
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+
+            # 7. Path traversal / bad cid rejected
+            for bad_cid in ("", "../evil", "a1b2c3d4/../../etc/passwd", "a1b2c3d4\\foo", "not-hex-cid"):
+                self.assertEqual(VST._read_agy_session_title(home, bad_cid), "", msg=bad_cid)
+
+            # 8. Symlinked pbtxt file and symlinked annotations dir rejected
+            secret = home / "secret.pbtxt"
+            secret.write_text('title: "LEAKED"\n', encoding="utf-8")
+            pb.unlink()
+            os.symlink(secret, pb)
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+            pb.unlink()
+
+            # Non-regular pbtxt (directory) rejected
+            pb.mkdir()
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+            pb.rmdir()
+
+            # Symlinked annotations directory rejected
+            ann_dir.rmdir()
+            real_ann = home / "real_ann"
+            real_ann.mkdir()
+            (real_ann / f"{cid}.pbtxt").write_text('title: "SYMLINK_DIR"\n', encoding="utf-8")
+            os.symlink(real_ann, ann_dir)
+            self.assertEqual(VST._read_agy_session_title(home, cid), "")
+
+    def test_claude_jsonl_reverse_chunk_title_reading_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tp = root / "sess.jsonl"
+
+            # 1. Missing / empty / UNC path -> silent ""
+            self.assertEqual(VST._read_claude_session_title(""), "")
+            self.assertEqual(VST._read_claude_session_title(str(tp)), "")
+            self.assertEqual(VST._read_claude_session_title(r"\\server\share\sess.jsonl"), "")
+            tp.write_bytes(b"")
+            self.assertEqual(VST._read_claude_session_title(str(tp)), "")
+
+            # 2. Fallback to latest ai-title when no custom-title exists, skipping bad JSON lines
+            tp.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "message": {"role": "user", "content": "hi"}}),
+                        json.dumps({"type": "ai-title", "aiTitle": "First AI Title"}),
+                        "{broken json with ai-title and custom-title",
+                        json.dumps(["not-a-dict-ai-title"]),
+                        json.dumps({"type": "ai-title", "aiTitle": "Latest AI Title"}),
+                        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": "ok"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(VST._read_claude_session_title(str(tp)), "Latest AI Title")
+
+            # 3. custom-title overrides later ai-title; multiple /rename picks the latest custom-title
+            tp.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "ai-title", "aiTitle": "Auto Title"}),
+                        json.dumps({"type": "custom-title", "customTitle": "First Rename"}),
+                        json.dumps({"type": "custom-title", "customTitle": "Second Rename"}),
+                        json.dumps({"type": "ai-title", "aiTitle": "Later AI Title"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(VST._read_claude_session_title(str(tp)), "Second Rename")
+
+            # 4. Line split directly across a 64 KiB chunk boundary mid-UTF-8 multibyte character
+            title_rec = (
+                json.dumps({"type": "custom-title", "customTitle": "跨块边界标题"}, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            target_char = "边".encode("utf-8")  # 3-byte UTF-8 sequence
+            self.assertEqual(len(target_char), 3)
+            char_pos_in_rec = title_rec.index(target_char)
+            # Place EOF - 65536 on byte index 1 (a UTF-8 continuation byte) of "边"
+            rec_bytes_after_split = len(title_rec) - (char_pos_in_rec + 1)
+            tail_target_len = 65536 - rec_bytes_after_split
+            pad_line = (json.dumps({"type": "assistant", "text": "x" * 1000}) + "\n").encode("utf-8")
+            n_pads = (tail_target_len - 100) // len(pad_line)
+            tail_chunks = pad_line * n_pads
+            rem = tail_target_len - len(tail_chunks)
+            spacer_prefix = b'{"type":"assistant","text":"'
+            spacer_suffix = b'"}\n'
+            spacer = spacer_prefix + (b"y" * (rem - len(spacer_prefix) - len(spacer_suffix))) + spacer_suffix
+            self.assertEqual(len(spacer) + len(tail_chunks), tail_target_len)
+            raw_jsonl = b'{"type":"user","text":"head"}\n' + title_rec + spacer + tail_chunks
+            tp.write_bytes(raw_jsonl)
+            split_pos = len(raw_jsonl) - 65536
+            self.assertGreater(split_pos, 0)
+            self.assertEqual(raw_jsonl[split_pos - 1 : split_pos + 2], target_char)
+            self.assertEqual(raw_jsonl[split_pos] & 0xC0, 0x80)
+            self.assertEqual(VST._read_claude_session_title(str(tp)), "跨块边界标题")
+
+            # 5. Title beyond 4 MiB scan budget is NOT scanned (bounded)
+            early_title = (json.dumps({"type": "custom-title", "customTitle": "Too Old"}) + "\n").encode("utf-8")
+            big_filler = (b'{"type":"assistant","text":"' + b"z" * 4000 + b'"}\n') * 1100  # ~4.4 MiB
+            tp.write_bytes(early_title + big_filler)
+            self.assertEqual(VST._read_claude_session_title(str(tp)), "")
+            # Also verify custom small budget parameter hits exact floor truncation safely
+            self.assertEqual(VST._read_claude_session_title(str(tp), chunk_bytes=512, max_scan_bytes=1024), "")
+
+            # 6. Symlinked transcript_path rejected
+            real_tp = root / "real.jsonl"
+            real_tp.write_text(json.dumps({"type": "custom-title", "customTitle": "LEAK"}) + "\n", encoding="utf-8")
+            sym_tp = root / "sym.jsonl"
+            os.symlink(real_tp, sym_tp)
+            self.assertEqual(VST._read_claude_session_title(str(sym_tp)), "")
+
+    def test_end_to_end_session_title_emission_and_parser_parity(self) -> None:
+        from agent_voice_input.remote_foreground import detect_remote_foreground, parse_window_host_tag
+        from agent_voice_input.session_model import parse_window_title_hint
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            rt = base / "rt"
+            proc_root = base / "proc"
+            proj = home / "repos" / "agent-voice-input"
+            proj.mkdir(parents=True)
+
+            # 1. AGY emits title with sanitized .pbtxt snippet
+            cid = "a1b2c3d4-1111-4222-8333-444455556666"
+            pres = home / ".gemini" / "antigravity-cli" / "presence"
+            ann = home / ".gemini" / "antigravity-cli" / "annotations"
+            pres.mkdir(parents=True)
+            ann.mkdir(parents=True)
+            lock_f = pres / f"{cid}.lock"
+            lock_f.write_text("", encoding="utf-8")
+            (ann / f"{cid}.pbtxt").write_bytes(
+                'title:"修复 [hook] · [@evil] 终端标题"'.encode("utf-8")
+            )
+            osc_emitted: list[str] = []
+            _write_fake_proc(
+                proc_root,
+                3000,
+                comm="agy",
+                ppid=500,
+                psid=3000,
+                tty_nr=0,
+                cmdline=["agy"],
+                cwd=str(proj),
+                fds={"7": str(lock_f)},
+            )
+            with mock.patch.object(VST, "write_osc2", side_effect=lambda _t, s: osc_emitted.append(s) or True):
+                ok = VST.update_agy_session(
+                    {"conversationId": cid, "cwd": str(proj)},
+                    home=home,
+                    proc_root=proc_root,
+                    runtime_dir=rt,
+                    start_pid=3000,
+                    env={"HOME": str(home)},
+                )
+            self.assertTrue(ok)
+            agy_title = osc_emitted[-1]
+            self.assertEqual(agy_title, "agy [#a1b2c3d4] · agent-voice-input · 修复 (hook) - (@evil) 终端标题")
+            # Neutralized [@evil] must NEVER trigger remote host tag or malformed bracket detection
+            self.assertEqual(parse_window_host_tag(agy_title), (None, False, False))
+            h_agy = parse_window_title_hint(agy_title)
+            self.assertIsNotNone(h_agy)
+            assert h_agy is not None
+            self.assertEqual(h_agy.cli, "agy")
+            self.assertEqual(h_agy.session_token, "a1b2c3d4")
+            self.assertTrue(h_agy.structured_cli_prefix)
+            self.assertIsNone(h_agy.host_tag)
+            self.assertFalse(h_agy.host_tag_ambiguous)
+
+            # 2. Claude emits title with latest custom-title over SSH host tag
+            sid = "b2c3d4e5-1111-4222-8333-444455556666"
+            cl_tp = home / ".claude" / "projects" / "demo" / f"{sid}.jsonl"
+            cl_tp.parent.mkdir(parents=True)
+            cl_tp.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"sessionId": sid, "cwd": str(proj), "type": "user", "message": {"role": "user", "content": "hi"}}),
+                        json.dumps({"type": "ai-title", "aiTitle": "Auto summary"}),
+                        json.dumps({"type": "custom-title", "customTitle": "Fix agy [#deadbeef] hook"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _write_fake_proc(
+                proc_root,
+                3100,
+                comm="claude",
+                ppid=500,
+                psid=3100,
+                tty_nr=0,
+                cmdline=["claude"],
+                cwd=str(proj),
+            )
+            with mock.patch.object(VST, "write_osc2", side_effect=lambda _t, s: osc_emitted.append(s) or True):
+                ok_cl = VST.update_claude_session(
+                    {"session_id": sid, "cwd": str(proj), "transcript_path": str(cl_tp)},
+                    home=home,
+                    proc_root=proc_root,
+                    runtime_dir=rt,
+                    start_pid=3100,
+                    env={"HOME": str(home), "SSH_CONNECTION": "1 2 3 4", "HOSTNAME": "devbox.lan"},
+                )
+            self.assertTrue(ok_cl)
+            cl_title = osc_emitted[-1]
+            self.assertEqual(cl_title, "claude [#b2c3d4e5] · agent-voice-input · Fix agy (#deadbeef) hook [@devbox]")
+            h_cl = parse_window_title_hint(cl_title)
+            self.assertIsNotNone(h_cl)
+            assert h_cl is not None
+            # Leading structured CLI wins even when "agy" appears in session title; [#deadbeef] was neutralized
+            self.assertEqual(h_cl.cli, "claude")
+            self.assertEqual(h_cl.session_token, "b2c3d4e5")
+            self.assertEqual(h_cl.host_tag, "devbox")
+            self.assertFalse(h_cl.host_tag_ambiguous)
+
+        # 3. _MIDDOT_CWD_RE tightened: only inspects the first segment after the first `·`
+        rf_custom = detect_remote_foreground(
+            "claude [#a1b2c3d4] · ~/repos/foo · 会话标题 [@devbox]",
+            local_hostnames=("localpc",),
+        )
+        self.assertTrue(rf_custom.is_remote)
+        self.assertEqual(rf_custom.host_candidate, "devbox")
+        self.assertEqual(rf_custom.cwd_hint, "~/repos/foo")
+
+        rf_legacy = detect_remote_foreground(
+            "claude · ~/repos/svc-alpha [#a1b2c3d4] [@devbox]",
+            local_hostnames=("localpc",),
+        )
+        self.assertTrue(rf_legacy.is_remote)
+        self.assertEqual(rf_legacy.host_candidate, "devbox")
+        self.assertEqual(rf_legacy.cwd_hint, "~/repos/svc-alpha")
+
+        rf_abs = detect_remote_foreground(
+            "agy [#a1b2c3d4] · /srv/app · Deploy v2 [@devbox]",
+            local_hostnames=("localpc",),
+        )
+        self.assertEqual(rf_abs.cwd_hint, "/srv/app")
+
+        rf_base = detect_remote_foreground(
+            "agy [#a1b2c3d4] · agent-voice-input · 会话标题 [@devbox]",
+            local_hostnames=("localpc",),
+        )
+        self.assertTrue(rf_base.is_remote)
+        self.assertEqual(rf_base.host_candidate, "devbox")
+        self.assertEqual(rf_base.cwd_hint, "")
+
+        # Second-segment session titles starting with `/` or `~/` must NEVER become cwd_hint
+        for bad_title in (
+            "claude [#a1b2c3d4] · demo · /rename 失效 [@devbox]",
+            "claude [#a1b2c3d4] · demo · ~/other [@devbox]",
+            "claude [#a1b2c3d4] · ~foo · /bar [@devbox]",
+        ):
+            rf_no_cwd = detect_remote_foreground(bad_title, local_hostnames=("localpc",))
+            self.assertTrue(rf_no_cwd.is_remote, msg=bad_title)
+            self.assertEqual(rf_no_cwd.host_candidate, "devbox", msg=bad_title)
+            self.assertEqual(rf_no_cwd.cwd_hint, "", msg=bad_title)
+
+        # 4. Ghostty JXA extractTitleSessionToken parity (real osascript on macOS)
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            from agent_voice_input import platform_macos as PM
+
+            jxa_src = PM._GHOSTTY_INPUT_SCRIPT
+            fn_end = jxa_src.index("function run(")
+            helper_js = jxa_src[:fn_end]
+            probe_js = (
+                helper_js
+                + "\nfunction run(argv) {\n"
+                + "  var samples = [\n"
+                + '    "agy [#a1b2c3d4] \\u00b7 agent-voice-input \\u00b7 \\u4f1a\\u8bdd\\u6807\\u9898",\n'
+                + '    "claude [#b2c3d4e5] \\u00b7 agent-voice-input \\u00b7 Fix agy (#deadbeef) hook [@devbox]"\n'
+                + "  ];\n"
+                + "  return JSON.stringify(samples.map(extractTitleSessionToken));\n"
+                + "}\n"
+            )
+            proc = subprocess.run(
+                ["osascript", "-l", "JavaScript", "-e", probe_js],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"osascript failed (rc={proc.returncode}): {proc.stderr.decode('utf-8', errors='replace')}",
+            )
+            self.assertEqual(json.loads(proc.stdout.decode("utf-8").strip()), ["a1b2c3d4", "b2c3d4e5"])
+
+    def test_session_title_isolated_from_remote_and_ide_heuristics_and_tmux_pane_guard(self) -> None:
+        import time
+
+        from agent_voice_input import _remote_probe as rp_mod
+        from agent_voice_input.app_scope import is_remote_ide_window, strip_managed_hook_session_title
+        from agent_voice_input.remote_foreground import _MIDDOT_CWD_RE, detect_remote_foreground
+
+        class _Win:
+            def __init__(self, process: str = "", bundle_id: str = "", title: str = "", document: str = "") -> None:
+                self.process = process
+                self.bundle_id = bundle_id
+                self.title = title
+                self.document = document
+
+        # 1. Helper direct unit checks
+        self.assertEqual(strip_managed_hook_session_title(""), "")
+        self.assertEqual(strip_managed_hook_session_title("plain title"), "plain title")
+        self.assertEqual(
+            strip_managed_hook_session_title("claude · ~/repos/svc-alpha [#a1b2c3d4] [@devbox]"),
+            "claude · ~/repos/svc-alpha [#a1b2c3d4] [@devbox]",
+        )
+        self.assertEqual(
+            strip_managed_hook_session_title("claude [#a1b2c3d4] · demo"),
+            "claude [#a1b2c3d4] · demo",
+        )
+        self.assertEqual(
+            strip_managed_hook_session_title('claude [#a1b2c3d4] · demo · 修复 "ssh devbox"'),
+            "claude [#a1b2c3d4] · demo",
+        )
+        self.assertEqual(
+            strip_managed_hook_session_title('claude [#a1b2c3d4] · demo · 修复 "ssh devbox" [@prod]'),
+            "claude [#a1b2c3d4] · demo [@prod]",
+        )
+        self.assertEqual(
+            strip_managed_hook_session_title('0:0.0 "claude [#a1b2c3d4] · demo · 修复 "ssh devbox""'),
+            '0:0.0 "claude [#a1b2c3d4] · demo"',
+        )
+        self.assertEqual(
+            strip_managed_hook_session_title('tmux: claude [#a1b2c3d4] · demo · 修复 "ssh devbox"'),
+            "tmux: claude [#a1b2c3d4] · demo",
+        )
+        self.assertEqual(
+            strip_managed_hook_session_title("tmux: agy [#a1b2c3d4] · demo · 修复 ssh:// 地址 [@devbox]"),
+            "tmux: agy [#a1b2c3d4] · demo [@devbox]",
+        )
+        self.assertIsNone(_MIDDOT_CWD_RE.match("tmux: claude [#a1b2c3d4] · demo · /rename"))
+
+        # 2. Local structured hook titles with ssh/ssh:// text must NOT trigger remote or remote-IDE detection
+        for local_title in (
+            'claude [#a1b2c3d4] · demo · 修复 "ssh devbox"',
+            'agy [#a1b2c3d4] · demo · 修复 "ssh devbox"',
+            "claude [#a1b2c3d4] · demo · 修复 ssh:// 地址",
+            "claude [#a1b2c3d4] · demo · 调试 vscode-remote://ssh-remote+box",
+            '0:0.0 "claude [#a1b2c3d4] · demo · 修复 "ssh devbox""',
+            'tmux: claude [#a1b2c3d4] · demo · 修复 "ssh devbox"',
+            '[0:1] agy [#a1b2c3d4] · demo · 修复 "ssh devbox"',
+        ):
+            self.assertFalse(
+                is_remote_ide_window(_Win(process="Ghostty", title=local_title)),
+                msg=local_title,
+            )
+            rf = detect_remote_foreground(local_title, window_process="Ghostty", local_hostnames=("localpc",))
+            self.assertFalse(rf.is_remote, msg=f"{local_title} -> {rf}")
+
+        # 2b. Linear-time guard: 1,000-char single-middot whitespace title must finish well under 50ms
+        long_prefix = "claude [#a1b2c3d4] · "
+        long_title = long_prefix + (" " * (1000 - len(long_prefix) - 1)) + "x"
+        self.assertEqual(len(long_title), 1000)
+        t0 = time.perf_counter()
+        self.assertEqual(strip_managed_hook_session_title(long_title), long_title)
+        rf_long = detect_remote_foreground(long_title, window_process="Ghostty", local_hostnames=("localpc",))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(rf_long.is_remote)
+        self.assertLess(elapsed_ms, 50.0, msg=f"ReDoS regression: {elapsed_ms:.2f}ms for 1000-char title")
+
+        # 3. Positive controls: real [@prod], real SSH process, real remote IDE, and non-hook tmux ssh titles
+        rf_prod = detect_remote_foreground(
+            'claude [#a1b2c3d4] · demo · 修复 "ssh devbox" [@prod]',
+            window_process="Ghostty",
+            local_hostnames=("localpc",),
+        )
+        self.assertTrue(rf_prod.is_remote)
+        self.assertEqual(rf_prod.host_candidate, "prod")
+        self.assertEqual(rf_prod.reason, "host_tag")
+        self.assertFalse(rf_prod.ide_remote_only)
+
+        rf_prod_uri = detect_remote_foreground(
+            "claude [#a1b2c3d4] · demo · 修复 ssh:// 地址 [@prod]",
+            window_process="Ghostty",
+            local_hostnames=("localpc",),
+        )
+        self.assertTrue(rf_prod_uri.is_remote)
+        self.assertEqual(rf_prod_uri.host_candidate, "prod")
+        self.assertEqual(rf_prod_uri.reason, "host_tag")
+        self.assertFalse(rf_prod_uri.ide_remote_only)
+
+        rf_tmux_devbox = detect_remote_foreground(
+            "tmux: agy [#a1b2c3d4] · demo · 修复 ssh:// 地址 [@devbox]",
+            window_process="Ghostty",
+            local_hostnames=("localpc",),
+        )
+        self.assertTrue(rf_tmux_devbox.is_remote)
+        self.assertEqual(rf_tmux_devbox.host_candidate, "devbox")
+        self.assertEqual(rf_tmux_devbox.reason, "host_tag")
+        self.assertFalse(rf_tmux_devbox.ide_remote_only)
+
+        rf_proc = detect_remote_foreground(
+            'claude [#a1b2c3d4] · demo · 修复 "ssh devbox"',
+            window_process="Ghostty",
+            local_hostnames=("localpc",),
+            ssh_proc_host="devbox",
+        )
+        self.assertTrue(rf_proc.is_remote)
+        self.assertEqual(rf_proc.host_candidate, "devbox")
+        self.assertEqual(rf_proc.reason, "local_ssh_proc")
+
+        rf_nonhook_ssh = detect_remote_foreground(
+            '0:0.0 "ssh devbox"',
+            window_process="Ghostty",
+            local_hostnames=("localpc",),
+        )
+        self.assertTrue(rf_nonhook_ssh.is_remote)
+        self.assertEqual(rf_nonhook_ssh.host_candidate, "devbox")
+        self.assertEqual(rf_nonhook_ssh.reason, "title_ssh")
+
+        for ide_win in (
+            _Win(process="Code", title="ssh://devbox/srv/app — Visual Studio Code"),
+            _Win(process="Cursor", title="app.py — demo [SSH: devbox] — Cursor"),
+            _Win(process="Code", title="app.py — demo — Visual Studio Code", document="ssh://devbox/srv/app"),
+        ):
+            self.assertTrue(is_remote_ide_window(ide_win), msg=ide_win.title)
+            rf_ide = detect_remote_foreground(
+                ide_win.title,
+                window_process=ide_win.process,
+                document=ide_win.document,
+                local_hostnames=("localpc",),
+            )
+            self.assertTrue(rf_ide.is_remote, msg=ide_win.title)
+            self.assertTrue(rf_ide.ide_remote_only, msg=ide_win.title)
+            self.assertEqual(rf_ide.reason, "remote_ide", msg=ide_win.title)
+
+        # 4. Remote tmux pane isolation: slash/tilde session title must NOT inject bogus cwd_hint to bypass pane check
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = Path(td) / "demo"
+            repo_b = Path(td) / "other"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            proc_root = Path(td) / "proc"
+            proc_root.mkdir(parents=True)
+
+            sib_sid = "a1b2c3d4-1111-4222-8333-444444444444"
+            cl_dir = home / ".claude" / "projects" / "other"
+            cl_dir.mkdir(parents=True)
+            sib_jsonl = cl_dir / f"{sib_sid}.jsonl"
+            sib_jsonl.write_text(
+                json.dumps(
+                    {
+                        "sessionId": sib_sid,
+                        "cwd": str(repo_b),
+                        "type": "user",
+                        "message": {"role": "user", "content": "sibling session"},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Focused Pane %1: empty bash in repo_a carrying stale title with `/rename 失效` and `~/other`
+            _write_fake_proc(proc_root, 100, comm="bash", ppid=1, psid=100, tty_nr=0, cmdline=["bash"], cwd=str(repo_a))
+            # Sibling Pane %2: live claude in repo_b holding sib_sid
+            _write_fake_proc(
+                proc_root,
+                200,
+                comm="claude",
+                ppid=1,
+                psid=200,
+                tty_nr=0,
+                cmdline=["claude"],
+                cwd=str(repo_b),
+                fds={"5": str(sib_jsonl)},
+            )
+
+            for stale_title in (
+                f"claude [#{sib_sid[:8]}] · demo · /rename 失效 [@devbox]",
+                f"claude [#{sib_sid[:8]}] · demo · ~/other [@devbox]",
+            ):
+                rf_rem = detect_remote_foreground(stale_title, local_hostnames=("localpc",))
+                self.assertEqual(rf_rem.cwd_hint, "", msg=stale_title)
+                fake_pane = {
+                    "pane_id": "%1",
+                    "pane_pid": 100,
+                    "cwd": str(repo_a),
+                    "pane_title": rf_rem.effective_title,
+                }
+                with mock.patch.object(rp_mod, "_probe_remote_tmux_active_pane", return_value=fake_pane):
+                    hit, err = rp_mod._resolve_remote_session(
+                        {"cwd_hint": rf_rem.cwd_hint, "title": rf_rem.effective_title},
+                        home,
+                        proc_root,
+                        {"HOME": str(home)},
+                    )
+                self.assertEqual(err, "", msg=stale_title)
+                self.assertIsNotNone(hit, msg=stale_title)
+                assert hit is not None
+                self.assertEqual(hit["cli"], "workspace", msg=stale_title)
+                self.assertEqual(hit["matched_by"], "remote_cwd_only", msg=stale_title)
+                self.assertEqual(hit["cwd"], os.path.realpath(str(repo_a)), msg=stale_title)
+                self.assertNotEqual(hit.get("session_id"), sib_sid, msg=stale_title)
 
 
 if __name__ == "__main__":

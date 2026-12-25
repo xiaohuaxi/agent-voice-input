@@ -34,6 +34,13 @@ def _ensure_session_helpers() -> None:
 
 _SID_RE = re.compile(r"^[0-9a-f]{8}[0-9a-f-]{0,56}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CTRL_WS_RE = re.compile(r"[\r\n\t\v\f]+")
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+_TITLE_META_TRANS = str.maketrans({"[": "(", "]": ")", "\u00b7": "-"})
+_TITLE_MAX_CHARS = 36
+_AGY_PBTXT_MAX_BYTES = 65536
+_CLAUDE_TITLE_CHUNK_BYTES = 65536
+_CLAUDE_TITLE_MAX_SCAN_BYTES = 4 * 1024 * 1024
 _HOST_TAG_VAL_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
 
 
@@ -69,35 +76,333 @@ def _is_win_drive_str(raw: str) -> bool:
     return len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":" and (len(raw) == 2 or raw[2] in ("/", "\\"))
 
 
+def _sanitize_title_segment(raw: str, *, max_chars: int = _TITLE_MAX_CHARS) -> str:
+    """Strip control chars, neutralize title structure metachars ``[``, ``]``, ``·``, and bound length."""
+    if not raw:
+        return ""
+    s = _CTRL_WS_RE.sub(" ", raw)
+    s = _CTRL_RE.sub("", s)
+    s = s.translate(_TITLE_META_TRANS)
+    s = _WS_COLLAPSE_RE.sub(" ", s).strip()
+    if not s:
+        return ""
+    if max_chars > 0 and len(s) > max_chars:
+        if max_chars == 1:
+            return s[:1]
+        cut = s[: max_chars - 1].rstrip()
+        s = (cut + "\u2026") if cut else s[:max_chars]
+    return s
+
+
 def _short_cwd(cwd: str, home: str) -> str:
     raw_cwd = (cwd or "").strip()
     raw_home = (home or "").strip()
+    if not raw_cwd:
+        return "~"
     if _is_win_drive_str(raw_cwd) or ("\\" in raw_cwd and not raw_cwd.startswith("/")):
-        p_norm = raw_cwd.replace("\\", "/")
-        p = p_norm.rstrip("/")
-        if len(p) == 2 and p[1] == ":":
-            p = p + "/"
+        p_norm = raw_cwd.replace("\\", "/").rstrip("/")
         h_norm = raw_home.replace("\\", "/").rstrip("/") if raw_home else ""
-        if not p or (h_norm and p.lower() == h_norm.lower()):
+        if not p_norm:
             return "~"
-        if h_norm and p.lower().startswith(h_norm.lower() + "/"):
-            parts = [x for x in p[len(h_norm) + 1 :].split("/") if x]
-            p = ("~/" + "/".join(parts)) if len(parts) <= 2 else ("~/…/" + parts[-1])
-        else:
-            parts = [x for x in p.split("/") if x]
-            if len(parts) > 2:
-                p = "…/" + parts[-1]
-        return _CTRL_RE.sub("", p)[:48] or "~"
+        if len(p_norm) == 2 and p_norm[1] == ":":
+            return p_norm + "/"
+        if h_norm and p_norm.lower() == h_norm.lower():
+            return "~"
+        base = p_norm.rsplit("/", 1)[-1]
+        return _sanitize_title_segment(base, max_chars=48) or "~"
 
+    if raw_cwd == "~":
+        return "~"
+    if raw_cwd.startswith("/") and not raw_cwd.rstrip("/"):
+        return "/"
     p, h = raw_cwd.rstrip("/"), raw_home.rstrip("/")
     if not p or (h and p == h):
         return "~"
-    if h and p.startswith(h + "/"):
-        parts = p[len(h) + 1 :].split("/")
-        p = ("~/" + "/".join(parts)) if len(parts) <= 2 else ("~/…/" + parts[-1])
-    elif len([x for x in p.split("/") if x]) > 2:
-        p = "…/" + os.path.basename(p)
-    return _CTRL_RE.sub("", p)[:48] or "~"
+    base = p.rsplit("/", 1)[-1]
+    return _sanitize_title_segment(base, max_chars=48) or "~"
+
+
+_PBTXT_SIMPLE_ESCAPES: dict[int, int] = {
+    ord("a"): 0x07,
+    ord("b"): 0x08,
+    ord("f"): 0x0C,
+    ord("n"): 0x0A,
+    ord("r"): 0x0D,
+    ord("t"): 0x09,
+    ord("v"): 0x0B,
+    ord("\\"): ord("\\"),
+    ord("'"): ord("'"),
+    ord('"'): ord('"'),
+    ord("?"): ord("?"),
+}
+
+
+def _unescape_pbtxt_string_literal(raw: bytes, start: int) -> tuple[bytes, int] | None:
+    """Parse one protobuf text-format string literal starting at ``start`` (``"`` or ``'``)."""
+    n = len(raw)
+    if start >= n or raw[start] not in (ord('"'), ord("'")):
+        return None
+    quote = raw[start]
+    i = start + 1
+    out = bytearray()
+    while i < n:
+        b = raw[i]
+        if b == quote:
+            return bytes(out), i + 1
+        if b in (0x0A, 0x0D):
+            return None
+        if b != ord("\\"):
+            out.append(b)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            return None
+        esc = raw[i]
+        if esc in _PBTXT_SIMPLE_ESCAPES:
+            out.append(_PBTXT_SIMPLE_ESCAPES[esc])
+            i += 1
+        elif 0x30 <= esc <= 0x37:  # 1-3 octal digits -> single raw byte
+            val = esc - 0x30
+            i += 1
+            for _ in range(2):
+                if i < n and 0x30 <= raw[i] <= 0x37:
+                    val = (val << 3) | (raw[i] - 0x30)
+                    i += 1
+                else:
+                    break
+            out.append(val & 0xFF)
+        elif esc in (ord("x"), ord("X")):
+            i += 1
+            hex_start = i
+            while i < n and i - hex_start < 2 and chr(raw[i]) in "0123456789abcdefABCDEF":
+                i += 1
+            if i == hex_start:
+                return None
+            out.append(int(raw[hex_start:i], 16) & 0xFF)
+        elif esc in (ord("u"), ord("U")):
+            need = 4 if esc == ord("u") else 8
+            i += 1
+            if i + need > n:
+                return None
+            hex_slice = raw[i : i + need]
+            try:
+                cp = int(hex_slice, 16)
+            except ValueError:
+                return None
+            i += need
+            if esc == ord("u") and 0xD800 <= cp <= 0xDBFF:
+                if i + 6 <= n and raw[i : i + 2] == b"\\u":
+                    try:
+                        low = int(raw[i + 2 : i + 6], 16)
+                    except ValueError:
+                        low = -1
+                    if 0xDC00 <= low <= 0xDFFF:
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                        i += 6
+            if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                out.extend(chr(cp).encode("utf-8"))
+            else:
+                out.extend(b"\xef\xbf\xbd")
+        else:
+            out.append(esc)
+            i += 1
+    return None
+
+
+def _skip_pbtxt_ws_and_comments(raw: bytes, i: int) -> int:
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b in (0x20, 0x09, 0x0A, 0x0D, 0x0B, 0x0C):
+            i += 1
+        elif b == ord("#"):
+            nl = raw.find(b"\n", i + 1)
+            i = n if nl < 0 else nl + 1
+        else:
+            break
+    return i
+
+
+def _parse_pbtxt_top_level_title(raw: bytes) -> str:
+    """Extract top-level ``title: "..."`` from protobuf text format (pure stdlib, byte-accurate UTF-8)."""
+    if not raw or b"title" not in raw:
+        return ""
+    n = len(raw)
+    i = 0
+    depth = 0
+    last_title = ""
+    while i < n:
+        i = _skip_pbtxt_ws_and_comments(raw, i)
+        if i >= n:
+            break
+        b = raw[i]
+        if b in (ord("{"), ord("<")):
+            depth += 1
+            i += 1
+            continue
+        if b in (ord("}"), ord(">")):
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if b in (ord('"'), ord("'")):
+            parsed = _unescape_pbtxt_string_literal(raw, i)
+            if parsed is None:
+                return last_title
+            i = parsed[1]
+            continue
+        if (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A) or b == ord("_"):
+            id_start = i
+            i += 1
+            while i < n and (
+                (0x41 <= raw[i] <= 0x5A)
+                or (0x61 <= raw[i] <= 0x7A)
+                or (0x30 <= raw[i] <= 0x39)
+                or raw[i] == ord("_")
+            ):
+                i += 1
+            if depth == 0 and raw[id_start:i] == b"title":
+                j = _skip_pbtxt_ws_and_comments(raw, i)
+                if j < n and raw[j] == ord(":"):
+                    j = _skip_pbtxt_ws_and_comments(raw, j + 1)
+                    if j < n and raw[j] in (ord('"'), ord("'")):
+                        buf = bytearray()
+                        ok = False
+                        while j < n and raw[j] in (ord('"'), ord("'")):
+                            parsed = _unescape_pbtxt_string_literal(raw, j)
+                            if parsed is None:
+                                ok = False
+                                break
+                            buf.extend(parsed[0])
+                            ok = True
+                            j = _skip_pbtxt_ws_and_comments(raw, parsed[1])
+                        if ok:
+                            last_title = buf.decode("utf-8", errors="replace")
+                            i = j
+                            continue
+            continue
+        i += 1
+    return last_title
+
+
+def _read_agy_session_title(home: Path, cid: str) -> str:
+    """Read local ``agy`` conversation title from ``annotations/<cid>.pbtxt`` (zero network, bounded)."""
+    if not cid or "/" in cid or "\\" in cid or ".." in cid or "\x00" in cid or not _SID_RE.match(cid):
+        return ""
+    ann_dir = home / ".gemini" / "antigravity-cli" / "annotations"
+    pbtxt_path = ann_dir / f"{cid}.pbtxt"
+    try:
+        dir_lst = os.lstat(ann_dir)
+        if _os_compat.is_reparse_link(dir_lst) or not stat.S_ISDIR(dir_lst.st_mode):
+            return ""
+        lst = os.lstat(pbtxt_path)
+        if (
+            _os_compat.is_reparse_link(lst)
+            or not stat.S_ISREG(lst.st_mode)
+            or lst.st_size <= 0
+            or lst.st_size > _AGY_PBTXT_MAX_BYTES
+        ):
+            return ""
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(pbtxt_path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0 or fst.st_size > _AGY_PBTXT_MAX_BYTES:
+                return ""
+            chunks: list[bytes] = []
+            total = 0
+            while total <= _AGY_PBTXT_MAX_BYTES:
+                part = os.read(fd, _AGY_PBTXT_MAX_BYTES + 1 - total)
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+        finally:
+            os.close(fd)
+        if total <= 0 or total > _AGY_PBTXT_MAX_BYTES:
+            return ""
+        return _parse_pbtxt_top_level_title(b"".join(chunks))
+    except OSError:
+        return ""
+
+
+def _read_claude_session_title(
+    transcript_path: str,
+    *,
+    chunk_bytes: int = _CLAUDE_TITLE_CHUNK_BYTES,
+    max_scan_bytes: int = _CLAUDE_TITLE_MAX_SCAN_BYTES,
+) -> str:
+    """Reverse-scan Claude ``.jsonl`` from EOF (bounded) for latest ``custom-title`` or fallback ``ai-title``."""
+    raw_tp = (transcript_path or "").strip()
+    if not raw_tp:
+        return ""
+    _ensure_session_helpers()
+    if _rprobe._is_unc_or_device_path_str(raw_tp):
+        return ""
+    eff_chunk = max(256, int(chunk_bytes))
+    eff_budget = max(eff_chunk, int(max_scan_bytes))
+    try:
+        lst = os.lstat(raw_tp)
+        if _os_compat.is_reparse_link(lst) or not stat.S_ISREG(lst.st_mode) or lst.st_size <= 0:
+            return ""
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(raw_tp, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0:
+                return ""
+            file_size = fst.st_size
+            scan_floor = max(0, file_size - eff_budget)
+            pos = file_size
+            carry = b""
+            ai_title = ""
+            with os.fdopen(fd, "rb", closefd=False) as fp:
+                while pos > scan_floor:
+                    read_start = max(scan_floor, pos - eff_chunk)
+                    fp.seek(read_start)
+                    chunk = fp.read(pos - read_start)
+                    if not chunk:
+                        break
+                    buf = chunk + carry
+                    lines = buf.split(b"\n")
+                    if read_start > 0:
+                        carry = lines[0]
+                        iter_lines = lines[1:]
+                    else:
+                        carry = b""
+                        iter_lines = lines
+                    for raw_line in reversed(iter_lines):
+                        if b"custom-title" not in raw_line and b"ai-title" not in raw_line:
+                            continue
+                        try:
+                            obj = json.loads(raw_line.decode("utf-8", errors="replace").strip())
+                        except (ValueError, TypeError):
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        rec_type = obj.get("type")
+                        if rec_type == "custom-title":
+                            val = obj.get("customTitle")
+                            if isinstance(val, str) and val.strip():
+                                return val
+                        elif rec_type == "ai-title" and not ai_title:
+                            val = obj.get("aiTitle")
+                            if isinstance(val, str) and val.strip():
+                                ai_title = val
+                    pos = read_start
+            return ai_title
+        finally:
+            os.close(fd)
+    except OSError:
+        return ""
 
 
 def _proc_info(pid_dir: Path) -> tuple[str, int, int, int, list[str]] | None:
@@ -468,9 +773,15 @@ def _publish_terminal_session(
     env: Mapping[str, str],
     proc_root: Path,
     explicit_env: bool,
+    session_title: str = "",
 ) -> bool:
+    repo = _short_cwd(cwd, str(home))
+    title_snippet = _sanitize_title_segment(session_title, max_chars=_TITLE_MAX_CHARS)
     host_sfx = _resolve_ssh_host_tag(env, explicit_env=explicit_env, proc_root=proc_root)
-    title = f"{cli} · {_short_cwd(cwd, str(home))} [#{sid[:8]}]{host_sfx}"
+    if title_snippet:
+        title = f"{cli} [#{sid[:8]}] · {repo} · {title_snippet}{host_sfx}"
+    else:
+        title = f"{cli} [#{sid[:8]}] · {repo}{host_sfx}"
     tmux_sock, tmux_pane = _resolve_and_sync_tmux_pane(
         env,
         tty_path=tty_path,
@@ -633,6 +944,7 @@ def update_agy_session(
         env=eff_env,
         proc_root=proc_root,
         explicit_env=(env is not None),
+        session_title=_read_agy_session_title(eff_home, cid),
     )
 
 
@@ -726,6 +1038,7 @@ def update_claude_session(
         env=eff_env,
         proc_root=proc_root,
         explicit_env=(env is not None),
+        session_title=_read_claude_session_title(tp),
     )
 
 

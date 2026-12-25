@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Callable, Iterable, Literal, Mapping, Protocol
 
@@ -778,6 +779,37 @@ def parse_ide_window_title(win: WindowLike) -> IdeTitleInfo | None:
     return None
 
 
+_MANAGED_HOOK_MARKER_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])"
+    r"(?:claude|agy|antigravity|codex)\s+"
+    r"\[(?:#|(?:claude|agy|codex):)[0-9a-f]{6,16}(?:-[0-9a-f-]{0,27})?\]"
+    r"\s*·",
+    re.IGNORECASE,
+)
+_VALID_HOST_TAG_RE = re.compile(
+    r"\[@[A-Za-z0-9_][A-Za-z0-9._-]{0,63}\](?=$|[^0-9A-Za-z_])"
+)
+
+
+def strip_managed_hook_session_title(window_title: str) -> str:
+    """Strip the free-text ``· <session_title>`` tail from a managed hook title while preserving ``[@host]`` tags."""
+    raw = (window_title or "").strip()
+    if not raw or "·" not in raw:
+        return raw
+    m = _MANAGED_HOOK_MARKER_RE.search(raw)
+    if m is None:
+        return raw
+    second_dot = raw.find("·", m.end())
+    if second_dot < 0:
+        return raw
+    head = raw[:second_dot].rstrip()
+    tags = _VALID_HOST_TAG_RE.findall(raw[second_dot + 1 :])
+    out = f"{head} {' '.join(tags)}" if tags else head
+    if raw.endswith('"') and head.count('"') % 2 == 1:
+        out += '"'
+    return out
+
+
 def is_remote_ide_window(win: WindowLike) -> bool:
     """Return True when an IDE window or document URI is connected to a non-WSL remote host (SSH/Codespaces/Tunnel)."""
     raw_doc = (getattr(win, "document", "") or "").strip().lower()
@@ -787,7 +819,7 @@ def is_remote_ide_window(win: WindowLike) -> bool:
         authority = raw_doc[len("vscode-remote://") :].split("/", 1)[0]
         if not authority.startswith("wsl+"):
             return True
-    title_low = (win.title or "").lower()
+    title_low = strip_managed_hook_session_title(win.title or "").lower()
     if "vscode-remote://" in title_low:
         after = title_low.split("vscode-remote://", 1)[1]
         if not after.startswith("wsl+"):

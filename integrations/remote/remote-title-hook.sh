@@ -1,6 +1,6 @@
 #!/bin/sh
 # Lightweight standalone OSC 2 title hook for headless remote Linux hosts without agent-voice-input installed.
-# Format: "<cli> · <dir> [#<8-hex-session-prefix>]" with optional " [@<short-hostname>]" (override host tag via AGENT_VOICE_INPUT_HOST_TAG).
+# Format: "<cli> [#<8-hex-session-prefix>] · <repo>" with optional " [@<short-hostname>]" (override host tag via AGENT_VOICE_INPUT_HOST_TAG).
 # Routing & title contract: docs/architecture/context-routing.md
 # Usage:
 #   Claude Code (~/.claude/settings.json):  ~/.local/bin/remote-title-hook.sh claude
@@ -37,9 +37,15 @@ try:
             host = (os.environ.get("AGENT_VOICE_INPUT_HOST_TAG") or socket.gethostname()).strip().lower().split(".", 1)[0]
             host = re.sub(r"[^a-z0-9._-]", "", host)[:64]
             wp = d.get("workspacePaths")
-            cwd = str(d.get("cwd") or (wp[0] if isinstance(wp, list) and wp else "") or "").strip().rstrip("/")
-            base = os.path.basename(cwd) or "~"
-            title = re.sub(r"[\x00-\x1f\x7f]", "", f"{cli} · {base} [#{tok[:8]}]" + (f" [@{host}]" if host else ""))
+            raw_cwd = str(d.get("cwd") or (wp[0] if isinstance(wp, list) and wp else "") or "").strip()
+            home_s = os.path.expanduser("~").rstrip("/")
+            if raw_cwd.startswith("/") and not raw_cwd.rstrip("/"):
+                base = "/"
+            else:
+                cwd = raw_cwd.rstrip("/")
+                base = "~" if (not cwd or (home_s and cwd == home_s)) else (os.path.basename(cwd) or "~")
+            base = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", base).translate(str.maketrans({"[": "(", "]": ")", "\u00b7": "-"})).strip() or "~"
+            title = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", f"{cli} [#{tok[:8]}] · {base}" + (f" [@{host}]" if host else ""))
             tty = (os.environ.get("AVI_TEST_TTY_PATH") or "").strip()
             if not tty:
                 cur = os.getppid()

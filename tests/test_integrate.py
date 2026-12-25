@@ -178,7 +178,7 @@ class TestHelpersAndShellContracts(unittest.TestCase):
 
         agy_cfg = json.loads((repo_root / "integrations" / "gemini" / "hooks.json").read_text(encoding="utf-8"))
         ns = agy_cfg[mod.AGY_NAMESPACE_KEY]
-        for ev in ("SessionStart", "PreInvocation"):
+        for ev in ("SessionStart", "PreInvocation", "Stop"):
             self.assertEqual(ns[ev][0]["command"], mod.AGY_HOOK_COMMAND)
 
 
@@ -211,7 +211,7 @@ class TestInspectIntegrations(unittest.TestCase):
             self.assertEqual(by_cli["claude"].necessity, "optional")
             self.assertIn("Ghostty", by_cli["claude"].note)
             self.assertTrue(by_cli["claude"].configured)
-            self.assertIn("missing UserPromptSubmit", by_cli["claude"].detected_via)
+            self.assertIn("missing UserPromptSubmit, Stop", by_cli["claude"].detected_via)
 
             self.assertTrue(by_cli["agy"].configured)
             self.assertIn("legacy:", by_cli["agy"].detected_via)
@@ -272,7 +272,7 @@ class TestClaudeIntegration(unittest.TestCase):
                         {"hooks": [{"type": "command", "command": "user-start.sh"}]},
                         "non-dict-preserved",
                     ],
-                    "Stop": "keep-non-list-untouched",
+                    "Notification": "keep-non-list-untouched",
                 },
             }
             settings.write_text(json.dumps(existing, indent=2), encoding="utf-8")
@@ -283,7 +283,7 @@ class TestClaudeIntegration(unittest.TestCase):
             self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), existing)
             self.assertFalse(cache.exists())
 
-            # real install merges both events and backs up
+            # real install merges all three events and backs up
             res = mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=_no_which)
             self.assertEqual(res[0].action, "installed")
             self.assertTrue(Path(res[0].backup_path).is_file())
@@ -291,9 +291,10 @@ class TestClaudeIntegration(unittest.TestCase):
             after = json.loads(settings.read_text(encoding="utf-8"))
             self.assertEqual(after["permissions"], {"allow": ["Read"]})
             self.assertEqual(after["hooks"]["PreToolUse"], existing["hooks"]["PreToolUse"])
-            self.assertEqual(after["hooks"]["Stop"], "keep-non-list-untouched")
+            self.assertEqual(after["hooks"]["Notification"], "keep-non-list-untouched")
             self.assertEqual(len(after["hooks"]["SessionStart"]), 3)
             self.assertEqual(len(after["hooks"]["UserPromptSubmit"]), 1)
+            self.assertEqual(len(after["hooks"]["Stop"]), 1)
             expected_claude_cmd = (
                 mod._build_windows_hook_command(
                     mod._windows_hook_script_path(home, None, home_explicit=True), "claude"
@@ -305,18 +306,23 @@ class TestClaudeIntegration(unittest.TestCase):
                 after["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
                 expected_claude_cmd,
             )
+            self.assertEqual(
+                after["hooks"]["Stop"][0]["hooks"][0]["command"],
+                expected_claude_cmd,
+            )
 
             # idempotent re-run
             res2 = mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=_no_which)
             self.assertEqual(res2[0].action, "already_configured")
 
-            # uninstall removes only managed entries, preserves user-start.sh, PreToolUse, and cleans UserPromptSubmit
+            # uninstall removes only managed entries, preserves user-start.sh, PreToolUse, and cleans UserPromptSubmit/Stop
             un_dry = mod.apply_integrations("claude", dry_run=True, uninstall=True, home_dir=home, cache_dir=cache, which_fn=_no_which)
             self.assertEqual(un_dry[0].action, "would_uninstall")
             un = mod.apply_integrations("claude", uninstall=True, home_dir=home, cache_dir=cache, which_fn=_no_which)
             self.assertEqual(un[0].action, "uninstalled")
             restored = json.loads(settings.read_text(encoding="utf-8"))
             self.assertNotIn("UserPromptSubmit", restored["hooks"])
+            self.assertNotIn("Stop", restored["hooks"])
             self.assertEqual(restored["hooks"]["SessionStart"], existing["hooks"]["SessionStart"])
             self.assertEqual(restored["hooks"]["PreToolUse"], existing["hooks"]["PreToolUse"])
 
@@ -365,12 +371,15 @@ class TestClaudeIntegration(unittest.TestCase):
                             "UserPromptSubmit": [
                                 {"hooks": [{"type": "command", "command": "~/.claude/hooks/voice-title.sh"}]}
                             ],
+                            "Stop": [
+                                {"hooks": [{"type": "command", "command": "~/.claude/hooks/voice-title.sh"}]}
+                            ],
                         }
                     }
                 ),
                 encoding="utf-8",
             )
-            # Install skips both events (voice-title.sh counts as already configured)
+            # Install skips all three events (voice-title.sh counts as already configured)
             self.assertEqual(
                 mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=_no_which)[0].action,
                 "already_configured",
@@ -443,12 +452,40 @@ class TestAgyIntegration(unittest.TestCase):
                 else mod.AGY_HOOK_COMMAND
             )
             self.assertEqual(ns["PreInvocation"][0]["command"], expected_agy_cmd)
+            self.assertEqual(ns["Stop"][0]["command"], expected_agy_cmd)
 
             # Idempotent re-run
             self.assertEqual(
                 mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)[0].action,
                 "already_configured",
             )
+
+            # Partial upgrade (existing v0.29.6 config missing Stop) idempotently adds Stop without duplicating
+            partial_agy = {
+                mod.AGY_NAMESPACE_KEY: {
+                    "SessionStart": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                    "PreInvocation": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                }
+            }
+            hooks_file.write_text(json.dumps(partial_agy), encoding="utf-8")
+            st_partial = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertTrue(st_partial["agy"].configured)
+            self.assertIn("missing Stop", st_partial["agy"].detected_via)
+            up_agy = mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)
+            self.assertEqual(up_agy[0].action, "installed")
+            upgraded_ns = json.loads(hooks_file.read_text(encoding="utf-8"))[mod.AGY_NAMESPACE_KEY]
+            self.assertEqual(len(upgraded_ns["SessionStart"]), 1)
+            self.assertEqual(len(upgraded_ns["PreInvocation"]), 1)
+            self.assertEqual(len(upgraded_ns["Stop"]), 1)
+            st_full = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertEqual(st_full["agy"].detected_via, "config/hooks.json")
+
+            # Restore full with sibling before uninstall test
+            data_with_sib = {
+                **existing,
+                mod.AGY_NAMESPACE_KEY: upgraded_ns,
+            }
+            hooks_file.write_text(json.dumps(data_with_sib, indent=2), encoding="utf-8")
 
             # Uninstall removes only voice-session-title
             un = mod.apply_integrations("agy", uninstall=True, home_dir=home, cache_dir=cache, which_fn=_no_which)
@@ -507,6 +544,153 @@ class TestAgyIntegration(unittest.TestCase):
             self.assertEqual(res3[0].action, "installed")
             self.assertTrue((home / ".gemini" / "config" / "hooks.json").is_file())
 
+    def test_agy_custom_namespace_upgrade_and_inspect_consistency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            cache = Path(td) / "cache"
+            cfg_dir = home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            hooks_file = cfg_dir / "hooks.json"
+            expected_agy_cmd = (
+                mod._build_windows_hook_command(
+                    mod._windows_hook_script_path(home, None, home_explicit=True), "agy"
+                )[0]
+                if os.name == "nt"
+                else mod.AGY_HOOK_COMMAND
+            )
+
+            # 1. Non-default managed namespace (`personal`) missing Stop
+            hooks_file.write_text(
+                json.dumps(
+                    {
+                        "personal": {
+                            "SessionStart": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                            "PreInvocation": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                        },
+                        "other-plugin": {
+                            "PreToolUse": [{"type": "command", "command": "guard.py", "timeout": 5}],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st_before = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertTrue(st_before["agy"].configured)
+            self.assertIn("missing Stop", st_before["agy"].detected_via)
+
+            up = mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)
+            self.assertEqual(up[0].action, "installed")
+            self.assertIn("'personal'", up[0].detail)
+            self.assertNotIn(mod.AGY_NAMESPACE_KEY, up[0].detail)
+            after = json.loads(hooks_file.read_text(encoding="utf-8"))
+            self.assertNotIn(mod.AGY_NAMESPACE_KEY, after)
+            self.assertIn("other-plugin", after)
+            for ev in ("SessionStart", "PreInvocation", "Stop"):
+                self.assertEqual(len(after["personal"][ev]), 1)
+                self.assertEqual(after["personal"][ev][0]["command"], expected_agy_cmd)
+
+            st_after = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertEqual(st_after["agy"].detected_via, "config/hooks.json")
+
+            # Idempotent re-run
+            self.assertEqual(
+                mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)[0].action,
+                "already_configured",
+            )
+
+            # Uninstall cleanly removes managed hooks from `personal`, preserving `other-plugin`
+            un = mod.apply_integrations("agy", uninstall=True, home_dir=home, cache_dir=cache, which_fn=_no_which)
+            self.assertEqual(un[0].action, "uninstalled")
+            after_un = json.loads(hooks_file.read_text(encoding="utf-8"))
+            self.assertNotIn("personal", after_un)
+            self.assertIn("other-plugin", after_un)
+
+            # 2. Unmanaged custom command in `personal` missing Stop: inspect reports missing, merge does not duplicate
+            custom_payload = {
+                "personal": {
+                    "SessionStart": [{"type": "command", "command": "~/.gemini/voice-title.sh"}],
+                    "PreInvocation": [{"type": "command", "command": "~/.gemini/voice-title.sh"}],
+                }
+            }
+            hooks_file.write_text(json.dumps(custom_payload), encoding="utf-8")
+            st_custom = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertTrue(st_custom["agy"].configured)
+            self.assertIn("missing Stop", st_custom["agy"].detected_via)
+            self.assertEqual(
+                mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)[0].action,
+                "already_configured",
+            )
+            self.assertEqual(json.loads(hooks_file.read_text(encoding="utf-8")), custom_payload)
+
+            # 3. Malformed Stop value in managed `personal` namespace fails closed
+            bad_payload = {
+                "personal": {
+                    "SessionStart": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                    "Stop": "not-a-list",
+                }
+            }
+            hooks_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+            bad_res = mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)
+            self.assertEqual(bad_res[0].action, "error")
+            self.assertIn("personal.Stop", bad_res[0].detail)
+
+            # 4. Cross-namespace dedupe: `personal` has SessionStart+PreInvocation, sibling namespace has voice-title.sh Stop
+            split_complete = {
+                "personal": {
+                    "SessionStart": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                    "PreInvocation": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                },
+                "custom-stop": {
+                    "Stop": [{"type": "command", "command": "~/.gemini/voice-title.sh"}],
+                },
+            }
+            hooks_file.write_text(json.dumps(split_complete), encoding="utf-8")
+            st_split = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertEqual(st_split["agy"].detected_via, "config/hooks.json")
+            res_split = mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)
+            self.assertEqual(res_split[0].action, "already_configured")
+            self.assertEqual(json.loads(hooks_file.read_text(encoding="utf-8")), split_complete)
+
+            # 4b. Cross-namespace partial fill: `personal` missing PreInvocation while `custom-stop` already covers Stop
+            split_partial = {
+                "personal": {
+                    "SessionStart": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                },
+                "custom-stop": {
+                    "Stop": [{"type": "command", "command": "~/.gemini/voice-title.sh"}],
+                },
+            }
+            hooks_file.write_text(json.dumps(split_partial), encoding="utf-8")
+            st_partial = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertIn("missing PreInvocation", st_partial["agy"].detected_via)
+            self.assertNotIn("Stop", st_partial["agy"].detected_via)
+            res_partial = mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)
+            self.assertEqual(res_partial[0].action, "installed")
+            self.assertIn("'personal'", res_partial[0].detail)
+            self.assertNotIn(mod.AGY_NAMESPACE_KEY, res_partial[0].detail)
+            after_partial = json.loads(hooks_file.read_text(encoding="utf-8"))
+            self.assertNotIn(mod.AGY_NAMESPACE_KEY, after_partial)
+            self.assertIn("PreInvocation", after_partial["personal"])
+            self.assertNotIn("Stop", after_partial["personal"])
+            self.assertEqual(after_partial["custom-stop"], split_partial["custom-stop"])
+
+            # 4c. Default namespace `voice-session-title` also respects sibling `voice-title.sh` Stop without duplicating
+            default_split = {
+                mod.AGY_NAMESPACE_KEY: {
+                    "SessionStart": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                    "PreInvocation": [{"type": "command", "command": expected_agy_cmd, "timeout": 5}],
+                },
+                "custom-stop": {
+                    "Stop": [{"type": "command", "command": "~/.gemini/voice-title.sh"}],
+                },
+            }
+            hooks_file.write_text(json.dumps(default_split), encoding="utf-8")
+            st_def_split = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertEqual(st_def_split["agy"].detected_via, "config/hooks.json")
+            res_def_split = mod.apply_integrations("agy", home_dir=home, cache_dir=cache, which_fn=_no_which)
+            self.assertEqual(res_def_split[0].action, "already_configured")
+            self.assertEqual(json.loads(hooks_file.read_text(encoding="utf-8")), default_split)
+
     def test_m2_surgical_hooks_conflict_guard_and_usr_local_bin_fallback(self) -> None:
         self.assertIn('/usr/local/bin/agent-voice-input', mod.CLAUDE_HOOK_COMMAND)
         self.assertIn('/usr/local/bin/agent-voice-input', mod.AGY_HOOK_COMMAND)
@@ -543,6 +727,9 @@ class TestAgyIntegration(unittest.TestCase):
                             "Stop": [
                                 {"hooks": [{"type": "command", "command": "agent-voice-input session-hook --cli claude"}]},
                             ],
+                            "Notification": [
+                                {"hooks": [{"type": "command", "command": "agent-voice-input session-hook --cli claude"}]},
+                            ],
                         }
                     }
                 ),
@@ -551,14 +738,51 @@ class TestAgyIntegration(unittest.TestCase):
             un_c = mod.apply_integrations("claude", uninstall=True, home_dir=home, cache_dir=cache, which_fn=_no_which)
             self.assertEqual(un_c[0].action, "uninstalled")
             after_c = json.loads(claude_settings.read_text(encoding="utf-8"))
-            # Legacy managed entry in SessionStart removed; chained entries & non-managed Stop event untouched
+            # Legacy managed entry in SessionStart & Stop removed; chained entries & non-managed Notification event untouched
             self.assertEqual(len(after_c["hooks"]["SessionStart"]), 1)
             self.assertEqual(after_c["hooks"]["SessionStart"][0]["hooks"][0]["command"], chained_cmd)
             self.assertEqual(after_c["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], pre_cmd)
+            self.assertNotIn("Stop", after_c["hooks"])
             self.assertEqual(
-                after_c["hooks"]["Stop"][0]["hooks"][0]["command"],
+                after_c["hooks"]["Notification"][0]["hooks"][0]["command"],
                 "agent-voice-input session-hook --cli claude",
             )
+
+            # Upgrade from v0.29.6 Claude config (SessionStart + UserPromptSubmit only) adds Stop without duplicating
+            expected_claude_cmd = (
+                mod._build_windows_hook_command(
+                    mod._windows_hook_script_path(home, None, home_explicit=True), "claude"
+                )[0]
+                if os.name == "nt"
+                else mod.CLAUDE_HOOK_COMMAND
+            )
+            claude_settings.write_text(
+                json.dumps(
+                    {
+                        "hooks": {
+                            "SessionStart": [{"hooks": [{"type": "command", "command": expected_claude_cmd}]}],
+                            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": expected_claude_cmd}]}],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st_cl_part = {s.cli: s for s in mod.inspect_integrations(home_dir=home, which_fn=_no_which)}
+            self.assertIn("missing Stop", st_cl_part["claude"].detected_via)
+            up_cl = mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=_no_which)
+            self.assertEqual(up_cl[0].action, "installed")
+            up_cl_data = json.loads(claude_settings.read_text(encoding="utf-8"))
+            for ev in ("SessionStart", "UserPromptSubmit", "Stop"):
+                self.assertEqual(len(up_cl_data["hooks"][ev]), 1)
+            self.assertEqual(
+                mod.apply_integrations("claude", home_dir=home, cache_dir=cache, which_fn=_no_which)[0].action,
+                "already_configured",
+            )
+            self.assertEqual(
+                mod.apply_integrations("claude", uninstall=True, home_dir=home, cache_dir=cache, which_fn=_no_which)[0].action,
+                "uninstalled",
+            )
+            self.assertEqual(json.loads(claude_settings.read_text(encoding="utf-8")), {})
 
             # AGY install: refuses to overwrite conflicting custom voice-session-title namespace
             cfg_dir = home / ".gemini" / "config"

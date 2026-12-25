@@ -11,6 +11,7 @@ from .app_scope import (
     is_dedicated_ssh_client_window,
     is_remote_ide_window,
     is_windows_terminal_process,
+    strip_managed_hook_session_title,
 )
 
 _SSH_CLIENT_BINS = frozenset({"ssh", "ssh.exe", "autossh", "mosh-client", "slogin", "et"})
@@ -118,8 +119,12 @@ _SSH_CMD_TITLE_RE = re.compile(
     r'(?P<bin>ssh(?:\.exe)?|autossh|mosh(?:-client)?|slogin|et)(?(q)")(?P<rest>(?:\s+.*)?)$',
     re.IGNORECASE,
 )
-# Hook/TUI middle-dot cwd: `claude · ~/repos/foo [#id8] [@devbox]`
-_MIDDOT_CWD_RE = re.compile(r"·\s*(?P<cwd>~(?:/[^\r\n\[]*)?|/[^\r\n\[]*)")
+# Hook/TUI middle-dot cwd: only inspect the first segment after the first `·`
+# (supports `claude [#id8] · ~/repos/foo · <title> [@devbox]` and legacy `claude · ~/repos/foo [#id8] [@devbox]`,
+# while never matching free-text session titles after the second `·` such as `demo · /rename 失效`).
+_MIDDOT_CWD_RE = re.compile(
+    r"^[^·\r\n]*·\s*(?P<cwd>~(?:/[^\r\n\[·]*)?(?=$|[\s\[·])|/[^\r\n\[·]*)"
+)
 
 
 class _WindowAdapter:
@@ -418,7 +423,7 @@ def _parse_title_remote_hints(
 
     Returns ``(is_remote, host_candidate, cwd_hint)``.
     """
-    raw = (window_title or "").strip()
+    raw = strip_managed_hook_session_title(window_title)
     if not raw:
         return False, "", ""
 
@@ -597,7 +602,7 @@ def detect_remote_foreground(
 
     _, title_host, title_cwd = _parse_title_remote_hints(eff_title, local_hostnames)
     if not title_cwd:
-        m_mid = _MIDDOT_CWD_RE.search(strip_host_tags_from_title(eff_title))
+        m_mid = _MIDDOT_CWD_RE.match(strip_host_tags_from_title(eff_title))
         if m_mid:
             title_cwd = _clean_extracted_cwd(m_mid.group("cwd"))
 
