@@ -1478,6 +1478,64 @@ class TestJourney05WindowsMultiTabAnchoring(unittest.TestCase):
         self.assertNotEqual(windows_deferred_target_key(t1), windows_deferred_target_key(t2))
         self.assertEqual(_build_win_paste_title_guards(t1), (True, {"expect_title": "[1/2] bash"}))
 
+        # 5) Codex 0.180.0 bracketed blink prefixes on 85-char truncated UUID titles stay stable
+        trunc_body = "Action Required | agent-voice-input | fix-grokbot-kblob-and-blink | 01a2a3b4-56"
+        blink_origin = _wt_win(f"[ . ] {trunc_body}", hwnd=5002, pid=9002)
+        self.assertEqual(len(blink_origin.title), 85)
+        k_blink = windows_deferred_target_key(blink_origin)
+        self.assertIsNotNone(k_blink)
+        assert k_blink is not None
+        self.assertEqual(extract_windows_title_anchor(blink_origin.title), ("title", trunc_body))
+        self.assertEqual(_build_win_paste_title_guards(blink_origin), (True, {"expect_title": trunc_body}))
+        for cur_t in (
+            f"[ ! ] {trunc_body}",
+            f"[ .. ] {trunc_body}",
+            f"[ * ] {trunc_body}",
+            f"[ \u00b7 ] {trunc_body}",
+            f"[ \u2022 ] {trunc_body}",
+            trunc_body,
+        ):
+            probe_blink = DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title=cur_t)
+            self.assertTrue(windows_probe_matches_target_key(probe_blink, k_blink), msg=repr(cur_t))
+        # Different non-blink bracket tabs/branches still reject
+        probe_other_tab = DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title=f"[1/2] {trunc_body}")
+        self.assertFalse(windows_probe_matches_target_key(probe_other_tab, k_blink))
+        k_tmux01 = windows_deferred_target_key(_wt_win("[0:1] [ . ] proj", hwnd=5002, pid=9002))
+        k_main = windows_deferred_target_key(_wt_win("[main] repo", hwnd=5002, pid=9002))
+        assert k_tmux01 is not None and k_main is not None
+        self.assertTrue(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="[0:1] [ ! ] proj"), k_tmux01))
+        self.assertFalse(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="[0:2] [ ! ] proj"), k_tmux01))
+        self.assertTrue(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="[main] repo"), k_main))
+        self.assertFalse(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="[dev] repo"), k_main))
+        # Compact alert tags & pure/spinner-combined blink titles must NOT collide or lose title guard
+        k_alert_prod = windows_deferred_target_key(_wt_win("[!] prod", hwnd=5002, pid=9002))
+        k_double_bang = windows_deferred_target_key(_wt_win("[!!] prod", hwnd=5002, pid=9002))
+        k_pure_blink = windows_deferred_target_key(_wt_win("[ . ]", hwnd=5002, pid=9002))
+        k_blink_spin = windows_deferred_target_key(_wt_win("[ . ] \u280b", hwnd=5002, pid=9002))
+        k_blink_star = windows_deferred_target_key(_wt_win("[ ! ] *", hwnd=5002, pid=9002))
+        assert k_alert_prod is not None and k_double_bang is not None and k_pure_blink is not None
+        assert k_blink_spin is not None and k_blink_star is not None
+        self.assertEqual(_build_win_paste_title_guards(_wt_win("[!] prod", hwnd=5002, pid=9002)), (True, {"expect_title": "[!] prod"}))
+        self.assertEqual(_build_win_paste_title_guards(_wt_win("[ . ]", hwnd=5002, pid=9002)), (True, {"expect_title": "[ . ]"}))
+        self.assertEqual(_build_win_paste_title_guards(_wt_win("[ . ] \u280b", hwnd=5002, pid=9002)), (True, {"expect_title": "[ . ]"}))
+        self.assertEqual(_build_win_paste_title_guards(_wt_win("[ ! ] *", hwnd=5002, pid=9002)), (True, {"expect_title": "[ ! ] *"}))
+        self.assertFalse(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="prod"), k_alert_prod))
+        self.assertFalse(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="[!*] prod"), k_double_bang))
+        self.assertFalse(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="[2/2] other"), k_pure_blink))
+        self.assertFalse(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="[2/2] other"), k_blink_spin))
+        self.assertFalse(windows_probe_matches_target_key(DeferredProbeResult(app_pid=9002, hwnd=5002, process="WindowsTerminal.exe", title="[2/2] other"), k_blink_star))
+        # Outer NBSP / ideographic space roundtrip across parse_deferred_probe_reply & target matching
+        from agent_voice_input.platform_common import parse_deferred_probe_reply
+        for edge_title in ("proj\u00a0", "\u00a0proj", "proj\u3000", "\u3000proj\u3000"):
+            k_edge = windows_deferred_target_key(_wt_win(edge_title, hwnd=5002, pid=9002))
+            assert k_edge is not None, repr(edge_title)
+            self.assertEqual(_build_win_paste_title_guards(_wt_win(edge_title, hwnd=5002, pid=9002)), (True, {"expect_title": edge_title}))
+            parsed_probe = parse_deferred_probe_reply(
+                {"app_pid": 9002, "hwnd": 5002, "process": "WindowsTerminal.exe", "title": edge_title}
+            )
+            self.assertEqual(parsed_probe.title, edge_title)
+            self.assertTrue(windows_probe_matches_target_key(parsed_probe, k_edge), msg=repr(edge_title))
+
         # 5) Dedicated SSH client accepted; empty title / pure spinner / drifted / missing pid/hwnd / GUI fail-closed!
         ssh_win = _wt_win("dev@prod - PuTTY", process="putty.exe")
         self.assertIsNotNone(windows_deferred_target_key(ssh_win))

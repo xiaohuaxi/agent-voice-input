@@ -88,6 +88,7 @@ from .platform_common import (
     ForegroundWindow,
     MicrophoneUnavailableError,
     NoMicrophoneError,
+    _TITLE_ASCII_WS,
     PasteOutcome,
     invoke_recorder_lost_callback,
     invoke_same_window_verifier,
@@ -2502,7 +2503,7 @@ class LinuxPlatform:
                 and is_dedicated_ssh_client_window(origin_window, is_windows=False)
             )
             orig_term_title = (
-                (origin_window.title or "").strip()
+                (origin_window.title or "").strip(_TITLE_ASCII_WS)
                 if (is_title_guarded_term and origin_window is not None)
                 else ""
             )

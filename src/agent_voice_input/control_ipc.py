@@ -36,7 +36,7 @@ from .config import (
     generate_utterance_id,
     parse_diag_ts,
 )
-from .platform_common import ForegroundWindow
+from .platform_common import ForegroundWindow, _TITLE_ASCII_WS
 
 DIAG_FILENAME: str = "diag.jsonl"
 _LEGACY_DIAG_FILENAME: str = "telemetry.jsonl"
@@ -711,7 +711,7 @@ def _has_window_fields(req: Mapping[str, Any]) -> bool:
     for k in _WINDOW_REQ_KEYS:
         val = req.get(k)
         if isinstance(val, str):
-            if val.strip():
+            if val.strip(_TITLE_ASCII_WS) if k == "title" else val.strip():
                 return True
         elif val:
             return True
@@ -743,7 +743,7 @@ def _window_from_mapping(m: Mapping[str, Any]) -> ForegroundWindow:
         document=str(m.get("document") or ""),
         page_url=str(m.get("page_url") or ""),
         app_instances=app_instances,
-        raw_ax_title=str(m.get("ax_title") or m.get("raw_ax_title") or "").strip(),
+        raw_ax_title=str(m.get("ax_title") or m.get("raw_ax_title") or "").strip(_TITLE_ASCII_WS),
     )
 
 

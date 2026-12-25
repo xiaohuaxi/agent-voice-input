@@ -113,50 +113,67 @@ def foreground_identity_matches(expected: ForegroundWindow, current: ForegroundW
     )
 
 
-_TITLE_MULTI_WS_RE = re.compile(r"\s+")
+_TITLE_ASCII_WS = " \t\r\n\x0b\x0c"
+_TITLE_MULTI_WS_RE = re.compile(r"[ \t\r\n\x0b\x0c]+")
 _TERMINAL_TITLE_INDEX_PREFIX_RE = re.compile(
-    r"^(\[\d+/\d+\]|\d+:\d+(?:\.\d+)?\*?)(?:\s+|$)"
+    r"^(\[[0-9]+/[0-9]+\]|\[[0-9]+:[0-9]+(?:\.[0-9]+)?\*?\]|[0-9]+:[0-9]+(?:\.[0-9]+)?\*?)(?:[ \t\r\n\x0b\x0c]+|$)"
 )
 _TERMINAL_TITLE_ELEVATION_PREFIX_RE = re.compile(
-    r"^(?:Administrator:(?:\s+|$)|\u7ba1\u7406\u5458:\s*)",
+    r"^(?:Administrator:(?:[ \t\r\n\x0b\x0c]+|$)|\u7ba1\u7406\u5458:[ \t\r\n\x0b\x0c]*)",
     re.IGNORECASE,
 )
+_TERMINAL_TITLE_BRACKET_BLINK_PREFIX_RE = re.compile(
+    r"^\[ (?:!|\.{1,3}|[\u00b7\u2022*]) \][ \t\r\n\x0b\x0c]+"
+)
 _TERMINAL_TITLE_SPINNER_PREFIX_RE = re.compile(
-    r"^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+"
+    r"^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf* \t\r\n\x0b\x0c]+"
 )
 _TERMINAL_TITLE_SPINNER_INLINE_RE = re.compile(
-    r"[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*"
+    r"[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+[ \t\r\n\x0b\x0c]*"
 )
 
 
 def normalize_terminal_title_for_drift(title: str) -> str:
     """Normalize terminal titles for same-window drift guards.
 
-    Preserves distinguishable tab/tmux index prefixes (e.g. ``[1/2]``, ``0:0.1``, ``1:2*``),
-    strips elevation prefixes (``Administrator:``, ``管理员:``) and TUI spinner glyphs,
-    and collapses whitespace.
+    Preserves distinguishable tab/tmux index prefixes (e.g. ``[1/2]``, ``[0:1]``, ``0:0.1``,
+    ``1:2*``), strips elevation prefixes (``Administrator:``, ``管理员:``), space-padded
+    bracketed blink status prefixes followed by a non-empty remainder (e.g. ``[ . ]``,
+    ``[ ! ]``, ``[ .. ]``, ``[ ... ]``, ``[ * ]``), and TUI spinner glyphs, and collapses
+    ASCII whitespace.
     """
-    body = (title or "").strip()
+    body = (title or "").strip(_TITLE_ASCII_WS)
     if not body:
         return ""
     preserved_prefixes: list[str] = []
+    blink_fallback: str | None = None
     while body:
         m_idx = _TERMINAL_TITLE_INDEX_PREFIX_RE.match(body)
         if m_idx is not None:
             preserved_prefixes.append(m_idx.group(1))
-            body = body[m_idx.end():].strip()
+            blink_fallback = None
+            body = body[m_idx.end():].strip(_TITLE_ASCII_WS)
             continue
-        nxt = _TERMINAL_TITLE_ELEVATION_PREFIX_RE.sub("", body).strip()
+        nxt = _TERMINAL_TITLE_ELEVATION_PREFIX_RE.sub("", body).strip(_TITLE_ASCII_WS)
         if nxt != body:
             body = nxt
             continue
-        nxt = _TERMINAL_TITLE_SPINNER_PREFIX_RE.sub("", body).strip()
+        nxt = _TERMINAL_TITLE_BRACKET_BLINK_PREFIX_RE.sub("", body).strip(_TITLE_ASCII_WS)
+        if nxt != body and nxt:
+            if blink_fallback is None:
+                blink_fallback = body
+            body = nxt
+            continue
+        nxt = _TERMINAL_TITLE_SPINNER_PREFIX_RE.sub("", body).strip(_TITLE_ASCII_WS)
         if nxt != body:
             body = nxt
             continue
         break
     body = _TERMINAL_TITLE_SPINNER_INLINE_RE.sub("", body)
-    body = _TITLE_MULTI_WS_RE.sub(" ", body).strip()
+    body = _TITLE_MULTI_WS_RE.sub(" ", body).strip(_TITLE_ASCII_WS)
+    if not body and blink_fallback is not None:
+        body = _TERMINAL_TITLE_SPINNER_INLINE_RE.sub("", blink_fallback)
+        body = _TITLE_MULTI_WS_RE.sub(" ", body).strip(_TITLE_ASCII_WS)
     if preserved_prefixes:
         return f"{' '.join(preserved_prefixes)} {body}" if body else " ".join(preserved_prefixes)
     return body
@@ -254,7 +271,7 @@ def parse_deferred_probe_reply(res: Mapping[str, Any]) -> DeferredProbeResult:
         bundle_id=str(res.get("bundle_id") or "").strip(),
         app_pid=raw_pid if (raw_pid is not None and raw_pid > 0) else 0,
         hwnd=raw_hwnd if (raw_hwnd is not None and raw_hwnd > 0) else 0,
-        title=str(res.get("title") or "").strip(),
+        title=str(res.get("title") or "").strip(_TITLE_ASCII_WS),
         clipboard_seq=parse_optional_int(res.get("clipboard_seq")),
         mouse_buttons_down=bool(res.get("mouse_buttons_down")),
         modifiers_down=bool(res.get("modifiers_down")),

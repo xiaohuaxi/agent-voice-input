@@ -2599,11 +2599,58 @@ private func runPasteGuardSelfCheck() throws -> Int {
         ("[1/2] 0:0.1 \u{280b} zsh", "[1/2] 0:0.1 zsh"),
         ("[1/2] \u{280b}", "[1/2]"),
         ("1:2* \u{7ba1}\u{7406}\u{5458}: \u{25cf} repo", "1:2* repo"),
+        ("[ . ] Action Required | proj | title | 01a2a3", "Action Required | proj | title | 01a2a3"),
+        ("[ ! ] Action Required | proj | title | 01a2a3", "Action Required | proj | title | 01a2a3"),
+        ("[ .. ] Action Required | proj | title | 01a2a3", "Action Required | proj | title | 01a2a3"),
+        ("[ ... ] Action Required | proj | title | 01a2a3", "Action Required | proj | title | 01a2a3"),
+        ("[ * ] Action Required | proj | title | 01a2a3", "Action Required | proj | title | 01a2a3"),
+        ("[ \u{00b7} ] Action Required | proj | title | 01a2a3", "Action Required | proj | title | 01a2a3"),
+        ("[ \u{2022} ] Action Required | proj | title | 01a2a3", "Action Required | proj | title | 01a2a3"),
+        ("[1/2] [ ! ] \u{280b} bash", "[1/2] bash"),
+        ("[0:1] [ . ] proj", "[0:1] proj"),
+        ("[0:1] [ ! ] proj", "[0:1] proj"),
+        ("[0:1.2] [ .. ] proj", "[0:1.2] proj"),
+        ("Administrator: [ . ] Action Required", "Action Required"),
+        ("\u{280b} [ ! ] repo", "repo"),
+        ("[ . ]", "[ . ]"),
+        ("[ ! ]", "[ ! ]"),
+        ("[ . ] \u{280b}", "[ . ]"),
+        ("[ ! ] *", "[ ! ] *"),
+        ("[ . ] \u{280b} repo", "repo"),
+        ("[ . ] [1/2]", "[1/2]"),
+        ("[1/2] [ . ] \u{280b}", "[1/2] [ . ]"),
+        ("[  !  ] prod", "[ ! ] prod"),
+        ("[!] prod", "[!] prod"),
+        ("[!!] prod", "[!!] prod"),
+        ("[!*] prod", "[!*] prod"),
+        ("[ !* ] prod", "[ !* ] prod"),
+        ("[1/2] bash", "[1/2] bash"),
+        ("[0:1] tmux", "[0:1] tmux"),
+        ("[tab 2] zsh", "[tab 2] zsh"),
+        ("[main] repo", "[main] repo"),
+        ("[ ] repo", "[ ] repo"),
+        ("[....] repo", "[....] repo"),
+        ("[\u{ff11}/\u{ff12}] [ . ] proj", "[\u{ff11}/\u{ff12}] [ . ] proj"),
+        ("foo\u{001f}bar", "foo\u{001f}bar"),
+        ("[ . ]\u{00a0}proj", "[ . ]\u{00a0}proj"),
+        ("foo\r\n  bar", "foo bar"),
     ]
     for (raw, want) in normCases {
         let got = normalizeTerminalTitleForDrift(raw)
         try assertPG(got == want, "normalizeTerminalTitleForDrift(\(raw.debugDescription)) got \(got.debugDescription) want \(want.debugDescription)")
     }
+    try assertPG(
+        normalizeTerminalTitleForDrift("[ . ] Action Required | proj | title | 01a2a3") == normalizeTerminalTitleForDrift("[ ! ] Action Required | proj | title | 01a2a3"),
+        "bracket blink [ . ] vs [ ! ] must normalize identically"
+    )
+    try assertPG(
+        normalizeTerminalTitleForDrift("[0:1] [ . ] proj") == normalizeTerminalTitleForDrift("[0:1] [ ! ] proj"),
+        "bracket tmux [0:1] + blink [ . ] vs [ ! ] must normalize identically"
+    )
+    try assertPG(
+        normalizeTerminalTitleForDrift("[0:1] proj") != normalizeTerminalTitleForDrift("[0:2] proj"),
+        "distinct [0:1] vs [0:2] bracket tmux indices must not collide"
+    )
     try assertPG(
         normalizeTerminalTitleForDrift("[1/2] zsh") != normalizeTerminalTitleForDrift("[2/2] zsh"),
         "distinct [1/2] vs [2/2] indices must not collide"
@@ -2666,7 +2713,17 @@ private func runPasteGuardSelfCheck() throws -> Int {
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "claude \u{00b7} repo [#deadbeef]", expectSessionToken: "a1b2c3d4", expectTitle: ""), "token mismatch rejected")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "", expectSessionToken: "a1b2c3d4", expectTitle: ""), "empty title fails closed under token expectation")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "[1/2] zsh", expectSessionToken: "a1b2c3d4", expectTitle: ""), "missing token fails closed under token expectation")
-    try assertPG(matchesPasteTitleExpectation(currentTitle: "[1/2] \u{2819} zsh", expectSessionToken: "", expectTitle: "[1/2] \u{280b} zsh"), "title match ignores spinner variation")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "[1/2] \u{2819} zsh", expectSessionToken: "", expectTitle: "[1/2] zsh"), "title match ignores spinner variation")
+    // Verify expectTitle is NOT re-normalized (e.g. "[  !  ] prod" normalized once -> "[ ! ] prod" must still match "[  !  ] prod" and reject "prod")
+    let doubleSpaceNorm = normalizeTerminalTitleForDrift("[  !  ] prod")
+    try assertPG(doubleSpaceNorm == "[ ! ] prod", "normalizeTerminalTitleForDrift('[  !  ] prod') must collapse to '[ ! ] prod'")
+    let doubleSpaceExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, title: doubleSpaceNorm)
+    try assertPG(doubleSpaceExp.title == "[ ! ] prod", "PasteFocusExpectation must NOT re-normalize expect_title into 'prod'")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "[  !  ] prod", expectSessionToken: "", expectTitle: doubleSpaceExp.title), "PasteFocusExpectation '[ ! ] prod' must match original '[  !  ] prod'")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "prod", expectSessionToken: "", expectTitle: doubleSpaceExp.title), "PasteFocusExpectation '[ ! ] prod' must reject bare 'prod'")
+    let nbspTailExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, title: "proj\u{00a0}")
+    try assertPG(nbspTailExp.title == "proj\u{00a0}", "PasteFocusExpectation must preserve trailing NBSP under 6-char ASCII trim")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "proj\u{00a0}", expectSessionToken: "", expectTitle: nbspTailExp.title), "trailing NBSP title matches itself")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "[2/2] zsh", expectSessionToken: "", expectTitle: "[1/2] zsh"), "tab index change rejected")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "0:0.1 bash", expectSessionToken: "", expectTitle: "0:0.0 bash"), "tmux pane index change rejected")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "", expectSessionToken: "", expectTitle: "[1/2] zsh"), "empty title fails closed under title expectation")
@@ -2768,7 +2825,7 @@ private func runPasteGuardSelfCheck() throws -> Int {
     try verifyRefused("refuse_hwnd_mismatch", outcome: hwndRes.outcome, postCount: hwndRes.postCount, expectedFallback: "voice_hwnd")
 
     // 4b) expect_title mismatch ([1/2] zsh -> [2/2] zsh)
-    let titleExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, title: "[1/2] \u{280b} zsh")
+    let titleExp = PasteFocusExpectation(bundleId: "org.alacritty", process: "Alacritty", hwnd: 101, title: "[1/2] zsh")
     let titleMismatchRes = try runManagedCase(
         label: "refuse_title_mismatch",
         pasteText: "voice_title",

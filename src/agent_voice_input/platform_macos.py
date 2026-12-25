@@ -69,6 +69,7 @@ from .platform_common import (
     invoke_silence_alert_callback,
     is_terminal_title_drifted,
     make_once_commit_guard,
+    _TITLE_ASCII_WS,
     normalize_terminal_title_for_drift,
     parse_consumed_fallback_ids,
     parse_deferred_probe_reply,
@@ -1078,7 +1079,7 @@ def _is_claude_desktop_page_url_drifted(origin_url: str, current_url: str) -> bo
 
 
 def _outer_title_matches_hint(hint: ForegroundWindow | None, live_outer_title: str) -> bool:
-    hint_title = (hint.title or "").strip() if hint is not None else ""
+    hint_title = (hint.title or "").strip(_TITLE_ASCII_WS) if hint is not None else ""
     if not hint_title:
         return True
     live_norm = _normalize_tmux_title_for_drift(live_outer_title)
@@ -1823,7 +1824,7 @@ class MacOSPlatform(JsonlShimMixin):
         if to is None:
             return ""
         ax = self._run_osascript(["-e", _FRONTMOST_AXTITLE_SCRIPT], timeout=to)
-        return ax.stdout.strip() if (ax is not None and ax.returncode == 0) else ""
+        return ax.stdout.strip(_TITLE_ASCII_WS) if (ax is not None and ax.returncode == 0) else ""
 
     def _query_frontmost_probe(
         self,
@@ -1858,7 +1859,7 @@ class MacOSPlatform(JsonlShimMixin):
                 raw_doc = str(r.get("document") or "").strip()
                 doc = raw_doc if raw_doc.lower().startswith("file://") else ""
                 page_url = str(r.get("page_url") or "").strip()
-                shim_title = str(r.get("title") or "").strip()
+                shim_title = str(r.get("title") or "").strip(_TITLE_ASCII_WS)
                 raw_inst = r.get("app_instances")
                 if isinstance(raw_inst, bool):
                     app_instances = 0
@@ -1873,7 +1874,7 @@ class MacOSPlatform(JsonlShimMixin):
                 elif is_apple_terminal_app(app_name, bundle_id):
                     app_name = app_name or "Terminal"
                     bundle_id = bundle_id or APPLE_TERMINAL_BUNDLE_ID
-                raw_ax_title = str(r.get("ax_title") or "").strip()
+                raw_ax_title = str(r.get("ax_title") or "").strip(_TITLE_ASCII_WS)
                 if (
                     not raw_ax_title
                     and "ax_title" not in r
@@ -1918,7 +1919,7 @@ class MacOSPlatform(JsonlShimMixin):
         doc = raw_osa_doc if raw_osa_doc.lower().startswith("file://") else ""
         osa_proc = parts[0].strip() if len(parts) > 0 else ""
         osa_bid = parts[1].strip() if len(parts) > 1 else ""
-        osa_title = parts[3].strip() if len(parts) > 3 else ""
+        osa_title = parts[3].strip(_TITLE_ASCII_WS) if len(parts) > 3 else ""
         return _FrontmostProbeResult(
             process=osa_proc,
             bundle_id=osa_bid,
@@ -1960,9 +1961,13 @@ class MacOSPlatform(JsonlShimMixin):
         tab_tty = normalize_tty_path(parts[2].strip())
         if not tab_tty and win_id <= 0:
             return ("not_frontmost", None) if front_flag == "0" else ("err", None)
-        wname = parts[3].strip()
-        tcustom = parts[4].strip() if len(parts) > 4 else ""
-        eff_title = f"{wname} {tcustom}".strip() if (tcustom and tcustom not in wname) else (wname or tcustom)
+        wname = parts[3].strip(_TITLE_ASCII_WS)
+        tcustom = parts[4].strip(_TITLE_ASCII_WS) if len(parts) > 4 else ""
+        eff_title = (
+            f"{wname} {tcustom}".strip(_TITLE_ASCII_WS)
+            if (tcustom and tcustom not in wname)
+            else (wname or tcustom)
+        )
         info = (win_id, eff_title, tab_tty, wname)
         if front_flag == "1":
             return "ok_frontmost", info
@@ -2003,9 +2008,13 @@ class MacOSPlatform(JsonlShimMixin):
         tab_tty = normalize_tty_path(parts[2].strip())
         if not tab_tty:
             return ("not_frontmost", None) if front_flag == "0" else ("err", None)
-        wname = parts[3].strip()
-        sname = parts[4].strip() if len(parts) > 4 else ""
-        eff_title = f"{wname} {sname}".strip() if (sname and sname not in wname) else (wname or sname)
+        wname = parts[3].strip(_TITLE_ASCII_WS)
+        sname = parts[4].strip(_TITLE_ASCII_WS) if len(parts) > 4 else ""
+        eff_title = (
+            f"{wname} {sname}".strip(_TITLE_ASCII_WS)
+            if (sname and sname not in wname)
+            else (wname or sname)
+        )
         info = (win_id, eff_title, tab_tty, wname)
         if front_flag == "1":
             return "ok_frontmost", info
@@ -2048,7 +2057,7 @@ class MacOSPlatform(JsonlShimMixin):
             t_pid = 0
         info = (
             surface_id,
-            parts[1].strip() if len(parts) > 1 else "",
+            parts[1].strip(_TITLE_ASCII_WS) if len(parts) > 1 else "",
             parts[2].strip() if len(parts) > 2 else "",
             parts[3].strip() if len(parts) > 3 else "",
             t_pid,
@@ -2188,7 +2197,9 @@ class MacOSPlatform(JsonlShimMixin):
             eff_inst = max(app_instances, focus.recheck_app_instances)
             if focus.kind == "surface" and focus.info is not None:
                 surface_id, q_title, tty, cwd, q_pid = focus.info
-                eff_raw_ax = raw_ax_title or (hint.raw_ax_title.strip() if hint is not None else "")
+                eff_raw_ax = raw_ax_title or (
+                    hint.raw_ax_title.strip(_TITLE_ASCII_WS) if hint is not None else ""
+                )
                 if (
                     eff_raw_ax
                     and q_title
@@ -2344,7 +2355,7 @@ class MacOSPlatform(JsonlShimMixin):
             tty_ambiguous=tty_ambiguous,
             app_instances=app_instances,
             ghostty_window_fallback=True,
-            raw_ax_title=(raw_ax_title or title).strip(),
+            raw_ax_title=(raw_ax_title or title).strip(_TITLE_ASCII_WS),
         )
 
     def _append_tmux_pane_title(
@@ -2390,26 +2401,26 @@ class MacOSPlatform(JsonlShimMixin):
                         continue
                     raw_tty, raw_pane_title = line.split(_TMUX_FIELD_SEP, 1)
                     if normalize_tty_path(raw_tty) == norm_client_tty:
-                        matched_titles.append(raw_pane_title.strip())
+                        matched_titles.append(raw_pane_title.strip(_TITLE_ASCII_WS))
                 if len(matched_titles) == 1 and matched_titles[0]:
                     if token_out is not None:
                         pane_hint = _extract_session_hint(matched_titles[0])
                         if pane_hint is not None:
                             token_out.append(pane_hint.session_token)
-                    return f"{win_title} {matched_titles[0]}".strip()
+                    return f"{win_title} {matched_titles[0]}".strip(_TITLE_ASCII_WS)
                 return win_title
             try:
                 tp = subprocess.run(
                     [tmux_exe, "display-message", "-p", "#{pane_title}"],
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, env=tmux_env, timeout=pane_to, check=False,
                 )
-                if tp.returncode == 0 and tp.stdout.strip():
-                    pane_t = tp.stdout.strip()
+                if tp.returncode == 0 and tp.stdout.strip(_TITLE_ASCII_WS):
+                    pane_t = tp.stdout.strip(_TITLE_ASCII_WS)
                     if token_out is not None:
                         pane_hint = _extract_session_hint(pane_t)
                         if pane_hint is not None:
                             token_out.append(pane_hint.session_token)
-                    return f"{win_title} {pane_t}".strip()
+                    return f"{win_title} {pane_t}".strip(_TITLE_ASCII_WS)
             except (OSError, subprocess.SubprocessError):
                 pass
         return win_title
@@ -2489,7 +2500,7 @@ class MacOSPlatform(JsonlShimMixin):
             from_shim = hint.ax_trusted is not None
             ax_trusted = hint.ax_trusted
             app_instances = hint.app_instances
-            raw_ax_title = (hint.raw_ax_title or "").strip()
+            raw_ax_title = (hint.raw_ax_title or "").strip(_TITLE_ASCII_WS)
             if (
                 not is_ghostty_app(app_name, bundle_id)
                 and not is_apple_terminal_app(app_name, bundle_id)
@@ -2677,7 +2688,7 @@ class MacOSPlatform(JsonlShimMixin):
                         eff_hwnd = app_hwnd if app_hwnd > 0 else it_wid
                         merged_it_title = win_title or it_title
                         if it_title and win_title and it_title not in win_title:
-                            merged_it_title = f"{win_title} {it_title}".strip()
+                            merged_it_title = f"{win_title} {it_title}".strip(_TITLE_ASCII_WS)
                         it_first_tok: list[str] = []
                         enriched_it_title = self._append_tmux_pane_title(
                             merged_it_title,
@@ -2848,8 +2859,8 @@ class MacOSPlatform(JsonlShimMixin):
             and trigger_win.ax_trusted is not None
             and max(trigger_win.app_instances, resolved.app_instances) >= 2
         )
-        t_title = (trigger_win.title or "").strip()
-        r_title = (resolved.title or "").strip()
+        t_title = (trigger_win.title or "").strip(_TITLE_ASCII_WS)
+        r_title = (resolved.title or "").strip(_TITLE_ASCII_WS)
         if t_title and r_title and t_title.lower() not in self._GENERIC_TERMINAL_TITLES:
             if skip_ghostty_surface_title:
                 if _has_conflicting_session_token((t_title,), (r_title,)):
@@ -2858,7 +2869,7 @@ class MacOSPlatform(JsonlShimMixin):
                 t_hint = _extract_session_hint(t_title)
                 r_hint = _extract_session_hint(r_title)
                 if t_hint is not None or r_hint is not None:
-                    r_raw_ax = (resolved.raw_ax_title or "").strip()
+                    r_raw_ax = (resolved.raw_ax_title or "").strip(_TITLE_ASCII_WS)
                     t_outer_norm = _normalize_tmux_title_for_drift(t_title)
                     r_title_norm = _normalize_tmux_title_for_drift(r_title)
                     tmux_appended_tag = bool(
@@ -3802,7 +3813,10 @@ class MacOSPlatform(JsonlShimMixin):
             and (origin.process or origin.bundle_id)
             and (
                 origin.ax_trusted is not None
-                or not ((origin.title or "").strip() and (current.title or "").strip())
+                or not (
+                    (origin.title or "").strip(_TITLE_ASCII_WS)
+                    and (current.title or "").strip(_TITLE_ASCII_WS)
+                )
             )
             and origin.hwnd <= 0
             and current.hwnd > 0
@@ -4187,7 +4201,7 @@ class MacOSPlatform(JsonlShimMixin):
             ax_trusted=probe.ax_trusted,
             app_instances=probe.app_instances,
             ghostty_window_fallback=True,
-            raw_ax_title=(probe.raw_ax_title or probe.title).strip(),
+            raw_ax_title=(probe.raw_ax_title or probe.title).strip(_TITLE_ASCII_WS),
         )
 
     def _deliver_to_ghostty_surface(
@@ -4299,12 +4313,12 @@ class MacOSPlatform(JsonlShimMixin):
         raw_ax = (
             (origin_window.raw_ax_title if origin_window is not None else "")
             or (expected_fg.raw_ax_title if expected_fg is not None else "")
-        ).strip()
+        ).strip(_TITLE_ASCII_WS)
         if not raw_ax and is_ssh_client:
             raw_ax = (
                 (origin_window.title if origin_window is not None else "")
                 or (expected_fg.title if expected_fg is not None else "")
-            ).strip()
+            ).strip(_TITLE_ASCII_WS)
         if not raw_ax:
             return
         ax_hint = parse_window_title_hint(raw_ax)

@@ -10417,6 +10417,145 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             finally:
                 plat.close()
 
+    def test_iterm2_trailing_non_ascii_ws_with_session_name_no_false_drift(self) -> None:
+        """iTerm2 titles with trailing NBSP / ideographic space + separate session name must not false-drift."""
+        from dataclasses import replace
+
+        from agent_voice_input.control_ipc import _has_window_fields
+        from agent_voice_input.daemon_pipeline import _OriginWindowProbe
+        from agent_voice_input.platform_macos import _outer_title_matches_hint
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}
+            plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td))
+            try:
+                for idx, title in enumerate(("proj", "proj\u00a0", "proj\u3000"), start=1):
+                    with self.subTest(title=title):
+                        trigger_win = ForegroundWindow(
+                            hwnd=77,
+                            process="iTerm2",
+                            title=title,
+                            bundle_id=ITERM2_BUNDLE_ID,
+                            pid=808,
+                            ax_trusted=True,
+                            app_instances=1,
+                            raw_ax_title=title,
+                        )
+                        osa_out = _APPLE_SEP.join(["it1", "77", "/dev/ttys015", title, "zsh", "1"]) + "\n"
+                        with (
+                            mock.patch(
+                                "agent_voice_input.platform_macos._can_automate_bundle_without_prompt",
+                                return_value=True,
+                            ),
+                            mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                            mock.patch.object(
+                                plat,
+                                "_run_osascript",
+                                return_value=subprocess.CompletedProcess(["osascript"], 0, osa_out, ""),
+                            ),
+                        ):
+                            resolved = plat.resolve_foreground_window(trigger_win)
+                            self.assertFalse(resolved.origin_drifted)
+                            self.assertEqual(resolved.tty, "/dev/ttys015")
+                            self.assertEqual(resolved.title, f"{title} {title} zsh")
+                            self.assertFalse(plat.origin_resolution_conflicted(trigger_win, resolved))
+
+                            probe = _OriginWindowProbe(plat, trigger_win, seq_id=idx)
+                            finalized = probe._finalize_sampled(resolved, require_identity=True)
+                            self.assertFalse(finalized.origin_drifted)
+                            self.assertEqual(finalized.tty, "/dev/ttys015")
+
+                            async_checked = probe.resolve(2.0)
+                            self.assertFalse(async_checked.origin_drifted)
+                            self.assertEqual(async_checked.tty, "/dev/ttys015")
+
+                # Negative control: real switch to another iTerm2 window with trailing NBSP still drifts.
+                orig_nbsp = ForegroundWindow(
+                    hwnd=77,
+                    process="iTerm2",
+                    title="proj\u00a0",
+                    bundle_id=ITERM2_BUNDLE_ID,
+                    pid=808,
+                    ax_trusted=True,
+                    app_instances=1,
+                    raw_ax_title="proj\u00a0",
+                )
+                other_osa = _APPLE_SEP.join(["it1", "77", "/dev/ttys016", "other\u00a0", "zsh", "1"]) + "\n"
+                with (
+                    mock.patch(
+                        "agent_voice_input.platform_macos._can_automate_bundle_without_prompt",
+                        return_value=True,
+                    ),
+                    mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                    mock.patch.object(
+                        plat,
+                        "_run_osascript",
+                        return_value=subprocess.CompletedProcess(["osascript"], 0, other_osa, ""),
+                    ),
+                ):
+                    other_resolved = plat.resolve_foreground_window(orig_nbsp)
+                    self.assertTrue(other_resolved.tty_ambiguous)
+                    self.assertTrue(
+                        plat.origin_resolution_conflicted(
+                            orig_nbsp, replace(other_resolved, title="other\u00a0 zsh")
+                        )
+                    )
+
+                # Same-rule parity: Apple Terminal, Ghostty, outer hint check, and control IPC title presence.
+                at_trigger = ForegroundWindow(
+                    hwnd=88,
+                    process="Terminal",
+                    title="proj\u00a0",
+                    bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                    pid=809,
+                    ax_trusted=True,
+                    app_instances=1,
+                    raw_ax_title="proj\u00a0",
+                )
+                at_osa = _APPLE_SEP.join(["at1", "88", "/dev/ttys017", "proj\u00a0", "zsh", "1"]) + "\n"
+                with (
+                    mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                    mock.patch.object(
+                        plat,
+                        "_run_osascript",
+                        return_value=subprocess.CompletedProcess(["osascript"], 0, at_osa, ""),
+                    ),
+                ):
+                    at_resolved = plat.resolve_foreground_window(at_trigger)
+                    self.assertEqual(at_resolved.title, "proj\u00a0 zsh")
+                    self.assertFalse(plat.origin_resolution_conflicted(at_trigger, at_resolved))
+
+                g_trigger = ForegroundWindow(
+                    hwnd=99,
+                    process="Ghostty",
+                    title="proj\u3000",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    pid=810,
+                    ax_trusted=True,
+                    app_instances=1,
+                    raw_ax_title="proj\u3000",
+                )
+                g_osa = _APPLE_SEP.join(["surf-1", "proj\u3000", "/dev/ttys018", "/tmp", "811", "1"]) + "\n"
+                with (
+                    mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                    mock.patch.object(
+                        plat,
+                        "_run_osascript",
+                        return_value=subprocess.CompletedProcess(["osascript"], 0, g_osa, ""),
+                    ),
+                ):
+                    g_resolved = plat.resolve_foreground_window(g_trigger)
+                    self.assertEqual(g_resolved.title, "proj\u3000")
+                    self.assertFalse(g_resolved.origin_drifted)
+                    self.assertFalse(plat.origin_resolution_conflicted(g_trigger, g_resolved))
+
+                self.assertTrue(_outer_title_matches_hint(orig_nbsp, "proj\u00a0"))
+                self.assertFalse(_outer_title_matches_hint(orig_nbsp, "proj"))
+                self.assertTrue(_has_window_fields({"title": "\u00a0"}))
+                self.assertFalse(_has_window_fields({"title": " \t\r\n"}))
+            finally:
+                plat.close()
+
 
 if __name__ == "__main__":
     unittest.main()

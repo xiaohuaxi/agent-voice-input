@@ -4285,6 +4285,81 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         self.assertEqual(remote_foreground.strip_window_title_prefixes("[1/2] Administrator: zsh"), "zsh")
         self.assertEqual(remote_foreground.strip_window_title_prefixes('0:0.1 "bash"'), '"bash"')
 
+        # Codex 0.180.0 space-padded bracketed blink status prefixes normalize identically across states
+        trunc_body = "Action Required | agent-voice-input | fix-grokbot-kblob-and-blink | 01a2a3b4-56"
+        self.assertEqual(len(f"[ . ] {trunc_body}"), 85)
+        for blink_title in (
+            f"[ . ] {trunc_body}",
+            f"[ ! ] {trunc_body}",
+            f"[ .. ] {trunc_body}",
+            f"[ ... ] {trunc_body}",
+            f"[ * ] {trunc_body}",
+            f"[ \u00b7 ] {trunc_body}",
+            f"[ \u2022 ] {trunc_body}",
+            f"Administrator: [ . ] {trunc_body}",
+            f"\u280b [ ! ] {trunc_body}",
+            f"[ . ] \u2819 {trunc_body}",
+            trunc_body,
+        ):
+            self.assertEqual(
+                normalize_terminal_title_for_drift(blink_title),
+                trunc_body,
+                msg=repr(blink_title),
+            )
+        self.assertEqual(
+            normalize_terminal_title_for_drift(f"[ . ] {trunc_body}"),
+            normalize_terminal_title_for_drift(f"[ ! ] {trunc_body}"),
+        )
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] [ ! ] \u280b bash"), "[1/2] bash")
+        # Bracketed tmux indices [0:1] / [0:1.2] preserved across blink prefix changes (P2-5)
+        self.assertEqual(normalize_terminal_title_for_drift("[0:1] [ . ] proj"), "[0:1] proj")
+        self.assertEqual(normalize_terminal_title_for_drift("[0:1] [ ! ] proj"), "[0:1] proj")
+        self.assertEqual(normalize_terminal_title_for_drift("[0:1.2] [ .. ] proj"), "[0:1.2] proj")
+        self.assertNotEqual(
+            normalize_terminal_title_for_drift("[0:1] proj"),
+            normalize_terminal_title_for_drift("[0:2] proj"),
+        )
+        # Compact/mixed brackets, pure blink titles, non-ASCII digits/ws MUST be preserved (P1-2, P2-4)
+        for keep_title in (
+            "[1/2] bash",
+            "[0:1] tmux",
+            "[tab 2] zsh",
+            "[main] repo",
+            "[ ] repo",
+            "[] repo",
+            "[....] repo",
+            "[ . ]attached",
+            "repo [ . ] notes",
+            "[!] prod",
+            "[.] prod",
+            "[!!] prod",
+            "[!*] prod",
+            "[ !* ] prod",
+            "[ !! ] prod",
+            "[ . ]",
+            "[ ! ]",
+            "[ .. ]",
+            "[ * ]",
+            "[\uff11/\uff12] [ . ] proj",
+            "foo\u001fbar",
+            "[ . ]\u00a0proj",
+        ):
+            self.assertEqual(
+                normalize_terminal_title_for_drift(keep_title),
+                keep_title,
+                msg=repr(keep_title),
+            )
+        self.assertEqual(normalize_terminal_title_for_drift("Administrator: [ . ]"), "[ . ]")
+        # Blink prefix followed ONLY by spinner glyphs must fall back to bracket marker (never "")
+        self.assertEqual(normalize_terminal_title_for_drift("[ . ] \u280b"), "[ . ]")
+        self.assertEqual(normalize_terminal_title_for_drift("[ ! ] *"), "[ ! ] *")
+        self.assertEqual(normalize_terminal_title_for_drift("[ . ] \u280b repo"), "repo")
+        self.assertEqual(normalize_terminal_title_for_drift("Administrator: [ . ] \u280b"), "[ . ]")
+        self.assertEqual(normalize_terminal_title_for_drift("[ . ] [1/2]"), "[1/2]")
+        self.assertEqual(normalize_terminal_title_for_drift("[1/2] [ . ] \u280b"), "[1/2] [ . ]")
+        self.assertEqual(normalize_terminal_title_for_drift("[  !  ] prod"), "[ ! ] prod")
+        self.assertEqual(normalize_terminal_title_for_drift("foo\r\n  bar"), "foo bar")
+
         # Empty, whitespace-only, or spinner-only titles return ""
         for empty_like in (
             "",
@@ -4328,6 +4403,23 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
             ("[2/2] zsh", "[2/2] zsh"),
             ('0:0.0 "bash"', '0:0.0 "bash"'),
             ('0:0.1 "bash"', '0:0.1 "bash"'),
+            (
+                "[ . ] Action Required | agent-voice-input | fix-grokbot-kblob-and-blink | 01a2a3b4-56",
+                "Action Required | agent-voice-input | fix-grokbot-kblob-and-blink | 01a2a3b4-56",
+            ),
+            (
+                "[ ! ] Action Required | agent-voice-input | fix-grokbot-kblob-and-blink | 01a2a3b4-56",
+                "Action Required | agent-voice-input | fix-grokbot-kblob-and-blink | 01a2a3b4-56",
+            ),
+            ("[0:1] tmux", "[0:1] tmux"),
+            ("[0:1] [ . ] proj", "[0:1] proj"),
+            ("[!] prod", "[!] prod"),
+            ("[ . ]", "[ . ]"),
+            ("[ . ] \u280b", "[ . ]"),
+            ("[ ! ] *", "[ ! ] *"),
+            ("proj\u00a0", "proj\u00a0"),
+            ("\u3000proj\u3000", "\u3000proj\u3000"),
+            ("[main] repo", "[main] repo"),
         ):
             captured_reqs.clear()
             out = plat.deliver_text(
@@ -4464,41 +4556,55 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         fn_start = ps1_text.index("function Get-NormalizedTerminalTitle([string]$title) {")
         fn_end = ps1_text.index("\ntry {", fn_start)
         fn_body = ps1_text[fn_start:fn_end]
-        ps_idx_pat = r"^(\[\d+/\d+\]|\d+:\d+(?:\.\d+)?\*?)(?:\s+|$)"
-        ps_elev_pat = r"(?i)^(?:Administrator:(?:\s+|$)|\u7ba1\u7406\u5458:\s*)"
-        ps_spin_prefix_pat = r"^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+"
-        ps_spin_inline_pat = r"[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*"
-        for pat in (ps_idx_pat, ps_elev_pat, ps_spin_prefix_pat, ps_spin_inline_pat):
+        ps_idx_pat = r"^(\[[0-9]+/[0-9]+\]|\[[0-9]+:[0-9]+(?:\.[0-9]+)?\*?\]|[0-9]+:[0-9]+(?:\.[0-9]+)?\*?)(?:[ \t\r\n\x0b\x0c]+|$)"
+        ps_elev_pat = r"(?i)^(?:Administrator:(?:[ \t\r\n\x0b\x0c]+|$)|\u7ba1\u7406\u5458:[ \t\r\n\x0b\x0c]*)"
+        ps_blink_pat = r"^\[ (?:!|\.{1,3}|[\u00b7\u2022*]) \][ \t\r\n\x0b\x0c]+"
+        ps_spin_prefix_pat = r"^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf* \t\r\n\x0b\x0c]+"
+        ps_spin_inline_pat = r"[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+[ \t\r\n\x0b\x0c]*"
+        for pat in (ps_idx_pat, ps_elev_pat, ps_blink_pat, ps_spin_prefix_pat, ps_spin_inline_pat):
             self.assertIn(pat, fn_body)
 
+        ws_chars = " \t\r\n\x0b\x0c"
         idx_re = re.compile(ps_idx_pat)
-        elev_re = re.compile(r"^(?:Administrator:(?:\s+|$)|\u7ba1\u7406\u5458:\s*)", re.IGNORECASE)
+        elev_re = re.compile(r"^(?:Administrator:(?:[ \t\r\n\x0b\x0c]+|$)|\u7ba1\u7406\u5458:[ \t\r\n\x0b\x0c]*)", re.IGNORECASE)
+        blink_re = re.compile(ps_blink_pat)
         spin_pre_re = re.compile(ps_spin_prefix_pat)
         spin_in_re = re.compile(ps_spin_inline_pat)
-        ws_re = re.compile(r"\s+")
+        ws_re = re.compile(r"[ \t\r\n\x0b\x0c]+")
 
         def _eval_ps_norm_title(title: str) -> str:
-            body = (title or "").strip()
+            body = (title or "").strip(ws_chars)
             if not body:
                 return ""
             preserved: list[str] = []
+            blink_fallback: str | None = None
             while body:
                 m_idx = idx_re.match(body)
                 if m_idx is not None:
                     preserved.append(m_idx.group(1))
-                    body = body[m_idx.end():].strip()
+                    blink_fallback = None
+                    body = body[m_idx.end():].strip(ws_chars)
                     continue
-                nxt = elev_re.sub("", body).strip()
+                nxt = elev_re.sub("", body).strip(ws_chars)
                 if nxt != body:
                     body = nxt
                     continue
-                nxt = spin_pre_re.sub("", body).strip()
+                nxt = blink_re.sub("", body).strip(ws_chars)
+                if nxt != body and nxt:
+                    if blink_fallback is None:
+                        blink_fallback = body
+                    body = nxt
+                    continue
+                nxt = spin_pre_re.sub("", body).strip(ws_chars)
                 if nxt != body:
                     body = nxt
                     continue
                 break
             body = spin_in_re.sub("", body)
-            body = ws_re.sub(" ", body).strip()
+            body = ws_re.sub(" ", body).strip(ws_chars)
+            if not body and blink_fallback is not None:
+                body = spin_in_re.sub("", blink_fallback)
+                body = ws_re.sub(" ", body).strip(ws_chars)
             if preserved:
                 return f"{' '.join(preserved)} {body}" if body else " ".join(preserved)
             return body
@@ -4526,6 +4632,43 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
             "1:2* \u7ba1\u7406\u5458: \u25cf repo",
             "Administrator: \u280b repo",
             "\u7ba1\u7406\u5458: \u25cf repo",
+            "[ . ] Action Required | proj | title | 01a2a3",
+            "[ ! ] Action Required | proj | title | 01a2a3",
+            "[ .. ] Action Required | proj | title | 01a2a3",
+            "[ ... ] Action Required | proj | title | 01a2a3",
+            "[ * ] Action Required | proj | title | 01a2a3",
+            "[ \u00b7 ] Action Required | proj | title | 01a2a3",
+            "[ \u2022 ] Action Required | proj | title | 01a2a3",
+            "[1/2] [ ! ] \u280b bash",
+            "[0:1] [ . ] proj",
+            "[0:1] [ ! ] proj",
+            "[0:1.2] [ .. ] proj",
+            "Administrator: [ . ] Action Required",
+            "\u280b [ ! ] repo",
+            "[ . ]",
+            "[ ! ]",
+            "[ . ] \u280b",
+            "[ ! ] *",
+            "[ . ] \u280b repo",
+            "[ . ] [1/2]",
+            "[1/2] [ . ] \u280b",
+            "[  !  ] prod",
+            "proj\u00a0",
+            "\u3000proj\u3000",
+            "[!] prod",
+            "[!!] prod",
+            "[!*] prod",
+            "[ !* ] prod",
+            "[0:1] tmux",
+            "[tab 2] zsh",
+            "[main] repo",
+            "[ ] repo",
+            "[....] repo",
+            "[\uff11/\uff12] [ . ] proj",
+            "foo\u001fbar",
+            "[ . ]\u00a0proj",
+            "\u00a0",
+            "foo\r\n  bar",
             "xhx@PC: ~/repos/agent-voice-input",
             "Ubuntu",
             "Windows PowerShell",
@@ -4870,7 +5013,7 @@ class TestM2HealthAuditTerminalAndHookFixes(unittest.TestCase):
         paste_start = ps1_text.index('} elseif ($op -eq "paste") {')
         paste_end = ps1_text.index('} elseif ($op -eq "rec_start") {', paste_start)
         paste_body = ps1_text[paste_start:paste_end]
-        self.assertIn('if ($expectDesktopTitle -ne "" -and ([string]$curTitle).Trim() -cne $expectDesktopTitle) { return $false }', ps1_text)
+        self.assertIn('if ($expectDesktopTitle -ne "" -and ([string]$curTitle).Trim($asciiWs) -cne $expectDesktopTitle) { return $false }', ps1_text)
         self.assertIn("$expectDesktopTitle = if ($null -ne $cmdObj.expect_desktop_title)", paste_body)
         self.assertIn("$winMatch = Test-WinPasteTargetMatch ", paste_body)
         self.assertIn("$winMatch2 = Test-WinPasteTargetMatch ", paste_body)
@@ -5408,6 +5551,36 @@ class TestNativeWindowsRealTerminalHooksAndWin32(unittest.TestCase):
             "  \u280b \u25d1 \u2734  ",
             "Administrator: \u280b",
             "Administrator: ",
+            "[ . ] Action Required | proj | title | 01a2a3",
+            "[ ! ] Action Required | proj | title | 01a2a3",
+            "[ .. ] Action Required | proj | title | 01a2a3",
+            "[ * ] Action Required | proj | title | 01a2a3",
+            "[ \u00b7 ] Action Required | proj | title | 01a2a3",
+            "[ \u2022 ] Action Required | proj | title | 01a2a3",
+            "[1/2] [ ! ] \u280b bash",
+            "[0:1] [ . ] proj",
+            "[0:1] [ ! ] proj",
+            "[0:1.2] [ .. ] proj",
+            "[!] prod",
+            "[!!] prod",
+            "[!*] prod",
+            "[0:1] tmux",
+            "[main] repo",
+            "[ ] repo",
+            "[ . ]",
+            "[ . ] \u280b",
+            "[ ! ] *",
+            "[ . ] \u280b repo",
+            "[ . ] [1/2]",
+            "[1/2] [ . ] \u280b",
+            "[  !  ] prod",
+            "proj\u00a0",
+            "\u3000proj\u3000",
+            "[\uff11/\uff12] [ . ] proj",
+            "foo\u001fbar",
+            "[ . ]\u00a0proj",
+            "\u00a0",
+            "foo\r\n  bar",
             "Ubuntu",
             "Windows PowerShell",
         ]

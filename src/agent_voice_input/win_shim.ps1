@@ -335,7 +335,8 @@ function Test-WinPasteTargetMatch(
     if ($hasExpectCli -and (Get-TitleSessionCli $curTitle) -ne $expectCli) { return $false }
     if ($expectShell -ne "" -and (Get-NormalizedWindowsShellTitle $curTitle) -ne $expectShell) { return $false }
     if ($expectTitle -ne "" -and (Get-NormalizedTerminalTitle $curTitle) -cne $expectTitle) { return $false }
-    if ($expectDesktopTitle -ne "" -and ([string]$curTitle).Trim() -cne $expectDesktopTitle) { return $false }
+    $asciiWs = [char[]]@(0x20, 0x09, 0x0D, 0x0A, 0x0B, 0x0C)
+    if ($expectDesktopTitle -ne "" -and ([string]$curTitle).Trim($asciiWs) -cne $expectDesktopTitle) { return $false }
     return $true
 }
 function Get-NormalizedWindowsShellTitle([string]$title) {
@@ -422,30 +423,44 @@ function Get-TitleSessionCli([string]$title) {
     return ""
 }
 function Get-NormalizedTerminalTitle([string]$title) {
-    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
-    $body = $title.Trim()
+    if ($null -eq $title) { return "" }
+    $wsChars = [char[]]@(0x20, 0x09, 0x0D, 0x0A, 0x0B, 0x0C)
+    $body = $title.Trim($wsChars)
+    if ($body.Length -eq 0) { return "" }
     $preserved = New-Object 'System.Collections.Generic.List[string]'
+    $blinkFallback = $null
     while ($body.Length -gt 0) {
-        $mIdx = [regex]::Match($body, '^(\[\d+/\d+\]|\d+:\d+(?:\.\d+)?\*?)(?:\s+|$)')
+        $mIdx = [regex]::Match($body, '^(\[[0-9]+/[0-9]+\]|\[[0-9]+:[0-9]+(?:\.[0-9]+)?\*?\]|[0-9]+:[0-9]+(?:\.[0-9]+)?\*?)(?:[ \t\r\n\x0b\x0c]+|$)')
         if ($mIdx.Success) {
             $preserved.Add($mIdx.Groups[1].Value)
-            $body = $body.Substring($mIdx.Length).Trim()
+            $blinkFallback = $null
+            $body = $body.Substring($mIdx.Length).Trim($wsChars)
             continue
         }
-        $next = [regex]::Replace($body, '(?i)^(?:Administrator:(?:\s+|$)|\u7ba1\u7406\u5458:\s*)', '').Trim()
+        $next = [regex]::Replace($body, '(?i)^(?:Administrator:(?:[ \t\r\n\x0b\x0c]+|$)|\u7ba1\u7406\u5458:[ \t\r\n\x0b\x0c]*)', '').Trim($wsChars)
         if ($next -cne $body) {
             $body = $next
             continue
         }
-        $next = [regex]::Replace($body, '^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf*\s]+', '').Trim()
+        $next = [regex]::Replace($body, '^\[ (?:!|\.{1,3}|[\u00b7\u2022*]) \][ \t\r\n\x0b\x0c]+', '').Trim($wsChars)
+        if ($next -cne $body -and $next.Length -gt 0) {
+            if ($null -eq $blinkFallback) { $blinkFallback = $body }
+            $body = $next
+            continue
+        }
+        $next = [regex]::Replace($body, '^[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d\u00b7\u2022\u25cf* \t\r\n\x0b\x0c]+', '').Trim($wsChars)
         if ($next -cne $body) {
             $body = $next
             continue
         }
         break
     }
-    $body = [regex]::Replace($body, '[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+\s*', '')
-    $body = [regex]::Replace($body, '\s+', ' ').Trim()
+    $body = [regex]::Replace($body, '[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+[ \t\r\n\x0b\x0c]*', '')
+    $body = [regex]::Replace($body, '[ \t\r\n\x0b\x0c]+', ' ').Trim($wsChars)
+    if ($body.Length -eq 0 -and $null -ne $blinkFallback) {
+        $body = [regex]::Replace($blinkFallback, '[\u2800-\u28ff\u25d0-\u25d3\u2733\u2734\u2722\u2736\u273b\u273d]+[ \t\r\n\x0b\x0c]*', '')
+        $body = [regex]::Replace($body, '[ \t\r\n\x0b\x0c]+', ' ').Trim($wsChars)
+    }
     if ($preserved.Count -gt 0) {
         $prefix = ($preserved.ToArray() -join ' ')
         if ($body.Length -gt 0) { return ($prefix + ' ' + $body) }
@@ -530,6 +545,42 @@ if ($Mode -eq "self-check") {
         if ((Get-NormalizedTerminalTitle $ntOnlySpin) -cne "") { throw "Get-NormalizedTerminalTitle spinner-only failed" }
         if ((Get-NormalizedTerminalTitle ("Administrator: " + ([char]0x280B))) -cne "") { throw "Get-NormalizedTerminalTitle admin spinner-only failed" }
         if ((Get-NormalizedTerminalTitle "   ") -cne "") { throw "Get-NormalizedTerminalTitle whitespace-only failed" }
+        $ntBlinkDot = "[ . ] Action Required | proj | title | 01a2a3"
+        $ntBlinkBang = "[ ! ] Action Required | proj | title | 01a2a3"
+        $ntBlinkTwo = "[ .. ] Action Required | proj | title | 01a2a3"
+        $ntBlinkStar = "[ * ] Action Required | proj | title | 01a2a3"
+        $ntBlinkMid = "[ " + ([char]0x00B7) + " ] Action Required | proj | title | 01a2a3"
+        $ntBlinkBul = "[ " + ([char]0x2022) + " ] Action Required | proj | title | 01a2a3"
+        $ntBlinkWant = "Action Required | proj | title | 01a2a3"
+        if ((Get-NormalizedTerminalTitle $ntBlinkDot) -cne $ntBlinkWant) { throw "Get-NormalizedTerminalTitle bracket blink dot failed" }
+        if ((Get-NormalizedTerminalTitle $ntBlinkDot) -cne (Get-NormalizedTerminalTitle $ntBlinkBang)) { throw "Get-NormalizedTerminalTitle bracket blink stability failed" }
+        if ((Get-NormalizedTerminalTitle $ntBlinkTwo) -cne $ntBlinkWant) { throw "Get-NormalizedTerminalTitle bracket blink two dots failed" }
+        if ((Get-NormalizedTerminalTitle $ntBlinkStar) -cne $ntBlinkWant) { throw "Get-NormalizedTerminalTitle bracket blink star failed" }
+        if ((Get-NormalizedTerminalTitle $ntBlinkMid) -cne $ntBlinkWant) { throw "Get-NormalizedTerminalTitle bracket blink middot failed" }
+        if ((Get-NormalizedTerminalTitle $ntBlinkBul) -cne $ntBlinkWant) { throw "Get-NormalizedTerminalTitle bracket blink bullet failed" }
+        if ((Get-NormalizedTerminalTitle ("[1/2] [ ! ] " + ([char]0x280B) + " bash")) -cne "[1/2] bash") { throw "Get-NormalizedTerminalTitle tab + bracket blink failed" }
+        if ((Get-NormalizedTerminalTitle "[0:1] [ . ] proj") -cne "[0:1] proj") { throw "Get-NormalizedTerminalTitle bracket tmux + blink dot failed" }
+        if ((Get-NormalizedTerminalTitle "[0:1] [ ! ] proj") -cne "[0:1] proj") { throw "Get-NormalizedTerminalTitle bracket tmux + blink bang failed" }
+        if ((Get-NormalizedTerminalTitle "[0:1.2] [ .. ] proj") -cne "[0:1.2] proj") { throw "Get-NormalizedTerminalTitle bracket tmux pane + blink failed" }
+        if ((Get-NormalizedTerminalTitle "[0:1] proj") -ceq (Get-NormalizedTerminalTitle "[0:2] proj")) { throw "Get-NormalizedTerminalTitle distinct bracket tmux indices collided" }
+        if ((Get-NormalizedTerminalTitle "[!] prod") -cne "[!] prod") { throw "Get-NormalizedTerminalTitle compact [!] preserved failed" }
+        if ((Get-NormalizedTerminalTitle "[!!] prod") -cne "[!!] prod") { throw "Get-NormalizedTerminalTitle compact [!!] preserved failed" }
+        if ((Get-NormalizedTerminalTitle "[!*] prod") -cne "[!*] prod") { throw "Get-NormalizedTerminalTitle compact [!*] preserved failed" }
+        if ((Get-NormalizedTerminalTitle "[0:1] tmux") -cne "[0:1] tmux") { throw "Get-NormalizedTerminalTitle [0:1] preserved failed" }
+        if ((Get-NormalizedTerminalTitle "[main] repo") -cne "[main] repo") { throw "Get-NormalizedTerminalTitle [main] preserved failed" }
+        if ((Get-NormalizedTerminalTitle "[ ] repo") -cne "[ ] repo") { throw "Get-NormalizedTerminalTitle empty bracket preserved failed" }
+        if ((Get-NormalizedTerminalTitle "[ . ]") -cne "[ . ]") { throw "Get-NormalizedTerminalTitle pure bracket blink preserved failed" }
+        if ((Get-NormalizedTerminalTitle ("[ . ] " + ([char]0x280B))) -cne "[ . ]") { throw "Get-NormalizedTerminalTitle blink + braille spinner preserved failed" }
+        if ((Get-NormalizedTerminalTitle "[ ! ] *") -cne "[ ! ] *") { throw "Get-NormalizedTerminalTitle blink + star preserved failed" }
+        if ((Get-NormalizedTerminalTitle ("[ . ] " + ([char]0x280B) + " repo")) -cne "repo") { throw "Get-NormalizedTerminalTitle blink + braille + repo failed" }
+        if ((Get-NormalizedTerminalTitle "[ . ] [1/2]") -cne "[1/2]") { throw "Get-NormalizedTerminalTitle blink + tab index no-dup failed" }
+        if ((Get-NormalizedTerminalTitle ("[1/2] [ . ] " + ([char]0x280B))) -cne "[1/2] [ . ]") { throw "Get-NormalizedTerminalTitle tab + blink + spinner preserved failed" }
+        $ntFullwidth = "[" + ([char]0xFF11) + "/" + ([char]0xFF12) + "] [ . ] proj"
+        if ((Get-NormalizedTerminalTitle $ntFullwidth) -cne $ntFullwidth) { throw "Get-NormalizedTerminalTitle fullwidth digits parity failed" }
+        $ntNbspTail = "proj" + ([char]0x00A0)
+        $ntIdeogTail = "proj" + ([char]0x3000)
+        if (-not (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" $ntNbspTail 100L 42 "windowsterminal" $true "" $false "" "" $ntNbspTail "" @("windowsterminal"))) { throw "Test-WinPasteTargetMatch trailing NBSP expect_title failed" }
+        if (-not (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" $ntIdeogTail 100L 42 "windowsterminal" $true "" $false "" "" $ntIdeogTail "" @("windowsterminal"))) { throw "Test-WinPasteTargetMatch trailing ideographic space expect_title failed" }
         $protoSample = (@{ type = "reply"; reply = "ping"; seq_id = 1; ok = $true } | ConvertTo-Json -Compress) | ConvertFrom-Json
         if ((-not $protoSample.ok) -or ($protoSample.reply -ne "ping") -or ([int]$protoSample.seq_id -ne 1)) {
             throw "JSON roundtrip check failed"
@@ -758,9 +809,10 @@ try {
                         $expectHostTag = if ($hasExpectHostTag) { ([string]$cmdObj.expect_host_tag).Trim().ToLowerInvariant().TrimEnd('.') } else { "" }
                         $hasExpectCli = ($null -ne $cmdObj.expect_cli)
                         $expectCli = if ($hasExpectCli) { ([string]$cmdObj.expect_cli).Trim().ToLowerInvariant() } else { "" }
-                        $expectShell = if ($null -ne $cmdObj.expect_shell_title) { ([string]$cmdObj.expect_shell_title).Trim().ToLowerInvariant() } else { "" }
-                        $expectTitle = if ($null -ne $cmdObj.expect_title) { ([string]$cmdObj.expect_title).Trim() } else { "" }
-                        $expectDesktopTitle = if ($null -ne $cmdObj.expect_desktop_title) { ([string]$cmdObj.expect_desktop_title).Trim() } else { "" }
+                        $asciiWs = [char[]]@(0x20, 0x09, 0x0D, 0x0A, 0x0B, 0x0C)
+                        $expectShell = if ($null -ne $cmdObj.expect_shell_title) { ([string]$cmdObj.expect_shell_title).Trim($asciiWs).ToLowerInvariant() } else { "" }
+                        $expectTitle = if ($null -ne $cmdObj.expect_title) { ([string]$cmdObj.expect_title).Trim($asciiWs) } else { "" }
+                        $expectDesktopTitle = if ($null -ne $cmdObj.expect_desktop_title) { ([string]$cmdObj.expect_desktop_title).Trim($asciiWs) } else { "" }
                         $pasteChord = if ($null -ne $cmdObj.paste_chord -and ([string]$cmdObj.paste_chord).Length -gt 0) { [string]$cmdObj.paste_chord } else { "ctrl_v" }
                         $thwnd = if ($null -ne $cmdObj.target_hwnd) { [long]$cmdObj.target_hwnd } else { 0L }
                         $h = 0L; $hPid = 0; $p = ""; $t = ""; [VoiceWinShim]::QueryForeground([ref]$h, [ref]$hPid, [ref]$p, [ref]$t)

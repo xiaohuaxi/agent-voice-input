@@ -452,7 +452,7 @@ func queryFrontWindowMetadata(
                 var titleRef: CFTypeRef?
                 titleStatus = AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleRef)
                 if titleStatus == .success, let s = titleRef as? String {
-                    axTitle = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    axTitle = s.trimmingCharacters(in: kTitleAsciiWsSet)
                     rawAxTitle = axTitle
                 }
             }
@@ -565,22 +565,26 @@ func queryWindowAxTitleFast(pid: Int, budgetMs: UInt64 = 50) -> String {
     var titleRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleRef) == .success,
           let s = titleRef as? String else { return "" }
-    return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    return s.trimmingCharacters(in: kTitleAsciiWsSet)
 }
 
-private let kTitleMultiWsRe = try! NSRegularExpression(pattern: "\\s+")
+let kTitleAsciiWsSet = CharacterSet(charactersIn: " \t\r\n\u{000B}\u{000C}")
+private let kTitleMultiWsRe = try! NSRegularExpression(pattern: "[ \\t\\r\\n\\x0b\\x0c]+")
 private let kTermIndexPrefixRe = try! NSRegularExpression(
-    pattern: "^(\\[[0-9]+/[0-9]+\\]|[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?)(?:\\s+|$)"
+    pattern: "^(\\[[0-9]+/[0-9]+\\]|\\[[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?\\]|[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?)(?:[ \\t\\r\\n\\x0b\\x0c]+|$)"
 )
 private let kTermElevPrefixRe = try! NSRegularExpression(
-    pattern: "^(?:Administrator:(?:\\s+|$)|\\u7ba1\\u7406\\u5458:\\s*)",
+    pattern: "^(?:Administrator:(?:[ \\t\\r\\n\\x0b\\x0c]+|$)|\\u7ba1\\u7406\\u5458:[ \\t\\r\\n\\x0b\\x0c]*)",
     options: [.caseInsensitive]
 )
+private let kTermBracketBlinkPrefixRe = try! NSRegularExpression(
+    pattern: "^\\[ (?:!|\\.{1,3}|[\\u00b7\\u2022*]) \\][ \\t\\r\\n\\x0b\\x0c]+"
+)
 private let kTermSpinnerPrefixRe = try! NSRegularExpression(
-    pattern: "^[\\u2800-\\u28ff\\u25d0-\\u25d3\\u2733\\u2734\\u2722\\u2736\\u273b\\u273d\\u00b7\\u2022\\u25cf*\\s]+"
+    pattern: "^[\\u2800-\\u28ff\\u25d0-\\u25d3\\u2733\\u2734\\u2722\\u2736\\u273b\\u273d\\u00b7\\u2022\\u25cf* \\t\\r\\n\\x0b\\x0c]+"
 )
 private let kTermSpinnerInlineRe = try! NSRegularExpression(
-    pattern: "[\\u2800-\\u28ff\\u25d0-\\u25d3\\u2733\\u2734\\u2722\\u2736\\u273b\\u273d]+\\s*"
+    pattern: "[\\u2800-\\u28ff\\u25d0-\\u25d3\\u2733\\u2734\\u2722\\u2736\\u273b\\u273d]+[ \\t\\r\\n\\x0b\\x0c]*"
 )
 private let kShellTabPrefixRe = try! NSRegularExpression(
     pattern: "^(?:\\[[0-9]+/[0-9]+\\]\\s+|[0-9]+:[0-9]+(?:\\.[0-9]+)?\\*?\\s+|[\\u25cf\\u2022*]\\s+)+"
@@ -606,23 +610,32 @@ private let kFullUuidRe = try! NSRegularExpression(
 )
 
 func normalizeTerminalTitleForDrift(_ title: String) -> String {
-    var body = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    var body = title.trimmingCharacters(in: kTitleAsciiWsSet)
     if body.isEmpty { return "" }
     var preserved: [String] = []
+    var blinkFallback: String? = nil
     while !body.isEmpty {
         let ns = body as NSString
         let full = NSRange(location: 0, length: ns.length)
         if let m = kTermIndexPrefixRe.firstMatch(in: body, range: full) {
             preserved.append(ns.substring(with: m.range(at: 1)))
+            blinkFallback = nil
             body = ns.substring(from: m.range.location + m.range.length)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: kTitleAsciiWsSet)
             continue
         }
         let afterElev = kTermElevPrefixRe.stringByReplacingMatches(in: body, range: full, withTemplate: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: kTitleAsciiWsSet)
         if afterElev != body { body = afterElev; continue }
+        let afterBlink = kTermBracketBlinkPrefixRe.stringByReplacingMatches(in: body, range: full, withTemplate: "")
+            .trimmingCharacters(in: kTitleAsciiWsSet)
+        if afterBlink != body && !afterBlink.isEmpty {
+            if blinkFallback == nil { blinkFallback = body }
+            body = afterBlink
+            continue
+        }
         let afterSpin = kTermSpinnerPrefixRe.stringByReplacingMatches(in: body, range: full, withTemplate: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: kTitleAsciiWsSet)
         if afterSpin != body { body = afterSpin; continue }
         break
     }
@@ -631,7 +644,16 @@ func normalizeTerminalTitleForDrift(_ title: String) -> String {
     )
     body = kTitleMultiWsRe.stringByReplacingMatches(
         in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: " "
-    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    ).trimmingCharacters(in: kTitleAsciiWsSet)
+    if body.isEmpty, let fb = blinkFallback {
+        var restored = kTermSpinnerInlineRe.stringByReplacingMatches(
+            in: fb, range: NSRange(location: 0, length: (fb as NSString).length), withTemplate: ""
+        )
+        restored = kTitleMultiWsRe.stringByReplacingMatches(
+            in: restored, range: NSRange(location: 0, length: (restored as NSString).length), withTemplate: " "
+        ).trimmingCharacters(in: kTitleAsciiWsSet)
+        body = restored
+    }
     if !preserved.isEmpty {
         let pfx = preserved.joined(separator: " ")
         return body.isEmpty ? pfx : "\(pfx) \(body)"
@@ -690,12 +712,12 @@ func matchesPasteTitleExpectation(
         let curTok = extractTitleSessionToken(currentTitle)
         return !curTok.isEmpty && curTok == expTok
     }
-    let expTitleNorm = normalizeTerminalTitleForDrift(expectTitle)
-    if !expTitleNorm.isEmpty {
+    let expTitle = expectTitle.trimmingCharacters(in: kTitleAsciiWsSet)
+    if !expTitle.isEmpty {
         let curTok = extractTitleSessionToken(currentTitle)
         if !curTok.isEmpty { return false }
         let curNorm = normalizeTerminalTitleForDrift(currentTitle)
-        return !curNorm.isEmpty && curNorm == expTitleNorm
+        return !curNorm.isEmpty && curNorm == expTitle
     }
     return true
 }

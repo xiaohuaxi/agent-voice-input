@@ -54,6 +54,7 @@ from .platform_common import (
     invoke_same_window_verifier,
     invoke_silence_alert_callback,
     make_once_commit_guard,
+    _TITLE_ASCII_WS,
     normalize_terminal_title_for_drift,
     parse_consumed_fallback_ids,
     parse_deferred_probe_reply,
@@ -1442,7 +1443,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                 and ((eff_hwnd <= 0) or (post_fg.hwnd == eff_hwnd))
                 and ((not origin_proc) or (normalize_app_token(post_fg.process) == origin_proc))
             ):
-                expect_desktop_title = (post_fg.title or "").strip()
+                expect_desktop_title = (post_fg.title or "").strip(_TITLE_ASCII_WS)
         if not _confirm_commit():
             return PasteOutcome(False, False, "cancelled", "")
         req: dict[str, Any] = {

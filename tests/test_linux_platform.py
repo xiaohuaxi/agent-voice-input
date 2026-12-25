@@ -4288,6 +4288,29 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
             self.assertTrue(out_spin.pasted)
             self.assertTrue(any("ctrl+shift+v" in c for c in xdotool_calls))
 
+            # 2b) Same X11 terminal title with leading/trailing NBSP or ideographic space must auto-paste (no false focus_changed)
+            for edge_title in ("proj\u00a0", "\u3000proj"):
+                xdotool_calls.clear()
+                orig_edge = ForegroundWindow(
+                    hwnd=0x2A00010, process="gnome-terminal-server", title=edge_title
+                )
+                with (
+                    mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                    mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00010),
+                    mock.patch.object(plat, "_query_x11_window_title", return_value=edge_title),
+                    mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                    mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                    mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                    mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", return_value=b"hello"),
+                    mock.patch(
+                        "agent_voice_input.platform_linux.subprocess.run",
+                        side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                    ),
+                ):
+                    out_edge = plat.deliver_text("hello", seq_id=21, origin_window=orig_edge)
+                self.assertTrue(out_edge.pasted, msg=f"{edge_title!r} -> {out_edge}")
+                self.assertTrue(any("ctrl+shift+v" in c for c in xdotool_calls))
+
             # 3) Plain X11 terminal with empty OSC title -> auto-paste succeeds without false drift!
             xdotool_calls.clear()
             orig_empty = ForegroundWindow(hwnd=0x2A00010, process="gnome-terminal-server", title="")

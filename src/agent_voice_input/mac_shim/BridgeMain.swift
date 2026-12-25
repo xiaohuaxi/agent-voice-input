@@ -98,7 +98,7 @@ struct PasteFocusExpectation {
         self.hwnd = hwnd
         let tok = sessionToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.sessionToken = tok
-        self.title = tok.isEmpty ? normalizeTerminalTitleForDrift(title) : ""
+        self.title = tok.isEmpty ? title.trimmingCharacters(in: kTitleAsciiWsSet) : ""
     }
 
     var hasFocusExpectation: Bool { !bundleId.isEmpty || !process.isEmpty || hwnd > 0 }
