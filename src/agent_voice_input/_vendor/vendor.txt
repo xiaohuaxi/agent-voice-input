@@ -1,17 +1,18 @@
 # Managed by py-zerokit-vendor; do not edit manually.
-# modules: atomic_io,file_lock,toml
-# source: git:2b575ee
-py-zerokit==0.2.0
+# modules: atomic_io,file_lock,private_fs,toml
+# source: pypi
+py-zerokit==0.3.0
 # sha256 py_zerokit/LICENSE 64e1151cb151ed897bd7bdce46ddbf6a47ff4a0b79f082ef58d8f348a1956a43
 # sha256 py_zerokit/THIRD_PARTY_NOTICES bb4905ed6c0834b932fbfeabd410ebf2b972e3b8595b612c1fdcc6e056956fd3
-# sha256 py_zerokit/__init__.py 2d74f4f4c618adcdc5c92aa096942d0c12b866335d7e7d410efbafac47da83f3
+# sha256 py_zerokit/__init__.py 103467197b4a0c746289f6d0664e44cbcae2128a2afdcf2d88dbc15058703464
 # sha256 py_zerokit/_tomli/LICENSE b80816b0d530b8accb4c2211783790984a6e3b61922c2b5ee92f3372ab2742fe
 # sha256 py_zerokit/_tomli/__init__.py 9eb042d7c0db5d14c2168ec4946e410de5a91c9cce86892f5e4db5e4633c6762
 # sha256 py_zerokit/_tomli/_parser.py a412234c86bf710b361e0943276961f0e25fa6d7c36ba7a0e7eec87a3e018c7b
 # sha256 py_zerokit/_tomli/_re.py a12359fe294523a72112e434d58452a14c9d050affa2417f9927474e4166bfdd
 # sha256 py_zerokit/_tomli/_types.py f864c6d9552a929c7032ace654ee05ef26ca75d21b027b801d77e65907138b74
 # sha256 py_zerokit/_tomli/py.typed f0f8f2675695a10a5156fb7bd66bafbaae6a13e8d315990af862c792175e6e67
-# sha256 py_zerokit/atomic_io.py 8c513452f3f1e9a4b52b323c97d8a0b3367fda6d40e50c70972225ba44b4af6f
+# sha256 py_zerokit/atomic_io.py 49f2160ec6a52dfc1fd32727ba0a1c7beb0bcb3a94becb4f7a1ad980b43ea0b2
 # sha256 py_zerokit/file_lock.py ed2b7a08fd3aef002f013a9d3ea591cbac4baab824cbf58b054aa1c634c96eb0
+# sha256 py_zerokit/private_fs.py fdd5f0bf48fdf3ac214115812497c631b1a1a035cb543906f482eaabf5bfa619
 # sha256 py_zerokit/py.typed e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 # sha256 py_zerokit/toml.py 55553a7aff8a1643674b3413f67647945ef7d0e790915487b3d153cf3e5a8e22
