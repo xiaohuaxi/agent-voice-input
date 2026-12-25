@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Auto-finish active `tap_toggle` recording on system power resume (`daemon.py`)**:
+  - On `power_resume`, after evicting stale HTTP/CLI connection pools and disarming deferred paste, any active `tap_toggle` recording asynchronously enqueues a non-blocking `expected_seq_id`-guarded stop (`stop_reason="power_resume"`, `drain=False`) onto the capture lane so pre-sleep audio flows through normal audio gating, ASR/refinement, and focus-drift clipboard fallback without blocking the bridge event worker or double-submitting against concurrent `recorder_lost`/`max_duration` stops (PTT continues to stop via bridge `ptt_stop`).
+
 ### Changed
 - **Centered terminal failure HUD alerts & polished circular-badge icons (`hud.py`, `daemon.py`, `platform_linux.py`, `mac_shim/HudPanel.swift`, `win_shim/HudPill.cs`)**:
   - Added `"error_retry"`, `"error"`, `"asr_empty_retry"`, and `"paste_failed_retry"` to `CENTER_HUD_STATES` (13 → 17 states), routing terminal failure alerts to the centered high-salience capsule on macOS/Windows and escalating them to D-Bus Critical `urgency=2` on Linux (`error_retry` / `asr_empty_retry` / `paste_failed_retry` remain on Linux's detached non-transient `alert` slot with `replaces_id=0` and stay exempted from `initial_silence` single-toast suppression; `"error"` stays on the transient `toast` slot with `urgency=2`).

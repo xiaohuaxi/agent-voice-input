@@ -2140,15 +2140,47 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
         class _DummyPlatform:
             def __init__(self) -> None:
                 self.hud_calls: list[tuple[str, str]] = []
+                self.stop_drains: list[bool] = []
+                self.last_audio_error = ""
 
             def start_event_listener(self, cb: object, *, stop_evt: object = None) -> None:
                 self._cb = cb
+
+            def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
+                del window
+                return True
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(hwnd=777, process="Ghostty", title="active")
+
+            def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+                return hint if (hint and hint.process) else self.get_foreground_window()
+
+            def start_recording(
+                self,
+                runtime_dir: Path,
+                *,
+                loopback: bool = False,
+                seq_id: int | None = None,
+                cancel_token: object = None,
+            ) -> None:
+                del runtime_dir, loopback, seq_id, cancel_token
+
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+                self.stop_drains.append(bool(drain))
+                return b"", "mock_mic"
+
+            def cancel_recording(self) -> None:
+                pass
+
+            def beep(self, kind: str) -> None:
+                del kind
 
             def hud(self, state: str, text: str = "", *_a: object, **_kw: object) -> None:
                 self.hud_calls.append((state, text))
 
             def close(self, *, deadline: float | None = None) -> None:
-                pass
+                del deadline
 
         class _DummyRefiner(BaseRefiner):
             provider_name = "dummy"
@@ -2170,12 +2202,15 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
             cfg = Config()
             cfg.asr.provider = "openai"
             cfg.refiner.provider = "off"
+            cfg.hotkey.debounce_ms = 0
+            cfg.audio.tail_drain_sec = 0.0
             daemon = VoiceInputDaemon(
                 cfg,
                 env={"HOME": td, "XDG_RUNTIME_DIR": str(rt_dir), "OPENAI_API_KEY": "sk-dummy-test"},
                 runtime_dir=rt_dir,
                 platform=plat,
                 refiner=ref,
+                paste_settle_sec=0.0,
             )
             c_shared, p_shared = _make_paired_conn("api.openai.com", 443)
             try:
@@ -2203,21 +2238,34 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
                 self.assertFalse(daemon._recorder_lost_stop_absorbed)
                 self.assertFalse(daemon._auto_stop_absorbed)
 
-                # Zero HUD / toast noise on power_resume
+                # Zero HUD / toast noise on idle power_resume
                 self.assertEqual(plat.hud_calls, [])
                 self.assertIn("power_resume", "".join(log_buf))
 
-                # While actively recording, power_resume preserves _origin_win while still clearing debounce & pools
+                # While actively recording via tap_toggle, power_resume preserves _origin_win,
+                # clears debounce & evicts pools, and asynchronously triggers drain=False stop.
                 active_win = ForegroundWindow(hwnd=777, process="Ghostty", title="active")
-                daemon._recording_active = True
-                daemon._origin_win = active_win
+                r_start = daemon.handle_trigger("toggle", window=active_win)
+                self.assertTrue(r_start["ok"])
+                rec_seq = int(r_start["seq_id"])
                 daemon._last_trigger_ts = 555.0
                 with mock.patch("sys.stderr"):
                     daemon._on_platform_event({"event": "power_resume", "ts_ms": 50000})
-                self.assertEqual(daemon._origin_win, active_win)
                 self.assertLess(daemon._last_trigger_ts, 0.0)
                 self.assertEqual(ref.evict_calls, 2)
-                self.assertEqual(plat.hud_calls, [])
+                with daemon._queue_cv:
+                    drained = daemon._queue_cv.wait_for(
+                        lambda: (
+                            not daemon._recording_active
+                            and daemon.state == "idle"
+                            and daemon._raw_pending_count_locked() == 0
+                            and daemon.last_result.get("seq_id") == rec_seq
+                        ),
+                        timeout=3.0,
+                    )
+                self.assertTrue(drained, "tap_toggle power_resume auto-finish did not drain to idle")
+                self.assertEqual(plat.stop_drains, [False])
+                self.assertEqual(daemon._origin_win, active_win)
             finally:
                 c_shared.close()
                 p_shared.close()
@@ -2316,6 +2364,848 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
             finally:
                 c_shared.close()
                 p_shared.close()
+                daemon.close()
+
+    @staticmethod
+    def _build_test_wav(*, voiced: bool, duration_sec: float = 0.6) -> bytes:
+        import array
+        import math
+        from agent_voice_input.audio_proc import pack_pcm16_mono_wav
+
+        sr = 16000
+        n = int(sr * duration_sec)
+        samples = array.array("h")
+        if voiced:
+            for i in range(n):
+                val = int(round(10000.0 * math.sin(2.0 * math.pi * 440.0 * i / sr)))
+                samples.append(val)
+        else:
+            samples.extend([0] * n)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        return pack_pcm16_mono_wav(samples.tobytes(), sample_rate=sr)
+
+    def test_daemon_tap_toggle_power_resume_auto_finishes_voiced_audio_and_copies_on_window_switch(
+        self,
+    ) -> None:
+        from agent_voice_input.asr_base import AsrResult
+        from agent_voice_input.platform_common import PasteOutcome
+
+        origin_win = ForegroundWindow(hwnd=101, process="Ghostty", title="origin-term")
+        other_win = ForegroundWindow(hwnd=202, process="Notes", title="switched-after-wake")
+        voiced_wav = self._build_test_wav(voiced=True, duration_sec=0.6)
+
+        class _WakeVoicedPlatform:
+            def __init__(self) -> None:
+                self.current_win = origin_win
+                self.stop_drains: list[bool] = []
+                self.deliveries: list[tuple[str, ForegroundWindow, ForegroundWindow]] = []
+                self.hud_calls: list[tuple[str, str]] = []
+                self.last_audio_error = ""
+
+            def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
+                del window
+                return True
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return self.current_win
+
+            def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+                return hint if (hint and hint.process) else self.current_win
+
+            def start_recording(
+                self,
+                runtime_dir: Path,
+                *,
+                loopback: bool = False,
+                seq_id: int | None = None,
+                cancel_token: object = None,
+            ) -> None:
+                del runtime_dir, loopback, seq_id, cancel_token
+
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+                self.stop_drains.append(bool(drain))
+                return voiced_wav, "mock_mic"
+
+            def cancel_recording(self) -> None:
+                pass
+
+            def deliver_text(
+                self,
+                text: str,
+                origin_window: ForegroundWindow,
+                **_kw: object,
+            ) -> PasteOutcome:
+                cur = self.current_win
+                self.deliveries.append((text, origin_window, cur))
+                if cur.hwnd != origin_window.hwnd:
+                    return PasteOutcome(
+                        pasted=False,
+                        clipboard=True,
+                        reason="focus_changed",
+                        fg_process=cur.process,
+                    )
+                return PasteOutcome(
+                    pasted=True,
+                    clipboard=True,
+                    reason="ok",
+                    fg_process=cur.process,
+                )
+
+            def beep(self, kind: str) -> None:
+                del kind
+
+            def hud(self, state: str, text: str = "", *_a: object, **_kw: object) -> None:
+                self.hud_calls.append((state, text))
+
+            def close(self, *, deadline: float | None = None) -> None:
+                del deadline
+
+        class _StubAsr:
+            provider_name = "stub-asr"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def transcribe(self, wav_bytes: bytes, **_kw: object) -> AsrResult:
+                del wav_bytes
+                self.calls += 1
+                return AsrResult(
+                    text="hello before sleep",
+                    provider="stub-asr",
+                    model="m-asr",
+                    latency_ms=10,
+                )
+
+        class _StubRefiner(BaseRefiner):
+            provider_name = "stub-ref"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def refine(self, asr_input: object, *_args: object, **_kw: object) -> RefinerResult:
+                self.calls += 1
+                raw = getattr(asr_input, "text", str(asr_input))
+                return RefinerResult(
+                    text=f"Refined: {raw}",
+                    provider="stub-ref",
+                    model="m-ref",
+                    latency_ms=10,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / "rt"
+            plat = _WakeVoicedPlatform()
+            asr = _StubAsr()
+            ref = _StubRefiner()
+            cfg = Config()
+            cfg.asr.provider = "openai"
+            cfg.refiner.provider = "openai"
+            cfg.refiner.include_git_status = False
+            cfg.hotkey.trigger_mode = "tap_toggle"
+            cfg.hotkey.debounce_ms = 0
+            cfg.audio.tail_drain_sec = 0.0
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "XDG_RUNTIME_DIR": str(rt_dir), "OPENAI_API_KEY": "sk-dummy-test"},
+                runtime_dir=rt_dir,
+                platform=plat,
+                asr_provider=asr,
+                refiner=ref,
+                paste_settle_sec=0.0,
+            )
+            try:
+                r_start = daemon.handle_trigger("toggle", window=origin_win)
+                self.assertTrue(r_start["ok"])
+                rec_seq = int(r_start["seq_id"])
+
+                # User wakes on another window (or lock screen) before power_resume arrives
+                plat.current_win = other_win
+                with mock.patch("sys.stderr"):
+                    daemon._on_platform_event({"event": "power_resume", "ts_ms": 60000})
+
+                with daemon._queue_cv:
+                    drained = daemon._queue_cv.wait_for(
+                        lambda: (
+                            not daemon._recording_active
+                            and daemon.state == "idle"
+                            and daemon._raw_pending_count_locked() == 0
+                            and daemon.last_result.get("seq_id") == rec_seq
+                        ),
+                        timeout=4.0,
+                    )
+                self.assertTrue(drained, "power_resume voiced auto-finish did not complete")
+                with daemon._hud_lock:
+                    pass
+                self.assertEqual(plat.stop_drains, [False])
+                self.assertEqual(asr.calls, 1)
+                self.assertEqual(ref.calls, 1)
+                self.assertEqual(len(plat.deliveries), 1)
+                delivered_text, delivered_origin, delivered_cur = plat.deliveries[0]
+                self.assertEqual(delivered_text, "Refined: hello before sleep")
+                self.assertEqual(delivered_origin.hwnd, origin_win.hwnd)
+                self.assertEqual(delivered_cur.hwnd, other_win.hwnd)
+                self.assertEqual(daemon.last_result.get("delivery_status"), "copied")
+                self.assertEqual(daemon.last_result.get("paste_reason"), "focus_changed")
+                self.assertTrue(any(st == "copied" for st, _ in plat.hud_calls))
+            finally:
+                daemon.close()
+
+    def test_daemon_tap_toggle_power_resume_discards_silence_without_calling_asr(self) -> None:
+        from agent_voice_input.asr_base import AsrResult
+
+        silent_wav = self._build_test_wav(voiced=False, duration_sec=0.6)
+
+        class _WakeSilencePlatform:
+            def __init__(self) -> None:
+                self.stop_drains: list[bool] = []
+                self.hud_calls: list[tuple[str, str]] = []
+                self.beeps: list[str] = []
+                self.last_audio_error = ""
+
+            def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
+                del window
+                return True
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(hwnd=111, process="Ghostty", title="term")
+
+            def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+                return hint if (hint and hint.process) else self.get_foreground_window()
+
+            def start_recording(
+                self,
+                runtime_dir: Path,
+                *,
+                loopback: bool = False,
+                seq_id: int | None = None,
+                cancel_token: object = None,
+            ) -> None:
+                del runtime_dir, loopback, seq_id, cancel_token
+
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+                self.stop_drains.append(bool(drain))
+                return silent_wav, "mock_mic"
+
+            def cancel_recording(self) -> None:
+                pass
+
+            def beep(self, kind: str) -> None:
+                self.beeps.append(kind)
+
+            def hud(self, state: str, text: str = "", *_a: object, **_kw: object) -> None:
+                self.hud_calls.append((state, text))
+
+            def close(self, *, deadline: float | None = None) -> None:
+                del deadline
+
+        class _NoCallAsr:
+            provider_name = "stub-asr"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def transcribe(self, wav_bytes: bytes, **_kw: object) -> AsrResult:
+                del wav_bytes
+                self.calls += 1
+                return AsrResult(
+                    text="should-not-run",
+                    provider="stub-asr",
+                    model="m-asr",
+                    latency_ms=10,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / "rt"
+            plat = _WakeSilencePlatform()
+            asr = _NoCallAsr()
+            cfg = Config()
+            cfg.asr.provider = "openai"
+            cfg.refiner.provider = "off"
+            cfg.hotkey.trigger_mode = "tap_toggle"
+            cfg.hotkey.debounce_ms = 0
+            cfg.audio.tail_drain_sec = 0.0
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "XDG_RUNTIME_DIR": str(rt_dir), "OPENAI_API_KEY": "sk-dummy-test"},
+                runtime_dir=rt_dir,
+                platform=plat,
+                asr_provider=asr,
+                paste_settle_sec=0.0,
+            )
+            try:
+                r_start = daemon.handle_trigger("toggle")
+                self.assertTrue(r_start["ok"])
+                rec_seq = int(r_start["seq_id"])
+
+                with mock.patch("sys.stderr"):
+                    daemon._on_platform_event({"event": "power_resume", "ts_ms": 61000})
+
+                with daemon._queue_cv:
+                    drained = daemon._queue_cv.wait_for(
+                        lambda: (
+                            not daemon._recording_active
+                            and daemon.state == "idle"
+                            and daemon._raw_pending_count_locked() == 0
+                            and daemon.last_result.get("seq_id") == rec_seq
+                        ),
+                        timeout=4.0,
+                    )
+                self.assertTrue(drained, "power_resume silent auto-finish did not drain to idle")
+                with daemon._hud_lock:
+                    pass
+                self.assertEqual(plat.stop_drains, [False])
+                self.assertEqual(asr.calls, 0)
+                self.assertEqual(daemon.last_result.get("skipped_reason"), "silence")
+                # Normal audio-gate feedback applies on silence (empty toast + stop/error beeps, zero ASR/delivery)
+                self.assertTrue(any(st == "empty" for st, _ in plat.hud_calls))
+                self.assertIn("stop", plat.beeps)
+            finally:
+                daemon.close()
+
+    def test_daemon_tap_toggle_power_resume_and_recorder_lost_race_submits_once_and_never_blocks_event_thread(
+        self,
+    ) -> None:
+        from agent_voice_input.asr_base import AsrResult
+        from agent_voice_input.platform_common import PasteOutcome
+
+        voiced_wav = self._build_test_wav(voiced=True, duration_sec=0.6)
+
+        class _GatedWakePlatform:
+            def __init__(self) -> None:
+                self.stop_drains: list[bool] = []
+                self.deliveries: list[str] = []
+                self.gate_start = False
+                self.start_entered = threading.Event()
+                self.release_start = threading.Event()
+                self.release_start.set()
+                self.stop_entered = threading.Event()
+                self.release_stop = threading.Event()
+                self.hud_calls: list[tuple[str, str]] = []
+                self.last_audio_error = ""
+
+            def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
+                del window
+                return True
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(hwnd=303, process="Ghostty", title="race-term")
+
+            def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+                return hint if (hint and hint.process) else self.get_foreground_window()
+
+            def start_recording(
+                self,
+                runtime_dir: Path,
+                *,
+                loopback: bool = False,
+                seq_id: int | None = None,
+                cancel_token: object = None,
+            ) -> None:
+                del runtime_dir, loopback, seq_id, cancel_token
+                if self.gate_start:
+                    self.start_entered.set()
+                    self.release_start.wait(timeout=5.0)
+
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+                self.stop_drains.append(bool(drain))
+                self.stop_entered.set()
+                self.release_stop.wait(timeout=5.0)
+                return voiced_wav, "mock_mic"
+
+            def cancel_recording(self) -> None:
+                pass
+
+            def deliver_text(
+                self,
+                text: str,
+                origin_window: ForegroundWindow,
+                **_kw: object,
+            ) -> PasteOutcome:
+                del origin_window
+                self.deliveries.append(text)
+                return PasteOutcome(pasted=True, clipboard=True, reason="ok", fg_process="Ghostty")
+
+            def beep(self, kind: str) -> None:
+                del kind
+
+            def hud(self, state: str, text: str = "", *_a: object, **_kw: object) -> None:
+                self.hud_calls.append((state, text))
+
+            def close(self, *, deadline: float | None = None) -> None:
+                self.release_start.set()
+                self.release_stop.set()
+                del deadline
+
+        class _CountingAsr:
+            provider_name = "stub-asr"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def transcribe(self, wav_bytes: bytes, **_kw: object) -> AsrResult:
+                del wav_bytes
+                self.calls += 1
+                return AsrResult(
+                    text="single submission",
+                    provider="stub-asr",
+                    model="m-asr",
+                    latency_ms=10,
+                )
+
+        def _sync_capture_lane(d: VoiceInputDaemon) -> None:
+            ok, resp, err = d._enqueue_capture_cmd(
+                "trigger",
+                {"action": "toggle", "expected_seq_id": 999999},
+                wait=True,
+            )
+            self.assertTrue(ok, err)
+            assert resp is not None
+            self.assertEqual(resp.get("ignored"), "stale_seq")
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / "rt"
+            plat = _GatedWakePlatform()
+            asr = _CountingAsr()
+            cfg = Config()
+            cfg.asr.provider = "openai"
+            cfg.refiner.provider = "off"
+            cfg.hotkey.trigger_mode = "tap_toggle"
+            cfg.hotkey.debounce_ms = 0
+            cfg.audio.tail_drain_sec = 0.0
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "XDG_RUNTIME_DIR": str(rt_dir), "OPENAI_API_KEY": "sk-dummy-test"},
+                runtime_dir=rt_dir,
+                platform=plat,
+                asr_provider=asr,
+                paste_settle_sec=0.0,
+            )
+            try:
+                # Case A: power_resume enqueues async stop (never blocks event thread even while
+                # stop_recording(drain=False) is blocked), and concurrent recorder_lost is ignored.
+                r1 = daemon.handle_trigger("toggle")
+                self.assertTrue(r1["ok"])
+                seq1 = int(r1["seq_id"])
+
+                t0 = time.monotonic()
+                with mock.patch("sys.stderr"):
+                    daemon._on_platform_event({"event": "power_resume", "ts_ms": 70000})
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5, f"power_resume blocked event thread for {elapsed:.3f}s")
+                self.assertTrue(plat.stop_entered.wait(timeout=3.0), "capture lane did not enter stop_recording")
+                daemon._on_recorder_lost_async(seq_id=seq1)
+                plat.release_stop.set()
+                _sync_capture_lane(daemon)
+
+                with daemon._queue_cv:
+                    drained1 = daemon._queue_cv.wait_for(
+                        lambda: (
+                            not daemon._recording_active
+                            and daemon.state == "idle"
+                            and daemon._raw_pending_count_locked() == 0
+                            and daemon.last_result.get("seq_id") == seq1
+                        ),
+                        timeout=4.0,
+                    )
+                self.assertTrue(drained1, "Case A did not drain")
+                self.assertEqual(plat.stop_drains, [False])
+                self.assertEqual(asr.calls, 1)
+                self.assertEqual(len(plat.deliveries), 1)
+
+                # Case B: TRUE dual-enqueue race — park capture lane inside start_recording so BOTH
+                # recorder_lost(seq2) and power_resume toggle(expected_seq_id=seq2) are simultaneously
+                # queued in _capture_q BEFORE either executes.
+                daemon._auto_stop_ts = -1e9
+                daemon._recorder_lost_ts = -1e9
+                plat.stop_drains.clear()
+                plat.deliveries.clear()
+                plat.stop_entered.clear()
+                plat.release_stop.set()
+                plat.gate_start = True
+                plat.start_entered.clear()
+                plat.release_start.clear()
+                asr.calls = 0
+
+                start_res_b: list[dict[str, object]] = []
+                th_b = threading.Thread(target=lambda: start_res_b.append(daemon.handle_trigger("toggle")))
+                th_b.start()
+                self.assertTrue(plat.start_entered.wait(timeout=3.0), "Case B did not enter start_recording")
+                with daemon._lock:
+                    self.assertTrue(daemon._recording_active)
+                    seq2 = daemon._recording_seq_id
+
+                daemon._on_recorder_lost_async(seq_id=seq2)
+                t1 = time.monotonic()
+                with mock.patch("sys.stderr"):
+                    res_pr_b = daemon._handle_power_resume({"event": "power_resume", "ts_ms": 75000})
+                self.assertLess(time.monotonic() - t1, 0.5)
+                self.assertEqual(res_pr_b.get("auto_finish_seq"), seq2)
+                with daemon._capture_cv:
+                    self.assertEqual(
+                        len(daemon._capture_q),
+                        2,
+                        "Expected both recorder_lost and power_resume stop queued before execution",
+                    )
+
+                plat.release_start.set()
+                th_b.join(timeout=4.0)
+                self.assertFalse(th_b.is_alive())
+                self.assertTrue(start_res_b and start_res_b[0]["ok"])
+                _sync_capture_lane(daemon)
+
+                with daemon._queue_cv:
+                    drained2 = daemon._queue_cv.wait_for(
+                        lambda: (
+                            not daemon._recording_active
+                            and daemon.state == "idle"
+                            and daemon._raw_pending_count_locked() == 0
+                            and daemon.last_result.get("seq_id") == seq2
+                        ),
+                        timeout=4.0,
+                    )
+                self.assertTrue(drained2, "Case B did not drain")
+                self.assertEqual(plat.stop_drains, [False])
+                self.assertEqual(asr.calls, 1)
+                self.assertEqual(len(plat.deliveries), 1)
+
+                # Case C: TRUE dual-enqueue race with max_duration + power_resume, PLUS stale-seq guard
+                # ensuring an older power_resume stop delayed into a newer recording never stops seq4.
+                daemon._auto_stop_ts = -1e9
+                daemon._recorder_lost_ts = -1e9
+                plat.stop_drains.clear()
+                plat.deliveries.clear()
+                plat.start_entered.clear()
+                plat.release_start.clear()
+                asr.calls = 0
+
+                start_res_c: list[dict[str, object]] = []
+                th_c = threading.Thread(target=lambda: start_res_c.append(daemon.handle_trigger("toggle")))
+                th_c.start()
+                self.assertTrue(plat.start_entered.wait(timeout=3.0), "Case C did not enter start_recording")
+                with daemon._lock:
+                    seq3 = daemon._recording_seq_id
+
+                daemon._on_max_duration_timeout_async(seq3)
+                with mock.patch("sys.stderr"):
+                    res_pr_c = daemon._handle_power_resume({"event": "power_resume", "ts_ms": 76000})
+                self.assertEqual(res_pr_c.get("auto_finish_seq"), seq3)
+                with daemon._capture_cv:
+                    self.assertEqual(len(daemon._capture_q), 2)
+
+                plat.release_start.set()
+                th_c.join(timeout=4.0)
+                self.assertFalse(th_c.is_alive())
+                _sync_capture_lane(daemon)
+                with daemon._queue_cv:
+                    drained3 = daemon._queue_cv.wait_for(
+                        lambda: (
+                            not daemon._recording_active
+                            and daemon.state == "idle"
+                            and daemon._raw_pending_count_locked() == 0
+                            and daemon.last_result.get("seq_id") == seq3
+                        ),
+                        timeout=4.0,
+                    )
+                self.assertTrue(drained3, "Case C did not drain")
+                self.assertEqual(len(plat.stop_drains), 1)
+                self.assertEqual(asr.calls, 1)
+                self.assertEqual(len(plat.deliveries), 1)
+
+                # Delayed stale power_resume stop for seq3 arriving after seq4 has started MUST be ignored
+                daemon._auto_stop_ts = -1e9
+                plat.gate_start = False
+                plat.stop_drains.clear()
+                r4 = daemon.handle_trigger("toggle")
+                self.assertTrue(r4["ok"])
+                seq4 = int(r4["seq_id"])
+                self.assertNotEqual(seq4, seq3)
+                stale_resp = daemon._enqueue_trigger_cmd(
+                    "toggle",
+                    expected_seq_id=seq3,
+                    stop_reason="power_resume",
+                    wait=True,
+                )
+                self.assertEqual(stale_resp.get("ignored"), "stale_seq")
+                self.assertTrue(daemon._recording_active)
+                self.assertEqual(daemon._recording_seq_id, seq4)
+                self.assertEqual(plat.stop_drains, [])
+                daemon.handle_cancel(silent_hud=True)
+            finally:
+                plat.release_start.set()
+                plat.release_stop.set()
+                daemon.close()
+
+    def test_daemon_power_resume_does_not_stop_new_recording_started_during_evict(self) -> None:
+        evict_entered = threading.Event()
+        release_evict = threading.Event()
+
+        class _EvictRacePlatform:
+            def __init__(self) -> None:
+                self.stop_drains: list[bool] = []
+                self.last_audio_error = ""
+
+            def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
+                del window
+                return True
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(hwnd=401, process="Ghostty", title="new-rec")
+
+            def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+                return hint if (hint and hint.process) else self.get_foreground_window()
+
+            def start_recording(
+                self,
+                runtime_dir: Path,
+                *,
+                loopback: bool = False,
+                seq_id: int | None = None,
+                cancel_token: object = None,
+            ) -> None:
+                del runtime_dir, loopback, seq_id, cancel_token
+
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+                self.stop_drains.append(bool(drain))
+                return b"", "mock_mic"
+
+            def cancel_recording(self) -> None:
+                pass
+
+            def beep(self, kind: str) -> None:
+                del kind
+
+            def hud(self, state: str, text: str = "", *_a: object, **_kw: object) -> None:
+                del state, text
+
+            def close(self, *, deadline: float | None = None) -> None:
+                del deadline
+
+        class _BlockingEvictRefiner(BaseRefiner):
+            provider_name = "blocking-evict"
+
+            def refine(self, asr_input: object, *_args: object, **_kw: object) -> RefinerResult:
+                return RefinerResult(text=str(asr_input), provider="blocking-evict", model="m", latency_ms=1)
+
+            def evict_connections(self) -> int:
+                evict_entered.set()
+                release_evict.wait(timeout=5.0)
+                return 1
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / "rt"
+            plat = _EvictRacePlatform()
+            ref = _BlockingEvictRefiner()
+            cfg = Config()
+            cfg.asr.provider = "openai"
+            cfg.refiner.provider = "off"
+            cfg.hotkey.trigger_mode = "tap_toggle"
+            cfg.hotkey.debounce_ms = 0
+            cfg.audio.tail_drain_sec = 0.0
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "XDG_RUNTIME_DIR": str(rt_dir), "OPENAI_API_KEY": "sk-dummy-test"},
+                runtime_dir=rt_dir,
+                platform=plat,
+                refiner=ref,
+                paste_settle_sec=0.0,
+            )
+            pr_res: list[dict[str, object]] = []
+            try:
+                # 1. Start power_resume while daemon is idle; park inside evict_connections()
+                def _run_pr() -> None:
+                    with mock.patch("sys.stderr"):
+                        pr_res.append(daemon._handle_power_resume({"event": "power_resume", "ts_ms": 80000}))
+
+                th_pr = threading.Thread(target=_run_pr)
+                th_pr.start()
+                self.assertTrue(evict_entered.wait(timeout=3.0), "power_resume did not enter evict_connections")
+
+                # 2. User starts a fresh recording via IPC while evict_connections() is still running
+                r_new = daemon.handle_trigger("toggle")
+                self.assertTrue(r_new["ok"])
+                new_seq = int(r_new["seq_id"])
+
+                # 3. Finish evict_connections() and sync capture lane
+                release_evict.set()
+                th_pr.join(timeout=4.0)
+                self.assertFalse(th_pr.is_alive())
+                self.assertEqual(len(pr_res), 1)
+                self.assertNotIn("auto_finish_seq", pr_res[0])
+
+                ok_sync, resp_sync, err_sync = daemon._enqueue_capture_cmd(
+                    "trigger",
+                    {"action": "toggle", "expected_seq_id": 999999},
+                    wait=True,
+                )
+                self.assertTrue(ok_sync, err_sync)
+                assert resp_sync is not None
+                self.assertEqual(resp_sync.get("ignored"), "stale_seq")
+
+                # Fresh recording MUST remain active and untouched
+                self.assertTrue(daemon._recording_active)
+                self.assertEqual(daemon._recording_seq_id, new_seq)
+                self.assertEqual(plat.stop_drains, [])
+                daemon.handle_cancel(silent_hud=True)
+            finally:
+                release_evict.set()
+                daemon.close()
+
+    def test_daemon_power_resume_preserves_auto_stop_and_recorder_lost_absorb_windows(self) -> None:
+        evict_entered = threading.Event()
+        release_evict = threading.Event()
+        block_evict = [False]
+
+        class _AbsorbPlatform:
+            def __init__(self) -> None:
+                self.stop_calls = 0
+                self.start_calls = 0
+                self.last_audio_error = ""
+
+            def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
+                del window
+                return True
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(hwnd=501, process="Ghostty", title="absorb-term")
+
+            def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+                return hint if (hint and hint.process) else self.get_foreground_window()
+
+            def start_recording(
+                self,
+                runtime_dir: Path,
+                *,
+                loopback: bool = False,
+                seq_id: int | None = None,
+                cancel_token: object = None,
+            ) -> None:
+                del runtime_dir, loopback, seq_id, cancel_token
+                self.start_calls += 1
+
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+                del drain
+                self.stop_calls += 1
+                return b"", "mock_mic"
+
+            def cancel_recording(self) -> None:
+                pass
+
+            def beep(self, kind: str) -> None:
+                del kind
+
+            def hud(self, state: str, text: str = "", *_a: object, **_kw: object) -> None:
+                del state, text
+
+            def close(self, *, deadline: float | None = None) -> None:
+                del deadline
+
+        class _ToggleEvictRefiner(BaseRefiner):
+            provider_name = "toggle-evict"
+
+            def refine(self, asr_input: object, *_args: object, **_kw: object) -> RefinerResult:
+                return RefinerResult(text=str(asr_input), provider="toggle-evict", model="m", latency_ms=1)
+
+            def evict_connections(self) -> int:
+                if block_evict[0]:
+                    evict_entered.set()
+                    release_evict.wait(timeout=5.0)
+                return 1
+
+        now_box = [1000.0]
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / "rt"
+            plat = _AbsorbPlatform()
+            ref = _ToggleEvictRefiner()
+            cfg = Config()
+            cfg.asr.provider = "openai"
+            cfg.refiner.provider = "off"
+            cfg.hotkey.trigger_mode = "tap_toggle"
+            cfg.hotkey.debounce_ms = 0
+            cfg.audio.tail_drain_sec = 0.0
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "XDG_RUNTIME_DIR": str(rt_dir), "OPENAI_API_KEY": "sk-dummy-test"},
+                runtime_dir=rt_dir,
+                platform=plat,
+                refiner=ref,
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            try:
+                # 1. max_duration finishes while power_resume is inside evict_connections() ->
+                #    1.5s auto-stop absorb window MUST survive power_resume!
+                r1 = daemon.handle_trigger("toggle")
+                self.assertTrue(r1["ok"])
+                seq1 = int(r1["seq_id"])
+
+                block_evict[0] = True
+                evict_entered.clear()
+                release_evict.clear()
+                th_pr1 = threading.Thread(
+                    target=lambda: daemon._handle_power_resume({"event": "power_resume", "ts_ms": 81000})
+                )
+                with mock.patch("sys.stderr"):
+                    th_pr1.start()
+                    self.assertTrue(evict_entered.wait(timeout=3.0))
+                    daemon._on_max_duration_timeout(seq1)
+                    release_evict.set()
+                    th_pr1.join(timeout=4.0)
+                self.assertFalse(th_pr1.is_alive())
+                # Sync capture lane so the queued power_resume stop (stale_seq) finishes first
+                daemon._enqueue_capture_cmd("trigger", {"action": "toggle", "expected_seq_id": 999999}, wait=True)
+
+                now_box[0] += 0.3
+                r_tap1 = daemon.handle_trigger("toggle")
+                self.assertEqual(r_tap1.get("ignored"), "already_stopped")
+                self.assertFalse(daemon._recording_active)
+                self.assertEqual(plat.start_calls, 1)
+
+                # 2. recorder_lost finishes while power_resume is inside evict_connections() ->
+                #    1.5s recorder_lost absorb window MUST survive power_resume!
+                now_box[0] += 5.0
+                r2 = daemon.handle_trigger("toggle")
+                self.assertTrue(r2["ok"])
+                seq2 = int(r2["seq_id"])
+
+                evict_entered.clear()
+                release_evict.clear()
+                th_pr2 = threading.Thread(
+                    target=lambda: daemon._handle_power_resume({"event": "power_resume", "ts_ms": 82000})
+                )
+                with mock.patch("sys.stderr"):
+                    th_pr2.start()
+                    self.assertTrue(evict_entered.wait(timeout=3.0))
+                    daemon._on_recorder_lost(seq_id=seq2)
+                    release_evict.set()
+                    th_pr2.join(timeout=4.0)
+                self.assertFalse(th_pr2.is_alive())
+                daemon._enqueue_capture_cmd("trigger", {"action": "toggle", "expected_seq_id": 999999}, wait=True)
+
+                now_box[0] += 0.3
+                r_tap2 = daemon.handle_trigger("toggle")
+                self.assertEqual(r_tap2.get("ignored"), "already_stopped")
+                self.assertFalse(daemon._recording_active)
+                self.assertEqual(plat.start_calls, 2)
+
+                # 3. max_duration finished JUST BEFORE power_resume arrived (within 1.5s) ->
+                #    first-lock cleanup MUST preserve the active unexpired 1.5s absorb window!
+                now_box[0] += 5.0
+                block_evict[0] = False
+                r3 = daemon.handle_trigger("toggle")
+                self.assertTrue(r3["ok"])
+                seq3 = int(r3["seq_id"])
+                daemon._on_max_duration_timeout(seq3)
+                now_box[0] += 0.2
+                with mock.patch("sys.stderr"):
+                    daemon._handle_power_resume({"event": "power_resume", "ts_ms": 83000})
+                now_box[0] += 0.2
+                r_tap3 = daemon.handle_trigger("toggle")
+                self.assertEqual(r_tap3.get("ignored"), "already_stopped")
+                self.assertFalse(daemon._recording_active)
+                self.assertEqual(plat.start_calls, 3)
+            finally:
+                release_evict.set()
                 daemon.close()
 
     def test_power_resume_bridge_contracts_in_win_and_mac_shims(self) -> None:

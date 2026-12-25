@@ -4102,7 +4102,11 @@ class VoiceInputDaemon:
                     self._auto_stop_absorbed = False
 
         try:
-            raw_wav, src_used = self.platform.stop_recording()
+            raw_wav, src_used = (
+                self.platform.stop_recording(drain=False)
+                if stop_reason == "power_resume"
+                else self.platform.stop_recording()
+            )
             snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
             stop_rec_lost = bool(getattr(self.platform, "_last_stop_recorder_lost", False))
             if startup_deadzone_ms is None:
@@ -6026,11 +6030,53 @@ class VoiceInputDaemon:
     def _handle_power_resume(self, m: Mapping[str, Any] | None = None) -> dict[str, Any]:
         _ = m
         dp_logs: list[tuple[int, str]] = []
+        wake_stop_seq: int | None = None
         with self._lock:
+            now = self.clock_fn()
             self._deferred_paste.invalidate_through(
                 self.seq_id, reason="power_resume", disarmed_out=dp_logs
             )
             cur_ref = self.refiner
+            self._last_trigger_ts = -1e9
+            self._clipboard_busy_until = -1e9
+            if self._recording_active:
+                if (
+                    not self._stop_evt.is_set()
+                    and self._recording_trigger_action == "toggle"
+                    and self._recording_seq_id > 0
+                ):
+                    wake_stop_seq = self._recording_seq_id
+            else:
+                self._origin_win = ForegroundWindow()
+                keep_lost_absorb = (
+                    self._recorder_lost_seq > 0
+                    and self._rec_seq_id == self._recorder_lost_seq
+                    and not self._recorder_lost_stop_absorbed
+                    and (
+                        self._is_seq_inflight_locked(self._recorder_lost_seq)
+                        or (
+                            self._recorder_lost_ts > -1e8
+                            and now < self._recorder_lost_ts + 1.5
+                        )
+                    )
+                )
+                if not keep_lost_absorb:
+                    self._recorder_lost_seq = -1
+                    self._recorder_lost_start_ts = -1e9
+                    self._recorder_lost_ts = -1e9
+                    self._recorder_lost_stop_absorbed = False
+                keep_auto_absorb = (
+                    self._auto_stop_seq > 0
+                    and self._rec_seq_id == self._auto_stop_seq
+                    and not self._auto_stop_absorbed
+                    and self._auto_stop_ts > -1e8
+                    and now < self._auto_stop_ts + 1.5
+                )
+                if not keep_auto_absorb:
+                    self._auto_stop_seq = -1
+                    self._auto_stop_start_ts = -1e9
+                    self._auto_stop_ts = -1e9
+                    self._auto_stop_absorbed = False
         self._deferred_paste.emit_disarmed_logs(dp_logs)
         shared_evicted = evict_all_keepalive_connections()
         asr_evicted = 0
@@ -6045,28 +6091,29 @@ class VoiceInputDaemon:
                 refiner_evicted = int(evict_fn() or 0)
             except Exception:
                 pass
-        with self._lock:
-            self._last_trigger_ts = -1e9
-            self._clipboard_busy_until = -1e9
-            if not self._recording_active:
-                self._origin_win = ForegroundWindow()
-                self._recorder_lost_seq = -1
-                self._recorder_lost_start_ts = -1e9
-                self._recorder_lost_ts = -1e9
-                self._recorder_lost_stop_absorbed = False
-                self._auto_stop_seq = -1
-                self._auto_stop_start_ts = -1e9
-                self._auto_stop_ts = -1e9
-                self._auto_stop_absorbed = False
-        self._log_info(
-            f"power_resume handled (evicted_shared={shared_evicted}, evicted_asr={asr_evicted}, evicted_refiner={refiner_evicted})"
-        )
-        return {
+        if wake_stop_seq is not None:
+            self._enqueue_trigger_cmd(
+                "toggle",
+                expected_seq_id=wake_stop_seq,
+                stop_reason="power_resume",
+                wait=False,
+            )
+            self._log_info(
+                f"power_resume handled (evicted_shared={shared_evicted}, evicted_asr={asr_evicted}, evicted_refiner={refiner_evicted}, auto_finish_seq={wake_stop_seq})"
+            )
+        else:
+            self._log_info(
+                f"power_resume handled (evicted_shared={shared_evicted}, evicted_asr={asr_evicted}, evicted_refiner={refiner_evicted})"
+            )
+        res: dict[str, Any] = {
             "ok": True,
             "evicted_shared": shared_evicted,
             "evicted_asr": asr_evicted,
             "evicted_refiner": refiner_evicted,
         }
+        if wake_stop_seq is not None:
+            res["auto_finish_seq"] = wake_stop_seq
+        return res
 
     def _exec_shim_disconnected_on_lane(
         self, *, shim_id: int, arrival_ts: float | None = None

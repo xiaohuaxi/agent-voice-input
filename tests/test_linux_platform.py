@@ -7711,17 +7711,20 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     with daemon._hud_lock:
                         daemon._emit_initial_silence_toast_unlocked(seq_id=42, state="low_level")
                     self.assertTrue(ev_n.wait(timeout=3.0), "initial_silence did not notify")
-                    dl_sil = time.monotonic() + 3.0
-                    while time.monotonic() < dl_sil:
-                        with lplat._hud_cv:
-                            if lplat._hud_toast_id > 0 and lplat._hud_toast_id != saved_toast_id:
-                                break
-                        time.sleep(0.005)
                     with lplat._hud_cv:
+                        sil_published = lplat._hud_cv.wait_for(
+                            lambda: (
+                                lplat._hud_toast_id > 0
+                                and lplat._hud_toast_id_gen == lplat._hud_toast_gen
+                                and "toast" not in lplat._hud_timers
+                            ),
+                            timeout=3.0,
+                        )
+                        self.assertTrue(sil_published, "initial_silence did not publish to toast slot")
                         sil_toast_id = lplat._hud_toast_id
                         sil_toast_gen = lplat._hud_toast_gen
                         self.assertGreater(sil_toast_id, 0)
-                    for rf_st in ("error_retry", "asr_empty_retry", "paste_failed_retry", "partial_asr"):
+                    for rf_st in sorted(RETRYABLE_FAILURE_HUD_STATES):
                         ev_n.clear()
                         daemon._hud(rf_st, clear_main=False)
                         self.assertTrue(
