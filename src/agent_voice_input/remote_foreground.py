@@ -57,8 +57,64 @@ _EXPLICIT_WIN_SHELL_PROMPT_RE = re.compile(
     r"^(?:(?:pwsh|powershell|cmd)\s*[·|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
     re.IGNORECASE,
 )
-_TERM_DIM_TAIL_RE = re.compile(r"(?:\s*[—–]\s*|\s+-\s+|\s+)\d+\s*[×x]\s*\d+\s*$")
-_TRAILING_TAGS_RE = re.compile(r"(?:\s*\[(?:#|§|@|(?:agy|gemini|claude|codex):)[^\]]*\])+\s*$", re.IGNORECASE)
+_TRAILING_TAG_HEAD_RE = re.compile(r"^(?:#|§|@|(?:agy|gemini|claude|codex):)", re.IGNORECASE)
+
+
+def _strip_trailing_tags(text: str) -> str:
+    """Linear-time equivalent of ``(?:\\s*\\[(?:#|§|@|(?:agy|gemini|claude|codex):)[^\\]]*\\])+\\s*$``."""
+    s = text.rstrip()
+    changed = False
+    while s.endswith("]"):
+        lb = s.rfind("[", 0, len(s) - 1)
+        if lb < 0:
+            break
+        inner = s[lb + 1 : -1]
+        if "]" in inner or not _TRAILING_TAG_HEAD_RE.match(inner):
+            break
+        s = s[:lb].rstrip()
+        changed = True
+    return s if changed else text
+
+
+def _strip_term_dim_tail(text: str) -> str:
+    """Linear-time equivalent of ``(?:\\s*[—–]\\s*|\\s+-\\s+|\\s+)\\d+\\s*[×x]\\s*\\d+\\s*$``."""
+    i = len(text)
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    if i == 0 or not text[i - 1].isdecimal():
+        return text
+    while i > 0 and text[i - 1].isdecimal():
+        i -= 1
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    if i == 0 or text[i - 1] not in ("×", "x"):
+        return text
+    i -= 1
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    if i == 0 or not text[i - 1].isdecimal():
+        return text
+    while i > 0 and text[i - 1].isdecimal():
+        i -= 1
+    after_sep = i
+    ws_right = i
+    while ws_right > 0 and text[ws_right - 1].isspace():
+        ws_right -= 1
+    if ws_right > 0 and text[ws_right - 1] in ("—", "–"):
+        j = ws_right - 1
+        while j > 0 and text[j - 1].isspace():
+            j -= 1
+        return text[:j]
+    if ws_right < after_sep and ws_right > 0 and text[ws_right - 1] == "-":
+        j = ws_right - 1
+        ws_left_end = j
+        while j > 0 and text[j - 1].isspace():
+            j -= 1
+        if j < ws_left_end:
+            return text[:j]
+    if ws_right < after_sep:
+        return text[:ws_right]
+    return text
 
 
 def strip_window_title_prefixes(window_title: str) -> str:
@@ -411,8 +467,8 @@ def extract_ssh_target_from_argv(argv: Sequence[str]) -> tuple[str, bool]:
 
 
 def _clean_extracted_cwd(raw_cwd: str) -> str:
-    s = _TRAILING_TAGS_RE.sub("", (raw_cwd or "").strip())
-    s = _TERM_DIM_TAIL_RE.sub("", s).strip()
+    s = _strip_trailing_tags((raw_cwd or "").strip())
+    s = _strip_term_dim_tail(s).strip()
     return s
 
 
@@ -436,7 +492,7 @@ def _parse_title_remote_hints(
             if inner:
                 body = strip_window_title_prefixes(inner)
 
-    body_no_tags = _TERM_DIM_TAIL_RE.sub("", _TRAILING_TAGS_RE.sub("", body)).strip()
+    body_no_tags = _strip_term_dim_tail(_strip_trailing_tags(body)).strip()
 
     # 1. `ssh ...` command in window title
     m_ssh = _SSH_CMD_TITLE_RE.match(body_no_tags)
@@ -508,7 +564,7 @@ def extract_local_prompt_cwd(
     if not raw:
         return None
     prefixed = strip_window_title_prefixes(raw)
-    body = _TERM_DIM_TAIL_RE.sub("", _TRAILING_TAGS_RE.sub("", prefixed)).strip()
+    body = _strip_term_dim_tail(_strip_trailing_tags(prefixed)).strip()
     m_uh = _USER_HOST_COLON_RE.match(body)
     if m_uh:
         h_low = m_uh.group("host").strip().lower().rstrip(".")
@@ -600,7 +656,7 @@ def detect_remote_foreground(
             reason="invalid_or_ambiguous_host_tag",
         )
 
-    _, title_host, title_cwd = _parse_title_remote_hints(eff_title, local_hostnames)
+    is_title_rem, title_host, title_cwd = _parse_title_remote_hints(eff_title, local_hostnames)
     if not title_cwd:
         m_mid = _MIDDOT_CWD_RE.match(strip_host_tags_from_title(eff_title))
         if m_mid:
@@ -630,7 +686,7 @@ def detect_remote_foreground(
         )
 
     # 4. Window title `user@remote:path` or `ssh ...`
-    is_title_rem, t_host, t_cwd = _parse_title_remote_hints(eff_title, local_hostnames)
+    t_host, t_cwd = title_host, title_cwd
     if not is_title_rem and pane_title_override and window_title:
         is_title_rem, t_host, t_cwd = _parse_title_remote_hints(window_title, local_hostnames)
     if is_title_rem:
