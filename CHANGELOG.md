@@ -7,15 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.4] - 2026-12-26
+
 ### Fixed
-- **Windows 8.3 short-path extraction (`workspace_agy.py`)**:
-  - Allowed `~` in Windows inline path components (`_AGY_WIN_ABS_PATH_RE`) so 8.3 short paths such as `RUNNER~1` or `PROGRA~1` are not truncated during workspace discovery, and expanded native Windows CI `WINDOWS_CI_TEST_MODULES` to 74/86 modules (`test_cold_start_fallback`, `test_refiner_and_daemon`).
-- **Post-v0.30.3 cross-commit health check hardening (`session_ctx.py`, `daemon.py`, `platform_macos.py`, `MANIFEST.in`, `scripts/check_package.py`)**:
+- **Windows 8.3 short-path extraction & 74-module native Windows CI matrix (`workspace_agy.py`, `scripts/run_windows_ci_tests.py`, `tests/test_arch_boundaries.py`, `tests/_win_test_helpers.py`)**:
+  - Allowed `~` in Windows inline path components (`_AGY_WIN_ABS_PATH_RE`) so 8.3 short paths such as `RUNNER~1` or `PROGRA~1` are not truncated during workspace discovery, and expanded native Windows CI `WINDOWS_CI_TEST_MODULES` to 74/86 modules (~1,800 executed tests across `test_cold_start_fallback` and `test_refiner_and_daemon`).
+- **Post-v0.30.3 cross-commit health check hardening (`session_ctx.py`, `daemon.py`, `daemon_pipeline.py`, `platform_macos.py`, `MANIFEST.in`, `scripts/check_package.py`, `docs/architecture/daemon-and-pipeline.md`, `docs/architecture/platform-bridges.md`)**:
   - Excluded bracketed tmux index prefixes (`[0:1]`, `[0:1.2*]`) from `_GENERIC_LOCAL_TERM_TITLE_RE` (while keeping unscoped tmux pane matching and 5-parser remote SSH/Windows-shell stripping intact), preventing newer background non-tmux sessions from hijacking foreground tmux tabs in unscoped WSL2 windows.
   - Moved shutdown-time `origin_tok_snap.cancel("shutdown")` calls on normal stop and `recorder_lost` paths strictly outside `self._commit_cv` so the main state lock never wraps subprocess `pg_lock` / `os.killpg`.
   - Forwarded pre-commit `cancel_token` through `MacOSPlatform.deliver_text()` and `deferred_paste_direct()` foreground probes (via `_accepts_cancel_token = True`), preserving post-commit `_allow_committed_shutdown_probe()` exemptions while allowing user cancellation to abort blocking read-only `osascript` probes without stalling `_deliver_lock`.
   - Simplified `_run_osascript()` by removing unused `respect_shutdown`, splitting `_run_cancellable_osascript()` with unified process-group reaping, and raising `ValueError` when `cancellable=True` is combined with `input_text`.
-  - Included `tests/fixtures/title_contract_vectors.json` in `MANIFEST.in` and enforced both `tests/fixtures/title_contract_vectors.json` and `tests/_win_test_helpers.py` in `scripts/check_package.py` sdist verification.
+  - Included `tests/fixtures/title_contract_vectors.json` in `MANIFEST.in`, enforced both `tests/fixtures/title_contract_vectors.json` and `tests/_win_test_helpers.py` in `scripts/check_package.py` sdist verification, and synchronized the lock-ordering and macOS cancellable probe architecture docs.
 
 ## [0.30.3] - 2026-12-26
 
