@@ -1021,7 +1021,8 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
                         hint_cmd, [rt], home, fake_proc
                     )
                 self.assertIsNone(hit_cmd)
-                self.assertTrue(verdict_cmd.stale_exited)
+                self.assertFalse(verdict_cmd.stale_exited)
+                self.assertTrue(verdict_cmd.pid_unverified)
 
                 # Red line 2: Zombie (Z) & empty-cmdline processes MUST be rejected by _classify_proc_cli & routing!
                 self.assertIsNone(session_registry._classify_proc_cli(fake_proc / "61011"))
@@ -1297,11 +1298,12 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
                 mac_hint = TitleHint(
                     session_token=cl_sid_mac[:8], is_full_uuid=False, cli="claude", explicit_cli=True
                 )
-                # 1) PID reused as zsh, 2) cross-UID perm, 3) ps returns None -> ALL rejected fail-closed!
-                for liveness_val, ps_val in (
-                    ("alive", ("zsh", 1, "/dev/ttys002", ["-zsh"], True)),
-                    ("perm", ("claude", 1, "/dev/ttys002", ["claude"], True)),
-                    ("alive", None),
+                # 1) PID reused as zsh -> stale_exited; 2) cross-UID perm -> stale_exited;
+                # 3) ps returns None ('indeterminate') -> pid_unverified (conservative no-guess, not stale_exited)
+                for liveness_val, ps_val, exp_stale, exp_unverified in (
+                    ("alive", ("zsh", 1, "/dev/ttys002", ["-zsh"], True), True, False),
+                    ("perm", ("claude", 1, "/dev/ttys002", ["claude"], True), True, False),
+                    ("alive", None, False, True),
                 ):
                     with (
                         mock.patch.object(_os_compat, "probe_pid_liveness", return_value=liveness_val),
@@ -1311,7 +1313,8 @@ class TestWindowsSessionRegistryAndTitle(unittest.TestCase):
                             mac_hint, [rt_mac], home, nonproc
                         )
                     self.assertIsNone(hit_bad)
-                    self.assertTrue(verdict_bad.stale_exited)
+                    self.assertEqual(verdict_bad.stale_exited, exp_stale)
+                    self.assertEqual(verdict_bad.pid_unverified, exp_unverified)
 
                 # 4) Positive control: same-user live interactive claude -> accepted with a SINGLE ps call
                 ps_calls: list[int] = []

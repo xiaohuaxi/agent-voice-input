@@ -425,22 +425,9 @@ def _read_log(log_path: Path) -> list[dict[str, object]]:
 
 def _read_log_polling(log_path: Path) -> list[dict[str, object]]:
     """Read complete newline-terminated JSONL entries while fake codex subprocess is running."""
-    try:
-        raw = log_path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    out: list[dict[str, object]] = []
-    for ln in raw.splitlines(keepends=True):
-        if not ln.endswith("\n"):
-            continue
-        s = ln.strip()
-        if not s:
-            continue
-        try:
-            out.append(json.loads(s))
-        except json.JSONDecodeError:
-            continue
-    return out
+    from tests._jsonl_poll import read_jsonl_polling
+
+    return read_jsonl_polling(log_path)
 
 
 class TestCodexCliAudioContracts(unittest.TestCase):

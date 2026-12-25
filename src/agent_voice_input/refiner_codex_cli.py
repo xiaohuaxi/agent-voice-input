@@ -1343,7 +1343,7 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
             "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
             source="usage_limit", persistent=True,
         )
-    if http_status == 401 or any(tok in info_low for tok in _CODEX_STRUCTURED_AUTH_INFO_TOKENS):
+    if http_status == 401:
         return _auth_err(combined_low)
     if http_status == 429:
         if any(tok in msg_low for tok in _CODEX_USAGE_LIMIT_MSG_TOKENS):
@@ -1371,6 +1371,8 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
         return _CodexCliRpcError(
             f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
         )
+    if info_low and any(tok in info_low for tok in _CODEX_STRUCTURED_AUTH_INFO_TOKENS):
+        return _auth_err(combined_low)
     if _CODEX_HTTP_5XX_RE.search(msg_low):
         return _CodexCliRpcError(
             f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
@@ -1511,7 +1513,7 @@ def _codex_error_from_turn_failed(
     if _CODEX_HTTP_401_RE.search(msg_low):
         cli_state = (
             "not_logged_in"
-            if ("not logged in" in msg_low or "not_logged_in" in msg_low)
+            if any(t in msg_low for t in ("not_logged_in", "notloggedin", "not logged in"))
             else "error"
         )
         return _CodexCliRpcError(
@@ -1538,7 +1540,7 @@ def _codex_error_from_turn_failed(
     if any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS):
         cli_state = (
             "not_logged_in"
-            if ("not logged in" in msg_low or "not_logged_in" in msg_low)
+            if any(t in msg_low for t in ("not_logged_in", "notloggedin", "not logged in"))
             else "error"
         )
         return _CodexCliRpcError(

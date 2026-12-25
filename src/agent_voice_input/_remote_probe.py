@@ -1351,32 +1351,39 @@ def _classify_interactive_cli(comm: str, argv: Sequence[str]) -> str | None:
     return cli_kind
 
 
+_PROC_GONE_ERRNOS: frozenset[int] = frozenset({errno.ENOENT, errno.ESRCH, errno.ENOTDIR})
+_PROC_DEAD_STATES: frozenset[str] = frozenset({"Z", "X", "x"})
+
+
+def _is_proc_gone_oserror(exc: OSError) -> bool:
+    return exc.errno in _PROC_GONE_ERRNOS or isinstance(
+        exc, (FileNotFoundError, ProcessLookupError, NotADirectoryError)
+    )
+
+
 def _classify_proc_cli_with_status(proc_pid_dir: Path) -> tuple[str, str | None]:
     """Return ``('ok', cli_or_none)``, ``('gone', None)``, or ``('error', None)`` for ``/proc/<pid>``."""
     try:
         stat_txt = (proc_pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return "error", None
+    except OSError as exc:
+        if not _is_proc_gone_oserror(exc):
+            return "error", None
     else:
         rpar = stat_txt.rfind(")")
         if rpar != -1:
             fields = stat_txt[rpar + 2 :].split()
-            if fields and fields[0] in ("Z", "X", "x"):
+            if fields and fields[0] in _PROC_DEAD_STATES:
                 return "ok", None
     try:
         comm = (proc_pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
-    except FileNotFoundError:
+    except OSError as exc:
+        if not _is_proc_gone_oserror(exc):
+            return "error", None
         comm = ""
-    except OSError:
-        return "error", None
     try:
         raw_cmd = (proc_pid_dir / "cmdline").read_bytes()
-    except FileNotFoundError:
-        return "gone", None
-    except OSError:
-        return "error", None
+    except OSError as exc:
+        return ("gone", None) if _is_proc_gone_oserror(exc) else ("error", None)
     argv = [a.decode("utf-8", errors="ignore") for a in raw_cmd.split(b"\x00") if a]
     if not argv:
         return "ok", None

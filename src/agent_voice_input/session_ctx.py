@@ -464,7 +464,9 @@ class _ResolveCtx:
     claimed_claude: dict[str, int]
     all_tmux_pids: set[int]
     darwin_ptys_probed: bool = False
+    darwin_ps_probed: bool = False
     darwin_ps_rows: list[tuple[int, int, str, str, list[str]]] | None = None
+    darwin_known_cli_by_pid: dict[int, str] | None = None
     darwin_win_tab_ttys: set[str] = field(default_factory=set)
     darwin_win_desc_pids: set[int] = field(default_factory=set)
     active_target: tuple[TmuxClientInfo | None, TmuxPaneInfo] | None = None
@@ -481,6 +483,19 @@ class _ResolveCtx:
     is_native_windows: bool = False
     route_evidence: RouteEvidence = field(default_factory=RouteEvidence)
     pid_state_cache: dict[tuple[int, str], str] = field(default_factory=dict)
+
+
+def _build_darwin_known_cli_by_pid(
+    rows: Sequence[tuple[int, int, str, str, list[str]]],
+) -> dict[int, str]:
+    known: dict[int, str] = {}
+    for r_pid, _ppid, stat_str, _tty, argv in rows:
+        if stat_str and stat_str[0] in ("Z", "X", "x"):
+            known[r_pid] = ""
+            continue
+        a0 = os.path.basename(argv[0].replace("\\", "/")).lstrip("-").lower() if argv else ""
+        known[r_pid] = _classify_interactive_cli(a0, argv) or ""
+    return known
 
 
 DEFAULT_SESSION_STATES_MAX = 64
@@ -1176,6 +1191,7 @@ class SessionTracker:
                 stage1a_short_hit is None
                 and not saw_stale_exited
                 and not pane_verdict.agy_owner_unverified
+                and not pane_verdict.pid_unverified
                 and not pane_verdict.ambiguous
             ):
                 if pane_hint.is_full_uuid:
@@ -1264,10 +1280,14 @@ class SessionTracker:
                     proc_start_ts=darwin_starts.get(agent_pid, 0.0),
                     agent_argv=darwin_argvs.get(agent_pid, ()),
                     open_files=fmap.get(agent_pid, ()),
-                    allow_claude_mtime_heuristic=allow_claude_mtime_heuristic,
+                    allow_claude_mtime_heuristic=(
+                        allow_claude_mtime_heuristic and not pane_verdict.pid_unverified
+                    ),
+                    allow_codex_mtime_heuristic=(not pane_verdict.pid_unverified),
                     allow_agy_global_lock_fallback=(
                         allow_agy_global_lock_fallback
                         and not pane_verdict.blocks_agy_global_lock_fallback
+                        and not pane_verdict.pid_unverified
                     ),
                 )
                 if hit is not None:
@@ -1338,6 +1358,21 @@ class SessionTracker:
             )
 
         # Stage 2a: Scoped /proc root-session discovery inside active_pane's process tree ONLY
+        if (
+            pane_proc_cands
+            and pane_verdict.pid_unverified
+            and allow_claude_mtime_heuristic
+            and has_proc
+            and self.proc_root is not None
+            and any(c.cli == "claude" for c in pane_proc_cands)
+        ):
+            pane_proc_cands = scan_proc_root_sessions(
+                self.home,
+                self.proc_root,
+                allowed_pids=pane_pids,
+                claimed_claude_sids=eff_claimed,
+                allow_claude_mtime_heuristic=False,
+            )
         if pane_proc_cands:
             eff_proc_cands = pane_proc_cands
             if short_tag_active and len(short_matched_ids) == 1:
@@ -1506,9 +1541,12 @@ class SessionTracker:
         claimed_claude: Mapping[str, int] | None = None,
         allowed_pids: Collection[int] | None = None,
         rows: Sequence[tuple[int, int, str, str, list[str]]] | None = None,
+        rows_probed: bool = False,
     ) -> list[SessionMatch]:
         """Discover live interactive non-``tmux`` root sessions on Darwin via ``ps`` + ``lsof``."""
-        eff_rows = self._list_darwin_user_ps_rows() if rows is None else rows
+        eff_rows = (
+            self._list_darwin_user_ps_rows() if (rows is None and not rows_probed) else rows
+        )
         if not eff_rows:
             return []
         excluded_ttys = self._collect_tmux_ttys(tmux_snap)
@@ -1631,6 +1669,7 @@ class SessionTracker:
         window_pid: int = 0,
         allowed_pids: Collection[int] | None = None,
         rows: Sequence[tuple[int, int, str, str, list[str]]] | None = None,
+        rows_probed: bool = False,
     ) -> bool:
         if norm_tty:
             (
@@ -1689,7 +1728,9 @@ class SessionTracker:
 
         if cand.cli not in ("codex", "claude", "agy"):
             return True
-        eff_rows = self._list_darwin_user_ps_rows() if rows is None else rows
+        eff_rows = (
+            self._list_darwin_user_ps_rows() if (rows is None and not rows_probed) else rows
+        )
         if eff_rows is None:
             return True
         ps_starts: Mapping[int, float] = (
@@ -2206,6 +2247,30 @@ class SessionTracker:
                 return True, None
         return False, None
 
+    def _reset_tls_resolve_state(self) -> None:
+        self._tls.last_sync_remote_vetoed = False
+        self._tls.last_sync_target_drifted = False
+        self._tls.last_route_evidence = RouteEvidence()
+        self._tls.last_resolve_pid_state_cache = None
+        self._tls.last_resolve_known_cli_by_pid = None
+        self._tls.last_resolve_darwin_ps_probed = False
+        self._tls.last_resolve_evidence = None
+
+    def _ensure_darwin_ps_snapshot(
+        self,
+        rctx: _ResolveCtx,
+        *,
+        timeout_sec: float = 1.5,
+    ) -> dict[int, str] | None:
+        if not rctx.is_real_darwin:
+            return None
+        if not rctx.darwin_ps_probed:
+            rctx.darwin_ps_probed = True
+            rctx.darwin_ps_rows = self._list_darwin_user_ps_rows(timeout_sec=timeout_sec)
+            if rctx.darwin_ps_rows:
+                rctx.darwin_known_cli_by_pid = _build_darwin_known_cli_by_pid(rctx.darwin_ps_rows)
+        return rctx.darwin_known_cli_by_pid
+
     def _ensure_resolve_darwin_ptys(self, rctx: _ResolveCtx) -> None:
         if rctx.darwin_ptys_probed:
             return
@@ -2220,7 +2285,7 @@ class SessionTracker:
             rctx.norm_tty = pinfo[2]
             return
         if rctx.is_real_darwin and rctx.window_pid > 1:
-            rctx.darwin_ps_rows = self._list_darwin_user_ps_rows()
+            self._ensure_darwin_ps_snapshot(rctx)
             if rctx.darwin_ps_rows:
                 exclude_root = bool(
                     not rctx.allow_unscoped_fallback
@@ -2257,6 +2322,10 @@ class SessionTracker:
                 and not tmux_bound_window
             ),
             excluded_pids=rctx.all_tmux_pids or None,
+            known_cli_by_pid=rctx.darwin_known_cli_by_pid,
+            known_cli_provider=(
+                (lambda: self._ensure_darwin_ps_snapshot(rctx)) if rctx.is_real_darwin else None
+            ),
             pid_state_cache=rctx.pid_state_cache,
         )
         if reg_hit is not None:
@@ -2350,6 +2419,7 @@ class SessionTracker:
         if (
             verdict.agy_switch_unresolved
             or verdict.agy_owner_unverified
+            or verdict.pid_unverified
             or verdict.ambiguous
         ):
             is_rem_unres, rem_unres = self._detect_window_or_tmux_remote_fg(rctx)
@@ -2487,22 +2557,25 @@ class SessionTracker:
                 or bool(rctx.norm_tty)
                 or bool(rctx.darwin_win_tab_ttys)
             )
-            and not self._darwin_is_unhooked_session_live(
+        ):
+            if not rctx.norm_tty:
+                self._ensure_darwin_ps_snapshot(rctx)
+            if not self._darwin_is_unhooked_session_live(
                 disk_hit,
                 rctx.tmux_snap,
                 norm_tty=rctx.norm_tty,
                 window_pid=rctx.window_pid,
                 allowed_pids=(rctx.darwin_win_desc_pids if rctx.darwin_win_desc_pids else None),
                 rows=rctx.darwin_ps_rows,
-            )
-        ):
-            if rctx.active_target is None and not rctx.norm_tty:
-                is_rem_hint, rem_hit = self._detect_window_or_tmux_remote_fg(rctx)
-                if is_rem_hint:
-                    return True, rem_hit
-                return True, None
-            rctx.stale_hint_fallthrough = True
-            return False, None
+                rows_probed=rctx.darwin_ps_probed,
+            ):
+                if rctx.active_target is None and not rctx.norm_tty:
+                    is_rem_hint, rem_hit = self._detect_window_or_tmux_remote_fg(rctx)
+                    if is_rem_hint:
+                        return True, rem_hit
+                    return True, None
+                rctx.stale_hint_fallthrough = True
+                return False, None
         resolved_disk = self._with_fallback_cwd(disk_hit, rctx.norm_cwd)
         if rctx.norm_tty:
             rctx.route_evidence = RouteEvidence(
@@ -2669,11 +2742,13 @@ class SessionTracker:
 
     def _collect_darwin_scoped_non_tmux_cands(self, rctx: _ResolveCtx) -> list[SessionMatch]:
         scoped_cands: dict[str, SessionMatch] = {}
+        self._ensure_darwin_ps_snapshot(rctx)
         for cand in self._scan_darwin_live_non_tmux_sessions(
             rctx.tmux_snap,
             claimed_claude=rctx.claimed_claude,
             allowed_pids=(rctx.darwin_win_desc_pids if rctx.darwin_win_desc_pids else None),
             rows=rctx.darwin_ps_rows,
+            rows_probed=rctx.darwin_ps_probed,
         ):
             scoped_cands[cand.session_key] = cand
         if rctx.darwin_win_tab_ttys and rctx.darwin_ps_rows:
@@ -2817,6 +2892,10 @@ class SessionTracker:
             rctx.rt_dirs,
             window_cwd=rctx.norm_cwd,
             check_pid_alive=(self.proc_root is not None),
+            known_cli_by_pid=rctx.darwin_known_cli_by_pid,
+            known_cli_provider=(
+                (lambda: self._ensure_darwin_ps_snapshot(rctx)) if rctx.is_real_darwin else None
+            ),
             pid_state_cache=rctx.pid_state_cache,
         )
         non_tmux_cands = self._filter_by_title_affinity(
@@ -2934,12 +3013,12 @@ class SessionTracker:
             return None
 
         if rctx.is_real_darwin:
-            if rctx.darwin_ps_rows is None:
-                rctx.darwin_ps_rows = self._list_darwin_user_ps_rows()
+            self._ensure_darwin_ps_snapshot(rctx)
             live_cands = self._scan_darwin_live_non_tmux_sessions(
                 rctx.tmux_snap,
                 claimed_claude=rctx.claimed_claude,
                 rows=rctx.darwin_ps_rows,
+                rows_probed=rctx.darwin_ps_probed,
             )
             reg_cands = _scan_nonproc_fallback_sessions(
                 self.home,
@@ -2947,6 +3026,7 @@ class SessionTracker:
                 window_cwd=rctx.norm_cwd,
                 check_pid_alive=True,
                 include_unhooked_storage=False,
+                known_cli_by_pid=rctx.darwin_known_cli_by_pid,
                 pid_state_cache=rctx.pid_state_cache,
             )
             by_k: dict[str, SessionMatch] = {c.session_key: c for c in live_cands}
@@ -2962,6 +3042,7 @@ class SessionTracker:
             rctx.rt_dirs,
             window_cwd=rctx.norm_cwd,
             check_pid_alive=(self.proc_root is not None),
+            known_cli_by_pid=rctx.darwin_known_cli_by_pid,
             pid_state_cache=rctx.pid_state_cache,
         )
         fallback_cands = self._filter_by_title_affinity(
@@ -2999,9 +3080,7 @@ class SessionTracker:
         allow_unscoped_fallback: bool = True,
     ) -> SessionMatch | None:
         """Resolve foreground main CLI session via Phase 0 Remote Veto, title O(1) lookup, tmux active pane, TTY/CWD, or fallback."""
-        self._tls.last_sync_remote_vetoed = False
-        self._tls.last_sync_target_drifted = False
-        self._tls.last_route_evidence = RouteEvidence()
+        self._reset_tls_resolve_state()
         with self._lock:
             rctx: _ResolveCtx | None = None
             try:
@@ -3162,13 +3241,6 @@ class SessionTracker:
                     sys.platform == "darwin" and not has_proc and self.proc_root == Path("/proc")
                 )
                 pid_state_cache: dict[tuple[int, str], str] = {}
-                claimed_claude = (
-                    _collect_live_claimed_claude_sids(
-                        rt_dirs, self.proc_root, pid_state_cache=pid_state_cache
-                    )
-                    if self.proc_root is not None
-                    else {}
-                )
 
                 all_tmux_pids: set[int] = set()
                 if has_proc and self.proc_root is not None and (tmux_snap.panes or tmux_snap.clients):
@@ -3194,12 +3266,24 @@ class SessionTracker:
                     has_proc=has_proc,
                     is_real_proc=is_real_proc,
                     is_real_darwin=is_real_darwin,
-                    claimed_claude=claimed_claude,
+                    claimed_claude={},
                     all_tmux_pids=all_tmux_pids,
                     allow_unscoped_fallback=allow_unscoped_fallback,
                     pinned_tmux=(pinned_tmux_target is not None),
                     pid_state_cache=pid_state_cache,
                 )
+                if self.proc_root is not None:
+                    rctx.claimed_claude = _collect_live_claimed_claude_sids(
+                        rt_dirs,
+                        self.proc_root,
+                        known_cli_by_pid=rctx.darwin_known_cli_by_pid,
+                        known_cli_provider=(
+                            (lambda: self._ensure_darwin_ps_snapshot(rctx))
+                            if is_real_darwin
+                            else None
+                        ),
+                        pid_state_cache=pid_state_cache,
+                    )
 
                 if not rctx.norm_tty and window_pid > 0 and (hint is None or bool(tmux_snap.clients)):
                     self._ensure_resolve_darwin_ptys(rctx)
@@ -3387,6 +3471,11 @@ class SessionTracker:
                 return self._resolve_non_tmux_proc_or_fallback(rctx)
             finally:
                 self._commit_route_evidence(rctx.route_evidence if rctx is not None else None)
+                if rctx is not None:
+                    self._tls.last_resolve_pid_state_cache = rctx.pid_state_cache
+                    self._tls.last_resolve_known_cli_by_pid = rctx.darwin_known_cli_by_pid
+                    self._tls.last_resolve_darwin_ps_probed = rctx.darwin_ps_probed
+                    self._tls.last_resolve_evidence = self._tls.last_route_evidence
 
     def _touch_state_locked(self, session_key: str) -> None:
         if session_key in self._states:
@@ -4424,13 +4513,57 @@ class SessionTracker:
             return "", ()
 
         rt_dirs = self._candidate_runtime_dirs()
-        claimed_claude = (
-            _collect_live_claimed_claude_sids(rt_dirs, self.proc_root)
-            if self.proc_root is not None
-            else {}
-        )
-        if _is_cancelled_signal(cancel_token):
-            raise OperationCancelled(_cancel_reason(cancel_token))
+        claimed_claude: dict[str, int] = {}
+        if self.proc_root is not None:
+            same_round = (
+                route_evidence is None
+                or route_evidence == getattr(self._tls, "last_resolve_evidence", None)
+            )
+            round_cache = (
+                getattr(self._tls, "last_resolve_pid_state_cache", None)
+                if same_round
+                else None
+            )
+            round_known = (
+                getattr(self._tls, "last_resolve_known_cli_by_pid", None)
+                if same_round
+                else None
+            )
+            round_darwin_ps_probed = bool(
+                same_round and getattr(self._tls, "last_resolve_darwin_ps_probed", False)
+            )
+            is_real_darwin_prior = (
+                not round_darwin_ps_probed
+                and round_known is None
+                and sys.platform == "darwin"
+                and self.proc_root == Path("/proc")
+                and not self.proc_root.is_dir()
+            )
+
+            def _lazy_darwin_known() -> dict[int, str] | None:
+                ps_to = (
+                    min(1.5, max(0.0, float(deadline) - time.monotonic()))
+                    if deadline is not None
+                    else 1.5
+                )
+                ps_rows = self._list_darwin_user_ps_rows(timeout_sec=ps_to)
+                return _build_darwin_known_cli_by_pid(ps_rows) if ps_rows else None
+
+            budget_exhausted: list[bool] = []
+            claimed_claude = _collect_live_claimed_claude_sids(
+                rt_dirs,
+                self.proc_root,
+                known_cli_by_pid=round_known,
+                known_cli_provider=(_lazy_darwin_known if is_real_darwin_prior else None),
+                pid_state_cache=round_cache,
+                deadline=deadline,
+                cancel_token=cancel_token,
+                budget_exhausted_out=budget_exhausted,
+            )
+            if _is_cancelled_signal(cancel_token):
+                raise OperationCancelled(_cancel_reason(cancel_token))
+            if budget_exhausted or _deadline_expired(deadline):
+                return "", ()
         eligible: list[dict[str, Any]] = []
         for cand in cands:
             c_cli = str(cand.get("cli") or "").strip().lower()
@@ -5670,9 +5803,7 @@ class SessionTracker:
     ) -> SessionSnapshot | None:
         """Resolve (if needed) and incrementally ingest new JSONL lines for the active session."""
         t0 = time.monotonic()
-        self._tls.last_sync_remote_vetoed = False
-        self._tls.last_sync_target_drifted = False
-        self._tls.last_route_evidence = RouteEvidence()
+        self._reset_tls_resolve_state()
         if _is_cancelled_signal(cancel_token):
             return None
         with self._lock:

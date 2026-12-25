@@ -555,22 +555,9 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 def _read_jsonl_polling(path: Path) -> list[dict]:
     """Read complete newline-terminated JSONL records while a subprocess may still be appending."""
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    out: list[dict] = []
-    for line in raw.splitlines(keepends=True):
-        if not line.endswith("\n"):
-            continue
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            out.append(json.loads(s))
-        except json.JSONDecodeError:
-            continue
-    return out
+    from tests._jsonl_poll import read_jsonl_polling
+
+    return read_jsonl_polling(path)
 
 
 class TestAgyConfigAndContracts(unittest.TestCase):

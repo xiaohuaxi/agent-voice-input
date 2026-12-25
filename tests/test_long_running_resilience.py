@@ -4953,6 +4953,1113 @@ class SleepHibernateResilienceTests(unittest.TestCase):
         self.assertEqual(r_429_rev.source, "usage_limit")
         self.assertTrue(r_429_rev.persistent)
 
+    def test_shim_transient_oserror_preserves_recovery_and_respawn_thread_rollback(self) -> None:
+        import errno
+        import io
+        from agent_voice_input.platform_common import JsonlShimMixin
+
+        class _BlockingStdout:
+            def __init__(self, lines: list[str], *, hold_open: bool = False) -> None:
+                self._lines = list(lines)
+                self._hold_open = hold_open
+                self._closed_evt = threading.Event()
+
+            def readline(self) -> str:
+                if self._lines:
+                    return self._lines.pop(0)
+                if self._hold_open:
+                    self._closed_evt.wait(timeout=5.0)
+                return ""
+
+            def close(self) -> None:
+                self._closed_evt.set()
+
+        class _FakeProc:
+            def __init__(self, lines: list[str] | None = None, *, hold_open: bool = True) -> None:
+                self._rc: int | None = None
+                self.stdin = io.StringIO()
+                self.stdout = _BlockingStdout(lines or ['{"event":"ready"}\n'], hold_open=hold_open)
+                self.stderr = io.StringIO()
+
+            def poll(self) -> int | None:
+                return self._rc
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                self._rc = 0
+                return 0
+
+            def terminate(self) -> None:
+                self._rc = 0
+                self.stdout.close()
+
+            def kill(self) -> None:
+                self._rc = -9
+                self.stdout.close()
+
+        class _GracefulShimPlatform(JsonlShimMixin):
+            _shim_graceful = True
+            _shim_label = "mac_shim"
+            _shim_ready_timeout = 1.0
+            _shim_backoff_base = 0.01
+            _shim_backoff_cap = 0.05
+            _shim_respawn_delays = (0.0,)
+
+            def __init__(self) -> None:
+                self.cfg = Config()
+                self.env = {}
+                self._init_shim_bridge()
+                self.spawn_outcomes: list[object] = []
+                self.spawn_calls = 0
+
+            def _build_shim_cmd(self, *, stop_evt: threading.Event | None = None) -> list[str] | None:
+                del stop_evt
+                return ["fake-shim"]
+
+            def _spawn_shim_transport(
+                self,
+                cmd: list[str],
+                *,
+                handshake_timeout_sec: float | None = None,
+                stop_evt: threading.Event | None = None,
+            ):
+                del cmd, handshake_timeout_sec, stop_evt
+                self.spawn_calls += 1
+                outcome = self.spawn_outcomes.pop(0) if self.spawn_outcomes else _FakeProc()
+                if callable(outcome):
+                    outcome = outcome()
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome, None
+
+            def close(self) -> None:
+                self._closed = True
+                self._close_evt.set()
+                self._respawn_stop_evt.set()
+
+        # 1) Already-ready bridge hit by transient resource OSErrors stays recoverable (not disabled)
+        plat = _GracefulShimPlatform()
+        try:
+            plat._shim_ever_ready = True
+            for err_no in (errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE):
+                plat.spawn_outcomes = [OSError(err_no, f"transient-{err_no}")]
+                self.assertFalse(plat._ensure_shim(ignore_cooldown=True))
+                self.assertFalse(plat._shim_disabled, f"errno {err_no} must not permanently disable shim")
+                self.assertIn(f"transient-{err_no}", plat.last_shim_error)
+
+            # Subsequent attempt succeeds once resource pressure clears
+            live_proc = _FakeProc(hold_open=True)
+            plat.spawn_outcomes = [live_proc]
+            self.assertTrue(plat._ensure_shim(ignore_cooldown=True))
+            self.assertFalse(plat._shim_disabled)
+            live_proc.terminate()
+            plat._shim = None
+
+            # Shutdown / stop_evt set MID-spawn right before transient OSError exits cleanly without disabling
+            stop_ev = threading.Event()
+
+            def _stop_mid_spawn() -> BaseException:
+                stop_ev.set()
+                return OSError(errno.EAGAIN, "during-stop")
+
+            plat.spawn_outcomes = [_stop_mid_spawn]
+            self.assertFalse(plat._ensure_shim(ignore_cooldown=True, stop_evt=stop_ev))
+            self.assertFalse(plat._shim_disabled)
+
+            # Deterministic ENOENT still disables even after _shim_ever_ready=True
+            plat.spawn_outcomes = [OSError(errno.ENOENT, "binary missing")]
+            self.assertFalse(plat._ensure_shim(ignore_cooldown=True))
+            self.assertTrue(plat._shim_disabled)
+        finally:
+            plat.close()
+
+        # 1b) Real MacOSPlatform command-preparation transient OSError (e.g. EMFILE reading Swift sources)
+        #     keeps already-ready bridge recoverable instead of permanently disabling hotkey/HUD.
+        from agent_voice_input import platform_macos as mac_mod
+
+        with tempfile.TemporaryDirectory(prefix="avi-mac-prep-emfile-") as td_mac:
+            cache_mac = Path(td_mac) / "cache"
+            cache_mac.mkdir(mode=0o700)
+            mac_plat = mac_mod.MacOSPlatform(
+                Config(), env={"HOME": td_mac}, cache_dir=cache_mac
+            )
+            try:
+                mac_plat._shim_ever_ready = True
+                orig_rb = Path.read_bytes
+
+                def _emfile_swift_read(self_p: Path) -> bytes:
+                    if self_p.suffix == ".swift":
+                        raise OSError(errno.EMFILE, "Too many open files")
+                    return orig_rb(self_p)
+
+                with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_emfile_swift_read):
+                    self.assertFalse(mac_plat._ensure_shim(ignore_cooldown=True))
+                self.assertFalse(mac_plat._shim_disabled)
+                self.assertIn("Too many open files", mac_plat.last_shim_error)
+
+                # Cache-dir ensure_secure_dir wrapping os.open EMFILE inside ConfigError stays recoverable
+                from agent_voice_input import config as cfg_mod
+
+                fail_cnt_before = mac_plat._shim_fail_count
+                with mock.patch.object(
+                    cfg_mod._os_compat,
+                    "verify_private_dir",
+                    side_effect=OSError(errno.EMFILE, "Too many open files in cache dir"),
+                ):
+                    self.assertFalse(mac_plat._ensure_shim(ignore_cooldown=True))
+                self.assertFalse(mac_plat._shim_disabled)
+                self.assertEqual(mac_plat._shim_fail_count, fail_cnt_before + 1)
+
+                # Cache miss + xcode-select -p hitting EMFILE stays recoverable when already ready
+                fail_cnt_before = mac_plat._shim_fail_count
+                with (
+                    mock.patch.object(mac_mod, "resolve_swiftc_bin", return_value="/usr/bin/swiftc"),
+                    mock.patch.object(mac_mod.shutil, "which", return_value="/usr/bin/xcode-select"),
+                    mock.patch.object(
+                        mac_mod.subprocess,
+                        "run",
+                        side_effect=OSError(errno.EMFILE, "Too many open files in xcode-select"),
+                    ),
+                ):
+                    self.assertFalse(mac_plat._ensure_shim(ignore_cooldown=True))
+                self.assertFalse(mac_plat._shim_disabled)
+                self.assertEqual(mac_plat._shim_fail_count, fail_cnt_before + 1)
+
+                # Deterministic CLT missing (xcode-select rc=2) still disables fail-fast
+                mac_det = mac_mod.MacOSPlatform(
+                    Config(), env={"HOME": td_mac}, cache_dir=cache_mac
+                )
+                try:
+                    mac_det._shim_ever_ready = True
+                    with (
+                        mock.patch.object(mac_mod, "resolve_swiftc_bin", return_value="/usr/bin/swiftc"),
+                        mock.patch.object(mac_mod.shutil, "which", return_value="/usr/bin/xcode-select"),
+                        mock.patch.object(
+                            mac_mod.subprocess,
+                            "run",
+                            return_value=subprocess.CompletedProcess(["xcode-select"], 2, "", ""),
+                        ),
+                    ):
+                        self.assertFalse(mac_det._ensure_shim(ignore_cooldown=True))
+                    self.assertTrue(mac_det._shim_disabled)
+                finally:
+                    mac_det.close()
+
+                # Once EMFILE clears, subsequent retry reaches spawn and succeeds
+                fake_bin = cache_mac / "mac_shim-arm64-fake"
+                fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+                live_mac = _FakeProc(hold_open=True)
+                with (
+                    mock.patch.object(mac_mod, "compile_mac_shim", return_value=(fake_bin, "")),
+                    mock.patch.object(mac_plat, "_spawn_shim_transport", return_value=(live_mac, None)),
+                ):
+                    self.assertTrue(mac_plat._ensure_shim(ignore_cooldown=True))
+                self.assertFalse(mac_plat._shim_disabled)
+                live_mac.terminate()
+                mac_plat._shim = None
+
+                # First-time startup (never ready) + EMFILE reading Swift sources still disables fail-fast
+                mac_first = mac_mod.MacOSPlatform(
+                    Config(), env={"HOME": td_mac}, cache_dir=cache_mac
+                )
+                try:
+                    with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_emfile_swift_read):
+                        self.assertFalse(mac_first._ensure_shim(ignore_cooldown=True))
+                    self.assertTrue(mac_first._shim_disabled)
+                finally:
+                    mac_first.close()
+            finally:
+                mac_plat.close()
+
+        # 2) First-time startup (never ready) keeps fail-fast disable semantics on OSError
+        plat_first = _GracefulShimPlatform()
+        try:
+            plat_first.spawn_outcomes = [OSError(errno.EAGAIN, "first-time-fail")]
+            self.assertFalse(plat_first._ensure_shim(ignore_cooldown=True))
+            self.assertTrue(plat_first._shim_disabled)
+        finally:
+            plat_first.close()
+
+        # 3) _respawn_scheduled rollback when Thread.start() fails across all 3 trigger paths
+        plat_th = _GracefulShimPlatform()
+        try:
+            plat_th._on_event = lambda _e: None
+            orig_start = threading.Thread.start
+
+            # Path A: _schedule_respawn_if_needed()
+            with mock.patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("can't start new thread")
+            ):
+                plat_th._schedule_respawn_if_needed()
+            self.assertFalse(plat_th._respawn_scheduled)
+
+            # Recovery works on next attempt once thread creation succeeds
+            started_evt = threading.Event()
+
+            def _fake_bg_once() -> None:
+                with plat_th._shim_lock:
+                    plat_th._respawn_scheduled = False
+                started_evt.set()
+
+            with mock.patch.object(plat_th, "_respawn_shim_bg", side_effect=_fake_bg_once):
+                plat_th._schedule_respawn_if_needed()
+                self.assertTrue(started_evt.wait(timeout=2.0))
+            self.assertFalse(plat_th._respawn_scheduled)
+
+            # Path B: _respawn_shim_bg() finally (restart_again=True when shim already gone)
+            with mock.patch.object(plat_th, "_ensure_shim", return_value=True), mock.patch.object(
+                threading.Thread, "start", side_effect=OSError(errno.EAGAIN, "thread limit")
+            ):
+                plat_th._respawn_scheduled = True
+                plat_th._shim = None
+                plat_th._respawn_shim_bg()
+            self.assertFalse(plat_th._respawn_scheduled)
+
+            # Path C: _shim_reader() finally (need_respawn=True on EOF after ready)
+            eof_proc = _FakeProc(['{"event":"ready"}\n'], hold_open=False)
+            plat_th._shim = eof_proc  # type: ignore[assignment]
+            plat_th._spawned_shim = eof_proc  # type: ignore[assignment]
+
+            def _fail_respawn_start(th_self: threading.Thread) -> None:
+                if getattr(th_self, "_target", None) == plat_th._respawn_shim_bg:
+                    raise RuntimeError("thread exhausted")
+                orig_start(th_self)
+
+            with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=_fail_respawn_start):
+                plat_th._shim_reader(eof_proc, proc_ready=threading.Event())  # type: ignore[arg-type]
+            self.assertFalse(plat_th._respawn_scheduled)
+            plat_th._event_q.put(None)
+            ev_w = plat_th._event_worker
+            if ev_w is not None:
+                ev_w.join(timeout=2.0)
+        finally:
+            plat_th.close()
+
+    def test_macos_single_ps_snapshot_and_zero_turn_prior_budget_and_cancel(self) -> None:
+        from agent_voice_input import _os_compat, session_ctx as sc, session_discovery, session_registry
+        from agent_voice_input.cancel import CancelToken, OperationCancelled
+        from agent_voice_input.session_registry import write_session_registry_entry
+
+        def _write_claude_jsonl(path: Path, sid: str, cwd: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "sessionId": sid,
+                        "cwd": cwd,
+                        "message": {"role": "user", "content": "check AlphaToken123"},
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "type": "assistant",
+                        "sessionId": sid,
+                        "cwd": cwd,
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "done AlphaToken123"}]},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+        def _write_codex_jsonl(path: Path, sid: str, cwd: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": cwd}})
+                + "\n",
+                encoding="utf-8",
+            )
+
+        with (
+            tempfile.TemporaryDirectory(prefix="avi-mac-ps-snap-") as td,
+            mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True),
+        ):
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            repo = root / "repo"
+            nonproc = root / "nonproc"
+            home.mkdir()
+            repo.mkdir()
+            rt.mkdir(mode=0o700)
+
+            now_wall = time.time()
+            cl_sids = [f"aa00000{i}-1111-4111-8111-11111111111{i}" for i in range(1, 4)]
+            cl_pids = [71001, 71002, 71003]
+            for sid, pid in zip(cl_sids, cl_pids):
+                tp = home / ".claude" / "projects" / "repo" / f"{sid}.jsonl"
+                _write_claude_jsonl(tp, sid, str(repo))
+                write_session_registry_entry(
+                    rt, cli="claude", session_id=sid, jsonl_path=str(tp), cwd=str(repo), agent_pid=pid
+                )
+
+            cx_sid = "bb000001-2222-4222-8222-222222222221"
+            cx_tp = home / ".codex" / "sessions" / "2026" / f"rollout-2026-{cx_sid}.jsonl"
+            _write_codex_jsonl(cx_tp, cx_sid, str(repo))
+            write_session_registry_entry(
+                rt, cli="codex", session_id=cx_sid, jsonl_path=str(cx_tp), cwd=str(repo), agent_pid=71004
+            )
+            # Zombie + non-CLI entries in the same ps snapshot must classify as dead without spawning ps -p
+            dead_z_sid = "cc000001-3333-4333-8333-333333333331"
+            dead_z_tp = home / ".claude" / "projects" / "repo" / f"{dead_z_sid}.jsonl"
+            _write_claude_jsonl(dead_z_tp, dead_z_sid, str(repo))
+            write_session_registry_entry(
+                rt, cli="claude", session_id=dead_z_sid, jsonl_path=str(dead_z_tp), cwd=str(repo), agent_pid=71005
+            )
+
+            darwin_rows = [
+                (71001, 1, "S+", "/dev/ttys001", ["claude"]),
+                (71002, 1, "S+", "/dev/ttys002", ["claude"]),
+                (71003, 1, "S+", "/dev/ttys003", ["claude"]),
+                (71004, 1, "S+", "/dev/ttys004", ["codex"]),
+                (71005, 1, "Z+", "/dev/ttys005", ["claude"]),
+                (71006, 1, "S+", "/dev/ttys006", ["-zsh"]),
+            ]
+
+            ps_u_calls = [0]
+
+            def _fake_darwin_ps(*_a: object, **_kw: object):
+                ps_u_calls[0] += 1
+                return list(darwin_rows)
+
+            orig_is_dir = Path.is_dir
+
+            def _fake_is_dir(self_p: Path) -> bool:
+                if self_p == Path("/proc"):
+                    return False
+                return orig_is_dir(self_p)
+
+            # Part 1: Real Darwin routing reuses a SINGLE `ps -u` snapshot across claimed-claude,
+            # title-hint lookup, non-tmux fallback, and same-round resolve_zero_turn_prior (0 `ps -p`).
+            tracker = sc.SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=Path("/proc"),
+                env={"HOME": str(home), "XDG_RUNTIME_DIR": str(rt)},
+                cold_start_fallback="auto",
+            )
+            try:
+                with (
+                    mock.patch.object(sc.sys, "platform", "darwin"),
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(Path, "is_dir", autospec=True, side_effect=_fake_is_dir),
+                    mock.patch.object(tracker, "_probe_tmux", return_value=sc.TmuxServerSnapshot()),
+                    mock.patch.object(tracker, "_list_darwin_user_ps_rows", side_effect=_fake_darwin_ps),
+                    mock.patch.object(
+                        session_registry,
+                        "ps_proc_info",
+                        side_effect=AssertionError("must not spawn per-PID ps -p when darwin snapshot exists"),
+                    ),
+                ):
+                    # 1a) Explicit title hint hit -> single ps -u, 0 ps -p
+                    hit_cx = tracker.resolve_session(window_title=f"codex [#{cx_sid[:8]}]")
+                    self.assertIsNotNone(hit_cx)
+                    assert hit_cx is not None
+                    self.assertEqual(hit_cx.session_id, cx_sid)
+                    self.assertEqual(ps_u_calls[0], 1)
+
+                    # 1b) Non-tmux fallback (no title hint, no window_pid) -> single ps -u, 0 ps -p
+                    ps_u_calls[0] = 0
+                    with mock.patch.object(
+                        sc, "_query_pids_open_files_and_cwds", return_value=({}, {})
+                    ):
+                        tracker.resolve_session(window_title="", window_cwd=str(repo))
+                    self.assertEqual(ps_u_calls[0], 1)
+
+                    # 1c) Genuine zero-turn resolve_session -> real RouteEvidence -> same-round
+                    #     resolve_zero_turn_prior reuses TLS cache + known_cli_by_pid with 0 extra ps calls
+                    ps_u_calls[0] = 0
+                    zt_tty_rows = (
+                        {79999},
+                        [(79999, "claude")],
+                        False,
+                        {79999: now_wall - 2.0},
+                        {79999: ["claude"]},
+                        [(79999, 1, "claude", now_wall - 2.0, ["claude"])],
+                    )
+                    with (
+                        mock.patch.object(session_registry, "_list_tty_processes_detailed", return_value=zt_tty_rows),
+                        mock.patch.object(
+                            session_registry, "_query_pids_open_files_and_cwds", return_value=({}, {79999: str(repo)})
+                        ),
+                        mock.patch.object(session_registry, "_find_storage_session_for_cli", return_value=None),
+                    ):
+                        zt_match = tracker.resolve_session(window_title="claude", window_tty="/dev/ttys009")
+                    self.assertIsNone(zt_match)
+                    self.assertEqual(ps_u_calls[0], 1)
+                    real_ev_zt = tracker.last_route_evidence
+                    self.assertEqual(real_ev_zt.zero_turn_cli, "claude")
+                    self.assertEqual(real_ev_zt.zero_turn_pid, 79999)
+
+                    prior_cand = {
+                        "cli": "claude",
+                        "session_id": "dd000001-4444-4444-8444-444444444441",
+                        "cwd": str(repo),
+                        "jsonl_mtime": now_wall - 60.0,
+                        "total_chars": 2400,
+                        "turn_count": 2,
+                        "tail_turns": [("user", "ReusablePriorToken " + ("x" * 1200))],
+                        "hotword_counts": (("ReusablePriorToken", 4),),
+                    }
+                    ps_u_calls[0] = 0
+                    with mock.patch.object(tracker, "_get_prior_candidates_cached", return_value=[prior_cand]):
+                        chunk_same, _ = tracker.resolve_zero_turn_prior(
+                            str(repo), route_evidence=real_ev_zt, deadline=time.monotonic() + 2.5
+                        )
+                    self.assertIn("ReusablePriorToken", chunk_same)
+                    self.assertEqual(ps_u_calls[0], 0)
+
+                    # 1d) Standalone resolve_zero_turn_prior on Darwin takes 1 ps -u snapshot and 0 ps -p
+                    tracker._reset_tls_resolve_state()
+                    tracker._pending_priors.clear()
+                    with mock.patch.object(tracker, "_get_prior_candidates_cached", return_value=[prior_cand]):
+                        chunk_solo, _ = tracker.resolve_zero_turn_prior(
+                            str(repo), route_evidence=real_ev_zt, record_pending=False, deadline=time.monotonic() + 2.5
+                        )
+                    self.assertIn("ReusablePriorToken", chunk_solo)
+                    self.assertEqual(ps_u_calls[0], 1)
+
+                # Part 1e (P2-4): Failed `ps -u` snapshot (returns None) MUST NOT run a second time
+                # in the same no-window/no-title resolve_session or across a real zero-turn
+                # resolve_session -> resolve_zero_turn_prior chain (even with an uncached new PID).
+                fail_ps_u_calls = [0]
+
+                def _failing_darwin_ps(*_a: object, **_kw: object):
+                    fail_ps_u_calls[0] += 1
+                    return None
+
+                with (
+                    mock.patch.object(sc.sys, "platform", "darwin"),
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(Path, "is_dir", autospec=True, side_effect=_fake_is_dir),
+                    mock.patch.object(tracker, "_probe_tmux", return_value=sc.TmuxServerSnapshot()),
+                    mock.patch.object(tracker, "_list_darwin_user_ps_rows", side_effect=_failing_darwin_ps),
+                    mock.patch.object(session_registry, "ps_proc_info", return_value=None),
+                ):
+                    tracker.resolve_session(window_title="", window_cwd=str(repo))
+                    self.assertEqual(fail_ps_u_calls[0], 1, "failed ps -u must not re-run in same resolve_session")
+
+                # Real zero-turn resolve_session -> add uncached PID -> same-round resolve_zero_turn_prior
+                fail_ps_u_calls[0] = 0
+                ps_p_fallback_pids: list[int] = []
+
+                def _tracking_ps_p(pid: int, *, timeout_sec: float = 1.0):
+                    del timeout_sec
+                    ps_p_fallback_pids.append(pid)
+                    return ("claude", 1, "/dev/ttys012", ["claude"], True)
+
+                zt_fail_tty_rows = (
+                    {79998},
+                    [(79998, "claude")],
+                    False,
+                    {79998: now_wall - 2.0},
+                    {79998: ["claude"]},
+                    [(79998, 1, "claude", now_wall - 2.0, ["claude"])],
+                )
+                with (
+                    mock.patch.object(sc.sys, "platform", "darwin"),
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(Path, "is_dir", autospec=True, side_effect=_fake_is_dir),
+                    mock.patch.object(tracker, "_probe_tmux", return_value=sc.TmuxServerSnapshot()),
+                    mock.patch.object(tracker, "_find_tty_ssh_target", return_value=None),
+                    mock.patch.object(tracker, "_list_darwin_user_ps_rows", side_effect=_failing_darwin_ps),
+                    mock.patch.object(session_registry, "ps_proc_info", side_effect=_tracking_ps_p),
+                    mock.patch.object(session_registry, "_list_tty_processes_detailed", return_value=zt_fail_tty_rows),
+                    mock.patch.object(
+                        session_registry, "_query_pids_open_files_and_cwds", return_value=({}, {79998: str(repo)})
+                    ),
+                    mock.patch.object(session_registry, "_find_storage_session_for_cli", return_value=None),
+                ):
+                    self.assertIsNone(tracker.resolve_session(window_title="claude", window_tty="/dev/ttys011"))
+                    self.assertEqual(fail_ps_u_calls[0], 1)
+                    ev_after_fail = tracker.last_route_evidence
+                    self.assertEqual(ev_after_fail.zero_turn_pid, 79998)
+
+                    # Add a brand-new uncached Claude registry entry before resolve_zero_turn_prior
+                    new_cl_sid = "aa000099-1111-4111-8111-111111111199"
+                    new_cl_tp = home / ".claude" / "projects" / "repo" / f"{new_cl_sid}.jsonl"
+                    _write_claude_jsonl(new_cl_tp, new_cl_sid, str(repo))
+                    write_session_registry_entry(
+                        rt, cli="claude", session_id=new_cl_sid, jsonl_path=str(new_cl_tp), cwd=str(repo), agent_pid=71999
+                    )
+                    ps_p_fallback_pids.clear()
+                    with mock.patch.object(tracker, "_get_prior_candidates_cached", return_value=[prior_cand]):
+                        tracker.resolve_zero_turn_prior(
+                            str(repo),
+                            route_evidence=ev_after_fail,
+                            record_pending=False,
+                            deadline=time.monotonic() + 2.5,
+                        )
+                    self.assertEqual(fail_ps_u_calls[0], 1, "failed ps -u must not re-run in same-round zero-turn prior")
+                    self.assertIn(71999, ps_p_fallback_pids)
+
+                # Part 1f (P2-5): Cancel fired during `ps -u` snapshot returning None MUST raise immediately
+                # with 0 fallback `ps -p` calls.
+                tok_snap = CancelToken()
+
+                def _cancel_during_ps_u(*_a: object, **_kw: object):
+                    tok_snap.cancel("user_stop")
+                    return None
+
+                tracker._reset_tls_resolve_state()
+                tracker._pending_priors.clear()
+                with (
+                    mock.patch.object(sc.sys, "platform", "darwin"),
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(Path, "is_dir", autospec=True, side_effect=_fake_is_dir),
+                    mock.patch.object(tracker, "_list_darwin_user_ps_rows", side_effect=_cancel_during_ps_u),
+                    mock.patch.object(
+                        session_registry,
+                        "ps_proc_info",
+                        side_effect=AssertionError("must not fall back to ps -p after cancel during snapshot"),
+                    ),
+                    mock.patch.object(tracker, "_get_prior_candidates_cached", return_value=[prior_cand]),
+                ):
+                    with self.assertRaises(OperationCancelled):
+                        tracker.resolve_zero_turn_prior(
+                            str(repo),
+                            route_evidence=real_ev_zt,
+                            record_pending=False,
+                            deadline=time.monotonic() + 2.5,
+                            cancel_token=tok_snap,
+                        )
+            finally:
+                tracker.close()
+
+            # Part 2: Fault injection — 5 slow `ps -p` timeouts on non-/proc zero-turn prior MUST respect
+            # the 2.5s budget (passing exact remaining timeout_sec and giving up conservatively) and abort
+            # immediately on cancel.
+            rt_slow = root / "rt_slow"
+            rt_slow.mkdir(mode=0o700)
+            for idx in range(5):
+                sid_s = f"ee00000{idx}-5555-4555-8555-55555555555{idx}"
+                tp_s = home / ".claude" / "projects" / "repo" / f"{sid_s}.jsonl"
+                _write_claude_jsonl(tp_s, sid_s, str(repo))
+                write_session_registry_entry(
+                    rt_slow, cli="claude", session_id=sid_s, jsonl_path=str(tp_s), cwd=str(repo), agent_pid=72000 + idx
+                )
+
+            tr_slow = sc.SessionTracker(
+                home_dir=home,
+                runtime_dir=rt_slow,
+                proc_root=nonproc,
+                env={"HOME": str(home), "XDG_RUNTIME_DIR": str(rt_slow)},
+                cold_start_fallback="auto",
+            )
+            try:
+                ev_slow = sc.RouteEvidence(
+                    resolved_cwd=str(repo),
+                    focus_id="tty:/dev/ttys010",
+                    zero_turn_cli="claude",
+                    zero_turn_pid=79001,
+                    zero_turn_proc_start=now_wall - 2.0,
+                )
+                prior_slow = {
+                    "cli": "claude",
+                    "session_id": "ff000001-6666-4666-8666-666666666661",
+                    "cwd": str(repo),
+                    "jsonl_mtime": now_wall - 60.0,
+                    "total_chars": 2400,
+                    "turn_count": 2,
+                    "tail_turns": [("user", "SlowPriorToken " + ("x" * 1200))],
+                    "hotword_counts": (("SlowPriorToken", 4),),
+                }
+
+                # Scenario A: 5 slow ps calls with 2.5s budget -> each receives exact remaining cap [1.0, 1.0, 0.5]
+                vclock = [100.0]
+                ps_slow_calls: list[tuple[int, float]] = []
+
+                def _slow_ps_timeout(pid: int, *, timeout_sec: float = 1.0) -> None:
+                    ps_slow_calls.append((pid, round(timeout_sec, 4)))
+                    vclock[0] += timeout_sec
+                    return None
+
+                def _fake_dl_expired(dl: float | None) -> bool:
+                    return dl is not None and vclock[0] >= float(dl)
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_registry, "ps_proc_info", side_effect=_slow_ps_timeout),
+                    mock.patch.object(session_registry.time, "monotonic", side_effect=lambda: vclock[0]),
+                    mock.patch.object(sc.time, "monotonic", side_effect=lambda: vclock[0]),
+                    mock.patch.object(sc, "_deadline_expired", side_effect=_fake_dl_expired),
+                    mock.patch.object(tr_slow, "_get_prior_candidates_cached", return_value=[prior_slow]),
+                ):
+                    chunk_b, hw_b = tr_slow.resolve_zero_turn_prior(
+                        str(repo),
+                        route_evidence=ev_slow,
+                        record_pending=False,
+                        deadline=vclock[0] + 2.5,
+                    )
+                self.assertEqual((chunk_b, hw_b), ("", ()))
+                self.assertEqual([t for _, t in ps_slow_calls], [1.0, 1.0, 0.5])
+                self.assertAlmostEqual(vclock[0], 102.5, places=4)
+
+                # Scenario B: cancel triggers during 1st slow ps -> aborts immediately without probing PIDs 2..5
+                vclock[0] = 200.0
+                ps_slow_calls.clear()
+                tok = CancelToken()
+
+                def _slow_ps_then_cancel(pid: int, *, timeout_sec: float = 1.0) -> None:
+                    ps_slow_calls.append((pid, round(timeout_sec, 4)))
+                    vclock[0] += timeout_sec
+                    tok.cancel("user_stop")
+                    return None
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_registry, "ps_proc_info", side_effect=_slow_ps_then_cancel),
+                    mock.patch.object(session_registry.time, "monotonic", side_effect=lambda: vclock[0]),
+                    mock.patch.object(sc.time, "monotonic", side_effect=lambda: vclock[0]),
+                    mock.patch.object(sc, "_deadline_expired", side_effect=_fake_dl_expired),
+                    mock.patch.object(tr_slow, "_get_prior_candidates_cached", return_value=[prior_slow]),
+                ):
+                    with self.assertRaises(OperationCancelled):
+                        tr_slow.resolve_zero_turn_prior(
+                            str(repo),
+                            route_evidence=ev_slow,
+                            record_pending=False,
+                            deadline=vclock[0] + 2.5,
+                            cancel_token=tok,
+                        )
+                self.assertEqual(len(ps_slow_calls), 1)
+            finally:
+                tr_slow.close()
+
+            # Part 3: Real ps_proc_info respects remaining timeout_sec cap and skips subprocess at <= 0.0
+            seen_timeouts: list[float] = []
+
+            def _fake_subproc_run(_cmd, **kw):
+                seen_timeouts.append(float(kw.get("timeout", -1.0)))
+                return subprocess.CompletedProcess(["ps"], 0, b"", b"")
+
+            with (
+                mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                mock.patch.object(session_discovery.subprocess, "run", side_effect=_fake_subproc_run),
+            ):
+                self.assertEqual(
+                    session_registry._probe_nonproc_cli_pid_state(91001, "claude", timeout_sec=0.35),
+                    "indeterminate",
+                )
+                self.assertEqual(seen_timeouts, [0.35])
+                self.assertEqual(
+                    session_registry._probe_nonproc_cli_pid_state(91001, "claude", timeout_sec=0.0),
+                    "indeterminate",
+                )
+                self.assertEqual(seen_timeouts, [0.35])
+
+    def test_codex_claude_indeterminate_probe_blocks_tty_heuristic_fallback(self) -> None:
+        from agent_voice_input import _os_compat, _tmux, session_ctx as sc, session_discovery, session_registry
+        from agent_voice_input.session_registry import write_session_registry_entry
+
+        with (
+            tempfile.TemporaryDirectory(prefix="avi-indet-noguess-") as td,
+            mock.patch.object(session_registry._os_compat, "is_wsl_or_posix_host", return_value=True),
+        ):
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            repo = root / "repo"
+            nonproc = root / "nonproc"
+            home.mkdir()
+            repo.mkdir()
+            rt.mkdir(mode=0o700)
+
+            cx_sid = "12345678-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            cx_tp = home / ".codex" / "sessions" / "2026" / f"rollout-2026-{cx_sid}.jsonl"
+            cx_tp.parent.mkdir(parents=True, exist_ok=True)
+            cx_tp.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": cx_sid, "source": "cli", "cwd": str(repo)}}) + "\n",
+                encoding="utf-8",
+            )
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=cx_sid,
+                jsonl_path=str(cx_tp),
+                cwd=str(repo),
+                tty="/dev/ttys007",
+                agent_pid=88001,
+            )
+
+            # Decoy same-cwd Codex rollout that heuristic CWD/mtime scan would pick if not blocked
+            cx_other_sid = "87654321-cccc-4ccc-8ccc-cccccccccccc"
+            cx_other_tp = home / ".codex" / "sessions" / "2026" / f"rollout-2026-{cx_other_sid}.jsonl"
+            cx_other_tp.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": cx_other_sid, "source": "cli", "cwd": str(repo)}}) + "\n",
+                encoding="utf-8",
+            )
+            now_m = time.time()
+            os.utime(cx_tp, (now_m - 60.0, now_m - 60.0))
+            os.utime(cx_other_tp, (now_m, now_m))
+
+            cl_sid = "87654321-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            cl_tp = home / ".claude" / "projects" / "repo" / f"{cl_sid}.jsonl"
+            cl_tp.parent.mkdir(parents=True, exist_ok=True)
+            cl_tp.write_text(
+                json.dumps({"type": "user", "sessionId": cl_sid, "cwd": str(repo), "message": {"role": "user", "content": "hi"}})
+                + "\n",
+                encoding="utf-8",
+            )
+            write_session_registry_entry(
+                rt,
+                cli="claude",
+                session_id=cl_sid,
+                jsonl_path=str(cl_tp),
+                cwd=str(repo),
+                tty="/dev/ttys008",
+                agent_pid=88002,
+            )
+
+            tracker = sc.SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=nonproc,
+                env={"HOME": str(home), "XDG_RUNTIME_DIR": str(rt)},
+            )
+            try:
+                # 1) Explicit window title hint + indeterminate PID -> conservative None, never falls back to TTY
+                for cli_name, sid, tty_path in (
+                    ("codex", cx_sid, "/dev/ttys007"),
+                    ("claude", cl_sid, "/dev/ttys008"),
+                ):
+                    with (
+                        mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                        mock.patch.object(session_registry, "ps_proc_info", return_value=None),
+                        mock.patch.object(tracker, "_probe_tmux", return_value=sc.TmuxServerSnapshot()),
+                        mock.patch.object(
+                            sc,
+                            "_resolve_by_window_tty_detailed",
+                            side_effect=AssertionError(f"{cli_name} indeterminate must not fall back to TTY heuristics"),
+                        ),
+                        mock.patch.object(
+                            sc,
+                            "_scan_nonproc_fallback_sessions",
+                            side_effect=AssertionError(f"{cli_name} indeterminate must not fall back to unscoped scan"),
+                        ),
+                    ):
+                        hit = tracker.resolve_session(
+                            window_title=f"{cli_name} [#{sid[:8]}]",
+                            window_tty=tty_path,
+                        )
+                    self.assertIsNone(hit, f"{cli_name} indeterminate must return None conservatively")
+
+                # 2) P1-2: tmux pane title `[#12345678]` returning pid_unverified=True MUST block
+                #    Stage 2b Darwin heuristic CWD/mtime guess from misbinding `cx_other_sid`.
+                pane_info = _tmux.TmuxPaneInfo(
+                    pane_id="%1",
+                    session_id="$0",
+                    pane_pid=88090,
+                    pane_tty="/dev/ttys007",
+                    pane_title=f"codex [#{cx_sid[:8]}]",
+                    current_path=str(repo),
+                    pane_active=True,
+                    window_active=True,
+                )
+                tmux_tty_rows = (
+                    {88091},
+                    [(88091, "codex")],
+                    False,
+                    {88091: now_m - 120.0},
+                    {88091: ["codex"]},
+                    [(88091, 88090, "codex", now_m - 120.0, ["codex"])],
+                )
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_registry, "ps_proc_info", return_value=None),
+                    mock.patch.object(sc, "_list_tty_processes_detailed", return_value=tmux_tty_rows),
+                    mock.patch.object(sc, "_query_pids_open_files_and_cwds", return_value=({}, {88091: str(repo)})),
+                    mock.patch.object(
+                        session_discovery, "_query_pids_codex_rollout_paths_status", return_value=([], False)
+                    ),
+                ):
+                    pane_hit, pane_auth_empty = tracker._resolve_tmux_active_pane_detailed(
+                        pane_info,
+                        [rt],
+                        window_title=f"codex [#{cx_sid[:8]}]",
+                        claimed_claude={},
+                    )
+                self.assertIsNone(pane_hit, "tmux indeterminate registry hit must not misbind another same-cwd rollout")
+                self.assertTrue(pane_auth_empty)
+
+                # 3) P1-2: Untagged TTY entry returning pid_unverified=True MUST block heuristic CWD/mtime guess,
+                #    yet still allow strong evidence (observed open rollout FD) on a live process.
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_registry, "ps_proc_info", return_value=None),
+                    mock.patch.object(session_registry, "_list_tty_processes_detailed", return_value=tmux_tty_rows),
+                    mock.patch.object(
+                        session_registry, "_query_pids_open_files_and_cwds", return_value=({}, {88091: str(repo)})
+                    ),
+                    mock.patch.object(
+                        session_discovery, "_query_pids_codex_rollout_paths_status", return_value=([], False)
+                    ),
+                ):
+                    tty_hit_unobs, tty_stop, _ = session_registry._resolve_by_window_tty_detailed(
+                        "/dev/ttys007",
+                        norm_cwd=str(repo),
+                        window_title="codex",
+                        runtime_dirs=[rt],
+                        home=home,
+                        proc_root=nonproc,
+                    )
+                self.assertIsNone(tty_hit_unobs, "TTY pid_unverified must block heuristic same-cwd guess")
+                self.assertTrue(tty_stop)
+
+                # Strong-evidence positive control: observed open rollout FD still resolves despite pid_unverified
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_registry, "ps_proc_info", return_value=None),
+                    mock.patch.object(session_registry, "_list_tty_processes_detailed", return_value=tmux_tty_rows),
+                    mock.patch.object(
+                        session_registry, "_query_pids_open_files_and_cwds", return_value=({}, {88091: str(repo)})
+                    ),
+                    mock.patch.object(
+                        session_discovery,
+                        "_query_pids_codex_rollout_paths_status",
+                        return_value=([str(cx_other_tp)], True),
+                    ),
+                ):
+                    tty_hit_strong, _, _ = session_registry._resolve_by_window_tty_detailed(
+                        "/dev/ttys007",
+                        norm_cwd=str(repo),
+                        window_title="codex",
+                        runtime_dirs=[rt],
+                        home=home,
+                        proc_root=nonproc,
+                    )
+                self.assertIsNotNone(tty_hit_strong)
+                assert tty_hit_strong is not None
+                self.assertEqual(tty_hit_strong.session_id, cx_other_sid)
+
+                # 3b) R2 P1: Full resolve_session() when TTY process enumeration fails (empty live_pids)
+                #     AND foreground TTY registry PID is 'indeterminate' MUST stop outer fallback so a
+                #     newer live Codex session on another TTY (/dev/ttys009) is NEVER misbound via recent_root.
+                write_session_registry_entry(
+                    rt,
+                    cli="codex",
+                    session_id=cx_other_sid,
+                    jsonl_path=str(cx_other_tp),
+                    cwd=str(repo),
+                    tty="/dev/ttys009",
+                    agent_pid=88099,
+                )
+                empty_tty_rows = (set(), [], False, {}, {}, [])
+
+                def _indet_ttys007_live_ttys009(pid: int):
+                    if pid == 88099:
+                        return ("codex", 1, "/dev/ttys009", ["codex"], True)
+                    return None  # 88001 on /dev/ttys007 -> indeterminate
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="alive"),
+                    mock.patch.object(session_registry, "ps_proc_info", side_effect=_indet_ttys007_live_ttys009),
+                    mock.patch.object(tracker, "_probe_tmux", return_value=sc.TmuxServerSnapshot()),
+                    mock.patch.object(tracker, "_find_tty_ssh_target", return_value=None),
+                    mock.patch.object(
+                        session_registry, "_list_tty_processes_detailed", return_value=empty_tty_rows
+                    ) as mock_enum,
+                ):
+                    hit_empty_enum = tracker.resolve_session(
+                        window_title="codex",
+                        window_tty="/dev/ttys007",
+                        window_cwd=str(repo),
+                    )
+                mock_enum.assert_called()
+                self.assertIsNone(
+                    hit_empty_enum,
+                    "empty TTY enumeration with pid_unverified must block outer recent_root fallback to another terminal",
+                )
+
+                # 4) Positive control: confirmed dead ('gone') still sets stale_exited and falls through to TTY lookup
+                tty_called = [0]
+
+                def _fake_tty_lookup(*_a: object, **_kw: object):
+                    tty_called[0] += 1
+                    return None, True, None
+
+                with (
+                    mock.patch.object(_os_compat, "probe_pid_liveness", return_value="gone"),
+                    mock.patch.object(tracker, "_probe_tmux", return_value=sc.TmuxServerSnapshot()),
+                    mock.patch.object(sc, "_resolve_by_window_tty_detailed", side_effect=_fake_tty_lookup),
+                ):
+                    self.assertIsNone(
+                        tracker.resolve_session(
+                            window_title=f"codex [#{cx_sid[:8]}]",
+                            window_tty="/dev/ttys007",
+                        )
+                    )
+                self.assertEqual(tty_called[0], 1)
+            finally:
+                tracker.close()
+
+    def test_proc_probe_unified_parity_esrch_enotdir_missing_comm_and_zombies(self) -> None:
+        import errno
+        from agent_voice_input import _remote_probe, session_registry
+
+        with tempfile.TemporaryDirectory(prefix="avi-proc-unify-") as td:
+            proc = Path(td) / "proc"
+            proc.mkdir()
+
+            # 1) Missing comm + valid cmdline (lightweight fixture) -> ok/alive
+            p_nocomm = proc / "101"
+            p_nocomm.mkdir()
+            (p_nocomm / "cmdline").write_bytes(b"codex\x00")
+            self.assertEqual(_remote_probe._classify_proc_cli_with_status(p_nocomm), ("ok", "codex"))
+            self.assertEqual(
+                session_registry._probe_proc_cli_pid_state(proc, 101, "codex", expected_uid=None),
+                "alive",
+            )
+
+            # 2) Zombie states Z / X / x -> ('ok', None) / 'dead'
+            for idx, st_ch in enumerate(("Z", "X", "x"), start=102):
+                pz = proc / str(idx)
+                pz.mkdir()
+                (pz / "stat").write_text(f"{idx} (claude) {st_ch} 1 1 1 0 -1\n", encoding="utf-8")
+                (pz / "comm").write_text("claude\n", encoding="utf-8")
+                (pz / "cmdline").write_bytes(b"claude\x00")
+                self.assertEqual(_remote_probe._classify_proc_cli_with_status(pz), ("ok", None))
+                self.assertEqual(
+                    session_registry._probe_proc_cli_pid_state(proc, idx, "claude", expected_uid=None),
+                    "dead",
+                )
+
+            # 3) ESRCH & ENOTDIR on cmdline/comm/stat treated as gone/dead (not error/indeterminate)
+            p_live = proc / "110"
+            p_live.mkdir()
+            (p_live / "stat").write_text("110 (codex) S 1 1 1 0 -1\n", encoding="utf-8")
+            (p_live / "comm").write_text("codex\n", encoding="utf-8")
+            (p_live / "cmdline").write_bytes(b"codex\x00")
+
+            orig_read_bytes = Path.read_bytes
+            orig_read_text = Path.read_text
+
+            for err_no in (errno.ENOENT, errno.ESRCH, errno.ENOTDIR):
+                def _cmd_gone(self_p: Path, _eno: int = err_no) -> bytes:
+                    if self_p == p_live / "cmdline":
+                        raise OSError(_eno, "process exited")
+                    return orig_read_bytes(self_p)
+
+                with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_cmd_gone):
+                    self.assertEqual(_remote_probe._classify_proc_cli_with_status(p_live), ("gone", None))
+                    self.assertEqual(
+                        session_registry._probe_proc_cli_pid_state(proc, 110, "codex", expected_uid=None),
+                        "dead",
+                    )
+
+                def _stat_gone(self_p: Path, *args: object, _eno: int = err_no, **kwargs: object) -> str:
+                    if self_p == p_live / "stat":
+                        raise OSError(_eno, "stat gone")
+                    return orig_read_text(self_p, *args, **kwargs)
+
+                with mock.patch.object(Path, "read_text", autospec=True, side_effect=_stat_gone):
+                    self.assertEqual(_remote_probe._classify_proc_cli_with_status(p_live), ("ok", "codex"))
+                    self.assertEqual(
+                        session_registry._probe_proc_cli_pid_state(proc, 110, "codex", expected_uid=None),
+                        "alive",
+                    )
+
+    def test_jsonl_polling_helper_handles_truncated_utf8_and_strict_complete_lines(self) -> None:
+        from tests._jsonl_poll import read_jsonl_polling
+
+        with tempfile.TemporaryDirectory(prefix="avi-jsonl-poll-") as td:
+            p = Path(td) / "events.jsonl"
+            # Missing file -> []
+            self.assertEqual(read_jsonl_polling(p), [])
+
+            # Single incomplete line ending mid-3-byte UTF-8 sequence ("中" = \xe4\xb8\xad) -> []
+            p.write_bytes(b'{"text":"\xe4\xb8')
+            self.assertEqual(read_jsonl_polling(p), [])
+
+            # Complete lines + trailing line truncated mid-UTF-8 multibyte character -> parses complete lines only
+            p.write_bytes(
+                '{"seq":1,"text":"中文"}\n{"seq":2,"ok":true}\r\n{"seq":3,"text":"'.encode("utf-8")
+                + b"\xe6\xb5"
+            )
+            self.assertEqual(
+                read_jsonl_polling(p),
+                [{"seq": 1, "text": "中文"}, {"seq": 2, "ok": True}],
+            )
+
+            # Valid JSON string containing raw U+2028 / U+2029 line/paragraph separators MUST NOT be split
+            p.write_bytes(
+                ('{"seq":1,"text":"a\u2028b\u2029c"}\n').encode("utf-8")
+            )
+            self.assertEqual(
+                read_jsonl_polling(p),
+                [{"seq": 1, "text": "a\u2028b\u2029c"}],
+            )
+
+            # Bare '\r' joining two JSON objects on one line MUST raise JSONDecodeError (not silently accept)
+            p.write_bytes(b'{"a":1}\r{"b":2}\n')
+            with self.assertRaises(json.JSONDecodeError):
+                read_jsonl_polling(p)
+
+            # Complete corrupted line still raises JSONDecodeError instead of masking failure
+            p.write_bytes(b'{"seq":1}\n{"corrupt":\n')
+            with self.assertRaises(json.JSONDecodeError):
+                read_jsonl_polling(p)
+
+    def test_codex_error_classifier_parity_matrix(self) -> None:
+        from agent_voice_input.refiner_codex_cli import (
+            _codex_error_from_rpc_error,
+            _codex_error_from_turn_failed,
+        )
+
+        # Every case asserts exact parity between synchronous JSON-RPC error classification
+        # (_codex_error_from_rpc_error("turn/start", ...)) and asynchronous turn/failed
+        # classification (_codex_error_from_turn_failed(..., require_audio=True)).
+        cases: tuple[tuple[str, object, str, str, bool, str], ...] = (
+            # (label, codexErrorInfo, message, exp_source, exp_persistent, exp_cli_state)
+            ("struct_usage_limit", "usageLimitExceeded", "dns retry", "usage_limit", True, ""),
+            ("struct_usage_limit_with_429", {"usageLimitExceeded": {"httpStatusCode": 429}}, "rate limit", "usage_limit", True, ""),
+            ("struct_401_http_conn", {"httpConnectionFailed": {"httpStatusCode": 401}}, "dns 401", "auth", True, "error"),
+            ("struct_401_not_logged_in", {"unauthorized": {"httpStatusCode": 401}}, "user not logged in", "auth", True, "not_logged_in"),
+            ("struct_401_notloggedin", {"unauthorized": {"httpStatusCode": 401}}, "NotLoggedIn", "auth", True, "not_logged_in"),
+            ("struct_auth_alone", "unauthorized", "token expired", "auth", True, "error"),
+            ("struct_auth_with_503", {"unauthorized": {"httpStatusCode": 503}}, "upstream overloaded", "status", False, ""),
+            ("struct_auth_with_429_busy", {"unauthorized": {"httpStatusCode": 429}}, "quota service busy", "status", False, ""),
+            ("struct_429_exhausted", {"httpConnectionFailed": {"httpStatusCode": 429}}, "You exceeded your current quota", "usage_limit", True, ""),
+            ("struct_429_transient", {"httpConnectionFailed": {"httpStatusCode": 429}}, "too many requests", "status", False, ""),
+            ("struct_503_quota_timeout", {"httpConnectionFailed": {"httpStatusCode": 503}}, "quota service timeout", "status", False, ""),
+            ("struct_413_oversized", {"httpConnectionFailed": {"httpStatusCode": 413}}, "request entity too large", "config", False, ""),
+            ("struct_400_no_audio", {"httpConnectionFailed": {"httpStatusCode": 400}}, "model does not support audio input", "no_audio_model", True, ""),
+            ("struct_transient_with_auth_msg", "serverOverloaded", "authentication failed: retry", "status", False, ""),
+            ("plain_503_quota_timeout", None, "HTTP 503 Service Unavailable: quota service timeout", "status", False, ""),
+            ("plain_usage_limit_with_dns", None, "dns proxy: You exceeded your current quota", "usage_limit", True, ""),
+            ("plain_401_with_dns", None, "dns gateway HTTP 401 unauthorized", "auth", True, "error"),
+            ("plain_401_notloggedin", None, "HTTP 401 NotLoggedIn", "auth", True, "not_logged_in"),
+            ("plain_413_with_dns", None, "dns proxy: HTTP 413 audio payload too large", "config", False, ""),
+            ("plain_no_audio_with_dns", None, "dns node: model does not support audio input", "no_audio_model", True, ""),
+            ("plain_dns_with_auth_wording", None, "authentication failed: dns lookup failed", "status", False, ""),
+            ("plain_conn_reset_with_auth", None, "token refresh failed: connection reset by peer", "status", False, ""),
+            ("plain_429_rate_limit", None, "HTTP 429 Too Many Requests", "status", False, ""),
+            ("plain_generic_auth", None, "authentication failed: please run codex login", "auth", True, "error"),
+            ("plain_generic_not_logged_in", None, "not_logged_in: please authenticate", "auth", True, "not_logged_in"),
+            ("plain_unknown_error", None, "unexpected upstream hiccup", "status", False, ""),
+        )
+        for label, info, msg, exp_source, exp_persistent, exp_cli_state in cases:
+            with self.subTest(case=label):
+                rpc_obj: dict[str, object] = {"code": -32000, "message": msg}
+                turn_err_obj: dict[str, object] = {"message": msg}
+                if info is not None:
+                    rpc_obj["data"] = {"codexErrorInfo": info}
+                    turn_err_obj["codexErrorInfo"] = info
+                rpc_err = _codex_error_from_rpc_error("turn/start", rpc_obj)
+                turn_err = _codex_error_from_turn_failed({"error": turn_err_obj}, require_audio=True)
+                self.assertEqual(
+                    (rpc_err.source, rpc_err.persistent, rpc_err.cli_state),
+                    (exp_source, exp_persistent, exp_cli_state),
+                    f"rpc mismatch for {label}",
+                )
+                self.assertEqual(
+                    (turn_err.source, turn_err.persistent, turn_err.cli_state),
+                    (exp_source, exp_persistent, exp_cli_state),
+                    f"turn_failed mismatch for {label}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1459,22 +1459,9 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 plat.start_event_listener(lambda _e: None)
                 plat.hud("recording")
                 def _read_shim_log_polling() -> list[dict]:
-                    try:
-                        raw_txt = log_path.read_text(encoding="utf-8")
-                    except OSError:
-                        return []
-                    rows: list[dict] = []
-                    for ln in raw_txt.splitlines(keepends=True):
-                        if not ln.endswith("\n"):
-                            continue
-                        s = ln.strip()
-                        if not s:
-                            continue
-                        try:
-                            rows.append(json.loads(s))
-                        except json.JSONDecodeError:
-                            continue
-                    return rows
+                    from tests._jsonl_poll import read_jsonl_polling
+
+                    return read_jsonl_polling(log_path)
 
                 # Direct one-way hud_level clamping & concurrent RPC safety
                 # (wait for each single-slot level to flush before overwriting with the next test point)

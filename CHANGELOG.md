@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Post-v0.29.2 health-check hardening (`platform_common.py`, `platform_macos.py`, `session_ctx.py`, `session_registry.py`, `session_discovery.py`, `_remote_probe.py`, `refiner_codex_cli.py`)**:
+  - Kept previously-ready graceful shims recoverable on transient spawn and macOS command-preparation `OSError` (`EAGAIN`/`ENOMEM`/`EMFILE`/`ENFILE`/`EINTR`/`EWOULDBLOCK`) instead of permanently disabling them, and rolled back `_respawn_scheduled` under `_shim_lock` whenever background respawn `Thread.start()` fails across all three scheduling sites.
+  - Reused a single macOS `ps -u` snapshot (`_list_darwin_user_ps_rows`, distinguishing unprobed vs failed `None`) as `known_cli_by_pid` across `_collect_live_claimed_claude_sids`, `_lookup_in_registry_detailed`, and `_scan_nonproc_fallback_sessions` (falling back to per-PID `ps -p` only when absent or unavailable), and reused same-round `pid_state_cache` / `known_cli_by_pid` with remaining `deadline` and `cancel_token` enforcement inside `resolve_zero_turn_prior()` (conservatively aborting prior selection on budget exhaustion).
+  - Aligned `'indeterminate'` PID probes for `codex`/`claude` registry hits with the conservative no-guess branch (`RegistryVerdict.pid_unverified`) across explicit title, tmux pane, and TTY routing (blocking heuristic CWD/mtime guesses while keeping strong open-FD/pinned-SID evidence) instead of setting `stale_exited` and triggering heuristic fallback.
+  - Unified local `session_registry._probe_proc_cli_pid_state` onto `_remote_probe._classify_proc_cli_with_status` (preserving outer `os.stat` cross-UID checks and consistent `ENOENT`/`ESRCH`/`ENOTDIR`, missing-`comm`, zombie `Z`/`X`/`x`, and `stat`-less fixture semantics).
+  - Aligned `_codex_error_from_rpc_error` structured-auth vs HTTP-5xx/429/transient priority and `notloggedin` `cli_state` detection with `_codex_error_from_turn_failed` under a shared parameterized parity matrix, and centralized byte-truncated JSONL subprocess log polling in `tests/_jsonl_poll.py` to prevent mid-UTF-8 `UnicodeDecodeError` races.
+
 ## [0.29.2] - 2026-12-25
 
 ### Changed

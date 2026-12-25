@@ -1402,21 +1402,12 @@ sys.exit(p.returncode)
                 prev_lines = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 r_st_slow = daemon.handle_trigger("ptt_start", fg_win)
                 self.assertTrue(r_st_slow["ok"])
+                from tests._jsonl_poll import read_jsonl_polling
+
                 cur_recs: list[dict] = []
                 deadline_sp = time.monotonic() + 2.0
                 while time.monotonic() < deadline_sp:
-                    parsed: list[dict] = []
-                    for ln in invocations_log.read_text(encoding="utf-8").splitlines(keepends=True):
-                        if not ln.endswith("\n"):
-                            continue
-                        s = ln.strip()
-                        if not s:
-                            continue
-                        try:
-                            parsed.append(json.loads(s))
-                        except json.JSONDecodeError:
-                            continue
-                    cur_recs = parsed
+                    cur_recs = read_jsonl_polling(invocations_log)
                     if len(cur_recs) > prev_lines:
                         break
                     time.sleep(0.02)

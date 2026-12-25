@@ -60,8 +60,11 @@ import wave
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
 BIN_CLI = REPO_ROOT / "bin" / "agent-voice-input"
-if str(SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(SRC_ROOT))
+for _p in (REPO_ROOT, SRC_ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from tests._jsonl_poll import read_jsonl_polling  # noqa: E402
 
 from agent_voice_input.app_scope import is_linux_no_ctrl_shift_v_terminal  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
@@ -1309,22 +1312,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def _read_jsonl_polling(path: Path) -> list[dict[str, Any]]:
     """Read complete newline-terminated JSONL records while a live subprocess may still append."""
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    out: list[dict[str, Any]] = []
-    for ln in raw.splitlines(keepends=True):
-        if not ln.endswith("\n"):
-            continue
-        s = ln.strip()
-        if not s:
-            continue
-        try:
-            out.append(json.loads(s))
-        except json.JSONDecodeError:
-            continue
-    return out
+    return read_jsonl_polling(path)
 
 
 def _write_claude_session_jsonl(home_dir: Path, sid: str, cwd: str, marker: str) -> Path:

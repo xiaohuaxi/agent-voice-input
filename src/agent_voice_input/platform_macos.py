@@ -58,6 +58,8 @@ from .platform_common import (
     PasteOutcome,
     _ShimWriter,
     _ShimWriteTimeout,
+    _extract_transient_shim_oserror,
+    _is_transient_shim_oserror,
     effective_paste_hold_timeout_sec,
     foreground_identity_matches,
     idle_paste_hold_timeout_sec,
@@ -587,7 +589,11 @@ def resolve_swiftc_bin(env: Mapping[str, str] | None = None) -> str | None:
     return shutil.which("swiftc", path=src_env.get("PATH"))
 
 
-def check_macos_clt_ready(env: Mapping[str, str] | None = None) -> tuple[bool, str]:
+def check_macos_clt_ready(
+    env: Mapping[str, str] | None = None,
+    *,
+    propagate_transient_oserror: bool = False,
+) -> tuple[bool, str]:
     """Verify Xcode Command Line Tools are installed without triggering Apple's GUI stub modal."""
     src_env = os.environ if env is None else env
     if dev_dir := (src_env.get("DEVELOPER_DIR") or "").strip():
@@ -615,6 +621,8 @@ def check_macos_clt_ready(env: Mapping[str, str] | None = None) -> tuple[bool, s
             check=False,
         )
     except Exception as exc:
+        if propagate_transient_oserror and _is_transient_shim_oserror(exc):
+            raise
         return False, f"xcode-select check failed ({exc}); install Xcode Command Line Tools via 'xcode-select --install'"
     dev_path = (proc.stdout or "").strip()
     if proc.returncode != 0 or not dev_path or not os.path.isdir(dev_path):
@@ -636,9 +644,21 @@ def _compute_mac_shim_bin_path(
     swift_source: Path = MAC_SHIM_DIR,
     cfg: Config | None = None,
     create_dir: bool = False,
+    propagate_transient_oserror: bool = False,
 ) -> tuple[Path | None, list[Path], str]:
     src_env = os.environ if env is None else env
-    source_files = list_mac_shim_sources(swift_source)
+    if propagate_transient_oserror and swift_source.is_dir():
+        try:
+            with os.scandir(swift_source) as it:
+                source_files = sorted(
+                    Path(e.path) for e in it if e.name.endswith(".swift") and e.is_file()
+                )
+        except OSError as exc:
+            if _is_transient_shim_oserror(exc):
+                raise
+            return None, [], redact_secrets(f"cannot read {swift_source}: {exc}", src_env, cfg=cfg)
+    else:
+        source_files = list_mac_shim_sources(swift_source)
     if not source_files:
         return None, [], f"mac_shim Swift sources not found at {swift_source}"
     h = hashlib.sha256()
@@ -655,6 +675,8 @@ def _compute_mac_shim_bin_path(
             h.update(raw)
             h.update(b"\0")
     except OSError as exc:
+        if propagate_transient_oserror and _is_transient_shim_oserror(exc):
+            raise
         return None, [], redact_secrets(f"cannot read {swift_source}: {exc}", src_env, cfg=cfg)
 
     arch = (py_platform.machine() or "unknown").lower()
@@ -664,6 +686,11 @@ def _compute_mac_shim_bin_path(
         try:
             target_dir = ensure_secure_dir(base_dir)
         except Exception as exc:
+            if (
+                propagate_transient_oserror
+                and (t_err := _extract_transient_shim_oserror(exc)) is not None
+            ):
+                raise t_err
             return None, [], redact_secrets(f"cannot prepare mac_shim cache dir: {exc}", src_env, cfg=cfg)
     else:
         target_dir = base_dir
@@ -833,10 +860,16 @@ def compile_mac_shim(
     cfg: Config | None = None,
     announce: bool = False,
     stop_evt: threading.Event | None = None,
+    propagate_transient_oserror: bool = False,
 ) -> tuple[Path | None, str]:
     src_env = os.environ if env is None else env
     bin_path, source_files, err = _compute_mac_shim_bin_path(
-        env=src_env, cache_dir=cache_dir, swift_source=swift_source, cfg=cfg, create_dir=True
+        env=src_env,
+        cache_dir=cache_dir,
+        swift_source=swift_source,
+        cfg=cfg,
+        create_dir=True,
+        propagate_transient_oserror=propagate_transient_oserror,
     )
     if bin_path is None:
         return None, err
@@ -860,7 +893,10 @@ def compile_mac_shim(
 
         # On bare macOS, /usr/bin/swiftc is an xcrun stub that pops up a GUI install modal if CLT is missing.
         if eff_swiftc == "/usr/bin/swiftc":
-            clt_ok, clt_err = check_macos_clt_ready(src_env)
+            clt_ok, clt_err = check_macos_clt_ready(
+                src_env,
+                propagate_transient_oserror=propagate_transient_oserror,
+            )
             if not clt_ok:
                 return None, redact_secrets(clt_err, src_env, cfg=cfg)
             if stop_evt is not None and stop_evt.is_set():
@@ -920,6 +956,8 @@ def compile_mac_shim(
             if popen_proc is not None:
                 _terminate_compile_proc(popen_proc)
             tmp_path.unlink(missing_ok=True)
+            if propagate_transient_oserror and _is_transient_shim_oserror(exc):
+                raise
             return None, redact_secrets(f"swiftc invocation failed: {exc}", src_env, cfg=cfg)
         finally:
             if popen_proc is not None:
@@ -1761,7 +1799,12 @@ class MacOSPlatform(JsonlShimMixin):
             return None
         eff_stop = stop_evt if stop_evt is not None else self._close_evt
         bin_path, err = compile_mac_shim(
-            env=self.env, cache_dir=self._cache_dir, cfg=self.cfg, announce=True, stop_evt=eff_stop
+            env=self.env,
+            cache_dir=self._cache_dir,
+            cfg=self.cfg,
+            announce=True,
+            stop_evt=eff_stop,
+            propagate_transient_oserror=self._shim_ever_ready,
         )
         if bin_path is None:
             self.last_shim_error = redact_secrets(err, self.env, cfg=self.cfg)

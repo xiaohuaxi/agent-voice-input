@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import errno
 import io
 import json
 import math
@@ -31,6 +32,31 @@ from .hud import (
     recording_countdown_warn_sec,
     resolve_ui_language,
 )
+
+
+_TRANSIENT_SHIM_SPAWN_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.EAGAIN,
+        errno.ENOMEM,
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.EINTR,
+        errno.EWOULDBLOCK,
+    }
+)
+
+
+def _is_transient_shim_oserror(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and exc.errno in _TRANSIENT_SHIM_SPAWN_ERRNOS
+
+
+def _extract_transient_shim_oserror(exc: BaseException) -> OSError | None:
+    if isinstance(exc, OSError) and exc.errno in _TRANSIENT_SHIM_SPAWN_ERRNOS:
+        return exc
+    inner = exc.__cause__ if exc.__cause__ is not None else exc.__context__
+    if isinstance(inner, OSError) and inner.errno in _TRANSIENT_SHIM_SPAWN_ERRNOS:
+        return inner
+    return None
 
 
 @dataclass(frozen=True)
@@ -1119,6 +1145,14 @@ class JsonlShimMixin:
             or (stop_evt is not None and stop_evt.is_set())
         )
 
+    def _start_respawn_thread(self) -> None:
+        try:
+            threading.Thread(target=self._respawn_shim_bg, daemon=True).start()
+        except (RuntimeError, OSError):
+            with self._shim_lock:
+                self._respawn_scheduled = False
+                self._shim_cond.notify_all()
+
     def _schedule_respawn_if_needed(self) -> None:
         start_bg = False
         with self._shim_lock:
@@ -1132,7 +1166,7 @@ class JsonlShimMixin:
                 self._respawn_scheduled = True
                 start_bg = True
         if start_bg:
-            threading.Thread(target=self._respawn_shim_bg, daemon=True).start()
+            self._start_respawn_thread()
 
     _RPC_CANCEL_SENTINEL: dict[str, Any] = {"_avi_rpc_cancelled": True}
 
@@ -1303,12 +1337,49 @@ class JsonlShimMixin:
 
             cmd: list[str] | None = None
             build_config_err: str | None = None
+            build_transient_err: str | None = None
             with self._shim_build_lock:
                 if not self._closed and not self._shim_disabled and not _spawn_blocked():
                     try:
                         cmd = self._build_shim_cmd(stop_evt=eff_stop_evt)
                     except ConfigError as exc:
-                        build_config_err = str(exc)
+                        if (
+                            self._shim_graceful
+                            and self._shim_ever_ready
+                            and _extract_transient_shim_oserror(exc) is not None
+                        ):
+                            build_transient_err = f"failed to prepare {self._shim_label}: {exc}"
+                        else:
+                            build_config_err = str(exc)
+                    except OSError as exc:
+                        if self._closed or _spawn_blocked():
+                            return False
+                        if self._shim_graceful and self._shim_ever_ready and _is_transient_shim_oserror(exc):
+                            build_transient_err = f"failed to prepare {self._shim_label}: {exc}"
+                        elif self._shim_graceful:
+                            build_config_err = f"failed to prepare {self._shim_label}: {exc}"
+                        else:
+                            raise
+
+            if build_transient_err is not None:
+                if self._closed or _spawn_blocked():
+                    return False
+                with self._shim_lock:
+                    self._spawning_shim = False
+                    self._shim_cond.notify_all()
+                    claimed_spawn = False
+                    self._shim_fail_count += 1
+                    backoff = min(
+                        float(self._shim_backoff_cap),
+                        float(self._shim_backoff_base) * (2 ** min(self._shim_fail_count, 4)),
+                    )
+                    self._shim_retry_after = time.monotonic() + backoff
+                    self.last_shim_error = redact_secrets(
+                        build_transient_err, self.env, cfg=self.cfg
+                    )
+                if not ignore_cooldown:
+                    self._schedule_respawn_if_needed()
+                return False
 
             with self._shim_lock:
                 if self._closed:
@@ -1354,10 +1425,16 @@ class JsonlShimMixin:
                 spawn_early_exit = isinstance(exc, ShimHandshakeError)
             except OSError as exc:
                 if self._shim_graceful:
-                    with self._shim_lock:
-                        self._disable_shim_once(f"failed to spawn {self._shim_label}: {exc}")
-                    return False
-                raise
+                    if self._closed or _spawn_blocked():
+                        return False
+                    if self._shim_ever_ready and _is_transient_shim_oserror(exc):
+                        spawn_failure_reason = f"failed to spawn {self._shim_label}: {exc}"
+                    else:
+                        with self._shim_lock:
+                            self._disable_shim_once(f"failed to spawn {self._shim_label}: {exc}")
+                        return False
+                else:
+                    raise
             if spawn_failure_reason is not None:
                 with self._shim_lock:
                     self._spawning_shim = False
@@ -1779,7 +1856,7 @@ class JsonlShimMixin:
                     self._respawn_scheduled = True
                     restart_again = True
             if restart_again:
-                threading.Thread(target=self._respawn_shim_bg, daemon=True).start()
+                self._start_respawn_thread()
 
     def _shim_reader(
         self,
@@ -1943,7 +2020,7 @@ class JsonlShimMixin:
                 try: q.put_nowait({"error": "shim_eof"})
                 except queue.Full: pass
             if need_respawn:
-                threading.Thread(target=self._respawn_shim_bg, daemon=True).start()
+                self._start_respawn_thread()
 
     def _shim_rpc(
         self,

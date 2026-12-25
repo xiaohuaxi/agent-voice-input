@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import errno
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import time
-from typing import Any, Collection, Iterator, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterator, Mapping, Sequence
 
 from . import _os_compat
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
@@ -20,7 +19,9 @@ from ._remote_probe import (
     _HEX_PREFIX_RE,
     _classify_interactive_cli,
     _classify_proc_cli,
+    _classify_proc_cli_with_status,
     _extract_claude_cmdline_sid,
+    _is_proc_gone_oserror,
     _is_unc_or_device_path_str,
     _load_codex_thread_names,
     _normalize_cwd,
@@ -38,6 +39,7 @@ from ._tmux import (
     _is_live_owned_socket,
     preferred_tmux_socket_arg,
 )
+from .cancel import CancelToken, OperationCancelled
 from .config import ensure_secure_dir
 from .session_discovery import (
     _build_agy_match,
@@ -303,29 +305,6 @@ def _is_windows_record_pid_live(rec: Mapping[str, Any], cli: str) -> bool:
     return _os_compat.verify_windows_cli_process(pid, cli, expected_created_at=created_at)
 
 
-_PROC_GONE_ERRNOS = frozenset({errno.ENOENT, errno.ESRCH, errno.ENOTDIR})
-_PROC_DEAD_STATES = frozenset({"Z", "X", "x"})
-
-
-def _is_proc_gone_oserror(exc: OSError) -> bool:
-    return exc.errno in _PROC_GONE_ERRNOS or isinstance(
-        exc, (FileNotFoundError, ProcessLookupError, NotADirectoryError)
-    )
-
-
-def _read_proc_stat_state(pdir: Path) -> tuple[str, str]:
-    """Return ``('ok', state_char)``, ``('missing', '')``, or ``('error', '')`` for ``/proc/<pid>/stat``."""
-    try:
-        stat_txt = (pdir / "stat").read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return ("missing", "") if _is_proc_gone_oserror(exc) else ("error", "")
-    rpar = stat_txt.rfind(")")
-    if rpar == -1:
-        return "ok", ""
-    fields = stat_txt[rpar + 2 :].split()
-    return "ok", (fields[0] if fields else "")
-
-
 def _probe_proc_cli_pid_state(
     proc_root: Path,
     pid: int,
@@ -345,24 +324,20 @@ def _probe_proc_cli_pid_state(
         return "dead"
     if expected_uid is not None and pst.st_uid != expected_uid:
         return "dead"
-    stat_status, proc_state = _read_proc_stat_state(pdir)
-    if stat_status == "error":
+    status, cli = _classify_proc_cli_with_status(pdir)
+    if status == "error":
         return "indeterminate"
-    if proc_state in _PROC_DEAD_STATES:
+    if status == "gone":
         return "dead"
-    try:
-        comm = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
-        raw_cmd = (pdir / "cmdline").read_bytes()
-    except OSError as exc:
-        return "dead" if _is_proc_gone_oserror(exc) else "indeterminate"
-    argv = [a.decode("utf-8", errors="ignore") for a in raw_cmd.split(b"\x00") if a]
-    if not argv:
-        return "dead"
-    return "alive" if _classify_interactive_cli(comm, argv) == expected_cli else "dead"
+    return "alive" if cli == expected_cli else "dead"
 
 
 def _probe_nonproc_cli_pid_state(
-    pid: int, expected_cli: str, *, pid_created_at: int = 0
+    pid: int,
+    expected_cli: str,
+    *,
+    pid_created_at: int = 0,
+    timeout_sec: float | None = None,
 ) -> str:
     """Return ``'alive'``, ``'dead'``, or ``'indeterminate'`` for a non-``/proc`` PID."""
     if not expected_cli:
@@ -373,7 +348,12 @@ def _probe_nonproc_cli_pid_state(
         )
     if not _is_same_user_pid_alive(pid):
         return "dead"
-    pinfo = ps_proc_info(pid)
+    if timeout_sec is not None:
+        if timeout_sec <= 0.0:
+            return "indeterminate"
+        pinfo = ps_proc_info(pid, timeout_sec=min(1.0, float(timeout_sec)))
+    else:
+        pinfo = ps_proc_info(pid)
     if pinfo is None:
         # `ps` timed out or failed transiently: preserve record if the same-user PID is still alive
         return "indeterminate" if _is_same_user_pid_alive(pid) else "dead"
@@ -386,6 +366,7 @@ def _probe_posix_registry_pid_state(
     proc_root: Path,
     *,
     known_cli_by_pid: Mapping[int, str] | None = None,
+    known_cli_provider: Callable[[], Mapping[int, str] | None] | None = None,
     pid_state_cache: dict[tuple[int, str], str] | None = None,
 ) -> str:
     """Return ``'alive'``, ``'dead'``, or ``'indeterminate'`` for a POSIX registry PID."""
@@ -415,6 +396,17 @@ def _probe_posix_registry_pid_state(
             return "alive"
         pid_state_cache[cache_key] = "dead"
         return "dead"
+    if not _is_same_user_pid_alive(pid):
+        if pid_state_cache is not None:
+            pid_state_cache[cache_key] = "dead"
+        return "dead"
+    if known_cli_by_pid is None and known_cli_provider is not None:
+        provided = known_cli_provider()
+        if provided is not None and pid in provided:
+            state = "alive" if provided[pid] == expected_cli else "dead"
+            if pid_state_cache is not None:
+                pid_state_cache[cache_key] = state
+            return state
     state = _probe_nonproc_cli_pid_state(pid, expected_cli)
     if pid_state_cache is not None:
         pid_state_cache[cache_key] = state
@@ -643,6 +635,7 @@ class RegistryVerdict:
     """Immutable verdict / negative-evidence flags from local session registry checks."""
 
     stale_exited: bool = False
+    pid_unverified: bool = False
     agy_switch_unresolved: bool = False
     agy_owner_unverified: bool = False
     agy_lock_released: bool = False
@@ -664,6 +657,7 @@ class RegistryVerdict:
         """Return a combined verdict whose flags are the logical OR of ``self`` and ``other``."""
         return RegistryVerdict(
             stale_exited=self.stale_exited or other.stale_exited,
+            pid_unverified=self.pid_unverified or other.pid_unverified,
             agy_switch_unresolved=self.agy_switch_unresolved or other.agy_switch_unresolved,
             agy_owner_unverified=self.agy_owner_unverified or other.agy_owner_unverified,
             agy_lock_released=self.agy_lock_released or other.agy_lock_released,
@@ -685,6 +679,7 @@ def _validate_registry_record(
     fallback_cwd: str = "",
     codex_names: Mapping[str, str] | None = None,
     known_cli_by_pid: Mapping[int, str] | None = None,
+    known_cli_provider: Callable[[], Mapping[int, str] | None] | None = None,
     pid_verified: bool = False,
     pid_state_cache: dict[tuple[int, str], str] | None = None,
 ) -> tuple[tuple[SessionMatch, float, int] | None, RegistryVerdict]:
@@ -709,12 +704,16 @@ def _validate_registry_record(
             expected_cli,
             proc_root,
             known_cli_by_pid=known_cli_by_pid,
+            known_cli_provider=known_cli_provider,
             pid_state_cache=pid_state_cache,
         )
         if pid_state != "alive":
             return None, (
-                RegistryVerdict(agy_owner_unverified=True)
-                if (expected_cli == "agy" and pid_state == "indeterminate")
+                RegistryVerdict(
+                    pid_unverified=True,
+                    agy_owner_unverified=(expected_cli == "agy"),
+                )
+                if pid_state == "indeterminate"
                 else EMPTY_REGISTRY_VERDICT
             )
 
@@ -906,6 +905,7 @@ def _lookup_in_registry_detailed(
     follow_live_agy_pid: bool = False,
     excluded_pids: Collection[int] | None = None,
     known_cli_by_pid: Mapping[int, str] | None = None,
+    known_cli_provider: Callable[[], Mapping[int, str] | None] | None = None,
     pid_state_cache: dict[tuple[int, str], str] | None = None,
 ) -> tuple[_RegistryHit | None, RegistryVerdict]:
     """Return ``(best_registry_hit, verdict)``."""
@@ -918,6 +918,7 @@ def _lookup_in_registry_detailed(
     clis = _candidate_clis_for_hint(hint)
     hits: list[tuple[int, int, int, float, _RegistryHit]] = []
     saw_stale_exited = False
+    saw_pid_unverified = False
     saw_agy_owner_unverified = False
     saw_agy_lock_released = False
     saw_agy_switch_unresolved = False
@@ -972,14 +973,19 @@ def _lookup_in_registry_detailed(
                 cli,
                 proc_root,
                 known_cli_by_pid=known_cli_by_pid,
+                known_cli_provider=known_cli_provider,
                 pid_state_cache=pid_state_cache,
             )
             if pid_state != "alive":
-                saw_stale_exited = True
-                if cli == "agy":
-                    saw_agy_rejected = True
-                    if pid_state == "indeterminate":
+                if pid_state == "indeterminate":
+                    saw_pid_unverified = True
+                    if cli == "agy":
                         saw_agy_owner_unverified = True
+                        saw_agy_rejected = True
+                else:
+                    saw_stale_exited = True
+                    if cli == "agy":
+                        saw_agy_rejected = True
                 continue
         validated, rec_verdict = _validate_registry_record(
             rec,
@@ -1069,6 +1075,7 @@ def _lookup_in_registry_detailed(
             None,
             RegistryVerdict(
                 stale_exited=saw_stale_exited,
+                pid_unverified=saw_pid_unverified,
                 agy_switch_unresolved=saw_agy_switch_unresolved,
                 agy_owner_unverified=saw_agy_owner_unverified,
                 agy_lock_released=saw_agy_lock_released,
@@ -1115,12 +1122,23 @@ def _collect_stale_registry_ttys(
     return ttys
 
 
+def _raise_if_cancelled(cancel_token: Any) -> None:
+    if isinstance(cancel_token, CancelToken):
+        cancel_token.checkpoint()
+    elif callable(cancel_token) and cancel_token():
+        raise OperationCancelled("cancelled")
+
+
 def _collect_live_claimed_claude_sids(
     runtime_dirs: Sequence[Path],
     proc_root: Path | None,
     *,
     known_cli_by_pid: Mapping[int, str] | None = None,
+    known_cli_provider: Callable[[], Mapping[int, str] | None] | None = None,
     pid_state_cache: dict[tuple[int, str], str] | None = None,
+    deadline: float | None = None,
+    cancel_token: Any = None,
+    budget_exhausted_out: list[bool] | None = None,
 ) -> dict[str, int]:
     """Return ``{session_id: agent_pid}`` for Claude sessions owned by a live or indeterminate PID.
 
@@ -1134,7 +1152,14 @@ def _collect_live_claimed_claude_sids(
     has_proc = (not is_native_win) and proc_root is not None and proc_root.is_dir()
     posix_uid = _os_compat.current_posix_uid() if has_proc else None
     cache = pid_state_cache if pid_state_cache is not None else {}
+    eff_known = known_cli_by_pid
+    provider_called = False
     for _, _, rec in _iter_trusted_registry_records(runtime_dirs, "claude-*.json"):
+        _raise_if_cancelled(cancel_token)
+        if deadline is not None and time.monotonic() >= float(deadline):
+            if budget_exhausted_out is not None:
+                budget_exhausted_out.append(True)
+            return claimed
         sid = str(rec.get("session_id") or "").strip().lower()
         agent_pid = _extract_record_pid(rec)
         if not sid or agent_pid <= 0 or sid in claimed:
@@ -1158,18 +1183,42 @@ def _collect_live_claimed_claude_sids(
             cache_key = (agent_pid, "claude")
             state = cache.get(cache_key, "")
             if not state:
-                if known_cli_by_pid is not None and agent_pid in known_cli_by_pid:
-                    if known_cli_by_pid[agent_pid] == "claude" and _is_same_user_pid_alive(agent_pid):
+                if eff_known is not None and agent_pid in eff_known:
+                    if eff_known[agent_pid] == "claude" and _is_same_user_pid_alive(agent_pid):
                         state = "alive"
                     else:
                         state = "dead"
+                elif not _is_same_user_pid_alive(agent_pid):
+                    state = "dead"
                 else:
-                    state = _probe_nonproc_cli_pid_state(agent_pid, "claude")
+                    if eff_known is None and known_cli_provider is not None and not provider_called:
+                        provider_called = True
+                        eff_known = known_cli_provider()
+                        _raise_if_cancelled(cancel_token)
+                    if eff_known is not None and agent_pid in eff_known:
+                        state = "alive" if eff_known[agent_pid] == "claude" else "dead"
+                    else:
+                        rem_sec: float | None = None
+                        if deadline is not None:
+                            rem_sec = float(deadline) - time.monotonic()
+                            if rem_sec <= 0.0:
+                                if budget_exhausted_out is not None:
+                                    budget_exhausted_out.append(True)
+                                return claimed
+                        state = _probe_nonproc_cli_pid_state(
+                            agent_pid, "claude", timeout_sec=rem_sec
+                        )
                 cache[cache_key] = state
+        _raise_if_cancelled(cancel_token)
         if state != "dead":
             claimed[sid] = agent_pid
     if has_proc and proc_root is not None:
         for pdir in _iter_numeric_proc_dirs(proc_root):
+            _raise_if_cancelled(cancel_token)
+            if deadline is not None and time.monotonic() >= float(deadline):
+                if budget_exhausted_out is not None:
+                    budget_exhausted_out.append(True)
+                return claimed
             if _classify_proc_cli(pdir) != "claude":
                 continue
             pinned = _extract_claude_cmdline_sid(pdir)
@@ -1480,9 +1529,12 @@ def _resolve_by_window_tty_detailed(
             proc_start_ts=start_by_pid.get(agent_pid, 0.0),
             agent_argv=argv_by_pid.get(agent_pid, ()),
             open_files=pid_open_files,
+            allow_claude_mtime_heuristic=(not tty_verdict.pid_unverified),
+            allow_codex_mtime_heuristic=(not tty_verdict.pid_unverified),
             allow_agy_global_lock_fallback=(
                 allow_agy_global_lock_fallback
                 and not tty_verdict.blocks_agy_global_lock_fallback
+                and not tty_verdict.pid_unverified
             ),
         )
         if hit is not None:
@@ -1508,7 +1560,7 @@ def _resolve_by_window_tty_detailed(
             zero_turn_ambiguous=zt_amb,
         )
         return None, True, ev
-    if live_pids and not has_mux:
+    if not has_mux and (live_pids or tty_verdict.pid_unverified):
         return None, True, RouteEvidence(resolved_cwd=norm_cwd, focus_id=focus_id)
     return None, False, None
 
@@ -1521,6 +1573,8 @@ def _scan_nonproc_fallback_sessions(
     check_pid_alive: bool = True,
     min_mtime_by_cli: Mapping[str, float] | None = None,
     include_unhooked_storage: bool = True,
+    known_cli_by_pid: Mapping[int, str] | None = None,
+    known_cli_provider: Callable[[], Mapping[int, str] | None] | None = None,
     pid_state_cache: dict[tuple[int, str], str] | None = None,
 ) -> list[SessionMatch]:
     """Fallback for macOS (no ``/proc``): active runtime registry + recent root transcripts."""
@@ -1541,6 +1595,8 @@ def _scan_nonproc_fallback_sessions(
             proc_root=eff_proc_for_reg,
             matched_by="recent_root",
             codex_names=codex_names,
+            known_cli_by_pid=known_cli_by_pid,
+            known_cli_provider=known_cli_provider,
             pid_state_cache=cache,
         )
         if validated is None:

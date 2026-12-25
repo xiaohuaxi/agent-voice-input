@@ -170,9 +170,11 @@ def _parse_ps_table(output: str) -> list[tuple[int, int, str, str, list[str]]]:
 
 def ps_proc_info_with_start(
     pid: int,
+    *,
+    timeout_sec: float = 1.0,
 ) -> tuple[str, int, str, list[str], bool, float] | None:
     """Query ``(comm, ppid, tty_path, argv, is_session_leader, proc_start_ts)`` for ``pid``."""
-    if pid <= 0 or not _os_compat.is_wsl_or_posix_host():
+    if pid <= 0 or timeout_sec <= 0.0 or not _os_compat.is_wsl_or_posix_host():
         return None
     try:
         r = subprocess.run(
@@ -180,7 +182,7 @@ def ps_proc_info_with_start(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=1.0,
+            timeout=float(timeout_sec),
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -194,9 +196,15 @@ def ps_proc_info_with_start(
     return comm, ppid, tty_path, argv, ("s" in stat_str), start_by_pid.get(rpid, 0.0)
 
 
-def ps_proc_info(pid: int) -> tuple[str, int, str, list[str], bool] | None:
+def ps_proc_info(
+    pid: int, *, timeout_sec: float = 1.0
+) -> tuple[str, int, str, list[str], bool] | None:
     """Query ``(comm, ppid, tty_path, argv, is_session_leader)`` for ``pid`` via ``ps``."""
-    res = ps_proc_info_with_start(pid)
+    res = (
+        ps_proc_info_with_start(pid)
+        if timeout_sec == 1.0
+        else ps_proc_info_with_start(pid, timeout_sec=timeout_sec)
+    )
     if res is None:
         return None
     return res[0], res[1], res[2], res[3], res[4]
@@ -1444,6 +1452,7 @@ def _find_storage_session_for_cli(
     agent_argv: Sequence[str] = (),
     open_files: Sequence[str] | None = None,
     allow_claude_mtime_heuristic: bool = True,
+    allow_codex_mtime_heuristic: bool = True,
     allow_agy_global_lock_fallback: bool = True,
 ) -> SessionMatch | None:
     eff_wsl = _effective_is_wsl()
@@ -1475,6 +1484,8 @@ def _find_storage_session_for_cli(
                 # Positive-evidence guard: open files were observed for this live Codex process
                 # and none is a rollout file -> confirmed zero-turn session; never bind stale disk rollout.
                 return None
+        if not allow_codex_mtime_heuristic:
+            return None
         cands = _collect_codex_storage_matches(
             home, matched_by=matched_by, eff_cwd=eff_cwd, limit=48
         )
