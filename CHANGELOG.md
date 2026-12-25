@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.3] - 2026-12-26
+
+### Fixed
+- **macOS cancellable read-only `osascript` process-group isolation & origin-probe cancellation (`platform_macos.py`, `daemon_pipeline.py`, `platform_win_shim.py`)**:
+  - Isolated all 5 read-only macOS `osascript` probes in dedicated process groups (`start_new_session=True`) with zero-polling `selectors` I/O waiting and unified process-group reaping under `pg_lock`, preventing lingering subprocess trees on cancellation or timeout.
+  - Propagated `cancel_token` into `_OriginWindowProbe` and actively cancelled timed-out origin probes so abandoned probe threads never leak orphan `osascript` processes.
+  - Kept all 3 side-effecting `osascript` delivery paths and shutdown-time committed-fallback foreground re-checks outside read-only cancellation so in-flight pastes and fallback verification are never prematurely killed.
+
+### Added
+- **Cross-platform terminal title contract vectors & 72-module native Windows CI matrix (`tests/fixtures/title_contract_vectors.json`, `tests/test_title_contract_vectors.py`, `scripts/run_windows_ci_tests.py`, `tests/test_arch_boundaries.py`)**:
+  - Added 54 shared terminal title contract test vectors verifying behavioral parity across Python, macOS Swift (`mac_shim`), Windows PowerShell (`win_shim.ps1`), and Ghostty JXA parsers.
+  - Expanded `WINDOWS_CI_TEST_MODULES` to 72 modules (keeping complementary `POSIX_ONLY_TEST_MODULES` boundary coverage aligned).
+
 ## [0.30.2] - 2026-12-26
 
 ### Fixed
