@@ -2122,7 +2122,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         #    strictly before app.inputText(...) so a late session switch on the same surface never injects.
         # 2) deferred_paste_direct passes language="JavaScript", the exact argv [surface_id, token],
         #    and stdin text to _run_osascript, returning "aborted" on "session_conflict".
-        tok_check_pos = _GHOSTTY_INPUT_SCRIPT.index('if (curToken && curToken !== expectedToken) return "session_conflict";')
+        tok_check_pos = _GHOSTTY_INPUT_SCRIPT.index('if (curToken && !sessionTokensMatch(curToken, expectedToken)) return "session_conflict";')
         input_call_pos = _GHOSTTY_INPUT_SCRIPT.index("app.inputText(pasteText,")
         self.assertLess(tok_check_pos, input_call_pos)
         self.assertIn("extractTitleSessionToken(curName)", _GHOSTTY_INPUT_SCRIPT)

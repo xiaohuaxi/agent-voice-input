@@ -63,6 +63,7 @@ from .platform_common import (
     effective_paste_hold_timeout_sec,
     foreground_identity_matches,
     idle_paste_hold_timeout_sec,
+    session_tokens_match,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
     invoke_same_window_verifier,
@@ -185,7 +186,9 @@ def _has_conflicting_session_token(
     if orig_hint is None:
         return False
     cur_hint = _extract_session_hint(*cur_seq)
-    return cur_hint is not None and cur_hint.session_token != orig_hint.session_token
+    return cur_hint is not None and not session_tokens_match(
+        cur_hint.session_token, orig_hint.session_token
+    )
 
 
 def _remaining_fg_timeout(
@@ -316,7 +319,7 @@ function extractTitleSessionToken(title) {
     var res = [
         /\[(?:agy|claude|codex):#?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8,36})\]/gi,
         /\[[#\u00a7]([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{6,36})\](?=$|[^0-9A-Za-z_])/g,
-        /(?:^|[^0-9a-fA-F\/\\-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=$|[^0-9a-fA-F\/\\-])/g
+        /(?:^|[^0-9A-Za-z_\/\\-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-(?:[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=$|[^0-9A-Za-z_\/\\-])|(?:[0-9a-fA-F]{4}-(?:[0-9a-fA-F]{1,11})?|[0-9a-fA-F]{1,4})(?=(?:\.{3}|\u2026)(?:$|[^0-9A-Za-z_.\/\\-])|$)))/g
     ];
     for (var i = 0; i < res.length; i++) {
         var re = res[i];
@@ -325,9 +328,20 @@ function extractTitleSessionToken(title) {
         while ((m = re.exec(clean)) !== null) {
             lastTok = m[1];
         }
-        if (lastTok) return lastTok.toLowerCase();
+        if (lastTok) return lastTok.replace(/-+$/, "").toLowerCase();
     }
     return "";
+}
+function sessionTokensMatch(a, b) {
+    var na = (typeof a === "string") ? a.trim().toLowerCase() : "";
+    var nb = (typeof b === "string") ? b.trim().toLowerCase() : "";
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    var re = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{1,4}|[0-9a-f]{4}-[0-9a-f]{1,12})$/;
+    if (re.test(na) && re.test(nb)) {
+        return na.indexOf(nb) === 0 || nb.indexOf(na) === 0;
+    }
+    return false;
 }
 function run(argv) {
     var targetId = (argv && argv.length > 0) ? String(argv[0]) : "";
@@ -356,7 +370,7 @@ function run(argv) {
             curName = "";
         }
         var curToken = extractTitleSessionToken(curName);
-        if (curToken && curToken !== expectedToken) return "session_conflict";
+        if (curToken && !sessionTokensMatch(curToken, expectedToken)) return "session_conflict";
     }
     app.inputText(pasteText, { to: app.terminals.byId(targetId) });
     return "ok";
@@ -2891,7 +2905,9 @@ class MacOSPlatform(JsonlShimMixin):
                         )
                     )
                     if not tmux_appended_tag and (
-                        t_hint is None or r_hint is None or t_hint.session_token != r_hint.session_token
+                        t_hint is None
+                        or r_hint is None
+                        or not session_tokens_match(t_hint.session_token, r_hint.session_token)
                     ):
                         return True
                 else:
@@ -4050,7 +4066,7 @@ class MacOSPlatform(JsonlShimMixin):
             expected_token = appended_hint.session_token if appended_hint is not None else ""
         if expected_token and pane_title_out:
             snap_hint = _extract_session_hint(pane_title_out[0])
-            if snap_hint is None or snap_hint.session_token != expected_token:
+            if snap_hint is None or not session_tokens_match(snap_hint.session_token, expected_token):
                 keep_appended = False
                 origin_drifted = True
         return replace(

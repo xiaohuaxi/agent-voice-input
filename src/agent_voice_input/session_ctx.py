@@ -73,6 +73,7 @@ from ._remote_probe import (
     merge_dynamic_hotwords,
     prior_chunk_body_budget,
     select_cold_start_prior_candidate,
+    session_tokens_match,
 )
 from ._tmux import (
     TmuxClientInfo,
@@ -778,7 +779,7 @@ class SessionTracker:
                     pair
                     for pair in resolved_pairs
                     if (ph := parse_window_title_hint(pair[1].pane_title)) is not None
-                    and ph.session_token == w_hint.session_token
+                    and session_tokens_match(ph.session_token, w_hint.session_token)
                 ]
                 if len(token_hits) == 1:
                     return token_hits[0]
@@ -823,7 +824,9 @@ class SessionTracker:
         if not ptitle:
             return False
         pane_hint = parse_window_title_hint(ptitle)
-        return pane_hint is not None and pane_hint.session_token == hint.session_token
+        return pane_hint is not None and session_tokens_match(
+            pane_hint.session_token, hint.session_token
+        )
 
     def _should_prefer_non_tmux(
         self,
@@ -1130,7 +1133,7 @@ class SessionTracker:
             if (
                 pane_hint is not None
                 and not pane_hint.is_full_uuid
-                and len(pane_hint.session_token) < 8
+                and (len(pane_hint.session_token) < 8 or pane_hint.is_truncated_uuid)
             )
             else ""
         )
@@ -2131,12 +2134,18 @@ class SessionTracker:
                 matched = [
                     st
                     for st in reversed(host_states)
-                    if st.session_id.lower().startswith(tok)
+                    if (
+                        st.session_id.lower().startswith(tok)
+                        or session_tokens_match(st.session_id, tok)
+                    )
                     and (not hint.explicit_cli or not hint.cli or st.cli == hint.cli)
                 ]
                 if not matched:
                     return None
-                if len(tok) < 8 and len({(st.cli, st.session_id.lower()) for st in matched}) > 1:
+                if (
+                    (len(tok) < 8 or hint.is_truncated_uuid)
+                    and len({(st.cli, st.session_id.lower()) for st in matched}) > 1
+                ):
                     if ambiguous_out is not None:
                         ambiguous_out.append(True)
                     return None
@@ -2433,11 +2442,12 @@ class SessionTracker:
                 # agent_pid MUST fail closed immediately rather than guessing on disk.
                 return True, None
             # Single-user WSL2 Windows Terminal boundary (no per-tab TTY, allow_unscoped_fallback=True):
-            # recover a full 36-char UUID only from a unique live non-tmux process (checked pre-dedupe,
-            # no Claude mtime heuristics); 0-hit or multi-process ambiguity fails closed immediately.
+            # recover a full 36-char UUID or truncated UUID prefix only from a unique live non-tmux
+            # process (checked pre-dedupe, no Claude mtime heuristics); 0-hit or multi-process ambiguity
+            # fails closed immediately.
             if (
                 rctx.allow_unscoped_fallback
-                and hint.is_full_uuid
+                and (hint.is_full_uuid or hint.is_truncated_uuid)
                 and not rctx.norm_tty
                 and not early_tty_is_tmux_client
                 and not tmux_bound_window
@@ -2447,9 +2457,7 @@ class SessionTracker:
                 is_rem_uuid, rem_uuid = self._detect_window_or_tmux_remote_fg(rctx)
                 if is_rem_uuid:
                     return True, rem_uuid
-                allowed_clis = (
-                    (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
-                )
+                allowed_clis = _candidate_clis_for_hint(hint)
                 pids_by_key: dict[str, set[int]] = {}
                 live_uuid_cands = scan_proc_root_sessions(
                     self.home,
@@ -2463,11 +2471,20 @@ class SessionTracker:
                 uid_hits = [
                     c
                     for c in live_uuid_cands
-                    if c.session_id.lower() == uid_low and c.cli in allowed_clis
+                    if (
+                        c.session_id.lower() == uid_low
+                        if hint.is_full_uuid
+                        else c.session_id.lower().startswith(uid_low)
+                    )
+                    and c.cli in allowed_clis
                 ]
                 if len(uid_hits) == 1 and len(pids_by_key.get(uid_hits[0].session_key, ())) == 1:
                     return True, self._with_fallback_cwd(
-                        replace(uid_hits[0], matched_by="title_uuid"), rctx.norm_cwd
+                        replace(
+                            uid_hits[0],
+                            matched_by=("title_uuid" if hint.is_full_uuid else "title_prefix"),
+                        ),
+                        rctx.norm_cwd,
                     )
                 if uid_hits or not rctx.tmux_snap.clients:
                     # Multi-process ambiguity or no tmux client: fail closed immediately so dead
@@ -2488,14 +2505,18 @@ class SessionTracker:
             return False, None
 
         if rctx.is_native_windows:
-            # Native Windows (no /proc, no ConPTY scan): unregistered full 36-char UUIDs are
-            # allowed only for hookless Codex `thread-id` titles (whenever Codex remains an
-            # eligible candidate for the title hint); claude/agy & short prefixes require a
-            # live verified session registry entry (fail-closed otherwise).
-            if hint.is_full_uuid and "codex" in _candidate_clis_for_hint(hint):
-                codex_uuid_hit = _lookup_by_full_uuid(
-                    replace(hint, cli="codex", explicit_cli=True), self.home, self.proc_root
-                )
+            # Native Windows (no /proc, no ConPTY scan): unregistered full 36-char UUIDs and
+            # uniquely matching truncated UUID prefixes are allowed only for hookless Codex
+            # `thread-id` titles (whenever Codex remains an eligible candidate for the title hint);
+            # claude/agy & short [#hex] tags require a live verified session registry entry.
+            if (hint.is_full_uuid or hint.is_truncated_uuid) and "codex" in _candidate_clis_for_hint(hint):
+                codex_hint = replace(hint, cli="codex", explicit_cli=True)
+                if hint.is_full_uuid:
+                    codex_uuid_hit = _lookup_by_full_uuid(codex_hint, self.home, self.proc_root)
+                else:
+                    codex_uuid_hit, _ = _lookup_by_short_prefix(
+                        codex_hint, self.home, self.proc_root, ()
+                    )
                 if codex_uuid_hit is not None:
                     resolved_codex = self._with_fallback_cwd(codex_uuid_hit, rctx.norm_cwd)
                     if resolved_codex is not None and resolved_codex.cwd:
@@ -2885,7 +2906,7 @@ class SessionTracker:
             ph.session_token
             for p in rctx.tmux_snap.panes
             for ph in (parse_window_title_hint(p.pane_title),)
-            if ph is not None and ph.is_full_uuid
+            if ph is not None and (ph.is_full_uuid or ph.is_truncated_uuid)
         }
         all_fallback = _scan_nonproc_fallback_sessions(
             self.home,
@@ -2903,7 +2924,7 @@ class SessionTracker:
                 c
                 for c in all_fallback
                 if c.session_key not in tmux_bound_keys
-                and c.session_id not in tmux_pane_uuids
+                and not any(session_tokens_match(c.session_id, u) for u in tmux_pane_uuids)
             ],
             rctx.eff_title,
             scoped=bool(rctx.norm_cwd),

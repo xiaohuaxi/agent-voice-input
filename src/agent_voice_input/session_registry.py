@@ -44,6 +44,7 @@ from .config import ensure_secure_dir
 from .session_discovery import (
     _build_agy_match,
     _build_agy_match_with_status,
+    _ci_hex_glob,
     _collect_claude_storage_matches,
     _collect_codex_storage_matches,
     _default_agy_expected_transcript_path,
@@ -890,7 +891,11 @@ def _candidate_clis_for_hint(hint: TitleHint) -> tuple[str, ...]:
     if hint.explicit_cli and hint.cli:
         return (hint.cli,)
     ordered = _ordered_clis(hint.cli)
-    if hint.is_full_uuid and hint.structured_cli_prefix and hint.cli in ("claude", "agy"):
+    if (
+        (hint.is_full_uuid or hint.is_truncated_uuid)
+        and hint.structured_cli_prefix
+        and hint.cli in ("claude", "agy")
+    ):
         return tuple(c for c in ordered if c != "codex")
     return ordered
 
@@ -945,7 +950,7 @@ def _lookup_in_registry_detailed(
                 matched_records.append((dir_idx, cli_rank, cli, rec))
                 distinct_sessions.add((cli, sid))
 
-    if len(token) < 8 and len(distinct_sessions) > 1:
+    if (len(token) < 8 or hint.is_truncated_uuid) and len(distinct_sessions) > 1:
         return (
             None,
             RegistryVerdict(
@@ -1267,12 +1272,13 @@ def _lookup_by_full_uuid(
     uid = hint.session_token.lower()
     clis = _candidate_clis_for_hint(hint)
 
+    uid_glob = _ci_hex_glob(uid)
     for cli in clis:
         if cli == "codex":
             hits = _collect_codex_storage_matches(
                 home,
                 matched_by="title_uuid",
-                file_glob=f"rollout-*-{uid}.jsonl",
+                file_glob=f"rollout-*-{uid_glob}.jsonl",
                 exact_sid=uid,
                 codex_names={},
             )
@@ -1288,7 +1294,7 @@ def _lookup_by_full_uuid(
             hits = _collect_claude_storage_matches(
                 home,
                 matched_by="title_uuid",
-                file_glob=f"{uid}.jsonl",
+                file_glob=f"{uid_glob}.jsonl",
                 fallback_sid=uid,
                 allow_empty_global=True,
             )
@@ -1305,6 +1311,7 @@ def _lookup_by_short_prefix(
 ) -> tuple[SessionMatch | None, RegistryVerdict]:
     prefix = hint.session_token.lower()
     is_short_tag = len(prefix) < 8
+    require_unique = is_short_tag or hint.is_truncated_uuid
     clis = _candidate_clis_for_hint(hint)
 
     # 1. Prefer live /proc foreground root sessions matching the prefix
@@ -1312,7 +1319,7 @@ def _lookup_by_short_prefix(
         c for c in proc_candidates if c.session_id.lower().startswith(prefix) and c.cli in clis
     ]
     if proc_hits:
-        if is_short_tag and len({(c.cli, c.session_id.lower()) for c in proc_hits}) > 1:
+        if require_unique and len({(c.cli, c.session_id.lower()) for c in proc_hits}) > 1:
             return None, RegistryVerdict(ambiguous=True)
         proc_hits.sort(
             key=lambda c: (
@@ -1327,13 +1334,14 @@ def _lookup_by_short_prefix(
     # 2. Prefix match in session storage directories (strictly active/root sessions only)
     dir_hits: list[SessionMatch] = []
     saw_unverified_agy_lock = False
+    prefix_glob = _ci_hex_glob(prefix)
     for cli in clis:
         if cli == "codex":
             dir_hits.extend(
                 _collect_codex_storage_matches(
                     home,
                     matched_by="title_prefix",
-                    file_glob=f"rollout-*-{prefix}*.jsonl",
+                    file_glob=f"rollout-*-{prefix_glob}*.jsonl",
                     sid_prefix=prefix,
                     codex_names={},
                 )
@@ -1376,7 +1384,7 @@ def _lookup_by_short_prefix(
                 _collect_claude_storage_matches(
                     home,
                     matched_by="title_prefix",
-                    file_glob=f"{prefix}*.jsonl",
+                    file_glob=f"{prefix_glob}*.jsonl",
                     sid_prefix=prefix,
                     allow_empty_global=True,
                 )
@@ -1388,9 +1396,9 @@ def _lookup_by_short_prefix(
             if saw_unverified_agy_lock
             else EMPTY_REGISTRY_VERDICT
         )
-    if is_short_tag and saw_unverified_agy_lock:
+    if require_unique and saw_unverified_agy_lock:
         return None, RegistryVerdict(ambiguous=True, agy_owner_unverified=True)
-    if is_short_tag and len({(c.cli, c.session_id.lower()) for c in dir_hits}) > 1:
+    if require_unique and len({(c.cli, c.session_id.lower()) for c in dir_hits}) > 1:
         return None, RegistryVerdict(ambiguous=True)
     dir_hits.sort(key=lambda c: (1 if c.cli == hint.cli else 0, c.jsonl_mtime), reverse=True)
     return dir_hits[0], EMPTY_REGISTRY_VERDICT

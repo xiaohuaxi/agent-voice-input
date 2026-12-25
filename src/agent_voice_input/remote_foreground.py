@@ -218,8 +218,10 @@ def parse_window_host_tag(window_title: str) -> tuple[str | None, bool, bool]:
 
 
 def strip_host_tags_from_title(window_title: str) -> str:
-    if not window_title or "[@" not in window_title:
-        return window_title or ""
+    if not window_title:
+        return ""
+    if "[@" not in window_title:
+        return window_title.strip()
     return re.sub(r"\s*\[@[^\]]*\]", "", window_title).strip()
 
 

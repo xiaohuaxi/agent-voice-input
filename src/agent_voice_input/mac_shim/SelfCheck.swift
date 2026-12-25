@@ -2702,15 +2702,50 @@ private func runPasteGuardSelfCheck() throws -> Int {
         ("PS \\\\server\\share\\[#12345678]", ""),
         ("C:\\work\\[#12345678]", ""),
         ("C:/work/[#12345678]", ""),
+        // Truncated UUID prefixes (arbitrary length 20..35, `...` / U+2026 / hard EOL, trailing dash strip, rightmost priority)
+        ("proj | 0196abcd-1111-4222-8...", "0196abcd-1111-4222-8"),
+        ("proj | 0196abcd-1111-4222-8333\u{2026}", "0196abcd-1111-4222-8333"),
+        ("proj | 0196abcd-1111-4222-8333-...", "0196abcd-1111-4222-8333"),
+        ("proj | 0196abcd-1111-4222-8333-4...", "0196abcd-1111-4222-8333-4"),
+        ("proj | 0196abcd-1111-4222-8333-44444...", "0196abcd-1111-4222-8333-44444"),
+        ("proj | 0196abcd-1111-4222-8333-444444\u{2026} [@devbox]", "0196abcd-1111-4222-8333-444444"),
+        ("proj | 0196abcd-1111-4222-8333-4444444 [@devbox]", "0196abcd-1111-4222-8333-4444444"),
+        ("proj | 0196abcd-1111-4222-8333-44444444444...", "0196abcd-1111-4222-8333-44444444444"),
+        ("proj | 0196abcd-1111-4222-8333-444444444444", "0196abcd-1111-4222-8333-444444444444"),
+        ("ref 11111111-1111-4111-8111-111111111111 | 22222222-2222-4222-8222-22222...", "22222222-2222-4222-8222-22222"),
+        // Negative cases for truncated UUIDs
+        ("proj | 0196abcd-1111-4222-...", ""),
+        ("proj | 0196abcd-1111-4222-\u{2026}", ""),
+        ("proj | 0196abcd-1111-4222-8333-4444....", ""),
+        ("proj | 0196abcd-1111-4222-8333-4444...foo", ""),
+        ("foo-0196abcd-1111-4222-8333-44444...", ""),
+        ("id_0196abcd-1111-4222-8333-44444...", ""),
+        ("/mnt/0196abcd-1111-4222-8333-44444...", ""),
+        ("2026-12-25...", ""),
+        ("deadbeef0123456789abcdef0123456789abcdef", ""),
     ]
     for (raw, want) in tokenCases {
         let got = extractTitleSessionToken(raw)
         try assertPG(got == want, "extractTitleSessionToken(\(raw.debugDescription)) got \(got.debugDescription) want \(want.debugDescription)")
     }
 
+    // 2b. sessionTokensMatch mutual-prefix matrix
+    try assertPG(sessionTokensMatch("0196abcd-1111-4222-8333-444444444444", "0196abcd-1111-4222-8333-44444"), "full vs 29-char trunc UUID")
+    try assertPG(sessionTokensMatch("0196abcd-1111-4222-8333-44444", "0196abcd-1111-4222-8333-444444444444"), "29-char trunc vs full UUID")
+    try assertPG(sessionTokensMatch("0196abcd-1111-4222-8", "0196abcd-1111-4222-8333-444444444444"), "20-char trunc vs full UUID")
+    try assertPG(sessionTokensMatch("0196abcd-1111-4222-8333", "0196abcd-1111-4222-8333-444444"), "23-char vs 30-char trunc UUID")
+    try assertPG(!sessionTokensMatch("0196abcd-1111-4222-8333-44444", "0196abcd-1111-4222-8333-55555"), "diverging trunc UUIDs rejected")
+    try assertPG(!sessionTokensMatch("a1b2c3d4", "a1b2c3"), "plain 8-hex vs 6-hex rejected")
+    try assertPG(!sessionTokensMatch("0196abcd", "0196abcd-1111-4222-8333-444444444444"), "plain 8-hex vs full UUID rejected")
+    try assertPG(!sessionTokensMatch("", "0196abcd-1111-4222-8333-44444"), "empty token rejected")
+
     // 3. matchesPasteTitleExpectation matrix
     try assertPG(matchesPasteTitleExpectation(currentTitle: "claude \u{00b7} repo [#A1B2C3D4] running", expectSessionToken: "a1b2c3d4", expectTitle: ""), "token match ignores dynamic suffix & case")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "claude \u{00b7} repo [#deadbeef]", expectSessionToken: "a1b2c3d4", expectTitle: ""), "token mismatch rejected")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "[ ! ] Action Required | proj | chat | 0196abcd-1111-4222-8333-44444...", expectSessionToken: "0196abcd-1111-4222-8333-444444444444", expectTitle: ""), "Action Required full-to-truncated UUID allowed")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "proj | chat | 0196abcd-1111-4222-8333-444444444444", expectSessionToken: "0196abcd-1111-4222-8333-44444", expectTitle: ""), "truncated-to-full UUID allowed")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "proj | chat | 0196abcd-1111-4222-8333-55555...", expectSessionToken: "0196abcd-1111-4222-8333-44444", expectTitle: ""), "diverging truncated UUID rejected")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "claude [#a1b2c3]", expectSessionToken: "a1b2c3d4", expectTitle: ""), "8-hex vs 6-hex rejected in paste expectation")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "", expectSessionToken: "a1b2c3d4", expectTitle: ""), "empty title fails closed under token expectation")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "[1/2] zsh", expectSessionToken: "a1b2c3d4", expectTitle: ""), "missing token fails closed under token expectation")
     try assertPG(matchesPasteTitleExpectation(currentTitle: "[1/2] \u{2819} zsh", expectSessionToken: "", expectTitle: "[1/2] zsh"), "title match ignores spinner variation")

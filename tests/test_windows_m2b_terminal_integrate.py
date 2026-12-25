@@ -3050,9 +3050,9 @@ class TestWindowsM2BR2Fixes(unittest.TestCase):
             r"(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
             fn_body,
         )
-        # M1: bare UUID branch excludes path separators (/ and \) consistently with Python & Swift
+        # M1 + truncated UUID: bare UUID/truncated prefix branch excludes path separators & identifier chars
         self.assertIn(
-            r"(?i)(?:^|[^0-9a-f/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[^0-9a-f/\\-])",
+            r"(?i)(?:^|[^0-9a-z_/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{4}-[0-9a-f]{12}(?=$|[^0-9a-z_/\\-])|(?:[0-9a-f]{4}-(?:[0-9a-f]{1,11})?|[0-9a-f]{1,4})(?=(?:\.{3}|\u2026)(?:$|[^0-9a-z_./\\-])|$)))",
             fn_body,
         )
 

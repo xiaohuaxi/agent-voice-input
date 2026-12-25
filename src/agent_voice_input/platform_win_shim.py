@@ -21,6 +21,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
+from ._remote_probe import _is_uuid_or_trunc_token
 from .app_scope import (
     WINDOWS_TERMINALS,
     is_dedicated_ssh_client_window,
@@ -110,7 +111,10 @@ def _build_win_paste_title_guards(origin_window: ForegroundWindow | None) -> tup
     kind, val = anchor
     if kind == "tok":
         tok, host_tag, cli = val
-        return True, {"expect_session_token": tok, "expect_host_tag": host_tag, "expect_cli": cli}
+        guards = {"expect_session_token": tok, "expect_host_tag": host_tag}
+        if cli or not _is_uuid_or_trunc_token(tok):
+            guards["expect_cli"] = cli
+        return True, guards
     if kind == "shell":
         return True, {"expect_shell_title": str(val)}
     return True, {"expect_title": str(val)}

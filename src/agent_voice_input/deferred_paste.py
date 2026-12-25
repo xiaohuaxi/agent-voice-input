@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 
+from ._remote_probe import _is_uuid_or_trunc_token
 from .app_scope import (
     GHOSTTY_BUNDLE_ID, MACOS_TERMINAL_BUNDLE_IDS, MACOS_TERMINALS,
     is_dedicated_ssh_client_window, is_windows_terminal_process, normalize_app_token,
@@ -16,9 +17,35 @@ from .app_scope import (
 from .cancel import CancelToken
 from .platform_common import DeferredProbeResult, ForegroundWindow, normalize_terminal_title_for_drift
 from .remote_foreground import is_explicit_windows_shell_title, parse_window_host_tag
-from .session_model import parse_window_title_hint
+from .session_model import TitleHint, parse_window_title_hint
 
 TargetKey = tuple[Any, ...]
+# Deliberate exception: normalize full & truncated UUIDs to an immutable 20-char slot anchor
+# (matching the parser's minimum accepted truncated length `8-4-4-` + 1 hex). Under a single-user
+# desktop boundary, >=20-char UUID prefix collisions within the same window/pane are out of contract
+# (UUIDv7 encodes a 48-bit ms timestamp + 14-bit random field before char 20), while final paste
+# guards still compare each item's full raw origin token via mutual-prefix matching.
+UUID_SLOT_ANCHOR_LEN = 20
+
+
+def _slot_token(tok: str) -> str:
+    """Return immutable slot anchor token (20-char prefix for UUID/trunc UUID, verbatim otherwise)."""
+    clean = (tok or "").strip().lower()
+    return clean[:UUID_SLOT_ANCHOR_LEN] if _is_uuid_or_trunc_token(clean) else clean
+
+
+def _slot_cli(hint: TitleHint) -> str:
+    """Return CLI anchor component; omit inferred CLI for bare (non-explicit) UUID tokens."""
+    if (hint.is_full_uuid or hint.is_truncated_uuid) and not hint.explicit_cli:
+        return ""
+    return (hint.cli or "").strip().lower()
+
+
+def _windows_slot_anchor(anchor: tuple[str, Any] | None) -> tuple[str, Any] | None:
+    if anchor is not None and anchor[0] == "tok":
+        tok, host, cli = anchor[1]
+        return ("tok", (_slot_token(tok), host, cli))
+    return anchor
 
 
 def _deferred_target_label(origin_win: ForegroundWindow, channel: str = "") -> str:
@@ -71,7 +98,7 @@ def extract_windows_title_anchor(window_title: str) -> tuple[str, Any] | None:
     if host_ambiguous or host_malformed:
         return None
     if (hint := parse_window_title_hint(window_title)) is not None:
-        return ("tok", (hint.session_token.strip().lower(), (hint.host_tag or "").strip().lower(), (hint.cli or "").strip().lower()))
+        return ("tok", (hint.session_token.strip().lower(), (hint.host_tag or "").strip().lower(), _slot_cli(hint)))
     if shell := normalize_explicit_windows_shell_title(window_title):
         return ("shell", shell)
     norm = normalize_terminal_title_for_drift(window_title)
@@ -92,7 +119,7 @@ def _macos_session_anchor(origin_win: ForegroundWindow) -> tuple[str, str, str] 
     for raw in (origin_win.title, origin_win.raw_ax_title):
         if (hint := parse_window_title_hint(raw or "")) is not None:
             host_part = "__ambiguous__" if hint.host_tag_ambiguous else (hint.host_tag or "").strip().lower()
-            return (hint.session_token.strip().lower(), host_part, (hint.cli or "").strip().lower())
+            return (_slot_token(hint.session_token), host_part, _slot_cli(hint))
     return ""
 
 
@@ -123,7 +150,7 @@ def windows_deferred_target_key(origin_win: ForegroundWindow) -> TargetKey | Non
     proc = normalize_app_token(origin_win.process)
     if not (is_windows_terminal_process(proc) or is_dedicated_ssh_client_window(origin_win, is_windows=True)):
         return None
-    anchor = extract_windows_title_anchor(origin_win.title)
+    anchor = _windows_slot_anchor(extract_windows_title_anchor(origin_win.title))
     return None if anchor is None else ("win_term", int(origin_win.pid), int(origin_win.hwnd), proc, anchor[0], anchor[1])
 
 
@@ -144,7 +171,7 @@ def windows_probe_matches_target_key(probe: DeferredProbeResult, key: TargetKey)
     _, pid, hwnd, proc_norm, anchor_kind, anchor_val = key
     if probe.app_pid != pid or probe.hwnd != hwnd or (probe.process and normalize_app_token(probe.process) != proc_norm):
         return False
-    return extract_windows_title_anchor(probe.title) == (anchor_kind, anchor_val)
+    return _windows_slot_anchor(extract_windows_title_anchor(probe.title)) == (anchor_kind, anchor_val)
 
 
 @dataclass(frozen=True, slots=True)
@@ -772,8 +799,20 @@ class PendingDeliveryMailbox:
         if len(ready) <= 1:
             return ready[0][0] if ready else None
         if (cur_hint := parse_window_title_hint(probe.title or "")) is not None:
-            cur_tok = cur_hint.session_token.strip().lower()
-            hit = next((k for k, h in ready if (oh := parse_window_title_hint(h.origin_win.title or "") or parse_window_title_hint(h.origin_win.raw_ax_title or "")) is not None and oh.session_token.strip().lower() == cur_tok), None)
+            cur_slot_tok = _slot_token(cur_hint.session_token)
+            hit = next(
+                (
+                    k
+                    for k, h in ready
+                    if (
+                        oh := parse_window_title_hint(h.origin_win.title or "")
+                        or parse_window_title_hint(h.origin_win.raw_ax_title or "")
+                    )
+                    is not None
+                    and _slot_token(oh.session_token) == cur_slot_tok
+                ),
+                None,
+            )
             if hit is not None:
                 return hit
         if cur_norm := normalize_terminal_title_for_drift(probe.title or ""):

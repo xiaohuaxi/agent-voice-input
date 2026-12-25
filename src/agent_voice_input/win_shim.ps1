@@ -317,6 +317,17 @@ function Get-TitleHostTag([string]$title) {
     if ($seen.Count -ne 1) { return "__ambiguous__" }
     return [string]@($seen.Keys)[0]
 }
+function Test-SessionTokensMatch([string]$a, [string]$b) {
+    $na = if ($null -eq $a) { "" } else { $a.Trim().ToLowerInvariant() }
+    $nb = if ($null -eq $b) { "" } else { $b.Trim().ToLowerInvariant() }
+    if ($na -eq "" -or $nb -eq "") { return $false }
+    if ($na -eq $nb) { return $true }
+    $uuidOrTruncRe = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{1,4}|[0-9a-f]{4}-[0-9a-f]{1,12})$'
+    if ([regex]::IsMatch($na, $uuidOrTruncRe) -and [regex]::IsMatch($nb, $uuidOrTruncRe)) {
+        return ($na.StartsWith($nb, [System.StringComparison]::Ordinal) -or $nb.StartsWith($na, [System.StringComparison]::Ordinal))
+    }
+    return $false
+}
 function Test-WinPasteTargetMatch(
     [long]$curHwnd, [int]$curPid, [string]$curProc, [string]$curTitle,
     [long]$targetHwnd, [int]$expectPid, [string]$expectProc, [bool]$expectTerm,
@@ -330,7 +341,7 @@ function Test-WinPasteTargetMatch(
     $pNorm = ($curProc -replace '\.exe$','').ToLowerInvariant()
     if ($expectProc -ne "" -and $pNorm -ne $expectProc) { return $false }
     if ($expectTerm -and ($allowedTerminals -notcontains $pNorm)) { return $false }
-    if ($expectTok -ne "" -and (Get-TitleSessionToken $curTitle) -ne $expectTok) { return $false }
+    if ($expectTok -ne "" -and -not (Test-SessionTokensMatch (Get-TitleSessionToken $curTitle) $expectTok)) { return $false }
     if ($hasExpectHostTag -and (Get-TitleHostTag $curTitle) -ne $expectHostTag) { return $false }
     if ($hasExpectCli -and (Get-TitleSessionCli $curTitle) -ne $expectCli) { return $false }
     if ($expectShell -ne "" -and (Get-NormalizedWindowsShellTitle $curTitle) -ne $expectShell) { return $false }
@@ -373,8 +384,8 @@ function Get-TitleSessionToken([string]$title) {
     if ($m1.Count -gt 0) { return $m1[$m1.Count - 1].Groups[2].Value.ToLowerInvariant() }
     $m2 = [regex]::Matches($clean, '(?i)\[[#\u00a7]([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{6,36})\](?=$|[^0-9A-Za-z_])')
     if ($m2.Count -gt 0) { return $m2[$m2.Count - 1].Groups[1].Value.ToLowerInvariant() }
-    $m3 = [regex]::Matches($clean, '(?i)(?:^|[^0-9a-f/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[^0-9a-f/\\-])')
-    if ($m3.Count -gt 0) { return $m3[$m3.Count - 1].Groups[1].Value.ToLowerInvariant() }
+    $m3 = [regex]::Matches($clean, '(?i)(?:^|[^0-9a-z_/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{4}-[0-9a-f]{12}(?=$|[^0-9a-z_/\\-])|(?:[0-9a-f]{4}-(?:[0-9a-f]{1,11})?|[0-9a-f]{1,4})(?=(?:\.{3}|\u2026)(?:$|[^0-9a-z_./\\-])|$)))')
+    if ($m3.Count -gt 0) { return $m3[$m3.Count - 1].Groups[1].Value.TrimEnd('-').ToLowerInvariant() }
     return ""
 }
 function Get-TitleSessionCli([string]$title) {
@@ -397,7 +408,7 @@ function Get-TitleSessionCli([string]$title) {
     $m2 = [regex]::Matches($clean, '(?i)\[[#\u00a7]([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{6,36})\](?=$|[^0-9A-Za-z_])')
     $isUuid = $false
     if ($m2.Count -eq 0) {
-        $m3 = [regex]::Matches($clean, '(?i)(?:^|[^0-9a-f/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[^0-9a-f/\\-])')
+        $m3 = [regex]::Matches($clean, '(?i)(?:^|[^0-9a-z_/\\-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{4}-[0-9a-f]{12}(?=$|[^0-9a-z_/\\-])|(?:[0-9a-f]{4}-(?:[0-9a-f]{1,11})?|[0-9a-f]{1,4})(?=(?:\.{3}|\u2026)(?:$|[^0-9a-z_./\\-])|$)))')
         if ($m3.Count -eq 0) { return "" }
         $isUuid = $true
     }
@@ -508,6 +519,24 @@ if ($Mode -eq "self-check") {
         if ((Get-TitleSessionToken "codex 0196abcd-1111-4222-8333-444444444444") -ne "0196abcd-1111-4222-8333-444444444444") { throw "Get-TitleSessionToken standalone codex UUID failed" }
         if ((Get-TitleSessionToken "0196abcd-1111-4222-8333-444444444444 - codex") -ne "0196abcd-1111-4222-8333-444444444444") { throw "Get-TitleSessionToken leading standalone codex UUID failed" }
         if ((Get-TitleSessionToken "dev@box:/mnt/12345678-1111-4222-8333-444444444444 [codex:#a1b2c3d4]") -ne "a1b2c3d4") { throw "Get-TitleSessionToken explicit cli tag with path UUID failed" }
+        $ell = [string]([char]0x2026)
+        if ((Get-TitleSessionToken "proj | 0196abcd-1111-4222-8...") -ne "0196abcd-1111-4222-8") { throw "Get-TitleSessionToken 20-char trunc UUID failed" }
+        if ((Get-TitleSessionToken ("proj | 0196abcd-1111-4222-8333" + $ell)) -ne "0196abcd-1111-4222-8333") { throw "Get-TitleSessionToken 23-char ellipsis trunc UUID failed" }
+        if ((Get-TitleSessionToken "proj | 0196abcd-1111-4222-8333-...") -ne "0196abcd-1111-4222-8333") { throw "Get-TitleSessionToken 24-char trailing dash strip failed" }
+        if ((Get-TitleSessionToken "proj | 0196abcd-1111-4222-8333-44444...") -ne "0196abcd-1111-4222-8333-44444") { throw "Get-TitleSessionToken 29-char trunc UUID failed" }
+        if ((Get-TitleSessionToken "proj | 0196abcd-1111-4222-8333-44444 [@devbox]") -ne "0196abcd-1111-4222-8333-44444") { throw "Get-TitleSessionToken hard trunc UUID before host tag failed" }
+        if ((Get-TitleSessionToken "proj | 0196abcd-1111-4222-8333-44444444444...") -ne "0196abcd-1111-4222-8333-44444444444") { throw "Get-TitleSessionToken 35-char trunc UUID failed" }
+        if ((Get-TitleSessionToken "proj | 0196abcd-1111-4222-...") -ne "") { throw "Get-TitleSessionToken 19-char short prefix must be rejected" }
+        if ((Get-TitleSessionToken "proj | 0196abcd-1111-4222-8333-4444....") -ne "") { throw "Get-TitleSessionToken 4-dot suffix must be rejected" }
+        if ((Get-TitleSessionToken "proj | 0196abcd-1111-4222-8333-4444...foo") -ne "") { throw "Get-TitleSessionToken ellipsis word suffix must be rejected" }
+        if ((Get-TitleSessionToken "foo-0196abcd-1111-4222-8333-44444...") -ne "") { throw "Get-TitleSessionToken hyphenated prefix must be rejected" }
+        if ((Get-TitleSessionToken "ref 11111111-1111-4111-8111-111111111111 | 22222222-2222-4222-8222-22222...") -ne "22222222-2222-4222-8222-22222") { throw "Get-TitleSessionToken rightmost trunc UUID priority failed" }
+        if ((Get-TitleSessionCli "proj | my-chat | 0196abcd-1111-4222-8333-44444...") -ne "codex") { throw "Get-TitleSessionCli trunc UUID default codex failed" }
+        if (-not (Test-SessionTokensMatch "0196abcd-1111-4222-8333-444444444444" "0196abcd-1111-4222-8333-44444")) { throw "Test-SessionTokensMatch full vs trunc failed" }
+        if (-not (Test-SessionTokensMatch "0196abcd-1111-4222-8333" "0196abcd-1111-4222-8333-44444")) { throw "Test-SessionTokensMatch trunc vs trunc failed" }
+        if (Test-SessionTokensMatch "a1b2c3d4" "a1b2c3") { throw "Test-SessionTokensMatch must reject 8-hex vs 6-hex" }
+        if (Test-SessionTokensMatch "0196abcd" "0196abcd-1111-4222-8333-444444444444") { throw "Test-SessionTokensMatch must reject 8-hex vs full UUID" }
+        if (Test-SessionTokensMatch "0196abcd-1111-4222-8333-44444" "0196abcd-1111-4222-8333-55555") { throw "Test-SessionTokensMatch must reject diverging trunc UUIDs" }
         if ((Get-NormalizedWindowsShellTitle "pwsh | C:/repoA") -ne "pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle pwsh failed" }
         if ((Get-NormalizedWindowsShellTitle "[1/2] Administrator: pwsh | C:\repoA") -ne "[1/2] pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle admin pwsh failed" }
         if ((Get-NormalizedWindowsShellTitle "[1/2] pwsh | C:\repoA") -eq (Get-NormalizedWindowsShellTitle "[2/2] pwsh | C:\repoA")) { throw "Get-NormalizedWindowsShellTitle distinct tab indices collided" }
@@ -630,6 +659,15 @@ if ($Mode -eq "self-check") {
         }
         if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3d4] [@devbox] [@trunc" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "devbox" "" "" "" $scAllowed $true "codex") {
             throw "Test-WinPasteTargetMatch trailing unclosed host vs remote guard failed"
+        }
+        if (-not (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "[ ! ] Action Required | proj | chat | 0196abcd-1111-4222-8333-44444..." 100L 42 "windowsterminal" $true "0196abcd-1111-4222-8333-444444444444" $true "" "" "" "" $scAllowed $true "codex")) {
+            throw "Test-WinPasteTargetMatch Action Required truncated UUID transition failed"
+        }
+        if (-not (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "proj | chat | 0196abcd-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "0196abcd-1111-4222-8333-44444" $true "" "" "" "" $scAllowed $true "codex")) {
+            throw "Test-WinPasteTargetMatch truncated-to-full UUID transition failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch must reject 8-hex vs 6-hex"
         }
         $realClipOk = $false
         if ($RealClipboard) {

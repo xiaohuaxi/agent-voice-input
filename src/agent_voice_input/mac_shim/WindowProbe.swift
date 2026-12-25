@@ -606,7 +606,10 @@ private let kHashTagRe = try! NSRegularExpression(
     pattern: "\\[[#\\u00a7]([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{6,36})\\](?=$|[^0-9A-Za-z_])"
 )
 private let kFullUuidRe = try! NSRegularExpression(
-    pattern: "(?:^|[^0-9a-fA-F/\\\\-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=$|[^0-9a-fA-F/\\\\-])"
+    pattern: "(?:^|[^0-9A-Za-z_/\\\\-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-(?:[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=$|[^0-9A-Za-z_/\\\\-])|(?:[0-9a-fA-F]{4}-(?:[0-9a-fA-F]{1,11})?|[0-9a-fA-F]{1,4})(?=(?:\\.{3}|\\u2026)(?:$|[^0-9A-Za-z_./\\\\-])|$)))"
+)
+private let kUuidOrTruncPrefixRe = try! NSRegularExpression(
+    pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{1,4}|[0-9a-f]{4}-[0-9a-f]{1,12})$"
 )
 
 func normalizeTerminalTitleForDrift(_ title: String) -> String {
@@ -696,10 +699,28 @@ func extractTitleSessionToken(_ title: String) -> String {
     for re in [kPrefixedTagRe, kHashTagRe, kFullUuidRe] {
         let matches = re.matches(in: clean, range: full)
         if let last = matches.last, last.numberOfRanges > 1 {
-            return ns.substring(with: last.range(at: 1)).lowercased()
+            var tok = ns.substring(with: last.range(at: 1)).lowercased()
+            while tok.hasSuffix("-") {
+                tok.removeLast()
+            }
+            return tok
         }
     }
     return ""
+}
+
+func sessionTokensMatch(_ a: String, _ b: String) -> Bool {
+    let na = a.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let nb = b.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if na.isEmpty || nb.isEmpty { return false }
+    if na == nb { return true }
+    let ra = NSRange(location: 0, length: (na as NSString).length)
+    let rb = NSRange(location: 0, length: (nb as NSString).length)
+    if kUuidOrTruncPrefixRe.firstMatch(in: na, range: ra) != nil
+        && kUuidOrTruncPrefixRe.firstMatch(in: nb, range: rb) != nil {
+        return na.hasPrefix(nb) || nb.hasPrefix(na)
+    }
+    return false
 }
 
 func matchesPasteTitleExpectation(
@@ -710,7 +731,7 @@ func matchesPasteTitleExpectation(
     let expTok = expectSessionToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if !expTok.isEmpty {
         let curTok = extractTitleSessionToken(currentTitle)
-        return !curTok.isEmpty && curTok == expTok
+        return !curTok.isEmpty && sessionTokensMatch(curTok, expTok)
     }
     let expTitle = expectTitle.trimmingCharacters(in: kTitleAsciiWsSet)
     if !expTitle.isEmpty {

@@ -9582,10 +9582,29 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             "PS //server/share/[#12345678]",
             r"C:\work\[#12345678]",
             "C:/work/[#12345678]",
+            # Truncated UUID prefixes (arbitrary 20..35 lengths, `...` / `…` / hard EOL, rightmost priority) & negatives
+            "proj | 0196abcd-1111-4222-8...",
+            "proj | 0196abcd-1111-4222-8333\u2026",
+            "proj | 0196abcd-1111-4222-8333-...",
+            "proj | 0196abcd-1111-4222-8333-4...",
+            "proj | 0196abcd-1111-4222-8333-44444...",
+            "proj | 0196abcd-1111-4222-8333-444444\u2026 [@devbox]",
+            "proj | 0196abcd-1111-4222-8333-4444444 [@devbox]",
+            "proj | 0196abcd-1111-4222-8333-44444444444...",
+            "ref 11111111-1111-4111-8111-111111111111 | 22222222-2222-4222-8222-22222...",
+            "proj | 0196abcd-1111-4222-...",
+            "proj | 0196abcd-1111-4222-8333-4444....",
+            "proj | 0196abcd-1111-4222-8333-4444...foo",
+            "foo-0196abcd-1111-4222-8333-44444...",
+            "id_0196abcd-1111-4222-8333-44444...",
+            "/mnt/0196abcd-1111-4222-8333-44444...",
+            "2026-12-25...",
+            "deadbeef0123456789abcdef0123456789abcdef",
         ]
         conflict_pairs: list[tuple[str, str]] = [
             ("claude [#aaaa1111]", "claude [#AAAA1111] [@devbox]"),
             ("claude [#aaaa1111]", "claude [#bbbb2222]"),
+            ("claude [#a1b2c3d4]", "claude [#a1b2c3]"),
             ("claude [claude:#DEADBEEF]", "codex [#deadbeef]"),
             ("claude [claude:#DEADBEEF]", "codex [#cafebabe]"),
             ("claude [#aaaa1111]", "zsh"),
@@ -9593,23 +9612,27 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             ("claude [#aaaa1111]", "[1/2] dev@box:/mnt/12345678-1111-4222-8333-444444444444"),
             ("codex 11111111-1111-1111-1111-111111111111", "codex 22222222-2222-2222-2222-222222222222"),
             ("codex 11111111-1111-1111-1111-111111111111", "codex 11111111-1111-1111-1111-111111111111 [@box]"),
+            ("proj | 0196abcd-1111-4222-8333-444444444444", "[ ! ] Action Required | proj | 0196abcd-1111-4222-8333-44444..."),
+            ("[ ! ] Action Required | proj | 0196abcd-1111-4222-8333-44444...", "proj | 0196abcd-1111-4222-8333-444444444444"),
+            ("proj | 0196abcd-1111-4222-8333-44444...", "proj | 0196abcd-1111-4222-8333-55555..."),
+            ("codex [#0196abcd]", "proj | 0196abcd-1111-4222-8333-444444444444"),
             ("zsh", "claude [#bbbb2222]"),
         ]
         diff_harness = (
             "function run(argv) {\n"
             f"    var __titles = {json.dumps(diff_titles)};\n"
             f"    var __pairs = {json.dumps(conflict_pairs)};\n"
-            "    var __extract = (function() {\n"
+            "    var __fns = (function() {\n"
             f"{_GHOSTTY_INPUT_SCRIPT}\n"
-            "        return extractTitleSessionToken;\n"
+            "        return {extract: extractTitleSessionToken, match: sessionTokensMatch};\n"
             "    })();\n"
             "    var __toks = [];\n"
-            "    for (var i = 0; i < __titles.length; i++) __toks.push(__extract(__titles[i]));\n"
+            "    for (var i = 0; i < __titles.length; i++) __toks.push(__fns.extract(__titles[i]));\n"
             "    var __conflicts = [];\n"
             "    for (var j = 0; j < __pairs.length; j++) {\n"
-            "        var oTok = __extract(__pairs[j][0]);\n"
-            "        var cTok = __extract(__pairs[j][1]);\n"
-            "        __conflicts.push(Boolean(oTok && cTok && cTok !== oTok));\n"
+            "        var oTok = __fns.extract(__pairs[j][0]);\n"
+            "        var cTok = __fns.extract(__pairs[j][1]);\n"
+            "        __conflicts.push(Boolean(oTok && cTok && !__fns.match(cTok, oTok)));\n"
             "    }\n"
             "    return JSON.stringify({tokens: __toks, conflicts: __conflicts});\n"
             "}\n"

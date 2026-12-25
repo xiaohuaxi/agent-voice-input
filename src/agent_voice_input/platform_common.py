@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Protocol
 
+from ._remote_probe import session_tokens_match
 from ._shim_transport import (
     ReverseTcpShimTransport,
     ShimHandshakeError,
@@ -204,7 +205,7 @@ def is_terminal_title_drifted(
     o_tok = (origin_token or "").strip().lower()
     c_tok = (current_token or "").strip().lower()
     if o_tok:
-        return (not c_tok) or (o_tok != c_tok)
+        return (not c_tok) or (not session_tokens_match(o_tok, c_tok))
     o_norm = normalize_terminal_title_for_drift(origin_title)
     if not o_norm:
         return False

@@ -163,11 +163,56 @@ _PREFIXED_TAG_RE = re.compile(
 _HASH_TAG_RE = re.compile(
     r"\[[#§]([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{6,36})\](?=$|[^0-9A-Za-z_])"
 )
-# Exclude bare UUIDs immediately adjacent to path separators (/ or \) so directory
-# segments like `/mnt/<uuid>`, `C:\work\<uuid>`, or `~/<uuid>/sub` are not mistaken for Codex thread IDs.
+# Exclude bare UUIDs immediately adjacent to path separators (/ or \) or identifier characters
+# so directory segments like `/mnt/<uuid>`, `C:\work\<uuid>`, `~/<uuid>/sub`, or `foo-<uuid>`
+# are not mistaken for Codex thread IDs. Supports full 36-char UUIDs and arbitrary valid truncated
+# UUID prefixes (`8-4-4-` + >=1 hex char in segment 4, length 20..35) followed by `...`/`…` or `$`.
 _FULL_UUID_RE = re.compile(
-    r"(?:^|[^0-9a-fA-F/\\-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=$|[^0-9a-fA-F/\\-])"
+    r"(?:^|[^0-9A-Za-z_/\\-])("
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"(?:[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=$|[^0-9A-Za-z_/\\-])"
+    r"|(?:[0-9a-fA-F]{4}-(?:[0-9a-fA-F]{1,11})?|[0-9a-fA-F]{1,4})"
+    r"(?=(?:\.{3}|" + "\u2026" + r")(?:$|[^0-9A-Za-z_./\\-])|$)))"
 )
+_UUID_OR_TRUNC_PREFIX_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{1,4}|[0-9a-f]{4}-[0-9a-f]{1,12})$"
+)
+
+
+def _is_uuid_or_trunc_token(tok: str) -> bool:
+    """Return True iff ``tok`` is a canonical 36-char UUID or valid truncated UUID prefix."""
+    clean = (tok or "").strip().lower()
+    return bool(_UUID_OR_TRUNC_PREFIX_RE.match(clean))
+
+
+def _is_trunc_uuid_token(tok: str) -> bool:
+    """Return True iff ``tok`` is a canonical truncated UUID prefix (not a full 36-char UUID)."""
+    clean = (tok or "").strip().lower()
+    return bool(len(clean) < 36 and _UUID_OR_TRUNC_PREFIX_RE.match(clean))
+
+
+def _ci_hex_glob(hex_str: str) -> str:
+    """Return a case-insensitive glob pattern for hex/UUID filename prefix matching."""
+    return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in hex_str)
+
+
+def session_tokens_match(a: str, b: str) -> bool:
+    """Return True iff ``a`` and ``b`` represent the same session token.
+
+    Mutual-prefix equivalence applies ONLY when BOTH normalized tokens match the canonical
+    UUID or valid truncated UUID prefix pattern (`8-4-4-` + >=1 hex char). Plain short tags
+    like `[#a1b2c3d4]` vs `[#a1b2c3]` or `[#a1b2c3d4]` vs a full UUID strictly require exact
+    equality and never prefix-match.
+    """
+    na = (a or "").strip().lower()
+    nb = (b or "").strip().lower()
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if _UUID_OR_TRUNC_PREFIX_RE.match(na) and _UUID_OR_TRUNC_PREFIX_RE.match(nb):
+        return na.startswith(nb) or nb.startswith(na)
+    return False
 _WORD_CLI_RE = re.compile(
     r"(?:^|[\s\[\(\{·|:])(agy|antigravity|claude|codex)(?=$|[\s\]\)\}·|:])",
     re.IGNORECASE,
@@ -2239,22 +2284,29 @@ def _read_trusted_registry_json(reg_file: Path) -> dict[str, Any] | None:
 
 def _parse_title_hint(title: str) -> tuple[str, bool, str | None, bool]:
     """Return ``(token, is_full_uuid, cli, explicit_cli)``."""
-    if not title or not title.strip():
+    if not title:
         return "", False, None, False
-    pm = list(_PREFIXED_TAG_RE.finditer(title))
+    clean = (
+        re.sub(r"\s*\[@[^\]]*\]", "", title).strip()
+        if "[@" in title
+        else title.strip()
+    )
+    if not clean:
+        return "", False, None, False
+    pm = list(_PREFIXED_TAG_RE.finditer(clean))
     if pm:
         m = pm[-1]
         cli = m.group(1).lower()
         tok = m.group(2).lower()
         return tok, bool(_STRICT_UUID_RE.match(tok)), cli, True
-    hm = list(_HASH_TAG_RE.finditer(title))
+    hm = list(_HASH_TAG_RE.finditer(clean))
     if hm:
         tok = hm[-1].group(1).lower()
-        return tok, bool(_STRICT_UUID_RE.match(tok)), _infer_cli_word(title), False
-    um = list(_FULL_UUID_RE.finditer(title))
+        return tok, bool(_STRICT_UUID_RE.match(tok)), _infer_cli_word(clean), False
+    um = list(_FULL_UUID_RE.finditer(clean))
     if um:
-        tok = um[-1].group(1).lower()
-        return tok, True, (_infer_cli_word(title) or "codex"), False
+        tok = um[-1].group(1).rstrip("-").lower()
+        return tok, bool(_STRICT_UUID_RE.match(tok)), (_infer_cli_word(clean) or "codex"), False
     return "", False, None, False
 
 
@@ -2750,7 +2802,7 @@ def _scan_remote_registry_token(
     p8 = tok[:8]
     if not _HEX_PREFIX_RE.match(p8):
         return None, False, False, set()
-    is_short_tag = len(tok) < 8
+    require_unique = len(tok) < 8 or _is_trunc_uuid_token(tok)
     reg_hits: list[tuple[int, int, float, dict[str, Any]]] = []
     agy_blocked = False
     agy_hard_reject = False
@@ -2788,7 +2840,7 @@ def _scan_remote_registry_token(
                     continue
                 matched_records.append((d_idx, c_rank, c, sid, rec))
                 distinct_sessions.add((c, sid))
-    if is_short_tag and len(distinct_sessions) > 1:
+    if require_unique and len(distinct_sessions) > 1:
         if ambiguous_out is not None:
             ambiguous_out.append(True)
         has_agy = any(c == "agy" for c, _ in distinct_sessions)
@@ -2822,7 +2874,7 @@ def _lookup_by_token(
     codex_names: Mapping[str, str],
 ) -> dict[str, Any] | None:
     tok = token.lower()
-    is_short_tag = len(tok) < 8
+    require_unique = len(tok) < 8 or _is_trunc_uuid_token(tok)
     clis = (cli_hint,) if (explicit_cli and cli_hint) else _ordered_clis(cli_hint)
 
     # 1. Trusted 0600 runtime session registry (valid hits beat negative evidence; fail-closed if none)
@@ -2850,7 +2902,7 @@ def _lookup_by_token(
     proc_cands = _scan_proc_candidates(home, proc_root, codex_names=codex_names)
     proc_hits = [c for c in proc_cands if c["session_id"].lower().startswith(tok) and c["cli"] in clis]
     if proc_hits:
-        if is_short_tag and len({(c["cli"], c["session_id"].lower()) for c in proc_hits}) > 1:
+        if require_unique and len({(c["cli"], c["session_id"].lower()) for c in proc_hits}) > 1:
             return None
         proc_hits.sort(
             key=lambda c: (
@@ -2869,11 +2921,12 @@ def _lookup_by_token(
     seen_short_ids: set[tuple[str, str]] = set()
     short_scan_truncated = False
     saw_unverified_agy_lock = False
+    tok_glob = _ci_hex_glob(tok)
     for c in clis:
         if c == "codex":
-            pat = str(home / ".codex" / "sessions" / "*" / "*" / "*" / f"rollout-*-{tok}*.jsonl")
+            pat = str(home / ".codex" / "sessions" / "*" / "*" / "*" / f"rollout-*-{tok_glob}*.jsonl")
             raw_files = sorted(glob.glob(pat), key=_safe_mtime, reverse=True)
-            if is_short_tag:
+            if require_unique:
                 if len(raw_files) > _SHORT_TAG_STORAGE_SCAN_LIMIT:
                     short_scan_truncated = True
                     scan_files = raw_files[:_SHORT_TAG_STORAGE_SCAN_LIMIT]
@@ -2899,14 +2952,14 @@ def _lookup_by_token(
                             "thread_name": codex_names.get(sid, ""),
                         }
                     )
-                    if is_short_tag:
+                    if require_unique:
                         seen_short_ids.add(("codex", sid.lower()))
                         if len(seen_short_ids) > 1:
                             return None
         elif c == "claude":
-            pat = str(home / ".claude" / "projects" / "*" / f"{tok}*.jsonl")
+            pat = str(home / ".claude" / "projects" / "*" / f"{tok_glob}*.jsonl")
             raw_files = sorted(glob.glob(pat), key=_safe_mtime, reverse=True)
-            if is_short_tag:
+            if require_unique:
                 if len(raw_files) > _SHORT_TAG_STORAGE_SCAN_LIMIT:
                     short_scan_truncated = True
                     scan_files = raw_files[:_SHORT_TAG_STORAGE_SCAN_LIMIT]
@@ -2932,7 +2985,7 @@ def _lookup_by_token(
                             "thread_name": "",
                         }
                     )
-                    if is_short_tag:
+                    if require_unique:
                         seen_short_ids.add(("claude", sid.lower()))
                         if len(seen_short_ids) > 1:
                             return None
@@ -2940,7 +2993,7 @@ def _lookup_by_token(
             pdir = home / ".gemini" / "antigravity-cli" / "presence"
             pdir_state = _probe_path_state(pdir, want_dir=True)
             if pdir_state == "error":
-                if is_short_tag:
+                if require_unique:
                     saw_unverified_agy_lock = True
             elif pdir_state == "ok":
                 raw_locks: list[Path] = []
@@ -2956,11 +3009,11 @@ def _lookup_by_token(
                 except (FileNotFoundError, NotADirectoryError):
                     raw_locks = []
                 except OSError:
-                    if is_short_tag:
+                    if require_unique:
                         saw_unverified_agy_lock = True
                     raw_locks = []
                 raw_locks.sort()
-                if is_short_tag and len(raw_locks) > _SHORT_TAG_STORAGE_SCAN_LIMIT:
+                if require_unique and len(raw_locks) > _SHORT_TAG_STORAGE_SCAN_LIMIT:
                     short_scan_truncated = True
                     scan_locks = raw_locks[:_SHORT_TAG_STORAGE_SCAN_LIMIT]
                 else:
@@ -2971,7 +3024,7 @@ def _lookup_by_token(
                         continue
                     lf_state = _probe_path_state(lf, allow_symlink=False)
                     if lf_state == "error":
-                        if is_short_tag:
+                        if require_unique:
                             saw_unverified_agy_lock = True
                         continue
                     if lf_state != "ok" or not _is_path_under_dir(lf, pdir):
@@ -2980,7 +3033,7 @@ def _lookup_by_token(
                         if not _is_flock_held(lf):
                             continue
                     except (NotImplementedError, OSError):
-                        if is_short_tag:
+                        if require_unique:
                             saw_unverified_agy_lock = True
                         continue
                     ok_tp, safe_tp = _validate_remote_agy_transcript(home, cid)
@@ -2997,13 +3050,13 @@ def _lookup_by_token(
                                 "thread_name": "",
                             }
                         )
-                        if is_short_tag:
+                        if require_unique:
                             seen_short_ids.add(("agy", cid))
                             if len(seen_short_ids) > 1:
                                 return None
     if not dir_hits:
         return None
-    if is_short_tag and (len(seen_short_ids) > 1 or short_scan_truncated or saw_unverified_agy_lock):
+    if require_unique and (len(seen_short_ids) > 1 or short_scan_truncated or saw_unverified_agy_lock):
         return None
     dir_hits.sort(key=lambda c: (1 if c["cli"] == cli_hint else 0, c["jsonl_mtime"]), reverse=True)
     return dir_hits[0]
@@ -4941,7 +4994,7 @@ def _resolve_remote_session(
                 or (len(pane_base) >= 2 and pane_base in title_low)
             )
         )
-        tok_matches_pane_title = bool(raw_tok and p_tok and raw_tok == p_tok)
+        tok_matches_pane_title = bool(raw_tok and p_tok and session_tokens_match(raw_tok, p_tok))
         pane_bound_to_req = cwd_matches_pane or title_binds_pane or tok_matches_pane_title
         if pane_bound_to_req and (not target_cwd or not pane_cwd or cwd_matches_pane):
             pane_pids = _collect_descendants(proc_root, tmux_pane["pane_pid"])
@@ -4992,7 +5045,10 @@ def _resolve_remote_session(
                         and not (agy_blocked and c["cli"] == "agy")
                     ]
                     if tok_cands:
-                        if len(eff_tok) < 8 and len({(c["cli"], c["session_id"].lower()) for c in tok_cands}) > 1:
+                        if (
+                            (len(eff_tok) < 8 or _is_trunc_uuid_token(eff_tok))
+                            and len({(c["cli"], c["session_id"].lower()) for c in tok_cands}) > 1
+                        ):
                             short_tok_ambiguous = True
                         else:
                             tok_cands.sort(

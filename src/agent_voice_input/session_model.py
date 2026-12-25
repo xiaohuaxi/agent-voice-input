@@ -32,6 +32,7 @@ class TitleHint:
     host_tag: str | None = None
     structured_cli_prefix: bool = False
     host_tag_ambiguous: bool = False
+    is_truncated_uuid: bool = False
 
 
 @dataclass
@@ -176,20 +177,23 @@ def parse_window_title_hint(window_title: str) -> TitleHint | None:
             host_tag_ambiguous=is_host_ambiguous,
         )
 
-    # Bare UUIDs adjacent to path separators (/ or \) are excluded by _FULL_UUID_RE
-    # so directory segments like `/mnt/<uuid>` or `C:\work\<uuid>` fall back to title comparison.
+    # Bare UUIDs (full 36-char or arbitrary truncated prefixes starting at `8-4-4-` + >=1 hex)
+    # adjacent to path separators or identifier chars are excluded by _FULL_UUID_RE so directory
+    # segments like `/mnt/<uuid>` or `C:\work\<uuid>` fall back to title comparison.
     uuid_matches = list(_FULL_UUID_RE.finditer(clean_title))
     if uuid_matches:
-        tok = uuid_matches[-1].group(1).lower()
+        tok = uuid_matches[-1].group(1).rstrip("-").lower()
+        is_full = bool(_STRICT_UUID_RE.match(tok))
         structured_cli = _infer_structured_cli_prefix(clean_title)
         return TitleHint(
             session_token=tok,
-            is_full_uuid=True,
+            is_full_uuid=is_full,
             cli=structured_cli or _infer_cli_word_from_title(clean_title) or "codex",
             explicit_cli=False,
             host_tag=host_tag,
             structured_cli_prefix=bool(structured_cli),
             host_tag_ambiguous=is_host_ambiguous,
+            is_truncated_uuid=not is_full,
         )
 
     return None

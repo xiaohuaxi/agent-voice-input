@@ -16,6 +16,7 @@ from typing import Collection, Mapping, Sequence
 from . import _os_compat
 from ._remote_probe import (
     PROC_START_TOLERANCE_SEC,
+    _ci_hex_glob,
     _classify_interactive_cli,
     _classify_proc_cli,
     _classify_proc_cli_with_status,
@@ -887,6 +888,7 @@ def _collect_codex_storage_matches(
         files = files[:limit]
     names = _load_codex_thread_names(home, wsl=eff_wsl) if codex_names is None else codex_names
     exact_low = exact_sid.strip().lower()
+    prefix_low = sid_prefix.lower()
     out: list[SessionMatch] = []
     for cf in files:
         is_cli, sid, meta_cwd = _read_codex_root_meta(cf, wsl=eff_wsl)
@@ -898,7 +900,7 @@ def _collect_codex_storage_matches(
             eff_sid = sid.lower()
         else:
             eff_sid = sid
-        if not eff_sid or (sid_prefix and not eff_sid.startswith(sid_prefix)):
+        if not eff_sid or (prefix_low and not eff_sid.lower().startswith(prefix_low)):
             continue
         if eff_cwd and _cwd_match_rank(eff_cwd, meta_cwd, home, wsl=eff_wsl) == 0:
             continue
@@ -938,6 +940,7 @@ def _collect_claude_storage_matches(
         return []
     cands: list[SessionMatch] = []
     seen_paths: set[str] = set()
+    prefix_low = sid_prefix.lower()
     if eff_cwd:
         for enc in encode_claude_project_dir(eff_cwd, wsl=eff_wsl):
             proj_files = sorted(
@@ -946,13 +949,16 @@ def _collect_claude_storage_matches(
                 reverse=True,
             )
             for jf_str in proj_files:
-                seen_paths.add(jf_str)
+                norm_jf = os.path.normcase(os.path.abspath(jf_str))
+                if norm_jf in seen_paths:
+                    continue
+                seen_paths.add(norm_jf)
                 jf = Path(jf_str)
                 is_root, sid, meta_cwd = _read_claude_root_meta(
                     jf, allow_empty_or_meta_only=True, wsl=eff_wsl
                 )
                 eff_sid = sid or fallback_sid
-                if not is_root or not eff_sid or (sid_prefix and not eff_sid.startswith(sid_prefix)):
+                if not is_root or not eff_sid or (prefix_low and not eff_sid.lower().startswith(prefix_low)):
                     continue
                 if claimed_claude_sids:
                     claimed_owner = claimed_claude_sids.get(eff_sid, 0)
@@ -978,13 +984,15 @@ def _collect_claude_storage_matches(
         if limit > 0:
             claude_files = claude_files[:limit]
         for clf in claude_files:
-            if clf in seen_paths:
+            norm_clf = os.path.normcase(os.path.abspath(clf))
+            if norm_clf in seen_paths:
                 continue
+            seen_paths.add(norm_clf)
             is_root, sid, meta_cwd = _read_claude_root_meta(
                 clf, allow_empty_or_meta_only=allow_empty_global, wsl=eff_wsl
             )
             eff_sid = sid or fallback_sid
-            if not is_root or not eff_sid or (sid_prefix and not eff_sid.startswith(sid_prefix)):
+            if not is_root or not eff_sid or (prefix_low and not eff_sid.lower().startswith(prefix_low)):
                 continue
             if claimed_claude_sids:
                 claimed_owner = claimed_claude_sids.get(eff_sid, 0)
