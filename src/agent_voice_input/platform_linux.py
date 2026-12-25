@@ -2929,6 +2929,7 @@ class LinuxPlatform:
                         "state": st,
                         "summary": safe_summary,
                         "expire_ms": int(eff_dur),
+                        "urgency": 2 if is_center_hud_state(st) else 1,
                         "gen": 0,
                         "enqueued_ts": time.monotonic(),
                     }
@@ -3234,12 +3235,22 @@ class LinuxPlatform:
 
             slot = str(notify_item["slot"])
             if slot == "alert":
-                ok, new_id = self._run_gdbus_notify(
-                    replaces_id=0,
-                    summary=str(notify_item["summary"]),
-                    expire_ms=int(notify_item["expire_ms"]),
-                    transient=False,
-                )
+                urg = int(notify_item.get("urgency", 1))
+                if urg != 1:
+                    ok, new_id = self._run_gdbus_notify(
+                        replaces_id=0,
+                        summary=str(notify_item["summary"]),
+                        expire_ms=int(notify_item["expire_ms"]),
+                        transient=False,
+                        urgency=urg,
+                    )
+                else:
+                    ok, new_id = self._run_gdbus_notify(
+                        replaces_id=0,
+                        summary=str(notify_item["summary"]),
+                        expire_ms=int(notify_item["expire_ms"]),
+                        transient=False,
+                    )
             else:
                 urg = int(notify_item.get("urgency", 1))
                 if urg != 1:

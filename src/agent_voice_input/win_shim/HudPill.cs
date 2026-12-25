@@ -52,6 +52,12 @@ public sealed class HudPillForm : Form {
     private static readonly Color WarnBadgeBgColor = Color.FromArgb(38, 254, 243, 199);
     private static readonly Color WarnBadgeBorderColor = Color.FromArgb(92, 251, 191, 36);
     private static readonly Color WarnBadgeTextColor = Color.FromArgb(255, 254, 243, 199);
+    private static readonly Color CenteredMainColor = Color.FromArgb(229, 231, 235);
+    private static readonly Color CenteredHintColor = Color.FromArgb(178, 184, 198);
+    private static readonly Color CenteredWarnIconColor = Color.FromArgb(234, 179, 58);
+    private static readonly Color CenteredWarnBorderColor = Color.FromArgb(158, 234, 179, 58);
+    private static readonly Color CenteredErrorIconColor = Color.FromArgb(232, 118, 118);
+    private static readonly Color CenteredErrorBorderColor = Color.FromArgb(163, 232, 118, 118);
     private static readonly float[] BellWeight = new float[] { 1.00f, 0.92f, 0.78f, 0.58f, 0.40f };
     private readonly bool _isToast;
     private Font _font, _hintFont, _badgeFont;
@@ -316,7 +322,19 @@ public sealed class HudPillForm : Form {
         gp.AddBezier(p0, c1, c2, p1);
     }
 
-    private static void DrawStatusIcon(Graphics g, string kind, Color color, float x, float y, float box, float dpiScale) {
+    private static void DrawCenterCircleBadge(Graphics g, Color color, float x, float y, float box, float dpiScale) {
+        float ringW = Math.Max(1.0f, 1.0f * dpiScale);
+        float badgeIns = ringW * 0.5f;
+        float badgeD = Math.Max(2.0f, box - badgeIns * 2.0f);
+        using (SolidBrush bgB = new SolidBrush(Color.FromArgb(41, color.R, color.G, color.B))) {
+            g.FillEllipse(bgB, x + badgeIns, y + badgeIns, badgeD, badgeD);
+        }
+        using (Pen ringP = new Pen(Color.FromArgb(71, color.R, color.G, color.B), ringW)) {
+            g.DrawEllipse(ringP, x + badgeIns, y + badgeIns, badgeD, badgeD);
+        }
+    }
+
+    private static void DrawStatusIcon(Graphics g, string kind, Color color, float x, float y, float box, float dpiScale, bool isCentered = false) {
         SmoothingMode prevSm = g.SmoothingMode;
         PixelOffsetMode prevPo = g.PixelOffsetMode;
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -369,24 +387,50 @@ public sealed class HudPillForm : Form {
                 }
             } else if (kind == "warning") {
                 float cx = x + box * 0.5f;
-                float strokeW = Math.Max(1.5f, Math.Max(1.8f * dpiScale, box * 0.13f));
-                using (Pen p = new Pen(color, strokeW)) {
-                    p.StartCap = LineCap.Round;
-                    p.EndCap = LineCap.Round;
-                    g.DrawLine(p, cx, y + box * 0.15f, cx, y + box * 0.54f);
-                }
-                float dotD = Math.Max(2.0f, Math.Max(2.1f * dpiScale, box * 0.17f));
-                using (SolidBrush b = new SolidBrush(color)) {
-                    g.FillEllipse(b, cx - dotD * 0.5f, y + box * 0.81f - dotD * 0.5f, dotD, dotD);
+                if (isCentered) {
+                    DrawCenterCircleBadge(g, color, x, y, box, dpiScale);
+                    float strokeW = Math.Max(1.5f, Math.Max(1.8f * dpiScale, box * 0.11f));
+                    using (Pen p = new Pen(color, strokeW)) {
+                        p.StartCap = LineCap.Round;
+                        p.EndCap = LineCap.Round;
+                        g.DrawLine(p, cx, y + box * 0.25f, cx, y + box * 0.54f);
+                    }
+                    float dotD = Math.Max(1.8f, Math.Max(2.0f * dpiScale, box * 0.125f));
+                    using (SolidBrush b = new SolidBrush(color)) {
+                        g.FillEllipse(b, cx - dotD * 0.5f, y + box * 0.74f - dotD * 0.5f, dotD, dotD);
+                    }
+                } else {
+                    float strokeW = Math.Max(1.5f, Math.Max(1.8f * dpiScale, box * 0.13f));
+                    using (Pen p = new Pen(color, strokeW)) {
+                        p.StartCap = LineCap.Round;
+                        p.EndCap = LineCap.Round;
+                        g.DrawLine(p, cx, y + box * 0.15f, cx, y + box * 0.54f);
+                    }
+                    float dotD = Math.Max(2.0f, Math.Max(2.1f * dpiScale, box * 0.17f));
+                    using (SolidBrush b = new SolidBrush(color)) {
+                        g.FillEllipse(b, cx - dotD * 0.5f, y + box * 0.81f - dotD * 0.5f, dotD, dotD);
+                    }
                 }
             } else {
-                float ins = Math.Max(1.8f * dpiScale, box * 0.18f);
-                float strokeW = Math.Max(1.5f, Math.Max(1.8f * dpiScale, box * 0.13f));
-                using (Pen p = new Pen(color, strokeW)) {
-                    p.StartCap = LineCap.Round;
-                    p.EndCap = LineCap.Round;
-                    g.DrawLine(p, x + ins, y + ins, x + box - ins, y + box - ins);
-                    g.DrawLine(p, x + box - ins, y + ins, x + ins, y + box - ins);
+                if (isCentered) {
+                    DrawCenterCircleBadge(g, color, x, y, box, dpiScale);
+                    float ins = box * 0.31f;
+                    float strokeW = Math.Max(1.5f, Math.Max(1.8f * dpiScale, box * 0.11f));
+                    using (Pen p = new Pen(color, strokeW)) {
+                        p.StartCap = LineCap.Round;
+                        p.EndCap = LineCap.Round;
+                        g.DrawLine(p, x + ins, y + ins, x + box - ins, y + box - ins);
+                        g.DrawLine(p, x + box - ins, y + ins, x + ins, y + box - ins);
+                    }
+                } else {
+                    float ins = Math.Max(1.8f * dpiScale, box * 0.18f);
+                    float strokeW = Math.Max(1.5f, Math.Max(1.8f * dpiScale, box * 0.13f));
+                    using (Pen p = new Pen(color, strokeW)) {
+                        p.StartCap = LineCap.Round;
+                        p.EndCap = LineCap.Round;
+                        g.DrawLine(p, x + ins, y + ins, x + box - ins, y + box - ins);
+                        g.DrawLine(p, x + box - ins, y + ins, x + ins, y + box - ins);
+                    }
                 }
             }
         } finally {
@@ -556,7 +600,7 @@ public sealed class HudPillForm : Form {
         int durMeasuredW = 0, hintMeasuredW = 0, badgeMeasuredW = 0;
         bool isWarn = false;
         Size mainSz = Size.Empty, hintSz = Size.Empty, badgeTextSz = Size.Empty;
-        Color effBg = _bgColor, effBorder = _borderColor, effMain = _mainColor, effHintCol = _hintColor;
+        Color effBg = _bgColor, effBorder = _borderColor, effMain = _mainColor, effHintCol = _hintColor, effIconCol = _iconColor;
         Color effWaveActive = RecWaveActiveColor, effWaveQuiet = RecWaveQuietColor;
         Color effBadgeBg = RecBadgeBgColor, effBadgeBorder = RecBadgeBorderColor, effBadgeText = RecBadgeTextColor;
         Font hintDrawFont = (isCentered && _hintFont != null) ? _hintFont : _font;
@@ -664,9 +708,12 @@ public sealed class HudPillForm : Form {
             int maxY = Math.Max(minY, wa.Bottom - h - ScalePx(8));
             int rawY = wa.Top + (int)Math.Round(wa.Height * 0.45 - h / 2.0);
             y = Math.Max(minY, Math.Min(maxY, rawY));
-            effBorder = (_iconKind == "warning")
-                ? Color.FromArgb(204, 251, 191, 36)
-                : Color.FromArgb(209, 248, 113, 113);
+            string resolvedCenteredKind = ResolveIconKind(_iconKind, iconSeg);
+            bool isWarnCenter = (resolvedCenteredKind == "warning");
+            effMain = CenteredMainColor;
+            effHintCol = CenteredHintColor;
+            effIconCol = isWarnCenter ? CenteredWarnIconColor : CenteredErrorIconColor;
+            effBorder = isWarnCenter ? CenteredWarnBorderColor : CenteredErrorBorderColor;
         } else if (_isToast) {
             int mainSlotH = VoiceWinShim.GetMainSlotHeight(ScalePx(34));
             y = isTop
@@ -756,7 +803,7 @@ public sealed class HudPillForm : Form {
                     if (iconBox > 0) {
                         int iy = (int)Math.Round((h - iconBox) * 0.5f);
                         layout.IconRect = new Rectangle(padL, iy, iconBox, iconBox);
-                        DrawStatusIcon(g, ResolveIconKind(_iconKind, iconSeg), _iconColor, (float)padL, (h - iconBox) * 0.5f, (float)iconBox, dpiScale);
+                        DrawStatusIcon(g, ResolveIconKind(_iconKind, iconSeg), effIconCol, (float)padL, (h - iconBox) * 0.5f, (float)iconBox, dpiScale, isCentered);
                         int tx = padL + iconBox + iconGap;
                         string restTxt = mainSeg + ((hintSeg.Length > 0) ? ((spBeforeHint ? " " : "") + hintSeg) : "");
                         int remTxtW = w - padR - tx;
@@ -773,7 +820,7 @@ public sealed class HudPillForm : Form {
                     if (iconBox > 0) {
                         int iy = (int)Math.Round((h - iconBox) * 0.5f);
                         layout.IconRect = new Rectangle(curX, iy, iconBox, iconBox);
-                        DrawStatusIcon(g, ResolveIconKind(_iconKind, iconSeg), _iconColor, (float)curX, (h - iconBox) * 0.5f, (float)iconBox, dpiScale);
+                        DrawStatusIcon(g, ResolveIconKind(_iconKind, iconSeg), effIconCol, (float)curX, (h - iconBox) * 0.5f, (float)iconBox, dpiScale, isCentered);
                         curX += iconBox + iconGap;
                     }
                     int textStartX = curX;

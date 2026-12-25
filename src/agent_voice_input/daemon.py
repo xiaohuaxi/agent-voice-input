@@ -2240,6 +2240,21 @@ class VoiceInputDaemon:
                 continue
 
             # eff_layer == "toast"
+            if (
+                self._platform_has_standalone_failure_slot()
+                and st_low in RETRYABLE_FAILURE_HUD_STATES
+            ):
+                self._invoke_platform_hud_unlocked(
+                    st_n,
+                    text=txt_n,
+                    duration_ms=dur_n,
+                    layer=lyr_n,
+                    clear_main=clr_m_n,
+                    clear_toast=False if center_protected else clr_t_n,
+                    bg_count=bg_n,
+                )
+                continue
+
             if is_center_hud_state(st_low):
                 if st_low != "initial_silence" and self._initial_silence_toast_seq is not None:
                     if clr_m_n is True:
@@ -2269,20 +2284,7 @@ class VoiceInputDaemon:
                 continue
 
             if center_protected:
-                if (
-                    self._platform_has_standalone_failure_slot()
-                    and st_low in RETRYABLE_FAILURE_HUD_STATES
-                ):
-                    self._invoke_platform_hud_unlocked(
-                        st_n,
-                        text=txt_n,
-                        duration_ms=dur_n,
-                        layer=lyr_n,
-                        clear_main=clr_m_n,
-                        clear_toast=False,
-                        bg_count=bg_n,
-                    )
-                elif clr_m_n is True:
+                if clr_m_n is True:
                     self._invoke_platform_hud_unlocked("hide", clear_toast=False)
                 continue
 

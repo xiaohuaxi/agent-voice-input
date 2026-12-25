@@ -77,11 +77,38 @@ func computeHudToastY(visibleMinY: CGFloat, visibleMaxY: CGFloat, mainH: CGFloat
     return round(visibleMinY + 8.0 + effMainH + 8.0)
 }
 
-func effectiveCenteredToastBorder(style: HudVisualStyle) -> (color: HudRgba, width: CGFloat) {
+struct CenteredToastPalette {
+    let border: HudRgba
+    let borderWidth: CGFloat
+    let icon: HudRgba
+    let mainText: HudRgba
+    let hintText: HudRgba
+}
+
+func effectiveCenteredToastPalette(style: HudVisualStyle) -> CenteredToastPalette {
+    let mainText = hudRgba(229, 231, 235, 1.0)
+    let hintText = hudRgba(178, 184, 198, 1.0)
     if style.iconKind == "warning" {
-        return (HudRgba(r: 251.0 / 255.0, g: 191.0 / 255.0, b: 36.0 / 255.0, a: 0.80), 1.5)
+        return CenteredToastPalette(
+            border: hudRgba(234, 179, 58, 0.62),
+            borderWidth: 1.5,
+            icon: hudRgba(234, 179, 58, 1.0),
+            mainText: mainText,
+            hintText: hintText
+        )
     }
-    return (HudRgba(r: 248.0 / 255.0, g: 113.0 / 255.0, b: 113.0 / 255.0, a: 0.82), 1.5)
+    return CenteredToastPalette(
+        border: hudRgba(232, 118, 118, 0.64),
+        borderWidth: 1.5,
+        icon: hudRgba(232, 118, 118, 1.0),
+        mainText: mainText,
+        hintText: hintText
+    )
+}
+
+func effectiveCenteredToastBorder(style: HudVisualStyle) -> (color: HudRgba, width: CGFloat) {
+    let pal = effectiveCenteredToastPalette(style: style)
+    return (pal.border, pal.borderWidth)
 }
 
 struct CgWindowCandidate {

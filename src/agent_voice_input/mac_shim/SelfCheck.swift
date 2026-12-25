@@ -132,7 +132,10 @@ private func renderStatusPillBitmap(
     let seg = effHold
         ? HudSegments(icon: baseSeg.icon, main: baseSeg.main, hint: "(\(formatHoldCancelHint(zh: zh)))", hasSpaceBeforeHint: true)
         : baseSeg
-    let hintCol = effHold ? rgba(251, 191, 36, 1.0) : style.hintText.nsColor
+    let centerPal = isCentered ? effectiveCenteredToastPalette(style: style) : nil
+    let mainCol = (centerPal?.mainText ?? style.mainText).nsColor
+    let hintCol = effHold ? rgba(251, 191, 36, 1.0) : (centerPal?.hintText ?? style.hintText).nsColor
+    let effIconCol = (centerPal?.icon ?? style.icon).nsColor
     let effIconKind = HudPillController.resolveIconKind(stateKind: style.iconKind, iconSeg: seg.icon)
     let hasIcon = isToast ? !effIconKind.isEmpty : (!seg.icon.isEmpty || !style.iconKind.isEmpty)
     let bodyTxt = isToast ? stripLeadingHudSymbol(rawTxt) : (seg.main + (seg.hint.isEmpty ? "" : ((seg.hasSpaceBeforeHint ? " " : "") + seg.hint)))
@@ -145,11 +148,11 @@ private func renderStatusPillBitmap(
     let attr = NSMutableAttributedString()
     if isToast && seg.hint.isEmpty {
         if !bodyTxt.isEmpty {
-            attr.append(NSAttributedString(string: bodyTxt, attributes: [.font: mainFont, .foregroundColor: style.mainText.nsColor, .paragraphStyle: para]))
+            attr.append(NSAttributedString(string: bodyTxt, attributes: [.font: mainFont, .foregroundColor: mainCol, .paragraphStyle: para]))
         }
     } else {
         if !seg.main.isEmpty {
-            attr.append(NSAttributedString(string: seg.main, attributes: [.font: mainFont, .foregroundColor: style.mainText.nsColor, .paragraphStyle: para]))
+            attr.append(NSAttributedString(string: seg.main, attributes: [.font: mainFont, .foregroundColor: mainCol, .paragraphStyle: para]))
         }
         if !seg.hint.isEmpty {
             let prefixSpace = (seg.hasSpaceBeforeHint && attr.length > 0) ? " " : ""
@@ -240,10 +243,11 @@ private func renderStatusPillBitmap(
     if hasIcon {
         drawStatusIcon(
             kind: effIconKind,
-            color: style.icon.nsColor,
+            color: effIconCol,
             bounds: geom.iconFrame,
             box: isCentered ? StatusIconView.centeredToastBoxSize : (isToast ? StatusIconView.toastBoxSize : StatusIconView.mainBoxSize),
-            isFlipped: false
+            isFlipped: false,
+            isCentered: isCentered
         )
     }
     if hasBody {
@@ -868,7 +872,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
             )
             cases += 1
 
-            for cst in ["max_duration", "max_duration_warn", "initial_silence", "no_mic", "mic_permission", "queue_full", "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected", "mic_unavailable", "mic_no_stream"] {
+            for cst in ["max_duration", "max_duration_warn", "initial_silence", "no_mic", "mic_permission", "queue_full", "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected", "mic_unavailable", "mic_no_stream", "error_retry", "error", "asr_empty_retry", "paste_failed_retry"] {
                 try renderAndVerifyStatus(
                     label: "mac_center_\(cst)_\(langTag)_s\(Int(spec.scale))",
                     state: cst,

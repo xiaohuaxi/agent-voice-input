@@ -13,15 +13,28 @@ func drawStatusIcon(
     color iconColor: NSColor,
     bounds: NSRect,
     box configuredSize: CGFloat,
-    isFlipped: Bool
+    isFlipped: Bool,
+    isCentered: Bool = false
 ) {
     let box = min(configuredSize, min(bounds.width, bounds.height))
     if box <= 2.0 { return }
     let ox = bounds.minX + (bounds.width - box) * 0.5
     let oy = bounds.minY + (bounds.height - box) * 0.5
     let dySign: CGFloat = isFlipped ? 1.0 : -1.0
+    let showCenterBadge = isCentered || box >= 16.0
     func py(_ frac: CGFloat) -> CGFloat {
         oy + (isFlipped ? (box * frac) : (box * (1.0 - frac)))
+    }
+    func drawCenterCircleBadge() {
+        let ringW: CGFloat = 1.0
+        let badgeIns = ringW * 0.5
+        let badgeD = max(2.0, box - badgeIns * 2.0)
+        let badgePath = NSBezierPath(ovalIn: NSRect(x: ox + badgeIns, y: oy + badgeIns, width: badgeD, height: badgeD))
+        iconColor.withAlphaComponent(0.16).setFill()
+        badgePath.fill()
+        badgePath.lineWidth = ringW
+        iconColor.withAlphaComponent(0.28).setStroke()
+        badgePath.stroke()
     }
 
     switch iconKind {
@@ -74,28 +87,57 @@ func drawStatusIcon(
         ring.stroke()
     case "warning":
         let cx = ox + box * 0.5
-        let stem = NSBezierPath()
-        stem.lineWidth = max(2.0, box * 0.13)
-        stem.lineCapStyle = .round
-        stem.move(to: NSPoint(x: cx, y: py(0.15)))
-        stem.line(to: NSPoint(x: cx, y: py(0.56)))
-        iconColor.setStroke()
-        stem.stroke()
-        let dotD = max(2.2, box * 0.17)
-        let dotRect = NSRect(x: cx - dotD * 0.5, y: py(0.82) - dotD * 0.5, width: dotD, height: dotD)
-        iconColor.setFill()
-        NSBezierPath(ovalIn: dotRect).fill()
+        if showCenterBadge {
+            drawCenterCircleBadge()
+            let stem = NSBezierPath()
+            stem.lineWidth = max(1.8, box * 0.11)
+            stem.lineCapStyle = .round
+            stem.move(to: NSPoint(x: cx, y: py(0.25)))
+            stem.line(to: NSPoint(x: cx, y: py(0.54)))
+            iconColor.setStroke()
+            stem.stroke()
+            let dotD = max(2.0, box * 0.125)
+            let dotRect = NSRect(x: cx - dotD * 0.5, y: py(0.74) - dotD * 0.5, width: dotD, height: dotD)
+            iconColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+        } else {
+            let stem = NSBezierPath()
+            stem.lineWidth = max(2.0, box * 0.13)
+            stem.lineCapStyle = .round
+            stem.move(to: NSPoint(x: cx, y: py(0.15)))
+            stem.line(to: NSPoint(x: cx, y: py(0.56)))
+            iconColor.setStroke()
+            stem.stroke()
+            let dotD = max(2.2, box * 0.17)
+            let dotRect = NSRect(x: cx - dotD * 0.5, y: py(0.82) - dotD * 0.5, width: dotD, height: dotD)
+            iconColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+        }
     default:
-        let ins = max(1.8, box * 0.18)
-        let p = NSBezierPath()
-        p.lineWidth = max(2.0, box * 0.13)
-        p.lineCapStyle = .round
-        p.move(to: NSPoint(x: ox + ins, y: oy + ins))
-        p.line(to: NSPoint(x: ox + box - ins, y: oy + box - ins))
-        p.move(to: NSPoint(x: ox + box - ins, y: oy + ins))
-        p.line(to: NSPoint(x: ox + ins, y: oy + box - ins))
-        iconColor.setStroke()
-        p.stroke()
+        if showCenterBadge {
+            drawCenterCircleBadge()
+            let ins = box * 0.31
+            let p = NSBezierPath()
+            p.lineWidth = max(1.8, box * 0.11)
+            p.lineCapStyle = .round
+            p.move(to: NSPoint(x: ox + ins, y: oy + ins))
+            p.line(to: NSPoint(x: ox + box - ins, y: oy + box - ins))
+            p.move(to: NSPoint(x: ox + box - ins, y: oy + ins))
+            p.line(to: NSPoint(x: ox + ins, y: oy + box - ins))
+            iconColor.setStroke()
+            p.stroke()
+        } else {
+            let ins = max(1.8, box * 0.18)
+            let p = NSBezierPath()
+            p.lineWidth = max(2.0, box * 0.13)
+            p.lineCapStyle = .round
+            p.move(to: NSPoint(x: ox + ins, y: oy + ins))
+            p.line(to: NSPoint(x: ox + box - ins, y: oy + box - ins))
+            p.move(to: NSPoint(x: ox + box - ins, y: oy + ins))
+            p.line(to: NSPoint(x: ox + ins, y: oy + box - ins))
+            iconColor.setStroke()
+            p.stroke()
+        }
     }
 }
 
@@ -110,6 +152,9 @@ final class StatusIconView: NSView {
     var configuredSize: CGFloat = mainBoxSize {
         didSet { needsDisplay = true }
     }
+    var isCentered: Bool = false {
+        didSet { needsDisplay = true }
+    }
     var iconKind: String = "recognizing" {
         didSet { needsDisplay = true }
     }
@@ -119,7 +164,14 @@ final class StatusIconView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        drawStatusIcon(kind: iconKind, color: iconColor, bounds: bounds, box: configuredSize, isFlipped: true)
+        drawStatusIcon(
+            kind: iconKind,
+            color: iconColor,
+            bounds: bounds,
+            box: configuredSize,
+            isFlipped: true,
+            isCentered: isCentered
+        )
     }
 }
 
@@ -1196,6 +1248,11 @@ final class HudPillController {
         let mainFont = isCentered ? Self.centeredToastFont : Self.toastFont
         let hintFont = isCentered ? Self.centeredToastHintFont : Self.toastFont
 
+        let centerPal = isCentered ? effectiveCenteredToastPalette(style: style) : nil
+        let effMainColor = (centerPal?.mainText ?? style.mainText).nsColor
+        let effHintColor = (centerPal?.hintText ?? style.hintText).nsColor
+        let effIconColor = (centerPal?.icon ?? style.icon).nsColor
+
         let para = NSMutableParagraphStyle()
         para.alignment = hasIcon ? .left : .center
         para.lineBreakMode = .byTruncatingTail
@@ -1204,7 +1261,7 @@ final class HudPillController {
             if !seg.main.isEmpty {
                 attr.append(NSAttributedString(string: seg.main, attributes: [
                     .font: mainFont,
-                    .foregroundColor: style.mainText.nsColor,
+                    .foregroundColor: effMainColor,
                     .paragraphStyle: para,
                 ]))
             }
@@ -1214,13 +1271,13 @@ final class HudPillController {
             let prefixSpace = (seg.hasSpaceBeforeHint && attr.length > 0) ? " " : ""
             attr.append(NSAttributedString(string: prefixSpace + seg.hint, attributes: [
                 .font: hintFont,
-                .foregroundColor: style.hintText.nsColor,
+                .foregroundColor: effHintColor,
                 .paragraphStyle: para,
             ]))
         } else if !bodyTxt.isEmpty {
             attr.append(NSAttributedString(string: bodyTxt, attributes: [
                 .font: mainFont,
-                .foregroundColor: style.mainText.nsColor,
+                .foregroundColor: effMainColor,
                 .paragraphStyle: para,
             ]))
         }
@@ -1285,8 +1342,9 @@ final class HudPillController {
 
         if hasIcon {
             toastIconView.configuredSize = isCentered ? StatusIconView.centeredToastBoxSize : StatusIconView.toastBoxSize
+            toastIconView.isCentered = isCentered
             toastIconView.iconKind = effIconKind
-            toastIconView.iconColor = style.icon.nsColor
+            toastIconView.iconColor = effIconColor
             toastIconView.frame = alignSubviewRect(geom.iconFrame, in: toastBgView, scale: scale)
             toastIconView.layer?.contentsScale = scale
             toastIconView.isHidden = false

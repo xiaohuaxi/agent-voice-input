@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Centered terminal failure HUD alerts & polished circular-badge icons (`hud.py`, `daemon.py`, `platform_linux.py`, `mac_shim/HudPanel.swift`, `win_shim/HudPill.cs`)**:
+  - Added `"error_retry"`, `"error"`, `"asr_empty_retry"`, and `"paste_failed_retry"` to `CENTER_HUD_STATES` (13 → 17 states), routing terminal failure alerts to the centered high-salience capsule on macOS/Windows and escalating them to D-Bus Critical `urgency=2` on Linux (`error_retry` / `asr_empty_retry` / `paste_failed_retry` remain on Linux's detached non-transient `alert` slot with `replaces_id=0` and stay exempted from `initial_silence` single-toast suppression; `"error"` stays on the transient `toast` slot with `urgency=2`).
+  - Added a soft translucent circular vector badge (`alpha ~0.16` fill + `alpha ~0.28` ring) with optically centered inner `warning` (`!`) and `cross` (`✕`) strokes and softened centered palette (`#E5E7EB` foreground text, muted warm amber/coral icon & border accents) for centered HUD capsules in both `mac_shim/HudPanel.swift` and `win_shim/HudPill.cs`.
+
 ## [0.29.3] - 2026-12-25
 
 ### Fixed

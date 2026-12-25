@@ -1655,9 +1655,13 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
             "initial_silence",
             "max_duration_warn",
             "max_duration",
+            "error_retry",
+            "error",
+            "asr_empty_retry",
+            "paste_failed_retry",
         }
         self.assertEqual(set(hud_mod.CENTER_HUD_STATES), expected_center)
-        self.assertEqual(len(hud_mod.CENTER_HUD_STATES), 13)
+        self.assertEqual(len(hud_mod.CENTER_HUD_STATES), 17)
         for st in expected_center:
             self.assertTrue(hud_mod.is_center_hud_state(st), st)
             self.assertEqual(hud_mod.hud_layer_for_state(st), "toast", st)
@@ -1672,17 +1676,16 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
             "empty",
             "audio_recovered",
             "refiner_fallback",
-            "error",
-            "error_retry",
             "asr_empty",
-            "asr_empty_retry",
             "paste_failed",
-            "paste_failed_retry",
             "partial_asr",
+            "partial_asr_unsaved",
+            "partial_asr_copied",
+            "partial_asr_copied_unsaved",
         ):
             self.assertFalse(hud_mod.is_center_hud_state(non_center), non_center)
 
-        # macOS Swift centered toast anchor isolation & position normalization contracts
+        # macOS Swift centered toast anchor isolation, circle-badge icons & position normalization contracts
         self.assertIn("func normalizeHudToastPosition(", self.mac_swift)
         self.assertIn("func isCenteredToastPosition(", self.mac_swift)
         self.assertIn("toastUsesOwnAnchor", self.mac_swift)
@@ -1691,8 +1694,9 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
         self.assertIn("func formatMaxDurationWarnText(", self.mac_swift)
         self.assertIn('case "max_duration_warn":', self.mac_swift)
         self.assertIn("syncCenterCountdownToast(", self.mac_swift)
+        self.assertIn("drawCenterCircleBadge()", self.mac_swift)
 
-        # Windows C# centered toast anchor isolation, native countdown & host-clock rec_max_duration contracts
+        # Windows C# centered toast anchor isolation, circle-badge icons, native countdown & host-clock rec_max_duration contracts
         self.assertIn("IsCenteredToast", self.win_ps1)
         self.assertIn("if (IsCenteredToast) return;", self.win_ps1)
         self.assertIn("&& !_toastHud.IsCenteredToast", self.win_ps1)
@@ -1700,6 +1704,7 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
         self.assertIn("FormatMaxDurationWarnText(", self.win_ps1)
         self.assertIn('st == "max_duration_warn"', self.win_ps1)
         self.assertIn("SyncCenterCountdownToast(", self.win_ps1)
+        self.assertIn("DrawCenterCircleBadge(", self.win_ps1)
         self.assertIn("rec_max_duration", self.win_ps1)
         self.assertIn("ShouldEmitRecMaxDuration(", self.win_ps1)
         self.assertIn("max_duration_sec", self.win_ps1)

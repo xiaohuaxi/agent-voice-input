@@ -191,6 +191,10 @@ CENTER_HUD_STATES: frozenset[str] = frozenset(
         "initial_silence",
         "max_duration_warn",
         "max_duration",
+        "error_retry",
+        "error",
+        "asr_empty_retry",
+        "paste_failed_retry",
     }
 )
 

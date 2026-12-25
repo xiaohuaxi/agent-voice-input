@@ -1029,7 +1029,8 @@ public static partial class VoiceWinShim {
                 string[] centerStates = new string[] {
                     "max_duration", "max_duration_warn", "initial_silence", "no_mic", "mic_permission", "queue_full",
                     "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected",
-                    "mic_unavailable", "mic_no_stream"
+                    "mic_unavailable", "mic_no_stream",
+                    "error_retry", "error", "asr_empty_retry", "paste_failed_retry"
                 };
                 foreach (string cst in centerStates) {
                     VerifyHudLayoutCase("center_" + cst + "_" + langTag + "_dpi" + dpi, cst, "", dpi, ww, wh, zh, true, 0L, 0, 0, 0, false, "center");

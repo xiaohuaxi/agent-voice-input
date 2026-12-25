@@ -374,7 +374,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             )
             self.assertEqual(
                 [c.get("position") for c in zh_cmds],
-                ["bottom", "bottom", "bottom", "bottom", "bottom", "bottom", "bottom", None, "bottom", "bottom"],
+                ["bottom", "bottom", "bottom", "bottom", "bottom", "bottom", "center", None, "bottom", "bottom"],
             )
 
             # 2. English Windows desktop (ready ui_culture='en-US') + distracting Linux LANG=zh_CN.UTF-8 + PTT RAlt
@@ -546,7 +546,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             )
             self.assertEqual(
                 [c.get("position") for c in mac_zh],
-                ["bottom", "bottom", "bottom", "bottom", "bottom", "bottom", "bottom", "bottom", None],
+                ["bottom", "bottom", "bottom", "bottom", "bottom", "bottom", "center", "center", None],
             )
 
             # 2. English macOS desktop (ui_culture='en-US') with RCommand PTT despite LANG=zh_CN.UTF-8
@@ -1590,7 +1590,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX-only: JsonlShimMixin centered HUD RPC")
     def test_scenario3_center_hud_routing_ui_position_rejection_and_beep_contract(self) -> None:
-        """Scenario 3: All 12 CENTER_HUD_STATES route to position='center' via JsonlShimMixin,
+        """Scenario 3: All 17 CENTER_HUD_STATES route to position='center' via JsonlShimMixin,
         ui.position still rejects 'center', regular/background states never center, queue_full
         emits a single beep('error'), and initial_silence emits zero beeps.
         """
@@ -1609,7 +1609,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(config_path=str(bad_cfg), env={"HOME": str(tmp_dir)})
 
-            # 2. JsonlShimMixin.hud() routes all 12 CENTER_HUD_STATES to position='center'
+            # 2. JsonlShimMixin.hud() routes all 17 CENTER_HUD_STATES to position='center'
             #    even when ui.position='top', while non-center states keep 'top'
             log_path = tmp_dir / "center-routing.jsonl"
             plat = MacOSPlatform(
@@ -1635,11 +1635,12 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 "empty",
                 "audio_recovered",
                 "refiner_fallback",
-                "error",
-                "error_retry",
-                "asr_empty_retry",
-                "paste_failed_retry",
+                "asr_empty",
+                "paste_failed",
                 "partial_asr",
+                "partial_asr_unsaved",
+                "partial_asr_copied",
+                "partial_asr_copied_unsaved",
             )
             try:
                 plat.start_event_listener(lambda _e: None)

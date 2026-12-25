@@ -1509,6 +1509,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                     return "帮我发个消息说明天开会。\n" + _ops_tag({"op": "add_term", "term": "MixedTermBeta"})
                 return _ops_tag({"op": "add_term", "term": "WriteFailTerm"})
 
+            now_box = [1000.0]
             ref = self._make_responses_refiner(cfg, env, _responder)
             daemon = VoiceInputDaemon(
                 cfg,
@@ -1517,6 +1518,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 asr_provider=asr,
                 refiner=ref,
                 runtime_dir=rt_dir,
+                clock_fn=lambda: now_box[0],
             )
             wav = _make_voiced_wav()
             wechat_scope = f"app:{normalize_app_bucket_id(process=win.process, bundle_id=win.bundle_id)}|hwnd:{win.hwnd}|title:{win.title}"
@@ -1578,6 +1580,8 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 self.assertIn("已保护", toasts_3[-1]["text"])
 
                 # Turn 4: mixed utterance -> pastes clean body ONLY, writes general_history & personal.txt, emits toast
+                # Advance past Turn 3's 6s centered 'error' toast protection window since _run_daemon_turn skips 'recording'.
+                now_box[0] += 7.0
                 _run_daemon_turn(daemon, wav, seq_id=4, win=win)
                 self.assertEqual(len(plat.deliver_calls), 2)
                 self.assertEqual(plat.deliver_calls[1]["text"], "帮我发个消息说明天开会。")
