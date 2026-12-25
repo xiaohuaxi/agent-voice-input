@@ -15,9 +15,16 @@ Platform and security boundaries:
 - **Windows**: Requires a volume supporting ``FILE_PERSISTENT_ACLS`` (such as
   local NTFS); FAT32/exFAT and other volumes without persistent ACLs fail with
   ``OSError(errno.ENOTSUP, ...)`` rather than silently degrading. Ownership
-  matches the current process ``TokenUser`` SID strictly (``TokenOwner`` and
-  ``BUILTIN\\Administrators`` are not treated as equivalent). Private DACLs
-  require ``SE_DACL_PROTECTED`` and allow only ``TokenUser``, ``LOCAL SYSTEM``
+  matches the current process ``TokenUser`` SID, plus the process's own
+  ``TokenOwner`` SID only when that ``TokenOwner`` is ``LOCAL SYSTEM``
+  (``S-1-5-18``) or ``BUILTIN\\Administrators`` (``S-1-5-32-544``) (so
+  non-elevated processes still accept only ``TokenUser`` and reject
+  ``BUILTIN\\Administrators``-owned objects, while elevated processes accept
+  objects created with their kernel default owner; non-privileged group
+  ``TokenOwner`` SIDs remain rejected fail-closed). Newly created private
+  directories and files still write explicit ``O:<user_sid>D:P(...)`` so even
+  elevated creation remains owned by ``TokenUser``. Private DACLs require
+  ``SE_DACL_PROTECTED`` and allow only ``TokenUser``, ``LOCAL SYSTEM``
   (``S-1-5-18``), and ``BUILTIN\\Administrators`` (``S-1-5-32-544``).
   ``INHERIT_ONLY_ACE`` allow entries are audited against the same allowlist
   (fail-closed, so entries such as ``CREATOR OWNER`` ``OICIIO`` fail privacy
@@ -72,6 +79,7 @@ _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER_CLASS = 1
+_TOKEN_OWNER_CLASS = 4
 _ERROR_ACCESS_DENIED = 5
 _ERROR_INSUFFICIENT_BUFFER = 122
 _ERROR_ALREADY_EXISTS = 183
@@ -134,6 +142,7 @@ _WIN32_ERRNO_MAP: dict[int, tuple[type[OSError], int]] = {
 @dataclass(frozen=True)
 class _Win32SecurityApi:
     token_user_cls: Any
+    token_owner_cls: Any
     security_attributes_cls: Any
     acl_size_info_cls: Any
     file_attr_tag_info_cls: Any
@@ -190,6 +199,9 @@ def _load_win32_security_api() -> _Win32SecurityApi:
 
     class _TOKEN_USER(ctypes.Structure):
         _fields_ = [("User", _SID_AND_ATTRIBUTES)]
+
+    class _TOKEN_OWNER(ctypes.Structure):
+        _fields_ = [("Owner", ctypes.c_void_p)]
 
     class _SECURITY_ATTRIBUTES(ctypes.Structure):
         _fields_ = [
@@ -328,6 +340,7 @@ def _load_win32_security_api() -> _Win32SecurityApi:
 
     api = _Win32SecurityApi(
         token_user_cls=_TOKEN_USER,
+        token_owner_cls=_TOKEN_OWNER,
         security_attributes_cls=_SECURITY_ATTRIBUTES,
         acl_size_info_cls=_ACL_SIZE_INFORMATION,
         file_attr_tag_info_cls=_FILE_ATTRIBUTE_TAG_INFO,
@@ -630,31 +643,67 @@ def _win32_sid_to_str(api: _Win32SecurityApi, sid_ptr: Any) -> Optional[str]:
         api.local_free(str_ptr)
 
 
-def _win32_current_user_sid(api: _Win32SecurityApi) -> str:
+def _win32_open_process_token(api: _Win32SecurityApi) -> Any:
     token = api.c_void_p()
     api.set_last_error(0)
     if not api.open_process_token(api.get_current_process(), _TOKEN_QUERY, api.byref(token)):
         raise _win32_oserror(api, api.get_last_error(), "")
+    return token
+
+
+def _win32_query_token_info(
+    api: _Win32SecurityApi,
+    token: Any,
+    info_class: int,
+    min_size: int,
+) -> Any:
+    needed = api.c_uint32(0)
+    api.set_last_error(0)
+    ok = api.get_token_information(token, info_class, None, 0, api.byref(needed))
+    err = api.get_last_error()
+    if ok or err != _ERROR_INSUFFICIENT_BUFFER or needed.value < min_size:
+        raise _win32_oserror(api, err or _ERROR_INSUFFICIENT_BUFFER, "")
+
+    buf = api.create_string_buffer(needed.value)
+    api.set_last_error(0)
+    if not api.get_token_information(token, info_class, buf, needed.value, api.byref(needed)):
+        raise _win32_oserror(api, api.get_last_error(), "")
+    return buf
+
+
+def _win32_token_user_sid(api: _Win32SecurityApi, token: Any) -> str:
+    buf = _win32_query_token_info(
+        api, token, _TOKEN_USER_CLASS, api.sizeof(api.token_user_cls)
+    )
+    token_user = api.token_user_cls.from_buffer(buf)
+    sid_str = _win32_sid_to_str(api, token_user.User.Sid)
+    if not sid_str:
+        raise OSError(errno.EIO, "Failed to resolve current process TokenUser SID")
+    return sid_str
+
+
+def _win32_current_user_sid(api: _Win32SecurityApi) -> str:
+    token = _win32_open_process_token(api)
     try:
-        needed = api.c_uint32(0)
-        api.set_last_error(0)
-        ok = api.get_token_information(token, _TOKEN_USER_CLASS, None, 0, api.byref(needed))
-        err = api.get_last_error()
-        if ok or err != _ERROR_INSUFFICIENT_BUFFER or needed.value == 0:
-            raise _win32_oserror(api, err or _ERROR_INSUFFICIENT_BUFFER, "")
+        return _win32_token_user_sid(api, token)
+    finally:
+        api.close_handle(token)
 
-        buf = api.create_string_buffer(needed.value)
-        api.set_last_error(0)
-        if not api.get_token_information(
-            token, _TOKEN_USER_CLASS, buf, needed.value, api.byref(needed)
-        ):
-            raise _win32_oserror(api, api.get_last_error(), "")
 
-        token_user = api.token_user_cls.from_buffer(buf)
-        sid_str = _win32_sid_to_str(api, token_user.User.Sid)
-        if not sid_str:
-            raise OSError(errno.EIO, "Failed to resolve current process TokenUser SID")
-        return sid_str
+def _win32_current_owner_sids(api: _Win32SecurityApi) -> tuple[str, frozenset[str]]:
+    token = _win32_open_process_token(api)
+    try:
+        user_sid = _win32_token_user_sid(api, token)
+        owner_buf = _win32_query_token_info(
+            api, token, _TOKEN_OWNER_CLASS, api.sizeof(api.token_owner_cls)
+        )
+        token_owner = api.token_owner_cls.from_buffer(owner_buf)
+        token_owner_sid = _win32_sid_to_str(api, token_owner.Owner)
+        if not token_owner_sid:
+            raise OSError(errno.EIO, "Failed to resolve current process TokenOwner SID")
+        if token_owner_sid in (_SID_LOCAL_SYSTEM, _SID_BUILTIN_ADMINS):
+            return user_sid, frozenset((user_sid, token_owner_sid))
+        return user_sid, frozenset((user_sid,))
     finally:
         api.close_handle(token)
 
@@ -845,7 +894,7 @@ def _win32_inspect_handle_privacy(
             path_str,
         )
 
-    user_sid = _win32_current_user_sid(api)
+    user_sid, accepted_owner_sids = _win32_current_owner_sids(api)
     owner_psid = api.c_void_p()
     dacl_ptr = api.c_void_p()
     sd_ptr = api.c_void_p()
@@ -864,7 +913,7 @@ def _win32_inspect_handle_privacy(
         raise _win32_oserror(api, rc, path_str)
     try:
         owner_sid = _win32_sid_to_str(api, owner_psid.value)
-        if owner_sid != user_sid:
+        if owner_sid not in accepted_owner_sids:
             raise UnsafeTargetError(
                 errno.EPERM,
                 f"Target is not owned by current user: {path_str}",
@@ -909,7 +958,7 @@ def _win32_validate_chmod_handle(
             path_str,
         )
 
-    user_sid = _win32_current_user_sid(api)
+    user_sid, accepted_owner_sids = _win32_current_owner_sids(api)
     owner_psid = api.c_void_p()
     cur_sd_ptr = api.c_void_p()
     rc = api.get_security_info(
@@ -929,7 +978,7 @@ def _win32_validate_chmod_handle(
     finally:
         if cur_sd_ptr.value:
             api.local_free(cur_sd_ptr)
-    if owner_sid != user_sid:
+    if owner_sid not in accepted_owner_sids:
         raise UnsafeTargetError(
             errno.EPERM, f"Target is not owned by current user: {path_str}", path_str
         )
@@ -1157,10 +1206,13 @@ def is_owned_by_current_user(
     When ``follow_symlinks=False`` (default), encountering a final symlink or
     Windows link reparse point returns ``False`` on both platforms.
     On POSIX, compares ``st_uid`` against ``os.geteuid()``.
-    On Windows, strictly compares the NTFS owner SID against the current
-    process ``TokenUser`` SID (``TokenOwner`` and ``BUILTIN\\Administrators``
-    are not treated as equivalent). Any filesystem or API error returns
-    ``False``.
+    On Windows, matches the NTFS owner SID against the current process
+    ``TokenUser`` SID, and also accepts the process's own ``TokenOwner`` SID
+    only when that ``TokenOwner`` is ``LOCAL SYSTEM`` (``S-1-5-18``) or
+    ``BUILTIN\\Administrators`` (``S-1-5-32-544``). Under a standard
+    non-elevated token (where ``TokenOwner == TokenUser``), only
+    ``TokenUser`` is accepted and ``BUILTIN\\Administrators`` is rejected.
+    Any filesystem or API error returns ``False``.
     """
     path_str = _fspath_str(path)
     if not isinstance(follow_symlinks, bool):
@@ -1193,7 +1245,7 @@ def is_owned_by_current_user(
                 return False
             if had_trailing_slash and not (attrs & _FILE_ATTRIBUTE_DIRECTORY):
                 return False
-            user_sid = _win32_current_user_sid(api)
+            _user_sid, accepted_owner_sids = _win32_current_owner_sids(api)
             owner_psid = api.c_void_p()
             sd_ptr = api.c_void_p()
             rc = api.get_security_info(
@@ -1213,7 +1265,7 @@ def is_owned_by_current_user(
             finally:
                 if sd_ptr.value:
                     api.local_free(sd_ptr)
-            return owner_sid == user_sid
+            return owner_sid in accepted_owner_sids
         except OSError:
             return False
         finally:
@@ -1246,14 +1298,17 @@ def is_private_path(path: PathLike) -> bool:
     inspected).
 
     On Windows, verifies the hosting volume supports ``FILE_PERSISTENT_ACLS``,
-    the owner SID strictly equals the current process ``TokenUser`` SID, the
-    DACL is present, non-NULL, and marked ``SE_DACL_PROTECTED``, and every ACE
-    passes strict header/SID boundary validation with all allow ACEs limited to
-    ``TokenUser``, ``LOCAL SYSTEM`` (``S-1-5-18``), or
-    ``BUILTIN\\Administrators`` (``S-1-5-32-544``). ``INHERIT_ONLY_ACE`` allow
-    entries are audited against the same allowlist (fail-closed, so entries such
-    as ``CREATOR OWNER`` ``OICIIO`` return ``False``). Unknown ACE types,
-    unknown flags, or malformed buffers fail closed.
+    the owner SID matches the current process ``TokenUser`` SID (or the
+    process's own privileged ``TokenOwner`` SID when it is ``LOCAL SYSTEM``
+    ``S-1-5-18`` or ``BUILTIN\\Administrators`` ``S-1-5-32-544``; non-elevated
+    tokens still accept only ``TokenUser``), the DACL is present, non-NULL,
+    and marked ``SE_DACL_PROTECTED``, and every ACE passes strict header/SID
+    boundary validation with all allow ACEs limited to ``TokenUser``,
+    ``LOCAL SYSTEM`` (``S-1-5-18``), or ``BUILTIN\\Administrators``
+    (``S-1-5-32-544``). ``INHERIT_ONLY_ACE`` allow entries are audited against
+    the same allowlist (fail-closed, so entries such as ``CREATOR OWNER``
+    ``OICIIO`` return ``False``). Unknown ACE types, unknown flags, or
+    malformed buffers fail closed.
     """
     path_str = _fspath_str(path)
     if os.name == "nt":
@@ -1312,10 +1367,14 @@ def chmod_private(path: PathLike) -> None:
     ``0o000`` entry propagates ``PermissionError``.
 
     On Windows, verifies ``FILE_PERSISTENT_ACLS`` first (raises
-    ``OSError(ENOTSUP)`` if unsupported), verifies ``TokenUser`` ownership on
-    the open handle, and applies a protected DACL with explicit ``O:<user_sid>``
-    (directories include ``OICI`` inheritance flags, which per Windows ACL rules
-    propagate to existing children; files have no inheritance flags).
+    ``OSError(ENOTSUP)`` if unsupported), verifies ownership on the open handle
+    (``TokenUser``, plus the process's own ``TokenOwner`` only when it is
+    ``LOCAL SYSTEM`` or ``BUILTIN\\Administrators``; non-elevated tokens still
+    accept only ``TokenUser``), and applies a protected DACL allowing only
+    ``TokenUser``, ``LOCAL SYSTEM``, and ``BUILTIN\\Administrators`` without
+    changing the existing owner (directories include ``OICI`` inheritance
+    flags, which per Windows ACL rules propagate to existing children; files
+    have no inheritance flags).
     """
     path_str = _fspath_str(path)
     if os.name == "nt":
