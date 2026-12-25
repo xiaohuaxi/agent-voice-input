@@ -44,6 +44,25 @@ def _int_to_b64u(val: int) -> str:
     return _b64u(val.to_bytes(length, "big"))
 
 
+@contextlib.contextmanager
+def _mock_windows_os_name() -> typing.Iterator[type[Path]]:
+    """Patch ``os.name = 'nt'`` while freezing ``Path`` bindings to the host class.
+
+    Prevents ``Path(...)`` on POSIX from instantiating ``WindowsPath`` (which
+    raises ``NotImplementedError`` on Python 3.10/3.11 and turns ``/`` into
+    literal ``\\`` relative paths on Python 3.12+). Note: never patch
+    ``pathlib.Path`` itself, because ``Path.__new__`` checks ``if cls is Path:``
+    against the module global and would redirect ``PosixPath`` to ``WindowsPath``.
+    """
+    host_path_cls = type(Path())
+    with (
+        mock.patch.object(oauth, "Path", host_path_cls),
+        mock.patch.object(sys.modules[__name__], "Path", host_path_cls),
+        mock.patch.object(oauth.os, "name", "nt"),
+    ):
+        yield host_path_cls
+
+
 class _RsaTestKey:
     """Pure-stdlib deterministic RSA keypair for offline RS256 tests."""
 
@@ -572,8 +591,8 @@ class TestOpenAIOAuthIsolationAndHelpers(unittest.TestCase):
         # Windows: prefer os.startfile(url), falling back to webbrowser.open(url) on failure/absence.
         startfile_ok = mock.Mock()
         with (
+            _mock_windows_os_name(),
             mock.patch.object(oauth.sys, "platform", "win32"),
-            mock.patch.object(oauth.os, "name", "nt"),
             mock.patch.object(os, "startfile", startfile_ok, create=True),
             mock.patch("webbrowser.open") as wb_open,
         ):
@@ -583,8 +602,8 @@ class TestOpenAIOAuthIsolationAndHelpers(unittest.TestCase):
 
         startfile_fail = mock.Mock(side_effect=OSError("no association"))
         with (
+            _mock_windows_os_name(),
             mock.patch.object(oauth.sys, "platform", "win32"),
-            mock.patch.object(oauth.os, "name", "nt"),
             mock.patch.object(os, "startfile", startfile_fail, create=True),
             mock.patch("webbrowser.open", return_value=True) as wb_open,
         ):
@@ -593,8 +612,8 @@ class TestOpenAIOAuthIsolationAndHelpers(unittest.TestCase):
             wb_open.assert_called_once_with("https://auth.openai.com/x")
 
         with (
+            _mock_windows_os_name(),
             mock.patch.object(oauth.sys, "platform", "win32"),
-            mock.patch.object(oauth.os, "name", "nt"),
             mock.patch.object(os, "startfile", None, create=True),
             mock.patch("webbrowser.open", side_effect=RuntimeError("no browser")),
         ):
@@ -2075,7 +2094,7 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
         ):
             store_file.write_text(bad_text, encoding="utf-8")
             if os.name == "nt":
-                oauth._win32_harden_private_dacl(store_file, is_dir=False)
+                oauth._chmod_private(store_file)
             with self.assertRaises(oauth.OAuthStorageError):
                 oauth.read_status(empty_dir)
 
@@ -3061,20 +3080,22 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
             with self.assertRaises(oauth.OAuthStorageError):
                 oauth._ensure_auth_dir(nested_dir)
 
-        # Concurrent os.mkdir FileExistsError race succeeds; PermissionError raises OAuthStorageError.
+        # Concurrent mkdir race succeeds (even when _mkdir_private sees UnsafeTargetError on wide raced dir);
+        # PermissionError raises OAuthStorageError.
         race_dir = Path(self._tmp.name) / "race-auth"
-        real_mkdir = os.mkdir
 
-        def _mkdir_race(path: Path | str, mode: int = 0o700) -> None:
-            real_mkdir(path, mode)
-            raise FileExistsError("raced")
+        def _mkdir_race(path: Path | str, *, parents: bool = True, exist_ok: bool = True) -> None:
+            del parents, exist_ok
+            os.mkdir(path, 0o755)
+            raise _zk_atomic_io.UnsafeTargetError(errno.EPERM, "raced non-private dir")
 
-        with mock.patch.object(oauth.os, "mkdir", side_effect=_mkdir_race):
+        with mock.patch.object(oauth, "_mkdir_private", side_effect=_mkdir_race):
             oauth._ensure_auth_dir(race_dir)
         self.assertTrue(race_dir.is_dir())
+        self.assertEqual(stat.S_IMODE(race_dir.stat().st_mode), 0o700)
 
         fail_dir = Path(self._tmp.name) / "fail-mkdir"
-        with mock.patch.object(oauth.os, "mkdir", side_effect=PermissionError("no")):
+        with mock.patch.object(oauth, "_mkdir_private", side_effect=PermissionError("no")):
             with self.assertRaises(oauth.OAuthStorageError):
                 oauth._ensure_auth_dir(fail_dir)
 
@@ -4293,21 +4314,21 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
                 "token_type": "Bearer",
             },
         )
-        real_atomic_write = _zk_atomic_io.atomic_write_text
+        real_atomic_write = oauth._atomic_write_private_text
         write_calls = 0
 
         def _replace_then_dir_sync_fail(
-            path: Path | str, text: str, *, encoding: str = "utf-8", mode: int = 0o600
+            path: Path | str, text: str, **kwargs: object
         ) -> None:
             nonlocal write_calls
             write_calls += 1
-            real_atomic_write(path, text, encoding=encoding, mode=mode)
+            real_atomic_write(path, text, **kwargs)  # type: ignore[arg-type]
             raise _zk_atomic_io.DirectorySyncError(
                 errno.EIO, "os.replace() succeeded, but parent dir fsync failed", str(self.auth_dir)
             )
 
         calls_before = len(self.idp.token_requests)
-        with mock.patch.object(oauth, "atomic_write_text", side_effect=_replace_then_dir_sync_fail):
+        with mock.patch.object(oauth, "_atomic_write_private_text", side_effect=_replace_then_dir_sync_fail):
             with self.assertRaises(oauth.OAuthStorageError) as ctx:
                 oauth.get_access_token(
                     self.auth_dir,
@@ -4445,11 +4466,7 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
         legacy["refreshed_at"] = 10000
         legacy["id_token_verify_pending"] = True
         legacy.pop("id_token_received_at", None)
-        _zk_atomic_io.atomic_write_text(
-            self.auth_dir / oauth.STORE_FILENAME,
-            json.dumps(raw_store, indent=2, sort_keys=True) + "\n",
-            mode=0o600,
-        )
+        oauth._write_private_json(self.auth_dir, oauth.STORE_FILENAME, raw_store)
 
         # At t=14000 (expired, JWKS still 503), upstream refresh omits id_token.
         self.idp.token_handler = lambda _form: (
@@ -5079,26 +5096,22 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
                 "token_type": "Bearer",
             },
         )
-        real_atomic_write = _zk_atomic_io.atomic_write_text
+        real_atomic_write = oauth._atomic_write_private_text
         write_calls = 0
 
         def _replace_then_dir_sync_fail(
-            path: Path | str,
-            text: str,
-            *,
-            encoding: str = "utf-8",
-            mode: int = 0o600,
+            path: Path | str, text: str, **kwargs: object
         ) -> None:
             nonlocal write_calls
             write_calls += 1
-            real_atomic_write(path, text, encoding=encoding, mode=mode)
+            real_atomic_write(path, text, **kwargs)  # type: ignore[arg-type]
             raise _zk_atomic_io.DirectorySyncError(
                 errno.EIO, "parent dir fsync failed after replace", str(self.auth_dir)
             )
 
         calls_before = len(self.idp.token_requests)
         with mock.patch.object(
-            oauth, "atomic_write_text", side_effect=_replace_then_dir_sync_fail
+            oauth, "_atomic_write_private_text", side_effect=_replace_then_dir_sync_fail
         ):
             with self.assertRaises(oauth._PostReplaceSyncError) as ctx_post:
                 oauth.get_access_token(
@@ -5150,19 +5163,19 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
                 "token_type": "Bearer",
             },
         )
-        real_atomic_write = _zk_atomic_io.atomic_write_text
+        real_atomic_write = oauth._atomic_write_private_text
         fail_first = True
 
         def _fail_first_pre_replace(
-            path: Path | str, text: str, *, encoding: str = "utf-8", mode: int = 0o600
+            path: Path | str, text: str, **kwargs: object
         ) -> None:
             nonlocal fail_first
             if fail_first:
                 fail_first = False
                 raise OSError(errno.ENOSPC, "No space left on device")
-            real_atomic_write(path, text, encoding=encoding, mode=mode)
+            real_atomic_write(path, text, **kwargs)  # type: ignore[arg-type]
 
-        with mock.patch.object(oauth, "atomic_write_text", side_effect=_fail_first_pre_replace):
+        with mock.patch.object(oauth, "_atomic_write_private_text", side_effect=_fail_first_pre_replace):
             with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_pre:
                 oauth.get_access_token(
                     self.auth_dir,
@@ -5348,7 +5361,7 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
     def test_write_private_json_pre_replace_vs_directory_sync_error(self) -> None:
         fresh_dir = Path(self._tmp.name) / "fresh-write-contract-auth"
         oauth._ensure_auth_dir(fresh_dir)
-        real_atomic_write = _zk_atomic_io.atomic_write_text
+        real_atomic_write = oauth._atomic_write_private_text
 
         # Pre-replace OSError and UnsafeTargetError map to plain OAuthStorageError (never _PostReplaceSyncError).
         for exc in (
@@ -5356,22 +5369,22 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
             _zk_atomic_io.UnsafeTargetError(errno.ELOOP, "symlink target"),
         ):
             with self.subTest(pre_exc=type(exc).__name__):
-                with mock.patch.object(oauth, "atomic_write_text", side_effect=exc):
+                with mock.patch.object(oauth, "_atomic_write_private_text", side_effect=exc):
                     with self.assertRaises(oauth.OAuthStorageError) as ctx_pre:
                         oauth._write_private_json(fresh_dir, oauth.STORE_FILENAME, {"k": 1})
                 self.assertNotIsInstance(ctx_pre.exception, oauth._PostReplaceSyncError)
 
         # Post-replace DirectorySyncError maps unambiguously to _PostReplaceSyncError on fresh & existing targets.
         def _replace_then_dir_sync_err(
-            path: Path | str, text: str, *, encoding: str = "utf-8", mode: int = 0o600
+            path: Path | str, text: str, **kwargs: object
         ) -> None:
-            real_atomic_write(path, text, encoding=encoding, mode=mode)
+            real_atomic_write(path, text, **kwargs)  # type: ignore[arg-type]
             raise _zk_atomic_io.DirectorySyncError(
                 errno.EIO, "parent dir fsync failed", str(fresh_dir)
             )
 
         with mock.patch.object(
-            oauth, "atomic_write_text", side_effect=_replace_then_dir_sync_err
+            oauth, "_atomic_write_private_text", side_effect=_replace_then_dir_sync_err
         ):
             with self.assertRaises(oauth._PostReplaceSyncError):
                 oauth._write_private_json(fresh_dir, oauth.STORE_FILENAME, {"k": 2})
@@ -5502,278 +5515,59 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
 
 
 class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
-    """Cross-platform unit tests for Windows OAuth storage, owner/ACL guards, reparse checks, and browser launch."""
+    """Cross-platform unit tests for Windows OAuth storage delegation via ``py_zerokit.private_fs``."""
 
-    @staticmethod
-    def _make_fake_win32_sec_api(
-        *,
-        user_sid: str = "S-1-5-21-1000",
-        token_owner_sid: str | None = "S-1-5-21-1000",
-        path_owners: dict[str, str] | None = None,
-        default_owner_sid: str = "S-1-5-21-1000",
-        default_dacl_aces: list[tuple[int, str]] | None | object = ...,
-        path_dacl_aces: dict[str, list[tuple[int, str]] | None] | None = None,
-        open_token_ok: bool = True,
-        get_info_rc: int = 0,
-        convert_sd_ok: bool = True,
-        get_dacl_ok: bool = True,
-        set_info_rc: int = 0,
-        create_wk_sid_ok: bool = True,
-        get_acl_info_ok: bool = True,
-        get_ace_ok: bool = True,
-    ) -> tuple[types.SimpleNamespace, dict[str, object]]:
-        import ctypes
-
-        class _FakeAclSizeInfo(ctypes.Structure):
-            _fields_ = [
-                ("AceCount", ctypes.c_uint32),
-                ("AclBytesInUse", ctypes.c_uint32),
-                ("AclBytesFree", ctypes.c_uint32),
-            ]
-
-        if default_dacl_aces is ...:
-            eff_default_aces: list[tuple[int, str]] | None = [
-                (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-18"),
-                (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-32-544"),
-                (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, user_sid),
-            ]
-        else:
-            eff_default_aces = default_dacl_aces  # type: ignore[assignment]
-
-        state: dict[str, object] = {
-            "last_error": 0,
-            "sddls": [],
-            "set_calls": [],
-            "get_info_sec_masks": [],
-            "closed_handles": [],
-            "freed_ptrs": [],
-        }
-        sid_by_ptr: dict[int, str] = {}
-        str_by_ptr: dict[int, str] = {}
-        dacl_aces_by_ptr: dict[int, list[tuple[int, str]]] = {}
-        ace_hdr_by_ptr: dict[int, bytes] = {}
-        next_ptr = [0x1000]
-
-        def _alloc(mapping: dict[int, str], val: str) -> int:
-            p = next_ptr[0]
-            next_ptr[0] += 0x40
-            mapping[p] = val
-            return p
-
-        def _set_last_error(v: int) -> None:
-            state["last_error"] = v
-
-        def _get_last_error() -> int:
-            return int(state["last_error"])  # type: ignore[arg-type]
-
-        def _open_process_token(_proc: object, _access: int, out_h: object) -> int:
-            if not open_token_ok:
-                state["last_error"] = 5
-                return 0
-            out_h._obj.value = 0x777  # type: ignore[attr-defined]
-            return 1
-
-        def _get_token_information(
-            _tok: int, info_class: int, buf: object, buf_len: int, out_needed: object
-        ) -> int:
-            ptr_size = ctypes.sizeof(ctypes.c_void_p)
-            sid_val = user_sid if info_class == oauth._WIN32_TOKEN_USER else token_owner_sid
-            if sid_val is None:
-                state["last_error"] = 1
-                return 0
-            if buf is None or buf_len < ptr_size:
-                out_needed._obj.value = ptr_size  # type: ignore[attr-defined]
-                state["last_error"] = oauth._WIN32_ERROR_INSUFFICIENT_BUFFER
-                return 0
-            sid_ptr = _alloc(sid_by_ptr, sid_val)
-            ctypes.c_void_p.from_buffer(buf).value = sid_ptr  # type: ignore[arg-type]
-            out_needed._obj.value = ptr_size  # type: ignore[attr-defined]
-            return 1
-
-        def _convert_sid_to_string_sid(sid_ptr: int, out_str_ptr: object) -> int:
-            if sid_ptr not in sid_by_ptr:
-                state["last_error"] = 87
-                return 0
-            str_ptr = _alloc(str_by_ptr, sid_by_ptr[sid_ptr])
-            out_str_ptr._obj.value = str_ptr  # type: ignore[attr-defined]
-            return 1
-
-        def _convert_string_sd_to_sd(sddl: str, _rev: int, out_sd: object, _out_sz: object) -> int:
-            state["sddls"].append(sddl)  # type: ignore[attr-defined]
-            if not convert_sd_ok:
-                state["last_error"] = 87
-                return 0
-            out_sd._obj.value = 0x9001  # type: ignore[attr-defined]
-            return 1
-
-        def _get_sd_dacl(_sd: int, out_present: object, out_dacl: object, out_defaulted: object) -> int:
-            if not get_dacl_ok:
-                return 0
-            out_present._obj.value = 1  # type: ignore[attr-defined]
-            out_dacl._obj.value = 0x9002  # type: ignore[attr-defined]
-            out_defaulted._obj.value = 0  # type: ignore[attr-defined]
-            return 1
-
-        def _get_named_security_info(
-            path_str: str,
-            _obj_type: int,
-            sec_info: int,
-            out_owner: object,
-            _g: object,
-            out_dacl: object,
-            _s: object,
-            out_sd: object,
-        ) -> int:
-            state["get_info_sec_masks"].append(sec_info)  # type: ignore[attr-defined]
-            if get_info_rc != 0:
-                return get_info_rc
-            if out_owner is not None:
-                owner = (path_owners or {}).get(path_str, default_owner_sid)
-                out_owner._obj.value = _alloc(sid_by_ptr, owner)  # type: ignore[attr-defined]
-            if out_dacl is not None:
-                if path_dacl_aces is not None and path_str in path_dacl_aces:
-                    aces = path_dacl_aces[path_str]
-                else:
-                    aces = eff_default_aces
-                if aces is None:
-                    out_dacl._obj.value = 0  # type: ignore[attr-defined]
-                else:
-                    dacl_p = next_ptr[0]
-                    next_ptr[0] += 0x40
-                    dacl_aces_by_ptr[dacl_p] = list(aces)
-                    out_dacl._obj.value = dacl_p  # type: ignore[attr-defined]
-            out_sd._obj.value = 0x8001  # type: ignore[attr-defined]
-            return 0
-
-        def _set_named_security_info(
-            path_str: str,
-            obj_type: int,
-            sec_info: int,
-            _o: object,
-            _g: object,
-            dacl_ptr: int,
-            _s: object,
-        ) -> int:
-            state["set_calls"].append((path_str, obj_type, sec_info, dacl_ptr))  # type: ignore[attr-defined]
-            return set_info_rc
-
-        def _create_well_known_sid(wk_type: int, _dom: object, buf: object, _cb: object) -> int:
-            if not create_wk_sid_ok:
-                state["last_error"] = 87
-                return 0
-            wk_map = {
-                oauth._WIN32_WELL_KNOWN_LOCAL_SYSTEM_SID: "S-1-5-18",
-                oauth._WIN32_WELL_KNOWN_BUILTIN_ADMIN_SID: "S-1-5-32-544",
-            }
-            if wk_type not in wk_map:
-                state["last_error"] = 87
-                return 0
-            sid_by_ptr[ctypes.addressof(buf)] = wk_map[wk_type]  # type: ignore[arg-type]
-            return 1
-
-        def _get_acl_information(dacl_p: int, out_info: object, _sz: int, info_class: int) -> int:
-            if not get_acl_info_ok or info_class != oauth._WIN32_ACL_SIZE_INFORMATION:
-                return 0
-            aces = dacl_aces_by_ptr.get(dacl_p)
-            if aces is None:
-                return 0
-            out_info._obj.AceCount = len(aces)  # type: ignore[attr-defined]
-            return 1
-
-        def _get_ace(dacl_p: int, idx: int, out_ace: object) -> int:
-            if not get_ace_ok:
-                return 0
-            aces = dacl_aces_by_ptr.get(dacl_p)
-            if aces is None or idx < 0 or idx >= len(aces):
-                return 0
-            ace_type, sid_str = aces[idx]
-            ace_p = next_ptr[0]
-            next_ptr[0] += 0x40
-            ace_hdr_by_ptr[ace_p] = struct.pack("<BBH", ace_type, 0, 20)
-            sid_by_ptr[ace_p + oauth._WIN32_ACCESS_ALLOWED_ACE_SID_OFFSET] = sid_str
-            out_ace._obj.value = ace_p  # type: ignore[attr-defined]
-            return 1
-
-        def _equal_sid(p1: int, p2: int) -> int:
-            s1 = sid_by_ptr.get(p1, "")
-            s2 = sid_by_ptr.get(p2, "")
-            return 1 if (s1 and s2 and s1.upper() == s2.upper()) else 0
-
-        def _close_handle(h: int) -> int:
-            state["closed_handles"].append(h)  # type: ignore[attr-defined]
-            return 1
-
-        def _local_free(p: int) -> int:
-            state["freed_ptrs"].append(p)  # type: ignore[attr-defined]
-            return 0
-
-        api = types.SimpleNamespace(
-            get_current_process=lambda: 0x1,
-            open_process_token=_open_process_token,
-            get_token_information=_get_token_information,
-            convert_sid_to_string_sid=_convert_sid_to_string_sid,
-            convert_string_sd_to_sd=_convert_string_sd_to_sd,
-            get_sd_dacl=_get_sd_dacl,
-            get_named_security_info=_get_named_security_info,
-            set_named_security_info=_set_named_security_info,
-            get_acl_information=_get_acl_information,
-            get_ace=_get_ace,
-            equal_sid=_equal_sid,
-            create_well_known_sid=_create_well_known_sid,
-            close_handle=_close_handle,
-            local_free=_local_free,
-            get_last_error=_get_last_error,
-            set_last_error=_set_last_error,
-            c_int=ctypes.c_int,
-            c_uint32=ctypes.c_uint32,
-            c_void_p=ctypes.c_void_p,
-            acl_size_info_cls=_FakeAclSizeInfo,
-            create_string_buffer=ctypes.create_string_buffer,
-            sizeof=ctypes.sizeof,
-            byref=ctypes.byref,
-            addressof=ctypes.addressof,
-            string_at=lambda ptr, n: ace_hdr_by_ptr[ptr][:n],
-            wstring_at=lambda ptr: str_by_ptr[ptr],
-        )
-        return api, state
-
-    def test_windows_ensure_auth_dir_and_read_write_hardens_acl_and_checks_owner(self) -> None:
+    def test_windows_ensure_auth_dir_and_read_write_delegates_to_private_fs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-oauth-win-") as td:
             auth_dir = Path(td) / "nested" / "auth"
             real_open = os.open
             captured_flags: list[int] = []
-            fake_api, sec_state = self._make_fake_win32_sec_api(
-                user_sid="S-1-5-21-1000",
-                token_owner_sid="S-1-5-21-1001",
-                default_owner_sid="S-1-5-21-1000",
-            )
 
             def _spy_open(path_str: str, flags: int, *args: object, **kwargs: object) -> int:
                 captured_flags.append(flags)
                 clean_flags = flags if sys.platform == "win32" else (flags & ~0x8000)
                 return real_open(path_str, clean_flags, *args, **kwargs)  # type: ignore[arg-type]
 
+            def _fake_mkdir_private(p: Path | str, *, parents: bool = True, exist_ok: bool = True) -> None:
+                del parents
+                os.makedirs(os.fspath(p), mode=0o700, exist_ok=exist_ok)
+
+            def _fake_atomic_write_text(p: Path | str, text: str, **_kw: object) -> None:
+                with open(os.fspath(p), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+
             with (
-                mock.patch.object(oauth.os, "name", "nt"),
+                _mock_windows_os_name() as host_path_cls,
                 mock.patch.object(os, "geteuid", None, create=True),
                 mock.patch.object(os, "fchmod", None, create=True),
                 mock.patch.object(os, "O_BINARY", 0x8000, create=True),
                 mock.patch.object(oauth.os, "open", side_effect=_spy_open),
-                mock.patch.object(oauth, "_load_win32_sec_api", return_value=fake_api),
+                mock.patch.object(oauth, "_mkdir_private", side_effect=_fake_mkdir_private) as m_mkdir,
+                mock.patch.object(oauth, "_chmod_private") as m_chmod,
+                mock.patch.object(oauth, "_is_owned_by_current_user", return_value=True) as m_own,
+                mock.patch.object(
+                    oauth, "_is_private_path", side_effect=lambda p: os.path.exists(os.fspath(p))
+                ) as m_priv,
+                mock.patch.object(
+                    oauth, "_atomic_write_private_text", side_effect=_fake_atomic_write_text
+                ) as m_aw,
             ):
+                # Path stays frozen to the real host class while os.name == "nt".
+                self.assertIs(type(Path(td)), host_path_cls)
+                self.assertIs(type(oauth.Path(td)), host_path_cls)
+                self.assertEqual(os.fspath(Path(td)), td)
+
                 # _is_mode_private never blindly returns True without a path on Windows.
                 self.assertFalse(oauth._is_mode_private(0o600))
                 self.assertFalse(oauth._is_mode_private(0o600, auth_dir / "nonexistent.json"))
 
-                # _ensure_auth_dir creates dir and applies protected OICI DACL without os.open(dir).
+                # _ensure_auth_dir creates dir via _mkdir_private and hardens via _chmod_private without os.open(dir).
                 created = oauth._ensure_auth_dir(auth_dir)
                 self.assertEqual(created, auth_dir)
                 self.assertTrue(auth_dir.is_dir())
                 self.assertEqual(captured_flags, [])
-                self.assertIn(
-                    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-1000)",
-                    sec_state["sddls"],  # type: ignore[arg-type]
-                )
+                m_mkdir.assert_called_once_with(auth_dir, parents=True, exist_ok=True)
+                m_chmod.assert_called_once_with(auth_dir)
 
                 # Missing JSON file returns (None, True).
                 missing, priv = oauth._read_private_json_with_privacy(auth_dir / "missing.json")
@@ -5783,20 +5577,8 @@ class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
                 # Write and read back via _write_private_json / _read_private_json_with_privacy.
                 payload = {"version": 1, "active_profile": "default", "profiles": {}}
                 oauth._write_private_json(auth_dir, oauth.STORE_FILENAME, payload)
-                self.assertIn(
-                    "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1000)",
-                    sec_state["sddls"],  # type: ignore[arg-type]
-                )
-                expected_flags = (
-                    oauth._WIN32_DACL_SECURITY_INFORMATION
-                    | oauth._WIN32_PROTECTED_DACL_SECURITY_INFORMATION
-                )
-                self.assertTrue(
-                    any(
-                        p == str(auth_dir / oauth.STORE_FILENAME) and si == expected_flags
-                        for p, _ot, si, _dp in sec_state["set_calls"]  # type: ignore[attr-defined]
-                    )
-                )
+                m_aw.assert_called_once()
+                self.assertEqual(m_aw.call_args.args[0], auth_dir / oauth.STORE_FILENAME)
 
                 loaded, is_priv = oauth._read_private_json_with_privacy(
                     auth_dir / oauth.STORE_FILENAME, require_private=True
@@ -5804,10 +5586,10 @@ class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
                 self.assertEqual(loaded, payload)
                 self.assertTrue(is_priv)
                 self.assertTrue(any(f & 0x8000 for f in captured_flags))
-                self.assertTrue(len(sec_state["closed_handles"]) > 0)  # type: ignore[arg-type]
-                self.assertTrue(len(sec_state["freed_ptrs"]) > 0)  # type: ignore[arg-type]
+                self.assertGreaterEqual(m_own.call_count, 2)
+                self.assertGreaterEqual(m_priv.call_count, 2)
 
-    def test_windows_rejects_foreign_owner_reparse_and_acl_errors(self) -> None:
+    def test_windows_rejects_foreign_owner_reparse_and_private_fs_errors(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-oauth-reparse-") as td:
             base = Path(td)
             auth_dir = base / "auth"
@@ -5834,33 +5616,24 @@ class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
                 st_reparse_tag=0,
             )
 
-            foreign_api, _ = self._make_fake_win32_sec_api(
-                user_sid="S-1-5-21-1000",
-                token_owner_sid=None,
-                default_owner_sid="S-1-5-21-9999",
-            )
-
             with (
-                mock.patch.object(oauth.os, "name", "nt"),
+                _mock_windows_os_name(),
                 mock.patch.object(os, "geteuid", None, create=True),
-                mock.patch.object(oauth, "_load_win32_sec_api", return_value=foreign_api),
+                mock.patch.object(oauth, "_is_owned_by_current_user", return_value=False),
+                mock.patch.object(oauth, "_is_private_path", return_value=False),
             ):
-                # Foreign owner rejected for auth_dir, file read, _is_mode_private, and ACL harden.
+                # Foreign owner rejected for auth_dir, file read, and _is_mode_private.
                 self.assertFalse(oauth._is_mode_private(0o600, store))
                 with self.assertRaisesRegex(oauth.OAuthStorageError, "another user"):
                     oauth._ensure_auth_dir(auth_dir)
                 with self.assertRaisesRegex(oauth.OAuthStorageError, "another user"):
                     oauth._read_private_json_with_privacy(store, require_private=True)
-                with self.assertRaisesRegex(oauth.OAuthStorageError, "another user"):
-                    oauth._win32_harden_private_dacl(store, is_dir=False)
 
                 # Reparse points and non-regular files rejected.
                 with mock.patch.object(oauth.os, "lstat", return_value=fake_junction_dir):
                     self.assertFalse(oauth._is_mode_private(0o700, auth_dir))
                     with self.assertRaisesRegex(oauth.OAuthStorageError, "symlink"):
                         oauth._ensure_auth_dir(auth_dir)
-                    with self.assertRaisesRegex(oauth.OAuthStorageError, "symlink"):
-                        oauth._win32_harden_private_dacl(auth_dir, is_dir=True)
 
                 with mock.patch.object(oauth.os, "lstat", return_value=fake_symlink_file):
                     with self.assertRaisesRegex(oauth.OAuthStorageError, "symlink"):
@@ -5875,28 +5648,35 @@ class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(oauth.OAuthStorageError, "Failed to open"):
                         oauth._read_private_json_with_privacy(store)
-                    with self.assertRaisesRegex(oauth.OAuthStorageError, "Cannot inspect"):
-                        oauth._win32_harden_private_dacl(store, is_dir=False)
 
-            # Win32 API failure paths fail closed with OAuthStorageError / False.
-            for kwargs in (
-                {"open_token_ok": False},
-                {"get_info_rc": 5},
-                {"convert_sd_ok": False},
-                {"get_dacl_ok": False},
-                {"set_info_rc": 5},
+            # Non-persistent-ACL volume (ENOTSUP) & UnsafeTargetError map to OAuthStorageError.
+            enotsup = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
+            with (
+                _mock_windows_os_name(),
+                mock.patch.object(oauth, "_is_owned_by_current_user", return_value=True),
+                mock.patch.object(oauth, "_is_private_path", return_value=True),
             ):
-                err_api, _ = self._make_fake_win32_sec_api(**kwargs)  # type: ignore[arg-type]
-                with (
-                    mock.patch.object(oauth.os, "name", "nt"),
-                    mock.patch.object(oauth, "_load_win32_sec_api", return_value=err_api),
+                with mock.patch.object(
+                    oauth, "_chmod_private", side_effect=OSError(enotsup, "no persistent ACLs")
                 ):
                     with self.assertRaises(oauth.OAuthStorageError):
-                        oauth._win32_harden_private_dacl(store, is_dir=False)
-                    if kwargs.get("open_token_ok") is False or kwargs.get("get_info_rc") == 5:
-                        self.assertFalse(oauth._win32_is_owned_by_current_user(store))
+                        oauth._ensure_auth_dir(auth_dir)
+                with mock.patch.object(
+                    oauth,
+                    "_mkdir_private",
+                    side_effect=OSError(enotsup, "no persistent ACLs"),
+                ):
+                    with self.assertRaises(oauth.OAuthStorageError):
+                        oauth._ensure_auth_dir(base / "fat32_auth")
+                with mock.patch.object(
+                    oauth,
+                    "_chmod_private",
+                    side_effect=_zk_atomic_io.UnsafeTargetError(errno.EPERM, "unsafe"),
+                ):
+                    with self.assertRaises(oauth.OAuthStorageError):
+                        oauth._ensure_auth_dir(auth_dir)
 
-    def test_windows_read_status_and_require_private_verify_binary_dacl_read_only(self) -> None:
+    def test_windows_read_status_and_require_private_verify_acl_read_only(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-oauth-dacl-") as td:
             auth_dir = Path(td) / "auth"
             auth_dir.mkdir()
@@ -5923,125 +5703,65 @@ class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
                 clean = flags if sys.platform == "win32" else (flags & ~0x8000)
                 return real_open(p, clean, *a, **kw)  # type: ignore[arg-type]
 
-            # 1. Wide DACLs (Users, Everyone, NULL DACL, unknown ACE type) -> read_status stays pure read-only
-            # with permissions_ok=False, and require_private=True refuses with OAuthStorageError.
-            bad_cases: list[tuple[str, list[tuple[int, str]] | None]] = [
-                (
-                    "users_group",
-                    [
-                        (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-18"),
-                        (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-32-544"),
-                        (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-21-1000"),
-                        (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-32-545"),  # BUILTIN\Users
-                    ],
-                ),
-                (
-                    "everyone",
-                    [
-                        (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-21-1000"),
-                        (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-1-0"),  # Everyone
-                    ],
-                ),
-                ("null_dacl", None),
-                (
-                    "unknown_ace_type",
-                    [
-                        (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-21-1000"),
-                        (5, "S-1-5-21-1000"),  # ACCESS_ALLOWED_OBJECT_ACE_TYPE -> fail-closed
-                    ],
-                ),
-            ]
             real_path_cls = type(auth_dir)
-            for label, bad_aces in bad_cases:
-                bad_api, bad_state = self._make_fake_win32_sec_api(
-                    user_sid="S-1-5-21-1000",
-                    default_owner_sid="S-1-5-21-1000",
-                    path_dacl_aces={str(store_path): bad_aces},
-                )
-                with (
-                    mock.patch.object(oauth, "Path", real_path_cls),
-                    mock.patch.object(oauth.os, "name", "nt"),
-                    mock.patch.object(os, "geteuid", None, create=True),
-                    mock.patch.object(os, "O_BINARY", 0x8000, create=True),
-                    mock.patch.object(oauth.os, "open", side_effect=_open_no_bin),
-                    mock.patch.object(oauth, "_load_win32_sec_api", return_value=bad_api),
-                ):
-                    st = oauth.read_status(auth_dir)
-                    self.assertTrue(st["exists"], msg=f"store must exist for {label}")
-                    self.assertFalse(st["permissions_ok"], msg=f"expected permissions_ok=False for {label}")
-                    self.assertEqual(bad_state["set_calls"], [], msg=f"read_status must be read-only ({label})")
-                    self.assertIn(
-                        oauth._WIN32_OWNER_SECURITY_INFORMATION | oauth._WIN32_DACL_SECURITY_INFORMATION,
-                        bad_state["get_info_sec_masks"],  # type: ignore[arg-type]
-                    )
-                    with self.assertRaises(oauth.OAuthStorageError) as ctx_file_err:
-                        oauth._read_private_json_with_privacy(store_path, require_private=True)
-                    self.assertIn("NTFS permissions", str(ctx_file_err.exception))
-                    self.assertNotIn("chmod", str(ctx_file_err.exception))
-                    with self.assertRaisesRegex(oauth.OAuthStorageError, "NTFS permissions", msg=label):
-                        oauth.get_access_token(auth_dir, now_fn=lambda: 1_700_000_000.0)
 
-            # Open auth_dir ACL error on Windows also gives NTFS ACL guidance (never chmod 700).
-            bad_dir_api, _bad_dir_state = self._make_fake_win32_sec_api(
-                user_sid="S-1-5-21-1000",
-                default_owner_sid="S-1-5-21-1000",
-                path_dacl_aces={str(auth_dir): None},
-            )
+            # 1. Wide file ACL -> read_status stays pure read-only with permissions_ok=False,
+            #    and require_private=True refuses with NTFS ACL guidance (never chmod).
             with (
-                mock.patch.object(oauth, "Path", real_path_cls),
-                mock.patch.object(oauth.os, "name", "nt"),
+                _mock_windows_os_name(),
                 mock.patch.object(os, "geteuid", None, create=True),
-                mock.patch.object(oauth, "_load_win32_sec_api", return_value=bad_dir_api),
+                mock.patch.object(os, "O_BINARY", 0x8000, create=True),
+                mock.patch.object(oauth.os, "open", side_effect=_open_no_bin),
+                mock.patch.object(oauth, "_is_owned_by_current_user", return_value=True),
+                mock.patch.object(
+                    oauth, "_is_private_path", side_effect=lambda p: real_path_cls(p) == auth_dir
+                ),
+                mock.patch.object(oauth, "_chmod_private") as m_chmod_ro,
+            ):
+                st = oauth.read_status(auth_dir)
+                self.assertTrue(st["exists"])
+                self.assertFalse(st["permissions_ok"])
+                m_chmod_ro.assert_not_called()
+                with self.assertRaises(oauth.OAuthStorageError) as ctx_file_err:
+                    oauth._read_private_json_with_privacy(store_path, require_private=True)
+                self.assertIn("NTFS permissions", str(ctx_file_err.exception))
+                self.assertNotIn("chmod", str(ctx_file_err.exception))
+                with self.assertRaisesRegex(oauth.OAuthStorageError, "NTFS permissions"):
+                    oauth.get_access_token(auth_dir, now_fn=lambda: 1_700_000_000.0)
+
+            # Open auth_dir ACL error on Windows gives NTFS ACL guidance (never chmod 700).
+            with (
+                _mock_windows_os_name(),
+                mock.patch.object(os, "geteuid", None, create=True),
+                mock.patch.object(oauth, "_is_owned_by_current_user", return_value=True),
+                mock.patch.object(oauth, "_is_private_path", return_value=False),
             ):
                 with self.assertRaises(oauth.OAuthStorageError) as ctx_dir_err:
                     oauth._inspect_auth_dir(auth_dir, require_private=True)
                 self.assertIn("NTFS permissions", str(ctx_dir_err.exception))
                 self.assertNotIn("chmod", str(ctx_dir_err.exception))
 
-            # 2. Private DACL (SYSTEM + Administrators + current user + optional DENY ACE) -> permissions_ok=True.
-            priv_aces = [
-                (oauth._WIN32_ACCESS_DENIED_ACE_TYPE, "S-1-1-0"),
-                (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-18"),
-                (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-32-544"),
-                (oauth._WIN32_ACCESS_ALLOWED_ACE_TYPE, "S-1-5-21-1000"),
-            ]
-            priv_api, priv_state = self._make_fake_win32_sec_api(
-                user_sid="S-1-5-21-1000",
-                default_owner_sid="S-1-5-21-1000",
-                default_dacl_aces=priv_aces,
-            )
+            # 2. Private ACL on both dir and file -> permissions_ok=True and get_access_token succeeds read-only.
             with (
-                mock.patch.object(oauth, "Path", real_path_cls),
-                mock.patch.object(oauth.os, "name", "nt"),
+                _mock_windows_os_name(),
                 mock.patch.object(os, "geteuid", None, create=True),
                 mock.patch.object(os, "O_BINARY", 0x8000, create=True),
                 mock.patch.object(oauth.os, "open", side_effect=_open_no_bin),
-                mock.patch.object(oauth, "_load_win32_sec_api", return_value=priv_api),
+                mock.patch.object(oauth, "_is_owned_by_current_user", return_value=True),
+                mock.patch.object(oauth, "_is_private_path", return_value=True),
+                mock.patch.object(oauth, "_chmod_private") as m_chmod_ok,
             ):
                 st_ok = oauth.read_status(auth_dir)
                 self.assertTrue(st_ok["exists"])
                 self.assertTrue(st_ok["permissions_ok"])
-                self.assertEqual(priv_state["set_calls"], [])
+                m_chmod_ok.assert_not_called()
                 loaded, is_priv = oauth._read_private_json_with_privacy(store_path, require_private=True)
                 self.assertTrue(is_priv)
                 self.assertIsNotNone(loaded)
                 tok = oauth.get_access_token(auth_dir, now_fn=lambda: 1_700_000_000.0)
                 self.assertEqual(tok.access_token, "tok_existing_win")
 
-            # 3. Win32 binary ACL API failure branches fail closed to False.
-            for err_kw in (
-                {"create_wk_sid_ok": False},
-                {"get_acl_info_ok": False},
-                {"get_ace_ok": False},
-            ):
-                fail_api, _ = self._make_fake_win32_sec_api(**err_kw)  # type: ignore[arg-type]
-                with (
-                    mock.patch.object(oauth.os, "name", "nt"),
-                    mock.patch.object(oauth, "_load_win32_sec_api", return_value=fail_api),
-                ):
-                    self.assertFalse(oauth._is_mode_private(0o600, store_path))
-
-    def test_windows_post_replace_acl_failure_preserves_rotated_refresh_token(self) -> None:
+    def test_windows_post_replace_dir_sync_error_preserves_rotated_refresh_token(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-oauth-postacl-") as td:
             auth_dir = Path(td) / "auth"
             auth_dir.mkdir()
@@ -6062,18 +5782,10 @@ class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
             initial_store["profiles"]["default"] = entry
             store_path.write_text(json.dumps(initial_store), encoding="utf-8")
 
-            # Allow auth_dir hardening (is_dir=True), fail file hardening (is_dir=False) AFTER os.replace.
-            fake_api, _ = self._make_fake_win32_sec_api(user_sid="S-1-5-21-1000")
-            orig_set = fake_api.set_named_security_info
-
-            def _fail_file_acl(
-                path_str: str, obj_type: int, sec_info: int, o: object, g: object, dacl_ptr: int, s: object
-            ) -> int:
-                if path_str == str(store_path):
-                    return 5  # ERROR_ACCESS_DENIED after atomic_write_text committed
-                return orig_set(path_str, obj_type, sec_info, o, g, dacl_ptr, s)
-
-            fake_api.set_named_security_info = _fail_file_acl
+            def _commit_then_dir_sync_err(path: Path | str, text: str, **_kw: object) -> None:
+                with open(os.fspath(path), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                raise _zk_atomic_io.DirectorySyncError(errno.EIO, "post-replace sync failed", str(auth_dir))
 
             writes: list[dict[str, object]] = []
             real_write_store = oauth._write_store
@@ -6097,19 +5809,15 @@ class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
                 }
                 return 200, json.dumps(resp).encode("utf-8")
 
-            real_open = os.open
-
-            def _open_no_bin(p: str, flags: int, *a: object, **kw: object) -> int:
-                clean = flags if sys.platform == "win32" else (flags & ~0x8000)
-                return real_open(p, clean, *a, **kw)  # type: ignore[arg-type]
-
             with (
-                mock.patch.object(oauth, "Path", type(auth_dir)),
-                mock.patch.object(oauth.os, "name", "nt"),
+                _mock_windows_os_name(),
                 mock.patch.object(os, "geteuid", None, create=True),
-                mock.patch.object(os, "O_BINARY", 0x8000, create=True),
-                mock.patch.object(oauth.os, "open", side_effect=_open_no_bin),
-                mock.patch.object(oauth, "_load_win32_sec_api", return_value=fake_api),
+                mock.patch.object(oauth, "_is_owned_by_current_user", return_value=True),
+                mock.patch.object(oauth, "_is_private_path", return_value=True),
+                mock.patch.object(oauth, "_chmod_private"),
+                mock.patch.object(
+                    oauth, "_atomic_write_private_text", side_effect=_commit_then_dir_sync_err
+                ),
                 mock.patch.object(oauth, "_write_store", side_effect=_spy_write_store),
             ):
                 # Must raise _PostReplaceSyncError (subclass of OAuthStorageError), NOT OAuthAuthRequiredError,
@@ -6133,6 +5841,71 @@ class TestOpenAIOAuthWindowsCompat(unittest.TestCase):
             self.assertEqual(prof["status"], "connected")
             self.assertEqual(prof["access_token"], "tok_rotated_new")
             self.assertEqual(prof["refresh_token"], "ref_rotated_new")
+
+    def test_acquire_lock_hardens_windows_lock_acl_and_releases_on_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-oauth-lock-acl-") as td:
+            auth_dir = Path(td) / "auth"
+            auth_dir.mkdir(mode=0o700)
+            lock_path = auth_dir / oauth.STORE_LOCK_FILENAME
+
+            # POSIX: _acquire_file_lock enforces 0o600 via fchmod; _chmod_private is called only for auth_dir.
+            if os.name == "posix":
+                with mock.patch.object(
+                    oauth, "_chmod_private", wraps=oauth._chmod_private
+                ) as m_chmod_posix:
+                    with oauth._acquire_lock(auth_dir, oauth.STORE_LOCK_FILENAME, blocking=True):
+                        self.assertEqual(stat.S_IMODE(os.lstat(lock_path).st_mode), 0o600)
+                self.assertEqual(m_chmod_posix.call_args_list, [mock.call(auth_dir)])
+
+            # Windows: _acquire_lock calls _chmod_private(lock_path) while holding the lock.
+            events: list[str] = []
+            fake_lock = mock.MagicMock()
+            fake_lock.release.side_effect = lambda: events.append("release")
+
+            def _fake_acquire(path: Path, *, blocking: bool, mode: int = 0o600) -> mock.MagicMock:
+                self.assertEqual(path, lock_path)
+                self.assertTrue(blocking)
+                self.assertEqual(mode, 0o600)
+                events.append("acquire")
+                return fake_lock
+
+            def _fake_chmod(path: Path) -> None:
+                events.append(f"chmod:{path.name}")
+
+            with (
+                _mock_windows_os_name(),
+                mock.patch.object(oauth, "_is_owned_by_current_user", return_value=True),
+                mock.patch.object(oauth, "_is_private_path", return_value=True),
+                mock.patch.object(oauth, "_acquire_file_lock", side_effect=_fake_acquire),
+                mock.patch.object(oauth, "_chmod_private", side_effect=_fake_chmod),
+            ):
+                acquired = oauth._acquire_lock(auth_dir, oauth.STORE_LOCK_FILENAME, blocking=True)
+            self.assertIs(acquired, fake_lock)
+            self.assertEqual(events, ["chmod:auth", "acquire", f"chmod:{oauth.STORE_LOCK_FILENAME}"])
+            fake_lock.release.assert_not_called()
+
+            # Windows: chmod_private failure (UnsafeTargetError or OSError) releases lock and raises OAuthStorageError.
+            enotsup = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
+            for err in (
+                _zk_atomic_io.UnsafeTargetError(errno.EPERM, "foreign lock owner"),
+                OSError(enotsup, "no persistent ACLs"),
+            ):
+                err_lock = mock.MagicMock()
+
+                def _fail_lock_chmod(path: Path, _err: BaseException = err) -> None:
+                    if path == lock_path:
+                        raise _err
+
+                with (
+                    _mock_windows_os_name(),
+                    mock.patch.object(oauth, "_is_owned_by_current_user", return_value=True),
+                    mock.patch.object(oauth, "_is_private_path", return_value=True),
+                    mock.patch.object(oauth, "_acquire_file_lock", return_value=err_lock),
+                    mock.patch.object(oauth, "_chmod_private", side_effect=_fail_lock_chmod),
+                ):
+                    with self.assertRaisesRegex(oauth.OAuthStorageError, "Failed to harden lock file"):
+                        oauth._acquire_lock(auth_dir, oauth.STORE_LOCK_FILENAME, blocking=False)
+                err_lock.release.assert_called_once_with()
 
 
 if __name__ == "__main__":

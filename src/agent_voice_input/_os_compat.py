@@ -15,19 +15,21 @@ import ntpath
 import os
 from pathlib import Path
 import re
-import secrets
 import selectors
 import shlex
 import signal
 import stat
-import struct
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Collection, Iterator, Mapping, Sequence, Union
 
-from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io, file_lock as _zerokit_file_lock
+from ._vendor.py_zerokit import (
+    atomic_io as _zerokit_atomic_io,
+    file_lock as _zerokit_file_lock,
+    private_fs as _zerokit_private_fs,
+)
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -56,35 +58,16 @@ _TH32CS_SNAPTHREAD = 0x00000004
 _THREAD_SUSPEND_RESUME = 0x0002
 _WIN32_INVALID_RESUME_COUNT = 0xFFFFFFFF
 
-_TOKEN_QUERY = 0x0008
-_TOKEN_USER = 1
-_TOKEN_OWNER = 4
-_SE_FILE_OBJECT = 1
-_OWNER_SECURITY_INFORMATION = 0x00000001
-_DACL_SECURITY_INFORMATION = 0x00000004
-_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
-_SDDL_REVISION_1 = 1
-_ERROR_INSUFFICIENT_BUFFER = 122
-_ACL_SIZE_INFORMATION = 2
-_ACCESS_ALLOWED_ACE_TYPE = 0
-_ACCESS_DENIED_ACE_TYPE = 1
-_ACCESS_ALLOWED_ACE_SID_OFFSET = 8
-_WIN32_PRIVATE_BUILTIN_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
-
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
 _FILE_SHARE_READ = 0x00000001
 _FILE_SHARE_WRITE = 0x00000002
 _FILE_SHARE_DELETE = 0x00000004
-_CREATE_NEW = 1
 _OPEN_EXISTING = 3
-_FILE_ATTRIBUTE_NORMAL = 0x00000080
 _ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 _ERROR_FILE_NOT_FOUND = 2
 _ERROR_PATH_NOT_FOUND = 3
 _ERROR_LOCK_VIOLATION = 33
-_ERROR_FILE_EXISTS = 80
-_ERROR_ALREADY_EXISTS = 183
 _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
 _WIN_LOCK_PROBE_FULL_LOW = 0xFFFFFFFF
@@ -96,11 +79,6 @@ _AGY_ALLOWED_WIN_EXES = frozenset(
     {"agy", "antigravity", "antigravity-cli", "node", "nodejs", "bun", "deno", "python", "pythonw"}
 )
 _WIN_CLI_WRAPPER_EXES = frozenset({"node", "nodejs", "bun", "deno"})
-
-_WIN_REPARSE_LINK_TAGS = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-})
 
 
 @dataclass(frozen=True)
@@ -133,41 +111,9 @@ class _Win32JobApi:
     make_basic_accounting_info: Callable[[], tuple[Any, Any, int]] | None = None
 
 
-@dataclass(frozen=True)
-class _Win32SecurityApi:
-    get_current_process: Any
-    open_process_token: Any
-    get_token_information: Any
-    convert_sid_to_string_sid: Any
-    convert_string_sd_to_sd: Any
-    get_sd_dacl: Any
-    get_named_security_info: Any
-    set_named_security_info: Any
-    close_handle: Any
-    local_free: Any
-    get_last_error: Any
-    set_last_error: Any
-    c_int: Any
-    c_uint32: Any
-    c_void_p: Any
-    create_string_buffer: Any
-    sizeof: Any
-    byref: Any
-    wstring_at: Any
-    get_acl_information: Any = None
-    get_ace: Any = None
-    acl_size_info_cls: Any = None
-    string_at: Any = None
-    create_file: Any = None
-    security_attributes_cls: Any = None
-    invalid_handle_value: int = -1
-    open_osfhandle: Any = None
-
-
 _WIN32_PROCESS_API: _Win32ProcessApi | None = None
 _WIN32_JOB_API: _Win32JobApi | None = None
 _WIN32_THREAD_RESUME_API: _Win32ThreadResumeApi | None = None
-_WIN32_SECURITY_API: _Win32SecurityApi | None = None
 _WIN32_CONSOLE_API: _Win32ConsoleApi | None = None
 _WIN32_SNAPSHOT_API: _Win32SnapshotApi | None = None
 _WIN32_LOCK_PROBE_API: _Win32LockProbeApi | None = None
@@ -249,10 +195,13 @@ def host_platform_tag(env: Mapping[str, str] | None = None) -> str:
 
 def is_reparse_link(st: os.stat_result) -> bool:
     """Return True if ``st`` represents a POSIX symlink or Windows symlink/junction."""
-    if stat.S_ISLNK(st.st_mode):
+    if _zerokit_private_fs.is_reparse_link(st):
         return True
     if is_windows():
-        return getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS
+        attrs = getattr(st, "st_file_attributes", None)
+        if attrs is not None and not (attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)):
+            return False
+        return bool(getattr(st, "st_reparse_tag", 0) & 0x20000000)
     return False
 
 
@@ -295,245 +244,17 @@ def verify_private_regular_file(
     return (lst.st_mode & 0o777) == mode
 
 
-def _load_win32_security_api() -> _Win32SecurityApi:  # pragma: no cover - Windows Win32 DLL loader
-    global _WIN32_SECURITY_API
-    if _WIN32_SECURITY_API is not None:
-        return _WIN32_SECURITY_API
-    import ctypes
-    import msvcrt
-
-    c_int, c_u32, c_vp, c_wp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p
-    p_int, p_u32, p_vp = ctypes.POINTER(c_int), ctypes.POINTER(c_u32), ctypes.POINTER(c_vp)
-
-    class _Win32AclSizeInfo(ctypes.Structure):
-        _fields_ = [
-            ("AceCount", c_u32),
-            ("AclBytesInUse", c_u32),
-            ("AclBytesFree", c_u32),
-        ]
-
-    class _Win32SecurityAttributes(ctypes.Structure):
-        _fields_ = [
-            ("nLength", c_u32),
-            ("lpSecurityDescriptor", c_vp),
-            ("bInheritHandle", c_int),
-        ]
-
-    def _bind(dll: Any, name: str, argtypes: list[Any], restype: Any) -> Any:
-        fn = getattr(dll, name)
-        fn.argtypes, fn.restype = argtypes, restype
-        return fn
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    adv = ctypes.WinDLL("advapi32", use_last_error=True)
-    invalid_h = c_vp(-1).value
-    api = _Win32SecurityApi(
-        get_current_process=_bind(k32, "GetCurrentProcess", [], c_vp),
-        open_process_token=_bind(adv, "OpenProcessToken", [c_vp, c_u32, p_vp], c_int),
-        get_token_information=_bind(adv, "GetTokenInformation", [c_vp, c_u32, c_vp, c_u32, p_u32], c_int),
-        convert_sid_to_string_sid=_bind(adv, "ConvertSidToStringSidW", [c_vp, p_vp], c_int),
-        convert_string_sd_to_sd=_bind(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [c_wp, c_u32, p_vp, p_u32], c_int),
-        get_sd_dacl=_bind(adv, "GetSecurityDescriptorDacl", [c_vp, p_int, p_vp, p_int], c_int),
-        get_named_security_info=_bind(adv, "GetNamedSecurityInfoW", [c_wp, c_u32, c_u32, p_vp, p_vp, p_vp, p_vp, p_vp], c_u32),
-        set_named_security_info=_bind(adv, "SetNamedSecurityInfoW", [c_wp, c_u32, c_u32, c_vp, c_vp, c_vp, c_vp], c_u32),
-        close_handle=_bind(k32, "CloseHandle", [c_vp], c_int),
-        local_free=_bind(k32, "LocalFree", [c_vp], c_vp),
-        get_last_error=ctypes.get_last_error,
-        set_last_error=ctypes.set_last_error,
-        c_int=c_int,
-        c_uint32=c_u32,
-        c_void_p=c_vp,
-        create_string_buffer=ctypes.create_string_buffer,
-        sizeof=ctypes.sizeof,
-        byref=ctypes.byref,
-        wstring_at=ctypes.wstring_at,
-        get_acl_information=_bind(adv, "GetAclInformation", [c_vp, c_vp, c_u32, c_u32], c_int),
-        get_ace=_bind(adv, "GetAce", [c_vp, c_u32, p_vp], c_int),
-        acl_size_info_cls=_Win32AclSizeInfo,
-        string_at=ctypes.string_at,
-        create_file=_bind(k32, "CreateFileW", [c_wp, c_u32, c_u32, c_vp, c_u32, c_u32, c_vp], c_vp),
-        security_attributes_cls=_Win32SecurityAttributes,
-        invalid_handle_value=int(invalid_h if invalid_h is not None else -1),
-        open_osfhandle=msvcrt.open_osfhandle,
-    )
-    _WIN32_SECURITY_API = api
-    return api
-
-
-def _is_valid_win32_sid(sid: str) -> bool:
-    return bool(
-        sid
-        and sid.startswith("S-")
-        and all(ch.isdigit() or ch == "-" for ch in sid[2:])
-    )
-
-
-def _win32_sid_ptr_to_string(api: _Win32SecurityApi, sid_ptr: int) -> str:
-    str_ptr = api.c_void_p(0)
-    api.set_last_error(0)
-    if not api.convert_sid_to_string_sid(sid_ptr, api.byref(str_ptr)):
-        err = int(api.get_last_error())
-        raise OSError(errno.EACCES, f"ConvertSidToStringSidW failed (winerror={err})")
-    try:
-        if not str_ptr.value:
-            raise OSError(errno.EINVAL, "ConvertSidToStringSidW returned NULL")
-        return str(api.wstring_at(str_ptr.value))
-    finally:
-        if str_ptr.value:
-            api.local_free(str_ptr.value)
-
-
-def _win32_read_token_sid(
-    api: _Win32SecurityApi, token_handle: int, info_class: int
-) -> str | None:
-    needed = api.c_uint32(0)
-    api.set_last_error(0)
-    ok = api.get_token_information(token_handle, info_class, None, 0, api.byref(needed))
-    err = int(api.get_last_error())
-    ptr_size = int(api.sizeof(api.c_void_p))
-    if (not ok and err != _ERROR_INSUFFICIENT_BUFFER) or int(needed.value) < ptr_size:
-        return None
-    buf = api.create_string_buffer(int(needed.value))
-    api.set_last_error(0)
-    if not api.get_token_information(
-        token_handle, info_class, buf, int(needed.value), api.byref(needed)
-    ):
-        return None
-    sid_ptr = api.c_void_p.from_buffer(buf).value
-    if not sid_ptr:
-        return None
-    return _win32_sid_ptr_to_string(api, sid_ptr)
-
-
-def _win32_current_user_sids() -> tuple[str, frozenset[str]]:
-    """Return ``(primary_user_sid, valid_owner_sids)`` for the current Windows process token."""
-    api = _load_win32_security_api()
-    token_h = api.c_void_p(0)
-    api.set_last_error(0)
-    if not api.open_process_token(api.get_current_process(), _TOKEN_QUERY, api.byref(token_h)):
-        err = int(api.get_last_error())
-        raise OSError(errno.EACCES, f"OpenProcessToken failed (winerror={err})")
-    try:
-        user_sid = _win32_read_token_sid(api, token_h.value, _TOKEN_USER)
-        if not user_sid or not _is_valid_win32_sid(user_sid):
-            raise OSError(errno.EINVAL, f"invalid current user SID: {user_sid!r}")
-        owner_sid = _win32_read_token_sid(api, token_h.value, _TOKEN_OWNER)
-        valid = {user_sid}
-        if owner_sid and _is_valid_win32_sid(owner_sid):
-            valid.add(owner_sid)
-        return user_sid, frozenset(valid)
-    finally:
-        if token_h.value:
-            api.close_handle(token_h.value)
-
-
-def _win32_path_owner_sid(path: PathLike) -> str:
-    api = _load_win32_security_api()
-    owner_psid = api.c_void_p(0)
-    sd_ptr = api.c_void_p(0)
-    rc = int(
-        api.get_named_security_info(
-            os.fspath(path),
-            _SE_FILE_OBJECT,
-            _OWNER_SECURITY_INFORMATION,
-            api.byref(owner_psid),
-            None,
-            None,
-            None,
-            api.byref(sd_ptr),
-        )
-    )
-    try:
-        if rc != 0:
-            if rc == _ERROR_ACCESS_DENIED:
-                raise PermissionError(errno.EACCES, f"GetNamedSecurityInfoW denied (winerror={rc})", os.fspath(path))
-            raise OSError(errno.EACCES, f"GetNamedSecurityInfoW failed (winerror={rc})", os.fspath(path))
-        if not owner_psid.value:
-            raise OSError(errno.EINVAL, "GetNamedSecurityInfoW returned empty owner SID", os.fspath(path))
-        return _win32_sid_ptr_to_string(api, owner_psid.value)
-    finally:
-        if sd_ptr.value:
-            api.local_free(sd_ptr.value)
-
-
-def _win32_is_dacl_private(path: PathLike) -> bool:
-    """Read-only Win32 binary ACL privacy check (owner == current user, non-NULL DACL, allowed SIDs only)."""
-    try:
-        api = _load_win32_security_api()
-        _, valid_sids = _win32_current_user_sids()
-    except OSError:
-        return False
-    valid_owner_sids = {s.upper() for s in valid_sids}
-    allowed_sids = valid_owner_sids | _WIN32_PRIVATE_BUILTIN_SIDS
-    owner_psid = api.c_void_p(0)
-    dacl_ptr = api.c_void_p(0)
-    sd_ptr = api.c_void_p(0)
-    rc = int(
-        api.get_named_security_info(
-            os.fspath(path),
-            _SE_FILE_OBJECT,
-            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
-            api.byref(owner_psid),
-            None,
-            api.byref(dacl_ptr),
-            None,
-            api.byref(sd_ptr),
-        )
-    )
-    try:
-        if rc != 0 or not owner_psid.value or not dacl_ptr.value:
-            return False
-        try:
-            owner_sid = _win32_sid_ptr_to_string(api, owner_psid.value)
-        except OSError:
-            return False
-        if owner_sid.upper() not in valid_owner_sids:
-            return False
-        acl_info = api.acl_size_info_cls()
-        if not api.get_acl_information(
-            dacl_ptr.value,
-            api.byref(acl_info),
-            api.sizeof(acl_info),
-            _ACL_SIZE_INFORMATION,
-        ):
-            return False
-        for idx in range(int(acl_info.AceCount)):
-            ace_ptr = api.c_void_p(0)
-            if not api.get_ace(dacl_ptr.value, idx, api.byref(ace_ptr)) or not ace_ptr.value:
-                return False
-            hdr = api.string_at(ace_ptr.value, 4)
-            if len(hdr) != 4:
-                return False
-            ace_type, _ace_flags, ace_size = struct.unpack("<BBH", hdr)
-            if ace_type == _ACCESS_DENIED_ACE_TYPE:
-                continue
-            if ace_type != _ACCESS_ALLOWED_ACE_TYPE or ace_size <= _ACCESS_ALLOWED_ACE_SID_OFFSET:
-                return False
-            ace_sid_ptr = int(ace_ptr.value) + _ACCESS_ALLOWED_ACE_SID_OFFSET
-            try:
-                ace_sid = _win32_sid_ptr_to_string(api, ace_sid_ptr)
-            except OSError:
-                return False
-            if ace_sid.upper() not in allowed_sids:
-                return False
-        return True
-    finally:
-        if sd_ptr.value:
-            api.local_free(sd_ptr.value)
-
-
 def is_private_path(path: PathLike, *, expected_uid: int | None = None) -> bool:
     """Read-only check that ``path`` is a non-link path restricted to the current user (never mutates ACL/mode)."""
+    if is_windows() or expected_uid is None:
+        return _zerokit_private_fs.is_private_path(path)
     try:
         st = os.lstat(path)
     except OSError:
         return False
-    if is_reparse_link(st):
+    if is_reparse_link(st) or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
         return False
-    if is_windows():
-        return _win32_is_dacl_private(path)
-    uid = os.getuid() if expected_uid is None else expected_uid
-    return st.st_uid == uid and (st.st_mode & 0o077) == 0
+    return st.st_uid == expected_uid and (stat.S_IMODE(st.st_mode) & 0o077) == 0
 
 
 def is_owned_by_current_user(
@@ -541,163 +262,48 @@ def is_owned_by_current_user(
     *,
     expected_uid: int | None = None,
     path: PathLike | None = None,
+    follow_symlinks: bool = False,
 ) -> bool:
     """Verify file/directory ownership (POSIX ``st_uid``; Windows NTFS owner SID when ``path`` is given).
 
     On Windows ``os.stat_result`` carries no real owner SID, so omitting ``path`` returns ``True``
-    for callers that only hold an ``stat_result``; pass ``path`` for real NTFS owner verification.
+    for callers that only hold an ``stat_result``; pass ``path`` for real NTFS owner verification
+    via ``py_zerokit.private_fs.is_owned_by_current_user``.
     """
     if is_windows():
         if path is None:
             return True
-        try:
-            owner_sid = _win32_path_owner_sid(path)
-            _, valid_sids = _win32_current_user_sids()
-        except OSError:
-            return False
-        return owner_sid.upper() in {s.upper() for s in valid_sids}
+        return _zerokit_private_fs.is_owned_by_current_user(
+            path, follow_symlinks=follow_symlinks
+        )
     uid = os.getuid() if expected_uid is None else expected_uid
     return st.st_uid == uid
 
 
-def _win32_private_sddl(user_sid: str, *, is_dir: bool = False) -> str:
-    flags = "OICI" if is_dir else ""
-    return f"D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{user_sid})"
-
-
-def _win32_create_private_file_fd(path: PathLike) -> int:
-    """Create a new exclusive Windows file with a protected private DACL at creation time."""
-    path_str = os.fspath(path)
-    api = _load_win32_security_api()
-    user_sid, _ = _win32_current_user_sids()
-    sddl = _win32_private_sddl(user_sid, is_dir=False)
-    sd_ptr = api.c_void_p(0)
-    api.set_last_error(0)
-    if (
-        not api.convert_string_sd_to_sd(sddl, _SDDL_REVISION_1, api.byref(sd_ptr), None)
-        or not sd_ptr.value
-    ):
-        err = int(api.get_last_error())
-        raise OSError(
-            errno.EINVAL,
-            f"ConvertStringSecurityDescriptor failed (winerror={err})",
-            path_str,
-        )
-    try:
-        sa = api.security_attributes_cls()
-        sa.nLength = api.sizeof(sa)
-        sa.lpSecurityDescriptor = sd_ptr.value
-        sa.bInheritHandle = 0
-        api.set_last_error(0)
-        handle = api.create_file(
-            path_str,
-            _GENERIC_WRITE,
-            0,
-            api.byref(sa),
-            _CREATE_NEW,
-            _FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-        err = int(api.get_last_error())
-    finally:
-        api.local_free(sd_ptr.value)
-    if not handle or int(handle) in (-1, api.invalid_handle_value):
-        if err in (_ERROR_FILE_EXISTS, _ERROR_ALREADY_EXISTS):
-            raise FileExistsError(errno.EEXIST, f"file already exists (winerror={err})", path_str)
-        if err == _ERROR_ACCESS_DENIED:
-            raise PermissionError(errno.EACCES, f"CreateFileW denied (winerror={err})", path_str)
-        if err in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
-            raise FileNotFoundError(errno.ENOENT, f"CreateFileW path not found (winerror={err})", path_str)
-        raise OSError(errno.EIO, f"CreateFileW failed (winerror={err})", path_str)
-    try:
-        return int(api.open_osfhandle(int(handle), os.O_WRONLY | getattr(os, "O_BINARY", 0)))
-    except BaseException:
-        try:
-            api.close_handle(handle)
-        finally:
-            try:
-                os.unlink(path_str)
-            except OSError:
-                pass
-        raise
-
-
 def create_private_exclusive_fd(path: PathLike, mode: int = 0o600) -> int:
-    """Exclusively create a new private writable file and return its non-inheritable fd.
-
-    On Windows, creates the file via ``CreateFileW(CREATE_NEW, dwShareMode=0)`` with a
-    protected private ``SECURITY_ATTRIBUTES`` DACL (current user, SYSTEM, Administrators)
-    so the file is private from creation—even inside a wide-permission inheritable parent
-    directory—with zero pre-ACL exposure window.
-
-    On POSIX, opens exclusively with ``O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC``
-    and applies ``os.fchmod(fd, mode)`` before returning.
-    """
+    """Exclusively create a new private writable file via ``py_zerokit.private_fs``."""
     if isinstance(mode, bool) or not isinstance(mode, int) or mode < 0 or mode > 0o777:
         raise ValueError(f"mode must be an integer between 0o000 and 0o777, got {mode!r}")
-    path_str = os.fspath(path)
-    if is_windows():
-        return _win32_create_private_file_fd(path_str)
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    fd = os.open(path_str, flags, 0o600)
-    try:
-        os.set_inheritable(fd, False)
-        os.fchmod(fd, mode)
-    except BaseException:
-        _close_quietly(fd)
+    fd = _zerokit_private_fs.create_private_exclusive_fd(path)
+    if not is_windows() and mode != 0o600:
         try:
-            os.unlink(path_str)
-        except OSError:
-            pass
-        raise
+            os.fchmod(fd, mode)
+        except BaseException:
+            _close_quietly(fd)
+            try:
+                os.unlink(os.fspath(path))
+            except OSError:
+                pass
+            raise
     return fd
 
 
 def harden_private_acl(path: PathLike, *, is_dir: bool = False) -> None:
-    """Idempotently tighten ``path``'s Windows NTFS DACL to SYSTEM, Administrators, and current user."""
+    """Idempotently tighten ``path``'s Windows NTFS DACL via ``py_zerokit.private_fs.chmod_private``."""
+    del is_dir
     if not is_windows():
         return
-    api = _load_win32_security_api()
-    user_sid, _ = _win32_current_user_sids()
-    sddl = _win32_private_sddl(user_sid, is_dir=is_dir)
-    sd_ptr = api.c_void_p(0)
-    api.set_last_error(0)
-    if not api.convert_string_sd_to_sd(sddl, _SDDL_REVISION_1, api.byref(sd_ptr), None):
-        err = int(api.get_last_error())
-        raise OSError(errno.EINVAL, f"ConvertStringSecurityDescriptor failed (winerror={err})", os.fspath(path))
-    try:
-        dacl_present = api.c_int(0)
-        dacl_ptr = api.c_void_p(0)
-        dacl_defaulted = api.c_int(0)
-        if not api.get_sd_dacl(
-            sd_ptr.value, api.byref(dacl_present), api.byref(dacl_ptr), api.byref(dacl_defaulted)
-        ) or not dacl_present.value or not dacl_ptr.value:
-            raise OSError(errno.EINVAL, "failed to extract private DACL from SDDL", os.fspath(path))
-        rc = int(
-            api.set_named_security_info(
-                os.fspath(path),
-                _SE_FILE_OBJECT,
-                _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                dacl_ptr.value,
-                None,
-            )
-        )
-        if rc != 0:
-            if rc == _ERROR_ACCESS_DENIED:
-                raise PermissionError(errno.EACCES, f"SetNamedSecurityInfoW denied (winerror={rc})", os.fspath(path))
-            raise OSError(errno.EACCES, f"SetNamedSecurityInfoW failed (winerror={rc})", os.fspath(path))
-    finally:
-        if sd_ptr.value:
-            api.local_free(sd_ptr.value)
+    _zerokit_private_fs.chmod_private(path)
 
 
 def verify_private_dir(
@@ -738,7 +344,7 @@ def verify_private_dir(
 
 
 def chmod_private(path: PathLike, mode: int = 0o600, *, is_dir: bool | None = None) -> None:
-    """Apply private permissions to ``path`` (POSIX ``chmod``; Windows protected private DACL)."""
+    """Apply private permissions to ``path`` (POSIX ``fchmod``/``chmod``; Windows protected private DACL)."""
     if is_windows():
         st = os.lstat(path)
         if is_reparse_link(st):
@@ -748,6 +354,15 @@ def chmod_private(path: PathLike, mode: int = 0o600, *, is_dir: bool | None = No
         eff_is_dir = stat.S_ISDIR(st.st_mode) if is_dir is None else bool(is_dir)
         harden_private_acl(path, is_dir=eff_is_dir)
         return
+    if mode in (0o600, 0o700):
+        st = os.lstat(path)
+        if (
+            (stat.S_ISDIR(st.st_mode) and mode == 0o700)
+            or (stat.S_ISREG(st.st_mode) and mode == 0o600)
+            or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode))
+        ):
+            _zerokit_private_fs.chmod_private(path)
+            return
     os.chmod(path, mode)
 
 
@@ -761,36 +376,28 @@ def fchmod_private(fd: int, mode: int = 0o600, *, path: PathLike | None = None) 
 
 
 def mkdir_private(path: PathLike, mode: int = 0o700, *, parents: bool = True, exist_ok: bool = True) -> Path:
-    """Create a private directory (POSIX ``chmod``; Windows protected private DACL)."""
+    """Create a private directory and ensure private permissions on existing owned directories.
+
+    Unlike ``py_zerokit.private_fs.mkdir_private(exist_ok=True)`` (which performs a
+    strictly read-only audit on already-existing directories), this wrapper preserves
+    the repository contract of tightening and restoring ``mode`` on existing owned
+    directories while refusing symlinks and foreign-owned directories.
+    """
     target = Path(path)
-    target.mkdir(mode=mode, parents=parents, exist_ok=exist_ok)
-    if is_windows():
+    try:
+        _zerokit_private_fs.mkdir_private(target, parents=parents, exist_ok=exist_ok)
+    except _zerokit_private_fs.UnsafeTargetError:
+        if not exist_ok:
+            raise
         return verify_private_dir(target, mode=mode, tighten=True)
-    chmod_private(target, mode, is_dir=True)
+    if not is_windows() and stat.S_IMODE(os.lstat(target).st_mode) != mode:
+        return verify_private_dir(target, mode=mode, tighten=True)
     return target
 
 
 def replace_file(src: PathLike, dst: PathLike) -> None:
-    """Atomically replace ``dst`` with ``src`` (retrying transient Windows sharing conflicts)."""
-    src_str = os.fspath(src)
-    dst_str = os.fspath(dst)
-    if is_windows():
-        _zerokit_atomic_io._replace_with_windows_retry(src_str, dst_str)
-        return
-    os.replace(src_str, dst_str)
-
-
-_UNSUPPORTED_DIR_SYNC_ERRNOS = frozenset(
-    code
-    for code in (
-        errno.EINVAL,
-        errno.EISDIR,
-        getattr(errno, "ENOSYS", None),
-        getattr(errno, "ENOTSUP", None),
-        getattr(errno, "EOPNOTSUPP", None),
-    )
-    if code is not None
-)
+    """Atomically replace ``dst`` with ``src`` via ``py_zerokit.atomic_io.replace_file``."""
+    _zerokit_atomic_io.replace_file(src, dst)
 
 
 def atomic_write_private_bytes(
@@ -801,19 +408,7 @@ def atomic_write_private_bytes(
     ensure_parent: bool = False,
     dir_sync: bool = True,
 ) -> None:
-    """Atomically write ``data`` to ``path``, ensuring private permissions from creation before writing bytes.
-
-    On POSIX, creates an exclusive same-directory temp file via ``create_private_exclusive_fd``
-    (``O_CREAT | O_EXCL`` + ``os.fchmod(fd, mode)``), loops until all bytes are written, calls
-    ``fsync``, atomically replaces ``path`` via ``replace_file``, and optionally ``fsync``s the
-    parent directory.
-
-    On Windows, creates the exclusive same-directory temp file via ``create_private_exclusive_fd``
-    (``CreateFileW(CREATE_NEW, dwShareMode=0)`` with a protected private ``SECURITY_ATTRIBUTES``
-    DACL) so the file is private from creation—even inside a wide-permission external parent
-    directory without mutating the parent—then writes all bytes, calls ``fsync``, closes the
-    handle, and replaces via ``replace_file`` (with bounded transient sharing-conflict retries).
-    """
+    """Atomically write ``data`` to ``path`` via ``py_zerokit.private_fs`` (creation-time private file)."""
     if isinstance(mode, bool) or not isinstance(mode, int) or mode < 0 or mode > 0o777:
         raise ValueError(f"mode must be an integer between 0o000 and 0o777, got {mode!r}")
 
@@ -821,96 +416,22 @@ def atomic_write_private_bytes(
     if not isinstance(target_str, str):
         raise TypeError(f"path must be str or os.PathLike[str], got {type(target_str).__name__}")
 
-    try:
-        st = os.lstat(target_str)
-    except FileNotFoundError:
-        st = None
-    if st is not None:
-        if is_reparse_link(st):
+    if ensure_parent:
+        base_name = os.path.basename(target_str)
+        if base_name in ("", ".", ".."):
             raise _zerokit_atomic_io.UnsafeTargetError(
-                errno.ELOOP,
-                f"Refusing to overwrite symlink target: {target_str}",
+                errno.EISDIR,
+                f"Target path does not name a regular file: {target_str}",
                 target_str,
             )
-        if not stat.S_ISREG(st.st_mode):
-            err = errno.EISDIR if stat.S_ISDIR(st.st_mode) else errno.EINVAL
-            raise _zerokit_atomic_io.UnsafeTargetError(
-                err,
-                f"Refusing to overwrite non-regular file target: {target_str}",
-                target_str,
-            )
+        parent_dir = os.path.dirname(target_str) or "."
+        if not os.path.exists(parent_dir):
+            mkdir_private(parent_dir, 0o700, parents=True, exist_ok=True)
 
-    base_name = os.path.basename(target_str)
-    if base_name in ("", ".", ".."):
-        raise _zerokit_atomic_io.UnsafeTargetError(
-            errno.EISDIR,
-            f"Target path does not name a regular file: {target_str}",
-            target_str,
-        )
-
-    parent_dir = os.path.dirname(target_str) or "."
-    if ensure_parent and not os.path.exists(parent_dir):
-        mkdir_private(parent_dir, 0o700, parents=True, exist_ok=True)
-
-    win = is_windows()
-    dir_fd = -1
-    if dir_sync and not win:
-        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            dir_fd = os.open(parent_dir, dir_flags)
-        except OSError as exc:
-            if exc.errno not in _UNSUPPORTED_DIR_SYNC_ERRNOS:
-                raise
-
-    primary_exc = False
-    try:
-        with memoryview(data).cast("B") as view:
-            tmp_name = f".{base_name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-            tmp_path = os.path.join(parent_dir, tmp_name)
-            fd = create_private_exclusive_fd(tmp_path, mode=mode)
-            published = False
-            try:
-                written = 0
-                total = len(view)
-                while written < total:
-                    n = os.write(fd, view[written:])
-                    if n <= 0:
-                        raise OSError(errno.EIO, "short write returned 0 bytes", tmp_path)
-                    written += n
-                os.fsync(fd)
-                fd_to_close = fd
-                fd = -1
-                os.close(fd_to_close)
-                replace_file(tmp_path, target_str)
-                published = True
-            finally:
-                if fd >= 0:
-                    _close_quietly(fd)
-                if not published:
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
-
-        if dir_fd >= 0:
-            try:
-                os.fsync(dir_fd)
-            except OSError as exc:
-                if exc.errno not in _UNSUPPORTED_DIR_SYNC_ERRNOS:
-                    raise _zerokit_atomic_io.DirectorySyncError(
-                        exc.errno,
-                        f"os.replace() succeeded, but parent directory fsync failed: {exc.strerror or exc}",
-                        parent_dir,
-                    ) from exc
-    except BaseException:
-        primary_exc = True
-        raise
-    finally:
-        if dir_fd >= 0:
-            if primary_exc:
-                _close_quietly(dir_fd)
-            else:
-                os.close(dir_fd)
+    if is_windows() or mode == 0o600:
+        _zerokit_private_fs.atomic_write_private_bytes(target_str, data, dir_sync=dir_sync)
+        return
+    _zerokit_atomic_io.atomic_write_bytes(target_str, data, mode=mode, dir_sync=dir_sync)
 
 
 def _is_windows_transient_open_perm_error(exc: PermissionError) -> bool:

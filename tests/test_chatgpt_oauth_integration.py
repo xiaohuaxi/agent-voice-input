@@ -104,10 +104,10 @@ def _write_oauth_store(
     os.chmod(store_file, file_mode)
     os.chmod(auth_dir, dir_mode)
     if os.name == "nt" and file_mode == 0o600 and dir_mode == 0o700:
-        from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+        from agent_voice_input._vendor.py_zerokit.private_fs import chmod_private
 
-        _win32_harden_private_dacl(auth_dir, is_dir=True)
-        _win32_harden_private_dacl(store_file, is_dir=False)
+        chmod_private(auth_dir)
+        chmod_private(store_file)
     return store_file
 
 
@@ -1162,10 +1162,10 @@ class ChatGptOAuthR1HardeningTests(unittest.TestCase):
                 store.write_text(json.dumps(payload), encoding="utf-8")
                 os.chmod(store, 0o600)
                 if os.name == "nt":
-                    from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+                    from agent_voice_input._vendor.py_zerokit.private_fs import chmod_private
 
-                    _win32_harden_private_dacl(auth_dir, is_dir=True)
-                    _win32_harden_private_dacl(store, is_dir=False)
+                    chmod_private(auth_dir)
+                    chmod_private(store)
                 st = inspect_chatgpt_oauth_status(env)
                 self.assertEqual(st["status"], "corrupted")
                 self.assertTrue(st["corrupted"])
@@ -2284,10 +2284,10 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
             store.write_text(json.dumps(missing_active), encoding="utf-8")
             os.chmod(store, 0o600)
             if os.name == "nt":
-                from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+                from agent_voice_input._vendor.py_zerokit.private_fs import chmod_private
 
-                _win32_harden_private_dacl(auth_dir, is_dir=True)
-                _win32_harden_private_dacl(store, is_dir=False)
+                chmod_private(auth_dir)
+                chmod_private(store)
             self.assertEqual(select_refiner_provider(cfg, creds, env), "chatgpt")
             pipe_missing = explain_pipeline_selection(cfg, creds, env)
             self.assertEqual(pipe_missing["refiner"]["provider"], "chatgpt")
@@ -2313,9 +2313,9 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
                 store.write_text(json.dumps(contradictory), encoding="utf-8")
                 os.chmod(store, 0o600)
                 if os.name == "nt":
-                    from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+                    from agent_voice_input._vendor.py_zerokit.private_fs import chmod_private
 
-                    _win32_harden_private_dacl(store, is_dir=False)
+                    chmod_private(store)
                 self.assertEqual(select_refiner_provider(cfg, creds, env), "chatgpt", field_name)
                 pipe_contra = explain_pipeline_selection(cfg, creds, env)
                 self.assertEqual(pipe_contra["refiner"]["provider"], "chatgpt", field_name)

@@ -57,7 +57,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | --- | --- |
 | `platform_common.py` | `ForegroundWindow`, `PasteOutcome`, `PasteHoldDeadlineTracker`, `JsonlShimMixin`, `_ShimWriter`, `silence_peak_threshold`. |
 | `_shim_transport.py` | Unified non-blocking 3-state frame writer (`write_nonblocking_frame`) and single-owner authenticated reverse-TCP shim transport (`ReverseTcpShimTransport`, `spawn_reverse_tcp_shim_transport`). |
-| `_os_compat.py` | Layer-4 narrow cross-platform OS primitives (reparse/symlink checks, POSIX private permissions & Windows NTFS protected SDDL DACL / owner-SID verification, PID liveness, directory mutex). |
+| `_os_compat.py` | Layer-4 narrow cross-platform OS primitives (reparse/symlink checks, POSIX private permissions & Windows NTFS protected DACL / owner-SID verification and atomic private writes backed by vendored `py_zerokit.private_fs` & `atomic_io.replace_file`, PID liveness, directory mutex). |
 | `local_cli.py` | Local CLI binary discovery (`codex`/`agy`), Windows npm `cmd-shim` static unpacking (anti-BatBadBut), and read-only Microsoft Store Codex package detection (depends solely on `_os_compat.py`). |
 | `platform_macos.py` | macOS adapter: `swiftc` compile/cache, AVFoundation capture, Ghostty/tmux/Cmd+V, TCC. |
 | `mac_shim/*.swift` | Swift helper (`BridgeMain`, `HotkeyEngine`, `WindowProbe`, `ClipboardGuard`, `AudioMonitor`, `HudPanel`, `HudLayout`, `SelfCheck`). |
@@ -97,7 +97,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 | `general_history.py` | Pure in-memory `general`-mode personal dictation history (10K sealed chunks, 40K cap, global/app scope, zero disk I/O). |
 | `general_history_store.py` | Atomic single-file persistence (`general/history.json`), receiver SHA-256 fingerprint isolation, and non-blocking directory locking for `GeneralHistoryStore`. |
 | `refiner_responses.py` | `OpenAIResponsesRefiner` for official OpenAI Responses API (`openai` API key) and official Sign in with ChatGPT OAuth (`chatgpt`, alias `codex`, pinned to `https://api.openai.com/v1/responses`). |
-| `openai_oauth.py` | Standalone stdlib-only OpenAI / ChatGPT OAuth 2.0 + PKCE + OIDC client (RS256 JWKS verification, `0600` `auth/chatgpt.json`, local-first logout, 14-day keepalive, zero business-module imports). |
+| `openai_oauth.py` | Standalone stdlib-only OpenAI / ChatGPT OAuth 2.0 + PKCE + OIDC client (RS256 JWKS verification, `0600` `auth/chatgpt.json` via vendored `py_zerokit.private_fs`, local-first logout, 14-day keepalive, zero business-module or `ctypes` imports). |
 | `refiner_codex_cli.py` | Local official Codex CLI (`codex app-server`) Stage 2 refiner subprocess (ChatGPT subscription only, 4-step handshake, dynamic MCP disable, ephemeral thread LRU, fail-closed tool sentinels). |
 | `refiner_agy.py` | Local Antigravity CLI (`agy acp`) Stage 2 refiner subprocess. |
 | `prompts.py`, `llm_common.py` | Zero-internal-import dictation prompts; cross-stage `AsrResult` & LLM helpers. |
@@ -120,7 +120,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 ## Global Invariants & Non-Goals
 
 ### Runtime & Host Dependencies
-- **Stdlib-only Python 3.10+**: `src/agent_voice_input/` and `bin/agent-voice-input` use zero third-party Python packages; vendored zero-dependency helpers live under `src/agent_voice_input/_vendor/py_zerokit/` (prefer reuse; upgrade/drift-check via `py-zerokit-vendor sync` / `check`).
+- **Stdlib-only Python 3.10+**: `src/agent_voice_input/` and `bin/agent-voice-input` use zero third-party Python packages; vendored zero-dependency helpers live under `src/agent_voice_input/_vendor/py_zerokit/` (`atomic_io`, `file_lock`, `private_fs`, `toml`; prefer reuse; upgrade/drift-check via `py-zerokit-vendor sync` / `check`).
 - **Host binaries**:
   - `ffmpeg`: audio capture, decoding, STT upload (`openrouter`, `dashscope` `>= 3s`, official `openai` `>= 15s`, and `codex-cli` audio at `32 kbps`) & single-hop (`64 kbps`) MP3 pre-compression (graceful WAV fallback when absent), and optional MP3 archive encoding (optional on native Windows where WASAPI captures 16 kHz PCM WAV natively).
   - `powershell.exe` (Windows / WSL2): Windows PowerShell 5.1 host for native hotkey, WASAPI capture, HUD, and clipboard bridge (hard-pinned to `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` on native Windows; never falls back to `pwsh`).

@@ -29,6 +29,7 @@ from agent_voice_input import session_discovery  # noqa: E402
 from agent_voice_input import session_registry  # noqa: E402
 from agent_voice_input._vendor.py_zerokit import atomic_io as _zerokit_atomic_io  # noqa: E402
 from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock  # noqa: E402
+from agent_voice_input._vendor.py_zerokit import private_fs as _zerokit_private_fs  # noqa: E402
 from agent_voice_input.config import Config, ConfigError  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow  # noqa: E402
 from agent_voice_input.platform_win_shim import WinShimPlatformBase  # noqa: E402
@@ -80,7 +81,6 @@ _WIN_BRANCH_ALLOWLIST: frozenset[str] = frozenset(
 _CTYPES_ALLOWLIST: frozenset[str] = frozenset(
     {
         "_os_compat.py",
-        "openai_oauth.py",  # standalone zero-dep OAuth client: lazy Win32 owner/DACL guard
         "platform_windows.py",
         "platform_macos.py",
         "platform_linux.py",
@@ -995,7 +995,7 @@ class TestM0BRegressionContracts(unittest.TestCase):
                 finally:
                     os.close(fd)
 
-            # 2. Windows replace_file delegates to py_zerokit _replace_with_windows_retry (WinError 5 & 32)
+            # 2. Windows replace_file delegates to py_zerokit.atomic_io.replace_file (WinError 5 & 32 retries)
             src.write_bytes(b'{"ok":2}\n')
             real_replace = os.replace
             replace_calls = 0
@@ -1009,8 +1009,11 @@ class TestM0BRegressionContracts(unittest.TestCase):
                     raise _WinPermError(32, "Sharing violation")
                 real_replace(s, d)
 
+            real_path_cls = type(root)
             with (
-                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_os_compat, "Path", real_path_cls),
+                mock.patch.object(sys.modules[__name__], "Path", real_path_cls),
+                mock.patch.object(_zerokit_atomic_io.os, "name", "nt"),
                 mock.patch.object(os, "replace", side_effect=_flaky_replace),
                 mock.patch("time.sleep"),
             ):
@@ -1084,7 +1087,7 @@ class TestM0BRegressionContracts(unittest.TestCase):
                     wraps=_os_compat.atomic_write_private_bytes,
                 ) as m_aw,
                 mock.patch.object(
-                    _os_compat, "replace_file", wraps=_os_compat.replace_file
+                    _zerokit_atomic_io, "replace_file", wraps=_zerokit_atomic_io.replace_file
                 ) as m_rep,
                 mock.patch.object(
                     session_registry._os_compat,
@@ -1108,259 +1111,178 @@ class TestM0BRegressionContracts(unittest.TestCase):
             self.assertGreaterEqual(m_rep.call_count, 1)
             self.assertGreaterEqual(m_ropen.call_count, 1)
 
-    def test_win32_create_private_file_fd_sddl_handles_and_error_paths(self) -> None:
-        """Verify Win32 creation-time private file primitive: SDDL, SECURITY_ATTRIBUTES,
-        CreateFileW flags, LocalFree/CloseHandle cleanup, error mapping, and POSIX rollback."""
-        user_sid = "S-1-5-21-1000-2000-3000-1001"
-        ptr_size = ctypes.sizeof(ctypes.c_void_p)
-
-        class _FakeSA(ctypes.Structure):
-            _fields_ = [
-                ("nLength", ctypes.c_uint32),
-                ("lpSecurityDescriptor", ctypes.c_void_p),
-                ("bInheritHandle", ctypes.c_int),
-            ]
-
-        def _make_api(
-            *,
-            conv_sd_mode: str = "ok",
-            create_handle: int = 0x4242,
-            create_err: int = 0,
-            create_real_file: bool = False,
-            osf_exc: BaseException | None = None,
-        ) -> tuple[_os_compat._Win32SecurityApi, dict[str, object]]:
-            st: dict[str, object] = {
-                "last_err": 0,
-                "sddls": [],
-                "create_calls": [],
-                "sa_snapshots": [],
-                "freed_ptrs": [],
-                "closed_handles": [],
-                "osf_calls": [],
-                "str_ptrs": {},
-                "next_ptr": 0x6000,
-                "events": [],
-            }
-
-            def _alloc(val: str = "") -> int:
-                p = int(st["next_ptr"])  # type: ignore[arg-type]
-                st["next_ptr"] = p + 0x10
-                if val:
-                    st["str_ptrs"][p] = val  # type: ignore[index]
-                return p
-
-            def _open_tok(_p: int, _a: int, out_h: object) -> int:
-                ctypes.cast(out_h, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x7001
-                return 1
-
-            def _get_tok(_t: int, info_class: int, buf: object, size: int, out_len: object) -> int:
-                needed = ptr_size * 2
-                ctypes.cast(out_len, ctypes.POINTER(ctypes.c_uint32)).contents.value = needed
-                if buf is None or size < needed:
-                    st["last_err"] = _os_compat._ERROR_INSUFFICIENT_BUFFER
-                    return 0
-                ctypes.c_void_p.from_buffer(buf).value = 0x1111 if info_class == _os_compat._TOKEN_USER else 0  # type: ignore[arg-type]
-                return 1
-
-            def _sid_to_str(sid_ptr: int, out_str: object) -> int:
-                if sid_ptr != 0x1111:
-                    st["last_err"] = 87
-                    return 0
-                ctypes.cast(out_str, ctypes.POINTER(ctypes.c_void_p)).contents.value = _alloc(user_sid)
-                return 1
-
-            def _conv_sd(sddl: str, _rev: int, out_sd: object, _sz: object) -> int:
-                st["sddls"].append(sddl)  # type: ignore[attr-defined]
-                if conv_sd_mode == "fail":
-                    st["last_err"] = 1336
-                    return 0
-                if conv_sd_mode == "null":
-                    st["last_err"] = 87
-                    ctypes.cast(out_sd, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0
-                    return 1
-                ctypes.cast(out_sd, ctypes.POINTER(ctypes.c_void_p)).contents.value = _alloc()
-                return 1
-
-            def _create_file(
-                path_str: str,
-                access: int,
-                share: int,
-                sa_ptr: object,
-                disp: int,
-                flags: int,
-                tmpl: object,
-            ) -> int:
-                sa_val = ctypes.cast(sa_ptr, ctypes.POINTER(_FakeSA)).contents
-                st["create_calls"].append((path_str, access, share, disp, flags, tmpl))  # type: ignore[attr-defined]
-                st["sa_snapshots"].append((sa_val.nLength, sa_val.lpSecurityDescriptor, sa_val.bInheritHandle))  # type: ignore[attr-defined]
-                st["last_err"] = create_err
-                if create_real_file and create_handle not in (0, -1):
-                    Path(path_str).write_bytes(b"")
-                return create_handle
-
-            def _close_h(h: int) -> int:
-                st["closed_handles"].append(h)  # type: ignore[attr-defined]
-                st["events"].append(("close_handle", h))  # type: ignore[attr-defined]
-                return 1
-
-            def _open_osf(h: int, flags: int) -> int:
-                st["osf_calls"].append((h, flags))  # type: ignore[attr-defined]
-                if osf_exc is not None:
-                    raise osf_exc
-                return 77
-
-            api = _os_compat._Win32SecurityApi(
-                get_current_process=lambda: 0xFFFF,
-                open_process_token=_open_tok,
-                get_token_information=_get_tok,
-                convert_sid_to_string_sid=_sid_to_str,
-                convert_string_sd_to_sd=_conv_sd,
-                get_sd_dacl=lambda *_: 0,
-                get_named_security_info=lambda *_: 0,
-                set_named_security_info=lambda *_: 0,
-                close_handle=_close_h,
-                local_free=lambda p: st["freed_ptrs"].append(p) or 0,  # type: ignore[attr-defined]
-                get_last_error=lambda: int(st["last_err"]),  # type: ignore[arg-type]
-                set_last_error=lambda v: st.__setitem__("last_err", v),
-                c_int=ctypes.c_int,
-                c_uint32=ctypes.c_uint32,
-                c_void_p=ctypes.c_void_p,
-                create_string_buffer=ctypes.create_string_buffer,
-                sizeof=ctypes.sizeof,
-                byref=ctypes.byref,
-                wstring_at=lambda p: st["str_ptrs"][p],  # type: ignore[index]
-                create_file=_create_file,
-                security_attributes_cls=_FakeSA,
-                invalid_handle_value=-1,
-                open_osfhandle=_open_osf,
-            )
-            return api, st
-
-        with tempfile.TemporaryDirectory(prefix="avi-win32-create-") as td:
+    def test_private_fs_wrapper_delegation_and_contract_bridges(self) -> None:
+        """Verify _os_compat thin wrappers delegate to py_zerokit.private_fs and preserve local contracts."""
+        with tempfile.TemporaryDirectory(prefix="avi-private-fs-wrap-") as td:
             root = Path(td)
 
-            # 1. Invalid mode rejected before platform dispatch
+            # 1. Invalid mode rejected before delegating
             for bad_mode in (-1, 0o1000, True, "0600"):
                 with self.assertRaises(ValueError):
                     _os_compat.create_private_exclusive_fd(root / "m.tmp", mode=bad_mode)  # type: ignore[arg-type]
 
-            # 2. Normal Windows creation-time path: SDDL, SA, CreateFileW args, LocalFree, open_osfhandle
-            api_ok, st_ok = _make_api()
+            # 2. create_private_exclusive_fd delegates to py_zerokit.private_fs
             target_ok = root / "created.tmp"
-            with (
-                mock.patch.object(_os_compat, "is_windows", return_value=True),
-                mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_ok),
-            ):
+            with mock.patch.object(
+                _zerokit_private_fs,
+                "create_private_exclusive_fd",
+                wraps=_zerokit_private_fs.create_private_exclusive_fd,
+            ) as m_create:
                 fd = _os_compat.create_private_exclusive_fd(target_ok, 0o600)
-            self.assertEqual(fd, 77)
-            self.assertEqual(
-                st_ok["sddls"],
-                [f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})"],
-            )
-            self.assertEqual(
-                st_ok["create_calls"],
-                [(str(target_ok), _os_compat._GENERIC_WRITE, 0, _os_compat._CREATE_NEW, _os_compat._FILE_ATTRIBUTE_NORMAL, None)],
-            )
-            sa_len, sa_sd, sa_inh = st_ok["sa_snapshots"][0]  # type: ignore[index]
-            self.assertEqual(sa_len, ctypes.sizeof(_FakeSA))
-            self.assertEqual(sa_inh, 0)
-            self.assertIn(sa_sd, st_ok["freed_ptrs"])  # type: ignore[operator]
-            # Token handle closed, file handle NOT closed on success
-            self.assertEqual(st_ok["closed_handles"], [0x7001])
-            self.assertEqual(
-                st_ok["osf_calls"],
-                [(0x4242, os.O_WRONLY | getattr(os, "O_BINARY", 0))],
-            )
+                os.close(fd)
+            m_create.assert_called_once_with(target_ok)
+            assert_private_file_mode(self, target_ok, 0o600)
 
-            # 3. ConvertStringSecurityDescriptor failures (return 0 and NULL sd_ptr)
-            for mode_name in ("fail", "null"):
-                api_sd, st_sd = _make_api(conv_sd_mode=mode_name)
-                with (
-                    mock.patch.object(_os_compat, "is_windows", return_value=True),
-                    mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_sd),
-                ):
-                    with self.assertRaises(OSError):
-                        _os_compat.create_private_exclusive_fd(root / f"sd_{mode_name}.tmp")
-                self.assertEqual(st_sd["create_calls"], [])
-
-            # 4. CreateFileW error mapping and guaranteed LocalFree(sd_ptr)
-            for winerr, expected_exc in (
-                (_os_compat._ERROR_FILE_EXISTS, FileExistsError),
-                (_os_compat._ERROR_ALREADY_EXISTS, FileExistsError),
-                (_os_compat._ERROR_ACCESS_DENIED, PermissionError),
-                (_os_compat._ERROR_FILE_NOT_FOUND, FileNotFoundError),
-                (_os_compat._ERROR_PATH_NOT_FOUND, FileNotFoundError),
-                (112, OSError),
-            ):
-                api_err, st_err = _make_api(create_handle=-1, create_err=winerr)
-                with (
-                    mock.patch.object(_os_compat, "is_windows", return_value=True),
-                    mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_err),
-                ):
-                    with self.assertRaises(expected_exc):
-                        _os_compat.create_private_exclusive_fd(root / f"err_{winerr}.tmp")
-                sa_sd_err = st_err["sa_snapshots"][0][1]  # type: ignore[index]
-                self.assertIn(sa_sd_err, st_err["freed_ptrs"])  # type: ignore[operator]
-                self.assertEqual(st_err["osf_calls"], [])
-
-            # 5. open_osfhandle failure closes Win32 handle BEFORE unlinking newly created file
-            osf_target = root / "osf_fail.tmp"
-            api_osf, st_osf = _make_api(create_real_file=True, osf_exc=OSError(errno.EMFILE, "too many open files"))
-            orig_unlink = os.unlink
-
-            def _spy_unlink(p: str | os.PathLike[str]) -> None:
-                st_osf["events"].append(("unlink", str(p)))  # type: ignore[attr-defined]
-                orig_unlink(p)
-
-            with (
-                mock.patch.object(_os_compat, "is_windows", return_value=True),
-                mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_osf),
-                mock.patch.object(_os_compat.os, "unlink", side_effect=_spy_unlink),
-            ):
-                with self.assertRaises(OSError) as cm_osf:
-                    _os_compat.create_private_exclusive_fd(osf_target)
-            self.assertEqual(cm_osf.exception.errno, errno.EMFILE)
-            self.assertFalse(osf_target.exists())
-            self.assertEqual(
-                [ev for ev in st_osf["events"] if ev[0] in ("close_handle", "unlink")][-2:],  # type: ignore[index]
-                [("close_handle", 0x4242), ("unlink", str(osf_target))],
-            )
-
-            # 6. open_osfhandle failure when unlink also fails still propagates original exception
-            osf_target2 = root / "osf_fail2.tmp"
-            api_osf2, st_osf2 = _make_api(create_real_file=False, osf_exc=OSError(errno.EMFILE, "fd table full"))
-            with (
-                mock.patch.object(_os_compat, "is_windows", return_value=True),
-                mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_osf2),
-                mock.patch.object(_os_compat.os, "unlink", side_effect=PermissionError("unlink locked")),
-            ):
-                with self.assertRaises(OSError) as cm_osf2:
-                    _os_compat.create_private_exclusive_fd(osf_target2)
-            self.assertEqual(cm_osf2.exception.errno, errno.EMFILE)
-            self.assertIn(0x4242, st_osf2["closed_handles"])  # type: ignore[operator]
-
-            # 7. POSIX create_private_exclusive_fd rollback when fchmod fails (with & without unlink error)
+            # 3. POSIX non-0o600 mode applies fchmod and rolls back cleanly on wrapper's 2nd fchmod failure
             if hasattr(os, "fchmod"):
+                p_custom = root / "custom_mode.tmp"
+                fd_c = _os_compat.create_private_exclusive_fd(p_custom, 0o640)
+                os.close(fd_c)
+                self.assertEqual(stat.S_IMODE(p_custom.stat().st_mode), 0o640)
+
+                real_fchmod = os.fchmod
+
+                def _make_fail_second_fchmod(msg: str) -> Any:
+                    calls = 0
+
+                    def _inner(fd: int, m: int) -> None:
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            real_fchmod(fd, m)
+                            return
+                        raise PermissionError(msg)
+
+                    return _inner
+
                 p_fail = root / "posix_fchmod_fail.tmp"
                 with (
                     mock.patch.object(_os_compat, "is_windows", return_value=False),
-                    mock.patch.object(_os_compat.os, "fchmod", side_effect=PermissionError("fchmod denied")),
+                    mock.patch.object(
+                        _os_compat.os, "fchmod", side_effect=_make_fail_second_fchmod("fchmod denied")
+                    ) as m_fchmod1,
                 ):
                     with self.assertRaises(PermissionError):
-                        _os_compat.create_private_exclusive_fd(p_fail, 0o600)
+                        _os_compat.create_private_exclusive_fd(p_fail, 0o640)
+                self.assertEqual(m_fchmod1.call_count, 2)
                 self.assertFalse(p_fail.exists())
 
                 p_fail2 = root / "posix_fchmod_fail2.tmp"
                 with (
                     mock.patch.object(_os_compat, "is_windows", return_value=False),
-                    mock.patch.object(_os_compat.os, "fchmod", side_effect=PermissionError("fchmod denied 2")),
+                    mock.patch.object(
+                        _os_compat.os, "fchmod", side_effect=_make_fail_second_fchmod("fchmod denied 2")
+                    ) as m_fchmod2,
                     mock.patch.object(_os_compat.os, "unlink", side_effect=OSError("unlink failed")),
                 ):
                     with self.assertRaises(PermissionError) as cm_pf2:
-                        _os_compat.create_private_exclusive_fd(p_fail2, 0o600)
+                        _os_compat.create_private_exclusive_fd(p_fail2, 0o640)
+                self.assertEqual(m_fchmod2.call_count, 2)
                 self.assertIn("fchmod denied 2", str(cm_pf2.exception))
                 if p_fail2.exists():
                     p_fail2.unlink()
+
+            # 4. mkdir_private tightens existing wide owned dirs & restores 0500 -> 0700 (bridging
+            #    private_fs read-only audit), refuses symlinks, and propagates ENOTSUP
+            wide_dir = root / "existing_wide"
+            wide_dir.mkdir(mode=0o755)
+            if os.name != "nt":
+                os.chmod(wide_dir, 0o755)
+                self.assertFalse(_zerokit_private_fs.is_private_path(wide_dir))
+                out_dir = _os_compat.mkdir_private(wide_dir, mode=0o700, exist_ok=True)
+                self.assertEqual(out_dir, wide_dir)
+                self.assertEqual(stat.S_IMODE(wide_dir.stat().st_mode), 0o700)
+                with self.assertRaises(FileExistsError):
+                    _os_compat.mkdir_private(wide_dir, mode=0o700, exist_ok=False)
+
+                ro_dir = root / "existing_ro_0500"
+                ro_dir.mkdir(mode=0o700)
+                os.chmod(ro_dir, 0o500)
+                try:
+                    self.assertTrue(_zerokit_private_fs.is_private_path(ro_dir))
+                    restored = _os_compat.mkdir_private(ro_dir, mode=0o700, exist_ok=True)
+                    self.assertEqual(restored, ro_dir)
+                    self.assertEqual(stat.S_IMODE(ro_dir.stat().st_mode), 0o700)
+                    (ro_dir / "writable_check.txt").write_text("ok", encoding="utf-8")
+                finally:
+                    os.chmod(ro_dir, 0o700)
+
+                sym_dir = root / "sym_dir"
+                os.symlink(wide_dir, sym_dir)
+                with self.assertRaises(OSError) as cm_sym_dir:
+                    _os_compat.mkdir_private(sym_dir, mode=0o700, exist_ok=True)
+                self.assertIn(cm_sym_dir.exception.errno, (errno.ELOOP, errno.ENOTDIR))
+
+                custom_dir = _os_compat.mkdir_private(root / "custom_dir", mode=0o750)
+                self.assertEqual(stat.S_IMODE(custom_dir.stat().st_mode), 0o750)
+
+                # chmod_private on POSIX preserves custom mode (e.g. regular file 0o700) and
+                # delegates matching type+mode (regular 0o600 / dir 0o700 / symlink rejection)
+                exec_file = root / "script.sh"
+                exec_file.write_text("#!/bin/sh\n", encoding="utf-8")
+                os.chmod(exec_file, 0o644)
+                _os_compat.chmod_private(exec_file, 0o700)
+                self.assertEqual(stat.S_IMODE(exec_file.stat().st_mode), 0o700)
+
+                with mock.patch.object(
+                    _zerokit_private_fs,
+                    "chmod_private",
+                    wraps=_zerokit_private_fs.chmod_private,
+                ) as m_zk_chmod:
+                    _os_compat.chmod_private(exec_file, 0o600)
+                    self.assertEqual(stat.S_IMODE(exec_file.stat().st_mode), 0o600)
+                    _os_compat.chmod_private(wide_dir, 0o700)
+                    self.assertEqual(stat.S_IMODE(wide_dir.stat().st_mode), 0o700)
+                    sym_file = root / "sym_file"
+                    os.symlink(exec_file, sym_file)
+                    with self.assertRaises(_zerokit_private_fs.UnsafeTargetError):
+                        _os_compat.chmod_private(sym_file, 0o600)
+                self.assertEqual(m_zk_chmod.call_count, 3)
+
+            enotsup = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
+            with mock.patch.object(
+                _zerokit_private_fs,
+                "mkdir_private",
+                side_effect=OSError(enotsup, "no persistent ACLs"),
+            ):
+                with self.assertRaises(OSError) as cm_notsup:
+                    _os_compat.mkdir_private(root / "fat32_dir")
+            self.assertEqual(cm_notsup.exception.errno, enotsup)
+
+            # 5. is_owned_by_current_user passes follow_symlinks through on Windows
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(
+                    _zerokit_private_fs, "is_owned_by_current_user", return_value=True
+                ) as m_own,
+            ):
+                st_ok = os.lstat(target_ok)
+                self.assertTrue(_os_compat.is_owned_by_current_user(st_ok, path=target_ok))
+                self.assertTrue(
+                    _os_compat.is_owned_by_current_user(st_ok, path=target_ok, follow_symlinks=True)
+                )
+            self.assertEqual(
+                m_own.call_args_list,
+                [
+                    mock.call(target_ok, follow_symlinks=False),
+                    mock.call(target_ok, follow_symlinks=True),
+                ],
+            )
+
+            # 6. harden_private_acl delegates to py_zerokit.private_fs.chmod_private on Windows
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_zerokit_private_fs, "chmod_private") as m_chmod,
+            ):
+                _os_compat.harden_private_acl(target_ok, is_dir=False)
+            m_chmod.assert_called_once_with(target_ok)
+
+            # 7. is_private_path delegates to py_zerokit.private_fs.is_private_path
+            with mock.patch.object(
+                _zerokit_private_fs, "is_private_path", return_value=True
+            ) as m_priv:
+                self.assertTrue(_os_compat.is_private_path(target_ok))
+            m_priv.assert_called_once_with(target_ok)
 
     def test_atomic_write_private_bytes_prewrite_acl_short_write_and_wide_parent(self) -> None:
         """Verify unified create_private_exclusive_fd & atomic_write_private_bytes: creation-time
@@ -1397,17 +1319,14 @@ class TestM0BRegressionContracts(unittest.TestCase):
             assert_private_file_mode(self, nested_file, 0o600)
             self.assertEqual(nested_file.read_bytes(), b'{"v":1}\n')
 
-            # 3. Creation-time private fd order: Windows path uses _win32_create_private_file_fd BEFORE os.write
+            # 3. Creation-time private fd order: private_fs.create_private_exclusive_fd runs BEFORE os.write
             win_events: list[tuple[str, int]] = []
             orig_write = os.write
-            orig_win32_create = _os_compat._win32_create_private_file_fd
+            orig_create_excl = _zerokit_private_fs.create_private_exclusive_fd
 
-            def _spy_win_create(p: Path | str) -> int:
-                win_events.append(("win32_create_private", 0))
-                if os.name == "nt":
-                    return orig_win32_create(p)
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                return os.open(os.fspath(p), flags, 0o600)
+            def _spy_create_excl(p: Path | str) -> int:
+                win_events.append(("create_private_exclusive_fd", 0))
+                return orig_create_excl(p)
 
             def _spy_short_write(fd: int, buf: object) -> int:
                 raw = bytes(buf)  # type: ignore[arg-type]
@@ -1417,16 +1336,18 @@ class TestM0BRegressionContracts(unittest.TestCase):
 
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
-                mock.patch.object(_os_compat, "_win32_create_private_file_fd", side_effect=_spy_win_create),
-                mock.patch.object(_os_compat.os, "write", side_effect=_spy_short_write),
+                mock.patch.object(
+                    _zerokit_private_fs, "create_private_exclusive_fd", side_effect=_spy_create_excl
+                ),
+                mock.patch.object(_zerokit_atomic_io.os, "write", side_effect=_spy_short_write),
             ):
                 _os_compat.atomic_write_private_bytes(nested_file, b"0123456789", mode=0o600)
-            self.assertEqual(win_events[0], ("win32_create_private", 0))
+            self.assertEqual(win_events[0], ("create_private_exclusive_fd", 0))
             self.assertGreaterEqual(sum(1 for k, _ in win_events if k == "write"), 4)
             self.assertEqual(nested_file.read_bytes(), b"0123456789")
             self.assertEqual([p.name for p in nested_dir.iterdir()], ["state.json"])
 
-            # 4. POSIX path calls os.fchmod on empty temp file BEFORE os.write
+            # 4. POSIX path calls os.fchmod on empty temp file BEFORE os.write; custom mode delegates to atomic_io
             if hasattr(os, "fchmod"):
                 posix_events: list[tuple[str, int]] = []
                 orig_fchmod = os.fchmod
@@ -1441,24 +1362,29 @@ class TestM0BRegressionContracts(unittest.TestCase):
 
                 with (
                     mock.patch.object(_os_compat, "is_windows", return_value=False),
-                    mock.patch.object(_os_compat.os, "fchmod", side_effect=_spy_fchmod),
-                    mock.patch.object(_os_compat.os, "write", side_effect=_spy_pwrite),
+                    mock.patch.object(_zerokit_private_fs.os, "fchmod", side_effect=_spy_fchmod),
+                    mock.patch.object(_zerokit_atomic_io.os, "write", side_effect=_spy_pwrite),
                 ):
                     _os_compat.atomic_write_private_bytes(nested_file, b"posix-ok", mode=0o600)
                 self.assertEqual(posix_events[0], ("fchmod", 0))
                 self.assertEqual(posix_events[1][0], "write")
                 self.assertEqual(nested_file.read_bytes(), b"posix-ok")
 
-            # 5. Zero-byte short write, BaseException (KeyboardInterrupt), and Windows creation failure
+                custom_mode_file = nested_dir / "custom_0644.txt"
+                _os_compat.atomic_write_private_bytes(custom_mode_file, b"pub\n", mode=0o644)
+                self.assertEqual(stat.S_IMODE(custom_mode_file.stat().st_mode), 0o644)
+                custom_mode_file.unlink()
+
+            # 5. Zero-byte short write, BaseException (KeyboardInterrupt), and creation failure
             #    all preserve original target and leave zero .tmp files
             before = nested_file.read_bytes()
-            with mock.patch.object(_os_compat.os, "write", return_value=0):
+            with mock.patch.object(_zerokit_atomic_io.os, "write", return_value=0):
                 with self.assertRaises(OSError):
                     _os_compat.atomic_write_private_bytes(nested_file, b"never-published")
             self.assertEqual(nested_file.read_bytes(), before)
             self.assertEqual([p.name for p in nested_dir.iterdir()], ["state.json"])
 
-            with mock.patch.object(_os_compat.os, "write", side_effect=KeyboardInterrupt("abort")):
+            with mock.patch.object(_zerokit_atomic_io.os, "write", side_effect=KeyboardInterrupt("abort")):
                 with self.assertRaises(KeyboardInterrupt):
                     _os_compat.atomic_write_private_bytes(nested_file, b"interrupted")
             self.assertEqual(nested_file.read_bytes(), before)
@@ -1467,7 +1393,9 @@ class TestM0BRegressionContracts(unittest.TestCase):
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
                 mock.patch.object(
-                    _os_compat, "_win32_create_private_file_fd", side_effect=PermissionError("acl denied")
+                    _zerokit_private_fs,
+                    "create_private_exclusive_fd",
+                    side_effect=PermissionError("acl denied"),
                 ),
             ):
                 with self.assertRaises(PermissionError):

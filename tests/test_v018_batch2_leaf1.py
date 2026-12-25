@@ -759,10 +759,10 @@ class TestB2SanitizationDeadCodeAndCaptureStatus(unittest.TestCase):
             )
             os.chmod(store_path, 0o600)
             if os.name == "nt":
-                from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+                from agent_voice_input._vendor.py_zerokit.private_fs import chmod_private
 
-                _win32_harden_private_dacl(auth_dir, is_dir=True)
-                _win32_harden_private_dacl(store_path, is_dir=False)
+                chmod_private(auth_dir)
+                chmod_private(store_path)
             cfg_cx = Config(refiner=RefinerConfig(provider="chatgpt", model="", timeout_sec=3.0))
             seen_models: list[str] = []
 

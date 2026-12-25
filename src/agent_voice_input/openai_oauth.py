@@ -1,8 +1,9 @@
 """Standalone OpenAI / ChatGPT OAuth 2.0 + PKCE + OIDC client.
 
-Uses only the Python 3.9+ standard library and vendored ``py_zerokit`` atomic I/O
-and file-locking primitives. Deliberately has zero imports from any application
-business module so it can be reused standalone across repositories.
+Uses only the Python 3.9+ standard library and vendored ``py_zerokit`` atomic I/O,
+file-locking, and private filesystem primitives. Deliberately has zero imports from
+any application business module (and zero ``ctypes`` usage) so it can be reused
+standalone across repositories.
 """
 
 from __future__ import annotations
@@ -27,7 +28,6 @@ import shutil
 import socket
 import ssl
 import stat
-import struct
 import subprocess
 import sys
 import time
@@ -41,13 +41,20 @@ import uuid
 from ._vendor.py_zerokit.atomic_io import (
     DirectorySyncError,
     UnsafeTargetError,
-    atomic_write_text,
 )
 from ._vendor.py_zerokit.file_lock import (
     FileLock,
     LockBusyError,
     UnsafeLockFileError,
     acquire as _acquire_file_lock,
+)
+from ._vendor.py_zerokit.private_fs import (
+    atomic_write_private_text as _atomic_write_private_text,
+    chmod_private as _chmod_private,
+    is_owned_by_current_user as _is_owned_by_current_user,
+    is_private_path as _is_private_path,
+    is_reparse_link as _is_reparse_link,
+    mkdir_private as _mkdir_private,
 )
 
 ISSUER = "https://auth.openai.com"
@@ -550,344 +557,11 @@ def _generate_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-_WIN_REPARSE_LINK_TAGS = frozenset(
-    {
-        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-    }
-)
-
-_WIN32_TOKEN_QUERY = 0x0008
-_WIN32_TOKEN_USER = 1
-_WIN32_TOKEN_OWNER = 4
-_WIN32_SE_FILE_OBJECT = 1
-_WIN32_OWNER_SECURITY_INFORMATION = 0x00000001
-_WIN32_DACL_SECURITY_INFORMATION = 0x00000004
-_WIN32_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
-_WIN32_SDDL_REVISION_1 = 1
-_WIN32_ERROR_INSUFFICIENT_BUFFER = 122
-_WIN32_ACL_SIZE_INFORMATION = 2
-_WIN32_ACCESS_ALLOWED_ACE_TYPE = 0
-_WIN32_ACCESS_DENIED_ACE_TYPE = 1
-_WIN32_ACCESS_ALLOWED_ACE_SID_OFFSET = 8
-_WIN32_WELL_KNOWN_LOCAL_SYSTEM_SID = 22
-_WIN32_WELL_KNOWN_BUILTIN_ADMIN_SID = 26
-_WIN32_SECURITY_MAX_SID_SIZE = 68
-_WIN32_SEC_API: Any = None
-
-
-def _load_win32_sec_api() -> Any:  # pragma: no cover - Windows Win32 DLL loader
-    global _WIN32_SEC_API
-    if _WIN32_SEC_API is not None:
-        return _WIN32_SEC_API
-    import ctypes
-    from types import SimpleNamespace
-
-    c_int, c_u32, c_vp, c_wp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p
-    p_int, p_u32, p_vp = ctypes.POINTER(c_int), ctypes.POINTER(c_u32), ctypes.POINTER(c_vp)
-
-    class _Win32AclSizeInfo(ctypes.Structure):
-        _fields_ = [
-            ("AceCount", c_u32),
-            ("AclBytesInUse", c_u32),
-            ("AclBytesFree", c_u32),
-        ]
-
-    def _bind(dll: Any, name: str, argtypes: list[Any], restype: Any) -> Any:
-        fn = getattr(dll, name)
-        fn.argtypes, fn.restype = argtypes, restype
-        return fn
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    adv = ctypes.WinDLL("advapi32", use_last_error=True)
-    _WIN32_SEC_API = SimpleNamespace(
-        get_current_process=_bind(k32, "GetCurrentProcess", [], c_vp),
-        open_process_token=_bind(adv, "OpenProcessToken", [c_vp, c_u32, p_vp], c_int),
-        get_token_information=_bind(adv, "GetTokenInformation", [c_vp, c_u32, c_vp, c_u32, p_u32], c_int),
-        convert_sid_to_string_sid=_bind(adv, "ConvertSidToStringSidW", [c_vp, p_vp], c_int),
-        convert_string_sd_to_sd=_bind(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [c_wp, c_u32, p_vp, p_u32], c_int),
-        get_sd_dacl=_bind(adv, "GetSecurityDescriptorDacl", [c_vp, p_int, p_vp, p_int], c_int),
-        get_named_security_info=_bind(adv, "GetNamedSecurityInfoW", [c_wp, c_u32, c_u32, p_vp, p_vp, p_vp, p_vp, p_vp], c_u32),
-        set_named_security_info=_bind(adv, "SetNamedSecurityInfoW", [c_wp, c_u32, c_u32, c_vp, c_vp, c_vp, c_vp], c_u32),
-        get_acl_information=_bind(adv, "GetAclInformation", [c_vp, c_vp, c_u32, c_u32], c_int),
-        get_ace=_bind(adv, "GetAce", [c_vp, c_u32, p_vp], c_int),
-        equal_sid=_bind(adv, "EqualSid", [c_vp, c_vp], c_int),
-        create_well_known_sid=_bind(adv, "CreateWellKnownSid", [c_u32, c_vp, c_vp, p_u32], c_int),
-        close_handle=_bind(k32, "CloseHandle", [c_vp], c_int),
-        local_free=_bind(k32, "LocalFree", [c_vp], c_vp),
-        get_last_error=ctypes.get_last_error,
-        set_last_error=ctypes.set_last_error,
-        c_int=c_int,
-        c_uint32=c_u32,
-        c_void_p=c_vp,
-        acl_size_info_cls=_Win32AclSizeInfo,
-        create_string_buffer=ctypes.create_string_buffer,
-        sizeof=ctypes.sizeof,
-        byref=ctypes.byref,
-        addressof=ctypes.addressof,
-        string_at=ctypes.string_at,
-        wstring_at=ctypes.wstring_at,
-    )
-    return _WIN32_SEC_API
-
-
-def _win32_is_valid_sid(sid: str) -> bool:
-    return bool(sid and sid.startswith("S-") and all(ch.isdigit() or ch == "-" for ch in sid[2:]))
-
-
-def _win32_sid_ptr_to_string(api: Any, sid_ptr: int) -> str:
-    str_ptr = api.c_void_p(0)
-    api.set_last_error(0)
-    if not api.convert_sid_to_string_sid(sid_ptr, api.byref(str_ptr)) or not str_ptr.value:
-        raise OSError(errno.EACCES, f"ConvertSidToStringSidW failed (winerror={int(api.get_last_error())})")
-    try:
-        return str(api.wstring_at(str_ptr.value))
-    finally:
-        api.local_free(str_ptr.value)
-
-
-def _win32_read_token_sid_buf(api: Any, token_h: int, info_class: int) -> tuple[Any, int] | None:
-    needed = api.c_uint32(0)
-    api.set_last_error(0)
-    ok = api.get_token_information(token_h, info_class, None, 0, api.byref(needed))
-    err = int(api.get_last_error())
-    if (not ok and err != _WIN32_ERROR_INSUFFICIENT_BUFFER) or int(needed.value) < int(api.sizeof(api.c_void_p)):
-        return None
-    buf = api.create_string_buffer(int(needed.value))
-    if not api.get_token_information(token_h, info_class, buf, int(needed.value), api.byref(needed)):
-        return None
-    sid_ptr = api.c_void_p.from_buffer(buf).value
-    return (buf, int(sid_ptr)) if sid_ptr else None
-
-
-def _win32_read_token_sid(api: Any, token_h: int, info_class: int) -> str | None:
-    pair = _win32_read_token_sid_buf(api, token_h, info_class)
-    if pair is None:
-        return None
-    _buf, sid_ptr = pair
-    return _win32_sid_ptr_to_string(api, sid_ptr)
-
-
-def _win32_current_user_sid_bufs(api: Any) -> tuple[list[Any], list[int]]:
-    token_h = api.c_void_p(0)
-    api.set_last_error(0)
-    if not api.open_process_token(api.get_current_process(), _WIN32_TOKEN_QUERY, api.byref(token_h)):
-        raise OSError(errno.EACCES, f"OpenProcessToken failed (winerror={int(api.get_last_error())})")
-    try:
-        user_pair = _win32_read_token_sid_buf(api, token_h.value, _WIN32_TOKEN_USER)
-        if user_pair is None:
-            raise OSError(errno.EINVAL, "Invalid current user SID.")
-        bufs: list[Any] = [user_pair[0]]
-        ptrs: list[int] = [user_pair[1]]
-        owner_pair = _win32_read_token_sid_buf(api, token_h.value, _WIN32_TOKEN_OWNER)
-        if owner_pair is not None:
-            bufs.append(owner_pair[0])
-            ptrs.append(owner_pair[1])
-        return bufs, ptrs
-    finally:
-        if token_h.value:
-            api.close_handle(token_h.value)
-
-
-def _win32_create_well_known_sid_buf(api: Any, well_known_type: int) -> tuple[Any, int]:
-    buf = api.create_string_buffer(_WIN32_SECURITY_MAX_SID_SIZE)
-    cb = api.c_uint32(_WIN32_SECURITY_MAX_SID_SIZE)
-    api.set_last_error(0)
-    if not api.create_well_known_sid(well_known_type, None, buf, api.byref(cb)):
-        raise OSError(
-            errno.EACCES,
-            f"CreateWellKnownSid({well_known_type}) failed (winerror={int(api.get_last_error())})",
-        )
-    return buf, int(api.addressof(buf))
-
-
-def _win32_current_user_sids() -> tuple[str, frozenset[str]]:
-    api = _load_win32_sec_api()
-    token_h = api.c_void_p(0)
-    api.set_last_error(0)
-    if not api.open_process_token(api.get_current_process(), _WIN32_TOKEN_QUERY, api.byref(token_h)):
-        raise OSError(errno.EACCES, f"OpenProcessToken failed (winerror={int(api.get_last_error())})")
-    try:
-        user_sid = _win32_read_token_sid(api, token_h.value, _WIN32_TOKEN_USER)
-        if not user_sid or not _win32_is_valid_sid(user_sid):
-            raise OSError(errno.EINVAL, "Invalid current user SID.")
-        valid = {user_sid}
-        owner_sid = _win32_read_token_sid(api, token_h.value, _WIN32_TOKEN_OWNER)
-        if owner_sid and _win32_is_valid_sid(owner_sid):
-            valid.add(owner_sid)
-        return user_sid, frozenset(valid)
-    finally:
-        if token_h.value:
-            api.close_handle(token_h.value)
-
-
-def _win32_path_owner_sid(path: Path) -> str:
-    api = _load_win32_sec_api()
-    owner_psid = api.c_void_p(0)
-    sd_ptr = api.c_void_p(0)
-    rc = int(
-        api.get_named_security_info(
-            os.fspath(path),
-            _WIN32_SE_FILE_OBJECT,
-            _WIN32_OWNER_SECURITY_INFORMATION,
-            api.byref(owner_psid),
-            None,
-            None,
-            None,
-            api.byref(sd_ptr),
-        )
-    )
-    try:
-        if rc != 0 or not owner_psid.value:
-            raise OSError(errno.EACCES, f"GetNamedSecurityInfoW failed (winerror={rc})")
-        return _win32_sid_ptr_to_string(api, owner_psid.value)
-    finally:
-        if sd_ptr.value:
-            api.local_free(sd_ptr.value)
-
-
-def _win32_is_owned_by_current_user(path: Path) -> bool:
-    try:
-        owner_sid = _win32_path_owner_sid(path)
-        _, valid_sids = _win32_current_user_sids()
-    except OSError:
-        return False
-    return owner_sid.upper() in {s.upper() for s in valid_sids}
-
-
-def _win32_is_path_private(path: Path) -> bool:
-    """Read-only Win32 binary ACL privacy check (owner == current user, non-NULL DACL, allowed SIDs only)."""
-    try:
-        api = _load_win32_sec_api()
-        user_bufs, user_sid_ptrs = _win32_current_user_sid_bufs(api)
-        sys_buf, sys_sid_ptr = _win32_create_well_known_sid_buf(api, _WIN32_WELL_KNOWN_LOCAL_SYSTEM_SID)
-        admin_buf, admin_sid_ptr = _win32_create_well_known_sid_buf(api, _WIN32_WELL_KNOWN_BUILTIN_ADMIN_SID)
-    except OSError:
-        return False
-
-    # Keep ctypes buffers referenced while their raw SID pointers are compared via EqualSid.
-    _keepalive = (user_bufs, sys_buf, admin_buf)
-    allowed_sid_ptrs = tuple(user_sid_ptrs) + (sys_sid_ptr, admin_sid_ptr)
-
-    owner_psid = api.c_void_p(0)
-    dacl_ptr = api.c_void_p(0)
-    sd_ptr = api.c_void_p(0)
-    rc = int(
-        api.get_named_security_info(
-            os.fspath(path),
-            _WIN32_SE_FILE_OBJECT,
-            _WIN32_OWNER_SECURITY_INFORMATION | _WIN32_DACL_SECURITY_INFORMATION,
-            api.byref(owner_psid),
-            None,
-            api.byref(dacl_ptr),
-            None,
-            api.byref(sd_ptr),
-        )
-    )
-    try:
-        if rc != 0 or not owner_psid.value or not dacl_ptr.value:
-            return False
-        if not any(bool(api.equal_sid(owner_psid.value, u_ptr)) for u_ptr in user_sid_ptrs):
-            return False
-        acl_info = api.acl_size_info_cls()
-        if not api.get_acl_information(
-            dacl_ptr.value,
-            api.byref(acl_info),
-            api.sizeof(acl_info),
-            _WIN32_ACL_SIZE_INFORMATION,
-        ):
-            return False
-        for idx in range(int(acl_info.AceCount)):
-            ace_ptr = api.c_void_p(0)
-            if not api.get_ace(dacl_ptr.value, idx, api.byref(ace_ptr)) or not ace_ptr.value:
-                return False
-            hdr = api.string_at(ace_ptr.value, 4)
-            if len(hdr) != 4:
-                return False
-            ace_type, _ace_flags, ace_size = struct.unpack("<BBH", hdr)
-            if ace_type == _WIN32_ACCESS_DENIED_ACE_TYPE:
-                continue
-            if ace_type != _WIN32_ACCESS_ALLOWED_ACE_TYPE or ace_size <= _WIN32_ACCESS_ALLOWED_ACE_SID_OFFSET:
-                return False
-            ace_sid_ptr = int(ace_ptr.value) + _WIN32_ACCESS_ALLOWED_ACE_SID_OFFSET
-            if not any(bool(api.equal_sid(ace_sid_ptr, allowed_ptr)) for allowed_ptr in allowed_sid_ptrs):
-                return False
-        return True
-    finally:
-        del _keepalive
-        if sd_ptr.value:
-            api.local_free(sd_ptr.value)
-
-
-def _win32_harden_private_dacl(path: Path, *, is_dir: bool) -> None:
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise OAuthStorageError(f"Cannot inspect {path.name}: {exc.strerror or type(exc).__name__}") from exc
-    if _is_reparse_link(st):
-        raise OAuthStorageError(f"Refusing to apply ACL to symlink path: {path.name}")
-    try:
-        owner_sid = _win32_path_owner_sid(path)
-        user_sid, valid_sids = _win32_current_user_sids()
-    except OSError as exc:
-        raise OAuthStorageError(f"Failed to verify Windows owner for {path.name}: {type(exc).__name__}") from exc
-    if owner_sid.upper() not in {s.upper() for s in valid_sids}:
-        raise OAuthStorageError(f"Refusing path owned by another user: {path.name}")
-
-    api = _load_win32_sec_api()
-    flags = "OICI" if is_dir else ""
-    sddl = f"D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{user_sid})"
-    sd_ptr = api.c_void_p(0)
-    api.set_last_error(0)
-    if not api.convert_string_sd_to_sd(sddl, _WIN32_SDDL_REVISION_1, api.byref(sd_ptr), None):
-        raise OAuthStorageError(f"Failed to build Windows private ACL for {path.name}.")
-    try:
-        dacl_present = api.c_int(0)
-        dacl_ptr = api.c_void_p(0)
-        dacl_defaulted = api.c_int(0)
-        if (
-            not api.get_sd_dacl(sd_ptr.value, api.byref(dacl_present), api.byref(dacl_ptr), api.byref(dacl_defaulted))
-            or not dacl_present.value
-            or not dacl_ptr.value
-        ):
-            raise OAuthStorageError(f"Failed to extract Windows private DACL for {path.name}.")
-        rc = int(
-            api.set_named_security_info(
-                os.fspath(path),
-                _WIN32_SE_FILE_OBJECT,
-                _WIN32_DACL_SECURITY_INFORMATION | _WIN32_PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                dacl_ptr.value,
-                None,
-            )
-        )
-        if rc != 0:
-            raise OAuthStorageError(f"Failed to tighten Windows ACL for {path.name} (winerror={rc}).")
-    finally:
-        if sd_ptr.value:
-            api.local_free(sd_ptr.value)
-
-
-def _is_reparse_link(st: os.stat_result) -> bool:
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if os.name != "posix":
-        return getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS
-    return False
-
-
 def _is_mode_private(st_mode: int, path: Optional[Path] = None) -> bool:
     if os.name != "posix":
         if path is None:
             return False
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return False
-        if _is_reparse_link(st):
-            return False
-        return _win32_is_path_private(path)
+        return _is_private_path(path)
     return (stat.S_IMODE(st_mode) & 0o077) == 0
 
 
@@ -915,7 +589,7 @@ def _inspect_auth_dir(auth_dir: Path, *, require_private: bool = False) -> tuple
         if hasattr(os, "geteuid") and callable(os.geteuid) and st.st_uid != os.geteuid():  # pragma: no branch - POSIX always has geteuid
             raise OAuthStorageError("Auth directory is owned by another user.")
     else:
-        if not _win32_is_owned_by_current_user(auth_dir):
+        if not _is_owned_by_current_user(auth_dir):
             raise OAuthStorageError("Auth directory is owned by another user.")
     is_private = _is_mode_private(st.st_mode, auth_dir)
     if require_private and not is_private:
@@ -938,51 +612,22 @@ def _validate_existing_auth_dir(auth_dir: Path, *, require_private: bool = False
 def _ensure_auth_dir(auth_dir: Path) -> Path:
     """Create ``auth_dir`` if absent and enforce non-symlink, same-UID/owner, private permissions."""
     if not _validate_existing_auth_dir(auth_dir):
-        parent = auth_dir.parent
-        if parent != auth_dir and not parent.exists():
-            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            os.mkdir(auth_dir, 0o700)
-        except FileExistsError:
-            pass
-        except OSError as exc:
-            raise OAuthStorageError(
-                f"Failed to create auth directory: {exc.strerror or exc}"
-            ) from exc
+            _mkdir_private(auth_dir, parents=True, exist_ok=True)
+        except (UnsafeTargetError, OSError) as exc:
+            if not isinstance(exc, UnsafeTargetError) and not auth_dir.exists():
+                raise OAuthStorageError(
+                    f"Failed to create auth directory: {exc.strerror or exc}"
+                ) from exc
 
     _validate_existing_auth_dir(auth_dir)
 
-    if os.name != "posix":
-        # Windows cannot os.open() directories and lacks fchmod; enforce owner + protected DACL.
-        _win32_harden_private_dacl(auth_dir, is_dir=True)
-        return auth_dir
-
-    dir_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
     try:
-        fd = os.open(str(auth_dir), dir_flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise OAuthStorageError("Refusing symlink or non-directory auth path.") from exc
+        _chmod_private(auth_dir)
+    except (UnsafeTargetError, OSError) as exc:
         raise OAuthStorageError(
-            f"Failed to open auth directory: {exc.strerror or exc}"
+            f"Failed to harden auth directory permissions: {exc.strerror or type(exc).__name__}"
         ) from exc
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise OAuthStorageError("Auth path is not a directory.")
-        if hasattr(os, "geteuid") and callable(os.geteuid) and st.st_uid != os.geteuid():  # pragma: no branch - POSIX always has geteuid
-            raise OAuthStorageError("Auth directory is owned by another user.")
-        if stat.S_IMODE(st.st_mode) != 0o700 and hasattr(os, "fchmod") and callable(os.fchmod):  # pragma: no branch - POSIX always has fchmod
-            os.fchmod(fd, 0o700)
-    finally:
-        os.close(fd)
     return auth_dir
 
 
@@ -1006,7 +651,7 @@ def _read_private_json_with_privacy(
             raise OAuthStorageError(f"Refusing to follow symlink file: {path.name}")
         if not stat.S_ISREG(pre_st.st_mode):
             raise OAuthStorageError(f"Refusing non-regular file: {path.name}")
-        if not _win32_is_owned_by_current_user(path):
+        if not _is_owned_by_current_user(path):
             raise OAuthStorageError(f"Refusing file owned by another user: {path.name}")
 
     flags = (
@@ -1093,33 +738,44 @@ def _write_private_json(auth_dir: Path, filename: str, payload: dict[str, Any]) 
     _ensure_auth_dir(auth_dir)
     target = auth_dir / filename
     try:
-        atomic_write_text(target, serialized, mode=0o600)
+        _atomic_write_private_text(target, serialized)
     except DirectorySyncError as exc:
         raise _PostReplaceSyncError(
             f"Failed to sync directory after writing {filename}: {type(exc).__name__}"
         ) from exc
     except (UnsafeTargetError, OSError) as exc:
         raise OAuthStorageError(f"Failed to write {filename}: {type(exc).__name__}") from exc
-    if os.name != "posix":
-        try:
-            _win32_harden_private_dacl(target, is_dir=False)
-        except OAuthStorageError as exc:
-            raise _PostReplaceSyncError(
-                f"Failed to tighten Windows ACL after writing {filename}: {exc}"
-            ) from exc
 
 
 def _acquire_lock(auth_dir: Path, filename: str, *, blocking: bool) -> FileLock:
     _ensure_auth_dir(auth_dir)
     lock_path = auth_dir / filename
     try:
-        return _acquire_file_lock(lock_path, blocking=blocking, mode=0o600)
+        lock = _acquire_file_lock(lock_path, blocking=blocking, mode=0o600)
     except LockBusyError:
         raise
     except (UnsafeLockFileError, OSError) as exc:
         raise OAuthStorageError(
             f"Unsafe or inaccessible lock file {filename}: {type(exc).__name__}"
         ) from exc
+    if os.name != "posix":
+        try:
+            _chmod_private(lock_path)
+        except (UnsafeTargetError, OSError) as exc:
+            try:
+                lock.release()
+            except OSError:  # pragma: no cover - best-effort lock cleanup
+                pass
+            raise OAuthStorageError(
+                f"Failed to harden lock file permissions for {filename}: {type(exc).__name__}"
+            ) from exc
+        except BaseException:  # pragma: no cover - interrupt lock cleanup
+            try:
+                lock.release()
+            except OSError:
+                pass
+            raise
+    return lock
 
 
 def _remaining_deadline_timeout(

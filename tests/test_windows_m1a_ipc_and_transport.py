@@ -26,6 +26,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from agent_voice_input import _entry, _os_compat, _shim_transport, control_ipc  # noqa: E402
+from agent_voice_input._vendor.py_zerokit import private_fs as _zerokit_private_fs  # noqa: E402
 from agent_voice_input.cancel import CancelToken  # noqa: E402
 from agent_voice_input.config import Config, ConfigError, ensure_app_dir, ensure_secure_dir  # noqa: E402
 from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
@@ -56,120 +57,10 @@ def _make_tcp_socketpair() -> tuple[socket.socket, socket.socket]:
         srv.close()
 
 
-def _make_fake_win32_security_api(
-    *,
-    user_sid: str = "S-1-5-21-1000-2000-3000-1001",
-    owner_sid: str | None = "S-1-5-32-544",
-    path_owner_sid: str = "S-1-5-21-1000-2000-3000-1001",
-    open_token_ok: int = 1,
-    get_named_rc: int = 0,
-    set_named_rc: int = 0,
-    conv_sd_ok: int = 1,
-    dacl_present: int = 1,
-) -> tuple[_os_compat._Win32SecurityApi, dict[str, Any]]:
-    """Build a deterministic in-memory fake ``_Win32SecurityApi`` tracking SDDL, flags, and handle/memory frees."""
-    state: dict[str, Any] = {
-        "last_err": 0,
-        "closed_handles": [],
-        "freed_ptrs": [],
-        "sddls": [],
-        "set_calls": [],
-        "sid_ptrs": {0x1111: user_sid, 0x2222: owner_sid or "", 0x3333: path_owner_sid},
-        "str_ptrs": {},
-        "next_ptr": 0x5000,
-    }
-    ptr_size = ctypes.sizeof(ctypes.c_void_p)
-
-    def _alloc_ptr(val: str = "") -> int:
-        p = state["next_ptr"]
-        state["next_ptr"] += 0x10
-        if val:
-            state["str_ptrs"][p] = val
-        return p
-
-    def _open_process_token(_proc: int, _access: int, out_h: Any) -> int:
-        if not open_token_ok:
-            state["last_err"] = 5
-            return 0
-        ctypes.cast(out_h, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x7001
-        return 1
-
-    def _get_token_info(_tok: int, info_class: int, buf: Any, size: int, out_len: Any) -> int:
-        needed = ptr_size * 2
-        ctypes.cast(out_len, ctypes.POINTER(ctypes.c_uint32)).contents.value = needed
-        if buf is None or size < needed:
-            state["last_err"] = _os_compat._ERROR_INSUFFICIENT_BUFFER
-            return 0
-        sid_ptr = 0x1111 if info_class == _os_compat._TOKEN_USER else (0x2222 if owner_sid else 0)
-        ctypes.c_void_p.from_buffer(buf).value = sid_ptr
-        return 1
-
-    def _conv_sid_to_str(sid_ptr: int, out_str_ptr: Any) -> int:
-        sid_val = state["sid_ptrs"].get(sid_ptr, "")
-        if not sid_val:
-            state["last_err"] = 87
-            return 0
-        p = _alloc_ptr(sid_val)
-        ctypes.cast(out_str_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = p
-        return 1
-
-    def _conv_str_sd(sddl: str, _rev: int, out_sd: Any, _out_sz: Any) -> int:
-        state["sddls"].append(sddl)
-        if not conv_sd_ok:
-            state["last_err"] = 1336
-            return 0
-        p = _alloc_ptr()
-        ctypes.cast(out_sd, ctypes.POINTER(ctypes.c_void_p)).contents.value = p
-        return 1
-
-    def _get_sd_dacl(_sd: int, out_present: Any, out_dacl: Any, _out_def: Any) -> int:
-        ctypes.cast(out_present, ctypes.POINTER(ctypes.c_int)).contents.value = dacl_present
-        ctypes.cast(out_dacl, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x9001 if dacl_present else 0
-        return 1
-
-    def _get_named_sec(
-        _path: str, _obj_type: int, _sec_info: int, out_owner: Any, _g: Any, _d: Any, _s: Any, out_sd: Any
-    ) -> int:
-        if get_named_rc != 0:
-            return get_named_rc
-        ctypes.cast(out_owner, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x3333
-        ctypes.cast(out_sd, ctypes.POINTER(ctypes.c_void_p)).contents.value = _alloc_ptr()
-        return 0
-
-    def _set_named_sec(
-        path: str, obj_type: int, sec_info: int, _o: Any, _g: Any, dacl: Any, _s: Any
-    ) -> int:
-        state["set_calls"].append((path, obj_type, sec_info, dacl))
-        return set_named_rc
-
-    api = _os_compat._Win32SecurityApi(
-        get_current_process=lambda: 0xFFFF,
-        open_process_token=_open_process_token,
-        get_token_information=_get_token_info,
-        convert_sid_to_string_sid=_conv_sid_to_str,
-        convert_string_sd_to_sd=_conv_str_sd,
-        get_sd_dacl=_get_sd_dacl,
-        get_named_security_info=_get_named_sec,
-        set_named_security_info=_set_named_sec,
-        close_handle=lambda h: state["closed_handles"].append(h) or 1,
-        local_free=lambda p: state["freed_ptrs"].append(p) or 0,
-        get_last_error=lambda: state["last_err"],
-        set_last_error=lambda v: state.__setitem__("last_err", v),
-        c_int=ctypes.c_int,
-        c_uint32=ctypes.c_uint32,
-        c_void_p=ctypes.c_void_p,
-        create_string_buffer=ctypes.create_string_buffer,
-        sizeof=ctypes.sizeof,
-        byref=ctypes.byref,
-        wstring_at=lambda p: state["str_ptrs"][p],
-    )
-    return api, state
-
-
 class TestWin32PrivateAclAndDirVerification(unittest.TestCase):
-    """Minimal Win32 owner verification, fixed SDDL hardening, and config.py dir convergence."""
+    """Win32 owner/ACL delegation via ``py_zerokit.private_fs`` and ``config.py`` dir convergence."""
 
-    def test_owner_sid_and_sddl_hardening_mocked_windows(self) -> None:
+    def test_owner_sid_and_acl_hardening_delegation_mocked_windows(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-m1a-acl-") as td:
             root = Path(td)
             priv_dir = root / "rt"
@@ -177,79 +68,80 @@ class TestWin32PrivateAclAndDirVerification(unittest.TestCase):
             priv_file = priv_dir / "control.json"
             priv_file.write_text("{}", encoding="utf-8")
 
-            api, st = _make_fake_win32_security_api()
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
-                mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api),
+                mock.patch.object(_zerokit_private_fs, "is_owned_by_current_user", return_value=True) as m_own,
+                mock.patch.object(_zerokit_private_fs, "chmod_private") as m_chmod,
             ):
-                # 1. TokenUser and TokenOwner both match; path=None returns True with documented fallback
+                # 1. Owner check delegates to py_zerokit.private_fs; path=None returns True fallback
                 self.assertTrue(_os_compat.is_owned_by_current_user(os.lstat(priv_dir), path=priv_dir))
                 self.assertTrue(_os_compat.is_owned_by_current_user(os.lstat(priv_dir)))
-                self.assertEqual(len(st["closed_handles"]), 1)
-                self.assertGreaterEqual(len(st["freed_ptrs"]), 4)
+                m_own.assert_called_once_with(priv_dir, follow_symlinks=False)
 
-                # 2. Directory SDDL includes OICI; file SDDL omits OICI; both set PROTECTED_DACL
+                # 2. harden_private_acl / chmod_private / verify_private_dir route to py_zerokit.private_fs.chmod_private
                 _os_compat.harden_private_acl(priv_dir, is_dir=True)
                 _os_compat.harden_private_acl(priv_file, is_dir=False)
-                expected_uid = "S-1-5-21-1000-2000-3000-1001"
+                _os_compat.chmod_private(priv_file, 0o600)
+                _os_compat.verify_private_dir(priv_dir, tighten=True)
                 self.assertEqual(
-                    st["sddls"],
+                    m_chmod.call_args_list,
                     [
-                        f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{expected_uid})",
-                        f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{expected_uid})",
+                        mock.call(priv_dir),
+                        mock.call(priv_file),
+                        mock.call(priv_file),
+                        mock.call(priv_dir),
                     ],
                 )
-                expected_flags = (
-                    _os_compat._DACL_SECURITY_INFORMATION
-                    | _os_compat._PROTECTED_DACL_SECURITY_INFORMATION
-                )
-                self.assertEqual(st["set_calls"][0][2], expected_flags)
-                self.assertEqual(st["set_calls"][1][2], expected_flags)
 
-                # 3. chmod_private / mkdir_private route to harden_private_acl
-                st["sddls"].clear()
-                _os_compat.chmod_private(priv_file, 0o600)
-                _os_compat.mkdir_private(root / "sub_priv", mode=0o700)
-                self.assertEqual(len(st["sddls"]), 2)
-                self.assertNotIn("OICI", st["sddls"][0])
-                self.assertIn("OICI", st["sddls"][1])
+                # 3. mkdir_private creates missing dirs via private_fs.mkdir_private and tightens existing dirs on UnsafeTargetError
+                sub_priv = root / "sub_priv"
+                with mock.patch.object(
+                    _zerokit_private_fs,
+                    "mkdir_private",
+                    wraps=_zerokit_private_fs.mkdir_private,
+                ) as m_mkdir:
+                    self.assertEqual(_os_compat.mkdir_private(sub_priv, mode=0o700), sub_priv)
+                    self.assertTrue(sub_priv.is_dir())
+                m_mkdir.assert_called_once_with(sub_priv, parents=True, exist_ok=True)
 
-                # 4. Elevated owner SID (TokenOwner = Administrators) also passes ownership check
-                api_elev, _ = _make_fake_win32_security_api(path_owner_sid="s-1-5-32-544")
-                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_elev):
-                    self.assertTrue(_os_compat.is_owned_by_current_user(os.lstat(priv_dir), path=priv_dir))
+            # 4. Foreign owner fails closed with 0 calls to chmod_private
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_zerokit_private_fs, "is_owned_by_current_user", return_value=False),
+                mock.patch.object(_zerokit_private_fs, "chmod_private") as m_chmod_foreign,
+                mock.patch.object(
+                    _zerokit_private_fs,
+                    "mkdir_private",
+                    side_effect=_zerokit_private_fs.UnsafeTargetError(errno.EPERM, "foreign"),
+                ),
+            ):
+                self.assertFalse(_os_compat.is_owned_by_current_user(os.lstat(priv_dir), path=priv_dir))
+                with self.assertRaises(PermissionError):
+                    _os_compat.verify_private_dir(priv_dir, tighten=True)
+                with self.assertRaises(PermissionError):
+                    _os_compat.mkdir_private(priv_dir, mode=0o700)
+                with self.assertRaises(PermissionError):
+                    _os_compat.chmod_private(priv_file, 0o600)
+                with self.assertRaises(PermissionError):
+                    _os_compat.chmod_private(priv_dir, 0o700, is_dir=True)
+            m_chmod_foreign.assert_not_called()
 
-                # 5. Foreign owner SID fails ownership check and verify_private_dir / mkdir_private / chmod_private
-                # MUST reject with 0 calls to SetNamedSecurityInfoW (P1-3)
-                api_foreign, st_f = _make_fake_win32_security_api(
-                    path_owner_sid="S-1-5-21-9999-9999-9999-500"
-                )
-                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_foreign):
-                    self.assertFalse(_os_compat.is_owned_by_current_user(os.lstat(priv_dir), path=priv_dir))
-                    with self.assertRaises(PermissionError):
-                        _os_compat.verify_private_dir(priv_dir, tighten=True)
-                    with self.assertRaises(PermissionError):
-                        _os_compat.mkdir_private(priv_dir, mode=0o700)
-                    with self.assertRaises(PermissionError):
-                        _os_compat.chmod_private(priv_file, 0o600)
-                    with self.assertRaises(PermissionError):
-                        _os_compat.chmod_private(priv_dir, 0o700, is_dir=True)
-                self.assertEqual(st_f["set_calls"], [])
-
-                # 6. Access denied on GetNamedSecurityInfoW fails closed (False); SetNamedSecurityInfoW raises PermissionError
-                api_denied, st_d = _make_fake_win32_security_api(get_named_rc=5, set_named_rc=5)
-                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_denied):
-                    self.assertFalse(_os_compat.is_owned_by_current_user(os.lstat(priv_dir), path=priv_dir))
-                    with self.assertRaises(PermissionError):
-                        _os_compat.harden_private_acl(priv_dir, is_dir=True)
-                self.assertTrue(st_d["freed_ptrs"], "SD must still be freed via LocalFree on error")
-
-                # 7. Non-directory & reparse-link rejection in verify_private_dir / mkdir_private / chmod_private (0 ACL writes)
+            # 5. Non-directory & reparse-link rejection in verify_private_dir / mkdir_private / chmod_private (0 ACL writes)
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_zerokit_private_fs, "chmod_private") as m_chmod_bad,
+            ):
                 with self.assertRaises(NotADirectoryError):
                     _os_compat.verify_private_dir(priv_file)
-                st["set_calls"].clear()
                 fake_junc = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0xA0000003)
-                with mock.patch.object(_os_compat.os, "lstat", return_value=fake_junc):
+                with (
+                    mock.patch.object(_os_compat.os, "lstat", return_value=fake_junc),
+                    mock.patch.object(
+                        _zerokit_private_fs,
+                        "mkdir_private",
+                        side_effect=_zerokit_private_fs.UnsafeTargetError(errno.ELOOP, "junction"),
+                    ),
+                ):
                     with self.assertRaises(OSError) as cm:
                         _os_compat.verify_private_dir(priv_dir)
                     self.assertEqual(cm.exception.errno, errno.ELOOP)
@@ -259,22 +151,22 @@ class TestWin32PrivateAclAndDirVerification(unittest.TestCase):
                     with self.assertRaises(OSError) as cm_ch:
                         _os_compat.chmod_private(priv_dir, 0o700, is_dir=True)
                     self.assertEqual(cm_ch.exception.errno, errno.ELOOP)
-                self.assertEqual(st["set_calls"], [])
+            m_chmod_bad.assert_not_called()
 
-                # 8. OpenProcessToken / ConvertStringSD / GetSecurityDescriptorDacl failure paths raise OSError
-                api_bad_tok, _ = _make_fake_win32_security_api(open_token_ok=0)
-                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_bad_tok):
-                    with self.assertRaises(OSError):
+            # 6. Non-persistent-ACL volume (ENOTSUP) and PermissionError propagate cleanly from harden_private_acl
+            enotsup = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
+            with mock.patch.object(_os_compat, "is_windows", return_value=True):
+                with mock.patch.object(
+                    _zerokit_private_fs, "chmod_private", side_effect=OSError(enotsup, "no ACLs")
+                ):
+                    with self.assertRaises(OSError) as cm_enotsup:
                         _os_compat.harden_private_acl(priv_dir, is_dir=True)
-                api_bad_sd, _ = _make_fake_win32_security_api(conv_sd_ok=0)
-                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_bad_sd):
-                    with self.assertRaises(OSError):
+                self.assertEqual(cm_enotsup.exception.errno, enotsup)
+                with mock.patch.object(
+                    _zerokit_private_fs, "chmod_private", side_effect=PermissionError(errno.EACCES, "denied")
+                ):
+                    with self.assertRaises(PermissionError):
                         _os_compat.harden_private_acl(priv_dir, is_dir=True)
-                api_no_dacl, st_nd = _make_fake_win32_security_api(dacl_present=0)
-                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_no_dacl):
-                    with self.assertRaises(OSError):
-                        _os_compat.harden_private_acl(priv_dir, is_dir=True)
-                self.assertTrue(st_nd["freed_ptrs"])
 
         # POSIX no-op check
         with mock.patch.object(_os_compat, "is_windows", return_value=False):
@@ -283,21 +175,31 @@ class TestWin32PrivateAclAndDirVerification(unittest.TestCase):
     def test_config_ensure_secure_and_app_dir_converge_on_windows_primitives(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-m1a-cfg-") as td:
             root = Path(td)
-            api_ok, st_ok = _make_fake_win32_security_api()
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
-                mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_ok),
+                mock.patch.object(_zerokit_private_fs, "is_owned_by_current_user", return_value=True) as m_own,
+                mock.patch.object(_zerokit_private_fs, "chmod_private") as m_chmod,
             ):
                 rt = ensure_secure_dir(root / "runtime")
                 self.assertTrue(rt.is_dir())
-                self.assertEqual(len(st_ok["set_calls"]), 1)
+                self.assertEqual(m_chmod.call_count, 1)
 
                 app = ensure_app_dir(root / "nested" / ".agent-voice-input", create=True)
                 self.assertTrue(app.is_dir())
                 # Pre-existing dir verified without re-hardening
-                prev_sets = len(st_ok["set_calls"])
+                prev_calls = m_chmod.call_count
                 self.assertEqual(ensure_app_dir(app, create=True), app)
-                self.assertEqual(len(st_ok["set_calls"]), prev_sets)
+                self.assertEqual(m_chmod.call_count, prev_calls)
+
+                # Symlinked app_dir checks target ownership with follow_symlinks=True
+                if os.name != "nt":
+                    real_app = root / "real_app"
+                    real_app.mkdir()
+                    link_app = root / "link_app"
+                    link_app.symlink_to(real_app)
+                    m_own.reset_mock()
+                    self.assertEqual(ensure_app_dir(link_app, create=True), link_app)
+                    m_own.assert_called_with(link_app, follow_symlinks=True)
 
                 # Reparse junction rejected by ensure_secure_dir
                 fake_junc = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0xA0000003)
@@ -306,15 +208,16 @@ class TestWin32PrivateAclAndDirVerification(unittest.TestCase):
                         ensure_secure_dir(rt)
 
             # Foreign owner rejected as ConfigError by both ensure_secure_dir and ensure_app_dir
-            api_bad, _ = _make_fake_win32_security_api(path_owner_sid="S-1-5-21-0-0-0-999")
             with (
                 mock.patch.object(_os_compat, "is_windows", return_value=True),
-                mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_bad),
+                mock.patch.object(_zerokit_private_fs, "is_owned_by_current_user", return_value=False),
+                mock.patch.object(_zerokit_private_fs, "chmod_private") as m_chmod_bad,
             ):
                 with self.assertRaises(ConfigError):
                     ensure_secure_dir(root / "runtime")
                 with self.assertRaises(ConfigError):
                     ensure_app_dir(root / "nested" / ".agent-voice-input", create=True)
+            m_chmod_bad.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Native Windows NTFS real ACL verification")
     def test_native_windows_real_ntfs_acl_and_owner(self) -> None:

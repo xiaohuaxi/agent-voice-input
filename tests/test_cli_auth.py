@@ -571,7 +571,7 @@ class TestCliAuthStatus(unittest.TestCase):
             store_path = auth_dir / STORE_FILENAME
             store_path.write_text("{not-json", encoding="utf-8")
             if os.name == "nt":
-                openai_oauth._win32_harden_private_dacl(store_path, is_dir=False)
+                openai_oauth._chmod_private(store_path)
             else:
                 os.chmod(store_path, 0o600)
 

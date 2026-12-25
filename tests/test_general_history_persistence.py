@@ -128,10 +128,10 @@ def _write_oauth_store(
     p.write_text(json.dumps(data), encoding="utf-8")
     os.chmod(p, 0o600)
     if os.name == "nt":
-        from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+        from agent_voice_input._vendor.py_zerokit.private_fs import chmod_private
 
-        _win32_harden_private_dacl(auth_dir, is_dir=True)
-        _win32_harden_private_dacl(p, is_dir=False)
+        chmod_private(auth_dir)
+        chmod_private(p)
     return p
 
 

@@ -3073,23 +3073,27 @@ class TestLocalNotePreference(unittest.TestCase):
             assert_private_dir_mode(self, state_dir, 0o700)
             assert_private_file_mode(self, state_file, 0o600)
 
+            from agent_voice_input._vendor.py_zerokit import private_fs as _zk_private_fs
+
             st2 = rs.empty_review_state()
             st2["local_note"] = "should-not-replace"
             rs_events: list[tuple[str, str]] = []
 
             def _rs_spy_win_create(p: Path | str) -> int:
-                rs_events.append(("win32_create_private", Path(p).name))
+                rs_events.append(("create_private_exclusive_fd", Path(p).name))
                 raise PermissionError("win acl failed")
 
             with (
                 mock.patch.object(rs._os_compat, "is_windows", return_value=True),
-                mock.patch.object(rs._os_compat, "_win32_create_private_file_fd", side_effect=_rs_spy_win_create),
+                mock.patch.object(
+                    _zk_private_fs, "create_private_exclusive_fd", side_effect=_rs_spy_win_create
+                ),
             ):
                 with self.assertRaises(PermissionError):
                     rs.atomic_write_review_state(state_file, st2)
             self.assertEqual(len(rs_events), 1)
-            self.assertEqual(rs_events[0][0], "win32_create_private")
-            self.assertTrue(rs_events[0][1].startswith(".hotwords-review.json."))
+            self.assertEqual(rs_events[0][0], "create_private_exclusive_fd")
+            self.assertTrue(rs_events[0][1].startswith(".pyzk."))
             self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["local_note"], "original-v1")
             self.assertEqual([p.name for p in state_dir.iterdir()], ["hotwords-review.json"])
 
@@ -3138,129 +3142,8 @@ class TestLocalNotePreference(unittest.TestCase):
                 self.assertFalse(_os_compat.is_private_path(link_dir))
                 self.assertFalse(_os_compat.is_private_path(root / "does_not_exist"))
 
-    def test_is_private_path_mocked_win32_dacl_matrix(self) -> None:
-        class _FakeAclSizeInfo(ctypes.Structure):
-            _fields_ = [
-                ("AceCount", ctypes.c_uint32),
-                ("AclBytesInUse", ctypes.c_uint32),
-                ("AclBytesFree", ctypes.c_uint32),
-            ]
-
-        def _make_dacl_api(
-            *,
-            user_sid: str = "S-1-5-21-1000-2000-3000-1001",
-            owner_sid: str = "S-1-5-21-1000-2000-3000-1001",
-            aces: list[tuple[int, int, str | None]] | None = None,
-            get_named_rc: int = 0,
-            sd_val: int = 0x5000,
-            dacl_val: int = 0x6000,
-            open_token_ok: int = 1,
-            get_acl_info_ok: int = 1,
-            get_ace_fail_idx: int | None = None,
-            short_hdr_idx: int | None = None,
-            fail_sid_ptrs: set[int] | None = None,
-        ) -> tuple[_os_compat._Win32SecurityApi, dict[str, list[object]]]:
-            if aces is None:
-                aces = [
-                    (0, 20, "S-1-5-18"),
-                    (0, 20, "S-1-5-32-544"),
-                    (0, 20, user_sid),
-                    (1, 20, "S-1-5-11"),
-                ]
-            state: dict[str, list[object]] = {"set_calls": [], "freed": []}
-            sid_map: dict[int, str] = {0x1001: user_sid, 0x2001: owner_sid}
-            hdr_map: dict[int, bytes] = {}
-            ace_ptrs: list[int] = []
-            for idx, (ace_type, ace_size, ace_sid) in enumerate(aces):
-                base_ptr = 0x7000 + idx * 0x100
-                ace_ptrs.append(base_ptr)
-                hdr_map[base_ptr] = (
-                    b"\x00\x00"
-                    if short_hdr_idx == idx
-                    else struct.pack("<BBH", ace_type, 0, ace_size)
-                )
-                if ace_sid is not None:
-                    sid_map[base_ptr + 8] = ace_sid
-            str_ptrs: dict[int, str] = {}
-            next_str = [0x9000]
-            last_err = [0]
-            bad_ptrs = fail_sid_ptrs or set()
-
-            def _open_token(_proc: Any, _acc: int, out_h: Any) -> int:
-                if not open_token_ok:
-                    last_err[0] = 5
-                    return 0
-                out_h._obj.value = 0x3001
-                return 1
-
-            def _get_tok_info(_h: Any, info_cls: int, buf: Any, size: int, ret_len: Any) -> int:
-                ptr_sz = ctypes.sizeof(ctypes.c_void_p)
-                if buf is None:
-                    ret_len._obj.value = ptr_sz
-                    last_err[0] = 122
-                    return 0
-                ctypes.c_void_p.from_buffer(buf).value = 0x1001 if info_cls in (1, 4) else 0
-                ret_len._obj.value = ptr_sz
-                return 1
-
-            def _conv_sid(sid_ptr: Any, out_str: Any) -> int:
-                raw = int(sid_ptr.value if hasattr(sid_ptr, "value") else sid_ptr)
-                if raw in bad_ptrs or raw not in sid_map:
-                    last_err[0] = 87
-                    return 0
-                sp = next_str[0]
-                next_str[0] += 8
-                str_ptrs[sp] = sid_map[raw]
-                out_str._obj.value = sp
-                return 1
-
-            def _get_named(_p: str, _ot: int, _si: int, out_o: Any, _g: Any, out_d: Any, _s: Any, out_sd: Any) -> int:
-                if out_o is not None:
-                    out_o._obj.value = 0x2001 if get_named_rc == 0 else 0
-                if out_d is not None:
-                    out_d._obj.value = dacl_val if get_named_rc == 0 else 0
-                if out_sd is not None:
-                    out_sd._obj.value = sd_val
-                return get_named_rc
-
-            def _get_acl_info(_dacl: Any, out_info: Any, _sz: int, _cls: int) -> int:
-                if not get_acl_info_ok:
-                    return 0
-                out_info._obj.AceCount = len(ace_ptrs)
-                return 1
-
-            def _get_ace(_dacl: Any, idx: int, out_ace: Any) -> int:
-                if get_ace_fail_idx == idx:
-                    return 0
-                out_ace._obj.value = ace_ptrs[idx]
-                return 1
-
-            api = _os_compat._Win32SecurityApi(
-                get_current_process=lambda: 0xFFFF,
-                open_process_token=_open_token,
-                get_token_information=_get_tok_info,
-                convert_sid_to_string_sid=_conv_sid,
-                convert_string_sd_to_sd=lambda *a: 0,
-                get_sd_dacl=lambda *a: 0,
-                get_named_security_info=_get_named,
-                set_named_security_info=lambda *a: state["set_calls"].append(a) or 0,
-                close_handle=lambda _h: 1,
-                local_free=lambda p: state["freed"].append(p) or 0,
-                get_last_error=lambda: last_err[0],
-                set_last_error=lambda v: last_err.__setitem__(0, v),
-                c_int=ctypes.c_int,
-                c_uint32=ctypes.c_uint32,
-                c_void_p=ctypes.c_void_p,
-                create_string_buffer=ctypes.create_string_buffer,
-                sizeof=ctypes.sizeof,
-                byref=ctypes.byref,
-                wstring_at=lambda p: str_ptrs[p],
-                get_acl_information=_get_acl_info,
-                get_ace=_get_ace,
-                acl_size_info_cls=_FakeAclSizeInfo,
-                string_at=lambda ptr, _n: hdr_map[int(ptr)],
-            )
-            return api, state
+    def test_is_private_path_delegates_to_private_fs_for_out_file_guard(self) -> None:
+        from agent_voice_input._vendor.py_zerokit import private_fs as _zk_private_fs
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -3269,53 +3152,29 @@ class TestLocalNotePreference(unittest.TestCase):
             target = parent_dir / "corpus.json"
 
             with mock.patch.object(_os_compat, "is_windows", return_value=True):
-                # 1. Valid private DACL (owner + SY + BA + optional DENY ACE) passes without ACL writes
-                api_ok, st_ok = _make_dacl_api()
-                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_ok):
+                # 1. Private parent passes without mutating ACLs
+                with (
+                    mock.patch.object(_zk_private_fs, "is_private_path", return_value=True) as m_priv_ok,
+                    mock.patch.object(_zk_private_fs, "chmod_private") as m_chmod_ok,
+                ):
                     self.assertTrue(_os_compat.is_private_path(parent_dir))
                     self.assertEqual(ec._prepare_out_file(target, ()), target)
-                self.assertEqual(st_ok["set_calls"], [])
-                self.assertIn(0x5000, st_ok["freed"])
+                self.assertGreaterEqual(m_priv_ok.call_count, 2)
+                m_chmod_ok.assert_not_called()
 
-                # 2. Shared DACL granting Authenticated Users (S-1-5-11) fails closed with 0 ACL writes
-                api_shared, st_shared = _make_dacl_api(
-                    aces=[
-                        (0, 20, "S-1-5-18"),
-                        (0, 20, "S-1-5-32-544"),
-                        (0, 20, "S-1-5-21-1000-2000-3000-1001"),
-                        (0, 20, "S-1-5-11"),
-                    ]
-                )
-                with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=api_shared):
+                # 2. Shared / non-private parent fails closed with 0 ACL mutations
+                with (
+                    mock.patch.object(_zk_private_fs, "is_private_path", return_value=False),
+                    mock.patch.object(_zk_private_fs, "chmod_private") as m_chmod_shared,
+                ):
                     self.assertFalse(_os_compat.is_private_path(parent_dir))
                     with self.assertRaisesRegex(ValueError, "refusing shared or non-exclusive parent directory"):
                         ec._prepare_out_file(target, ())
-                self.assertEqual(st_shared["set_calls"], [])
+                m_chmod_shared.assert_not_called()
 
-                # 3. Fail-closed edge cases (NULL DACL, GetNamedSecurityInfo error w/ NULL SD, foreign owner,
-                #    ConvertSid errors, GetAclInformation/GetAce errors, short header, unknown ACE type, short ACE size, token error)
-                bad_cases = [
-                    _make_dacl_api(dacl_val=0)[0],
-                    _make_dacl_api(get_named_rc=5, sd_val=0)[0],
-                    _make_dacl_api(owner_sid="S-1-5-21-9999-9999-9999-500")[0],
-                    _make_dacl_api(fail_sid_ptrs={0x2001})[0],
-                    _make_dacl_api(get_acl_info_ok=0)[0],
-                    _make_dacl_api(get_ace_fail_idx=0)[0],
-                    _make_dacl_api(short_hdr_idx=0)[0],
-                    _make_dacl_api(aces=[(9, 20, "S-1-5-18")])[0],
-                    _make_dacl_api(aces=[(0, 8, "S-1-5-18")])[0],
-                    _make_dacl_api(aces=[(0, 20, None)])[0],
-                    _make_dacl_api(open_token_ok=0)[0],
-                ]
-                for idx, bad_api in enumerate(bad_cases):
-                    with mock.patch.object(_os_compat, "_load_win32_security_api", return_value=bad_api):
-                        self.assertFalse(_os_compat.is_private_path(parent_dir), f"bad_case[{idx}] must fail closed")
-
-                # 4. Missing path and Windows reparse-point junction fail closed
+                # 3. Missing path and Windows reparse-point junction fail closed
                 self.assertFalse(_os_compat.is_private_path(root / "missing_win_dir"))
                 fake_junc = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_reparse_tag=0xA0000003)
-                with mock.patch.object(_os_compat.os, "lstat", return_value=fake_junc):
-                    self.assertFalse(_os_compat.is_private_path(parent_dir))
                 with mock.patch.object(ec.os, "lstat", return_value=fake_junc):
                     with self.assertRaisesRegex(ValueError, "refusing symlink parent directory"):
                         ec._prepare_out_file(target, ())

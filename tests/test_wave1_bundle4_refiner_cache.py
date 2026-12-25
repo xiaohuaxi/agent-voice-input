@@ -93,10 +93,10 @@ def _write_chatgpt_oauth_store(app_home: Path, *, access_token: str = "oauth-tok
     )
     os.chmod(store_path, 0o600)
     if os.name == "nt":
-        from agent_voice_input.openai_oauth import _win32_harden_private_dacl
+        from agent_voice_input._vendor.py_zerokit.private_fs import chmod_private
 
-        _win32_harden_private_dacl(auth_dir, is_dir=True)
-        _win32_harden_private_dacl(store_path, is_dir=False)
+        chmod_private(auth_dir)
+        chmod_private(store_path)
     return auth_dir
 
 

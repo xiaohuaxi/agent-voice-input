@@ -1441,17 +1441,19 @@ class MetricsAndReplayTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "original-report-v1\n")
             self.assertEqual([p.name for p in report_dir.iterdir()], ["bench.md"])
 
-            # Simulated Windows path: _win32_create_private_file_fd MUST run BEFORE os.write
+            # Simulated Windows path: private_fs.create_private_exclusive_fd MUST run BEFORE os.write
+            from agent_voice_input._vendor.py_zerokit import (
+                atomic_io as _zk_atomic_io,
+                private_fs as _zk_private_fs,
+            )
+
             events: list[tuple[str, int]] = []
             orig_write = os.write
-            orig_win32_create = bench_mod._os_compat._win32_create_private_file_fd
+            orig_create_excl = _zk_private_fs.create_private_exclusive_fd
 
             def _spy_win_create(p: Path | str) -> int:
-                events.append(("win32_create_private", 0))
-                if os.name == "nt":
-                    return orig_win32_create(p)
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                return os.open(os.fspath(p), flags, 0o600)
+                events.append(("create_private_exclusive_fd", 0))
+                return orig_create_excl(p)
 
             def _spy_write(fd: int, buf: object) -> int:
                 events.append(("write", len(bytes(buf))))  # type: ignore[arg-type]
@@ -1460,23 +1462,23 @@ class MetricsAndReplayTests(unittest.TestCase):
             with (
                 mock.patch.object(bench_mod._os_compat, "is_windows", return_value=True),
                 mock.patch.object(
-                    bench_mod._os_compat, "_win32_create_private_file_fd", side_effect=_spy_win_create
+                    _zk_private_fs, "create_private_exclusive_fd", side_effect=_spy_win_create
                 ),
-                mock.patch.object(bench_mod._os_compat.os, "write", side_effect=_spy_write),
+                mock.patch.object(_zk_atomic_io.os, "write", side_effect=_spy_write),
             ):
                 bench_mod._write_private_report(target, "updated-v2\n")
             self.assertGreaterEqual(len(events), 2)
-            self.assertEqual(events[0], ("win32_create_private", 0))
+            self.assertEqual(events[0], ("create_private_exclusive_fd", 0))
             self.assertEqual(events[1][0], "write")
             self.assertEqual(target.read_text(encoding="utf-8"), "updated-v2\n")
             self.assertEqual([p.name for p in report_dir.iterdir()], ["bench.md"])
 
-            # Failure in _win32_create_private_file_fd preserves original target and leaves zero temp files
+            # Failure in create_private_exclusive_fd preserves original target and leaves zero temp files
             with (
                 mock.patch.object(bench_mod._os_compat, "is_windows", return_value=True),
                 mock.patch.object(
-                    bench_mod._os_compat,
-                    "_win32_create_private_file_fd",
+                    _zk_private_fs,
+                    "create_private_exclusive_fd",
                     side_effect=PermissionError("acl denied"),
                 ),
             ):

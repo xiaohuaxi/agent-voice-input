@@ -1093,7 +1093,9 @@ def _verify_existing_app_dir(
             raise ConfigError(
                 f"unsafe application directory (symlink target is not a directory): {target}"
             )
-        if not _os_compat.is_owned_by_current_user(st, expected_uid=expected_uid, path=target):
+        if not _os_compat.is_owned_by_current_user(
+            st, expected_uid=expected_uid, path=target, follow_symlinks=True
+        ):
             raise ConfigError(f"unsafe application directory owner: {target}")
         return target
     if not stat.S_ISDIR(pre_st.st_mode):
