@@ -69,6 +69,8 @@ CORE_SDIST_SUFFIXES: tuple[str, ...] = (
     "/docs/architecture/context-routing.md",
     "/scripts/check_coverage.py",
     "/scripts/check_package.py",
+    "/tests/_win_test_helpers.py",
+    "/tests/fixtures/title_contract_vectors.json",
     "/integrations/powershell/session-hook.ps1",
     "/integrations/powershell/voice-prompt.ps1",
     "/integrations/remote/remote-title-hook.sh",

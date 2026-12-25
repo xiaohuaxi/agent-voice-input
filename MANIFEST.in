@@ -10,6 +10,7 @@ recursive-include docs *.md
 recursive-include integrations *
 recursive-include scripts *.py
 recursive-include tests *.py
+include tests/fixtures/title_contract_vectors.json
 recursive-include .github/workflows *.yml
 prune .agents
 prune .claude

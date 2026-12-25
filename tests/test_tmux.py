@@ -209,6 +209,30 @@ class TmuxMockUnitTests(unittest.TestCase):
         assert picked_a is not None
         self.assertEqual(picked_a[1].pane_id, "%0")
 
+        # R2 P0-1: Two attached tmux clients (A: focused/newer in ~/repos/proj-tmux; B: older background
+        # in /repo/bash). Generic bracketed tmux titles like `[0:1] bash` MUST NOT let B hijack A via
+        # cwd basename collision, while explicit `user@host: /repo/bash` still selects B.
+        raw_collide = "\n".join(
+            [
+                "CLIENT\x1f$0\x1f@0\x1f%0\x1f1700000100\x1f/dev/pts/2\x1f101\x1fattached,UTF-8",
+                "CLIENT\x1f$1\x1f@2\x1f%3\x1f1700000250\x1f/dev/pts/3\x1f102\x1fattached,focused,UTF-8",
+                "PANE\x1f$0\x1f@0\x1f1\x1f%0\x1f1\x1f201\x1f/dev/pts/10\x1f/tmp/t.sock\x1f/repo/bash\x1fold-pane",
+                "PANE\x1f$1\x1f@2\x1f1\x1f%3\x1f1\x1f204\x1f/dev/pts/13\x1f/tmp/t.sock\x1f/repo/proj-tmux\x1fbash",
+            ]
+        )
+        snap_collide = parse_tmux_probe_output(raw_collide)
+        for generic_tmux_title in ("[0:1] bash", "[1/2] [0:1] bash", "● [0:1.2*] bash"):
+            picked_fg = SessionTracker._select_active_tmux_target(snap_collide, generic_tmux_title)
+            assert picked_fg is not None
+            self.assertEqual(
+                (picked_fg[0].client_pid, picked_fg[1].pane_id),
+                (102, "%3"),
+                msg=f"older /repo/bash client hijacked {generic_tmux_title!r}",
+            )
+        picked_bash_repo = SessionTracker._select_active_tmux_target(snap_collide, "user@host: /repo/bash")
+        assert picked_bash_repo is not None
+        self.assertEqual((picked_bash_repo[0].client_pid, picked_bash_repo[1].pane_id), (101, "%0"))
+
     def test_probe_graceful_degradation_missing_bin_no_server_timeout_and_disable_flag(self) -> None:
         # 0. Dedicated client/pane parsers and short symlink socket arg selection
         self.assertEqual(len(parse_tmux_clients_output("CLIENT\x1f$0\x1f@0\x1f%0\x1f10\x1f/dev/pts/1\x1f9\x1fattached")), 1)
@@ -884,6 +908,168 @@ class TmuxMockUnitTests(unittest.TestCase):
             m_pane_cwd_wins = tracker.resolve_session(f"dev@host: {proj_alpha}")
             assert m_pane_cwd_wins is not None
             self.assertEqual(m_pane_cwd_wins.session_id, cl_tmux)
+
+    def test_bracketed_tmux_prefix_unscoped_wsl2_not_hijacked_by_newer_non_tmux_tab(self) -> None:
+        """P0-1: `[0:1] bash` / `[0:1.2*] zsh` in unscoped WSL2 must not be hijacked by a newer non-tmux tab."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home_base = root / "users" / "dev"
+            rt, proc = root / "rt", root / "proc"
+            proj_tmux = home_base / "repos" / "proj-tmux"
+            proj_tab_b = home_base / "repos" / "proj-tab-b"
+            for d in (home_base, rt, proc, proj_tmux, proj_tab_b):
+                d.mkdir(parents=True)
+
+            pts_tmux, pts_tab_b = root / "pts_tmux", root / "pts_tab_b"
+            pts_tmux.write_text("", encoding="utf-8")
+            pts_tab_b.write_text("", encoding="utf-8")
+            os.utime(pts_tmux, (2000.0, 2000.0))
+            os.utime(pts_tab_b, (9000.0, 9000.0))
+
+            sid_tab_b = "bbbb2222-2222-4222-8222-000000000099"
+            f_cx_b = _write_codex_rollout(home_base, sid_tab_b, str(proj_tab_b), "后台标签B新回复", mtime=9000.0)
+
+            _write_fake_proc(proc, 400, comm="tmux", ppid=1, cwd=str(home_base))
+            _write_fake_proc(proc, 500, comm="bash", ppid=1, cwd=str(proj_tmux), fds={"0": str(pts_tmux)})
+            _write_fake_proc(
+                proc,
+                801,
+                comm="codex",
+                ppid=1,
+                cwd=str(proj_tab_b),
+                cmdline=["codex"],
+                fds={"0": str(pts_tab_b), "3": str(f_cx_b)},
+            )
+
+            pane_state = {"title": "bash", "cwd": str(proj_tmux), "activity": 2000.0}
+
+            def fake_probe() -> TmuxServerSnapshot:
+                return TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            "$0", "@0", "%0", float(pane_state["activity"]), "/dev/pts/901", 400, True, "/tmp/m.sock"
+                        ),
+                    ),
+                    panes=(
+                        TmuxPaneInfo(
+                            "%0",
+                            "$0",
+                            "@0",
+                            True,
+                            True,
+                            500,
+                            str(pts_tmux),
+                            "/tmp/m.sock",
+                            str(pane_state["cwd"]),
+                            str(pane_state["title"]),
+                        ),
+                    ),
+                )
+
+            tracker = SessionTracker(
+                home_dir=home_base,
+                runtime_dir=rt,
+                proc_root=proc,
+                tmux_probe_fn=fake_probe,
+                env={"WSL_DISTRO_NAME": "Ubuntu", "HOME": str(home_base)},
+            )
+
+            # Case 1: Active tmux pane has plain bash (no session) while Tab B has a much newer non-tmux
+            # Codex session. Unscoped WSL2 (no TTY/CWD) with `[0:1] bash` / `[0:1.2*] zsh` must return None.
+            for bracket_title in ("[0:1] bash", "[0:1.2] bash", "[0:1.2*] zsh"):
+                res = tracker.resolve_session(bracket_title, window_tty="", window_cwd="", window_pid=0)
+                self.assertIsNone(res, msg=f"Tab B hijacked {bracket_title!r}: {res}")
+
+            # Case 2: Active tmux pane runs its own Claude session (even with empty pane_title);
+            # unscoped `[0:1] bash` / `[0:1.2*] zsh` must select the tmux pane session, NOT Tab B.
+            sid_tmux = "aaaa1111-1111-4111-8111-000000000088"
+            _write_claude_jsonl(home_base, sid_tmux, str(proj_tmux), "前台tmux会话", mtime=2000.0)
+            _write_fake_proc(
+                proc,
+                501,
+                comm="claude",
+                ppid=500,
+                cwd=str(proj_tmux),
+                cmdline=["claude"],
+                fds={"0": str(pts_tmux)},
+            )
+            pane_state["title"] = ""
+            for bracket_title in ("[0:1] bash", "[0:1.2*] zsh"):
+                res_tmux = tracker.resolve_session(bracket_title, window_tty="", window_cwd="", window_pid=0)
+                assert res_tmux is not None, f"expected tmux session for {bracket_title!r}"
+                self.assertEqual((res_tmux.cli, res_tmux.session_id), ("claude", sid_tmux))
+
+            # Case 3: Explicit session fingerprint with bracketed tmux prefix still resolves cleanly.
+            res_fp = tracker.resolve_session(
+                f"[0:1] claude [#{sid_tmux[:8]}] · proj-tmux",
+                window_tty="",
+                window_cwd="",
+                window_pid=0,
+            )
+            assert res_fp is not None
+            self.assertEqual((res_fp.cli, res_fp.session_id), ("claude", sid_tmux))
+
+            # Case 4 (P1-1): Stacked leading prefixes (`[1/2] [0:1] bash`, `● [0:1] zsh`) still
+            # authorize the active unscoped tmux pane even when pane_title is empty.
+            for stacked_title in ("[1/2] [0:1] bash", "● [0:1] zsh", "[1/2] [0:1.2*] bash — 80×24"):
+                res_stacked = tracker.resolve_session(
+                    stacked_title, window_tty="", window_cwd="", window_pid=0
+                )
+                assert res_stacked is not None, f"expected tmux session for stacked {stacked_title!r}"
+                self.assertEqual((res_stacked.cli, res_stacked.session_id), ("claude", sid_tmux))
+
+            # Case 5 (P0-1 residual): Background non-tmux session whose repo basename is literally
+            # `bash` (`~/repos/bash`) or whose thread_name is `zsh` MUST NOT hijack `[0:1] bash` /
+            # `[0:1.2*] zsh` / `[1/2] [0:1] bash` via basename or thread_name affinity.
+            proj_bash_collision = home_base / "repos" / "bash"
+            proj_bash_collision.mkdir(parents=True)
+            pts_tab_c = root / "pts_tab_c"
+            pts_tab_c.write_text("", encoding="utf-8")
+            os.utime(pts_tab_c, (9500.0, 9500.0))
+            sid_tab_c = "cccc3333-3333-4333-8333-000000000077"
+            f_cx_c = _write_codex_rollout(
+                home_base, sid_tab_c, str(proj_bash_collision), "后台bash仓库会话", mtime=9500.0
+            )
+            (home_base / ".codex" / "session_index.jsonl").write_text(
+                json.dumps({"id": sid_tab_c, "thread_name": "zsh"}) + "\n",
+                encoding="utf-8",
+            )
+            _write_fake_proc(
+                proc,
+                802,
+                comm="codex",
+                ppid=1,
+                cwd=str(proj_bash_collision),
+                cmdline=["codex"],
+                fds={"0": str(pts_tab_c), "3": str(f_cx_c)},
+            )
+            # Positive control: confirm the colliding background session is discoverable when the
+            # outer title genuinely names its non-tmux prompt path.
+            res_pos = tracker.resolve_session(
+                f"dev@host: {proj_bash_collision}", window_tty="", window_cwd="", window_pid=0
+            )
+            assert res_pos is not None
+            self.assertEqual((res_pos.cli, res_pos.session_id), ("codex", sid_tab_c))
+
+            # Active tmux pane has its own Claude session -> must stay on tmux, NOT sid_tab_c.
+            for bracket_title in ("[0:1] bash", "[0:1.2*] zsh", "[1/2] [0:1] bash", "● [0:1] zsh"):
+                res_keep_tmux = tracker.resolve_session(
+                    bracket_title, window_tty="", window_cwd="", window_pid=0
+                )
+                assert res_keep_tmux is not None, f"expected tmux session for {bracket_title!r}"
+                self.assertEqual((res_keep_tmux.cli, res_keep_tmux.session_id), ("claude", sid_tmux))
+
+            # Active tmux pane back to plain bash (no session) -> must return None, NOT sid_tab_c.
+            shutil.rmtree(proc / "501")
+            pane_state["title"] = "bash"
+            for bracket_title in ("[0:1] bash", "[0:1.2*] zsh", "[1/2] [0:1] bash", "● [0:1] zsh"):
+                res_empty = tracker.resolve_session(
+                    bracket_title, window_tty="", window_cwd="", window_pid=0
+                )
+                self.assertIsNone(
+                    res_empty,
+                    msg=f"colliding background session hijacked {bracket_title!r}: {res_empty}",
+                )
 
     def test_multi_server_socket_isolation_proc_none_guard_and_macos_nonproc_alignment(self) -> None:
         # 1. Multi-server ($0, @0, %0) socket isolation: Server A and Server B both number from $0/@0/%0!

@@ -112,6 +112,10 @@ self.state (derived deterministically in _recompute_state_locked):
   - `OperationCancelled` inherits from `BaseException` so broad `except Exception:` blocks never swallow cancellation.
   - `try_commit()` atomically locks in delivery before irreversible side effects (tmux/Ghostty paste or clipboard write); late cancels return `committed_ids` (`already_committed`).
   - `mark_cancelled()` + `fire_cancel_callbacks()` separate lock-protected transitions from outside-lock hooks; `cancel_many()` transitions all target tokens before firing any hook.
+- **Platform Shutdown & Read-Only Probe Cancellation (`_shutdown_cancel_token`, `_accepts_cancel_token`)**:
+  - `daemon.close()` sets `_stop_evt` **before** calling `platform.begin_shutdown()`, ensuring uncommitted deliveries fail closed at `is_cancelled`/`before_commit` instead of degrading into clipboard writes. `MacOSPlatform.begin_shutdown()` / `close()` cancels `_shutdown_cancel_token` to abort only in-flight read-only `osascript` probes while keeping side-effecting writes protected.
+  - Utterances that have already crossed `try_commit()` are tracked by `committed_box` and wrap post-commit fallback foreground rechecks in `_allow_committed_shutdown_probe()` (thread-local exemption from `_shutdown_cancel_token`) so post-commit recovery (such as `$TMUX load-buffer` failure or Ghostty `not_frontmost`) still completes cleanly during shutdown.
+  - Cross-module cancellation forwarding uses the explicit opt-in function attribute `_accepts_cancel_token = True` (`get_foreground_window`, `resolve_foreground_window`, `deliver_text`, `_query_paste_foreground_window`, `_query_ghostty_fallback_delivery_window`), safely skipping platforms or test doubles without that parameter. Pre-commit foreground probes in `deliver_text()` forward per-utterance `task.cancel_token` (and `deferred_paste_direct()` forwards the mailbox root `cancel_token`) so abort callbacks terminate blocking read-only `osascript` process groups without acquiring `_deliver_lock`, letting the lock-holding delivery thread exit early and release `_deliver_lock`.
 - **Zero-I/O Startup Fast Cancel (`_enqueue_or_fast_cancel_startup`)**:
   - While `_capture_phase == "starting"`, `cancel` or matching `ptt_cancel` atomically arbitrates `startup_tok.mark_cancelled()` vs `startup_tok.try_commit()` under `_capture_cv`, aborting slow mic startup without queueing behind the capture lane.
 - **Discard vs Stash Rules**:
@@ -145,6 +149,7 @@ self.state (derived deterministically in _recompute_state_locked):
   - Outermost concurrency admission controls (may acquire `_lock` and other locks inside their critical sections): `_selftest_lock` (outermost serializer for `selftest_wav`), `_probe_sem` (`BoundedSemaphore(4)` bounding concurrent `probe_route`).
   - Standalone non-nested lock: `_oauth_keepalive_lock` (acquired sequentially, never nested with `_lock`).
   - Leaf locks: `CancelToken._lock`, `task.stash_lock`, `PendingDeliveryMailbox._dp_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
+  - Per-probe local lock order: `(_deliver_lock | origin probe thread) -> pg_lock -> CancelToken._lock` (`pg_lock` is scoped to a single `_run_cancellable_osascript` call to serialize `killpg`/`kill` and `poll`/`waitpid`). `CancelToken` abort callbacks always execute strictly outside `_lock`/`_commit_cv` and `CancelToken._lock` (including shutdown aborts on normal stop and `recorder_lost`), so `_commit_cv` never wraps `pg_lock` or `os.killpg`.
 - **Pure HUD Diffing & Center-Alert Routing (`hud.py`)**:
   - `derive_main_hud()` computes desired main-layer state from locked daemon fields.
   - `plan_main_hud_transition()` emits minimal `HudCall` diffs so upper-slot toasts never overwrite active main pills.

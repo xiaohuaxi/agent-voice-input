@@ -3763,6 +3763,8 @@ class _OriginWindowProbe:
             try:
                 if self._cancel_token.is_cancelled():
                     return
+                # Explicit opt-in attribute (`is True`, safe against MagicMock truthiness) avoids
+                # passing `cancel_token` to platforms or test doubles without that signature.
                 if res_fn is not None:
                     if getattr(res_fn, "_accepts_cancel_token", False) is True:
                         sampled = res_fn(trigger_win, cancel_token=self._cancel_token)

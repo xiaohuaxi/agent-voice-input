@@ -67,6 +67,9 @@ from tests._win_test_helpers import (  # noqa: E402
     assert_private_dir_mode,
     assert_private_file_mode,
     harden_private_path,
+    isolated_git_env as _isolated_git_env,
+    isolated_git_os_environ as _isolated_git_os_environ,
+    win_base_subproc_env as _win_base_subproc_env,
     win_live_registry_pid_context,
     write_fake_exe_stub,
 )
@@ -80,29 +83,6 @@ def _short_tempdir(prefix: str) -> tempfile.TemporaryDirectory[str]:
     if os.name != "nt":
         return tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp")
     return tempfile.TemporaryDirectory(prefix=prefix)
-
-
-def _win_base_subproc_env() -> dict[str, str]:
-    """Minimal OS/UTF-8 env vars required to launch subprocesses cleanly on Windows (POSIX: empty)."""
-    if os.name != "nt":
-        return {}
-    base = {
-        k: os.environ[k]
-        for k in (
-            "SYSTEMROOT",
-            "WINDIR",
-            "SYSTEMDRIVE",
-            "COMSPEC",
-            "PATH",
-            "PATHEXT",
-            "TEMP",
-            "TMP",
-        )
-        if k in os.environ
-    }
-    base["PYTHONUTF8"] = "1"
-    base["PYTHONIOENCODING"] = "utf-8"
-    return base
 
 
 def _win_isolated_os_env(env: dict[str, str]) -> dict[str, str]:
@@ -120,47 +100,6 @@ def _win_isolated_os_env(env: dict[str, str]) -> dict[str, str]:
     if "HOME" in env and "USERPROFILE" not in env:
         out["USERPROFILE"] = env["HOME"]
     return out
-
-
-def _isolated_git_env(home: Path) -> dict[str, str]:
-    """Hermetic Git subprocess env blocking host ``GIT_*`` overrides, global/system gitconfig, and hooks."""
-    env = {
-        k: v
-        for k, v in _win_base_subproc_env().items()
-        if not k.upper().startswith("GIT_")
-    }
-    env.update(
-        {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(home),
-            "USERPROFILE": str(home),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_ATTR_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "Test",
-            "GIT_AUTHOR_EMAIL": "t@example.com",
-            "GIT_COMMITTER_NAME": "Test",
-            "GIT_COMMITTER_EMAIL": "t@example.com",
-        }
-    )
-    if os.name == "nt" and "PATHEXT" in os.environ:
-        env["PATHEXT"] = os.environ["PATHEXT"]
-    return env
-
-
-@contextlib.contextmanager
-def _isolated_git_os_environ():
-    """Temporarily scrub host ``GIT_*`` overrides from ``os.environ`` for in-process git readers."""
-    cleaned = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.upper().startswith("GIT_")
-    }
-    cleaned["GIT_CONFIG_NOSYSTEM"] = "1"
-    cleaned["GIT_CONFIG_GLOBAL"] = os.devnull
-    cleaned["GIT_ATTR_NOSYSTEM"] = "1"
-    with unittest.mock.patch.dict(os.environ, cleaned, clear=True):
-        yield
 
 
 def _write_test_registry_entry(runtime_dir: str | Path, **kwargs: object) -> Path:

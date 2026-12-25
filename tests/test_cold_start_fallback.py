@@ -20,8 +20,9 @@ import wave
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for _p in (str(SRC_DIR), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from agent_voice_input import _remote_probe as rp_mod  # noqa: E402
 from agent_voice_input import session_ctx as sctx_mod  # noqa: E402
@@ -63,20 +64,11 @@ from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.workspace_ctx import BUILTIN_AGENT_HOTWORDS, SessionMatch  # noqa: E402
 from agent_voice_input._remote_probe import extract_prior_sessions_hotwords  # noqa: E402
 from agent_voice_input.workspace_agy import discover_antigravity_ide_prior_sessions  # noqa: E402
-
-
-def _win_base_subproc_env() -> dict[str, str]:
-    """Preserve minimal Windows OS/UTF-8 env vars required to launch subprocesses cleanly."""
-    if os.name != "nt":
-        return {}
-    base = {
-        k: os.environ[k]
-        for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "TEMP", "TMP")
-        if k in os.environ
-    }
-    base["PYTHONUTF8"] = "1"
-    base["PYTHONIOENCODING"] = "utf-8"
-    return base
+from tests._win_test_helpers import (  # noqa: E402
+    isolated_git_env as _isolated_git_env,
+    isolated_git_os_environ as _isolated_git_os_environ,
+    win_base_subproc_env as _win_base_subproc_env,
+)
 
 
 def _expected_norm_path(path: str | Path, *, resolve: bool = True) -> str:
@@ -97,47 +89,6 @@ def _posix_host_patch() -> contextlib.AbstractContextManager[object]:
     if os.name != "nt":
         return contextlib.nullcontext()
     return patch.object(sctx_mod._os_compat, "is_wsl_or_posix_host", return_value=True)
-
-
-def _isolated_git_env(home: Path) -> dict[str, str]:
-    """Hermetic Git subprocess env blocking host GIT_* overrides, global/system gitconfig, hooks, and GPG sign."""
-    env = {
-        k: v
-        for k, v in _win_base_subproc_env().items()
-        if not k.upper().startswith("GIT_")
-    }
-    env.update(
-        {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(home),
-            "USERPROFILE": str(home),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_ATTR_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "Test",
-            "GIT_AUTHOR_EMAIL": "t@example.com",
-            "GIT_COMMITTER_NAME": "Test",
-            "GIT_COMMITTER_EMAIL": "t@example.com",
-        }
-    )
-    if os.name == "nt" and "PATHEXT" in os.environ:
-        env["PATHEXT"] = os.environ["PATHEXT"]
-    return env
-
-
-@contextlib.contextmanager
-def _isolated_git_os_environ():
-    """Temporarily scrub all host GIT_* env overrides from os.environ for in-process git readers (e.g. run_probe)."""
-    cleaned = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.upper().startswith("GIT_")
-    }
-    cleaned["GIT_CONFIG_NOSYSTEM"] = "1"
-    cleaned["GIT_CONFIG_GLOBAL"] = os.devnull
-    cleaned["GIT_ATTR_NOSYSTEM"] = "1"
-    with patch.dict(os.environ, cleaned, clear=True):
-        yield
 
 
 def _make_voiced_wav(duration_sec: float = 0.6, freq_hz: float = 440.0) -> bytes:

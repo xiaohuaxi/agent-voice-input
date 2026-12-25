@@ -10700,15 +10700,17 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         self.assertEqual(_strip_term_dim_tokens("repo — 80×24 — zsh"), "repo — zsh")
         self.assertEqual(_strip_term_dim_tokens("repo 80x24 120x40 tail"), "repo tail")
 
-        # 1,000-char whitespace + truncated UUID title on real MacOSPlatform.origin_resolution_conflicted():
-        # 1) both sides carry session tokens -> short-circuit without title normalization (< 50ms)
-        # 2) tmux_title_appended path -> exercises linear-time _normalize_tmux_title_for_drift (< 50ms)
+        # 4,000-char whitespace + truncated UUID title on real MacOSPlatform.origin_resolution_conflicted():
+        # Old O(N^2) regex takes ~21s on 4,000 chars (guaranteeing failure against the 1.5s bound),
+        # while the linear scanner stays < 2ms with ample headroom under 4-worker coverage tracing.
+        # 1) both sides carry session tokens -> short-circuit without title normalization
+        # 2) tmux_title_appended path -> exercises linear-time _normalize_tmux_title_for_drift
         uid_a = "550e8400-e29b-41d4-a716-"
         uid_b = "660e8400-e29b-41d4-a716-"
-        pad_a = " " * (1000 - len("proj") - len(uid_a) - 3)
+        pad_a = " " * (4000 - len("proj") - len(uid_a) - 3)
         long_title_a = f"proj{pad_a}{uid_a}..."
         long_title_b = f"proj{pad_a}{uid_b}..."
-        self.assertEqual(len(long_title_a), 1000)
+        self.assertEqual(len(long_title_a), 4000)
 
         plat = MacOSPlatform(Config())
         try:
@@ -10757,15 +10759,15 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 t0 = time.perf_counter()
                 self.assertFalse(plat.origin_resolution_conflicted(trig_same, res_same))
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertLess(elapsed_ms, 50.0, msg=f"ReDoS regression: {elapsed_ms:.2f}ms")
+                self.assertLess(elapsed_ms, 1500.0, msg=f"ReDoS regression: {elapsed_ms:.2f}ms")
                 self.assertTrue(plat.origin_resolution_conflicted(trig_same, res_diff))
                 self.assertTrue(plat.origin_resolution_conflicted(trig_same, res_no_token))
                 self.assertEqual(spy_norm.call_count, 0)
 
-            # Force _normalize_tmux_title_for_drift on 1,000-char whitespace + x + truncated UUID via tmux_title_appended
-            outer_pad = " " * (1000 - len("tmux ") - len(" — 80×24"))
+            # Force _normalize_tmux_title_for_drift on 4,000-char whitespace + x + truncated UUID via tmux_title_appended
+            outer_pad = " " * (4000 - len("tmux ") - len(" — 80×24"))
             outer_long = f"tmux {outer_pad} — 80×24"
-            self.assertEqual(len(outer_long), 1000)
+            self.assertEqual(len(outer_long), 4000)
             trig_tmux = ForegroundWindow(
                 hwnd=2,
                 process="Terminal",
@@ -10791,17 +10793,17 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             t1 = time.perf_counter()
             self.assertFalse(plat.origin_resolution_conflicted(trig_tmux, res_tmux))
             tmux_elapsed_ms = (time.perf_counter() - t1) * 1000.0
-            self.assertLess(tmux_elapsed_ms, 50.0, msg=f"tmux norm regression: {tmux_elapsed_ms:.2f}ms")
+            self.assertLess(tmux_elapsed_ms, 1500.0, msg=f"tmux norm regression: {tmux_elapsed_ms:.2f}ms")
 
             # Long whitespace followed by a failing dimension suffix (e.g. `80x24a`):
-            # old regex backtracks O(N^2) (~1,350ms on 1,000 chars); linear scanner must stay < 50ms.
-            fail_pad = " " * (1000 - len("tmux ") - len("80x24a"))
+            # old regex backtracks O(N^2) (~21s on 4,000 chars); linear scanner stays well under 1.5s.
+            fail_pad = " " * (4000 - len("tmux ") - len("80x24a"))
             outer_fail = f"tmux {fail_pad}80x24a"
-            self.assertEqual(len(outer_fail), 1000)
+            self.assertEqual(len(outer_fail), 4000)
             t2 = time.perf_counter()
             self.assertEqual(pmac._normalize_tmux_title_for_drift(outer_fail), "tmux 80x24a")
             fail_norm_ms = (time.perf_counter() - t2) * 1000.0
-            self.assertLess(fail_norm_ms, 50.0, msg=f"failing-suffix norm regression: {fail_norm_ms:.2f}ms")
+            self.assertLess(fail_norm_ms, 1500.0, msg=f"failing-suffix norm regression: {fail_norm_ms:.2f}ms")
 
             trig_fail = ForegroundWindow(
                 hwnd=3,
@@ -10828,7 +10830,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             t3 = time.perf_counter()
             self.assertFalse(plat.origin_resolution_conflicted(trig_fail, res_fail))
             fail_conflict_ms = (time.perf_counter() - t3) * 1000.0
-            self.assertLess(fail_conflict_ms, 50.0, msg=f"failing-suffix conflict regression: {fail_conflict_ms:.2f}ms")
+            self.assertLess(fail_conflict_ms, 1500.0, msg=f"failing-suffix conflict regression: {fail_conflict_ms:.2f}ms")
         finally:
             plat.close()
 
@@ -11112,7 +11114,6 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                     input_text: str | None = None,
                     cancel_token: Any = None,
                     cancellable: bool = False,
-                    respect_shutdown: bool | None = None,
                     _orig: Any = orig_run_osa,
                     _seen: list[float] = seen_timeouts,
                 ) -> Any:
@@ -11124,7 +11125,6 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                         input_text=input_text,
                         cancel_token=cancel_token,
                         cancellable=cancellable,
-                        respect_shutdown=respect_shutdown,
                     )
 
                 try:
@@ -11471,7 +11471,6 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                     input_text: str | None = None,
                     cancel_token: Any = None,
                     cancellable: bool = False,
-                    respect_shutdown: bool | None = None,
                     _orig: Any = orig_run_osa,
                     _seen: list[float] = seen_timeouts,
                 ) -> Any:
@@ -11483,7 +11482,6 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                         input_text=input_text,
                         cancel_token=cancel_token,
                         cancellable=cancellable,
-                        respect_shutdown=respect_shutdown,
                     )
 
                 try:
@@ -11635,6 +11633,184 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                 self.assertEqual(out_uncommitted.reason, "cancelled")
             finally:
                 plat.close()
+
+    def test_run_osascript_cancellable_rejects_input_text(self) -> None:
+        """P2-2: cancellable=True must fail fast when input_text is passed instead of silently dropping stdin."""
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "cache")
+            try:
+                with self.assertRaisesRegex(ValueError, "cancellable=True does not support input_text"):
+                    plat._run_osascript(["-e", "return 1"], input_text="hello", cancellable=True)
+            finally:
+                plat.close()
+
+    def test_deliver_text_pre_commit_cancel_aborts_readonly_fg_probe_and_releases_deliver_lock(self) -> None:
+        """P1-2: pre-commit user cancel interrupts blocking read-only osascript in deliver_text and releases _deliver_lock."""
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_fake_osascript_bin(root)
+            ready_file = root / "ready_deliver.json"
+            done_file = root / "done_deliver.json"
+            rt_dir = root / "rt"
+            rt_dir.mkdir()
+            env = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_HOME": td,
+                "PATH": str(bin_dir),
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "FAKE_OSA_MODE": "block_with_grandchild",
+                "FAKE_OSA_READY_FILE": str(ready_file),
+                "FAKE_OSA_DONE_FILE": str(done_file),
+            }
+            plat = MacOSPlatform(Config(), env=env, cache_dir=root / "cache")
+            daemon = VoiceInputDaemon(
+                Config(refiner=Config().refiner),
+                platform=plat,
+                runtime_dir=rt_dir,
+                env=env,
+            )
+            live_pids: set[int] = set()
+            seen_timeouts: list[float] = []
+            orig_run_osa = plat._run_osascript
+
+            def _spy_run_osa(
+                args: list[str],
+                *,
+                timeout: float = 2.5,
+                language: str | None = None,
+                input_text: str | None = None,
+                cancel_token: Any = None,
+                cancellable: bool = False,
+            ) -> Any:
+                seen_timeouts.append(float(timeout))
+                return orig_run_osa(
+                    args,
+                    timeout=timeout,
+                    language=language,
+                    input_text=input_text,
+                    cancel_token=cancel_token,
+                    cancellable=cancellable,
+                )
+
+            out_box: list[Any] = []
+            waiter_acquired_at: list[float] = []
+            deliver_th: threading.Thread | None = None
+            waiter_th: threading.Thread | None = None
+            try:
+                origin_iterm = ForegroundWindow(0, "iTerm2", "claude [#abcd1234]", ITERM2_BUNDLE_ID, pid=512)
+                task = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="live", origin_win=origin_iterm)
+                with (
+                    mock.patch("agent_voice_input.platform_macos._remaining_fg_timeout", return_value=15.0),
+                    mock.patch.object(plat, "_run_osascript", side_effect=_spy_run_osa),
+                ):
+                    deliver_th = threading.Thread(
+                        target=lambda: out_box.append(
+                            daemon._deliver_for_utterance(task, "取消投递前探测", origin_iterm)
+                        ),
+                        daemon=True,
+                    )
+                    deliver_th.start()
+                    info = self._wait_ready_json(ready_file, timeout=5.0)
+                    child_pid = int(info["pid"])
+                    gc_pid = int(info["grandchild_pid"])
+                    live_pids.update((child_pid, gc_pid))
+
+                    # Confirm _deliver_lock is actively held while osascript is blocked, then queue
+                    # a contender thread behind it and verify lock acquisition happens only after cancel.
+                    self.assertTrue(daemon._deliver_lock.locked())
+
+                    def _wait_deliver_lock() -> None:
+                        with daemon._deliver_lock:
+                            waiter_acquired_at.append(time.monotonic())
+
+                    waiter_th = threading.Thread(target=_wait_deliver_lock, daemon=True)
+                    waiter_th.start()
+
+                    t_cancel = time.monotonic()
+                    self.assertTrue(task.cancel_token.cancel("cancelled"))
+                    deliver_th.join(timeout=5.0)
+                    waiter_th.join(timeout=5.0)
+                    cancel_elapsed = time.monotonic() - t_cancel
+
+                self.assertFalse(deliver_th.is_alive())
+                self.assertFalse(waiter_th.is_alive())
+                self.assertEqual(len(out_box), 1)
+                self.assertFalse(out_box[0].pasted)
+                self.assertFalse(out_box[0].clipboard)
+                self.assertEqual(out_box[0].reason, "cancelled")
+                self.assertEqual(len(waiter_acquired_at), 1)
+                self.assertGreaterEqual(waiter_acquired_at[0], t_cancel)
+                self.assertLess(waiter_acquired_at[0] - t_cancel, 2.0)
+                self.assertLess(cancel_elapsed, 2.0)
+                self.assertEqual(seen_timeouts, [15.0])
+                self.assertFalse(done_file.exists())
+                self.assertTrue(self._wait_pid_dead(child_pid, timeout=5.0))
+                live_pids.discard(child_pid)
+                self.assertTrue(self._wait_pid_dead(gc_pid, timeout=5.0))
+                live_pids.discard(gc_pid)
+
+                # Also verify deferred_paste_direct forwards cancel_token into its live tmux fg recheck.
+                ready_dp = root / "ready_dp.json"
+                done_dp = root / "done_dp.json"
+                plat.env["FAKE_OSA_READY_FILE"] = str(ready_dp)
+                plat.env["FAKE_OSA_DONE_FILE"] = str(done_dp)
+                dp_tok = CancelToken()
+                dp_box: list[str] = []
+                origin_tmux = ForegroundWindow(
+                    hwnd=22,
+                    process="Terminal",
+                    title="claude [#abcd1234]",
+                    bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                    pid=612,
+                    tty="/dev/ttys002",
+                    tmux_pane="%1",
+                    tmux_socket="/tmp/tmux-dp.sock",
+                    app_instances=1,
+                )
+                with (
+                    mock.patch("agent_voice_input.platform_macos._remaining_fg_timeout", return_value=15.0),
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                ):
+                    dp_th = threading.Thread(
+                        target=lambda: dp_box.append(
+                            plat.deferred_paste_direct(
+                                "延迟复核取消",
+                                origin_tmux,
+                                seq_id=2,
+                                shim_instance_id=1,
+                                remaining_sec=10.0,
+                                cancel_token=dp_tok,
+                            )
+                        ),
+                        daemon=True,
+                    )
+                    dp_th.start()
+                    info_dp = self._wait_ready_json(ready_dp, timeout=5.0)
+                    dp_child = int(info_dp["pid"])
+                    dp_gc = int(info_dp["grandchild_pid"])
+                    live_pids.update((dp_child, dp_gc))
+                    t_dp = time.monotonic()
+                    dp_tok.cancel("cancelled")
+                    dp_th.join(timeout=5.0)
+                    dp_elapsed = time.monotonic() - t_dp
+                self.assertFalse(dp_th.is_alive())
+                self.assertEqual(dp_box, ["aborted"])
+                self.assertLess(dp_elapsed, 2.0)
+                self.assertFalse(done_dp.exists())
+                self.assertTrue(self._wait_pid_dead(dp_child, timeout=5.0))
+                live_pids.discard(dp_child)
+                self.assertTrue(self._wait_pid_dead(dp_gc, timeout=5.0))
+                live_pids.discard(dp_gc)
+            finally:
+                daemon.close()
+                if deliver_th is not None:
+                    deliver_th.join(timeout=5.0)
+                if waiter_th is not None:
+                    waiter_th.join(timeout=5.0)
+                self._cleanup_live_pids(live_pids)
 
 
 if __name__ == "__main__":

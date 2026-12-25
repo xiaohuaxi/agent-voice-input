@@ -1846,6 +1846,10 @@ class MacOSPlatform(JsonlShimMixin):
 
     @contextlib.contextmanager
     def _allow_committed_shutdown_probe(self):
+        # Deliberate exception: utterances that already crossed try_commit() must complete
+        # fallback foreground rechecks (e.g. post-commit tmux failure or Ghostty not_frontmost)
+        # even after begin_shutdown() cancels _shutdown_cancel_token. Safe because daemon.close()
+        # sets _stop_evt before calling begin_shutdown(), blocking uncommitted callers earlier.
         prev = bool(getattr(self._rpc_tls, "ignore_shutdown_osascript", False))
         self._rpc_tls.ignore_shutdown_osascript = True
         try:
@@ -1853,61 +1857,23 @@ class MacOSPlatform(JsonlShimMixin):
         finally:
             self._rpc_tls.ignore_shutdown_osascript = prev
 
-    def _run_osascript(
+    def _run_cancellable_osascript(
         self,
-        args: list[str],
+        cmd: list[str],
         *,
-        timeout: float = 2.5,
-        language: str | None = None,
-        input_text: str | None = None,
-        cancel_token: CancelToken | None = None,
-        cancellable: bool = False,
-        respect_shutdown: bool | None = None,
+        timeout: float,
+        cancel_token: CancelToken | None,
+        eff_shutdown: CancelToken | None,
     ) -> subprocess.CompletedProcess[str] | None:
-        eff_respect_shutdown = (
-            (not bool(getattr(self._rpc_tls, "ignore_shutdown_osascript", False)))
-            if respect_shutdown is None
-            else bool(respect_shutdown)
-        )
-        eff_shutdown = self._shutdown_cancel_token if eff_respect_shutdown else None
-        if cancellable and (
-            (cancel_token is not None and cancel_token.is_cancelled())
-            or (eff_shutdown is not None and eff_shutdown.is_cancelled())
-        ):
-            return None
-        osa_bin = self._which("osascript")
-        if not osa_bin:
-            return None
-        exe = osa_bin if os.path.sep in osa_bin and Path(osa_bin).name == "osascript" else "osascript"
-        cmd = [exe]
-        if language:
-            cmd.extend(["-l", language])
-        cmd.extend(args)
-        if not cancellable:
-            run_kwargs: dict[str, Any] = {
-                "capture_output": True,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "env": self.env,
-                "timeout": timeout,
-                "check": False,
-            }
-            if input_text is None:
-                run_kwargs["stdin"] = subprocess.DEVNULL
-            else:
-                run_kwargs["input"] = input_text
-            try:
-                return subprocess.run(cmd, **run_kwargs)
-            except (OSError, subprocess.SubprocessError):
-                return None
+        # Isolated POSIX process group + 50ms bounded-slice selectors draining so pg_lock
+        # strictly serializes killpg/kill and poll/waitpid without PID-reuse races.
+        def _tokens_cancelled() -> bool:
+            return bool(
+                (cancel_token is not None and cancel_token.is_cancelled())
+                or (eff_shutdown is not None and eff_shutdown.is_cancelled())
+            )
 
-        # Cancellable read-only probe path: isolated POSIX process group + selectors pipe read,
-        # decoupling pipe I/O from waitpid() so pg_lock strictly serializes killpg/kill and reap.
-        if (
-            (cancel_token is not None and cancel_token.is_cancelled())
-            or (eff_shutdown is not None and eff_shutdown.is_cancelled())
-        ):
+        if _tokens_cancelled():
             return None
         try:
             proc = subprocess.Popen(
@@ -1944,6 +1910,18 @@ class MacOSPlatform(JsonlShimMixin):
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
 
+        def _kill_and_reap_locked() -> None:
+            nonlocal reaped
+            if reaped:
+                return
+            if proc.poll() is None:
+                _kill_pg_locked()
+                try:
+                    proc.wait(timeout=0.5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            reaped = True
+
         def _kill_pg() -> None:
             nonlocal killed
             with pg_lock:
@@ -1952,11 +1930,7 @@ class MacOSPlatform(JsonlShimMixin):
             reap_evt.set()
 
         def _is_aborted() -> bool:
-            return bool(
-                killed
-                or (cancel_token is not None and cancel_token.is_cancelled())
-                or (eff_shutdown is not None and eff_shutdown.is_cancelled())
-            )
+            return killed or _tokens_cancelled()
 
         def _drain_pipes(
             sel: selectors.BaseSelector,
@@ -2033,19 +2007,9 @@ class MacOSPlatform(JsonlShimMixin):
             was_killed = False
             while True:
                 with pg_lock:
-                    if killed or (
-                        (cancel_token is not None and cancel_token.is_cancelled())
-                        or (eff_shutdown is not None and eff_shutdown.is_cancelled())
-                    ):
+                    if _is_aborted():
                         was_killed = True
-                        if not reaped:
-                            if proc.poll() is None:
-                                _kill_pg_locked()
-                                try:
-                                    proc.wait(timeout=0.5)
-                                except (OSError, subprocess.SubprocessError):
-                                    pass
-                            reaped = True
+                        _kill_and_reap_locked()
                         break
                     if reaped or proc.poll() is not None:
                         reaped = True
@@ -2053,12 +2017,7 @@ class MacOSPlatform(JsonlShimMixin):
                     rem_wait = read_dl - time.monotonic()
                     if rem_wait <= 0.0:
                         was_killed = True
-                        _kill_pg_locked()
-                        try:
-                            proc.wait(timeout=0.5)
-                        except (OSError, subprocess.SubprocessError):
-                            pass
-                        reaped = True
+                        _kill_and_reap_locked()
                         break
                 reap_evt.wait(timeout=min(0.005, rem_wait))
 
@@ -2080,20 +2039,68 @@ class MacOSPlatform(JsonlShimMixin):
             if shut_hid and eff_shutdown is not None:
                 eff_shutdown.unregister_abort(shut_hid)
             with pg_lock:
-                if not reaped:
-                    if proc.poll() is None:
-                        _kill_pg_locked()
-                        try:
-                            proc.wait(timeout=0.5)
-                        except (OSError, subprocess.SubprocessError):
-                            pass
-                    reaped = True
+                _kill_and_reap_locked()
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
+
+    def _run_osascript(
+        self,
+        args: list[str],
+        *,
+        timeout: float = 2.5,
+        language: str | None = None,
+        input_text: str | None = None,
+        cancel_token: CancelToken | None = None,
+        cancellable: bool = False,
+    ) -> subprocess.CompletedProcess[str] | None:
+        if cancellable and input_text is not None:
+            raise ValueError("cancellable=True does not support input_text (read-only probes only)")
+        eff_shutdown = (
+            None
+            if bool(getattr(self._rpc_tls, "ignore_shutdown_osascript", False))
+            else self._shutdown_cancel_token
+        )
+        if cancellable and (
+            (cancel_token is not None and cancel_token.is_cancelled())
+            or (eff_shutdown is not None and eff_shutdown.is_cancelled())
+        ):
+            return None
+        osa_bin = self._which("osascript")
+        if not osa_bin:
+            return None
+        exe = osa_bin if os.path.sep in osa_bin and Path(osa_bin).name == "osascript" else "osascript"
+        cmd = [exe]
+        if language:
+            cmd.extend(["-l", language])
+        cmd.extend(args)
+        if cancellable:
+            return self._run_cancellable_osascript(
+                cmd,
+                timeout=timeout,
+                cancel_token=cancel_token,
+                eff_shutdown=eff_shutdown,
+            )
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": self.env,
+            "timeout": timeout,
+            "check": False,
+        }
+        if input_text is None:
+            run_kwargs["stdin"] = subprocess.DEVNULL
+        else:
+            run_kwargs["input"] = input_text
+        try:
+            return subprocess.run(cmd, **run_kwargs)
+        except (OSError, subprocess.SubprocessError):
+            return None
 
     def _build_shim_cmd(self, *, stop_evt: threading.Event | None = None) -> list[str] | None:
         if self._shim_cmd_factory is not None:
@@ -4060,6 +4067,8 @@ class MacOSPlatform(JsonlShimMixin):
         self.cancel_recording(deadline=deadline)
 
     def begin_shutdown(self) -> None:
+        # Cancels only in-flight read-only osascript probes; side-effecting deliveries and
+        # _allow_committed_shutdown_probe() fallback rechecks remain protected.
         self._shutdown_cancel_token.cancel("shutdown")
         super().begin_shutdown()
 
@@ -4540,19 +4549,34 @@ class MacOSPlatform(JsonlShimMixin):
         return bool(res.get("hotkey_held"))
 
     def _query_paste_foreground_window(
-        self, *, deadline: float | None = None
+        self,
+        *,
+        deadline: float | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> ForegroundWindow:
-        return self.get_foreground_window(deadline=deadline)
+        get_fg = self.get_foreground_window
+        if cancel_token is not None and getattr(get_fg, "_accepts_cancel_token", False) is True:
+            return get_fg(deadline=deadline, cancel_token=cancel_token)
+        return get_fg(deadline=deadline)
+
+    _query_paste_foreground_window._accepts_cancel_token = True  # type: ignore[attr-defined]
 
     def _query_ghostty_fallback_delivery_window(
-        self, *, deadline: float | None = None
+        self,
+        *,
+        deadline: float | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> ForegroundWindow:
         """Native-only foreground check for verified secondary Ghostty delivery.
 
         Reads GUI PID, CGWindowNumber, and native AXTitle directly from the shim so
         delivery never blocks on or fails closed due to an unresponsive background P1.
         """
-        probe = self._query_frontmost_probe(deadline=deadline, shim_only=True)
+        probe = self._query_frontmost_probe(
+            deadline=deadline,
+            shim_only=True,
+            cancel_token=cancel_token,
+        )
         if not (probe.process or probe.bundle_id):
             return ForegroundWindow(origin_drifted=True)
         if not is_ghostty_app(probe.process, probe.bundle_id):
@@ -4594,6 +4618,8 @@ class MacOSPlatform(JsonlShimMixin):
             ghostty_window_fallback=True,
             raw_ax_title=(probe.raw_ax_title or probe.title).strip(_TITLE_ASCII_WS),
         )
+
+    _query_ghostty_fallback_delivery_window._accepts_cancel_token = True  # type: ignore[attr-defined]
 
     def _deliver_to_ghostty_surface(
         self,
@@ -5028,11 +5054,17 @@ class MacOSPlatform(JsonlShimMixin):
         before_commit: Callable[[], bool] | None = None,
         same_window_verifier: Callable[[ForegroundWindow], bool] | None = None,
         clipboard_only: bool = False,
+        cancel_token: CancelToken | None = None,
     ) -> PasteOutcome:
         del target_hwnd
-        cancelled_fn = lambda: bool(is_cancelled is not None and is_cancelled())
+        cancelled_fn = lambda: bool(
+            (is_cancelled is not None and is_cancelled())
+            or (cancel_token is not None and cancel_token.is_cancelled())
+        )
         if cancelled_fn():
             return PasteOutcome(False, False, "cancelled", "")
+        # Tracks whether delivery has crossed try_commit() so post-commit fallback probes
+        # (e.g. tmux load-buffer failure) are exempted from shutdown/cancel hard-kills.
         committed_box = [before_commit is None]
         raw_confirm_commit = make_once_commit_guard(cancelled_fn, before_commit)
 
@@ -5122,12 +5154,19 @@ class MacOSPlatform(JsonlShimMixin):
             or origin_window.tmux_pane
         )
         def _probe_delivery_fg(probe_deadline: float | None) -> ForegroundWindow:
+            eff_tok = None if committed_box[0] else cancel_token
             if _is_ghostty_window_fallback(origin_window):
-                return self._query_ghostty_fallback_delivery_window(deadline=probe_deadline)
+                g_fn = self._query_ghostty_fallback_delivery_window
+                if eff_tok is not None and getattr(g_fn, "_accepts_cancel_token", False) is True:
+                    return g_fn(deadline=probe_deadline, cancel_token=eff_tok)
+                return g_fn(deadline=probe_deadline)
+            p_fn = self._query_paste_foreground_window
             if committed_box[0]:
                 with self._allow_committed_shutdown_probe():
-                    return self._query_paste_foreground_window(deadline=probe_deadline)
-            return self._query_paste_foreground_window(deadline=probe_deadline)
+                    return p_fn(deadline=probe_deadline)
+            if eff_tok is not None and getattr(p_fn, "_accepts_cancel_token", False) is True:
+                return p_fn(deadline=probe_deadline, cancel_token=eff_tok)
+            return p_fn(deadline=probe_deadline)
 
         try:
             first_fg_dl = min(
@@ -5382,6 +5421,8 @@ class MacOSPlatform(JsonlShimMixin):
                 if same_window_verifier is not None:
                     return _fallback_to_clipboard("focus_changed", prev_fg_proc)
                 raise
+            if cancelled_fn():
+                return PasteOutcome(False, False, "cancelled", prev_fg_proc)
             fg_recheck_timed_out = time.monotonic() >= fg_recheck_deadline
             if (
                 fg_recheck_timed_out
@@ -5404,6 +5445,8 @@ class MacOSPlatform(JsonlShimMixin):
                     post_fg = _probe_delivery_fg(fg_recheck_deadline)
                 except Exception:
                     return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
+                if cancelled_fn():
+                    return PasteOutcome(False, False, "cancelled", fg.process or prev_fg_proc)
                 if (
                     time.monotonic() >= fg_recheck_deadline
                     or not foreground_identity_matches(fg, post_fg)
@@ -5448,6 +5491,8 @@ class MacOSPlatform(JsonlShimMixin):
         if not _is_beep_suppressed():
             self.beep("focus")
         return PasteOutcome(False, True, post_reason, eff_fg_proc, used_clipboard_paste=False)
+
+    deliver_text._accepts_cancel_token = True  # type: ignore[attr-defined]
 
     def deferred_paste_probe(
         self,
@@ -5583,7 +5628,11 @@ class MacOSPlatform(JsonlShimMixin):
                 if _aborted() or time.monotonic() >= eff_dl:
                     return "aborted", "", ""
                 try:
-                    fresh_fg = self._query_paste_foreground_window(deadline=eff_dl)
+                    p_fn = self._query_paste_foreground_window
+                    if cancel_token is not None and getattr(p_fn, "_accepts_cancel_token", False) is True:
+                        fresh_fg = p_fn(deadline=eff_dl, cancel_token=cancel_token)
+                    else:
+                        fresh_fg = p_fn(deadline=eff_dl)
                 except Exception:
                     return "aborted", "", ""
                 if _aborted() or time.monotonic() >= eff_dl:

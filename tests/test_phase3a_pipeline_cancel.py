@@ -704,6 +704,98 @@ class TestPhase3AOperationCancelledUnwinding(unittest.TestCase):
             self.assertFalse(res_pre.ok)
             self.assertEqual(res_pre.skipped_reason, "cancelled")
 
+    def test_shutdown_stop_and_recorder_lost_fire_origin_cancel_outside_commit_cv(self) -> None:
+        """P1-1: normal stop and recorder_lost shutdown aborts must fire origin_tok.cancel outside _commit_cv."""
+        voiced = _make_voiced_wav(duration_sec=0.8)
+
+        class _ShutdownDuringStopPlatform(_MinimalPlatform):
+            def __init__(self) -> None:
+                super().__init__()
+                self.on_stop_hook = None
+                self.last_audio_error = ""
+                self._last_stop_recorder_lost = False
+
+            def start_recording(self, **_kw) -> str:
+                return "live"
+
+            def stop_recording(self, **_kw) -> tuple[bytes, str]:
+                if callable(self.on_stop_hook):
+                    self.on_stop_hook()
+                return voiced, "live"
+
+            def cancel_recording(self, **_kw) -> None:
+                pass
+
+        for mode in ("normal_stop", "recorder_lost"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix=f"avi-p11-{mode}-") as td:
+                env = {"HOME": td, "AGENT_VOICE_INPUT_HOME": td}
+                rt = Path(td) / "rt"
+                rt.mkdir()
+                plat = _ShutdownDuringStopPlatform()
+                daemon = VoiceInputDaemon(
+                    Config(refiner=RefinerConfig(provider="off")),
+                    platform=plat,
+                    asr_provider=_StaticAsr("测试文本"),
+                    runtime_dir=rt,
+                    env=env,
+                )
+                try:
+                    origin_tok = CancelToken()
+                    lock_states: list[bool] = []
+                    reasons: list[str] = []
+
+                    def _on_origin_cancel() -> None:
+                        # _commit_cv shares daemon._lock (non-reentrant Lock); acquire(False)
+                        # succeeds if and only if _commit_cv has already been released.
+                        acquired = daemon._lock.acquire(blocking=False)
+                        if acquired:
+                            daemon._lock.release()
+                        lock_states.append(acquired)
+                        reasons.append(origin_tok.reason)
+
+                    origin_tok.register_abort(_on_origin_cancel)
+                    cur_seq = 11
+                    with daemon._commit_cv:
+                        daemon._recording_active = True
+                        daemon._recording_seq_id = cur_seq
+                        daemon._rec_seq_id = cur_seq
+                        daemon._capture_phase = "live"
+                        daemon._origin_cancel_token = origin_tok
+                        daemon._origin_win = ForegroundWindow(hwnd=101, process="Terminal", title="claude")
+
+                    plat.on_stop_hook = daemon._stop_evt.set
+
+                    if mode == "normal_stop":
+                        res = daemon._exec_trigger_stop_on_lane(
+                            cur_seq=cur_seq,
+                            expected_seq_id=None,
+                            auto_stop_start_ts=0.0,
+                            stop_reason="manual",
+                            eff_no_paste=False,
+                            eff_silent=True,
+                            started_silent=True,
+                            rec_cnt=0,
+                            rec_gap=0,
+                            origin_probe_snap=None,
+                            origin_tok_snap=origin_tok,
+                            win_snap=ForegroundWindow(hwnd=101, process="Terminal", title="claude"),
+                            origin_shim_id_snap=0,
+                        )
+                    else:
+                        res = daemon._exec_recorder_lost_on_lane(seq_id=cur_seq)
+
+                    self.assertFalse(res.get("ok"))
+                    self.assertEqual(res.get("ignored"), "stopping")
+                    self.assertTrue(origin_tok.is_cancelled())
+                    self.assertEqual(reasons, ["shutdown"])
+                    self.assertEqual(
+                        lock_states,
+                        [True],
+                        f"{mode}: origin cancel callback ran while _commit_cv/_lock was still held!",
+                    )
+                finally:
+                    daemon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

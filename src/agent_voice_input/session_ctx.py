@@ -226,7 +226,7 @@ _WIN_EXPLICIT_NON_WSL_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_LOCAL_TERM_TITLE_RE = re.compile(
-    r"^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)*"
+    r"^(?:\[\d+/\d+\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)*"
     r"(?:-?(?:bash|zsh|fish|sh|dash|ash|ksh|tcsh|csh|nu|pwsh|powershell|login)"
     r"|windows\s+powershell|windows\s+terminal|terminal|ghostty|iterm2?|alacritty|kitty"
     r"|wezterm|warp|konsole|gnome[- ]terminal|foot|tilix|terminator"
@@ -235,6 +235,34 @@ _GENERIC_LOCAL_TERM_TITLE_RE = re.compile(
     r"(?:(?:\s*[—–-]\s*|\s+)\d+\s*[×x]\s*\d+)?\s*$",
     re.IGNORECASE,
 )
+# Explicit bracketed tmux index prefixes (e.g. `[0:1] `, `[0:1.2*] `) intentionally stay
+# outside `_GENERIC_LOCAL_TERM_TITLE_RE` so unscoped WSL2 tabs never let newer or colliding
+# background sessions hijack an active tmux tab, while still allowing tmux pane matching.
+_TMUX_BRACKET_INDEX_RE = re.compile(r"\[\d+:\d+(?:\.\d+)?\*?\]\s+")
+_LEADING_TERM_PREFIX_TOKEN_RE = re.compile(
+    r"(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)"
+)
+
+
+def _is_bracketed_tmux_generic_term_title(title: str) -> bool:
+    """Return True when ``title`` carries a leading bracketed tmux index (e.g. ``[0:1]``)
+    — optionally stacked with tab/bullet prefixes such as ``[1/2] [0:1] bash`` or
+    ``● [0:1] zsh`` — followed by a generic local terminal/shell title (strictly O(N)).
+    """
+    s = (title or "").strip()
+    if not s:
+        return False
+    pos = 0
+    n = len(s)
+    saw_bracket_tmux = False
+    while pos < n:
+        m = _LEADING_TERM_PREFIX_TOKEN_RE.match(s, pos)
+        if m is None:
+            break
+        if _TMUX_BRACKET_INDEX_RE.fullmatch(s, pos, m.end()):
+            saw_bracket_tmux = True
+        pos = m.end()
+    return bool(saw_bracket_tmux and pos < n and _GENERIC_LOCAL_TERM_TITLE_RE.match(s[pos:]))
 _WORD_TMUX_RE = re.compile(
     r"(?:^|[\s\[\(\{·|:])tmux(?=$|[\s\]\)\}·|:*])",
     re.IGNORECASE,
@@ -786,26 +814,27 @@ class SessionTracker:
                 if token_hits:
                     resolved_pairs = token_hits
 
-            pt_hits = [
-                pair
-                for pair in resolved_pairs
-                if _is_meaningful_pane_title((pair[1].pane_title or "").strip().lower())
-                and (pair[1].pane_title or "").strip().lower() in title_low
-            ]
-            if len(pt_hits) == 1:
-                return pt_hits[0]
-            if pt_hits:
-                resolved_pairs = pt_hits
+            if not _is_bracketed_tmux_generic_term_title(wtitle):
+                pt_hits = [
+                    pair
+                    for pair in resolved_pairs
+                    if _is_meaningful_pane_title((pair[1].pane_title or "").strip().lower())
+                    and (pair[1].pane_title or "").strip().lower() in title_low
+                ]
+                if len(pt_hits) == 1:
+                    return pt_hits[0]
+                if pt_hits:
+                    resolved_pairs = pt_hits
 
-            cwd_hits = [
-                pair
-                for pair in resolved_pairs
-                if _dir_basename_in_title(wtitle, pair[1].current_path)
-            ]
-            if len(cwd_hits) == 1:
-                return cwd_hits[0]
-            if cwd_hits:
-                resolved_pairs = cwd_hits
+                cwd_hits = [
+                    pair
+                    for pair in resolved_pairs
+                    if _dir_basename_in_title(wtitle, pair[1].current_path)
+                ]
+                if len(cwd_hits) == 1:
+                    return cwd_hits[0]
+                if cwd_hits:
+                    resolved_pairs = cwd_hits
 
         resolved_pairs.sort(
             key=lambda pair: (pair[0].activity, 1 if pair[0].focused else 0),
@@ -845,6 +874,9 @@ class SessionTracker:
         ptitle_low = ptitle.lower()
 
         if wtitle:
+            if _is_bracketed_tmux_generic_term_title(wtitle):
+                return False
+
             # 1. Quoted tmux set-titles '"<pane_title>"' -> foreground tab IS tmux
             if len(ptitle_low) >= 4 and f'"{ptitle_low}"' in title_low:
                 return False
@@ -1868,8 +1900,11 @@ class SessionTracker:
         local_prompt_cwd = extract_local_prompt_cwd(s_title, self._local_hostnames)
         if scoped and local_prompt_cwd is None:
             return list(candidates)
-        if not scoped and _GENERIC_LOCAL_TERM_TITLE_RE.match(s_title):
-            return list(candidates)
+        if not scoped:
+            if _GENERIC_LOCAL_TERM_TITLE_RE.match(s_title):
+                return list(candidates)
+            if _is_bracketed_tmux_generic_term_title(s_title):
+                return []
         cli_word = _infer_cli_word_from_title(s_title)
         if _WORD_TMUX_RE.search(s_title) or _TUI_SPINNER_RE.search(s_title):
             return list(candidates)
@@ -1907,7 +1942,11 @@ class SessionTracker:
         pane_hit: SessionMatch | None,
     ) -> bool:
         s_title = (eff_title or "").strip()
-        if not s_title or _GENERIC_LOCAL_TERM_TITLE_RE.match(s_title):
+        if (
+            not s_title
+            or _GENERIC_LOCAL_TERM_TITLE_RE.match(s_title)
+            or _is_bracketed_tmux_generic_term_title(s_title)
+        ):
             return True
         if _WIN_EXPLICIT_NON_WSL_TITLE_RE.match(strip_window_title_prefixes(s_title)):
             return False

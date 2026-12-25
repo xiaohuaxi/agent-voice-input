@@ -1561,7 +1561,9 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
         )
         self.assertIsNotNone(session_ctx._GENERIC_LOCAL_TERM_TITLE_RE.match("bash — 80×24"))
         self.assertIsNotNone(session_ctx._GENERIC_LOCAL_TERM_TITLE_RE.match("zsh - 120x40"))
-        self.assertIsNotNone(session_ctx._GENERIC_LOCAL_TERM_TITLE_RE.match("[0:1] bash 80x24"))
+        # Bracketed tmux index prefixes ([0:1]) must NOT match generic local terminal titles
+        # so unscoped WSL2 tmux tabs cannot be hijacked by newer background non-tmux sessions.
+        self.assertIsNone(session_ctx._GENERIC_LOCAL_TERM_TITLE_RE.match("[0:1] bash 80x24"))
         self.assertIsNone(session_ctx._GENERIC_LOCAL_TERM_TITLE_RE.match("bash80x24"))
         self.assertEqual(inline_hotwords._EMPTY_CODE_FENCE_RE.sub("", "hi\n```python   \n  \n```  \nok"), "hi\nok")
         self.assertEqual(
@@ -1672,7 +1674,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                 remote_foreground.is_explicit_windows_shell_title(f"{prefix}PS C:\\Users\\me\\repo"),
                 msg=prefix,
             )
-            self.assertIsNotNone(session_ctx._GENERIC_LOCAL_TERM_TITLE_RE.match(f"{prefix}bash"), msg=prefix)
+            self.assertIsNone(session_ctx._GENERIC_LOCAL_TERM_TITLE_RE.match(f"{prefix}bash"), msg=prefix)
 
         # 3. session_ctx._WIN_EXPLICIT_NON_WSL_TITLE_RE UNC parity
         self.assertIsNotNone(session_ctx._WIN_EXPLICIT_NON_WSL_TITLE_RE.match(r"PS \\server\share"))

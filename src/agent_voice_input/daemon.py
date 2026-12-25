@@ -2637,8 +2637,6 @@ class VoiceInputDaemon:
             self._stopping_silent_hud = False
             if self._stop_evt.is_set():
                 self._recompute_state_locked()
-                if origin_tok_snap is not None:
-                    origin_tok_snap.cancel("shutdown")
                 stopping_abort = True
             else:
                 stopping_abort = False
@@ -2650,6 +2648,10 @@ class VoiceInputDaemon:
                 self._enqueue_utterance_locked(task)
                 self._recompute_state_locked()
         if stopping_abort:
+            # Fire origin-probe abort callbacks strictly outside _commit_cv so _commit_cv
+            # never wraps subprocess pg_lock / os.killpg work.
+            if origin_tok_snap is not None:
+                origin_tok_snap.cancel("shutdown")
             self._detach_task_hooks(task)
             return {"ok": False, "ignored": "stopping", "seq_id": cur_seq}
         if not eff_silent:
@@ -4167,8 +4169,6 @@ class VoiceInputDaemon:
             self._stopping_capture = False
             self._stopping_silent_hud = False
             if self._stop_evt.is_set():
-                if origin_tok_snap is not None:
-                    origin_tok_snap.cancel("shutdown")
                 stop_out_state = self._recompute_state_locked()
                 stopping_abort = True
             else:
@@ -4176,6 +4176,10 @@ class VoiceInputDaemon:
                 self._enqueue_utterance_locked(task)
                 out_state = self._recompute_state_locked()
         if stopping_abort:
+            # Fire origin-probe abort callbacks strictly outside _commit_cv so _commit_cv
+            # never wraps subprocess pg_lock / os.killpg work.
+            if origin_tok_snap is not None:
+                origin_tok_snap.cancel("shutdown")
             self._detach_task_hooks(task)
             return {"ok": False, "ignored": "stopping", "state": stop_out_state, "seq_id": cur_seq}
         self._deferred_paste.wake()
@@ -4596,6 +4600,8 @@ class VoiceInputDaemon:
                 extra_deliv_kw["same_window_verifier"] = same_window_verifier
             if same_slot_queued:
                 extra_deliv_kw["clipboard_only"] = True
+            if getattr(self.platform.deliver_text, "_accepts_cancel_token", False) is True:
+                extra_deliv_kw["cancel_token"] = task.cancel_token
 
             def _before_commit() -> bool:
                 if task.cancel_token.is_committed():
@@ -4658,6 +4664,12 @@ class VoiceInputDaemon:
                     return bool(before_commit())
                 return True
 
+            selftest_deliv_kw: dict[str, Any] = {}
+            if (
+                cancel_token is not None
+                and getattr(self.platform.deliver_text, "_accepts_cancel_token", False) is True
+            ):
+                selftest_deliv_kw["cancel_token"] = cancel_token
             paste_out = self.platform.deliver_text(
                 text,
                 seq_id=seq_id,
@@ -4668,6 +4680,7 @@ class VoiceInputDaemon:
                 before_clipboard_write=lambda: self._wait_clipboard_settle(cancel_token),
                 before_commit=_guarded_before_commit,
                 same_window_verifier=same_window_verifier,
+                **selftest_deliv_kw,
             )
             self._note_clipboard_paste(paste_out)
             return paste_out

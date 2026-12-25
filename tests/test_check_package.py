@@ -58,6 +58,8 @@ def _create_minimal_repo(
         "docs/architecture/context-routing.md",
         "scripts/check_coverage.py",
         "scripts/check_package.py",
+        "tests/_win_test_helpers.py",
+        "tests/fixtures/title_contract_vectors.json",
         "integrations/powershell/session-hook.ps1",
         "integrations/powershell/voice-prompt.ps1",
         "integrations/remote/remote-title-hook.sh",
@@ -278,6 +280,20 @@ class CheckPackageTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
+
+        # Reject sdist missing shared title contract test vectors
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            dist = Path(td) / "dist"
+            _create_minimal_repo(repo)
+            _build_fake_dists(
+                repo,
+                dist,
+                omit_sdist_files={"tests/fixtures/title_contract_vectors.json"},
+            )
+            with self.assertRaises(check_package.PackageCheckError) as ctx:
+                check_package.verify_distributions(repo, dist, expected_version="0.18.0")
+            self.assertIn("tests/fixtures/title_contract_vectors.json", str(ctx.exception))
 
         # Reject scripts/check_package.py leaked into wheel
         with tempfile.TemporaryDirectory() as td:
