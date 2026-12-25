@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.29.5`（2026-12-25；同步 `py-zerokit 0.3.0` 零依赖基础件 `_vendor/py_zerokit/private_fs.py` 与升级版 `atomic_io.py`，重构 `_os_compat.py` 与 `openai_oauth.py` 统一复用私有文件系统与 Windows 重试替换原语，移除 `openai_oauth.py` 独立 `ctypes` 依赖并升级 Windows OAuth 凭据与锁文件至受保护私有 ACL；此前 `v0.29.4`、`v0.29.3`、`v0.29.2`、`v0.29.1`、`v0.29.0`、`v0.28.1`、`v0.28.0`、`v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.29.6`（2026-12-25；Python / Windows PowerShell / macOS Swift / Ghostty JXA 四端统一支持任意合法截断 UUID 前缀容错识别与互为前缀等价判定，延迟粘贴改用固定 20 位不可变槽位锚点并忽略裸 UUID 槽位键上的瞬态前缀以消除自由词与 `Action Required` 切态引发的槽位分裂，同步修复原生 Windows 命名 Codex 会话路由与 Windows NTFS Claude 目录大小写去重并扩充 Windows CI 至 67 模块；此前 `v0.29.5`、`v0.29.4`、`v0.29.3`、`v0.29.2`、`v0.29.1`、`v0.29.0`、`v0.28.1`、`v0.28.0`、`v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
@@ -319,6 +319,7 @@
     - **第二层（已按复杂度评估砍掉，不引入）**：经跨家族冷审复核，独立跨线程前窗轮询补弹状态机受限于独立 CLI `retry` 不经守护进程、Windows 无等价锁屏通知及并发代次/延迟粘贴争用，暂不引入第二层轮询状态机（若用户切离时间远超 5 秒，仍可通过 `agent-voice-input status` / `retry` 找回已暂存的 `failed/` 录音）。
 18. **跨窗并发续录与按目标窗口内存待投递信箱（核心已于 `v0.27.14` 发布；D1 / D3 遗留技术债已于 `v0.27.17` 全部清零）**：已以按目标窗口/标签页分槽的内存 FIFO 待投递信箱（`PendingDeliveryMailbox`，支持 macOS 单实例 Ghostty/`tmux` 零剪贴板直投及 Windows/WSL2 终端与专用 SSH 客户端 `no_fallback_write` 延迟自动粘贴）替代全局 `_batch_unpasted_clips` 跨窗拼接，连续跨窗回退统一仅保留最新单句干净纯文本；原留存的 **D1**（`daemon.py` 状态锁外撤防日志 I/O 收口）与 **D3**（移除 `DeferredPasteController` 旧别名、平行参数、Windows 线程局部 `_last_paste_shim_id`/`on_sent` 与 `platform_macos.py` 冗余补齐切片）均已于 `v0.27.17` 清零移出待办。
 19. **全渠道语音上传压缩策略与码率专项评估**（`已实证落地 · 已于 v0.29.2 正式发布`）：已完成多渠道真机字准与耗时实测，零新增配置项落地最小极简压缩策略——① OpenRouter `/audio/transcriptions` 由 `64 kbps` 降至 `32 kbps` MP3（与 `codex-cli` 对齐，实测 `mai-transcribe-2.5` 字准无损且跨境长段稳省 `0.3–1.0s`）；② 阿里百炼（`dashscope`）在 `>= 96 KB`（`3s`）时启用带 `deadline`/取消预算的 `32 kbps` MP3 预压缩（双路由发送 `data:audio/mpeg;base64,...`、原生路由同步 `parameters.format = "mp3"`、背词救援直接复用免重复编码、无 `ffmpeg` 自动回退 WAV，维持 `180s` 分片上限防无 `ffmpeg` 触碰 10 MB 硬上限）；③ 仅对官方 OpenAI `/audio/transcriptions` 端点在 `>= 480 KB`（`15s`）时启用 `32 kbps` MP3 预压缩（覆盖 `gpt-transcribe*` 与通用 Whisper 路径，自定义代理/`openai-compatible`/`groq`/`siliconflow` 严格保持 WAV）；④ 明确放弃 `24 kbps` OGG Opus（百兆上行下编码耗时收益倒挂且多渠道兼容面更窄），DeepSeek 官方 `/v1/tools/asr` 拒收 MP3 且直传 WAV 更快故维持原样，单跳 `encode_wav_to_mp3_bytes` / `_prepare_single_hop_audio` 保持 `64 kbps` 默认不变。
+20. **终端标题信息密度与布局升级（`规划中 · 拟排 v0.30.0`）**：在 `v0.29.6` 四端任意截断 UUID 前缀容错与固定 20 位不可变槽位锚点基础上，为 `agy` 与 Claude Code 终端标题新增会话标题（含 `/rename` 重命名同步）与末级仓库名布局升级，改善多标签终端可读性同时保持跨端路由与防串台语义稳定。
 
 #### 近期架构复评与技术债跟踪
 
@@ -385,6 +386,7 @@
   - **高价值卫生清理（Wave 3 · 主干已收口）**：将剩余重定向断言迁至活路径 `urllib_http_transport` / `_execute_keepalive` 后删除零生产引用死类 `http_transport._SameOriginSafeRedirectHandler`；`win_shim/NativeBridge.cs` `Process.GetProcessById(pid)` 补齐 C# 5 块级 `using` 释放；`daemon_pipeline.py` 自定义 `deliver_fn` 路径将 `cancel_token.try_commit()` 移至 `same_window_verifier` 之后、`deliver_fn` 之前并补齐事件同步取消竞态单测。
 - **既有技术债观察（条件触发 · 按需择机收口）**：
   - `session_ctx.py` 既有 Darwin/Linux 显式标题 `ps` 超时处理与 `stale_hint_fallthrough` 语义边界，留待后续大路由重构时统一梳理。
+  - **终端路由与延迟投递基线行为边界（`v0.29.6` 复盘顺带确认的既有行为 · 按需择机处理）**：① Ghostty 直投校验遇无 token 标题时当前按既有基线放行；② 同 `tmux` pane 切换会话时当前按标题/会话冲突直接终止投递；③ SSH 远端结构化 CLI 标题解析与本地存在细节不对称。三项均属既有基线行为边界，暂不扩改，留待后续触及对应路由/投递路径时一并收口。
   - 原 `v0.27.14 → v0.27.16` 健康体检非阻断技术债（**D-01** `transcribe.py` 无状态精修阶段生命周期抽离、**D-02** `audio_proc.py` FFmpeg 编解码管道生命周期去重、**D-03** `platform_linux.py` 通知服务退避期关闭意图保留与独立退避/ID 复用修复）已于 `v0.27.17` 全部清零移出待办。
   - **`v0.28.0` 双模型阶段健康体检择机跟踪项（非阻断 · 按事件触发）**：
     - **Win32 私有 ACL 原语与 Windows 替换重试经 `py-zerokit` 上游统一（已于 `v0.29.5` 正式发布）**：已同步上游 `py-zerokit 0.3.0`（新增 `private_fs.py` 并在 `atomic_io.py` 公开 `replace_file()` Windows 替换重试原语），将 `_os_compat.py` 与 `openai_oauth.py` 的私有目录/文件创建、属主核验、只读 DACL 检查与原子替换重试全部收敛至 `_vendor/py_zerokit`，彻底消除双份 Win32 SID/DACL 实现与 `_os_compat.py` 对 `_zerokit_atomic_io` 私有符号的访问，同时移除 `openai_oauth.py` 独立 `ctypes` 依赖并将 Windows OAuth 凭据与锁文件升级至受保护私有 ACL（保持 `openai_oauth.py` 独立零业务依赖边界，不直接 import `_os_compat`）。

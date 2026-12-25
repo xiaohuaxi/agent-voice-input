@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.6] - 2026-12-25
+
+### Added
+- **Fault-tolerant truncated UUID prefix routing & fixed 20-char deferred-paste slot anchor (`session_model.py`, `session_ctx.py`, `session_registry.py`, `session_discovery.py`, `_remote_probe.py`, `deferred_paste.py`, `platform_common.py`, `platform_macos.py`, `platform_win_shim.py`, `remote_foreground.py`, `win_shim.ps1`, `mac_shim/WindowProbe.swift`, `mac_shim/SelfCheck.swift`, `scripts/run_windows_ci_tests.py`)**:
+  - Unified arbitrary valid truncated UUID prefix recognition and mutual-prefix equivalence checks across Python, Windows PowerShell (`win_shim.ps1`), macOS Swift (`mac_shim/WindowProbe.swift` + `SelfCheck.swift`), and Ghostty JXA delivery verification, allowing truncated terminal title session IDs to resolve and stay matched without false focus-drift fallbacks.
+  - Switched deferred-paste mailbox keying for UUID-bearing sessions to a fixed 20-char immutable slot anchor and ignored transient `structured_cli_prefix` on bare UUID slot keys, eliminating slot splits when free words or `Action Required` state prefixes appear or toggle in terminal titles.
+
+### Fixed
+- **Native Windows named Codex session routing & NTFS Claude directory case deduplication (`session_ctx.py`, `session_discovery.py`, `session_registry.py`, `scripts/run_windows_ci_tests.py`)**:
+  - Fixed native Windows routing for named Codex CLI sessions and added case-insensitive deduplication for Claude project directories on Windows NTFS; expanded `WINDOWS_CI_TEST_MODULES` to 67 modules with `tests.test_truncated_uuid_routing`.
+
 ## [0.29.5] - 2026-12-25
 
 ### Changed
