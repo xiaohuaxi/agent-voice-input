@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.5] - 2026-12-25
+
+### Changed
+- **Unified private filesystem & Windows replacement retries via vendored `py-zerokit 0.3.0` (`_vendor/py_zerokit/private_fs.py`, `_vendor/py_zerokit/atomic_io.py`, `_os_compat.py`, `openai_oauth.py`)**:
+  - Synced vendored `py-zerokit 0.3.0`, adding zero-dependency `_vendor/py_zerokit/private_fs.py` and upgrading `_vendor/py_zerokit/atomic_io.py` with public Windows sharing-conflict retry replacement (`replace_file()`).
+  - Refactored `_os_compat.py` and `openai_oauth.py` to delegate private directory/file creation, owner verification, read-only DACL inspection, and atomic replacement retries directly to `_vendor/py_zerokit`, eliminating duplicated Win32 SID/DACL implementations and removing `openai_oauth.py`'s standalone `ctypes` dependency while upgrading Windows OAuth credential and lock files to protected private ACLs.
+
 ## [0.29.4] - 2026-12-25
 
 ### Added
