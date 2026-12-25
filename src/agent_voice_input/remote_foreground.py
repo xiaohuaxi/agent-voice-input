@@ -57,23 +57,32 @@ _EXPLICIT_WIN_SHELL_PROMPT_RE = re.compile(
     r"^(?:(?:pwsh|powershell|cmd)\s*[·|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])",
     re.IGNORECASE,
 )
-_TRAILING_TAG_HEAD_RE = re.compile(r"^(?:#|§|@|(?:agy|gemini|claude|codex):)", re.IGNORECASE)
+_TRAILING_TAG_HEAD_RE = re.compile(r"(?:#|§|@|(?:agy|gemini|claude|codex):)", re.IGNORECASE)
 
 
 def _strip_trailing_tags(text: str) -> str:
-    """Linear-time equivalent of ``(?:\\s*\\[(?:#|§|@|(?:agy|gemini|claude|codex):)[^\\]]*\\])+\\s*$``."""
-    s = text.rstrip()
+    """Linear-time O(N) equivalent of ``(?:\\s*\\[(?:#|§|@|(?:agy|gemini|claude|codex):)[^\\]]*\\])+\\s*$``."""
+    end = len(text)
+    while end > 0 and text[end - 1].isspace():
+        end -= 1
     changed = False
-    while s.endswith("]"):
-        lb = s.rfind("[", 0, len(s) - 1)
+    while end > 0 and text[end - 1] == "]":
+        rb = end - 1
+        seg_start = text.rfind("]", 0, rb) + 1
+        lb = -1
+        cur = text.find("[", seg_start, rb)
+        while cur != -1:
+            if _TRAILING_TAG_HEAD_RE.match(text, cur + 1, rb) is not None:
+                lb = cur
+                break
+            cur = text.find("[", cur + 1, rb)
         if lb < 0:
             break
-        inner = s[lb + 1 : -1]
-        if "]" in inner or not _TRAILING_TAG_HEAD_RE.match(inner):
-            break
-        s = s[:lb].rstrip()
+        end = lb
+        while end > 0 and text[end - 1].isspace():
+            end -= 1
         changed = True
-    return s if changed else text
+    return text[:end] if changed else text
 
 
 def _strip_term_dim_tail(text: str) -> str:
@@ -175,9 +184,11 @@ _SSH_CMD_TITLE_RE = re.compile(
     r'(?P<bin>ssh(?:\.exe)?|autossh|mosh(?:-client)?|slogin|et)(?(q)")(?P<rest>(?:\s+.*)?)$',
     re.IGNORECASE,
 )
-# Hook/TUI middle-dot cwd: only inspect the first segment after the first `·`
-# (supports `claude [#id8] · ~/repos/foo · <title> [@devbox]` and legacy `claude · ~/repos/foo [#id8] [@devbox]`,
-# while never matching free-text session titles after the second `·` such as `demo · /rename 失效`).
+# Hook/TUI middle-dot cwd: only inspect the first segment after the first `·`.
+# Matches legacy/custom full-path titles (`claude · ~/repos/foo [#id8] [@devbox]`,
+# `claude [#id8] · ~/repos/foo [@devbox]`) and home/root basenames (`~` or `/`); current
+# hooks emit basename-only `<repo>` segments (relying on the `[#id8]` token for routing),
+# and free-text titles after the second `·` (e.g. `demo · /rename 失效`) are never matched.
 _MIDDOT_CWD_RE = re.compile(
     r"^[^·\r\n]*·\s*(?P<cwd>~(?:/[^\r\n\[·]*)?(?=$|[\s\[·])|/[^\r\n\[·]*)"
 )

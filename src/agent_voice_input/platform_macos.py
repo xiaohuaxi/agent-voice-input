@@ -213,7 +213,6 @@ def read_mac_shim_source(swift_source: Path = MAC_SHIM_DIR) -> str:
 SOUND_MAP = {"start": "Tink.aiff", "stop": "Pop.aiff", "focus": "Glass.aiff", "error": "Basso.aiff"}
 
 _APPLE_SEP = "\x1f"
-_TERM_DIM_RE = re.compile(r"\s*(?:[—–-]|\s)\s*\d+\s*[×x]\s*\d+(?=\s|$)")
 _AVF_AUDIO_DEV_RE = re.compile(r"\[(\d+)\]\s+(.+?)\s*$")
 _OSA_CODE_RE = re.compile(r"\s\((-\d+)\)\s*\Z")
 
@@ -1041,8 +1040,60 @@ def run_macos_key_test(
 _normalize_title_for_drift = normalize_terminal_title_for_drift
 
 
+def _strip_term_dim_tokens(text: str) -> str:
+    """Linear-time O(N) equivalent of ``re.sub(r"\\s*(?:[—–-]|\\s)\\s*\\d+\\s*[×x]\\s*\\d+(?=\\s|$)", "", text)``."""
+    if ("x" not in text and "×" not in text) or not any(ch.isdecimal() for ch in text):
+        return text
+    n = len(text)
+    parts: list[str] | None = None
+    bound = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch != "x" and ch != "×":
+            i += 1
+            continue
+        r = i + 1
+        while r < n and text[r].isspace():
+            r += 1
+        d2_start = r
+        while r < n and text[r].isdecimal():
+            r += 1
+        if r == d2_start or (r < n and not text[r].isspace()):
+            i = r
+            continue
+        l = i
+        while l > bound and text[l - 1].isspace():
+            l -= 1
+        d1_end = l
+        while l > bound and text[l - 1].isdecimal():
+            l -= 1
+        if l == d1_end:
+            i = r
+            continue
+        ws_right = l
+        while l > bound and text[l - 1].isspace():
+            l -= 1
+        if l > bound and text[l - 1] in ("—", "–", "-"):
+            l -= 1
+            while l > bound and text[l - 1].isspace():
+                l -= 1
+        elif l == ws_right:
+            i = r
+            continue
+        if parts is None:
+            parts = []
+        parts.append(text[bound:l])
+        bound = r
+        i = r
+    if parts is None:
+        return text
+    parts.append(text[bound:])
+    return "".join(parts)
+
+
 def _normalize_tmux_title_for_drift(title: str) -> str:
-    return _normalize_title_for_drift(_TERM_DIM_RE.sub("", title))
+    return _normalize_title_for_drift(_strip_term_dim_tokens(title))
 
 
 _CLAUDE_DESKTOP_CLOUD_CHAT_RE = re.compile(r"^/chat/([^/\s]+)/?$", re.IGNORECASE)
@@ -2882,33 +2933,35 @@ class MacOSPlatform(JsonlShimMixin):
             else:
                 t_hint = _extract_session_hint(t_title)
                 r_hint = _extract_session_hint(r_title)
-                if t_hint is not None or r_hint is not None:
-                    r_raw_ax = (resolved.raw_ax_title or "").strip(_TITLE_ASCII_WS)
-                    t_outer_norm = _normalize_tmux_title_for_drift(t_title)
-                    r_title_norm = _normalize_tmux_title_for_drift(r_title)
-                    tmux_appended_tag = bool(
+                if t_hint is not None and r_hint is not None:
+                    if not session_tokens_match(t_hint.session_token, r_hint.session_token):
+                        return True
+                elif t_hint is not None or r_hint is not None:
+                    tmux_appended_tag = False
+                    if (
                         t_hint is None
                         and r_hint is not None
-                        and _extract_session_hint(trigger_win.raw_ax_title) is None
                         and bool(getattr(resolved, "tmux_title_appended", False))
                         and bool(resolved.tmux_pane)
                         and not resolved.tty_ambiguous
                         and not resolved.surface_id
-                        and bool(t_outer_norm)
-                        and r_title_norm.startswith(t_outer_norm + " ")
-                        and (
-                            not r_raw_ax
-                            or (
-                                _extract_session_hint(r_raw_ax) is None
-                                and _normalize_tmux_title_for_drift(r_raw_ax) == t_outer_norm
+                        and _extract_session_hint(trigger_win.raw_ax_title) is None
+                    ):
+                        t_outer_norm = _normalize_tmux_title_for_drift(t_title)
+                        r_title_norm = _normalize_tmux_title_for_drift(r_title)
+                        r_raw_ax = (resolved.raw_ax_title or "").strip(_TITLE_ASCII_WS)
+                        tmux_appended_tag = bool(
+                            t_outer_norm
+                            and r_title_norm.startswith(t_outer_norm + " ")
+                            and (
+                                not r_raw_ax
+                                or (
+                                    _extract_session_hint(r_raw_ax) is None
+                                    and _normalize_tmux_title_for_drift(r_raw_ax) == t_outer_norm
+                                )
                             )
                         )
-                    )
-                    if not tmux_appended_tag and (
-                        t_hint is None
-                        or r_hint is None
-                        or not session_tokens_match(t_hint.session_token, r_hint.session_token)
-                    ):
+                    if not tmux_appended_tag:
                         return True
                 else:
                     norm_fn = (

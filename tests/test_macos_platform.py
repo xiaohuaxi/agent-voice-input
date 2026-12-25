@@ -10579,6 +10579,198 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             finally:
                 plat.close()
 
+    def test_strip_term_dim_tokens_equivalence_and_origin_conflict_linear_time(self) -> None:
+        import random
+        import re
+        from agent_voice_input import platform_macos as pmac
+        from agent_voice_input.platform_macos import _strip_term_dim_tokens
+
+        old_dim_re = re.compile(r"\s*(?:[—–-]|\s)\s*\d+\s*[×x]\s*\d+(?=\s|$)")
+        samples = [
+            "",
+            "plain title without x",
+            "tmux - bash",
+            "80x24",
+            " 80x24",
+            "-80x24",
+            "repo — 80×24",
+            "repo — 80×24 — zsh",
+            "repo - 120x40 tail",
+            "repo 80x24 120x40 tail",
+            "repo 80x24-120x40 tail",
+            "repo 80x24x10",
+            "repo  -  80 x 24 ",
+            "repo --80x24",
+            "repo - 80x24a",
+            "repo x 24",
+            "repo 80 x",
+            "repo80x24",
+            "repo – 100 × 30 – claude [#12345678]",
+        ]
+        for s in samples:
+            self.assertEqual(_strip_term_dim_tokens(s), old_dim_re.sub("", s), msg=repr(s))
+
+        rng = random.Random(20260301)
+        pieces = [
+            "",
+            " ",
+            "  ",
+            "\t",
+            "\u00a0",
+            "-",
+            "–",
+            "—",
+            "x",
+            "×",
+            "X",
+            "0",
+            "80",
+            "24",
+            "foo",
+            "80x24",
+            " - 80×24",
+            " -- ",
+        ]
+        for _ in range(2_000):
+            s = "".join(rng.choices(pieces, k=rng.randint(1, 12)))
+            self.assertEqual(_strip_term_dim_tokens(s), old_dim_re.sub("", s), msg=repr(s))
+
+        # Non-tail dimensions are stripped while preserving surrounding text.
+        self.assertEqual(_strip_term_dim_tokens("repo — 80×24 — zsh"), "repo — zsh")
+        self.assertEqual(_strip_term_dim_tokens("repo 80x24 120x40 tail"), "repo tail")
+
+        # 1,000-char whitespace + truncated UUID title on real MacOSPlatform.origin_resolution_conflicted():
+        # 1) both sides carry session tokens -> short-circuit without title normalization (< 50ms)
+        # 2) tmux_title_appended path -> exercises linear-time _normalize_tmux_title_for_drift (< 50ms)
+        uid_a = "550e8400-e29b-41d4-a716-"
+        uid_b = "660e8400-e29b-41d4-a716-"
+        pad_a = " " * (1000 - len("proj") - len(uid_a) - 3)
+        long_title_a = f"proj{pad_a}{uid_a}..."
+        long_title_b = f"proj{pad_a}{uid_b}..."
+        self.assertEqual(len(long_title_a), 1000)
+
+        plat = MacOSPlatform(Config())
+        try:
+            trig_same = ForegroundWindow(
+                hwnd=1,
+                process="Terminal",
+                title=long_title_a,
+                bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                pid=101,
+                ax_trusted=True,
+                app_instances=1,
+            )
+            res_same = ForegroundWindow(
+                hwnd=1,
+                process="Terminal",
+                title=long_title_a,
+                bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                pid=101,
+                ax_trusted=True,
+                app_instances=1,
+            )
+            res_diff = ForegroundWindow(
+                hwnd=1,
+                process="Terminal",
+                title=long_title_b,
+                bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                pid=101,
+                ax_trusted=True,
+                app_instances=1,
+            )
+            res_no_token = ForegroundWindow(
+                hwnd=1,
+                process="Terminal",
+                title="proj plain",
+                bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                pid=101,
+                ax_trusted=True,
+                app_instances=1,
+            )
+
+            with mock.patch.object(
+                pmac,
+                "_normalize_tmux_title_for_drift",
+                wraps=pmac._normalize_tmux_title_for_drift,
+            ) as spy_norm:
+                t0 = time.perf_counter()
+                self.assertFalse(plat.origin_resolution_conflicted(trig_same, res_same))
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(elapsed_ms, 50.0, msg=f"ReDoS regression: {elapsed_ms:.2f}ms")
+                self.assertTrue(plat.origin_resolution_conflicted(trig_same, res_diff))
+                self.assertTrue(plat.origin_resolution_conflicted(trig_same, res_no_token))
+                self.assertEqual(spy_norm.call_count, 0)
+
+            # Force _normalize_tmux_title_for_drift on 1,000-char whitespace + x + truncated UUID via tmux_title_appended
+            outer_pad = " " * (1000 - len("tmux ") - len(" — 80×24"))
+            outer_long = f"tmux {outer_pad} — 80×24"
+            self.assertEqual(len(outer_long), 1000)
+            trig_tmux = ForegroundWindow(
+                hwnd=2,
+                process="Terminal",
+                title=outer_long,
+                bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                pid=102,
+                ax_trusted=True,
+                app_instances=1,
+                raw_ax_title=outer_long,
+            )
+            res_tmux = ForegroundWindow(
+                hwnd=2,
+                process="Terminal",
+                title=f"{outer_long} {uid_a}...",
+                bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                pid=102,
+                ax_trusted=True,
+                app_instances=1,
+                tmux_pane="%1",
+                tmux_title_appended=True,
+                raw_ax_title=outer_long,
+            )
+            t1 = time.perf_counter()
+            self.assertFalse(plat.origin_resolution_conflicted(trig_tmux, res_tmux))
+            tmux_elapsed_ms = (time.perf_counter() - t1) * 1000.0
+            self.assertLess(tmux_elapsed_ms, 50.0, msg=f"tmux norm regression: {tmux_elapsed_ms:.2f}ms")
+
+            # Long whitespace followed by a failing dimension suffix (e.g. `80x24a`):
+            # old regex backtracks O(N^2) (~1,350ms on 1,000 chars); linear scanner must stay < 50ms.
+            fail_pad = " " * (1000 - len("tmux ") - len("80x24a"))
+            outer_fail = f"tmux {fail_pad}80x24a"
+            self.assertEqual(len(outer_fail), 1000)
+            t2 = time.perf_counter()
+            self.assertEqual(pmac._normalize_tmux_title_for_drift(outer_fail), "tmux 80x24a")
+            fail_norm_ms = (time.perf_counter() - t2) * 1000.0
+            self.assertLess(fail_norm_ms, 50.0, msg=f"failing-suffix norm regression: {fail_norm_ms:.2f}ms")
+
+            trig_fail = ForegroundWindow(
+                hwnd=3,
+                process="Terminal",
+                title=outer_fail,
+                bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                pid=103,
+                ax_trusted=True,
+                app_instances=1,
+                raw_ax_title=outer_fail,
+            )
+            res_fail = ForegroundWindow(
+                hwnd=3,
+                process="Terminal",
+                title=f"{outer_fail} {uid_a}...",
+                bundle_id=APPLE_TERMINAL_BUNDLE_ID,
+                pid=103,
+                ax_trusted=True,
+                app_instances=1,
+                tmux_pane="%2",
+                tmux_title_appended=True,
+                raw_ax_title=outer_fail,
+            )
+            t3 = time.perf_counter()
+            self.assertFalse(plat.origin_resolution_conflicted(trig_fail, res_fail))
+            fail_conflict_ms = (time.perf_counter() - t3) * 1000.0
+            self.assertLess(fail_conflict_ms, 50.0, msg=f"failing-suffix conflict regression: {fail_conflict_ms:.2f}ms")
+        finally:
+            plat.close()
+
 
 if __name__ == "__main__":
     unittest.main()

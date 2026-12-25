@@ -1391,6 +1391,101 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                 self.assertEqual(hit["cwd"], os.path.realpath(str(repo_a)), msg=stale_title)
                 self.assertNotEqual(hit.get("session_id"), sib_sid, msg=stale_title)
 
+    def test_remote_foreground_tail_strippers_equivalence_and_linear_time(self) -> None:
+        import random
+        import re
+        from agent_voice_input.remote_foreground import _strip_term_dim_tail, _strip_trailing_tags
+
+        old_dim_re = re.compile(r"(?:\s*[—–]\s*|\s+-\s+|\s+)\d+\s*[×x]\s*\d+\s*$")
+        old_tag_re = re.compile(
+            r"(?:\s*\[(?:#|§|@|(?:agy|gemini|claude|codex):)[^\]]*\])+\s*$",
+            re.IGNORECASE,
+        )
+
+        # 1. _strip_term_dim_tail direct cases & deterministic differential fuzz
+        dim_samples = [
+            "",
+            "   ",
+            "user@node:~/repo",
+            "user@node:~/repo — 120×40",
+            "user@node:~/repo – 80 x 24   ",
+            "user@node:~/repo - 80x24",
+            "user@node:~/repo-80x24",
+            "user@node:~/repo 80x24",
+            "user@node:~/repo 80x24a",
+            "80x24",
+            " 80x24",
+            "—80×24",
+            " - 80x24",
+            "user@node:~/repo — 80×24 — zsh",
+        ]
+        for s in dim_samples:
+            self.assertEqual(_strip_term_dim_tail(s), old_dim_re.sub("", s), msg=repr(s))
+
+        rng = random.Random(20260302)
+        dim_parts = ["", " ", "  ", "\t", "—", "–", "-", "80", "24", "×", "x", "X", "repo", "a", "80x24"]
+        for _ in range(2_000):
+            s = "".join(rng.choices(dim_parts, k=rng.randint(1, 10)))
+            self.assertEqual(_strip_term_dim_tail(s), old_dim_re.sub("", s), msg=repr(s))
+
+        # 2. _strip_trailing_tags direct cases (including nested `[` inside tag content) & differential fuzz
+        tag_samples = [
+            "",
+            "   ",
+            "user@node:~/repo   ",
+            "user@node:~/repo [#12345678] [@box]",
+            "user@node:~/repo [§abcdef12] [CLAUDE:12345678]   ",
+            "user@node:~/repo [agy:1234] [gemini:5678] [codex:90ab]",
+            "user@node:~/repo [#fix[1]",
+            "user@node:~/repo [#fix[#2]",
+            "user@node:~/repo [foo [#2]",
+            "user@node:~/repo [foo] [#2]",
+            "user@node:~/repo [#a] [bad [#b]",
+            "user@node:~/repo [plain]",
+            "[#only]",
+            "  [#only]  ",
+        ]
+        for s in tag_samples:
+            self.assertEqual(_strip_trailing_tags(s), old_tag_re.sub("", s), msg=repr(s))
+
+        self.assertEqual(_strip_trailing_tags("user@node:~/repo [#fix[1]"), "user@node:~/repo")
+        self.assertEqual(_strip_trailing_tags("user@node:~/repo [#fix[#2]"), "user@node:~/repo")
+        self.assertEqual(_strip_trailing_tags("user@node:~/repo [foo [#2]"), "user@node:~/repo [foo")
+        self.assertEqual(_strip_trailing_tags("user@node:~/repo   "), "user@node:~/repo   ")
+
+        tag_parts = [
+            "",
+            " ",
+            "\t",
+            "[",
+            "]",
+            "#",
+            "§",
+            "@",
+            "agy:",
+            "AGY:",
+            "gemini:",
+            "claude:",
+            "codex:",
+            "foo",
+            "[#1]",
+            "[@box]",
+            "[#fix[1]",
+            "[#fix[#2]",
+            "[plain]",
+        ]
+        for _ in range(2_000):
+            s = "".join(rng.choices(tag_parts, k=rng.randint(1, 10)))
+            self.assertEqual(_strip_trailing_tags(s), old_tag_re.sub("", s), msg=repr(s))
+
+        # 3. Linear-time guard: 4,000 consecutive trailing tags must finish well under 50ms
+        many_tags = "user@node:~/repo" + (" [#12345678]" * 4000)
+        t0 = time.perf_counter()
+        stripped = _strip_trailing_tags(many_tags)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(stripped, "user@node:~/repo")
+        self.assertLess(elapsed_ms, 50.0, msg=f"O(N^2) regression in _strip_trailing_tags: {elapsed_ms:.2f}ms")
+
 
 if __name__ == "__main__":
     unittest.main()
