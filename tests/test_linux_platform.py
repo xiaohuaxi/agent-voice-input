@@ -1935,7 +1935,7 @@ class TestLinuxDelivery(unittest.TestCase):
             self.assertFalse(plat._clip_restore_pending)
             self.assertTrue(plat._clip_restore_inflight)
             in_flush_read.set()
-            release_flush.wait(timeout=2.0)
+            release_flush.wait(timeout=15.0)
             return b"speech-flush"
 
         def _track_write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
@@ -1981,7 +1981,7 @@ class TestLinuxDelivery(unittest.TestCase):
 
                     c_th = threading.Thread(target=_do_close, daemon=True)
                     c_th.start()
-                    self.assertTrue(in_flush_read.wait(timeout=2.0), "close() did not enter sync flush readback")
+                    self.assertTrue(in_flush_read.wait(timeout=10.0), "close() did not enter sync flush readback")
                     self.assertEqual(cancel_probe_states, [(False, True)])
 
                     # Launch a concurrent persistent write while sync flush is running -> MUST block in cv.wait!
@@ -1995,16 +1995,16 @@ class TestLinuxDelivery(unittest.TestCase):
                     pw_th = threading.Thread(target=_do_persist, daemon=True)
                     pw_th.start()
                     self.assertTrue(
-                        persist_entered_wait.wait(timeout=2.0),
+                        persist_entered_wait.wait(timeout=10.0),
                         "concurrent persistent write did not wait for close() sync flush",
                     )
                     self.assertFalse(persist_done.is_set())
 
                     release_flush.set()
-                    self.assertTrue(close_done.wait(timeout=3.0))
-                    self.assertTrue(persist_done.wait(timeout=3.0))
-                    c_th.join(timeout=3.0)
-                    pw_th.join(timeout=3.0)
+                    self.assertTrue(close_done.wait(timeout=10.0))
+                    self.assertTrue(persist_done.wait(timeout=10.0))
+                    c_th.join(timeout=10.0)
+                    pw_th.join(timeout=10.0)
                     self.assertTrue(pw_ok[0])
                     self.assertFalse(tmr.is_alive())
                     self.assertFalse(plat._clip_restore_inflight)

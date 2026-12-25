@@ -1123,9 +1123,12 @@ if _SYNC:
             rel_f = _SYNC_PATH / "release_stage2"
             if hold_f.exists():
                 _touch("stage2_blocked", raw)
-                dl = time.monotonic() + 12.0
+                dl = time.monotonic() + 45.0
                 while time.monotonic() < dl and not rel_f.exists():
                     time.sleep(0.01)
+                if not rel_f.exists():
+                    raise RuntimeError("S89 hold_stage2 timed out before explicit release_stage2")
+                _touch("stage2_released", raw)
             return RefinerResult(f"refined:{raw}", "deepseek", "s89-refiner", 2, "")
 
         def close(self):
@@ -1318,19 +1321,23 @@ if _SYNC:
             t_out = threading.Thread(target=_read_rst_stdout, daemon=True)
             t_err.start()
             t_out.start()
-            self.assertTrue(waiting_seen.wait(timeout=8.0), f"restart did not print waiting up to: {stderr_lines!r}")
+            self.assertTrue(waiting_seen.wait(timeout=15.0), f"restart did not print waiting up to: {stderr_lines!r}")
             self.assertIsNone(rst_proc.poll(), "restart exited prematurely while Stage 2 was blocked")
             self.assertTrue(_pid_alive(pid2))
 
             # Release Stage 2 -> restart completes seamlessly with new PID and single delivery
             _touch_marker(sync_dir, "release_stage2")
             rc_rst2 = rst_proc.wait(timeout=15.0)
-            t_out.join(timeout=3.0)
-            t_err.join(timeout=3.0)
+            t_out.join(timeout=10.0)
+            t_err.join(timeout=10.0)
             rst_out = "".join(stdout_chunks)
             self._reap_proc(rst_proc)
             rst_proc = None
             self.assertEqual(rc_rst2, 0, f"restart after Stage 2 drain failed: out={rst_out!r} err={''.join(stderr_lines)!r}")
+            self.assertTrue(
+                (sync_dir / "stage2_released").is_file(),
+                "Stage 2 blocker must be released explicitly via release_stage2, not timeout",
+            )
 
             st3 = probe_daemon_status(rt_dir, timeout_sec=3.0)
             self.assertTrue(st3.get("ok"), st3)

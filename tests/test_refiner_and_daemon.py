@@ -8412,7 +8412,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 handler.wfile.write(f"{len(partial):x}\r\n".encode("ascii") + partial + b"\r\n")
                 handler.wfile.flush()
                 first_delta_received.set()
-                release_server_hang.wait(timeout=5.0)
+                release_server_hang.wait(timeout=15.0)
                 handler.close_connection = True
                 return
             _LocalResponsesServer.send_sse_200(
@@ -8444,7 +8444,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     daemon.handle_trigger("toggle")
                     daemon._last_trigger_ts = -1e9
                     s1 = daemon.handle_trigger("toggle")
-                    self.assertTrue(first_delta_received.wait(timeout=2.0))
+                    self.assertTrue(first_delta_received.wait(timeout=10.0))
 
                     t_c0 = time.monotonic()
                     c_resp = daemon.handle_cancel()
@@ -8453,7 +8453,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     self.assertEqual(c_resp["cancelled_ids"], [s1["seq_id"]])
                     # handle_cancel() caps its commit-drain wait_for() at 250ms while _commit_worker_loop
                     # runs save_failed_audio() (os.fsync); under CI disk jitter a single fsync can hit that
-                    # 250ms cap, so bound well below the 5s server hang / 10s HTTP timeout instead of 150ms.
+                    # 250ms cap, so bound well below the 15s server hang / 10s HTTP timeout instead of 150ms.
                     self.assertLess(cancel_ms, 1000.0, f"cancel took too long: {cancel_ms:.1f}ms")
                     self.assertEqual(daemon.state, "idle")
                     self.assertEqual(daemon.handle_control({"cmd": "status"})["pending_count"], 0)
@@ -8463,7 +8463,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
                     # If handle_cancel() returned at its 250ms wait cap while fsync was still finishing,
                     # wait briefly for _commit_worker_loop to publish the cancelled summary & stashed WAV.
-                    cancel_dl = time.monotonic() + 3.0
+                    cancel_dl = time.monotonic() + 10.0
                     while time.monotonic() < cancel_dl and daemon.last_result.get("seq_id") != s1["seq_id"]:
                         time.sleep(0.01)
                     self.assertEqual(daemon.last_result["skipped_reason"], "cancelled")
@@ -8479,7 +8479,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     daemon.handle_trigger("toggle")
                     daemon._last_trigger_ts = -1e9
                     s2 = daemon.handle_trigger("toggle")
-                    deadline = time.monotonic() + 2.0
+                    deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline and daemon.last_result.get("seq_id") != s2["seq_id"]:
                         time.sleep(0.02)
                     self.assertTrue(daemon.last_result["ok"], daemon.last_result)
@@ -8516,7 +8516,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 handler.wfile.write(b'{"partial":')
                 handler.wfile.flush()
                 ka_hang_entered.set()
-                ka_release.wait(timeout=5.0)
+                ka_release.wait(timeout=15.0)
                 handler.close_connection = True
                 return
             _LocalResponsesServer.send_json(handler, 200, {"choices": [{"message": {"content": "干净响应"}}]})
@@ -8558,10 +8558,10 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 th = threading.Thread(target=_bg_req, daemon=True)
                 th.start()
                 try:
-                    self.assertTrue(ka_hang_entered.wait(timeout=3.0))
+                    self.assertTrue(ka_hang_entered.wait(timeout=10.0))
                     t0 = time.monotonic()
                     self.assertTrue(tok.cancel("cancelled"))
-                    th.join(timeout=2.0)
+                    th.join(timeout=10.0)
                     self.assertFalse(th.is_alive())
                     self.assertLess((time.monotonic() - t0) * 1000.0, 1000.0)
                     self.assertEqual(len(err_box), 1)
@@ -8574,14 +8574,14 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                             method="POST",
                             headers={"Content-Type": "application/json"},
                             body=b"{}",
-                            timeout_sec=3.0,
+                            timeout_sec=10.0,
                         )
                     )
                     self.assertEqual(r2.status, 200)
                     self.assertEqual(srv_ka.accepted_conns, 2)
                 finally:
                     ka_release.set()
-                    th.join(timeout=3.0)
+                    th.join(timeout=10.0)
         finally:
             ka_release.set()
             _KEEPALIVE_POOL.close_all()
@@ -14777,12 +14777,12 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     self._n += 1
                     idx = self._n
                 if idx == 1:
-                    self._chunk2_entered.wait(timeout=2.0)
+                    self._chunk2_entered.wait(timeout=10.0)
                     self._chunk1_done.set()
                     return AsrResult("第一段", "openrouter", "microsoft/mai-transcribe-2.5", 10, False, retries=2)
                 if idx == 2:
                     self._chunk2_entered.set()
-                    self._chunk1_done.wait(timeout=2.0)
+                    self._chunk1_done.wait(timeout=10.0)
                     raise AsrError(
                         "openrouter audio/transcriptions HTTP 429 (rate_limited)",
                         retry_kind="rate_limit",
@@ -14791,7 +14791,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 ev = threading.Event()
                 if cancel_token is not None:
                     with cancel_token.on_cancel(ev.set):
-                        ev.wait(timeout=2.0)
+                        ev.wait(timeout=10.0)
                 raise AsrError("ASR request cancelled", retry_kind="never")
 
         st_multi = _Stage1State(t_total0=time.monotonic())
@@ -14840,7 +14840,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 daemon.handle_trigger("toggle")
                 daemon._last_trigger_ts = -1e9
                 daemon.handle_trigger("toggle")
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:
                     if daemon.state == "idle" and daemon.last_result:
                         break
@@ -14888,7 +14888,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 daemon2.handle_trigger("toggle")
                 daemon2._last_trigger_ts = -1e9
                 daemon2.handle_trigger("toggle")
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:
                     if daemon2.state == "idle" and daemon2.last_result:
                         break
@@ -14952,27 +14952,27 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                         self._n += 1
                         idx = self._n
                     if idx == 1:
-                        chunk2_waiting.wait(timeout=2.0)
+                        chunk2_waiting.wait(timeout=10.0)
                         chunk1_finished.set()
                         return AsrResult("第一段", "doubao", "bigmodel", 10, False, retries=2)
                     if idx == 2:
                         chunk2_waiting.set()
-                        chunk1_finished.wait(timeout=2.0)
+                        chunk1_finished.wait(timeout=10.0)
                         ev = threading.Event()
                         assert cancel_token is not None
                         with cancel_token.on_cancel(ev.set):
                             chunk2_armed.set()
-                            ev.wait(timeout=2.0)
+                            ev.wait(timeout=10.0)
                         raise OperationCancelled("cancelled", retries_used=1)
                     ev = threading.Event()
                     if cancel_token is not None:
                         with cancel_token.on_cancel(ev.set):
-                            ev.wait(timeout=2.0)
+                            ev.wait(timeout=10.0)
                     raise OperationCancelled("cancelled")
 
             def _cancel_after_chunk1() -> None:
-                chunk1_finished.wait(timeout=2.0)
-                chunk2_armed.wait(timeout=2.0)
+                chunk1_finished.wait(timeout=10.0)
+                chunk2_armed.wait(timeout=10.0)
                 cancel_tok.cancel("cancelled")
 
             cancel_th = threading.Thread(target=_cancel_after_chunk1, daemon=True)
@@ -14990,7 +14990,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                         state_out=st_cancel,
                     )
             finally:
-                cancel_th.join(timeout=2.0)
+                cancel_th.join(timeout=10.0)
             self.assertEqual(st_cancel.asr_chunks, 3)
             self.assertEqual(len(st_cancel.asr_chunk_secs), 3)
             self.assertEqual(st_cancel.asr_retries, 3)

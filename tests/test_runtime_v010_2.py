@@ -144,11 +144,11 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
             t1.start()
             child: subprocess.Popen[bytes] | None = None
             try:
-                deadline = time.monotonic() + 3.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:
                     if d1.sock_path.exists():
                         try:
-                            st_resp = send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
+                            st_resp = send_control_command(rt, {"cmd": "status"}, timeout_sec=10.0)
                             if st_resp.get("ok"):
                                 break
                         except Exception:
@@ -186,7 +186,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 self.assertEqual(ctx_err.exception.pid, os.getpid())
                 self.assertTrue(d1.sock_path.exists())
                 self.assertTrue(d1.pid_path.exists())
-                st_after = send_control_command(rt, {"cmd": "status"}, timeout_sec=3.0)
+                st_after = send_control_command(rt, {"cmd": "status"}, timeout_sec=10.0)
                 self.assertTrue(st_after.get("ok"))
 
                 # Unstarted offline instance close() also leaves active runtime files untouched
@@ -215,8 +215,8 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
 
                 # Shut down d1 while `child` is STILL alive: lock must release cleanly and daemon.lock is NOT unlinked
                 lock_ino_before = d1.lock_path.stat().st_ino
-                send_control_command(rt, {"cmd": "shutdown"}, timeout_sec=3.0)
-                t1.join(timeout=3.0)
+                send_control_command(rt, {"cmd": "shutdown"}, timeout_sec=10.0)
+                t1.join(timeout=10.0)
                 self.assertFalse(t1.is_alive())
                 self.assertTrue(d1.lock_path.is_file())
                 self.assertEqual(d1.lock_path.stat().st_ino, lock_ino_before)
@@ -242,10 +242,10 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
             finally:
                 if child is not None and child.poll() is None:
                     child.terminate()
-                    child.wait(timeout=3.0)
+                    child.wait(timeout=10.0)
                 d1.close()
                 if t1.is_alive():
-                    t1.join(timeout=2.0)
+                    t1.join(timeout=10.0)
 
             # Symlink guard on daemon.lock
             rt_sym = ensure_secure_dir(Path(td) / "rt_sym")

@@ -1163,7 +1163,7 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
 
             def _slow_archive(**kw):
                 archive_entered.set()
-                archive_release.wait(timeout=3.0)
+                archive_release.wait(timeout=15.0)
                 try:
                     return real_run(**kw)
                 finally:
@@ -1188,10 +1188,10 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
                 daemon.handle_trigger("toggle")
                 daemon._last_trigger_ts = -1e9
                 res_stop = daemon.handle_trigger("toggle")
-                dl = time.monotonic() + 3.0
+                dl = time.monotonic() + 10.0
                 while time.monotonic() < dl and daemon.last_result.get("seq_id") != res_stop["seq_id"]:
                     time.sleep(0.01)
-                self.assertTrue(archive_entered.wait(timeout=3.0))
+                self.assertTrue(archive_entered.wait(timeout=10.0))
 
                 wait_called = threading.Event()
                 orig_wait_archives = daemon.wait_pending_archives
@@ -1471,10 +1471,10 @@ class Batch3ADiagAndStatusTests(unittest.TestCase):
                     daemon.handle_trigger("toggle")
                     daemon._last_trigger_ts = -1e9
                     r_stop = daemon.handle_trigger("toggle")
-                    deadline = time.monotonic() + 3.0
+                    deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline and daemon.last_result.get("seq_id") != r_stop["seq_id"]:
                         time.sleep(0.01)
-                    daemon.wait_pending_archives(timeout_sec=3.0)
+                    daemon.wait_pending_archives(timeout_sec=10.0)
 
                     # Direct _append_diag path (covers any non-_record_result_locked callers)
                     daemon._append_diag({"seq_id": 99, "ok": False, "skipped_reason": "cancelled"})
@@ -1502,10 +1502,10 @@ class Batch3ADiagAndStatusTests(unittest.TestCase):
                     with contextlib.redirect_stderr(stderr_buf):
                         srv_thread.start()
                         try:
-                            got_ready = srv_ready.wait(timeout=2.0)
+                            got_ready = srv_ready.wait(timeout=10.0)
                         finally:
                             daemon._stop_evt.set()
-                            srv_thread.join(timeout=3.0)
+                            srv_thread.join(timeout=10.0)
                     self.assertFalse(srv_thread.is_alive(), "serve_forever thread did not stop cleanly")
                     self.assertEqual(srv_err, [], f"serve_forever raised: {srv_err!r}")
                     self.assertTrue(got_ready, "serve_forever did not emit daemon ready log line")

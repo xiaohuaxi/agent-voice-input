@@ -1410,18 +1410,18 @@ class TmuxRealIsolatedIntegrationTests(unittest.TestCase):
         self._client_proc = None
         if proc is not None:
             try:
-                proc.wait(timeout=2.0)
+                proc.wait(timeout=10.0)
             except subprocess.TimeoutExpired:
                 try:
                     proc.terminate()
-                    proc.wait(timeout=1.0)
+                    proc.wait(timeout=10.0)
                 except subprocess.TimeoutExpired:
                     try:
                         proc.kill()
                     except OSError:
                         pass
                     try:
-                        proc.wait(timeout=1.0)
+                        proc.wait(timeout=10.0)
                     except subprocess.SubprocessError:
                         pass
                 except OSError:

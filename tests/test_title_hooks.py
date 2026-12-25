@@ -1478,13 +1478,37 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
             s = "".join(rng.choices(tag_parts, k=rng.randint(1, 10)))
             self.assertEqual(_strip_trailing_tags(s), old_tag_re.sub("", s), msg=repr(s))
 
-        # 3. Linear-time guard: 4,000 consecutive trailing tags must finish well under 50ms
-        many_tags = "user@node:~/repo" + (" [#12345678]" * 4000)
+        # 3. Linear-time O(N) guards (wide 1.5s CI headroom, still >2.5x below quadratic regressions):
+        # (a) Long prefix + 50,000 trailing tags catches O(N^2) per-iteration string slicing
+        #     (O(N) index scan ~40ms under branch coverage; single-copy `text = text[:end]` takes >4.3s
+        #     and double-copy `s = s[:lb].rstrip()` takes >10s even without coverage).
+        prefix = "a" * 5_000_000
+        many_tags = prefix + (" [#12345678]" * 50_000)
         t0 = time.perf_counter()
         stripped = _strip_trailing_tags(many_tags)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.assertEqual(stripped, "user@node:~/repo")
-        self.assertLess(elapsed_ms, 50.0, msg=f"O(N^2) regression in _strip_trailing_tags: {elapsed_ms:.2f}ms")
+        elapsed_slice_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertTrue(
+            stripped == prefix,
+            msg=f"unexpected stripped result length: {len(stripped)} != {len(prefix)}",
+        )
+        self.assertLess(
+            elapsed_slice_ms,
+            1500.0,
+            msg=f"O(N^2) slicing regression in _strip_trailing_tags: {elapsed_slice_ms:.2f}ms",
+        )
+
+        # (b) 8,000 tags followed by a non-matching tail catches O(N^2) regex backtracking
+        #     (O(N) exits in <1ms; old trailing-tag regex takes >3.5s).
+        backtrack_input = "user@node:~/repo" + (" [#12345678]" * 8_000) + " tail"
+        t1 = time.perf_counter()
+        untouched = _strip_trailing_tags(backtrack_input)
+        elapsed_bt_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertEqual(untouched, backtrack_input)
+        self.assertLess(
+            elapsed_bt_ms,
+            1500.0,
+            msg=f"O(N^2) backtracking regression in _strip_trailing_tags: {elapsed_bt_ms:.2f}ms",
+        )
 
 
 if __name__ == "__main__":

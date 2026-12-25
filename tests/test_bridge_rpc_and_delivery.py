@@ -122,21 +122,22 @@ class TestShimRpcAndEnsureShim(unittest.TestCase):
 
         def _slow_factory() -> list[str]:
             entered_build.set()
-            release_build.wait(timeout=5.0)
+            release_build.wait(timeout=15.0)
             return [sys.executable, "-u", "-c", ok_script]
 
         bridge = _TestShimBridge(_slow_factory, graceful=True)
+        bridge._shim_ready_timeout = 15.0
         try:
             t0 = time.monotonic()
             res_cold = bridge._shim_rpc({"cmd": "ping"}, timeout_sec=0.12)
             dt = time.monotonic() - t0
             self.assertIsNone(res_cold)
             self.assertLess(dt, 1.5, f"hot-path _ensure_shim must fast-fail at deadline ({dt:.3f}s)")
-            self.assertTrue(entered_build.wait(timeout=1.0), "background ensure must have started")
+            self.assertTrue(entered_build.wait(timeout=10.0), "background ensure must have started")
 
             # Once cold build finishes in background, subsequent hot-path RPC hits the ready shim.
             release_build.set()
-            res_warm = bridge._shim_rpc({"cmd": "ping"}, timeout_sec=3.0)
+            res_warm = bridge._shim_rpc({"cmd": "ping"}, timeout_sec=15.0)
             self.assertIsNotNone(res_warm)
             self.assertTrue(res_warm.get("ok"))
         finally:

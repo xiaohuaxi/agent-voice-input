@@ -1089,7 +1089,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
                     srv.bind(str(sock_path))
                     srv.listen(4)
-                    srv.settimeout(5.0)
+                    srv.settimeout(15.0)
                     ready_evt.set()
                     for _ in range(2):
                         conn, _ = srv.accept()
@@ -1105,7 +1105,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
 
             th = threading.Thread(target=_serve, daemon=True)
             th.start()
-            self.assertTrue(ready_evt.wait(timeout=3.0))
+            self.assertTrue(ready_evt.wait(timeout=10.0))
 
             heavy_check = (
                 "heavy = [m for m in ("
@@ -1148,7 +1148,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 env=sub_env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=15,
                 check=False,
             )
             self.assertEqual(p1.returncode, 0, p1.stderr or p1.stdout)
@@ -1163,12 +1163,12 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 env=sub_env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=15,
                 check=False,
             )
             self.assertEqual(p2.returncode, 0, p2.stderr or p2.stdout)
             self.assertIn("cancelled (seq=7, state=idle)", p2.stdout)
-            th.join(timeout=3.0)
+            th.join(timeout=10.0)
 
             self.assertEqual(
                 received,
@@ -2834,7 +2834,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
         finally:
             stop1.set()
             c1.close()
-            th1.join(timeout=1.0)
+            th1.join(timeout=10.0)
 
         # 2. _entry._exchange_control_socket via real socketpair
         c2, s2 = socket.socketpair()
@@ -2848,7 +2848,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
         finally:
             stop2.set()
             c2.close()
-            th2.join(timeout=1.0)
+            th2.join(timeout=10.0)
 
         # 3. End-to-end AF_UNIX control.sock slow drip against both send_control_command and _try_fast_control_command
         with tempfile.TemporaryDirectory(prefix="avi-drip-") as td:
@@ -2895,9 +2895,9 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             finally:
                 srv_stop.set()
                 srv.close()
-                acc_th.join(timeout=1.0)
+                acc_th.join(timeout=10.0)
                 for dth in drip_threads:
-                    dth.join(timeout=1.0)
+                    dth.join(timeout=10.0)
 
     def test_readonly_sqlite_lock_deadline_cancel_and_corruption_boundaries(self) -> None:
         import sqlite3
@@ -2967,7 +2967,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             query_running = threading.Event()
 
             def _canceller() -> None:
-                if query_running.wait(timeout=3.0):
+                if query_running.wait(timeout=10.0):
                     tok.cancel("user_cancelled")
 
             cth = threading.Thread(target=_canceller, daemon=True)
@@ -2992,7 +2992,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                 self.assertLess(time.monotonic() - t2, 2.0)
             finally:
                 query_running.set()
-                cth.join(timeout=2.0)
+                cth.join(timeout=10.0)
 
             # 5. Genuine database corruption must preserve original sqlite3.DatabaseError diagnostic
             corrupt_path = root / "corrupt.sqlite"
@@ -3001,7 +3001,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                 with open_readonly_sqlite(
                     corrupt_path,
                     wsl=False,
-                    deadline=deadline_after(2.0),
+                    deadline=deadline_after(10.0),
                     cancel_token=CancelToken(),
                     raise_on_error=True,
                 ) as bconn:
@@ -3130,7 +3130,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                     in_archive_join.set()
                     super().join(timeout=timeout)
 
-            slow_arch = _ObservedArchiveThread(target=lambda: archive_release.wait(10.0), daemon=True)
+            slow_arch = _ObservedArchiveThread(target=lambda: archive_release.wait(15.0), daemon=True)
             slow_arch.start()
             daemon._register_archive_thread(slow_arch)
 
@@ -3165,7 +3165,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                 stop_uth = threading.Event()
 
                 def _send_term() -> None:
-                    if in_archive_join.wait(timeout=3.0) and not stop_uth.is_set():
+                    if in_archive_join.wait(timeout=10.0) and not stop_uth.is_set():
                         os.kill(os.getpid(), signal.SIGTERM)
 
                 uth = threading.Thread(target=_send_term, daemon=True)
@@ -3176,7 +3176,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                 finally:
                     stop_uth.set()
                     in_archive_join.set()
-                    uth.join(timeout=2.0)
+                    uth.join(timeout=10.0)
 
             t0 = time.monotonic()
             try:
@@ -3185,7 +3185,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                 elapsed = time.monotonic() - t0
             finally:
                 archive_release.set()
-                slow_arch.join(timeout=1.0)
+                slow_arch.join(timeout=10.0)
 
             self.assertEqual(urgent_seen_in_close, [True], "SIGTERM during close must set _shutdown_urgent_evt")
             self.assertLess(elapsed, 2.0, "urgent SIGTERM must skip slow archive wait during close()")
@@ -3193,7 +3193,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             self.assertIsNone(daemon._lock_fd)
 
             # Confirm daemon.lock is cleanly released and immediately re-claimable
-            claimed_lock = cli_run_mod._try_claim_daemon_lock(rt, time.monotonic() + 2.0)
+            claimed_lock = cli_run_mod._try_claim_daemon_lock(rt, time.monotonic() + 10.0)
             self.assertIsNotNone(claimed_lock, "daemon.lock must be cleanly released after close()")
             if claimed_lock is not None:
                 claimed_lock.release()

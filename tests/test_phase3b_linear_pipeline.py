@@ -666,6 +666,7 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
         entered_lock = threading.Lock()
         entered_n = [0]
         release_refine = threading.Event()
+        release_refine_timed_out: list[bool] = []
 
         class _FastAsr(BaseAsrProvider):
             provider_name = "dashscope"
@@ -687,7 +688,9 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                     entered_n[0] += 1
                     if entered_n[0] >= 2:
                         both_in_refine.set()
-                release_refine.wait(timeout=3.0)
+                if not release_refine.wait(timeout=30.0):
+                    release_refine_timed_out.append(True)
+                    raise RuntimeError("release_refine blocker timed out before explicit release")
                 return RefinerResult(text="不应落字", provider="openai", model="gpt-test", latency_ms=5)
 
         # Case A: batch cancel of 2 voiced utterances; shutdown arrives during 1st stash -> BOTH must be saved.
@@ -714,7 +717,7 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 u1 = daemon.handle_trigger("toggle", win)
                 daemon.handle_trigger("toggle", win)
                 u2 = daemon.handle_trigger("toggle", win)
-                self.assertTrue(both_in_refine.wait(timeout=2.0))
+                self.assertTrue(both_in_refine.wait(timeout=15.0))
 
                 orig_stash = daemon._stash_task_wav_once
                 stashed_seqs: list[int] = []
@@ -747,6 +750,11 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
             finally:
                 release_refine.set()
                 daemon.close()
+            self.assertEqual(
+                release_refine_timed_out,
+                [],
+                "HoldRefiner must be released explicitly, not via blocker timeout",
+            )
 
         # Case B: worker catches OperationCancelled after user cancel won and _stop_evt is already set.
         with tempfile.TemporaryDirectory(prefix="avi-p3-p0b-") as td:
@@ -803,7 +811,7 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 daemon._finalize_cancelled_utterance = _spy_fin  # type: ignore[method-assign]
                 daemon.handle_trigger("toggle", win)
                 u1 = daemon.handle_trigger("toggle", win)
-                self.assertTrue(worker_finished.wait(timeout=2.0))
+                self.assertTrue(worker_finished.wait(timeout=15.0))
                 self.assertEqual(sync_hud_args, [False])
                 self.assertEqual(daemon.last_result.get("seq_id"), int(u1["seq_id"]))
                 self.assertEqual(daemon.last_result.get("skipped_reason"), "cancelled")

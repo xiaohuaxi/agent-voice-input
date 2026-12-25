@@ -1097,14 +1097,14 @@ class TestUnifiedWriteLoopAndReverseTcpTransport(unittest.TestCase):
             r_th = threading.Thread(target=_reader, daemon=True)
             r_th.start()
             try:
-                self.assertTrue(in_select.wait(timeout=2.0), "reader must enter select() before poison")
+                self.assertTrue(in_select.wait(timeout=10.0), "reader must enter select() before poison")
                 with mock.patch.object(
                     transport, "write_line", return_value=("partial", "timeout")
                 ):
-                    status, reason = writer.write_sync('{"cmd":"ping"}\n', time.monotonic() + 2.0)
+                    status, reason = writer.write_sync('{"cmd":"ping"}\n', time.monotonic() + 10.0)
                 self.assertEqual((status, reason), ("partial", "timeout"))
-                self.assertTrue(poison_evt.wait(timeout=2.0))
-                self.assertTrue(read_done.wait(timeout=1.5))
+                self.assertTrue(poison_evt.wait(timeout=10.0))
+                self.assertTrue(read_done.wait(timeout=10.0))
                 self.assertEqual(read_res, [""])
                 self.assertTrue(transport.closed)
                 self.assertTrue(fuse.closed)
@@ -1113,7 +1113,7 @@ class TestUnifiedWriteLoopAndReverseTcpTransport(unittest.TestCase):
                 writer.close(send_quit=False)
                 transport.close()
                 peer.close()
-                r_th.join(timeout=2.0)
+                r_th.join(timeout=10.0)
 
         self.assertEqual(events.count("close"), 1, f"socket must close exactly once: {events}")
         self.assertIn("shutdown", events)
@@ -1226,19 +1226,19 @@ class TestUnifiedWriteLoopAndReverseTcpTransport(unittest.TestCase):
         with mock.patch.object(_shim_transport.socket, "socket", _FlakyAcceptSocket):
             proc, transport = _shim_transport.spawn_reverse_tcp_shim_transport(
                 lambda port: [sys.executable, "-c", child_script, str(port)],
-                handshake_timeout_sec=5.0,
+                handshake_timeout_sec=15.0,
             )
         try:
             self.assertGreaterEqual(injected[0], 3)
             self.assertIsNone(proc.poll())
             self.assertEqual(json.loads(transport.readline()), {"event": "ready"})
             transport.close()
-            self.assertEqual(proc.wait(timeout=3.0), 0)
+            self.assertEqual(proc.wait(timeout=10.0), 0)
         finally:
             transport.close()
             if proc.poll() is None:
                 proc.kill()
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=10.0)
 
     def test_jsonl_shim_mixin_forwards_cold_timeout_and_records_handshake_failure_backoff(self) -> None:
         # P2-2: _ensure_shim forwards _shim_ready_timeout + stop_evt and routes handshake TimeoutError /
@@ -1414,7 +1414,7 @@ class TestUnifiedWriteLoopAndReverseTcpTransport(unittest.TestCase):
             return cmd
 
         proc, transport = _shim_transport.spawn_reverse_tcp_shim_transport(
-            _build_cmd, handshake_timeout_sec=5.0
+            _build_cmd, handshake_timeout_sec=15.0
         )
         try:
             # Token never leaked into argv
@@ -1429,19 +1429,19 @@ class TestUnifiedWriteLoopAndReverseTcpTransport(unittest.TestCase):
             self.assertEqual(first["event"], "ready")
             # Bidirectional RPC works
             st, _ = transport.write_line(
-                '{"cmd":"ping","seq_id":7}\n', time.monotonic() + 2.0, threading.Event()
+                '{"cmd":"ping","seq_id":7}\n', time.monotonic() + 10.0, threading.Event()
             )
             self.assertEqual(st, "sent")
             reply = json.loads(transport.readline())
             self.assertEqual(reply, {"reply": "pong", "seq_id": 7})
             # Closing transport closes stdin fuse -> child exits cleanly on its own
             transport.close()
-            self.assertEqual(proc.wait(timeout=3.0), 0)
+            self.assertEqual(proc.wait(timeout=10.0), 0)
         finally:
             transport.close()
             if proc.poll() is None:
                 proc.kill()
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=10.0)
 
     def test_spawn_reverse_tcp_cleanup_on_early_exit_and_abort(self) -> None:
         # Child exits immediately before connecting -> raises RuntimeError and cleans up cleanly

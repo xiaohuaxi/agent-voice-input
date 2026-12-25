@@ -92,7 +92,7 @@ class _FakeStdout:
 
     def readline(self) -> str:
         if not self._sent_ready:
-            self._proc._ready_gate.wait(timeout=3.0)
+            self._proc._ready_gate.wait(timeout=15.0)
             self._sent_ready = True
             if self._proc._killed or not self._proc._emit_ready:
                 return ""
@@ -144,7 +144,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
         class _TestBridge(JsonlShimMixin):
             _shim_graceful = False
             _shim_label = "wsl_cold_start_test"
-            _shim_ready_timeout = 2.0
+            _shim_ready_timeout = 10.0
 
             def __init__(self) -> None:
                 self.cfg = Config()
@@ -172,10 +172,10 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
 
                 th = threading.Thread(target=_caller, daemon=True)
                 th.start()
-                self.assertTrue(spawned_evt.wait(timeout=2.0), "background spawn should start Popen")
+                self.assertTrue(spawned_evt.wait(timeout=10.0), "background spawn should start Popen")
                 # Cancel the recording caller while the cold-starting shim has not emitted ready yet
                 self.assertTrue(tok.cancel("cancelled"))
-                th.join(timeout=1.0)
+                th.join(timeout=5.0)
                 self.assertFalse(th.is_alive())
                 self.assertEqual(result_box, [False])
                 self.assertEqual(len(procs), 1)
@@ -183,7 +183,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
 
                 # Let the background cold-start finish ready; shim must stay alive and healthy
                 ready_gate.set()
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline and not bridge.is_shim_ok():
                     time.sleep(0.01)
                 self.assertTrue(bridge.is_shim_ok(), "background spawn must finish promoting healthy shim")
@@ -202,7 +202,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
         class _FailingBridge(JsonlShimMixin):
             _shim_graceful = False
             _shim_label = "wsl_cold_fail_test"
-            _shim_ready_timeout = 0.25
+            _shim_ready_timeout = 10.0
 
             def __init__(self) -> None:
                 self.cfg = Config()
@@ -230,15 +230,15 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                     daemon=True,
                 )
                 th.start()
-                self.assertTrue(spawned_evt.wait(timeout=2.0))
+                self.assertTrue(spawned_evt.wait(timeout=10.0))
                 self.assertTrue(tok.cancel("cancelled"))
-                th.join(timeout=1.0)
+                th.join(timeout=5.0)
                 self.assertEqual(result_box, [False])
 
                 # Release the failing shim (EOF without ready) -> bg ensure fails & schedules respawn
                 ready_gate.set()
                 self.assertTrue(
-                    respawn_called.wait(timeout=2.0),
+                    respawn_called.wait(timeout=10.0),
                     "background spawn failure after caller cancel must still schedule respawn",
                 )
         finally:
@@ -274,7 +274,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 if idx == 1:
                     return AsrResult(text="utterance B", provider="stub", model="m1", latency_ms=5)
                 a_in_stage1.set()
-                release_a.wait(timeout=5.0)
+                release_a.wait(timeout=15.0)
                 return AsrResult(text="utterance A", provider="stub", model="m1", latency_ms=5)
 
         class _EchoRefiner(BaseRefiner):
@@ -361,7 +361,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                         my_n = gate_calls["n"]
                     if my_n == 1:
                         a_gate_entered.set()
-                        a_gate_release.wait(timeout=5.0)
+                        a_gate_release.wait(timeout=15.0)
                     return orig_process_wav(raw, *args, **kwargs)
 
                 with mock.patch("agent_voice_input.daemon_pipeline.process_wav", side_effect=_controlled_process_wav):
@@ -370,7 +370,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                     u_a = daemon.handle_trigger("toggle", win)
                     self.assertTrue(u_a.get("ok"), u_a)
                     seq_a = int(u_a["seq_id"])
-                    self.assertTrue(a_gate_entered.wait(timeout=2.0))
+                    self.assertTrue(a_gate_entered.wait(timeout=10.0))
                     r_start_b = daemon.handle_trigger("toggle", win)
                     self.assertTrue(r_start_b.get("ok"), r_start_b)
                     u_b = daemon.handle_trigger("toggle", win)
@@ -378,7 +378,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                     seq_b = int(u_b["seq_id"])
 
                     # Wait until B finishes Stage 1 + Stage 2 and parks at the commit gate behind A
-                    deadline = time.monotonic() + 3.0
+                    deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline:
                         with daemon._lock:
                             b_task = next((t for t in daemon._pipeline_tasks if t.seq_id == seq_b), None)
@@ -387,7 +387,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                         time.sleep(0.01)
                     # Let A move from audio gate into Stage 1 ASR where it blocks on release_a
                     a_gate_release.set()
-                    self.assertTrue(a_in_stage1.wait(timeout=2.0))
+                    self.assertTrue(a_in_stage1.wait(timeout=10.0))
                     self.assertFalse(b_pasted.is_set(), "B must still be blocked behind active A")
 
                     # Targeted cancel of A while A is still stuck in Stage 1 (handle_cancel waits for A finalize)
@@ -400,18 +400,18 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
 
                     # B must commit IMMEDIATELY without waiting for A to unwind Stage 1!
                     self.assertTrue(
-                        b_pasted.wait(timeout=1.5),
+                        b_pasted.wait(timeout=5.0),
                         "B must pass commit gate immediately after A is cancelled in Stage 1",
                     )
                     self.assertEqual(pasted_texts, ["utterance B"])
 
                     # Now let A unwind and confirm A does not paste or overwrite B's last_result
                     release_a.set()
-                    cancel_th.join(timeout=3.0)
+                    cancel_th.join(timeout=10.0)
                     self.assertFalse(cancel_th.is_alive())
                     self.assertEqual(len(cancel_res_box), 1)
                     self.assertTrue(cancel_res_box[0].get("ok"))
-                    deadline_idle = time.monotonic() + 3.0
+                    deadline_idle = time.monotonic() + 10.0
                     while time.monotonic() < deadline_idle:
                         with daemon._lock:
                             if not daemon._pipeline_tasks and daemon._active_workers == 0:

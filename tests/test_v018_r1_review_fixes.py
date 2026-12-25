@@ -509,7 +509,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                     "tmp = dst.with_suffix('.tmp')\n"
                     "tmp.write_text(str(os.getpid()), encoding='utf-8')\n"
                     "os.replace(tmp, dst)\n"
-                    "time.sleep(30.0)\n",
+                    "time.sleep(60.0)\n",
                     encoding="utf-8",
                 )
             else:
@@ -517,7 +517,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 slow_ffmpeg = write_fake_cli_script(
                     root,
                     "slow_ffmpeg.sh",
-                    posix_body=f'printf "%s" "$$" > "{ready_tmp}" && mv "{ready_tmp}" "{ready_file}"\nexec sleep 30\n',
+                    posix_body=f'printf "%s" "$$" > "{ready_tmp}" && mv "{ready_tmp}" "{ready_file}"\nexec sleep 60\n',
                     mode=0o700,
                 )
                 slow_py = None
@@ -548,6 +548,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                         ffmpeg_bin=str(slow_ffmpeg),
                         stop_evt=stop_evt,
                         shutdown_grace_sec=0.15,
+                        transcode_timeout_sec=45.0,
                     )
                 )
 
@@ -568,14 +569,13 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 ffmpeg_started.set()
                 return p
 
-            t0 = time.monotonic()
             th: threading.Thread | None = None
             with mock.patch("agent_voice_input.audio_proc.subprocess.Popen", side_effect=_tracking_popen):
                 try:
                     th = threading.Thread(target=_worker)
                     th.start()
-                    self.assertTrue(ffmpeg_started.wait(timeout=3.0), "slow ffmpeg did not start")
-                    ready_dl = time.monotonic() + 3.0
+                    self.assertTrue(ffmpeg_started.wait(timeout=15.0), "slow ffmpeg did not start")
+                    ready_dl = time.monotonic() + 15.0
                     while not ready_file.is_file() and time.monotonic() < ready_dl:
                         time.sleep(0.01)
                     self.assertTrue(ready_file.is_file(), "slow ffmpeg did not reach blocking wait")
@@ -590,8 +590,9 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                         spawned_procs[0].poll(),
                         "slow ffmpeg exited before stop_evt was signaled (false green)",
                     )
+                    t0 = time.monotonic()
                     stop_evt.set()
-                    th.join(timeout=3.0)
+                    th.join(timeout=10.0)
                     elapsed = time.monotonic() - t0
 
                     self.assertFalse(th.is_alive())
@@ -611,13 +612,13 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                                 except OSError:
                                     pass
                                 try:
-                                    proc.wait(timeout=2.0)
+                                    proc.wait(timeout=5.0)
                                 except subprocess.TimeoutExpired:
                                     pass
 
                     _reap_spawned()
                     if th is not None and th.is_alive():
-                        th.join(timeout=3.0)
+                        th.join(timeout=10.0)
                     _reap_spawned()
             self.assertEqual(len(res_holder), 1)
             audio_p, tr_p = res_holder[0]
@@ -1612,7 +1613,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             def _hook_reg(th: threading.Thread) -> None:
                 orig_reg(th)
                 archive_registered.set()
-                allow_commit_continue.wait(timeout=3.0)
+                allow_commit_continue.wait(timeout=15.0)
 
             daemon._register_archive_thread = _hook_reg  # type: ignore[method-assign]
             try:
@@ -1620,17 +1621,17 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                     daemon.handle_trigger("toggle")
                     daemon._last_trigger_ts = -1e9
                     daemon.handle_trigger("toggle")
-                    self.assertTrue(archive_registered.wait(timeout=3.0), "archive should be registered after delivery")
+                    self.assertTrue(archive_registered.wait(timeout=15.0), "archive should be registered after delivery")
                     # Trigger shutdown right after delivery+archive registration, before _append_diag runs
                     hud_events.clear()
                     close_th = threading.Thread(target=daemon.close)
                     close_th.start()
-                    dl = time.monotonic() + 2.0
+                    dl = time.monotonic() + 10.0
                     while time.monotonic() < dl and not daemon._stop_evt.is_set():
                         time.sleep(0.005)
                     self.assertTrue(daemon._stop_evt.is_set())
                     allow_commit_continue.set()
-                    close_th.join(timeout=5.0)
+                    close_th.join(timeout=15.0)
                     self.assertFalse(close_th.is_alive())
             finally:
                 allow_commit_continue.set()

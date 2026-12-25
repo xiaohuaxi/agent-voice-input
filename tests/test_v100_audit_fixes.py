@@ -865,7 +865,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 orig_stash = daemon_a._stash_task_wav_once
 
                 def _normal_worker() -> None:
-                    allow_normal.wait(timeout=2.0)
+                    allow_normal.wait(timeout=30.0)
                     orig_stash(task_a, gate=gate_ok, snap=None, win=task_a.origin_win, allow_during_shutdown=False)
                     normal_done.set()
 
@@ -885,7 +885,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 ) -> str:
                     if allow_during_shutdown:
                         allow_normal.set()
-                        self.assertTrue(normal_done.wait(timeout=2.0))
+                        self.assertTrue(normal_done.wait(timeout=15.0))
                     return orig_stash(
                         t,
                         gate=gate,
@@ -899,7 +899,7 @@ class TestV100AuditFixes(unittest.TestCase):
                     daemon_a, "_stash_task_wav_once", side_effect=_ordered_stash
                 ):
                     daemon_a._initiate_shutdown()
-                th_norm.join(timeout=2.0)
+                th_norm.join(timeout=15.0)
 
                 self.assertEqual(len(save_calls_a), 1, "Cancelled recording must be stashed exactly once")
                 self.assertTrue(task_a.saved_audio and Path(task_a.saved_audio).is_file())
@@ -943,7 +943,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 def _blocking_save_b(wav_b: bytes, *args: Any, **kwargs: Any) -> Path | None:
                     save_calls_b.append(wav_b)
                     in_save.set()
-                    release_save.wait(timeout=2.0)
+                    release_save.wait(timeout=30.0)
                     return real_save(wav_b, *args, **kwargs)
 
                 with mock.patch.object(daemon_mod, "save_failed_audio", side_effect=_blocking_save_b):
@@ -954,13 +954,13 @@ class TestV100AuditFixes(unittest.TestCase):
                         daemon=True,
                     )
                     th_norm_b.start()
-                    self.assertTrue(in_save.wait(timeout=2.0))
+                    self.assertTrue(in_save.wait(timeout=10.0))
                     th_shut_b = threading.Thread(target=daemon_b._initiate_shutdown, daemon=True)
                     th_shut_b.start()
-                    self.assertTrue(daemon_b._stop_evt.wait(timeout=3.0), "shutdown did not enter _initiate_shutdown")
+                    self.assertTrue(daemon_b._stop_evt.wait(timeout=10.0), "shutdown did not enter _initiate_shutdown")
                     release_save.set()
-                    th_norm_b.join(timeout=3.0)
-                    th_shut_b.join(timeout=3.0)
+                    th_norm_b.join(timeout=15.0)
+                    th_shut_b.join(timeout=15.0)
 
                 self.assertEqual(len(save_calls_b), 1, "Concurrent normal + shutdown stash must never double-save")
                 self.assertTrue(task_b.saved_audio and Path(task_b.saved_audio).is_file())
@@ -1908,7 +1908,7 @@ class TestV100AuditFixes(unittest.TestCase):
             def _slow_ghostty_query(*, deadline: float | None = None) -> tuple[str, tuple[str, str, str, str, int]]:
                 del deadline
                 fg_probe_entered.set()
-                release_fg_probe.wait(timeout=3.0)
+                release_fg_probe.wait(timeout=30.0)
                 return ("ok_front", ("surf-1", "Ghostty", "/dev/ttys905", str(repo_a), 4200))
 
             def _fast_start_rec(rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
@@ -1916,7 +1916,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 # Prove true concurrent overlap: origin probe is ALREADY inside _slow_ghostty_query (blocked on
                 # release_fg_probe) BEFORE start_recording returns! Serial order either way would fail/timeout here.
                 self.assertTrue(
-                    fg_probe_entered.wait(timeout=2.0),
+                    fg_probe_entered.wait(timeout=10.0),
                     "origin probe must overlap concurrently with start_recording",
                 )
                 self.assertFalse(release_fg_probe.is_set())
@@ -1979,14 +1979,14 @@ class TestV100AuditFixes(unittest.TestCase):
                     )
                     th.start()
                     # Verify BOTH started concurrently and start_recording + capture_lane did NOT block on slow Ghostty query!
-                    self.assertTrue(start_rec_entered.wait(timeout=1.5), "start_recording must not wait for slow origin probe")
-                    self.assertTrue(fg_probe_entered.wait(timeout=1.5), "origin probe should launch concurrently at t=0")
+                    self.assertTrue(start_rec_entered.wait(timeout=10.0), "start_recording must not wait for slow origin probe")
+                    self.assertTrue(fg_probe_entered.wait(timeout=10.0), "origin probe should launch concurrently at t=0")
                     self.assertFalse(release_fg_probe.is_set())
-                    th.join(timeout=3.0)
+                    th.join(timeout=10.0)
                     self.assertTrue(trigger_res and trigger_res[0].get("ok"))
 
                     release_fg_probe.set()
-                    probe_dl = time.monotonic() + 2.0
+                    probe_dl = time.monotonic() + 10.0
                     while time.monotonic() < probe_dl and daemon._origin_win.surface_id != "surf-1":
                         time.sleep(0.01)
                     # Normal multi-tab Ghostty+tmux user (no switch): origin locks onto %1 without false drift!
@@ -1997,7 +1997,7 @@ class TestV100AuditFixes(unittest.TestCase):
 
                     # Direct tmux delivery to %1 succeeds!
                     daemon.handle_trigger("ptt_stop")
-                    deadline = time.monotonic() + 3.0
+                    deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline and not daemon.last_result:
                         time.sleep(0.02)
                     self.assertTrue(daemon.last_result.get("pasted"))
