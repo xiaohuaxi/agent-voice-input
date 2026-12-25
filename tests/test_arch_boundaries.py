@@ -93,7 +93,6 @@ _CTYPES_ALLOWLIST: frozenset[str] = frozenset(
 POSIX_ONLY_TEST_MODULES: frozenset[str] = frozenset(
     {
         "tests.test_cli_pipeline_diagnose_v010",
-        "tests.test_cold_start_fallback",
         "tests.test_daemon_multiprocess_e2e",
         "tests.test_grokbot_session",  # macOS-only Grok Bot paths exceed Win32 MAX_PATH under %TEMP%
         "tests.test_linux_cli_and_entry",

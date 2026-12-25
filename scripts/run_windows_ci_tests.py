@@ -67,6 +67,7 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_title_hooks",
     "tests.test_regress_matrix",
     "tests.test_resume_routing_and_diag",
+    "tests.test_cold_start_fallback",
     "tests.test_wave1_bundle3_asr_audio",
     "tests.test_wave1_bundle4_refiner_cache",
     "tests.test_refiner_fast_optin",

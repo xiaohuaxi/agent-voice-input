@@ -24,6 +24,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input import _remote_probe as rp_mod  # noqa: E402
+from agent_voice_input import session_ctx as sctx_mod  # noqa: E402
 from agent_voice_input import prompts as prompts_mod  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
@@ -62,6 +63,81 @@ from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.workspace_ctx import BUILTIN_AGENT_HOTWORDS, SessionMatch  # noqa: E402
 from agent_voice_input._remote_probe import extract_prior_sessions_hotwords  # noqa: E402
 from agent_voice_input.workspace_agy import discover_antigravity_ide_prior_sessions  # noqa: E402
+
+
+def _win_base_subproc_env() -> dict[str, str]:
+    """Preserve minimal Windows OS/UTF-8 env vars required to launch subprocesses cleanly."""
+    if os.name != "nt":
+        return {}
+    base = {
+        k: os.environ[k]
+        for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "TEMP", "TMP")
+        if k in os.environ
+    }
+    base["PYTHONUTF8"] = "1"
+    base["PYTHONIOENCODING"] = "utf-8"
+    return base
+
+
+def _expected_norm_path(path: str | Path, *, resolve: bool = True) -> str:
+    """Independent stdlib path expectation (POSIX unchanged; Windows uppercase drive + forward slashes)."""
+    raw = os.path.realpath(str(path)) if resolve else str(path)
+    if os.name != "nt":
+        return raw
+    s = raw.replace("\\", "/")
+    if len(s) >= 2 and s[0].isalpha() and s[1] == ":":
+        s = s[0].upper() + s[1:]
+    if len(s) > 3 and s.endswith("/"):
+        s = s.rstrip("/")
+    return s
+
+
+def _posix_host_patch() -> contextlib.AbstractContextManager[object]:
+    """Patch is_wsl_or_posix_host=True ONLY on native Windows; POSIX runs the native unpatched path."""
+    if os.name != "nt":
+        return contextlib.nullcontext()
+    return patch.object(sctx_mod._os_compat, "is_wsl_or_posix_host", return_value=True)
+
+
+def _isolated_git_env(home: Path) -> dict[str, str]:
+    """Hermetic Git subprocess env blocking host GIT_* overrides, global/system gitconfig, hooks, and GPG sign."""
+    env = {
+        k: v
+        for k, v in _win_base_subproc_env().items()
+        if not k.upper().startswith("GIT_")
+    }
+    env.update(
+        {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+    )
+    if os.name == "nt" and "PATHEXT" in os.environ:
+        env["PATHEXT"] = os.environ["PATHEXT"]
+    return env
+
+
+@contextlib.contextmanager
+def _isolated_git_os_environ():
+    """Temporarily scrub all host GIT_* env overrides from os.environ for in-process git readers (e.g. run_probe)."""
+    cleaned = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith("GIT_")
+    }
+    cleaned["GIT_CONFIG_NOSYSTEM"] = "1"
+    cleaned["GIT_CONFIG_GLOBAL"] = os.devnull
+    cleaned["GIT_ATTR_NOSYSTEM"] = "1"
+    with patch.dict(os.environ, cleaned, clear=True):
+        yield
 
 
 def _make_voiced_wav(duration_sec: float = 0.6, freq_hz: float = 440.0) -> bytes:
@@ -315,21 +391,22 @@ class TestColdStartConfigAndPrompts(unittest.TestCase):
     def test_config_cold_start_fallback_values_and_validation(self) -> None:
         self.assertEqual(Config().refiner.cold_start_fallback, "auto")
         with tempfile.TemporaryDirectory() as td:
+            iso_env = {"HOME": td, "USERPROFILE": td}
             for raw, expected in (("auto", "auto"), ("HOTWORDS", "hotwords"), ("Off", "off")):
                 p = Path(td) / f"cfg_{expected}.toml"
                 p.write_text(f'[refiner]\ncold_start_fallback = "{raw}"\n', encoding="utf-8")
-                cfg, _ = load_config(config_path=p, env={"HOME": td})
+                cfg, _ = load_config(config_path=p, env=iso_env)
                 self.assertEqual(cfg.refiner.cold_start_fallback, expected)
 
             p_bad = Path(td) / "bad.toml"
             p_bad.write_text('[refiner]\ncold_start_fallback = "always"\n', encoding="utf-8")
             with self.assertRaises(ConfigError):
-                load_config(config_path=p_bad, env={"HOME": td})
+                load_config(config_path=p_bad, env=iso_env)
 
             p_type = Path(td) / "bad_type.toml"
             p_type.write_text("[refiner]\ncold_start_fallback = 123\n", encoding="utf-8")
             with self.assertRaises(ConfigError):
-                load_config(config_path=p_type, env={"HOME": td})
+                load_config(config_path=p_type, env=iso_env)
 
         with self.assertRaises(ConfigError):
             from agent_voice_input.config import _validate_refiner_config
@@ -676,7 +753,7 @@ class TestColdStartLayer0Layer1Layer2AndEviction(unittest.TestCase):
             self.assertIn("alpha_service", asr.seen_contexts[0].hotwords)
             # Layer 0 has no active Agent session -> Stage 2 gets workspace files, NOT <prior_session_reference>
             blocks, final_blk, _, ws_cwd = ref.seen_calls[0]
-            self.assertEqual(ws_cwd, str(repo.resolve()))
+            self.assertEqual(ws_cwd, _expected_norm_path(repo))
             self.assertEqual(blocks, [])
             self.assertIn("alpha_service.py", final_blk)
 
@@ -1122,12 +1199,18 @@ class TestColdStartSshRemoteAndDiagnose(unittest.TestCase):
                 "cold_start_fallback": "auto",
             }
             probe_stdin = build_probe_stdin_payload(req)
+            sub_env = {
+                **_win_base_subproc_env(),
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "AVI_REMOTE_PROC_ROOT": str(Path(td) / "no_proc"),
+            }
             proc = subprocess.run(
                 [sys.executable, "-"],
                 input=probe_stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env={"HOME": str(home), "AVI_REMOTE_PROC_ROOT": str(Path(td) / "no_proc")},
+                env=sub_env,
                 timeout=15,
                 check=False,
             )
@@ -1225,7 +1308,7 @@ class TestColdStartSshRemoteAndDiagnose(unittest.TestCase):
             rt_dir = Path(td) / "rt"
             rt_dir.mkdir(parents=True, exist_ok=True)
             cfg = Config(refiner=RefinerConfig(provider="off"))
-            env = {"HOME": td}
+            env = {"HOME": td, "USERPROFILE": td}
 
             # Verify build_pipeline_summary + _sanitize_diag_record allowlist
             clean_ok = _sanitize_diag_record(
@@ -1376,16 +1459,17 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             win_ssh = ForegroundWindow(
                 1, "Ghostty", "claude [#deadbeef]", cwd=str(repo), pid=5000, bundle_id="com.mitchellh.ghostty"
             )
-            res_ssh = run_pipeline_once(
-                _make_voiced_wav(),
-                cfg=cfg,
-                tracker=tracker,
-                asr_provider=asr,
-                refiner=ref,
-                origin_window=win_ssh,
-                env=env,
-                dry_run=True,
-            )
+            with _posix_host_patch():
+                res_ssh = run_pipeline_once(
+                    _make_voiced_wav(),
+                    cfg=cfg,
+                    tracker=tracker,
+                    asr_provider=asr,
+                    refiner=ref,
+                    origin_window=win_ssh,
+                    env=env,
+                    dry_run=True,
+                )
             self.assertTrue(tracker.last_sync_remote_vetoed)
             self.assertEqual(res_ssh.ctx_fallback, "")
             self.assertEqual(ref.seen_calls[0][3], "")
@@ -1402,19 +1486,20 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             win_loc = ForegroundWindow(
                 2, "Ghostty", "claude [#deadbeef]", cwd=str(repo), pid=6000, bundle_id="com.mitchellh.ghostty"
             )
-            res_loc = run_pipeline_once(
-                _make_voiced_wav(),
-                cfg=cfg,
-                tracker=tracker,
-                asr_provider=asr_loc,
-                refiner=ref_loc,
-                origin_window=win_loc,
-                env=env,
-                dry_run=True,
-            )
+            with _posix_host_patch():
+                res_loc = run_pipeline_once(
+                    _make_voiced_wav(),
+                    cfg=cfg,
+                    tracker=tracker,
+                    asr_provider=asr_loc,
+                    refiner=ref_loc,
+                    origin_window=win_loc,
+                    env=env,
+                    dry_run=True,
+                )
             self.assertFalse(tracker.last_sync_remote_vetoed)
             self.assertEqual(res_loc.ctx_fallback, "prior_hotwords")
-            self.assertEqual(ref_loc.seen_calls[0][3], str(repo.resolve()))
+            self.assertEqual(ref_loc.seen_calls[0][3], _expected_norm_path(repo))
             self.assertIn("LocalSecretTokenController", asr_loc.seen_contexts[0].hotwords)
             tracker.close()
 
@@ -1608,22 +1693,23 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             )
             asr_a = _CaptureAsr()
             ref_a = _CaptureRefiner(cfg)
-            res_a = run_pipeline_once(
-                _make_voiced_wav(),
-                cfg=cfg,
-                tracker=tr_a,
-                asr_provider=asr_a,
-                refiner=ref_a,
-                origin_window=ForegroundWindow(
-                    1, "Ghostty", "claude [#deadbeef]", cwd=str(repo), pid=8000, bundle_id="com.mitchellh.ghostty"
-                ),
-                env=env,
-                dry_run=True,
-            )
+            with _posix_host_patch():
+                res_a = run_pipeline_once(
+                    _make_voiced_wav(),
+                    cfg=cfg,
+                    tracker=tr_a,
+                    asr_provider=asr_a,
+                    refiner=ref_a,
+                    origin_window=ForegroundWindow(
+                        1, "Ghostty", "claude [#deadbeef]", cwd=str(repo), pid=8000, bundle_id="com.mitchellh.ghostty"
+                    ),
+                    env=env,
+                    dry_run=True,
+                )
             # Unrelated tmux SSH client MUST NOT veto focused local window 8000!
             self.assertFalse(tr_a.last_sync_remote_vetoed)
             self.assertEqual(res_a.ctx_fallback, "prior_hotwords")
-            self.assertEqual(ref_a.seen_calls[0][3], str(repo.resolve()))
+            self.assertEqual(ref_a.seen_calls[0][3], _expected_norm_path(repo))
             tr_a.close()
 
             # Case B: Sole attached tmux client (PID 7000) is LOCAL, while focused window PID 9000 runs its OWN ssh!
@@ -1647,18 +1733,19 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             )
             asr_b = _CaptureAsr()
             ref_b = _CaptureRefiner(cfg)
-            res_b = run_pipeline_once(
-                _make_voiced_wav(),
-                cfg=cfg,
-                tracker=tr_b,
-                asr_provider=asr_b,
-                refiner=ref_b,
-                origin_window=ForegroundWindow(
-                    2, "Ghostty", "claude [#deadbeef]", cwd=str(repo), pid=9000, bundle_id="com.mitchellh.ghostty"
-                ),
-                env=env,
-                dry_run=True,
-            )
+            with _posix_host_patch():
+                res_b = run_pipeline_once(
+                    _make_voiced_wav(),
+                    cfg=cfg,
+                    tracker=tr_b,
+                    asr_provider=asr_b,
+                    refiner=ref_b,
+                    origin_window=ForegroundWindow(
+                        2, "Ghostty", "claude [#deadbeef]", cwd=str(repo), pid=9000, bundle_id="com.mitchellh.ghostty"
+                    ),
+                    env=env,
+                    dry_run=True,
+                )
             # Unrelated local tmux client MUST NOT skip window 9000's descendant SSH check!
             self.assertTrue(tr_b.last_sync_remote_vetoed)
             self.assertEqual(res_b.ctx_fallback, "")
@@ -1785,6 +1872,7 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             )
             tracker.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink / WSL /mnt guard only")
     def test_p2_agy_ide_evidence_respects_wsl_mnt_symlink_guard(self) -> None:
         from agent_voice_input import workspace_agy as ws_mod
 
@@ -1817,6 +1905,7 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             self.assertEqual(ev.ws_uris, ())
             self.assertEqual(ev.sys_cwds, (str(home / "repos" / "ok"),))
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink alias resolution only")
     def test_symlink_workspace_prior_discovery_across_realpath_and_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -1970,6 +2059,9 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
                 ["-private-var-folders-xx-repo"],
             )
 
+        if os.name == "nt":
+            return
+
         # 2) WSL2 zero-I/O /mnt/ guard during Claude project-dir alias scan
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -2020,20 +2112,14 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             self.assertEqual(touched_mnt, [])
             self.assertEqual([c["session_id"] for c in cands], ["wsl-sym-ok"])
 
+    @unittest.skipIf(shutil.which("git") is None, "git executable not available")
     def test_stage1_slot_purification_and_remote_warm_prior_hotwords(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _isolated_git_os_environ():
             base = Path(td)
             home = base / "home"
             repo = home / "repos" / "slotproj"
             repo.mkdir(parents=True, exist_ok=True)
-            git_env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": str(home),
-                "GIT_AUTHOR_NAME": "Test",
-                "GIT_AUTHOR_EMAIL": "t@example.com",
-                "GIT_COMMITTER_NAME": "Test",
-                "GIT_COMMITTER_EMAIL": "t@example.com",
-            }
+            git_env = _isolated_git_env(home)
             subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
             (repo / "base_init.py").write_text("x = 0\n", encoding="utf-8")
             subprocess.run(["git", "add", "base_init.py"], cwd=str(repo), env=git_env, check=True)
@@ -2049,7 +2135,17 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             cur_sid = "33333333-4444-5555-6666-777777777777"
             cur_path = _write_claude_jsonl(home, str(repo), cur_sid, warm_turns, mtime=now - 5)
 
-            env = {"HOME": str(home), "PATH": git_env["PATH"], "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            env = {
+                **_win_base_subproc_env(),
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "PATH": git_env["PATH"],
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_ATTR_NOSYSTEM": "1",
+                "WSL_DISTRO_NAME": "",
+                "WSL_INTEROP": "",
+            }
             tracker = SessionTracker(home_dir=home, proc_root=None, env=env, git_cache_ttl_sec=0.0)
             try:
                 # 1) Local warm session: turn_hw BEFORE git_hw[:10] (no bare stem dupes) BEFORE prior_hw
@@ -3034,34 +3130,40 @@ class TestCompactionMCUpgradeCommit2(unittest.TestCase):
             repo.mkdir(parents=True, exist_ok=True)
             no_proc = Path(td) / "no_proc"
             no_proc.mkdir(parents=True, exist_ok=True)
+            rt_dir = Path(td) / "rt"
+            iso_env = {"HOME": str(home), "USERPROFILE": str(home)}
 
-            # Build three realistic multi-compaction sequences (AGY, Claude, Codex)
-            import fcntl
+            # Build realistic multi-compaction sequences (AGY requires POSIX fcntl.flock; Claude & Codex run everywhere)
+            agy_lock_fd: int | None = None
+            cases: list[tuple[str, str, Path, list[str]]] = []
+            if os.name != "nt":
+                import fcntl
 
-            agy_sid = "aaaa1111-0000-4000-8000-111111111111"
-            agy_pres = home / ".gemini" / "antigravity-cli" / "presence"
-            agy_pres.mkdir(parents=True, exist_ok=True)
-            agy_lock_path = agy_pres / f"{agy_sid}.lock"
-            agy_lock_fd = os.open(str(agy_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(agy_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            agy_logs = home / ".gemini" / "antigravity-cli" / "brain" / agy_sid / ".system_generated" / "logs"
-            agy_logs.mkdir(parents=True, exist_ok=True)
-            agy_jf = agy_logs / "transcript_full.jsonl"
-            agy_lines = [
-                json.dumps({"source": "SYSTEM", "type": "SYSTEM_PROMPT", "content": f"Command Working Directory: {repo}"}),
-                *[
-                    json.dumps(
-                        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"<USER_REQUEST>AgyU{i} " + ("u" * 6000) + "</USER_REQUEST>"}
-                        if i % 2 == 0
-                        else {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"AgyA{i} " + ("a" * 6000)}
-                    )
-                    for i in range(10)
-                ],
-                json.dumps({"source": "SYSTEM", "type": "CHECKPOINT", "content": "# Resuming from a compaction\nprogress summary below:\n\n# Subagents\nnoise"}),
-                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>AgyAfterEmpty1</USER_REQUEST>"}),
-                json.dumps({"source": "SYSTEM", "type": "CHECKPOINT", "content": "# Resuming from a compaction\nprogress summary below:\nShortAgySummary"}),
-                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "AgyFinalAnswer"}),
-            ]
+                agy_sid = "aaaa1111-0000-4000-8000-111111111111"
+                agy_pres = home / ".gemini" / "antigravity-cli" / "presence"
+                agy_pres.mkdir(parents=True, exist_ok=True)
+                agy_lock_path = agy_pres / f"{agy_sid}.lock"
+                agy_lock_fd = os.open(str(agy_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(agy_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                agy_logs = home / ".gemini" / "antigravity-cli" / "brain" / agy_sid / ".system_generated" / "logs"
+                agy_logs.mkdir(parents=True, exist_ok=True)
+                agy_jf = agy_logs / "transcript_full.jsonl"
+                agy_lines = [
+                    json.dumps({"source": "SYSTEM", "type": "SYSTEM_PROMPT", "content": f"Command Working Directory: {repo}"}),
+                    *[
+                        json.dumps(
+                            {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"<USER_REQUEST>AgyU{i} " + ("u" * 6000) + "</USER_REQUEST>"}
+                            if i % 2 == 0
+                            else {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"AgyA{i} " + ("a" * 6000)}
+                        )
+                        for i in range(10)
+                    ],
+                    json.dumps({"source": "SYSTEM", "type": "CHECKPOINT", "content": "# Resuming from a compaction\nprogress summary below:\n\n# Subagents\nnoise"}),
+                    json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>AgyAfterEmpty1</USER_REQUEST>"}),
+                    json.dumps({"source": "SYSTEM", "type": "CHECKPOINT", "content": "# Resuming from a compaction\nprogress summary below:\nShortAgySummary"}),
+                    json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "AgyFinalAnswer"}),
+                ]
+                cases.append(("agy", agy_sid, agy_jf, agy_lines))
 
             cl_sid = "bbbb2222-0000-4000-8000-222222222222"
             cl_dir = home / ".claude" / "projects" / rp_mod.encode_claude_project_dir(str(repo))[0]
@@ -3092,16 +3194,17 @@ class TestCompactionMCUpgradeCommit2(unittest.TestCase):
                 json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "CxFinal"}]}}}),
             ]
 
-            cases = [
-                ("agy", agy_sid, agy_jf, agy_lines),
-                ("claude", cl_sid, cl_jf, cl_lines),
-                ("codex", cx_sid, cx_jf, cx_lines),
-            ]
+            cases.extend(
+                [
+                    ("claude", cl_sid, cl_jf, cl_lines),
+                    ("codex", cx_sid, cx_jf, cx_lines),
+                ]
+            )
 
             try:
                 for cli, sid, jf, lines in cases:
-                    inc_tracker = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
-                    full_tracker = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
+                    inc_tracker = SessionTracker(home_dir=home, runtime_dir=rt_dir, proc_root=None, env=iso_env)
+                    full_tracker = SessionTracker(home_dir=home, runtime_dir=rt_dir, proc_root=None, env=iso_env)
                     try:
                         match = SessionMatch(cli=cli, session_id=sid, jsonl_path=str(jf), cwd=str(repo))
                         # Path 1: Local incremental line-by-line ingestion (crosses every possible EOF boundary!)
@@ -3128,7 +3231,7 @@ class TestCompactionMCUpgradeCommit2(unittest.TestCase):
                                 "include_git": False,
                                 "cold_start_fallback": "off",
                             },
-                            env={"HOME": str(home)},
+                            env=iso_env,
                             home_dir=home,
                             proc_root=no_proc,
                         )
@@ -3149,7 +3252,8 @@ class TestCompactionMCUpgradeCommit2(unittest.TestCase):
                         inc_tracker.close()
                         full_tracker.close()
             finally:
-                os.close(agy_lock_fd)
+                if agy_lock_fd is not None:
+                    os.close(agy_lock_fd)
 
 
 class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
@@ -3177,6 +3281,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
         start_offset_sec: int = 1000,
         ppid: int = 1,
         fds: dict[str, str] | None = None,
+        create_cwd_symlink: bool = True,
     ) -> Path:
         proc_root.mkdir(parents=True, exist_ok=True)
         (proc_root / "stat").write_text(f"cpu 0 0 0 0\nbtime {btime}\n", encoding="utf-8")
@@ -3193,7 +3298,8 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
         # Fields after '(comm)': state(0), ppid(1), ..., starttime(19)
         after = ["S", str(ppid)] + ["0"] * 17 + [str(start_ticks), "0"]
         (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(after) + "\n", encoding="utf-8")
-        os.symlink(cwd, pdir / "cwd")
+        if create_cwd_symlink:
+            os.symlink(cwd, pdir / "cwd")
         for fd_name, target in (fds or {}).items():
             os.symlink(target, pdir / "fd" / fd_name)
         return pdir
@@ -3226,6 +3332,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
             pdir = self._write_fake_linux_proc(
                 proc_root, 501, comm="claude", cwd=str(repo), cmdline=["claude"],
                 btime=1_700_000_000, start_offset_sec=500,
+                create_cwd_symlink=(os.name != "nt"),
             )
             self.assertAlmostEqual(
                 rp_mod._read_proc_start_time(pdir, proc_root), 1_700_000_500.0, delta=0.5
@@ -3333,7 +3440,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     patch.object(
                         sc,
                         "_query_pids_codex_rollout_paths_status",
-                        return_value=([os.path.realpath(fresh_rollout)], True),
+                        return_value=([_expected_norm_path(fresh_rollout)], True),
                     ),
                 ):
                     fresh_cand = SessionMatch(
@@ -3351,6 +3458,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
             finally:
                 tr.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_unhooked_claude_and_remote_positive_evidence_never_bind_stale(self) -> None:
         from agent_voice_input import session_ctx as sc
 
@@ -3442,6 +3550,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
             self.assertEqual(rem_fresh["cli"], "claude")
             self.assertEqual(rem_fresh["session_id"], new_sid)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_tmux_pane_current_path_overrides_stale_ghostty_window_cwd(self) -> None:
         from agent_voice_input import daemon_pipeline as dp
         from agent_voice_input import session_ctx as sc
@@ -3635,6 +3744,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
             finally:
                 tr.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_zero_turn_local_cli_layer2_gating_and_byte_identical_handoff_to_turn1(self) -> None:
         from agent_voice_input import daemon_pipeline as dp
         from agent_voice_input import session_ctx as sc
@@ -3887,6 +3997,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
             finally:
                 tr.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_daemon_stage2_forwards_unbound_prior_chunk_on_zero_turn_cold_start(self) -> None:
         import threading
 
@@ -4170,11 +4281,12 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
         self.assertEqual([t for t in merged_dirty if t.startswith("repo_file_")], [])
         self.assertIn("dirty_file_0.py", merged_dirty)
 
+    @unittest.skipIf(shutil.which("git") is None, "git executable not available")
     def test_dirty_worktree_cold_cache_scans_skills_without_extra_git_subprocess(self) -> None:
         from agent_voice_input import session_ctx as sc
         from agent_voice_input import workspace_ctx as wctx
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _isolated_git_os_environ():
             root = Path(td)
             repo = root / "dirty-skill-repo"
             (repo / "src").mkdir(parents=True)
@@ -4183,13 +4295,7 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
             (repo / ".agents" / "skills" / "no-skill-file").mkdir(parents=True)
             (repo / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
 
-            git_env = {
-                **os.environ,
-                "GIT_AUTHOR_NAME": "t",
-                "GIT_AUTHOR_EMAIL": "t@example.com",
-                "GIT_COMMITTER_NAME": "t",
-                "GIT_COMMITTER_EMAIL": "t@example.com",
-            }
+            git_env = _isolated_git_env(root)
             subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
             subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
@@ -4221,19 +4327,21 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
                     self.assertIn("changed_files:", git_ctx)
                     self.assertIn("skills (spelling reference only): manage-hotwords", git_ctx)
                     self.assertNotIn("no-skill-file", git_ctx)
-                # Direct helper symlink skip safety
-                sym_dir = repo / ".agents" / "skills" / "symlinked-skill"
-                sym_dir.symlink_to(repo / ".agents" / "skills" / "manage-hotwords")
-                self.assertEqual(wctx.read_workspace_skill_names(str(repo)), ["manage-hotwords"])
+                if os.name != "nt":
+                    # Direct helper symlink skip safety
+                    sym_dir = repo / ".agents" / "skills" / "symlinked-skill"
+                    sym_dir.symlink_to(repo / ".agents" / "skills" / "manage-hotwords")
+                    self.assertEqual(wctx.read_workspace_skill_names(str(repo)), ["manage-hotwords"])
             finally:
                 tr.close()
 
+    @unittest.skipIf(shutil.which("git") is None, "git executable not available")
     def test_remote_probe_skill_names_whitelist_and_cache_reuse(self) -> None:
         from agent_voice_input import _remote_probe as rp_mod
         from agent_voice_input import remote_ssh
         from agent_voice_input import session_ctx as sc
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _isolated_git_os_environ():
             root = Path(td)
             rhome = root / "rhome"
             rproc = root / "rproc"
@@ -4246,24 +4354,36 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
             rproc.mkdir(parents=True)
             rrt.mkdir(parents=True)
 
-            git_env = {
-                **os.environ,
-                "GIT_AUTHOR_NAME": "t",
-                "GIT_AUTHOR_EMAIL": "t@example.com",
-                "GIT_COMMITTER_NAME": "t",
-                "GIT_COMMITTER_EMAIL": "t@example.com",
-            }
+            git_env = _isolated_git_env(rhome)
             subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
             subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
 
             env = {
                 "HOME": str(rhome),
+                "USERPROFILE": str(rhome),
                 "AVI_REMOTE_PROC_ROOT": str(rproc),
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rrt),
                 "AVI_DISABLE_TMUX_PROBE": "1",
             }
-            resp = rp_mod.run_probe({"v": 2, "cwd_hint": "~/repos/skill-svc"}, env=env, home_dir=rhome, proc_root=rproc)
+            if os.name == "nt":
+                # _remote_probe._resolve_remote_session intentionally requires POSIX '/'-prefixed cwd_hint
+                # when no token is present; supply the workspace hit directly on Windows so git ls-files,
+                # skill_names extraction, schema validation, and SessionTracker caching still run end-to-end.
+                win_ws_hit = {
+                    "cli": "workspace",
+                    "session_id": "cwd-win-skill-svc",
+                    "jsonl_path": "",
+                    "cwd": _expected_norm_path(repo),
+                    "matched_by": "remote_cwd_only",
+                    "pts_mtime": 0.0,
+                    "jsonl_mtime": 0.0,
+                    "thread_name": "",
+                }
+                with patch.object(rp_mod, "_resolve_remote_session", return_value=(win_ws_hit, "")):
+                    resp = rp_mod.run_probe({"v": 2, "cwd_hint": "~/repos/skill-svc"}, env=env, home_dir=rhome, proc_root=rproc)
+            else:
+                resp = rp_mod.run_probe({"v": 2, "cwd_hint": "~/repos/skill-svc"}, env=env, home_dir=rhome, proc_root=rproc)
             self.assertTrue(resp["ok"])
             self.assertEqual(resp["repo_files"], ["src/router.py"])
             self.assertEqual(resp["skill_names"], ["voice-eval"])
@@ -4412,61 +4532,60 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
         )
 
         # 4. End-to-end daemon_pipeline wires Stage 2 tail_vocabulary while excluding personal aliases
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            home = root / "home"
-            repo = root / "proj"
-            (repo / ".agents" / "skills" / "voice-eval").mkdir(parents=True)
-            (repo / ".agents" / "skills" / "voice-eval" / "SKILL.md").write_text("# eval\n", encoding="utf-8")
-            (repo / "src").mkdir(parents=True)
-            (repo / "src" / "router_core.py").write_text("x = 1\n", encoding="utf-8")
-            hw_dir = home / ".agent-voice-input" / "hotwords"
-            hw_dir.mkdir(parents=True)
-            (hw_dir / "personal.txt").write_text("CustomProj <- router_core\n", encoding="utf-8")
+        if shutil.which("git"):
+            with tempfile.TemporaryDirectory() as td, _isolated_git_os_environ():
+                root = Path(td)
+                home = root / "home"
+                repo = root / "proj"
+                (repo / ".agents" / "skills" / "voice-eval").mkdir(parents=True)
+                (repo / ".agents" / "skills" / "voice-eval" / "SKILL.md").write_text("# eval\n", encoding="utf-8")
+                (repo / "src").mkdir(parents=True)
+                (repo / "src" / "router_core.py").write_text("x = 1\n", encoding="utf-8")
+                hw_dir = home / ".agent-voice-input" / "hotwords"
+                hw_dir.mkdir(parents=True)
+                (hw_dir / "personal.txt").write_text("CustomProj <- router_core\n", encoding="utf-8")
 
-            git_env = {
-                **os.environ,
-                "GIT_AUTHOR_NAME": "t",
-                "GIT_AUTHOR_EMAIL": "t@example.com",
-                "GIT_COMMITTER_NAME": "t",
-                "GIT_COMMITTER_EMAIL": "t@example.com",
-            }
-            subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
-            subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
+                git_env = _isolated_git_env(home)
+                subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+                subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
 
-            tr = sc.SessionTracker(home_dir=home, runtime_dir=root / "rt", proc_root=root / "no_proc")
-            try:
-                seen_tail: list[str] = []
+                tr = sc.SessionTracker(home_dir=home, runtime_dir=root / "rt", proc_root=root / "no_proc")
+                try:
+                    seen_tail: list[str] = []
 
-                class _TailCaptureRefiner(BaseRefiner):
-                    provider_name = "capture"
+                    class _TailCaptureRefiner(BaseRefiner):
+                        provider_name = "capture"
 
-                    def refine(self, asr_input, *, tail_vocabulary: str = "", **kw) -> RefinerResult:
-                        del kw
-                        seen_tail.append(tail_vocabulary)
-                        txt = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
-                        return RefinerResult(text=txt, provider="capture", model="m", latency_ms=1)
+                        def refine(self, asr_input, *, tail_vocabulary: str = "", **kw) -> RefinerResult:
+                            del kw
+                            seen_tail.append(tail_vocabulary)
+                            txt = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
+                            return RefinerResult(text=txt, provider="capture", model="m", latency_ms=1)
 
-                win = ForegroundWindow(hwnd=1, process="Ghostty", title="bash", cwd=str(repo))
-                env_p = {"HOME": str(home), "AGENT_VOICE_INPUT_HOME": str(home / ".agent-voice-input")}
-                res = dp.run_pipeline_once(
-                    _make_voiced_wav(),
-                    cfg=cfg,
-                    env=env_p,
-                    tracker=tr,
-                    asr_provider=_CaptureAsr(text="跑一下 voice eval"),
-                    refiner=_TailCaptureRefiner(),
-                    origin_window=win,
-                    dry_run=True,
-                )
-                self.assertTrue(res.ok)
-                self.assertEqual(len(seen_tail), 1)
-                self.assertIn("voice-eval", seen_tail[0])
-                # 'router_core' is a personal alias for CustomProj -> MUST be excluded from dynamic tail!
-                self.assertNotIn("router_core", seen_tail[0])
-            finally:
-                tr.close()
+                    win = ForegroundWindow(hwnd=1, process="Ghostty", title="bash", cwd=str(repo))
+                    env_p = {
+                        "HOME": str(home),
+                        "USERPROFILE": str(home),
+                        "AGENT_VOICE_INPUT_HOME": str(home / ".agent-voice-input"),
+                    }
+                    res = dp.run_pipeline_once(
+                        _make_voiced_wav(),
+                        cfg=cfg,
+                        env=env_p,
+                        tracker=tr,
+                        asr_provider=_CaptureAsr(text="跑一下 voice eval"),
+                        refiner=_TailCaptureRefiner(),
+                        origin_window=win,
+                        dry_run=True,
+                    )
+                    self.assertTrue(res.ok)
+                    self.assertEqual(len(seen_tail), 1)
+                    self.assertIn("voice-eval", seen_tail[0])
+                    # 'router_core' is a personal alias for CustomProj -> MUST be excluded from dynamic tail!
+                    self.assertNotIn("router_core", seen_tail[0])
+                finally:
+                    tr.close()
 
 
 class TestR1ColdReviewFixes(unittest.TestCase):
@@ -4536,47 +4655,50 @@ class TestR1ColdReviewFixes(unittest.TestCase):
             )
             self.assertIsNone(hit_none)
 
-            # Local /proc and remote /proc with --fork-session MUST NOT bind parent
-            btime = int(proc_start - 100)
-            (proc_root / "stat").write_text(f"btime {btime}\n", encoding="utf-8")
-            pdir = proc_root / "500"
-            (pdir / "fd").mkdir(parents=True)
-            (pdir / "comm").write_text("claude\n", encoding="utf-8")
-            (pdir / "cmdline").write_bytes(
-                f"claude\x00--resume\x00{parent_sid}\x00--fork-session\x00".encode("utf-8")
-            )
-            (pdir / "stat").write_text(
-                "500 (claude) S 1 500 500 0 0 0 0 0 0 0 0 0 0 20 0 1 0 10000\n",
-                encoding="utf-8",
-            )
-            os.symlink(str(repo), pdir / "cwd")
-
-            with patch("os.sysconf", return_value=100):
-                self.assertEqual(sc.scan_proc_root_sessions(home, proc_root), [])
-                self.assertEqual(rp_mod._scan_proc_candidates(home, proc_root), [])
-
-                # Once the new forked transcript appears (mtime >= proc_start - 2s), bind child_sid!
-                _write_claude_jsonl(home, str(repo), child_sid, [("user", "forked turn")], mtime=now)
-                hit_child = sc._find_storage_session_for_cli(
-                    "claude",
-                    home=home,
-                    proc_root=proc_root,
-                    eff_cwd=str(repo),
-                    window_title="claude",
-                    agent_pid=500,
-                    matched_by="tty_ps",
-                    proc_start_ts=proc_start,
-                    agent_argv=["claude", "--resume", parent_sid, "--fork-session"],
+            if os.name != "nt":
+                # Local /proc and remote /proc with --fork-session MUST NOT bind parent
+                btime = int(proc_start - 100)
+                (proc_root / "stat").write_text(f"btime {btime}\n", encoding="utf-8")
+                pdir = proc_root / "500"
+                (pdir / "fd").mkdir(parents=True)
+                (pdir / "comm").write_text("claude\n", encoding="utf-8")
+                (pdir / "cmdline").write_bytes(
+                    f"claude\x00--resume\x00{parent_sid}\x00--fork-session\x00".encode("utf-8")
                 )
-                self.assertIsNotNone(hit_child)
-                assert hit_child is not None
-                self.assertEqual(hit_child.session_id, child_sid)
+                (pdir / "stat").write_text(
+                    "500 (claude) S 1 500 500 0 0 0 0 0 0 0 0 0 0 20 0 1 0 10000\n",
+                    encoding="utf-8",
+                )
+                os.symlink(str(repo), pdir / "cwd")
+                with patch("os.sysconf", return_value=100):
+                    self.assertEqual(sc.scan_proc_root_sessions(home, proc_root), [])
+                    self.assertEqual(rp_mod._scan_proc_candidates(home, proc_root), [])
 
-                local_proc = sc.scan_proc_root_sessions(home, proc_root)
-                self.assertEqual([c.session_id for c in local_proc], [child_sid])
-                rem_proc = rp_mod._scan_proc_candidates(home, proc_root)
-                self.assertEqual([c["session_id"] for c in rem_proc], [child_sid])
+            # Once the new forked transcript appears (mtime >= proc_start - 2s), bind child_sid!
+            _write_claude_jsonl(home, str(repo), child_sid, [("user", "forked turn")], mtime=now)
+            hit_child = sc._find_storage_session_for_cli(
+                "claude",
+                home=home,
+                proc_root=proc_root,
+                eff_cwd=str(repo),
+                window_title="claude",
+                agent_pid=500,
+                matched_by="tty_ps",
+                proc_start_ts=proc_start,
+                agent_argv=["claude", "--resume", parent_sid, "--fork-session"],
+            )
+            self.assertIsNotNone(hit_child)
+            assert hit_child is not None
+            self.assertEqual(hit_child.session_id, child_sid)
 
+            if os.name != "nt":
+                with patch("os.sysconf", return_value=100):
+                    local_proc = sc.scan_proc_root_sessions(home, proc_root)
+                    self.assertEqual([c.session_id for c in local_proc], [child_sid])
+                    rem_proc = rp_mod._scan_proc_candidates(home, proc_root)
+                    self.assertEqual([c["session_id"] for c in rem_proc], [child_sid])
+
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_02_ssh_focused_tmux_pane_empty_never_falls_back_to_sibling_pane(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -4848,30 +4970,31 @@ class TestR1ColdReviewFixes(unittest.TestCase):
                     f"expected None for unpinned {argv}",
                 )
 
-            # 3) Remote /proc: PID 600 runs `claude --continue` WITH direct open FD to old_unclaimed -> binds old_unclaimed!
-            btime = int(proc_start - 200)
-            (proc_root / "stat").write_text(f"btime {btime}\n", encoding="utf-8")
-            for pid, cmd in (
-                (999, f"claude\x00--resume\x00{old_claimed}\x00"),
-                (600, "claude\x00--continue\x00"),
-            ):
-                pdir = proc_root / str(pid)
-                (pdir / "fd").mkdir(parents=True)
-                (pdir / "comm").write_text("claude\n", encoding="utf-8")
-                (pdir / "cmdline").write_bytes(cmd.encode("utf-8"))
-                (pdir / "stat").write_text(
-                    f"{pid} (claude) S 1 {pid} {pid} 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 20000\n",
-                    encoding="utf-8",
+            if os.name != "nt":
+                # 3) Remote /proc: PID 600 runs `claude --continue` WITH direct open FD to old_unclaimed -> binds old_unclaimed!
+                btime = int(proc_start - 200)
+                (proc_root / "stat").write_text(f"btime {btime}\n", encoding="utf-8")
+                for pid, cmd in (
+                    (999, f"claude\x00--resume\x00{old_claimed}\x00"),
+                    (600, "claude\x00--continue\x00"),
+                ):
+                    pdir = proc_root / str(pid)
+                    (pdir / "fd").mkdir(parents=True)
+                    (pdir / "comm").write_text("claude\n", encoding="utf-8")
+                    (pdir / "cmdline").write_bytes(cmd.encode("utf-8"))
+                    (pdir / "stat").write_text(
+                        f"{pid} (claude) S 1 {pid} {pid} 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 20000\n",
+                        encoding="utf-8",
+                    )
+                    os.symlink(str(repo), pdir / "cwd")
+                os.symlink(
+                    str(home / ".claude" / "projects" / rp_mod.encode_claude_project_dir(str(repo))[0] / f"{old_unclaimed}.jsonl"),
+                    proc_root / "600" / "fd" / "7",
                 )
-                os.symlink(str(repo), pdir / "cwd")
-            os.symlink(
-                str(home / ".claude" / "projects" / rp_mod.encode_claude_project_dir(str(repo))[0] / f"{old_unclaimed}.jsonl"),
-                proc_root / "600" / "fd" / "7",
-            )
 
-            with patch("os.sysconf", return_value=100):
-                rem_cands = rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={600})
-                self.assertEqual([c["session_id"] for c in rem_cands], [old_unclaimed])
+                with patch("os.sysconf", return_value=100):
+                    rem_cands = rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={600})
+                    self.assertEqual([c["session_id"] for c in rem_cands], [old_unclaimed])
 
     def test_05_zero_turn_prior_filters_by_production_jsonl_mtime(self) -> None:
         from agent_voice_input import session_ctx as sc
@@ -5365,6 +5488,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             self.addCleanup(p.stop)
     """Targeted regression tests for every R2 independent cold-review finding (R2-01..R2-10)."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_r2_01_claude_resume_name_no_guess_and_continue_sibling_guard(self) -> None:
         from agent_voice_input import session_ctx as sc
 
@@ -5455,7 +5579,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             parent_sid = "aaaa1111-2222-4333-8444-555555555555"
             _write_claude_jsonl(home, str(repo), parent_sid, [("user", "parent")], mtime=now - 300)
 
-            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             pane = sc.TmuxPaneInfo(
                 pane_id="%1",
                 session_id="main",
@@ -5503,41 +5627,43 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             assert hit_mac_ok is not None
             self.assertEqual(hit_mac_ok.session_id, parent_sid)
 
-            # Linux (has_proc=True): pane descendant runs `claude --resume <parent> --fork-session` -> REJECTED!
-            proc_root = Path(td) / "proc"
-            proc_root.mkdir(parents=True)
-            btime = int(now - 205)
-            (proc_root / "stat").write_text(f"btime {btime}\n", encoding="utf-8")
-            p100 = proc_root / "100"
-            (p100 / "fd").mkdir(parents=True)
-            (p100 / "comm").write_text("bash\n", encoding="utf-8")
-            (p100 / "cmdline").write_bytes(b"bash\x00")
-            (p100 / "stat").write_text(
-                "100 (bash) S 1 100 100 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n",
-                encoding="utf-8",
-            )
-            os.symlink(str(repo), p100 / "cwd")
-
-            p200 = proc_root / "200"
-            (p200 / "fd").mkdir(parents=True)
-            (p200 / "comm").write_text("claude\n", encoding="utf-8")
-            (p200 / "cmdline").write_bytes(
-                f"claude\x00--resume\x00{parent_sid}\x00--fork-session\x00".encode("utf-8")
-            )
-            (p200 / "stat").write_text(
-                "200 (claude) S 100 200 200 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 20000\n",
-                encoding="utf-8",
-            )
-            os.symlink(str(repo), p200 / "cwd")
-
-            mgr_linux = SessionTracker(home_dir=home, proc_root=proc_root)
-            with patch("os.sysconf", return_value=100):
-                hit_lin_fork, auth_empty_lin = mgr_linux._resolve_tmux_active_pane_detailed(
-                    pane, [], window_title=""
+            if os.name != "nt":
+                # Linux (has_proc=True): pane descendant runs `claude --resume <parent> --fork-session` -> REJECTED!
+                proc_root = Path(td) / "proc"
+                proc_root.mkdir(parents=True)
+                btime = int(now - 205)
+                (proc_root / "stat").write_text(f"btime {btime}\n", encoding="utf-8")
+                p100 = proc_root / "100"
+                (p100 / "fd").mkdir(parents=True)
+                (p100 / "comm").write_text("bash\n", encoding="utf-8")
+                (p100 / "cmdline").write_bytes(b"bash\x00")
+                (p100 / "stat").write_text(
+                    "100 (bash) S 1 100 100 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n",
+                    encoding="utf-8",
                 )
-            self.assertIsNone(hit_lin_fork)
-            self.assertTrue(auth_empty_lin)
+                os.symlink(str(repo), p100 / "cwd")
 
+                p200 = proc_root / "200"
+                (p200 / "fd").mkdir(parents=True)
+                (p200 / "comm").write_text("claude\n", encoding="utf-8")
+                (p200 / "cmdline").write_bytes(
+                    f"claude\x00--resume\x00{parent_sid}\x00--fork-session\x00".encode("utf-8")
+                )
+                (p200 / "stat").write_text(
+                    "200 (claude) S 100 200 200 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 20000\n",
+                    encoding="utf-8",
+                )
+                os.symlink(str(repo), p200 / "cwd")
+
+                mgr_linux = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt_lin", proc_root=proc_root)
+                with patch("os.sysconf", return_value=100):
+                    hit_lin_fork, auth_empty_lin = mgr_linux._resolve_tmux_active_pane_detailed(
+                        pane, [], window_title=""
+                    )
+                self.assertIsNone(hit_lin_fork)
+                self.assertTrue(auth_empty_lin)
+
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_r2_03_remote_tmux_empty_pane_stale_title_never_calls_whole_machine_lookup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -5606,6 +5732,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             self.assertEqual(hit2["session_id"], sib_sid)
             self.assertEqual(hit2["matched_by"], "remote_tmux_title")
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_r2_04_plain_ssh_unbound_window_not_hijacked_by_other_clients_empty_tmux(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -5683,7 +5810,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             new_a_sid = "33333333-2222-4333-8444-777777777777"
             new_a_path = _write_claude_jsonl(home, str(repo), new_a_sid, [("user", "hi A")], mtime=now - 1)
 
-            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             ev_a0 = sc.RouteEvidence(
                 zero_turn_cli="claude",
                 zero_turn_pid=101,
@@ -5768,7 +5895,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 [("user", "Early context turn"), ("user", user_q), ("assistant", sum_1)],
             )
 
-            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             match = sc.SessionMatch(
                 cli="codex", session_id=sid, jsonl_path=str(jpath), cwd=str(repo), matched_by="title_disk"
             )
@@ -5857,7 +5984,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 (f"unrelated-{i:05d}", json.dumps(["file:///unrelated/ws"]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
                 for i in range(16000)
             ]
-            rows.append((root_cid, json.dumps([f"file://{repo}"]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
+            rows.append((root_cid, json.dumps([repo.as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
             # Subagent has EMPTY workspace_uris so it won't match SQL LIKE, yet MUST still be vetoed via ID query!
             rows.append((sub_cid, "", root_cid, 1, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
             conn.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", rows)
@@ -5888,7 +6015,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 if c.get("cli") == "claude"
             ]
 
-            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             mgr.prior_retry_cooldown_sec = 0.0
             cur_match = sc.SessionMatch(
                 cli="claude", session_id=cl_cur_sid, jsonl_path=str(cl_cur_path), cwd=str(repo), matched_by="title_disk"
@@ -5921,7 +6048,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 self.assertEqual(st.cold_start_prior_chunk, first_chunk)
 
             # Local transient_error -> STILL blocks Layer 2 prior body!
-            mgr_err = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr_err = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             with patch.object(
                 rp_mod,
                 "discover_cli_prior_sessions_with_status",
@@ -6142,6 +6269,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
             self.assertEqual(zt_cli_new, "claude")
             self.assertEqual(zt_pid_new, 502)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_r3_02_explicit_resume_uuid_beats_open_fd_and_multi_fd_stays_ambiguous(self) -> None:
         from agent_voice_input import session_ctx as sc
 
@@ -6269,7 +6397,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
             )
 
             # macOS (use_ps=True): pane has BOTH background ordinary `claude` (150) AND forked `claude` (200) -> REJECTED!
-            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             fork_argv = ["claude", "--resume", parent_sid, "--fork-session"]
             plain_argv = ["claude"]
             darwin_multi = (
@@ -6288,6 +6416,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
             self.assertIsNone(hit_mac)
             self.assertTrue(auth_empty)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_r3_04_ssh_tmux_passthrough_title_token_verified_inside_pane(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -6363,6 +6492,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
                 assert hit_plain is not None
                 self.assertEqual(hit_plain["session_id"], other_sid)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_r3_05_ssh_unbound_tmux_pane_with_same_cli_completely_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -6467,6 +6597,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
             )
             self.assertEqual([c["session_id"] for c in res_b.candidates], [cl_sid])
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink alias resolution only")
     def test_r3_07_agy_symlink_alias_db_workspace_recovered_via_id_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -6528,7 +6659,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
             healthy_cands = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home).candidates
 
             # 1) Remote: scan_incomplete attaches non-empty prior -> frozen (checked=True); growing to 4 short turns MUST NOT retire!
-            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             hcfg = sc.RemoteHostConfig(name="devbox", ssh_target="devbox")
             resp1 = {
                 "ok": True,
@@ -6637,6 +6768,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
             self.addCleanup(p.stop)
     """Targeted regression tests for every R4 independent cold-review finding (R4-01..R4-06)."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_r4_01_plain_ssh_explicit_token_never_hijacked_by_other_tmux_pane(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -6718,7 +6850,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
                 matched_by="title_disk",
                 jsonl_mtime=proc_start - 100,
             )
-            mgr = SessionTracker(home_dir=home, proc_root=None)
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=None)
             empty_tmux = sc.TmuxServerSnapshot(clients=(), panes=())
 
             # 1) norm_tty branch: `claude --resume name-A` with NO open FD -> MUST reject stale title B!
@@ -6782,7 +6914,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
             sid_a = "aaaa1111-1111-4111-8111-111111111111"
             path_a = _write_claude_jsonl(home, str(repo), sid_a, [("user", "resumed A")], mtime=proc_start - 300)
 
-            mgr = SessionTracker(home_dir=home, proc_root=None)
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=None)
             empty_tmux = sc.TmuxServerSnapshot(clients=(), panes=())
             rows = [(401, 1, "S+", "ttys007", ["claude", "--continue"])]
             mgr._tls.darwin_ps_starts = {401: proc_start}
@@ -6921,7 +7053,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
             all_cands = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home).candidates
             claude_only = [c for c in all_cands if c["cli"] == "claude"]
 
-            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             mgr.prior_retry_cooldown_sec = 0.0
 
             # 0th turn hits scan_incomplete (only Claude discovered so far)
@@ -6978,6 +7110,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
 class TestR5ColdReviewFixes(unittest.TestCase):
     """Targeted regression tests for the final 5 R5 cold-review findings."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink only")
     def test_r5_01_ssh_free_text_tmux_in_topic_never_overrides_explicit_token(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -7106,7 +7239,7 @@ class TestR5ColdReviewFixes(unittest.TestCase):
                 current_path=str(repo),
                 pane_title=f"claude · proj [claude:#{sid_b[:8]}]",
             )
-            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
 
             # 1) `claude --resume name-A` with NO open FD -> MUST query FDs and reject stale pane title B!
             named_argv = ["claude", "--resume", "name-A"]
@@ -7202,7 +7335,7 @@ class TestR5ColdReviewFixes(unittest.TestCase):
                 matched_by="title_disk",
                 jsonl_mtime=102.0,
             )
-            mgr = SessionTracker(home_dir=home, proc_root=None)
+            mgr = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=None)
             empty_tmux = sc.TmuxServerSnapshot(clients=(), panes=())
 
             # Process is explicitly pinned to UUID A while B is updated at mtime=102 > proc_start=100:
@@ -7325,6 +7458,7 @@ class TestR5ColdReviewFixes(unittest.TestCase):
 class TestR6ColdReviewFixes(unittest.TestCase):
     """Targeted regression tests for R6-01..R6-03."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX chmod 0o700/0o600 + macOS tmux registry only")
     def test_r6_01_macos_tmux_registry_cross_pane_and_foreign_pid_cannot_rebind_forked_parent(self) -> None:
         from agent_voice_input import session_ctx as sc
         from agent_voice_input import session_registry as sreg
@@ -8151,8 +8285,11 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             other_repo = Path(td) / "work" / "unrelated-other-repo"
             real_repo.mkdir(parents=True)
             other_repo.mkdir(parents=True)
-            link_repo = Path(td) / "work" / "alias-link-name"
-            link_repo.symlink_to(real_repo)
+            if os.name != "nt":
+                query_repo = Path(td) / "work" / "alias-link-name"
+                query_repo.symlink_to(real_repo)
+            else:
+                query_repo = real_repo
 
             now = time.time()
             broot = home / ".gemini" / "antigravity-cli" / "brain"
@@ -8213,15 +8350,15 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # Default entry cap (16384): completes cleanly and finds both unindexed + symlinked root sessions
-            disc_default = rp_mod.discover_cli_prior_sessions_with_status(str(link_repo), home=home)
+            # Default entry cap (16384): completes cleanly and finds both unindexed + DB-indexed root sessions
+            disc_default = rp_mod.discover_cli_prior_sessions_with_status(str(query_repo), home=home)
             self.assertEqual(disc_default.status, "complete")
             self.assertEqual({c["session_id"] for c in disc_default.candidates}, {cid_unindexed, cid_symlink})
 
             # Tight entry cap (max_entries_per_source=10): proves all 2,500 DB-known subagent/avi-refiner
             # directories are skipped in memory before consuming dir_entries_seen or disk stat!
             disc_tight = rp_mod.discover_cli_prior_sessions_with_status(
-                str(link_repo),
+                str(query_repo),
                 home=home,
                 max_entries_per_source=10,
             )
@@ -8238,7 +8375,7 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
 
             with patch.object(rp_mod.time, "monotonic", side_effect=_expire_on_second_query):
                 b_exp = rp_mod._PriorScanBudget(max_scan_sec=1.0)
-                _, _, st_exp = rp_mod._scan_agy_cli_db_for_prior(str(link_repo), home, wsl=False, budget=b_exp)
+                _, _, st_exp = rp_mod._scan_agy_cli_db_for_prior(str(query_repo), home, wsl=False, budget=b_exp)
             self.assertEqual(st_exp, "scan_incomplete")
 
     def test_agy_db_sqlite_progress_handler_interrupts_veto_scan_before_first_row(self) -> None:
@@ -9320,9 +9457,12 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             sibling_dir = parent_dir / "a6-sibling"
             for d in (repo, child_dir, sibling_dir):
                 d.mkdir(parents=True, exist_ok=True)
-            link_repo = home / "links" / "a6-link"
-            link_repo.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(repo, link_repo)
+            if os.name != "nt":
+                link_repo = home / "links" / "a6-link"
+                link_repo.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(repo, link_repo)
+            else:
+                link_repo = repo
 
             now = time.time()
             ide_root = home / ".gemini" / "antigravity"
@@ -9452,41 +9592,47 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             repo_b = home / "repos" / "mw-b"
             repo_a.mkdir(parents=True, exist_ok=True)
             repo_b.mkdir(parents=True, exist_ok=True)
+            has_symlink = os.name != "nt"
             link_a = home / "links" / "mw-a-alias"
-            link_a.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(repo_a, link_a)
+            if has_symlink:
+                link_a.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(repo_a, link_a)
 
             now = time.time()
             ide_root = home / ".gemini" / "antigravity"
-            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            env = {"HOME": str(home), "USERPROFILE": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
 
             # Write transcripts WITH legacy SYSTEM cwd=repo_a so any DB-veto bypass would resurrect them!
-            for cid, token, dt in (
+            db_transcript_specs = [
                 ("db-multi-ab", "MultiAbLeak", 50),
                 ("db-multi-vscrem", "MultiVscRemLeak", 45),
                 ("db-multi-ssh", "MultiSshLeak", 44),
                 ("db-multi-broad", "MultiBroadLeak", 43),
-                ("db-alias-ok", "AliasCollapseOk", 40),
                 ("db-malformed-ok", "MalformedIgnoredOk", 35),
-            ):
+            ]
+            if has_symlink:
+                db_transcript_specs.append(("db-alias-ok", "AliasCollapseOk", 40))
+            for cid, token, dt in db_transcript_specs:
                 _write_agy_jsonl(
                     home, str(repo_a), cid, _make_rich_turns(token, pairs=2, pad_chars=900), ide=True, mtime=now - dt
                 )
 
-            self._write_ide_db(
-                ide_root,
-                [
-                    ("db-multi-ab", "Multi AB", json.dumps([repo_a.as_uri(), repo_b.as_uri()]), "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
-                    ("db-multi-vscrem", "Multi VscRem", json.dumps([repo_a.as_uri(), "vscode-remote://ssh-remote+prod/srv/app"]), "2026-12-13T10:01:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
-                    ("db-multi-ssh", "Multi SSH", json.dumps([repo_a.as_uri(), "ssh://prod/srv/app"]), "2026-12-13T10:02:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
-                    ("db-multi-broad", "Multi Broad", json.dumps([repo_a.as_uri(), home.as_uri()]), "2026-12-13T10:03:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
-                    ("db-alias-ok", "Symlink Alias", json.dumps([repo_a.as_uri(), link_a.as_uri()]), "2026-12-13T10:04:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
-                    ("db-malformed-ok", "Malformed Ignored", json.dumps(["file://[invalid/path", repo_a.as_uri()]), "2026-12-13T10:05:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
-                ],
-            )
+            db_entries = [
+                ("db-multi-ab", "Multi AB", json.dumps([repo_a.as_uri(), repo_b.as_uri()]), "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                ("db-multi-vscrem", "Multi VscRem", json.dumps([repo_a.as_uri(), "vscode-remote://ssh-remote+prod/srv/app"]), "2026-12-13T10:01:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                ("db-multi-ssh", "Multi SSH", json.dumps([repo_a.as_uri(), "ssh://prod/srv/app"]), "2026-12-13T10:02:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                ("db-multi-broad", "Multi Broad", json.dumps([repo_a.as_uri(), home.as_uri()]), "2026-12-13T10:03:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                ("db-malformed-ok", "Malformed Ignored", json.dumps(["file://[invalid/path", repo_a.as_uri()]), "2026-12-13T10:05:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+            ]
+            if has_symlink:
+                db_entries.append(
+                    ("db-alias-ok", "Symlink Alias", json.dumps([repo_a.as_uri(), link_a.as_uri()]), "2026-12-13T10:04:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, "")
+                )
+            self._write_ide_db(ide_root, db_entries)
 
             cands_a = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=False, env=env)
-            self.assertEqual({c["session_id"] for c in cands_a}, {"db-alias-ok", "db-malformed-ok"})
+            expected_db_ids = {"db-alias-ok", "db-malformed-ok"} if has_symlink else {"db-malformed-ok"}
+            self.assertEqual({c["session_id"] for c in cands_a}, expected_db_ids)
             self.assertEqual(discover_antigravity_ide_prior_sessions(str(repo_b), home=home, wsl=False, env=env), [])
 
             # Legacy brain/ (no DB in second root antigravity-ide): strict single local workspace
@@ -9518,7 +9664,8 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             _mk_legacy_sub("leg-multi-ab", "LegMultiAb", [repo_a.as_uri(), repo_b.as_uri()], now - 30)
             _mk_legacy_sub("leg-multi-rem", "LegMultiRem", [repo_a.as_uri(), "vscode-remote://ssh-remote+prod/app"], now - 29)
             _mk_legacy_sub("leg-multi-ssh", "LegMultiSsh", [repo_a.as_uri(), "ssh://prod/app"], now - 28)
-            _mk_legacy_sub("leg-alias-ok", "LegAliasOk", [repo_a.as_uri(), link_a.as_uri()], now - 25)
+            if has_symlink:
+                _mk_legacy_sub("leg-alias-ok", "LegAliasOk", [repo_a.as_uri(), link_a.as_uri()], now - 25)
             _mk_legacy_sub("leg-malformed-ok", "LegMalformedOk", ["file://[invalid/path", repo_a.as_uri()], now - 24)
 
             # Legacy multi-line Active Workspaces block in SYSTEM prompt -> rejected
@@ -9608,10 +9755,12 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             )
 
             cands_both = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=False, env=env)
-            self.assertEqual(
-                {c["session_id"] for c in cands_both},
-                {"db-alias-ok", "db-malformed-ok", "leg-alias-ok", "leg-malformed-ok"},
+            expected_both = (
+                {"db-alias-ok", "db-malformed-ok", "leg-alias-ok", "leg-malformed-ok"}
+                if has_symlink
+                else {"db-malformed-ok", "leg-malformed-ok"}
             )
+            self.assertEqual({c["session_id"] for c in cands_both}, expected_both)
             self.assertEqual(discover_antigravity_ide_prior_sessions(str(repo_b), home=home, wsl=False, env=env), [])
             self.assertEqual(
                 discover_antigravity_ide_prior_sessions(str(other_tilde_repo), home=home, wsl=False, env=env), []
@@ -9673,7 +9822,7 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                     self.assertEqual([c["session_id"] for c in c2], [c["session_id"] for c in c1])
                     self.assertIn("CliCacheTokenController", hw)
                     self.assertIn("IdeCacheTokenController", hw)
-                    self.assertIn(("local", os.path.realpath(str(repo))), tracker._prior_cache)
+                    self.assertIn(("local", _expected_norm_path(repo)), tracker._prior_cache)
 
                 # 3) After 60s cache expires, AGY IDE reuses tracker._prior_file_cache (0 extra _clean_jsonl_file calls)
                 #    and normalizes cached session_id to lowercase just like cold build_slim_prior_candidate.
@@ -9684,7 +9833,7 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                 slim_cold, cut_cold = wagy_mod._load_agy_ide_prior_slim_cached(
                     tp_mixed,
                     cid=mixed_cid,
-                    safe_ws=os.path.realpath(str(repo)),
+                    safe_ws=_expected_norm_path(repo),
                     mtime=now - 15,
                     max_chars=tracker.context_max_chars,
                     wsl=False,
@@ -9701,7 +9850,7 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                     slim_hit, cut_hit = wagy_mod._load_agy_ide_prior_slim_cached(
                         tp_mixed,
                         cid=mixed_cid,
-                        safe_ws=os.path.realpath(str(repo)),
+                        safe_ws=_expected_norm_path(repo),
                         mtime=now - 15,
                         max_chars=tracker.context_max_chars,
                         wsl=False,
@@ -9917,7 +10066,8 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             ext_db = Path(td) / "ext.db"
             ext_db.write_bytes(b"")
 
-            for mode in ("corrupt", "bad_schema", "symlink"):
+            modes = ("corrupt", "bad_schema") if os.name == "nt" else ("corrupt", "bad_schema", "symlink")
+            for mode in modes:
                 if os.path.lexists(db_path):
                     db_path.unlink()
                 if mode == "corrupt":
@@ -10011,7 +10161,7 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             home = Path(td) / "home"
             repo = home / "repos" / "dedupe-proj"
             repo.mkdir(parents=True, exist_ok=True)
-            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            env = {"HOME": str(home), "USERPROFILE": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
             now = time.time()
 
             def _mk_cand(cli: str, sid: str, path: str, mtime: float, chars: int, hw: str) -> dict[str, object]:
@@ -10027,12 +10177,15 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                     "hotword_counts": ((hw, 3),),
                 }
 
-            # Same (cli, session_id) differing only in case, empty session_id symlink path dedupe,
+            # Same (cli, session_id) differing only in case, empty session_id path dedupe (symlink alias on POSIX),
             # plus >5 combined candidates so downstream exclude_session_id still yields 5 valid candidates!
             shared_empty_sid_path = repo / "empty_sid.jsonl"
             shared_empty_sid_path.write_text("{}", encoding="utf-8")
-            link_empty_sid_path = repo / "empty_sid_link.jsonl"
-            os.symlink(shared_empty_sid_path, link_empty_sid_path)
+            if os.name != "nt":
+                link_empty_sid_path = repo / "empty_sid_link.jsonl"
+                os.symlink(shared_empty_sid_path, link_empty_sid_path)
+            else:
+                link_empty_sid_path = shared_empty_sid_path
 
             cli_list = [
                 _mk_cand("AGY", "DUP-CID-1", str(repo / "cli_dup.jsonl"), now - 5, 1800, "DupHotwordToken"),
@@ -10113,7 +10266,7 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             ide_cur_tp = self._write_ide_plain_transcript(ide_root, "ide-no-claim", [("user", "hi")], mtime=now - 1)
             tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
             try:
-                canon_repo = os.path.realpath(str(repo))
+                canon_repo = _expected_norm_path(repo)
                 pending_key = ("term-focus-1", 4242, canon_repo)
                 tracker._pending_priors[pending_key] = _PendingPriorEntry(
                     ts=time.monotonic(),
@@ -10219,8 +10372,8 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             m_mixed = resolve_antigravity_ide_session_by_title("Live Mixed Remote A", home=home, wsl=False, env=env)
 
             assert m_single is not None and m_ab is not None and m_ab_set is not None and m_mixed is not None
-            canon_a = os.path.realpath(str(repo_a))
-            canon_b = os.path.realpath(str(repo_b))
+            canon_a = _expected_norm_path(repo_a)
+            canon_b = _expected_norm_path(repo_b)
             # Live title binding & cwd remain intact for all cases!
             self.assertEqual((m_single.session_id, m_single.cwd, m_single.cold_start_prior_eligible), ("cid-live-single", canon_a, True))
             self.assertEqual((m_ab.session_id, m_ab.cwd, m_ab.cold_start_prior_eligible), ("cid-live-ab", canon_a, False))
@@ -10451,10 +10604,12 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
             repo = home / "repos" / "repo"
             repo_dot = home / "repos" / "repo."
             repo_hash = home / "repos" / "repo#Lib"
-            for d in (repo, repo_dot, repo_hash):
+            # Win32 NTFS silently strips trailing '.' on directory names (repo. == repo); keep repo + repo#Lib on Windows.
+            has_trailing_dot_dir = os.name != "nt"
+            for d in ((repo, repo_dot, repo_hash) if has_trailing_dot_dir else (repo, repo_hash)):
                 d.mkdir(parents=True, exist_ok=True)
             now = time.time()
-            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            env = {"HOME": str(home), "USERPROFILE": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
             brain = home / ".gemini" / "antigravity" / "brain"
 
             def _write_legacy_wsuri(cid: str, uri: str, marker: str, mtime: float) -> None:
@@ -10483,60 +10638,90 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                 os.utime(tp, (mtime, mtime))
 
             _write_legacy_wsuri("leg-plain-wsuri", repo.as_uri(), "PlainRepoSecret", now - 30)
-            _write_legacy_wsuri("leg-dot-wsuri", repo_dot.as_uri(), "DotRepoSecret", now - 25)
+            if has_trailing_dot_dir:
+                _write_legacy_wsuri("leg-dot-wsuri", repo_dot.as_uri(), "DotRepoSecret", now - 25)
             # Path.as_uri() encodes '#' as '%23' -> file:///.../repo%23Lib
             hash_uri = repo_hash.as_uri()
             self.assertIn("%23Lib", hash_uri)
             _write_legacy_wsuri("leg-hash-wsuri", hash_uri, "HashRepoSecret", now - 20)
 
-            # Also verify SYSTEM Command Working Directory preserves trailing dot without stripping
-            cdir_sys = brain / "leg-dot-syscwd"
-            logs_sys = cdir_sys / ".system_generated" / "logs"
-            logs_sys.mkdir(parents=True, exist_ok=True)
-            tp_sys = logs_sys / "transcript_full.jsonl"
-            tp_sys.write_text(
-                "\n".join(
-                    [
-                        json.dumps(
-                            {
-                                "source": "SYSTEM",
-                                "type": "SYSTEM_PROMPT",
-                                "content": f"Command Working Directory: {repo_dot}\n",
-                            }
-                        ),
-                        *[
+            if has_trailing_dot_dir:
+                # Also verify SYSTEM Command Working Directory preserves trailing dot without stripping
+                cdir_sys = brain / "leg-dot-syscwd"
+                logs_sys = cdir_sys / ".system_generated" / "logs"
+                logs_sys.mkdir(parents=True, exist_ok=True)
+                tp_sys = logs_sys / "transcript_full.jsonl"
+                tp_sys.write_text(
+                    "\n".join(
+                        [
                             json.dumps(
                                 {
-                                    "source": "USER_EXPLICIT" if r == "user" else "MODEL",
-                                    "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
-                                    "content": t,
+                                    "source": "SYSTEM",
+                                    "type": "SYSTEM_PROMPT",
+                                    "content": f"Command Working Directory: {repo_dot}\n",
                                 }
-                            )
-                            for r, t in _make_rich_turns("DotSysCwdSecret", pairs=2, pad_chars=900)
-                        ],
-                    ]
+                            ),
+                            *[
+                                json.dumps(
+                                    {
+                                        "source": "USER_EXPLICIT" if r == "user" else "MODEL",
+                                        "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
+                                        "content": t,
+                                    }
+                                )
+                                for r, t in _make_rich_turns("DotSysCwdSecret", pairs=2, pad_chars=900)
+                            ],
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
                 )
-                + "\n",
-                encoding="utf-8",
-            )
-            os.utime(tp_sys, (now - 15, now - 15))
+                os.utime(tp_sys, (now - 15, now - 15))
 
             cands_plain = discover_antigravity_ide_prior_sessions(str(repo), home=home, wsl=False, env=env)
-            cands_dot = discover_antigravity_ide_prior_sessions(str(repo_dot), home=home, wsl=False, env=env)
             cands_hash = discover_antigravity_ide_prior_sessions(str(repo_hash), home=home, wsl=False, env=env)
 
             self.assertEqual({c["session_id"] for c in cands_plain}, {"leg-plain-wsuri"})
-            self.assertEqual({c["session_id"] for c in cands_dot}, {"leg-dot-wsuri", "leg-dot-syscwd"})
+            if has_trailing_dot_dir:
+                cands_dot = discover_antigravity_ide_prior_sessions(str(repo_dot), home=home, wsl=False, env=env)
+                self.assertEqual({c["session_id"] for c in cands_dot}, {"leg-dot-wsuri", "leg-dot-syscwd"})
             self.assertEqual({c["session_id"] for c in cands_hash}, {"leg-hash-wsuri"})
 
             # Prose metadata extraction still cleans trailing punctuation and #L line suffixes
             meta_paths = _extract_paths_from_metadata_block(
-                f"See {repo}/app.py#L42. Also file://{repo}/lib.py.",
+                f"See {repo / 'app.py'}#L42. Also {(repo / 'lib.py').as_uri()}.",
                 home,
                 wsl=False,
                 env=env,
             )
-            self.assertEqual(meta_paths, [f"{repo}/lib.py", f"{repo}/app.py"])
+            self.assertEqual(
+                meta_paths,
+                [_expected_norm_path(repo / "lib.py", resolve=False), _expected_norm_path(repo / "app.py", resolve=False)],
+            )
+
+            # Windows 8.3 short paths (containing '~', e.g. RUNNER~1 / PROGRA~1) must not truncate or trigger ambiguous_win_line
+            win83_rejected: list[bool] = []
+            win83_paths = _extract_paths_from_metadata_block(
+                (
+                    r"See C:\Users\RUNNER~1\AppData\Local\Temp\repo\app.py#L42. "
+                    r"Also file:///C:/Users/RUNNER~1/AppData/Local/Temp/repo/lib.py."
+                    "\n"
+                    r"Check C:\PROGRA~1\tool\main.py."
+                ),
+                home,
+                wsl=False,
+                env=env,
+                rejected_out=win83_rejected,
+            )
+            self.assertEqual(win83_rejected, [])
+            self.assertEqual(
+                win83_paths,
+                [
+                    "C:/Users/RUNNER~1/AppData/Local/Temp/repo/lib.py",
+                    "C:/Users/RUNNER~1/AppData/Local/Temp/repo/app.py",
+                    "C:/PROGRA~1/tool/main.py",
+                ],
+            )
 
     def test_r2_zero_turn_prior_late_cancel_leaves_no_pending_handoff(self) -> None:
         from agent_voice_input import session_ctx as sc
@@ -10687,7 +10872,7 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                     {
                         "source": "USER_EXPLICIT",
                         "type": "USER_INPUT",
-                        "content": f"hello\n<ADDITIONAL_METADATA>\n{repo_a}/src/main.py\n</ADDITIONAL_METADATA>",
+                        "content": f"hello\n<ADDITIONAL_METADATA>\n{repo_a / 'src' / 'main.py'}\n</ADDITIONAL_METADATA>",
                     }
                 )
                 + "\n",
@@ -10798,7 +10983,7 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                 ],
             )
 
-            canon_a = os.path.realpath(str(repo_a))
+            canon_a = _expected_norm_path(repo_a)
             m_single = resolve_antigravity_ide_session_by_title("Live Malformed Single", home=home, wsl=False, env=env)
             m_multi = resolve_antigravity_ide_session_by_title("Live Malformed Multi", home=home, wsl=False, env=env)
             m_remote = resolve_antigravity_ide_session_by_title("Live Remote Mixed", home=home, wsl=False, env=env)
@@ -10825,6 +11010,12 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
 
 class TestCoworkColdStartPrior(unittest.TestCase):
     """A7: Claude Desktop Cowork pure-single-local-dir forward cold-start prior & race guards."""
+
+    @staticmethod
+    def _claude_app_root(home: Path, variant: str = "Claude") -> Path:
+        if os.name == "nt":
+            return home / "AppData" / "Roaming" / variant
+        return home / "Library" / "Application Support" / variant
 
     @staticmethod
     def _mk_cowork(
@@ -10915,12 +11106,12 @@ class TestCoworkColdStartPrior(unittest.TestCase):
             repo.mkdir(parents=True)
             child_dir.mkdir(parents=True)
             cowork_acct = (
-                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+                self._claude_app_root(home, "Claude") / "local-agent-mode-sessions" / "org1" / "acct1"
             )
             cowork_acct.mkdir(parents=True)
-            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            env = {"HOME": str(home), "USERPROFILE": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
             now = time.time()
-            canon_repo = os.path.realpath(str(repo))
+            canon_repo = _expected_norm_path(repo)
             cfg_auto = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
 
             # Seed exact-cwd, parent-cwd, and child-cwd CLI priors.
@@ -11110,6 +11301,7 @@ class TestCoworkColdStartPrior(unittest.TestCase):
             finally:
                 tracker_off.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink alias dedup only")
     def test_symlink_alias_dedup_folds_to_eligible_single_dir(self) -> None:
         from agent_voice_input.workspace_claude import resolve_claude_desktop_session_by_title
 
@@ -11186,19 +11378,20 @@ class TestCoworkColdStartPrior(unittest.TestCase):
             repo_b.mkdir(parents=True)
             user_outputs.mkdir(parents=True)
             broken_link = home / "repos" / "broken-link"
-            os.symlink(home / "repos" / "does-not-exist", broken_link)
+            if os.name != "nt":
+                os.symlink(home / "repos" / "does-not-exist", broken_link)
 
             cowork_acct = (
-                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+                self._claude_app_root(home, "Claude") / "local-agent-mode-sessions" / "org1" / "acct1"
             )
             cowork_3p_acct = (
-                home / "Library" / "Application Support" / "Claude-3p" / "local-agent-mode-sessions" / "org2" / "acct2"
+                self._claude_app_root(home, "Claude-3p") / "local-agent-mode-sessions" / "org2" / "acct2"
             )
             cowork_acct.mkdir(parents=True)
             cowork_3p_acct.mkdir(parents=True)
-            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            env = {"HOME": str(home), "USERPROFILE": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
             now = time.time()
-            canon_a = os.path.realpath(str(repo_a))
+            canon_a = _expected_norm_path(repo_a)
 
             _write_claude_jsonl(
                 home,
@@ -11260,13 +11453,19 @@ class TestCoworkColdStartPrior(unittest.TestCase):
                     None,
                     "",
                 ),
-                (
-                    "local_plus_broken_symlink",
-                    "3333cccc-0000-4000-8000-000000000004",
-                    "c3000004-3333-4333-8333-333333333333",
-                    [str(repo_a), str(broken_link)],
-                    None,
-                    "",
+                *(
+                    [
+                        (
+                            "local_plus_broken_symlink",
+                            "3333cccc-0000-4000-8000-000000000004",
+                            "c3000004-3333-4333-8333-333333333333",
+                            [str(repo_a), str(broken_link)],
+                            None,
+                            "",
+                        ),
+                    ]
+                    if os.name != "nt"
+                    else []
                 ),
                 (
                     "two_local_dirs",
@@ -11366,7 +11565,7 @@ class TestCoworkColdStartPrior(unittest.TestCase):
                     env=env,
                 )
                 assert m_user_out is not None
-                self.assertEqual(m_user_out.cwd, os.path.realpath(str(user_outputs)))
+                self.assertEqual(m_user_out.cwd, _expected_norm_path(user_outputs))
                 self.assertTrue(m_user_out.cold_start_prior_eligible)
             finally:
                 tracker.close()
@@ -11413,12 +11612,12 @@ class TestCoworkColdStartPrior(unittest.TestCase):
             repo_a.mkdir(parents=True)
             repo_b.mkdir(parents=True)
             cowork_acct = (
-                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+                self._claude_app_root(home, "Claude") / "local-agent-mode-sessions" / "org1" / "acct1"
             )
             cowork_acct.mkdir(parents=True)
-            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            env = {"HOME": str(home), "USERPROFILE": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
             now = time.time()
-            canon_a = os.path.realpath(str(repo_a))
+            canon_a = _expected_norm_path(repo_a)
             cfg = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
 
             _write_claude_jsonl(
@@ -11641,15 +11840,15 @@ class TestCoworkColdStartPrior(unittest.TestCase):
             for d in (repo, dup_a, dup_b, user_outputs):
                 d.mkdir(parents=True)
             cowork_acct = (
-                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+                self._claude_app_root(home, "Claude") / "local-agent-mode-sessions" / "org1" / "acct1"
             )
             cowork_3p_acct = (
-                home / "Library" / "Application Support" / "Claude-3p" / "local-agent-mode-sessions" / "org2" / "acct2"
+                self._claude_app_root(home, "Claude-3p") / "local-agent-mode-sessions" / "org2" / "acct2"
             )
             cowork_acct.mkdir(parents=True)
             cowork_3p_acct.mkdir(parents=True)
-            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
-            canon_repo = os.path.realpath(str(repo))
+            env = {"HOME": str(home), "USERPROFILE": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            canon_repo = _expected_norm_path(repo)
 
             # P1 #1: list[Mapping] path vs display cross-conflict (exact path & unique basename)
             v1, u1, nl1, mal1 = _extract_cowork_folders_detailed(
@@ -11689,7 +11888,7 @@ class TestCoworkColdStartPrior(unittest.TestCase):
                 wsl=False,
                 env=env,
             )
-            self.assertEqual((v_dup, u_dup, mal_dup), ((os.path.realpath(str(dup_a)),), (), False))
+            self.assertEqual((v_dup, u_dup, mal_dup), ((_expected_norm_path(dup_a),), (), False))
             self.assertEqual(len(nl_dup), 1)
 
             # Round 2 P1: duplicate path or path + file:// URI alias must not hide display basename conflict
@@ -11868,7 +12067,7 @@ class TestCoworkColdStartPrior(unittest.TestCase):
             assert m_uout is not None
             self.assertEqual(
                 (m_uout.cwd, m_uout.cold_start_prior_eligible),
-                (os.path.realpath(str(user_outputs)), True),
+                (_expected_norm_path(user_outputs), True),
             )
 
             # P2 #4: Non-local / unresolved URI host info preserved across dual-account disambiguation
@@ -12148,12 +12347,12 @@ class TestCoworkColdStartPrior(unittest.TestCase):
             repo = home / "repos" / "stage2-interleave"
             repo.mkdir(parents=True)
             cowork_acct = (
-                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+                self._claude_app_root(home, "Claude") / "local-agent-mode-sessions" / "org1" / "acct1"
             )
             cowork_acct.mkdir(parents=True)
-            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            env = {"HOME": str(home), "USERPROFILE": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
             now = time.time()
-            canon_repo = os.path.realpath(str(repo))
+            canon_repo = _expected_norm_path(repo)
             cfg = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
 
             _write_claude_jsonl(
@@ -12297,8 +12496,10 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             other_repo = Path(td) / "work" / "other-unrelated-repo"
             real_repo.mkdir(parents=True)
             other_repo.mkdir(parents=True)
+            has_symlink = os.name != "nt"
             alias_link = Path(td) / "work" / "alias-cold-link"
-            alias_link.symlink_to(real_repo)
+            if has_symlink:
+                alias_link.symlink_to(real_repo)
             now = time.time()
 
             broot = home / ".gemini" / "antigravity-cli" / "brain"
@@ -12314,18 +12515,19 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                 )
                 db_rows.append((cid, other_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
 
-            # 1 reverse-symlink DB-matched dir (DB stores symlink URI, queried via real_repo; transcript has NO cwd)
+            # 1 reverse-symlink DB-matched dir (POSIX only; DB stores symlink URI, queried via real_repo; transcript has NO cwd)
             cid_rev = "22000000-0000-4000-8000-000000000001"
-            rev_logs = broot / cid_rev / ".system_generated" / "logs"
-            rev_logs.mkdir(parents=True)
-            rev_tp = rev_logs / "transcript_full.jsonl"
-            rev_lines = [
-                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "RevSymlinkPrompt " + "a" * 600}),
-                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "RevSymlinkReply " + "b" * 600}),
-            ]
-            rev_tp.write_text("\n".join(rev_lines) + "\n", encoding="utf-8")
-            os.utime(rev_tp, (now - 10, now - 10))
-            db_rows.append((cid_rev, json.dumps([f"file://{alias_link}"]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
+            if has_symlink:
+                rev_logs = broot / cid_rev / ".system_generated" / "logs"
+                rev_logs.mkdir(parents=True)
+                rev_tp = rev_logs / "transcript_full.jsonl"
+                rev_lines = [
+                    json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "RevSymlinkPrompt " + "a" * 600}),
+                    json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "RevSymlinkReply " + "b" * 600}),
+                ]
+                rev_tp.write_text("\n".join(rev_lines) + "\n", encoding="utf-8")
+                os.utime(rev_tp, (now - 10, now - 10))
+                db_rows.append((cid_rev, json.dumps([f"file://{alias_link}"]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""))
 
             # 10 unindexed no_cwd dirs with USER_EXPLICIT + MODEL + giant lines 3..8 (must stop at MODEL!)
             no_cwd_cids = [f"33000000-0000-4000-8000-{i:012d}" for i in range(10)]
@@ -12391,7 +12593,8 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                     str(real_repo), home, wsl=False, goal=5, budget=budget, file_cache=None
                 )
             self.assertFalse(budget.incomplete)
-            self.assertEqual({c["session_id"] for c in cands}, {cid_rev, cid_sys_after_user})
+            expected_cids = {cid_rev, cid_sys_after_user} if has_symlink else {cid_sys_after_user}
+            self.assertEqual({c["session_id"] for c in cands}, expected_cids)
             # None of the 20 DB-vetoed other-repo directories were resolved on disk
             self.assertTrue(set(other_cids).isdisjoint(set(resolved_cids)))
             # Giant lines 3..4 (64 KiB * 10 = 640 KiB) were NOT read because head check stopped at MODEL
@@ -12424,7 +12627,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             b_edge = [0]
             is_sub_e, cwd_e = rp_mod._read_agy_prior_head_meta(edge_tp, bytes_out=b_edge)
             self.assertFalse(is_sub_e)
-            self.assertEqual(cwd_e, rp_mod._normalize_cwd(str(real_repo)))
+            self.assertEqual(cwd_e, _expected_norm_path(real_repo, resolve=False))
             self.assertLess(b_edge[0], 1024)
 
             orig_rbl = rp_mod._read_bounded_line
@@ -12545,7 +12748,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             )
 
             clock = {"t": 1000.0}
-            tracker = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            tracker = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             try:
                 self.assertEqual(tracker.prior_retry_cooldown_sec, 5.0)
                 expected_delays = [5.0, 20.0, 80.0, 300.0, 300.0]
@@ -12686,7 +12889,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             jpath = _write_claude_jsonl(home, str(repo), sid, [("user", "turn 1")], mtime=now - 5)
 
             clock = {"t": 2000.0}
-            tracker = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            tracker = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             hcfg = sc.RemoteHostConfig(name="devbox", ssh_target="devbox")
             scan_calls = {"n": 0}
 
@@ -12901,7 +13104,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             )
 
             clock = {"t": 3000.0}
-            tracker = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            tracker = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             try:
                 # 1) Local: 4 empty scan_incomplete failures on repo_a reach 300s backoff (cold_start_prior_cwd is "")
                 def _inc_disc(*_a: Any, status_out: list[str] | None = None, **_kw: Any) -> list[dict[str, Any]]:
@@ -13054,7 +13257,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                         )
                     self.assertFalse(resp_sw.get("not_modified"))
                     self.assertEqual(resp_sw.get("prior_scan_status"), "complete")
-                    self.assertEqual(sw_scans, [rp_mod._normalize_cwd(str(repo_b))])
+                    self.assertEqual(sw_scans, [_expected_norm_path(repo_b, resolve=False)])
             finally:
                 tracker.close()
 
@@ -13257,6 +13460,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             self.assertNotIn("AlphaSystemOnlySecret", str(res_b_warm.candidates))
             self.assertNotIn("AlphaSystemOnlySecret", str(res_b_cold.candidates))
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink alias resolution only")
     def test_agy_reverse_symlink_short_aliases_do_not_starve_newer_valid_disk_prior(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -13608,7 +13812,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                     source="cli",
                 )
 
-            tracker = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            tracker = SessionTracker(home_dir=home, runtime_dir=Path(td) / "rt", proc_root=Path(td) / "no_proc")
             try:
                 with patch.object(
                     rp_mod, "_read_codex_root_meta", wraps=rp_mod._read_codex_root_meta
