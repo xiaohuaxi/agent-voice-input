@@ -1084,6 +1084,8 @@ class RemoteSshLoopbackE2ETests(unittest.TestCase):
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(fixture.remote_home),
             "TERM": "xterm-256color",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
         }
 
         def _tmux(*args: str) -> subprocess.CompletedProcess[str]:
@@ -1093,6 +1095,7 @@ class RemoteSshLoopbackE2ETests(unittest.TestCase):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=5.0,
                 check=False,
             )
