@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.3] - 2026-12-25
+
 ### Fixed
 - **Post-v0.29.2 health-check hardening (`platform_common.py`, `platform_macos.py`, `session_ctx.py`, `session_registry.py`, `session_discovery.py`, `_remote_probe.py`, `refiner_codex_cli.py`)**:
   - Kept previously-ready graceful shims recoverable on transient spawn and macOS command-preparation `OSError` (`EAGAIN`/`ENOMEM`/`EMFILE`/`ENFILE`/`EINTR`/`EWOULDBLOCK`) instead of permanently disabling them, and rolled back `_respawn_scheduled` under `_shim_lock` whenever background respawn `Thread.start()` fails across all three scheduling sites.
@@ -798,7 +800,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.2...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.3...HEAD
+[0.29.3]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.2...v0.29.3
 [0.29.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.1...v0.29.2
 [0.29.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.28.1...v0.29.0

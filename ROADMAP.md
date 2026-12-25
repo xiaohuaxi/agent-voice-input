@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.29.2`（2026-12-25；落地 OpenRouter / 阿里百炼 / 官方 OpenAI `32 kbps` MP3 语音上传预压缩、超 7 天活跃会话清理与路由三态进程探测防误删加固，以及本地 CLI 发现与 Windows npm `cmd-shim` / Microsoft Store Codex 探测独立迁出至 `local_cli.py`；此前 `v0.29.1`、`v0.29.0`、`v0.28.1`、`v0.28.0`、`v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.29.3`（2026-12-25；落地双模型阶段健康体检 P2 全面加固：已就绪桥接瞬态 `OSError` 可恢复退避与 `_respawn_scheduled` 失败回滚、macOS 单轮 `ps -u` 快照复用与 `resolve_zero_turn_prior` 预算/取消收敛、`indeterminate` 进程探测统一走 `pid_unverified` 阻断启发式串台、本地与远端 Linux `/proc` 探针逻辑统一、`codex-cli` RPC/Turn 错误优先级对齐及 JSONL 子进程截断安全轮询辅助；此前 `v0.29.2`、`v0.29.1`、`v0.29.0`、`v0.28.1`、`v0.28.0`、`v0.27.0`–`v0.27.17` 与 `v0.26.0`–`v0.26.4` 已发布能力详见下方已归档里程碑与 [CHANGELOG.md](CHANGELOG.md)；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
