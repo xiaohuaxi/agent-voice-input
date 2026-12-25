@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.2] - 2026-12-26
+
+### Fixed
+- **Retrospective systemic hardening across regex complexity, UTF-8 subprocesses, title/tmux routing, Windows private writes, and CI coverage (`_remote_probe.py`, `_tmux.py`, `app_scope.py`, `cli_run.py`, `cli_setup.py`, `config.py`, `control_ipc.py`, `deferred_paste.py`, `general_history_store.py`, `http_transport.py`, `inline_hotwords.py`, `linux_env.py`, `linux_hotkeys_gnome.py`, `linux_hotkeys_kde.py`, `platform_linux.py`, `platform_macos.py`, `platform_wsl.py`, `remote_foreground.py`, `session_ctx.py`, `workspace_agy.py`, `win_shim.ps1`, `mac_shim/WindowProbe.swift`, `mac_shim/SelfCheck.swift`, `integrations/remote/remote-title-hook.sh`, `scripts/run_windows_ci_tests.py`)**:
+  - Eliminated 8 polynomial `O(N²)` regex patterns and linearized `[@host]` host-tag parsing across all 5 parser implementations (Python, `win_shim.ps1`, `mac_shim/WindowProbe.swift`, `mac_shim/SelfCheck.swift`, and Ghostty JXA).
+  - Hardened 21 `subprocess` text calls with explicit `encoding="utf-8", errors="replace"` to prevent `UnicodeDecodeError` under `LC_ALL=C` / non-UTF-8 locales.
+  - Fixed `app_scope` managed-title stripping and `[0:1]` tmux bracketed prefix routing parity across all 5 title parsers, and aligned `integrations/remote/remote-title-hook.sh` host-tag emission.
+  - Completed Windows private atomic writes and `replace_file()` retry handling at 3 remaining persistence sites (`cli_setup.py`, `general_history_store.py`).
+  - Added slot rollback in `deferred_paste.py` when background timer/delivery thread startup fails so pending slots do not wedge.
+  - Expanded native Windows CI `WINDOWS_CI_TEST_MODULES` to 69 modules and added a complementary `POSIX_ONLY_TEST_MODULES` architecture boundary gate in `tests/test_arch_boundaries.py`.
+
 ## [0.30.1] - 2026-12-25
 
 ### Fixed
