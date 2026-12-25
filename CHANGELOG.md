@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-25
+
+### Fixed
+- **Post-v0.30.0 terminal title parsing hardening & linear-time performance (`platform_macos.py`, `remote_foreground.py`, `docs/architecture/context-routing.md`)**:
+  - Replaced macOS `_TERM_DIM_RE` polynomial backtracking with a linear-time scanner (`_strip_term_dim_tokens`) and avoided redundant dimension normalization in `origin_resolution_conflicted()` when both sides carry session tokens, reducing 1,000-character whitespace title conflict checks from ~2.5s to <1ms.
+  - Made `remote_foreground._strip_trailing_tags()` strictly O(N) with a single slice while preserving nested `[` semantic equivalence.
+  - Documented the 7-site terminal title contract synchronization checklist (2 emitters + 5 parsers) in `docs/architecture/context-routing.md`.
+
 ## [0.30.0] - 2026-12-25
 
 ### Added
