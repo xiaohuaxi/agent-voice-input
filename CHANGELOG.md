@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-25
+
+### Added
+- **Session titles & repo basenames in `agy` and Claude Code terminal titles (`session_title.py`, `integrate.py`, `integrations/claude/settings.hooks.json`, `integrations/gemini/hooks.json`, `integrations/remote/remote-title-hook.sh`, `integrations/README*.md`)**:
+  - Upgraded `agy` and Claude Code terminal titles to the unified fingerprint-first layout `<cli> [#<id8>] · <repo_basename> [· <session_title>]`, reading local session titles (including Claude `/rename` updates and local `agy` metadata) in milliseconds with zero network calls, applying a 36-character soft truncation cap with `…` and safe control/metacharacter sanitization.
+  - Extended `agent-voice-input integrate` to install and idempotently upgrade `Stop` hooks alongside `SessionStart` for both Claude Code and `agy` (including existing custom `agy` hook namespaces) so terminal titles refresh automatically after replies complete.
+
+### Fixed
+- **Remote directory extraction & free-text session title isolation (`app_scope.py`, `remote_foreground.py`, `session_title.py`, `win_shim.ps1`, `mac_shim/SelfCheck.swift`, `docs/architecture/context-routing.md`)**:
+  - Stripped hook-emitted session title tails before SSH/remote-IDE and remote-directory heuristics (with linear-time prefix-agnostic stripping) so free-text session titles never falsely trigger SSH/remote-IDE detection or corrupt remote working directory extraction.
+
 ## [0.29.6] - 2026-12-25
 
 ### Added
