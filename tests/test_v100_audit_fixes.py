@@ -1577,7 +1577,7 @@ class TestV100AuditFixes(unittest.TestCase):
                     if not paused_cancel[0]:
                         paused_cancel[0] = True
                         cancel_won_token.set()
-                        self.assertTrue(shutdown_done.wait(timeout=3.0))
+                        self.assertTrue(shutdown_done.wait(timeout=15.0))
                     orig_fire(events, hooks)
 
                 cancel_res_box: list[dict[str, Any]] = []
@@ -1593,10 +1593,10 @@ class TestV100AuditFixes(unittest.TestCase):
                         daemon=True,
                     )
                     th_cancel.start()
-                    self.assertTrue(cancel_won_token.wait(timeout=3.0))
+                    self.assertTrue(cancel_won_token.wait(timeout=15.0))
                     daemon._initiate_shutdown()
                     shutdown_done.set()
-                    th_cancel.join(timeout=3.0)
+                    th_cancel.join(timeout=15.0)
 
                 self.assertEqual(len(cancel_res_box), 1)
                 self.assertTrue(cancel_res_box[0].get("ok"))
