@@ -3539,9 +3539,12 @@ sys.exit(p.returncode)
                     mock.patch.dict(
                         os.environ,
                         {
+                            "AGENT_VOICE_INPUT_RUNTIME_DIR": str(iso_rt),
                             "XDG_RUNTIME_DIR": "/run/user/1000",
                             "XDG_CACHE_HOME": str(home / ".cache"),
                             "AVI_DISABLE_TMUX_PROBE": "1",
+                            "AVI_REMOTE_PROC_ROOT": "",
+                            "AVI_DISABLE_HOST_RUNTIME_DIRS": "",
                         },
                         clear=False,
                     ),
@@ -3552,6 +3555,10 @@ sys.exit(p.returncode)
                         proc_root=fake_proc,
                     )
                 self.assertEqual(len(captured_rt_dirs), 1)
+                self.assertEqual(
+                    captured_rt_dirs[0],
+                    [iso_rt, home / ".cache" / "agent-voice-input"],
+                )
                 self.assertNotIn(host_run_dir, captured_rt_dirs[0])
 
 

@@ -14035,6 +14035,8 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                             "live",
                         )
 
+                    buggy_calls = 0
+
                     def _buggy_tty_mock(
                         norm_tty: str,
                         proc_root: Path | None = None,
@@ -14042,6 +14044,8 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                         window_pid: int = 0,
                         probe_status_out: list[str] | None = None,
                     ):
+                        nonlocal buggy_calls
+                        buggy_calls += 1
                         raise TypeError("internal bug must propagate")
 
                     with patch.object(sc, "_list_tty_processes_detailed", new=_buggy_tty_mock):
@@ -14049,6 +14053,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                             tracker._darwin_check_unhooked_session_liveness(
                                 stale_cand, empty_tmux, norm_tty="/dev/ttys905"
                             )
+                    self.assertEqual(buggy_calls, 1)
             finally:
                 tracker.close()
 
