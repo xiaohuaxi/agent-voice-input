@@ -1536,33 +1536,23 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
         self.assertEqual(mac_default_ms, hud_mod.DEFAULT_ERROR_HUD_DURATION_MS)
         self.assertEqual(win_default_ms, hud_mod.DEFAULT_ERROR_HUD_DURATION_MS)
 
-        # ROADMAP #16 Layer 1: exact 5 retryable failure states unified to 5000 ms across all three ends;
-        # non-retryable failure states and refiner_fallback keep their original durations.
-        expected_retryable_5s = {
+        # All 10 high-cost terminal failure states unified to 15000 ms across all three ends;
+        # refiner_fallback keeps 4000 ms and unknown default error stays 2600 ms.
+        expected_retryable = {
             "error_retry",
             "asr_empty_retry",
             "paste_failed_retry",
             "partial_asr",
             "partial_asr_copied",
         }
-        self.assertEqual(set(hud_mod.RETRYABLE_FAILURE_HUD_STATES), expected_retryable_5s)
-        for st in sorted(expected_retryable_5s):
-            self.assertEqual(hud_mod.default_hud_duration_ms(st), 5000, st)
-            self.assertEqual(mac_durations[st], 5000, st)
-            self.assertEqual(win_durations[st], 5000, st)
-        for st, orig_ms in (
-            ("partial_asr_unsaved", 3200),
-            ("partial_asr_copied_unsaved", 3200),
-            ("error", 2600),
-            ("asr_empty", 2600),
-            ("paste_failed", 2600),
-            ("refiner_fallback", 4000),
-        ):
-            self.assertEqual(hud_mod.default_hud_duration_ms(st), orig_ms, st)
-            if st in mac_durations:
-                self.assertEqual(mac_durations[st], orig_ms, st)
-            if st in win_durations:
-                self.assertEqual(win_durations[st], orig_ms, st)
+        self.assertEqual(set(hud_mod.RETRYABLE_FAILURE_HUD_STATES), expected_retryable)
+        for st in sorted(hud_mod.TERMINAL_FAILURE_HUD_STATES):
+            self.assertEqual(hud_mod.default_hud_duration_ms(st), 15000, st)
+            self.assertEqual(mac_durations[st], 15000, st)
+            self.assertEqual(win_durations[st], 15000, st)
+        self.assertEqual(hud_mod.default_hud_duration_ms("refiner_fallback"), 4000)
+        self.assertEqual(mac_durations["refiner_fallback"], 4000)
+        self.assertEqual(win_durations["refiner_fallback"], 4000)
 
     def test_terminal_failure_reanchor_contract_across_three_ends(self) -> None:
         m_mac_tf = re.search(
@@ -1658,10 +1648,17 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
             "error_retry",
             "error",
             "asr_empty_retry",
+            "asr_empty",
             "paste_failed_retry",
+            "paste_failed",
+            "partial_asr",
+            "partial_asr_unsaved",
+            "partial_asr_copied",
+            "partial_asr_copied_unsaved",
         }
         self.assertEqual(set(hud_mod.CENTER_HUD_STATES), expected_center)
-        self.assertEqual(len(hud_mod.CENTER_HUD_STATES), 17)
+        self.assertEqual(len(hud_mod.CENTER_HUD_STATES), 23)
+        self.assertTrue(set(hud_mod.TERMINAL_FAILURE_HUD_STATES).issubset(hud_mod.CENTER_HUD_STATES))
         for st in expected_center:
             self.assertTrue(hud_mod.is_center_hud_state(st), st)
             self.assertEqual(hud_mod.hud_layer_for_state(st), "toast", st)
@@ -1676,12 +1673,6 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
             "empty",
             "audio_recovered",
             "refiner_fallback",
-            "asr_empty",
-            "paste_failed",
-            "partial_asr",
-            "partial_asr_unsaved",
-            "partial_asr_copied",
-            "partial_asr_copied_unsaved",
         ):
             self.assertFalse(hud_mod.is_center_hud_state(non_center), non_center)
 
@@ -1708,6 +1699,25 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
         self.assertIn("rec_max_duration", self.win_ps1)
         self.assertIn("ShouldEmitRecMaxDuration(", self.win_ps1)
         self.assertIn("max_duration_sec", self.win_ps1)
+
+        # Verify win_shim.ps1 passes duration_ms through unchanged without clamping and both
+        # native SelfChecks exercise all newly centered terminal failure states.
+        self.assertIn(
+            "$dms = if ($null -ne $cmdObj.duration_ms) { [int]$cmdObj.duration_ms } else { 0 }",
+            self.win_ps1,
+        )
+        self.assertIn("if (durationMs > 0) ms = durationMs;", self.win_ps1)
+        self.assertIn("let autoHideMs = (durationMs > 0) ? durationMs : style.autoHideMs", self.mac_swift)
+        for newly_centered in (
+            "partial_asr",
+            "partial_asr_unsaved",
+            "partial_asr_copied",
+            "partial_asr_copied_unsaved",
+            "asr_empty",
+            "paste_failed",
+        ):
+            self.assertIn(f'"{newly_centered}"', self.mac_swift)
+            self.assertIn(f'"{newly_centered}"', self.win_ps1)
 
         # win_shim.ps1 passes cmdObj.position straight through to UpdateHud without whitelist override,
         # and win_shim.ps1 + all win_shim/*.cs are strictly 7-bit ASCII without UTF-8 BOM.

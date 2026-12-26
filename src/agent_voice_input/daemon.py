@@ -148,6 +148,7 @@ from .hud import (
     HudCall,
     MainHudState,
     RETRYABLE_FAILURE_HUD_STATES,
+    TERMINAL_FAILURE_HUD_STATES,
     _classify_upstream_error,
     center_countdown_warn_sec,
     default_hud_duration_ms,
@@ -2256,7 +2257,11 @@ class VoiceInputDaemon:
                 continue
 
             if is_center_hud_state(st_low):
-                if st_low != "initial_silence" and self._initial_silence_toast_seq is not None:
+                if (
+                    st_low != "initial_silence"
+                    and st_low not in TERMINAL_FAILURE_HUD_STATES
+                    and self._initial_silence_toast_seq is not None
+                ):
                     if clr_m_n is True:
                         self._invoke_platform_hud_unlocked("hide", clear_toast=False)
                     continue
@@ -4915,7 +4920,7 @@ class VoiceInputDaemon:
                 and (
                     self._codex_audio_paused_by_oauth
                     or (
-                        _classify_upstream_error(err_str) in ("auth", "quota")
+                        _classify_upstream_error(err_str) in ("auth", "billing", "quota")
                         and self._has_config_drifted()
                     )
                 )
@@ -4931,6 +4936,42 @@ class VoiceInputDaemon:
             )
         return ""
 
+    def _log_terminal_failure_outcome(
+        self,
+        seq_id: int,
+        hud_st: str,
+        summary: Mapping[str, Any],
+    ) -> None:
+        st_low = (hud_st or "").strip().lower()
+        if st_low not in TERMINAL_FAILURE_HUD_STATES:
+            return
+        raw_err = str(summary.get("error") or "").strip()
+        skip_reason = str(summary.get("skipped_reason") or "").strip()
+        delivery_st = str(summary.get("delivery_status") or "").strip()
+        if raw_err:
+            category = _classify_upstream_error(raw_err)
+            reason_src = raw_err
+        else:
+            category = skip_reason or delivery_st or st_low
+            reason_src = skip_reason or delivery_st or ""
+        safe_reason = " ".join(self._redact_str(reason_src).split())
+        if len(safe_reason) > 200:
+            safe_reason = safe_reason[:197] + "..."
+        raw_saved = str(summary.get("saved_audio") or "").strip()
+        saved_label = Path(raw_saved).name if raw_saved else "none"
+        parts = [
+            f"utterance failure seq_id={int(seq_id)}",
+            f"hud_state={st_low}",
+            f"category={category}",
+            f"saved_audio={saved_label}",
+        ]
+        missed = int(summary.get("asr_missed_chunks") or 0)
+        if missed > 0:
+            parts.append(f"missed_chunks={missed}")
+        if safe_reason:
+            parts.append(f"reason={safe_reason}")
+        self._log_info(" ".join(parts))
+
     def _publish_utterance_outcome(
         self,
         task: _QueuedUtterance,
@@ -4941,6 +4982,7 @@ class VoiceInputDaemon:
         summary.setdefault("id", generate_utterance_id())
         summary.setdefault("ts", format_local_iso_ts())
         self._append_diag(summary)
+        self._log_terminal_failure_outcome(task.seq_id, hud_st, summary)
         if self._stop_evt.is_set():
             with self._commit_cv:
                 task.outcome_claimed = True

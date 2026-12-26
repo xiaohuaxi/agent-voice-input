@@ -3383,7 +3383,7 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 self.assertEqual(alert1[-7], "0")
                 self.assertIn("'transient': <false>", alert1[-2])
                 self.assertNotIn("<true>", alert1[-2])
-                self.assertEqual(alert1[-1], "5000")
+                self.assertEqual(alert1[-1], "15000")
                 with plat._hud_cv:
                     self.assertEqual(plat._hud_toast_id, 0)
                     self.assertNotIn("toast", plat._hud_timers)
@@ -3394,7 +3394,7 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 alert2 = notify_cmds[3]
                 self.assertEqual(alert2[-7], "0")
                 self.assertIn("'transient': <false>", alert2[-2])
-                self.assertEqual(alert2[-1], "5000")
+                self.assertEqual(alert2[-1], "15000")
 
                 # 4) Subsequent ordinary/hotword-style toast uses transient=True and replaces_id=0 (901),
                 #    never replacing standalone failure IDs 801 / 802.
@@ -3460,14 +3460,14 @@ class TestLinuxHudAndBeep(unittest.TestCase):
             mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
         ):
             try:
-                # 1) All 5 retryable failure states emit non-transient 5000ms standalone alerts;
-                #    the 3 centered states escalate to urgency=<byte 2>, partial_asr* stay <byte 1>.
+                # 1) All 5 retryable failure states emit non-transient 15000ms standalone alerts
+                #    and all 5 are centered alerts escalating to urgency=<byte 2>.
                 retry_states = (
                     ("error_retry", "'urgency': <byte 2>"),
                     ("asr_empty_retry", "'urgency': <byte 2>"),
                     ("paste_failed_retry", "'urgency': <byte 2>"),
-                    ("partial_asr", "'urgency': <byte 1>"),
-                    ("partial_asr_copied", "'urgency': <byte 1>"),
+                    ("partial_asr", "'urgency': <byte 2>"),
+                    ("partial_asr_copied", "'urgency': <byte 2>"),
                 )
                 for idx, (st, exp_urg) in enumerate(retry_states, start=1):
                     plat.hud(st, clear_main=True)
@@ -3476,18 +3476,17 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                     self.assertEqual(nc[-7], "0", st)
                     self.assertIn("'transient': <false>", nc[-2], st)
                     self.assertIn(exp_urg, nc[-2], st)
-                    self.assertEqual(nc[-1], "5000", st)
+                    self.assertEqual(nc[-1], "15000", st)
 
-                # 2) Non-retryable failure states keep transient=True and original durations;
-                #    'error' escalates to urgency=<byte 2>, others stay <byte 1>.
+                # 2) Non-retryable terminal failure states keep transient=True, 15000ms, and urgency=<byte 2>.
                 base_n = len(notify_cmds)
                 for offset, (st, exp_ms, exp_urg) in enumerate(
                     (
-                        ("error", "2600", "'urgency': <byte 2>"),
-                        ("asr_empty", "2600", "'urgency': <byte 1>"),
-                        ("paste_failed", "2600", "'urgency': <byte 1>"),
-                        ("partial_asr_unsaved", "3200", "'urgency': <byte 1>"),
-                        ("partial_asr_copied_unsaved", "3200", "'urgency': <byte 1>"),
+                        ("error", "15000", "'urgency': <byte 2>"),
+                        ("asr_empty", "15000", "'urgency': <byte 2>"),
+                        ("paste_failed", "15000", "'urgency': <byte 2>"),
+                        ("partial_asr_unsaved", "15000", "'urgency': <byte 2>"),
+                        ("partial_asr_copied_unsaved", "15000", "'urgency': <byte 2>"),
                     ),
                     start=1,
                 ):
@@ -3579,7 +3578,7 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 alerts = [c for c in notify_cmds if "'transient': <false>" in c[-2]]
                 self.assertEqual(len(alerts), 1)
                 self.assertEqual(alerts[0][-7], "0")
-                self.assertEqual(alerts[0][-1], "5000")
+                self.assertEqual(alerts[0][-1], "15000")
                 # Alert dispatches ahead of close retries (bounded by HUD_CLOSE_MAX_RETRIES + 1 total attempts).
                 self.assertGreaterEqual(len(close_attempts), 1)
                 self.assertLessEqual(len(close_attempts), platform_linux.HUD_CLOSE_MAX_RETRIES + 1)
@@ -3685,7 +3684,7 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 alerts = [c for c in notify_cmds if "'transient': <false>" in c[-2]]
                 self.assertEqual(len(alerts), 1)
                 self.assertEqual(alerts[0][-7], "0")
-                self.assertEqual(alerts[0][-1], "5000")
+                self.assertEqual(alerts[0][-1], "15000")
             finally:
                 release_replace.set()
                 plat.close()
@@ -7482,17 +7481,22 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 self.assertTrue(clear_calls, f"expected @a(ai) [] clear call: {store_emp.calls}")
 
     def test_scenario5_linux_center_hud_urgency_close_and_standalone_alert_protection(self) -> None:
-        """Scenario 5: Linux maps all 17 CENTER_HUD_STATES to urgency=('byte', 2) (non-center
-        stays urgency=1; retryable failure states keep standalone alert with transient=False
-        and replaces_id=0 while 'error' stays transient toast with urgency=2), initial_silence
-        uses expire_ms=0 and CloseNotification on hide_toast, and during active center protection
-        (both initial_silence and timed max_duration) all 5 RETRYABLE_FAILURE_HUD_STATES route to
-        standalone alert with clear_toast=False without bumping _hud_toast_gen, clearing pending
-        toast, cancelling toast timer, or closing the active centered toast.
+        """Scenario 5: Linux maps all 23 CENTER_HUD_STATES to urgency=('byte', 2) (non-center
+        stays urgency=1; retryable failure states keep standalone alert with transient=False,
+        expire_ms=15000, and replaces_id=0 while 'error' stays transient toast with urgency=2
+        and expire_ms=15000), initial_silence uses expire_ms=0 and CloseNotification on
+        hide_toast, and during active center protection (both initial_silence and timed
+        max_duration) all 5 RETRYABLE_FAILURE_HUD_STATES route to standalone alert with
+        clear_toast=False without bumping _hud_toast_gen, clearing pending toast, cancelling
+        toast timer, or closing the active centered toast.
         """
         from agent_voice_input.config import AsrConfig, AudioConfig, HotkeyConfig, RefinerConfig
         from agent_voice_input.daemon import VoiceInputDaemon
-        from agent_voice_input.hud import CENTER_HUD_STATES, RETRYABLE_FAILURE_HUD_STATES
+        from agent_voice_input.hud import (
+            CENTER_HUD_STATES,
+            RETRYABLE_FAILURE_HUD_STATES,
+            TERMINAL_FAILURE_HUD_STATES,
+        )
         from agent_voice_input.session_ctx import SessionTracker
 
         # 1. Verify _run_gdbus_notify encodes urgency=('byte', 2) vs ('byte', 1) on the real gdbus argv
@@ -7582,6 +7586,8 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         self.assertEqual(notify_log[-1]["replaces_id"], 0, f"{st} must use replaces_id=0")
                     else:
                         self.assertTrue(notify_log[-1]["transient"], f"{st} must stay on transient toast slot")
+                    if st in TERMINAL_FAILURE_HUD_STATES:
+                        self.assertEqual(notify_log[-1]["expire_ms"], 15000, f"{st} must use 15000ms")
                     if st == "initial_silence":
                         self.assertEqual(notify_log[-1]["expire_ms"], 0)
                         silence_nid = notify_log[-1]["nid"]
@@ -7602,11 +7608,9 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     "done",
                     "copied",
                     "empty",
+                    "cancelled",
                     "audio_recovered",
-                    "asr_empty",
-                    "paste_failed",
-                    "partial_asr",
-                    "partial_asr_copied",
+                    "refiner_fallback",
                 ):
                     notify_ev.clear()
                     plat.hud(normal_st, clear_main=False)
@@ -7762,17 +7766,25 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                             2 if rf_st in CENTER_HUD_STATES else 1,
                             f"{rf_st} urgency mismatch during initial_silence",
                         )
-                    # Non-standalone centered 'error' IS still protected by initial_silence on toast slot
-                    before_err_count = len(alert_notify_log)
-                    daemon._hud("error", clear_main=False)
+                    # Non-terminal centered alert ('queue_full') IS still protected by initial_silence on toast slot
+                    before_q_count = len(alert_notify_log)
+                    daemon._hud("queue_full", clear_main=False)
                     with daemon._hud_lock:
                         self.assertEqual(daemon._initial_silence_toast_seq, 42)
                     with lplat._hud_cv:
                         self.assertEqual(lplat._hud_toast_id, sil_toast_id)
                         self.assertEqual(lplat._hud_toast_gen, sil_toast_gen)
-                    self.assertEqual(len(alert_notify_log), before_err_count)
+                    self.assertEqual(len(alert_notify_log), before_q_count)
                     self.assertNotIn(sil_toast_id, alert_close_log)
-                    daemon._dismiss_initial_silence_toast(42)
+                    # Non-standalone terminal failure ('error') DOES preempt initial_silence on toast slot
+                    ev_n.clear()
+                    daemon._hud("error", clear_main=False)
+                    self.assertTrue(ev_n.wait(timeout=3.0), "terminal 'error' must preempt initial_silence")
+                    self.assertEqual(alert_notify_log[-1]["urgency"], 2)
+                    self.assertEqual(alert_notify_log[-1]["expire_ms"], 15000)
+                    with daemon._hud_lock:
+                        self.assertIsNone(daemon._initial_silence_toast_seq)
+                    daemon._dismiss_initial_silence_toast(42, clear_timed=True)
 
                     # Also verify a real pending (not-yet-sent) centered toast enqueued via hud()
                     # is preserved intact when a standalone failure alert arrives with clear_toast=False.

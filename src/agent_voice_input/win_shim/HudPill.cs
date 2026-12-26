@@ -1201,31 +1201,31 @@ public static partial class VoiceWinShim {
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 2400; iconKind = "warning";
         } else if (st == "partial_asr") {
             txt = zh ? "! \u90E8\u5206\u8BED\u97F3\u672A\u8BC6\u522B\uFF0C\u53EF\u91CD\u8BD5" : "! Partial speech missed, retry available";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 5000; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 15000; iconKind = "warning";
         } else if (st == "partial_asr_unsaved") {
             txt = zh ? "! \u90E8\u5206\u8BED\u97F3\u672A\u8BC6\u522B" : "! Partial speech missed";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 3200; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 15000; iconKind = "warning";
         } else if (st == "partial_asr_copied") {
             txt = zh ? "! \u5DF2\u590D\u5236\uFF0C\u90E8\u5206\u672A\u8BC6\u522B\u53EF\u91CD\u8BD5" : "! Copied; partial missed, can retry";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 5000; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 15000; iconKind = "warning";
         } else if (st == "partial_asr_copied_unsaved") {
             txt = zh ? "! \u5DF2\u590D\u5236\uFF0C\u90E8\u5206\u8BED\u97F3\u672A\u8BC6\u522B" : "! Copied; partial speech missed";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 3200; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 15000; iconKind = "warning";
         } else if (st == "refiner_fallback") {
             txt = zh ? "\u26A0 \u5DF2\u8D34\u539F\u6587(\u7CBE\u4FEE\u5931\u8D25)" : "\u26A0 Raw pasted (refiner failed)";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 4000; iconKind = "warning";
         } else if (st == "asr_empty_retry") {
             txt = zh ? "! \u8BC6\u522B\u4E3A\u7A7A\uFF0C\u5DF2\u5B58\u5F55\u97F3\u53EF\u91CD\u8BD5" : "! Empty transcript, audio saved for retry";
-            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 5000; iconKind = "warning";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 15000; iconKind = "warning";
         } else if (st == "asr_empty") {
             txt = zh ? "\u2715 \u8BC6\u522B\u4E3A\u7A7A" : "\u2715 Empty transcript";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 2600; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 15000; iconKind = "cross";
         } else if (st == "paste_failed_retry") {
             txt = zh ? "\u2715 \u586B\u5165\u5931\u8D25\uFF0C\u5DF2\u5B58\u5F55\u97F3\u53EF\u91CD\u8BD5" : "\u2715 Insert failed, audio saved for retry";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 5000; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 15000; iconKind = "cross";
         } else if (st == "error_retry") {
             txt = zh ? "\u2715 \u8BC6\u522B\u5931\u8D25\uFF0C\u5DF2\u5B58\u5F55\u97F3\u53EF\u91CD\u8BD5" : "\u2715 Transcription failed, audio saved for retry";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 5000; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 15000; iconKind = "cross";
         } else if (st == "no_mic") {
             txt = zh ? "\u2715 \u65E0\u53EF\u7528\u9EA6\u514B\u98CE" : "\u2715 No microphone found";
             bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4000; iconKind = "cross";
@@ -1249,7 +1249,10 @@ public static partial class VoiceWinShim {
             bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 4000; iconKind = "cross";
         } else if (st == "paste_failed") {
             txt = zh ? "\u2715 \u586B\u5165\u5931\u8D25" : "\u2715 Failed to insert text";
-            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 2600; iconKind = "cross";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 15000; iconKind = "cross";
+        } else if (st == "error") {
+            txt = zh ? "\u2715 \u8BC6\u522B\u5931\u8D25" : "\u2715 Transcription failed";
+            bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 15000; iconKind = "cross";
         } else {
             txt = zh ? "\u2715 \u8BC6\u522B\u5931\u8D25" : "\u2715 Transcription failed";
             bg = toastBg; ic = toastCoral; mc = toastMain; hc = toastHint; bd = toastCoralBorder; ms = 2600; iconKind = "cross";

@@ -273,8 +273,16 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(HUD_STATE_DURATIONS_MS["capture_failed"], 4000)
         self.assertEqual(HUD_STATE_DURATIONS_MS["max_duration"], 5000)
         self.assertEqual(HUD_STATE_DURATIONS_MS["audio_recovered"], 2400)
-        self.assertEqual(HUD_STATE_DURATIONS_MS["paste_failed"], 2600)
-        self.assertEqual(HUD_STATE_DURATIONS_MS["error"], 2600)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["paste_failed"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["error"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["error_retry"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["asr_empty"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["asr_empty_retry"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["paste_failed_retry"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["partial_asr"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["partial_asr_unsaved"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["partial_asr_copied"], 15000)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["partial_asr_copied_unsaved"], 15000)
         self.assertEqual(DEFAULT_ERROR_HUD_DURATION_MS, 2600)
         self.assertEqual(default_hud_duration_ms("done"), 900)
         self.assertEqual(default_hud_duration_ms(" DONE "), 900)
@@ -292,8 +300,8 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(default_hud_duration_ms("capture_failed"), 4000)
         self.assertEqual(default_hud_duration_ms("max_duration"), 5000)
         self.assertEqual(default_hud_duration_ms("audio_recovered"), 2400)
-        self.assertEqual(default_hud_duration_ms("paste_failed"), 2600)
-        self.assertEqual(default_hud_duration_ms("error"), 2600)
+        self.assertEqual(default_hud_duration_ms("paste_failed"), 15000)
+        self.assertEqual(default_hud_duration_ms("error"), 15000)
         self.assertEqual(default_hud_duration_ms("asr_timeout"), 2600)
 
     @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform HUD RPC")
@@ -370,7 +378,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             )
             self.assertEqual(
                 [c.get("duration_ms") for c in zh_cmds],
-                [None, None, None, 900, 5000, 2200, 2600, None, None, 1500],
+                [None, None, None, 900, 5000, 2200, 15000, None, None, 1500],
             )
             self.assertEqual(
                 [c.get("position") for c in zh_cmds],
@@ -406,7 +414,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             )
             self.assertEqual(
                 [c.get("duration_ms") for c in en_cmds],
-                [None, None, None, 900, 5000, 2200, 2600],
+                [None, None, None, 900, 5000, 2200, 15000],
             )
 
             # 3. Omitted ui_culture in ready event still passes empty string (never falls back to WSL Linux LANG=zh_CN.UTF-8)
@@ -542,7 +550,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             )
             self.assertEqual(
                 [c.get("duration_ms") for c in mac_zh],
-                [None, None, None, 900, 5000, 2200, 2600, 1500, None],
+                [None, None, None, 900, 5000, 2200, 15000, 1500, None],
             )
             self.assertEqual(
                 [c.get("position") for c in mac_zh],
@@ -912,9 +920,9 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 )
 
                 self.assertEqual(reqs[9]["layer"], "toast")
-                self.assertEqual(reqs[9]["position"], "bottom")
+                self.assertEqual(reqs[9]["position"], "center")
                 self.assertIs(reqs[9]["clear_main"], True)
-                self.assertEqual(reqs[9]["duration_ms"], 2600)
+                self.assertEqual(reqs[9]["duration_ms"], 15000)
                 self.assertEqual(
                     reqs[9]["text"],
                     "✕ 填入失败" if is_zh else "✕ Failed to insert text",
@@ -1036,7 +1044,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 bytes(esc_lit, "ascii").decode("unicode_escape"),
                 format_hud_text(state_key, "zh"),
             )
-        for dur_decl in ("ms = 900;", "ms = 1600;", "ms = 2200;", "ms = 2400;", "ms = 2600;", "ms = 3200;", "ms = 3600;", "ms = 4000;", "ms = 4500;", "ms = 5000;"):
+        for dur_decl in ("ms = 900;", "ms = 1600;", "ms = 2200;", "ms = 2400;", "ms = 2600;", "ms = 3600;", "ms = 4000;", "ms = 4500;", "ms = 5000;", "ms = 15000;"):
             self.assertIn(dur_decl, shim)
 
         # COM [PreserveSig] vtable integrity + WASAPI disconnect & seamless recovery contracts
@@ -1590,12 +1598,14 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX-only: JsonlShimMixin centered HUD RPC")
     def test_scenario3_center_hud_routing_ui_position_rejection_and_beep_contract(self) -> None:
-        """Scenario 3: All 17 CENTER_HUD_STATES route to position='center' via JsonlShimMixin,
-        ui.position still rejects 'center', regular/background states never center, queue_full
-        emits a single beep('error'), and initial_silence emits zero beeps.
+        """Scenario 3: All 23 CENTER_HUD_STATES (including all 10 terminal failures at 15000ms)
+        route to position='center' via JsonlShimMixin, ui.position still rejects 'center',
+        regular/background states never center, queue_full emits a single beep('error'), and
+        initial_silence emits zero beeps.
         """
         from agent_voice_input.config import AsrConfig, AudioConfig, RefinerConfig
         from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.hud import TERMINAL_FAILURE_HUD_STATES
         from agent_voice_input.session_ctx import SessionTracker
 
         # 1. ui.position continues to reject "center" in normalize_ui_position and load_config
@@ -1609,7 +1619,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(config_path=str(bad_cfg), env={"HOME": str(tmp_dir)})
 
-            # 2. JsonlShimMixin.hud() routes all 17 CENTER_HUD_STATES to position='center'
+            # 2. JsonlShimMixin.hud() routes all 23 CENTER_HUD_STATES to position='center'
             #    even when ui.position='top', while non-center states keep 'top'
             log_path = tmp_dir / "center-routing.jsonl"
             plat = MacOSPlatform(
@@ -1635,12 +1645,6 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 "empty",
                 "audio_recovered",
                 "refiner_fallback",
-                "asr_empty",
-                "paste_failed",
-                "partial_asr",
-                "partial_asr_unsaved",
-                "partial_asr_copied",
-                "partial_asr_copied_unsaved",
             )
             try:
                 plat.start_event_listener(lambda _e: None)
@@ -1662,6 +1666,12 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             for st in sorted(CENTER_HUD_STATES):
                 self.assertEqual(by_state[st]["position"], "center", f"{st} must route to center")
                 self.assertEqual(by_state[st]["layer"], "toast", f"{st} must use toast layer")
+                if st in TERMINAL_FAILURE_HUD_STATES:
+                    self.assertEqual(
+                        by_state[st].get("duration_ms"),
+                        15000,
+                        f"{st} must forward unclamped 15000ms over JSONL",
+                    )
             for st in non_center_states:
                 self.assertEqual(by_state[st]["position"], "top", f"{st} must not route to center")
 

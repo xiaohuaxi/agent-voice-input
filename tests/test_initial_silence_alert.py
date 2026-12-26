@@ -1052,10 +1052,12 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
 
     def test_scenario1_background_completions_never_clobber_active_initial_silence(self) -> None:
         """Scenario 1: Background A blocks in Stage 2 (or Stage 1 for error/error_retry) while B
-        shows centered persistent initial_silence; releasing A across copied / refiner_fallback /
-        inline_hotwords done / error / error_retry never clobbers B's initial_silence, A finishes
-        completely (including failed/ stashing and personal.txt updates), and B active emits
-        hide_toast exactly once.
+        shows centered persistent initial_silence:
+        - non-failure background outcomes (copied / refiner_fallback / inline_hotwords_done)
+          never clobber B's initial_silence, and B active emits hide_toast exactly once;
+        - high-cost terminal failures (error / error_retry) MUST preempt B's initial_silence
+          instead of being silently swallowed, clearing _initial_silence_toast_seq so B's
+          subsequent active never kills the newly displayed failure alert.
         """
         sr = 16000
         voiced_samples = [
@@ -1261,32 +1263,44 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                         with daemon._hud_lock:
                             pass
 
-                        # Verify B's initial_silence was NEVER clobbered by any non-center toast or hide_toast
+                        # Verify HUD arbitration behavior against B's active initial_silence
                         after_a_calls = list(plat.hud_calls)
-                        disallowed_states = {
-                            "copied",
-                            "refiner_fallback",
-                            "done",
-                            "error",
-                            "error_retry",
-                            "hide_toast",
-                            "hide_all",
-                        }
-                        for st_name, kw in after_a_calls[1:]:
-                            self.assertNotIn(
-                                st_name,
-                                disallowed_states,
-                                f"{variant}: background A emitted {st_name!r} ({kw!r}) during B initial_silence",
+                        if variant in ("error", "error_retry"):
+                            emitted_states = [st_name for st_name, _kw in after_a_calls[1:]]
+                            self.assertIn(
+                                variant,
+                                emitted_states,
+                                f"{variant}: terminal failure must preempt initial_silence instead of being swallowed",
                             )
-                            if st_name in ("recording", "processing", "recognizing", "refining"):
-                                self.assertIs(
-                                    kw.get("clear_toast"),
-                                    False,
-                                    f"{variant}: main HUD {st_name!r} must pass clear_toast=False during initial_silence",
+                            self.assertNotIn("hide_toast", emitted_states)
+                            with daemon._hud_lock:
+                                self.assertIsNone(daemon._initial_silence_toast_seq)
+                                self.assertGreater(daemon._active_center_toast_until, 0.0)
+                        else:
+                            disallowed_states = {
+                                "copied",
+                                "refiner_fallback",
+                                "done",
+                                "error",
+                                "error_retry",
+                                "hide_toast",
+                                "hide_all",
+                            }
+                            for st_name, kw in after_a_calls[1:]:
+                                self.assertNotIn(
+                                    st_name,
+                                    disallowed_states,
+                                    f"{variant}: background A emitted {st_name!r} ({kw!r}) during B initial_silence",
                                 )
+                                if st_name in ("recording", "processing", "recognizing", "refining"):
+                                    self.assertIs(
+                                        kw.get("clear_toast"),
+                                        False,
+                                        f"{variant}: main HUD {st_name!r} must pass clear_toast=False during initial_silence",
+                                    )
 
-                        # Verify A's actual side effects completed normally and the suppressed
-                        # toast event actually reached _emit_hud_calls_unlocked before suppression
+                        # Verify A's actual side effects completed normally and the toast event
+                        # actually reached _emit_hud_calls_unlocked
                         self.assertEqual(daemon.last_result.get("seq_id"), seq_a)
                         if variant == "copied":
                             self.assertIn("copied", planned_hud_states)
@@ -1311,14 +1325,163 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                             self.assertFalse(daemon.last_result.get("ok"))
                             self.assertEqual(list_failed_audios(rt), [])
 
-                        # B receives speech active -> emits hide_toast exactly once (second active is no-op)
+                        # B receives speech active:
+                        # - for non-failure variants, emits hide_toast once (second active is no-op)
+                        # - for terminal-failure variants that preempted initial_silence, MUST NOT
+                        #   emit hide_toast and kill the 15s failure alert
                         plat.hud_calls.clear()
                         plat.silence_cb(seq_b, "active")
                         plat.silence_cb(seq_b, "active")
-                        self.assertEqual([c[0] for c in plat.hud_calls], ["hide_toast"])
+                        if variant in ("error", "error_retry"):
+                            self.assertEqual(plat.hud_calls, [])
+                        else:
+                            self.assertEqual([c[0] for c in plat.hud_calls], ["hide_toast"])
                         daemon.handle_cancel(silent_hud=True)
                 finally:
                     daemon.close()
+
+    def test_terminal_failure_preempts_initial_silence_and_logs_redacted_daemon_line(self) -> None:
+        """All 10 TERMINAL_FAILURE_HUD_STATES preempt initial_silence, arm 15s protection without
+        being cleared by subsequent silence active/dismiss, yield immediately to fresh recording
+        or cancel, and _publish_utterance_outcome writes a single secret-redacted daemon.log line
+        with zero speech/context leakage.
+        """
+        import io
+        from agent_voice_input.daemon import _QueuedUtterance
+        from agent_voice_input.daemon_pipeline import _Stage1State
+
+        with tempfile.TemporaryDirectory() as td:
+            now_box = [200.0]
+            plat = _FakeDaemonPlatform(support_silence_cb=True)
+            env_secret = "sk-super-secret-402-token-xyz987"
+            base = Path(td)
+            rt = base / "rt"
+            rt.mkdir(mode=0o700)
+            empty_proc = base / "proc"
+            empty_proc.mkdir(mode=0o700)
+            env = {"HOME": str(base), "DASHSCOPE_API_KEY": env_secret}
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=plat,
+                tracker=SessionTracker(env=env, runtime_dir=rt, proc_root=empty_proc),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            try:
+                # 1. Non-terminal centered state (queue_full) is still blocked by initial_silence,
+                #    while every TERMINAL_FAILURE_HUD_STATES preempts it, clears _initial_silence_toast_seq,
+                #    arms 15s protection, survives active & non-timed dismiss, and clears on fresh recording.
+                seq1 = int(daemon.handle_trigger("toggle")["seq_id"])
+                plat.hud_calls.clear()
+                plat.silence_cb(seq1, "all_zero")
+                self.assertEqual([c[0] for c in plat.hud_calls], ["initial_silence"])
+
+                plat.hud_calls.clear()
+                daemon._hud("queue_full", clear_main=False)
+                self.assertEqual(plat.hud_calls, [])
+                with daemon._hud_lock:
+                    self.assertEqual(daemon._initial_silence_toast_seq, seq1)
+
+                for tf_st in sorted(hud_mod.TERMINAL_FAILURE_HUD_STATES):
+                    plat.hud_calls.clear()
+                    with daemon._hud_lock:
+                        daemon._emit_initial_silence_toast_unlocked(seq1, "low_level")
+                    plat.hud_calls.clear()
+                    daemon._hud(tf_st, clear_main=False)
+                    self.assertEqual([c[0] for c in plat.hud_calls], [tf_st], tf_st)
+                    with daemon._hud_lock:
+                        self.assertIsNone(daemon._initial_silence_toast_seq, tf_st)
+                        self.assertAlmostEqual(
+                            daemon._active_center_toast_until,
+                            now_box[0] + 15.0,
+                            places=3,
+                            msg=tf_st,
+                        )
+                    # Subsequent active speech and non-timed stop dismiss MUST NOT kill the 15s alert
+                    plat.hud_calls.clear()
+                    plat.silence_cb(seq1, "active")
+                    daemon._dismiss_initial_silence_toast(seq1)
+                    self.assertEqual(plat.hud_calls, [], f"{tf_st}: active/dismiss must not clear alert")
+
+                # Fresh recording start or cancel clears the 15s centered alert immediately
+                plat.hud_calls.clear()
+                daemon._hud("recording", clear_toast=None)
+                with daemon._hud_lock:
+                    self.assertEqual(daemon._active_center_toast_until, 0.0)
+                daemon.handle_cancel(silent_hud=True)
+
+                # 2. _publish_utterance_outcome logs one redacted INFO line for terminal failures
+                #    (never echoing spoken transcript or credentials) and skips non-failure outcomes.
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    task_402 = _QueuedUtterance(
+                        seq_id=11, raw_wav=b"", audio_source="test", origin_win=ForegroundWindow()
+                    )
+                    st_402 = _Stage1State(
+                        t_total0=0.0,
+                        win=ForegroundWindow(),
+                        asr_res=AsrResult(
+                            text="SECRET_SPOKEN_TRANSCRIPT_DO_NOT_LOG",
+                            provider="openrouter",
+                            model="m",
+                            latency_ms=10,
+                        ),
+                    )
+                    summary_402 = {
+                        "seq_id": 11,
+                        "ok": False,
+                        "error": f"HTTP 402 Payment Required\nBearer {env_secret} insufficient credits",
+                        "saved_audio": str(rt / "failed" / "20261226-seq11.wav"),
+                    }
+                    daemon._publish_utterance_outcome(task_402, st_402, (summary_402, "error_retry", 0, ""))
+
+                    task_partial = _QueuedUtterance(
+                        seq_id=12, raw_wav=b"", audio_source="test", origin_win=ForegroundWindow()
+                    )
+                    st_partial = _Stage1State(t_total0=0.0, win=ForegroundWindow())
+                    summary_partial = {
+                        "seq_id": 12,
+                        "ok": True,
+                        "skipped_reason": "",
+                        "delivery_status": "pasted",
+                        "saved_audio": "",
+                        "asr_missed_chunks": 2,
+                    }
+                    daemon._publish_utterance_outcome(
+                        task_partial, st_partial, (summary_partial, "partial_asr_unsaved", 0, "")
+                    )
+
+                    task_ok = _QueuedUtterance(
+                        seq_id=13, raw_wav=b"", audio_source="test", origin_win=ForegroundWindow()
+                    )
+                    st_ok = _Stage1State(t_total0=0.0, win=ForegroundWindow())
+                    daemon._publish_utterance_outcome(
+                        task_ok, st_ok, ({"seq_id": 13, "ok": True}, "done", 900, "")
+                    )
+
+                lines = [ln for ln in err_buf.getvalue().splitlines() if "utterance failure" in ln]
+                self.assertEqual(len(lines), 2, err_buf.getvalue())
+                self.assertIn("seq_id=11", lines[0])
+                self.assertIn("hud_state=error_retry", lines[0])
+                self.assertIn("category=billing", lines[0])
+                self.assertIn("saved_audio=20261226-seq11.wav", lines[0])
+                self.assertNotIn(env_secret, lines[0])
+                self.assertNotIn("SECRET_SPOKEN_TRANSCRIPT_DO_NOT_LOG", err_buf.getvalue())
+                self.assertIn("seq_id=12", lines[1])
+                self.assertIn("hud_state=partial_asr_unsaved", lines[1])
+                self.assertIn("saved_audio=none", lines[1])
+                self.assertIn("missed_chunks=2", lines[1])
+            finally:
+                daemon.close()
 
     def test_scenario2_protection_main_updates_deferred_paste_recovery_stale_and_shutdown(self) -> None:
         """Scenario 2: Under active center protection, main-slot updates (bg_count, startup wait,

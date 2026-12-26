@@ -878,6 +878,7 @@ _SAFE_HTTP_SUMMARY_RE = re.compile(r"\bHTTP\s+([1-5]\d{2})\s*\(([a-z_]+)\)")
 _SAFE_REFINER_REASON_MAP: dict[str, str] = {
     "missing_key": "missing_key",
     "auth": "auth_error",
+    "billing": "billing_or_balance",
     "quota": "quota_or_rate_limit",
     "model": "model_not_found",
     "timeout": "timeout_or_network",

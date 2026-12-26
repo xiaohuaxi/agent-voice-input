@@ -116,6 +116,7 @@ _STATIC_HUD_COPY: dict[str, tuple[str, str]] = {
     "paste_failed_retry": ("✕ 填入失败，已存录音可重试", "✕ Insert failed, audio saved for retry"),
     "paste_failed": ("✕ 填入失败", "✕ Failed to insert text"),
     "error_retry": ("✕ 识别失败，已存录音可重试", "✕ Transcription failed, audio saved for retry"),
+    "error": ("✕ 识别失败", "✕ Transcription failed"),
 }
 
 _CONTROL_HUD_STATES: frozenset[str] = frozenset(
@@ -191,10 +192,7 @@ CENTER_HUD_STATES: frozenset[str] = frozenset(
         "initial_silence",
         "max_duration_warn",
         "max_duration",
-        "error_retry",
-        "error",
-        "asr_empty_retry",
-        "paste_failed_retry",
+        *TERMINAL_FAILURE_HUD_STATES,
     }
 )
 
@@ -216,17 +214,17 @@ HUD_STATE_DURATIONS_MS: dict[str, int] = {
     "max_duration_warn": 15000,
     "max_duration": 5000,
     "audio_recovered": 2400,
-    "partial_asr": 5000,
-    "partial_asr_unsaved": 3200,
-    "partial_asr_copied": 5000,
-    "partial_asr_copied_unsaved": 3200,
+    "partial_asr": 15000,
+    "partial_asr_unsaved": 15000,
+    "partial_asr_copied": 15000,
+    "partial_asr_copied_unsaved": 15000,
     "refiner_fallback": 4000,
-    "asr_empty_retry": 5000,
-    "asr_empty": 2600,
-    "paste_failed_retry": 5000,
-    "paste_failed": 2600,
-    "error_retry": 5000,
-    "error": 2600,
+    "asr_empty_retry": 15000,
+    "asr_empty": 15000,
+    "paste_failed_retry": 15000,
+    "paste_failed": 15000,
+    "error_retry": 15000,
+    "error": 15000,
 }
 
 DEFAULT_ERROR_HUD_DURATION_MS: int = 2600
@@ -367,8 +365,11 @@ _MISSING_KEY_RE = re.compile(
 _HTTP_AUTH_CODE_RE = re.compile(
     r"(?<!\d)(?:401|403)(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
 )
+_HTTP_BILLING_CODE_RE = re.compile(
+    r"(?<!\d)402(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
+)
 _HTTP_QUOTA_CODE_RE = re.compile(
-    r"(?<!\d)(?:402|429)(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
+    r"(?<!\d)429(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
 )
 _HTTP_NOT_FOUND_CODE_RE = re.compile(
     r"(?<!\d)404(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
@@ -377,9 +378,26 @@ _DEADLINE_EXCEEDED_RE = re.compile(
     r"\bexceeded\b[^\n]{0,30}\bdeadline\b|\bdeadline\b[^\n]{0,20}\bexceeded\b"
 )
 
+_EXPLICIT_BILLING_TOKENS: tuple[str, ...] = (
+    "payment required",
+    "insufficient_quota",
+    "insufficient quota",
+    "insufficient_balance",
+    "insufficient balance",
+    "insufficient_credits",
+    "insufficient credits",
+    "insufficient credit",
+    "insufficient funds",
+    "out of credits",
+    "credit balance",
+    "check your plan and billing",
+    "arrearage",
+)
+
 _REFINER_FALLBACK_COPY: dict[str, tuple[str, str]] = {
     "missing_cli": ("缺少本地 CLI", "CLI not found"),
     "auth": ("精修鉴权失败", "refiner auth error"),
+    "billing": ("精修余额不足", "refiner balance low"),
     "quota": ("精修额度/限流", "refiner quota/limit"),
     "model": ("精修模型不可用", "refiner model error"),
     "timeout": ("精修超时", "refiner timeout"),
@@ -390,6 +408,7 @@ _ASR_ERROR_COPY: dict[str, tuple[str, str]] = {
     "missing_cli": ("缺少本地 CLI", "CLI not found"),
     "missing_key": ("未配语音 Key", "missing ASR key"),
     "auth": ("语音鉴权失败", "ASR auth failed"),
+    "billing": ("语音余额不足", "ASR balance low"),
     "quota": ("语音额度/限流", "ASR quota/rate limit"),
     "model": ("语音模型不可用", "ASR model unavailable"),
     "timeout": ("语音网络超时", "ASR network timeout"),
@@ -411,7 +430,11 @@ def _classify_upstream_error(text: str) -> str:
         return "quota"
     if _HTTP_AUTH_CODE_RE.search(low):
         return "auth"
+    if _HTTP_BILLING_CODE_RE.search(low):
+        return "billing"
     if _HTTP_QUOTA_CODE_RE.search(low):
+        if any(tok in low for tok in _EXPLICIT_BILLING_TOKENS):
+            return "billing"
         return "quota"
     if any(
         tok in low
@@ -467,6 +490,16 @@ def _classify_upstream_error(text: str) -> str:
     if any(
         tok in low
         for tok in (
+            *_EXPLICIT_BILLING_TOKENS,
+            "billing",
+            "balance",
+            "credit",
+        )
+    ):
+        return "billing"
+    if any(
+        tok in low
+        for tok in (
             "quota",
             "usage limit",
             "usage_limit",
@@ -475,9 +508,6 @@ def _classify_upstream_error(text: str) -> str:
             "rate limit",
             "rate_limit",
             "too many requests",
-            "billing",
-            "balance",
-            "credit",
         )
     ):
         return "quota"

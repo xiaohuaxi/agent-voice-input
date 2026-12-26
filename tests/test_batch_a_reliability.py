@@ -1147,15 +1147,17 @@ class TestA4BadEncodingHotwordsDegradation(unittest.TestCase):
 
 class TestA5UnifiedDeliveryHudAndDiagnoseContract(unittest.TestCase):
     def test_hud_copy_layers_and_durations_for_new_reliability_states(self) -> None:
+        from agent_voice_input.hud import is_center_hud_state
+
         expected = [
-            ("partial_asr", "! 部分语音未识别，可重试", "! Partial speech missed, retry available", 5000),
-            ("partial_asr_unsaved", "! 部分语音未识别", "! Partial speech missed", 3200),
-            ("partial_asr_copied", "! 已复制，部分未识别可重试", "! Copied; partial missed, can retry", 5000),
-            ("partial_asr_copied_unsaved", "! 已复制，部分语音未识别", "! Copied; partial speech missed", 3200),
-            ("asr_empty_retry", "! 识别为空，已存录音可重试", "! Empty transcript, audio saved for retry", 5000),
-            ("asr_empty", "✕ 识别为空", "✕ Empty transcript", 2600),
-            ("paste_failed_retry", "✕ 填入失败，已存录音可重试", "✕ Insert failed, audio saved for retry", 5000),
-            ("paste_failed", "✕ 填入失败", "✕ Failed to insert text", 2600),
+            ("partial_asr", "! 部分语音未识别，可重试", "! Partial speech missed, retry available", 15000),
+            ("partial_asr_unsaved", "! 部分语音未识别", "! Partial speech missed", 15000),
+            ("partial_asr_copied", "! 已复制，部分未识别可重试", "! Copied; partial missed, can retry", 15000),
+            ("partial_asr_copied_unsaved", "! 已复制，部分语音未识别", "! Copied; partial speech missed", 15000),
+            ("asr_empty_retry", "! 识别为空，已存录音可重试", "! Empty transcript, audio saved for retry", 15000),
+            ("asr_empty", "✕ 识别为空", "✕ Empty transcript", 15000),
+            ("paste_failed_retry", "✕ 填入失败，已存录音可重试", "✕ Insert failed, audio saved for retry", 15000),
+            ("paste_failed", "✕ 填入失败", "✕ Failed to insert text", 15000),
         ]
         for state, zh_txt, en_txt, dur in expected:
             self.assertEqual(format_hud_text(state, "zh"), zh_txt)
@@ -1164,6 +1166,7 @@ class TestA5UnifiedDeliveryHudAndDiagnoseContract(unittest.TestCase):
             self.assertEqual(default_hud_duration_ms(state), dur)
             self.assertEqual(hud_layer_for_state(state), "toast")
             self.assertTrue(is_toast_hud_state(state))
+            self.assertTrue(is_center_hud_state(state), state)
 
     def test_four_delivery_outcomes_unified_across_daemon_hud_telemetry_and_diagnose(self) -> None:
         wav = _voiced_wav(0.6)

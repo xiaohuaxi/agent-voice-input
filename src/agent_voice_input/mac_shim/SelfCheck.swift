@@ -872,7 +872,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
             )
             cases += 1
 
-            for cst in ["max_duration", "max_duration_warn", "initial_silence", "no_mic", "mic_permission", "queue_full", "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected", "mic_unavailable", "mic_no_stream", "error_retry", "error", "asr_empty_retry", "paste_failed_retry"] {
+            for cst in ["max_duration", "max_duration_warn", "initial_silence", "no_mic", "mic_permission", "queue_full", "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected", "mic_unavailable", "mic_no_stream", "error_retry", "error", "asr_empty_retry", "asr_empty", "paste_failed_retry", "paste_failed", "partial_asr", "partial_asr_unsaved", "partial_asr_copied", "partial_asr_copied_unsaved"] {
                 try renderAndVerifyStatus(
                     label: "mac_center_\(cst)_\(langTag)_s\(Int(spec.scale))",
                     state: cst,
@@ -1009,7 +1009,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
     try assertLayout(
         anchorCtrl.debugMainVisible
             && anchorCtrl.debugToastVisible
-            && anchorCtrl.debugToastLastAutoHideMs == 5000
+            && anchorCtrl.debugToastLastAutoHideMs == 15000
             && anchorCtrl.debugAnchoredVisibleFrame == screen1
             && anchorCtrl.debugAnchoredScale == 2.0,
         "reanchor concurrent error_retry (clearMain=false) preserves screen1 anchor"
@@ -1038,7 +1038,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
         !anchorCtrl.debugMainVisible
             && anchorCtrl.debugToastVisible
             && anchorCtrl.debugToastSlotCount == 1
-            && anchorCtrl.debugToastLastAutoHideMs == 5000
+            && anchorCtrl.debugToastLastAutoHideMs == 15000
             && anchorCtrl.debugAnchoredVisibleFrame == screen2
             && anchorCtrl.debugAnchoredScale == 1.0,
         "reanchor terminal error_retry (clearMain=true) bypasses main+toast anchor to screen2"
@@ -1052,11 +1052,21 @@ private func runHudLayoutSelfCheck() throws -> Int {
         !anchorCtrl.debugMainVisible
             && anchorCtrl.debugToastVisible
             && anchorCtrl.debugToastSlotCount == 1
-            && anchorCtrl.debugToastLastAutoHideMs == 5000
+            && anchorCtrl.debugToastLastAutoHideMs == 15000
             && anchorCtrl.debugAnchoredVisibleFrame == screen1
             && anchorCtrl.debugAnchoredScale == 2.0,
         "reanchor terminal partial_asr_copied (clearMain=true) bypasses prior toast anchor to screen1"
     )
+    for tfSt in ["error_retry", "error", "asr_empty_retry", "asr_empty", "paste_failed_retry", "paste_failed", "partial_asr", "partial_asr_unsaved", "partial_asr_copied", "partial_asr_copied_unsaved"] {
+        try assertLayout(isTerminalFailureToastState(tfSt), "missing terminal failure state \(tfSt)")
+        anchorCtrl.update(state: tfSt, customText: "", durationMs: 0, position: "center", layer: "toast", clearMain: true)
+        try assertLayout(
+            anchorCtrl.debugToastVisible
+                && anchorCtrl.debugToastLastAutoHideMs == 15000
+                && anchorCtrl.debugLastToastPosition == "center",
+            "centered terminal failure duration != 15000 for \(tfSt)"
+        )
+    }
 
     // 6) Background AX anchor correction generation guard across terminal failure re-anchor + hideMain():
     //    stale pre-reanchor gen MUST NOT overwrite screen2 anchor; current gen after hideMain() MUST still apply
@@ -1789,15 +1799,13 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
         try check(stCfgDrift.layer == "toast" && stCfgDrift.iconKind == "cross" && stCfgDrift.autoHideMs == 4500, "style config_drift")
         try check(stWlScope.layer == "toast" && stWlScope.iconKind == "cross" && stWlScope.autoHideMs == 4500, "style wayland_scope_unsupported")
         try check(stCapFail.layer == "toast" && stCapFail.iconKind == "cross" && stCapFail.autoHideMs == 4000, "style capture_failed")
-        try check(stPaste.layer == "toast" && stPaste.iconKind == "cross" && stPaste.autoHideMs == 2600 && stPaste.border == stNoMic.border, "style paste_failed")
-        for retrySt in ["error_retry", "asr_empty_retry", "paste_failed_retry", "partial_asr", "partial_asr_copied"] {
-            let rs = resolveHudVisualStyle(state: retrySt, zh: true)
-            try check(rs.layer == "toast" && rs.autoHideMs == 5000 && isTerminalFailureToastState(retrySt), "style retryable failure \(retrySt) 5000ms")
+        try check(stPaste.layer == "toast" && stPaste.iconKind == "cross" && stPaste.autoHideMs == 15000 && stPaste.border == stNoMic.border, "style paste_failed")
+        for tfSt in ["error_retry", "error", "asr_empty_retry", "asr_empty", "paste_failed_retry", "paste_failed", "partial_asr", "partial_asr_unsaved", "partial_asr_copied", "partial_asr_copied_unsaved"] {
+            let tfs = resolveHudVisualStyle(state: tfSt, zh: true)
+            try check(tfs.layer == "toast" && tfs.autoHideMs == 15000 && isTerminalFailureToastState(tfSt), "style terminal failure \(tfSt) 15000ms")
         }
-        for (nonRetrySt, expMs) in [("partial_asr_unsaved", 3200), ("partial_asr_copied_unsaved", 3200), ("asr_empty", 2600), ("paste_failed", 2600), ("error", 2600)] {
-            let nrs = resolveHudVisualStyle(state: nonRetrySt, zh: true)
-            try check(nrs.layer == "toast" && nrs.autoHideMs == expMs && isTerminalFailureToastState(nonRetrySt), "style non-retryable failure \(nonRetrySt) \(expMs)ms")
-        }
+        let stFallback = resolveHudVisualStyle(state: "unknown_custom_error", zh: true)
+        try check(stFallback.layer == "toast" && stFallback.autoHideMs == 2600 && !isTerminalFailureToastState("unknown_custom_error"), "style unknown error default 2600ms")
         try check(!isTerminalFailureToastState("cancelled") && !isTerminalFailureToastState("copied") && !isTerminalFailureToastState("refiner_fallback") && !isTerminalFailureToastState("initial_silence"), "non-failure states excluded from terminal failure reanchor")
         try check(stRecog.layer == "main" && stRecog.iconKind == "recognizing", "style recognizing")
         try check(stCopiedMain.layer == "main" && stCopiedMain.iconKind == "done" && stCopiedMain.autoHideMs == 5000 && stCopiedMain.bg != stBusy.bg, "style copied main")

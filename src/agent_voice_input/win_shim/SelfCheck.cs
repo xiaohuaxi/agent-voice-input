@@ -1030,7 +1030,8 @@ public static partial class VoiceWinShim {
                     "max_duration", "max_duration_warn", "initial_silence", "no_mic", "mic_permission", "queue_full",
                     "missing_asr_key", "config_drift", "capture_failed", "mic_disconnected",
                     "mic_unavailable", "mic_no_stream",
-                    "error_retry", "error", "asr_empty_retry", "paste_failed_retry"
+                    "error_retry", "error", "asr_empty_retry", "asr_empty", "paste_failed_retry", "paste_failed",
+                    "partial_asr", "partial_asr_unsaved", "partial_asr_copied", "partial_asr_copied_unsaved"
                 };
                 foreach (string cst in centerStates) {
                     VerifyHudLayoutCase("center_" + cst + "_" + langTag + "_dpi" + dpi, cst, "", dpi, ww, wh, zh, true, 0L, 0, 0, 0, false, "center");
@@ -1117,8 +1118,8 @@ public static partial class VoiceWinShim {
             if (_toastHud.IsShown)
                 throw new InvalidOperationException("single-slot check: hide_toast failed to clear initial_silence");
             // 5c) Dual-screen terminal failure re-anchor:
-            //     - concurrent error_retry (clearMain=false) while main HUD is on mon1 MUST stay on mon1 (5000ms)
-            //     - terminal error_retry / partial_asr_copied (clearMain=true) MUST bypass both main HUD and prior toast anchors -> mon2 (5000ms)
+            //     - concurrent error_retry (clearMain=false) while main HUD is on mon1 MUST stay on mon1 (15000ms)
+            //     - terminal error_retry / partial_asr_copied (clearMain=true) MUST bypass both main HUD and prior toast anchors -> mon2 (15000ms)
             //     - terminal failure with only prior toast visible on mon2 MUST bypass prior toast anchor -> mon1
             _headlessDefaultWa = mon1;
             _headlessDefaultDpi = 96;
@@ -1128,22 +1129,22 @@ public static partial class VoiceWinShim {
             _headlessDefaultWa = mon2;
             _headlessDefaultDpi = 144;
             UpdateHud("error_retry", "", 0, "bottom", 0, 0, "toast", false, null, 0);
-            if (!_hud.IsShown || !_toastHud.IsShown || _toastHud.LastAutoHideMs != 5000 || _toastHud.AnchoredWorkArea != mon1 || _toastHud.AnchoredDpi != 96)
+            if (!_hud.IsShown || !_toastHud.IsShown || _toastHud.LastAutoHideMs != 15000 || _toastHud.AnchoredWorkArea != mon1 || _toastHud.AnchoredDpi != 96)
                 throw new InvalidOperationException("single-slot check: concurrent error_retry (clearMain=false) jumped monitor");
             UpdateHud("error_retry", "", 0, "bottom", 0, 0, "toast", true, null, 0);
-            if (_hud.IsShown || !_toastHud.IsShown || !object.ReferenceEquals(_toastHud, firstToastRef) || _toastHud.LastAutoHideMs != 5000 || _toastHud.AnchoredWorkArea != mon2 || _toastHud.AnchoredDpi != 144)
+            if (_hud.IsShown || !_toastHud.IsShown || !object.ReferenceEquals(_toastHud, firstToastRef) || _toastHud.LastAutoHideMs != 15000 || _toastHud.AnchoredWorkArea != mon2 || _toastHud.AnchoredDpi != 144)
                 throw new InvalidOperationException("single-slot check: terminal error_retry (clearMain=true) failed to re-anchor to mon2");
             _headlessDefaultWa = mon1;
             _headlessDefaultDpi = 96;
             UpdateHud("partial_asr_copied", "", 0, "bottom", 0, 0, "toast", true, null, 0);
-            if (_hud.IsShown || !_toastHud.IsShown || !object.ReferenceEquals(_toastHud, firstToastRef) || _toastHud.LastAutoHideMs != 5000 || _toastHud.AnchoredWorkArea != mon1 || _toastHud.AnchoredDpi != 96)
+            if (_hud.IsShown || !_toastHud.IsShown || !object.ReferenceEquals(_toastHud, firstToastRef) || _toastHud.LastAutoHideMs != 15000 || _toastHud.AnchoredWorkArea != mon1 || _toastHud.AnchoredDpi != 96)
                 throw new InvalidOperationException("single-slot check: terminal partial_asr_copied (clearMain=true) failed to bypass prior toast anchor to mon1");
-            foreach (string retrySt in new string[] { "error_retry", "asr_empty_retry", "paste_failed_retry", "partial_asr", "partial_asr_copied" }) {
-                if (!IsTerminalFailureToastState(retrySt))
-                    throw new InvalidOperationException("single-slot check: missing terminal failure state " + retrySt);
-                UpdateHud(retrySt, "", 0, "bottom", 0, 0, "toast", true, null, 0);
-                if (_toastHud.LastAutoHideMs != 5000)
-                    throw new InvalidOperationException("single-slot check: retryable failure duration != 5000 for " + retrySt);
+            foreach (string tfSt in new string[] { "error_retry", "error", "asr_empty_retry", "asr_empty", "paste_failed_retry", "paste_failed", "partial_asr", "partial_asr_unsaved", "partial_asr_copied", "partial_asr_copied_unsaved" }) {
+                if (!IsTerminalFailureToastState(tfSt))
+                    throw new InvalidOperationException("single-slot check: missing terminal failure state " + tfSt);
+                UpdateHud(tfSt, "", 0, "center", 0, 0, "toast", true, null, 0);
+                if (_toastHud.LastAutoHideMs != 15000 || !_toastHud.IsCenteredToast)
+                    throw new InvalidOperationException("single-slot check: terminal failure centered/15000ms mismatch for " + tfSt);
             }
             if (IsTerminalFailureToastState("cancelled") || IsTerminalFailureToastState("copied") || IsTerminalFailureToastState("refiner_fallback") || IsTerminalFailureToastState("initial_silence"))
                 throw new InvalidOperationException("single-slot check: non-failure state marked terminal failure");

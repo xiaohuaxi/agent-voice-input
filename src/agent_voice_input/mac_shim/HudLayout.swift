@@ -544,7 +544,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 5000,
+            autoHideMs: 15000,
             iconKind: "warning"
         )
     case "partial_asr_unsaved":
@@ -557,7 +557,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 3200,
+            autoHideMs: 15000,
             iconKind: "warning"
         )
     case "partial_asr_copied":
@@ -570,7 +570,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 5000,
+            autoHideMs: 15000,
             iconKind: "warning"
         )
     case "partial_asr_copied_unsaved":
@@ -583,7 +583,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 3200,
+            autoHideMs: 15000,
             iconKind: "warning"
         )
     case "refiner_fallback":
@@ -609,7 +609,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: amberIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 5000,
+            autoHideMs: 15000,
             iconKind: "warning"
         )
     case "asr_empty":
@@ -622,7 +622,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 2600,
+            autoHideMs: 15000,
             iconKind: "cross"
         )
     case "paste_failed_retry":
@@ -635,7 +635,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 5000,
+            autoHideMs: 15000,
             iconKind: "cross"
         )
     case "error_retry":
@@ -648,7 +648,7 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 5000,
+            autoHideMs: 15000,
             iconKind: "cross"
         )
     case "no_mic":
@@ -754,7 +754,20 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             icon: coralIcon,
             mainText: toastMainText,
             hintText: toastHintText,
-            autoHideMs: 2600,
+            autoHideMs: 15000,
+            iconKind: "cross"
+        )
+    case "error":
+        return HudVisualStyle(
+            layer: layer,
+            defaultText: zh ? "✕ 识别失败" : "✕ Transcription failed",
+            bg: toastBg,
+            border: coralBorder,
+            borderWidth: 1.0,
+            icon: coralIcon,
+            mainText: toastMainText,
+            hintText: toastHintText,
+            autoHideMs: 15000,
             iconKind: "cross"
         )
     default:

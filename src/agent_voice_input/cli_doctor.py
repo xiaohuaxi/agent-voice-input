@@ -2097,7 +2097,7 @@ def _ping_failure_fix_hint(
                     "upgrade Codex CLI / verify an audio-capable model is available, "
                     "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
                 )
-            if kind == "quota":
+            if kind in ("quota", "billing"):
                 return (
                     "ChatGPT subscription quota/limit reached — check usage at "
                     "https://chatgpt.com/settings/usage, or configure a dedicated "
@@ -2135,18 +2135,23 @@ def _ping_failure_fix_hint(
                 "upgrade Codex CLI / verify an audio-capable model is available, "
                 "or configure a dedicated Stage 1 ASR API key"
             )
-        if kind == "quota":
+        if kind in ("quota", "billing"):
             return (
                 "ChatGPT subscription quota/limit reached — check usage at "
                 "https://chatgpt.com/settings/usage or switch [refiner].provider"
             )
         if kind == "auth" or "not logged in" in low_detail or "api key" in low_detail or "apikey" in low_detail:
             return "run 'codex login' (with a ChatGPT subscription) or 'agent-voice-input auth login'"
-    if kind == "quota":
+    if kind in ("quota", "billing"):
         if provider == "chatgpt":
             return (
                 "ChatGPT subscription quota/limit reached — check usage at "
                 "https://chatgpt.com/settings/usage or switch [refiner].provider"
+            )
+        if kind == "billing":
+            return (
+                f"quota/billing error for '{provider}' — account balance/credits exhausted; "
+                "top up or check billing in provider console"
             )
         return (
             f"quota/billing error for '{provider}' — check provider console service activation, "

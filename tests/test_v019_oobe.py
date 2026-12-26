@@ -704,8 +704,13 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         # True HTTP status codes still classify accurately
         self.assertEqual(_classify_upstream_error("HTTP 401 Unauthorized"), "auth")
         self.assertEqual(_classify_upstream_error("dashscope ASR failed (403): forbidden"), "auth")
-        self.assertEqual(_classify_upstream_error("HTTP status 402 payment required"), "quota")
+        self.assertEqual(_classify_upstream_error("HTTP status 402 payment required"), "billing")
+        self.assertEqual(_classify_upstream_error("HTTP 402: insufficient credits"), "billing")
+        self.assertEqual(_classify_upstream_error("HTTP 429: insufficient_quota"), "billing")
         self.assertEqual(_classify_upstream_error("status=429 too many requests"), "quota")
+        self.assertEqual(_classify_upstream_error("HTTP 429 rate limit exceeded"), "quota")
+        self.assertEqual(_classify_upstream_error("timed out after 402ms"), "timeout")
+        self.assertEqual(_classify_upstream_error("payload 402kb failed"), "unknown")
         self.assertEqual(_classify_upstream_error("HTTP 404 model_not_found"), "model")
         self.assertEqual(
             _classify_upstream_error(
@@ -726,19 +731,58 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             ),
             "model",
         )
-        # Explicit HTTP 401/403/402/429 status codes still take priority, and broad auth/quota keywords work
+        # Explicit HTTP 401/403/402/429 status codes still take priority, and broad auth/billing/quota keywords work
         self.assertEqual(_classify_upstream_error("HTTP 401 unknown agy model 'foo'"), "auth")
+        self.assertEqual(_classify_upstream_error("HTTP 402 unknown agy model 'foo'"), "billing")
         self.assertEqual(_classify_upstream_error("HTTP 429 unknown agy model 'foo'"), "quota")
         self.assertEqual(_classify_upstream_error("session token expired"), "auth")
-        self.assertEqual(_classify_upstream_error("insufficient balance on account"), "quota")
+        self.assertEqual(_classify_upstream_error("insufficient balance on account"), "billing")
+        self.assertEqual(_classify_upstream_error("insufficient credits remaining"), "billing")
+        self.assertEqual(_classify_upstream_error("rate_limit_exceeded on endpoint"), "quota")
         self.assertEqual(_classify_upstream_error("unknown model 'gemini-3.8-flash'"), "model")
         self.assertEqual(_classify_upstream_error(""), "unknown")
 
-        # format_refiner_fallback_hud_text benefits from duration guard too
+        # format_refiner_fallback_hud_text distinguishes billing (402) vs quota/rate-limit (429) and keeps duration guard
         self.assertEqual(
             format_refiner_fallback_hud_text("FAIL (403ms: request timed out)", lang="en"),
             "⚠ Raw pasted (refiner timeout)",
         )
+        self.assertEqual(
+            format_refiner_fallback_hud_text("HTTP 402 Payment Required", lang="zh"),
+            "⚠ 已贴原文(精修余额不足)",
+        )
+        self.assertEqual(
+            format_refiner_fallback_hud_text("HTTP 402 Payment Required", copied_only=True, lang="zh"),
+            "⚠ 已复制原文(精修余额不足)",
+        )
+        self.assertEqual(
+            format_refiner_fallback_hud_text("HTTP 402 Payment Required", lang="en"),
+            "⚠ Raw pasted (refiner balance low)",
+        )
+        self.assertEqual(
+            format_refiner_fallback_hud_text("HTTP 402 Payment Required", copied_only=True, lang="en"),
+            "⚠ Raw copied (refiner balance low)",
+        )
+        self.assertEqual(
+            format_refiner_fallback_hud_text("HTTP 429 rate limit exceeded", lang="zh"),
+            "⚠ 已贴原文(精修额度/限流)",
+        )
+        from agent_voice_input.cli_common import _format_safe_refiner_warning
+        from agent_voice_input.cli_doctor import _ping_failure_fix_hint
+        from agent_voice_input.config import Config
+
+        self.assertEqual(_format_safe_refiner_warning("insufficient credits on account"), "billing_or_balance")
+        self.assertEqual(_format_safe_refiner_warning("rate limit exceeded"), "quota_or_rate_limit")
+        hint_402 = _ping_failure_fix_hint(
+            "HTTP 402 payment required", provider="openrouter", env={}, cfg=Config()
+        )
+        self.assertIsNotNone(hint_402)
+        self.assertIn("balance/credits", hint_402 or "")
+        hint_402_codex = _ping_failure_fix_hint(
+            "HTTP 402 payment required", provider="codex-cli", env={}, cfg=Config(), stage="asr"
+        )
+        self.assertIsNotNone(hint_402_codex)
+        self.assertIn("ChatGPT subscription", hint_402_codex or "")
 
     def test_format_asr_error_hud_text_all_categories_bilingual_and_redacted(self) -> None:
         secret_url = "https://internal.secret.local/v1?token=sk-leak-99999"
@@ -747,6 +791,7 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             (f"codex CLI not found in PATH ({secret_url})", "缺少本地 CLI", "CLI not found"),
             (f"missing openai API key ({secret_url})", "未配语音 Key", "missing ASR key"),
             (f"HTTP 401 unauthorized ({secret_url})", "语音鉴权失败", "ASR auth failed"),
+            (f"HTTP 402 payment required ({secret_url})", "语音余额不足", "ASR balance low"),
             (f"HTTP 429 rate limit exceeded ({secret_url})", "语音额度/限流", "ASR quota/rate limit"),
             (f"unknown codex-cli audio model 'gpt-9' ({secret_url})", "语音模型不可用", "ASR model unavailable"),
             (f"codex-cli model 'gpt-6.1-terra' does not support audio input ({secret_url})", "语音模型不可用", "ASR model unavailable"),
