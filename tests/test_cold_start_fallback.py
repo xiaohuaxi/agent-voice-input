@@ -13784,6 +13784,234 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
             finally:
                 tracker.close()
 
+    def test_v0306_darwin_explicit_title_ps_timeout_fail_closed(self) -> None:
+        """macOS explicit title liveness fails closed on ps timeout/failure while preserving dead fallthrough & remote SSH."""
+        from agent_voice_input import session_discovery as sdisc
+
+        sc = sctx_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt_dir = Path(td) / "rt"
+            repo = Path(td) / "work" / "proj-a"
+            repo.mkdir(parents=True)
+            now = time.time()
+            sid_stale = "019c1111-1111-7111-8111-111111111111"
+            sid_other = "019c2222-2222-7222-8222-222222222222"
+            stale_path = _write_codex_jsonl(
+                home,
+                str(repo),
+                sid_stale,
+                [("user", "stale codex turn")],
+                date_path="2026/12/01",
+                mtime=now - 120,
+                source="cli",
+            )
+            other_path = _write_codex_jsonl(
+                home,
+                str(repo),
+                sid_other,
+                [("user", "other terminal codex turn")],
+                date_path="2026/12/01",
+                mtime=now - 5,
+                source="cli",
+            )
+            stale_cand = SessionMatch(
+                cli="codex",
+                session_id=sid_stale,
+                jsonl_path=str(stale_path),
+                cwd=str(repo),
+                matched_by="title_uuid",
+                jsonl_mtime=now - 120,
+            )
+            other_cand = SessionMatch(
+                cli="codex",
+                session_id=sid_other,
+                jsonl_path=str(other_path),
+                cwd=str(repo),
+                matched_by="darwin_ps",
+                jsonl_mtime=now - 5,
+            )
+            empty_tmux = sc.TmuxServerSnapshot()
+            orig_is_dir = Path.is_dir
+
+            def _fake_is_dir(p: Path) -> bool:
+                if p == Path("/proc"):
+                    return False
+                return orig_is_dir(p)
+
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt_dir,
+                proc_root=Path("/proc"),
+                env={"HOME": str(home)},
+            )
+            try:
+                with (
+                    patch.object(sc.sys, "platform", "darwin"),
+                    patch.object(sc._os_compat, "is_wsl_or_posix_host", return_value=True),
+                    patch.object(sdisc._os_compat, "is_wsl_or_posix_host", return_value=True),
+                    patch.object(Path, "is_dir", _fake_is_dir),
+                    patch.object(tracker, "_probe_tmux", return_value=empty_tmux),
+                    patch.object(tracker, "_find_tty_ssh_target", return_value=None),
+                    patch.object(tracker, "_scan_darwin_live_non_tmux_sessions", return_value=[other_cand]),
+                ):
+                    # 1) ps -t TimeoutExpired / OSError / non-(0,1) empty error -> indeterminate & fail-closed (no fallthrough)
+                    for ps_effect in (
+                        subprocess.TimeoutExpired(cmd=["ps"], timeout=1.0),
+                        OSError("ps unavailable"),
+                        lambda *_a, **_kw: subprocess.CompletedProcess(["ps"], returncode=2, stdout=b"", stderr=b""),
+                    ):
+                        with (
+                            patch.object(sdisc.subprocess, "run", side_effect=ps_effect),
+                            patch.object(sc, "_list_tty_processes_detailed", sdisc._list_tty_processes_detailed),
+                        ):
+                            st: list[str] = []
+                            sdisc._list_tty_processes_detailed("/dev/ttys905", None, probe_status_out=st)
+                            self.assertEqual(st, ["failed"])
+                            self.assertEqual(
+                                tracker._darwin_check_unhooked_session_liveness(
+                                    stale_cand, empty_tmux, norm_tty="/dev/ttys905"
+                                ),
+                                "indeterminate",
+                            )
+                            self.assertFalse(
+                                tracker._darwin_is_unhooked_session_live(
+                                    stale_cand, empty_tmux, norm_tty="/dev/ttys905"
+                                )
+                            )
+                            resolved = tracker.resolve_session(
+                                window_title=f"codex | {sid_stale}",
+                                window_cwd=str(repo),
+                                window_tty="/dev/ttys905",
+                                allow_unscoped_fallback=False,
+                            )
+                            self.assertIsNone(resolved)
+
+                    # 2) No norm_tty + _list_darwin_user_ps_rows returns None -> indeterminate & fail-closed
+                    with (
+                        patch.object(tracker, "_list_darwin_user_ps_rows", return_value=None),
+                        patch.object(tracker, "_detect_window_or_tmux_remote_fg", return_value=(False, None)),
+                    ):
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(stale_cand, empty_tmux),
+                            "indeterminate",
+                        )
+                        hint = sc.parse_window_title_hint(f"codex | {sid_stale}")
+                        rctx_no_tty = sc._ResolveCtx(
+                            window_title=f"codex | {sid_stale}",
+                            window_process="Ghostty",
+                            bundle_id="com.mitchellh.ghostty",
+                            document="",
+                            rt_dirs=[rt_dir],
+                            norm_tty="",
+                            window_pid=0,
+                            allow_unscoped_fallback=False,
+                            norm_cwd=str(repo),
+                            hint=hint,
+                            tmux_snap=empty_tmux,
+                            has_proc=False,
+                            is_real_proc=False,
+                            is_real_darwin=True,
+                            claimed_claude={},
+                            all_tmux_pids=set(),
+                            darwin_ptys_probed=True,
+                            darwin_win_tab_ttys={"/dev/ttys905"},
+                        )
+                        done_nt, res_nt = tracker._resolve_explicit_title_hint(
+                            rctx_no_tty, early_tty_is_tmux_client=False
+                        )
+                        self.assertTrue(done_nt)
+                        self.assertIsNone(res_nt)
+                        self.assertFalse(rctx_no_tty.stale_hint_fallthrough)
+
+                    # 3) ps -t succeeds with empty process list (rc=1 or rc=0) -> dead & triggers stale_hint_fallthrough
+                    for ok_rc in (1, 0):
+                        with (
+                            patch.object(
+                                sdisc.subprocess,
+                                "run",
+                                return_value=subprocess.CompletedProcess(["ps"], returncode=ok_rc, stdout=b"", stderr=b""),
+                            ),
+                            patch.object(sc, "_list_tty_processes_detailed", sdisc._list_tty_processes_detailed),
+                        ):
+                            st_ok: list[str] = []
+                            sdisc._list_tty_processes_detailed("/dev/ttys905", None, probe_status_out=st_ok)
+                            self.assertEqual(st_ok, ["ok"])
+                            self.assertEqual(
+                                tracker._darwin_check_unhooked_session_liveness(
+                                    stale_cand, empty_tmux, norm_tty="/dev/ttys905"
+                                ),
+                                "dead",
+                            )
+                            hint = sc.parse_window_title_hint(f"codex | {sid_stale}")
+                            rctx_dead = sc._ResolveCtx(
+                                window_title=f"codex | {sid_stale}",
+                                window_process="Ghostty",
+                                bundle_id="com.mitchellh.ghostty",
+                                document="",
+                                rt_dirs=[rt_dir],
+                                norm_tty="/dev/ttys905",
+                                window_pid=0,
+                                allow_unscoped_fallback=False,
+                                norm_cwd=str(repo),
+                                hint=hint,
+                                tmux_snap=empty_tmux,
+                                has_proc=False,
+                                is_real_proc=False,
+                                is_real_darwin=True,
+                                claimed_claude={},
+                                all_tmux_pids=set(),
+                                darwin_ptys_probed=True,
+                            )
+                            done_d, res_d = tracker._resolve_explicit_title_hint(
+                                rctx_dead, early_tty_is_tmux_client=False
+                            )
+                            self.assertFalse(done_d)
+                            self.assertIsNone(res_d)
+                            self.assertTrue(rctx_dead.stale_hint_fallthrough)
+
+                    # 4) indeterminate + _detect_window_or_tmux_remote_fg hit -> routes remote SSH instead of swallowing
+                    rem_match = SessionMatch(
+                        cli="remote",
+                        session_id="pending-devbox",
+                        jsonl_path="",
+                        cwd="/srv/app",
+                        matched_by="remote_ssh",
+                        origin="remote",
+                        host_name="devbox",
+                    )
+                    with (
+                        patch.object(
+                            sdisc.subprocess,
+                            "run",
+                            side_effect=subprocess.TimeoutExpired(cmd=["ps"], timeout=1.0),
+                        ),
+                        patch.object(sc, "_list_tty_processes_detailed", sdisc._list_tty_processes_detailed),
+                        patch.object(tracker, "_detect_window_or_tmux_remote_fg", return_value=(True, rem_match)),
+                    ):
+                        resolved_rem = tracker.resolve_session(
+                            window_title=f"codex | {sid_stale}",
+                            window_cwd=str(repo),
+                            window_tty="/dev/ttys905",
+                            allow_unscoped_fallback=False,
+                        )
+                        self.assertIs(resolved_rem, rem_match)
+
+                    # 5) Legacy mock without probe_status_out kwarg -> no TypeError, preserves compat "live"
+                    def _legacy_tty_mock(norm_tty: str, proc_root: Path | None = None, window_pid: int = 0):
+                        return set(), [], False, {}, {}, []
+
+                    with patch.object(sc, "_list_tty_processes_detailed", new=_legacy_tty_mock):
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                stale_cand, empty_tmux, norm_tty="/dev/ttys905"
+                            ),
+                            "live",
+                        )
+            finally:
+                tracker.close()
+
 
 if __name__ == "__main__":
     unittest.main()

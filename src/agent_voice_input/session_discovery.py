@@ -1319,6 +1319,8 @@ def _list_tty_processes_detailed(
     norm_tty: str,
     proc_root: Path | None = None,
     window_pid: int = 0,
+    *,
+    probe_status_out: list[str] | None = None,
 ) -> tuple[
     set[int],
     list[tuple[int, str]],
@@ -1336,6 +1338,7 @@ def _list_tty_processes_detailed(
     if not _os_compat.is_wsl_or_posix_host() and (proc_root is None or not proc_root.is_dir()):
         return live_pids, [], has_mux, start_by_pid, argv_by_pid, agent_rows
     tty_arg = norm_tty[5:] if norm_tty.startswith("/dev/") else norm_tty
+    ps_failed = False
     try:
         r = subprocess.run(
             ["ps", "-ww", "-o", "pid=,ppid=,stat=,tty=,etime=,args=", "-t", tty_arg],
@@ -1345,6 +1348,10 @@ def _list_tty_processes_detailed(
             timeout=1.0,
             check=False,
         )
+        # On BSD/macOS and procps, `ps -t <tty>` exits 1 with empty stdout when the TTY has no
+        # matching processes; treat only other non-zero exit codes with empty stdout as probe failure.
+        if r.returncode not in (0, 1) and not r.stdout:
+            ps_failed = True
         rows, parsed_starts = _parse_ps_table_with_start(
             r.stdout.decode("utf-8", errors="ignore")
         )
@@ -1363,7 +1370,7 @@ def _list_tty_processes_detailed(
             if cli_k is not None:
                 agent_rows.append((pid, ppid, cli_k, pstart, argv))
     except (OSError, subprocess.SubprocessError):
-        pass
+        ps_failed = True
 
     if window_pid > 0 and window_pid not in live_pids:
         pinfo = ps_proc_info_with_start(window_pid)
@@ -1381,7 +1388,9 @@ def _list_tty_processes_detailed(
                 if cli_k is not None:
                     agent_rows.append((window_pid, ppid, cli_k, pstart, argv))
 
+    proc_fallback_checked = False
     if not live_pids and proc_root is not None and proc_root.is_dir():
+        proc_fallback_checked = True
         for pdir in _iter_numeric_proc_dirs(proc_root):
             if _readlink_clean(pdir / "fd" / "0") != norm_tty:
                 continue
@@ -1397,6 +1406,11 @@ def _list_tty_processes_detailed(
             cli_k = _classify_proc_cli(pdir)
             if cli_k is not None:
                 agent_rows.append((pid, _read_proc_ppid(pdir), cli_k, pstart, argv))
+
+    if probe_status_out is not None:
+        probe_status_out.append(
+            "failed" if (ps_failed and not live_pids and not proc_fallback_checked) else "ok"
+        )
 
     parent_pids = {ppid for _pid, ppid, _cli, _st, _argv in agent_rows if ppid > 0}
     agent_rows.sort(key=lambda item: (0 if item[0] in parent_pids else 1, item[0]), reverse=True)

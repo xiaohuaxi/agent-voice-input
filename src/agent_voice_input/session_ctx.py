@@ -24,7 +24,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Callable, Collection, Iterable, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Collection, Iterable, Literal, Mapping, Sequence
 
 from . import _os_compat
 from ._remote_probe import (
@@ -64,6 +64,7 @@ from ._remote_probe import (
     _safe_mtime,
     _safe_realpath,
     _should_prefilter_skip_jsonl_line,
+    _token_requires_unique_match,
     aggregate_prior_candidates_hotwords,
     apply_compaction,
     discover_cli_prior_sessions,
@@ -1165,7 +1166,7 @@ class SessionTracker:
             if (
                 pane_hint is not None
                 and not pane_hint.is_full_uuid
-                and (len(pane_hint.session_token) < 8 or pane_hint.is_truncated_uuid)
+                and _token_requires_unique_match(pane_hint.session_token)
             )
             else ""
         )
@@ -1695,7 +1696,7 @@ class SessionTracker:
 
         return list(by_key.values())
 
-    def _darwin_is_unhooked_session_live(
+    def _darwin_check_unhooked_session_liveness(
         self,
         cand: SessionMatch,
         tmux_snap: TmuxServerSnapshot,
@@ -1705,19 +1706,36 @@ class SessionTracker:
         allowed_pids: Collection[int] | None = None,
         rows: Sequence[tuple[int, int, str, str, list[str]]] | None = None,
         rows_probed: bool = False,
-    ) -> bool:
+    ) -> Literal["live", "dead", "indeterminate"]:
         if norm_tty:
-            (
-                live_pids,
-                tty_agents,
-                _,
-                tty_starts,
-                tty_argvs,
-                _,
-            ) = _list_tty_processes_detailed(norm_tty, None, window_pid=window_pid)
+            probe_status: list[str] = []
+            try:
+                (
+                    live_pids,
+                    tty_agents,
+                    _,
+                    tty_starts,
+                    tty_argvs,
+                    _,
+                ) = _list_tty_processes_detailed(
+                    norm_tty,
+                    None,
+                    window_pid=window_pid,
+                    probe_status_out=probe_status,
+                )
+            except TypeError:
+                probe_status.clear()
+                (
+                    live_pids,
+                    tty_agents,
+                    _,
+                    tty_starts,
+                    tty_argvs,
+                    _,
+                ) = _list_tty_processes_detailed(norm_tty, None, window_pid=window_pid)
             if live_pids:
                 if cand.cli not in {cli_k for _pid, cli_k in tty_agents}:
-                    return False
+                    return "dead"
                 if cand.cli == "codex" and cand.jsonl_path:
                     eff_wsl = _effective_is_wsl(env=self.env)
                     codex_pids = [pid for pid, cli_k in tty_agents if cli_k == "codex"]
@@ -1728,11 +1746,11 @@ class SessionTracker:
                     )
                     safe_cand_p = _safe_realpath(cand.jsonl_path, wsl=eff_wsl)
                     if open_rollouts or fds_observed:
-                        return bool(safe_cand_p and safe_cand_p in open_rollouts)
+                        return "live" if (safe_cand_p and safe_cand_p in open_rollouts) else "dead"
                     starts = [tty_starts[p] for p in codex_pids if tty_starts.get(p, 0.0) > 0.0]
                     if starts and cand.jsonl_mtime > 0.0:
                         if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
-                            return False
+                            return "dead"
                 elif cand.cli == "claude":
                     claude_pids = [pid for pid, cli_k in tty_agents if cli_k == "claude"]
                     if claude_pids and not self._darwin_claude_pids_corroborate_cand(
@@ -1742,7 +1760,7 @@ class SessionTracker:
                         tty_starts,
                         reject_if_any_fork_excluded=True,
                     ):
-                        return False
+                        return "dead"
                 elif cand.cli == "agy" and cand.session_id:
                     agy_root = self.home / ".gemini"
                     open_by_pid, _ = _query_pids_open_files_and_cwds(
@@ -1758,16 +1776,21 @@ class SessionTracker:
                         and _is_path_under_dir(target, agy_root)
                     }
                     if open_stems and cand.session_id.lower() not in open_stems:
-                        return False
-            return True
+                        return "dead"
+                return "live"
+            if probe_status == ["failed"]:
+                return "indeterminate"
+            if probe_status == ["ok"]:
+                return "dead"
+            return "live"
 
         if cand.cli not in ("codex", "claude", "agy"):
-            return True
+            return "live"
         eff_rows = (
             self._list_darwin_user_ps_rows() if (rows is None and not rows_probed) else rows
         )
         if eff_rows is None:
-            return True
+            return "indeterminate"
         ps_starts: Mapping[int, float] = (
             getattr(self._tls, "darwin_ps_starts", None) or {}
         )
@@ -1785,25 +1808,29 @@ class SessionTracker:
                 matching_pids.append(pid)
                 argv_by_pid[pid] = argv
         if not matching_pids:
-            return False
+            return "dead"
         eff_wsl = _effective_is_wsl(env=self.env)
         if cand.cli == "codex" and cand.jsonl_path:
             open_rollouts = _query_pids_codex_rollout_paths(matching_pids, self.home, None)
             safe_cand_p = _safe_realpath(cand.jsonl_path, wsl=eff_wsl)
-            return bool(safe_cand_p and safe_cand_p in open_rollouts)
+            return "live" if (safe_cand_p and safe_cand_p in open_rollouts) else "dead"
         if cand.cli == "agy" and cand.session_id:
             agy_root = _safe_wsl_dir(self.home / ".gemini", wsl=eff_wsl)
             if agy_root is None:
-                return False
+                return "dead"
             open_by_pid, _ = _query_pids_open_files_and_cwds(matching_pids, None)
             want_stem = cand.session_id.lower()
-            return any(
-                target.endswith(".lock")
-                and "/presence/" in target.replace("\\", "/")
-                and _is_path_under_dir(target, agy_root, wsl=eff_wsl)
-                and Path(target).stem.lower() == want_stem
-                for files in open_by_pid.values()
-                for target in files
+            return (
+                "live"
+                if any(
+                    target.endswith(".lock")
+                    and "/presence/" in target.replace("\\", "/")
+                    and _is_path_under_dir(target, agy_root, wsl=eff_wsl)
+                    and Path(target).stem.lower() == want_stem
+                    for files in open_by_pid.values()
+                    for target in files
+                )
+                else "dead"
             )
         if cand.cli == "claude" and cand.cwd:
             eff_wsl = _effective_is_wsl(env=self.env)
@@ -1814,15 +1841,43 @@ class SessionTracker:
                 if pcwd and _cwd_match_rank(pcwd, cand.cwd, self.home, wsl=eff_wsl) > 0
             ]
             if not cwd_claude_pids:
-                return False
-            return self._darwin_claude_pids_corroborate_cand(
-                cand,
-                cwd_claude_pids,
-                argv_by_pid,
-                ps_starts,
-                files_by_pid=files_by_pid,
+                return "dead"
+            return (
+                "live"
+                if self._darwin_claude_pids_corroborate_cand(
+                    cand,
+                    cwd_claude_pids,
+                    argv_by_pid,
+                    ps_starts,
+                    files_by_pid=files_by_pid,
+                )
+                else "dead"
             )
-        return True
+        return "live"
+
+    def _darwin_is_unhooked_session_live(
+        self,
+        cand: SessionMatch,
+        tmux_snap: TmuxServerSnapshot,
+        *,
+        norm_tty: str = "",
+        window_pid: int = 0,
+        allowed_pids: Collection[int] | None = None,
+        rows: Sequence[tuple[int, int, str, str, list[str]]] | None = None,
+        rows_probed: bool = False,
+    ) -> bool:
+        return (
+            self._darwin_check_unhooked_session_liveness(
+                cand,
+                tmux_snap,
+                norm_tty=norm_tty,
+                window_pid=window_pid,
+                allowed_pids=allowed_pids,
+                rows=rows,
+                rows_probed=rows_probed,
+            )
+            == "live"
+        )
 
     def _darwin_claude_pids_corroborate_cand(
         self,
@@ -2182,7 +2237,7 @@ class SessionTracker:
                 if not matched:
                     return None
                 if (
-                    (len(tok) < 8 or hint.is_truncated_uuid)
+                    _token_requires_unique_match(tok)
                     and len({(st.cli, st.session_id.lower()) for st in matched}) > 1
                 ):
                     if ambiguous_out is not None:
@@ -2620,7 +2675,7 @@ class SessionTracker:
         ):
             if not rctx.norm_tty:
                 self._ensure_darwin_ps_snapshot(rctx)
-            if not self._darwin_is_unhooked_session_live(
+            liveness = self._darwin_check_unhooked_session_liveness(
                 disk_hit,
                 rctx.tmux_snap,
                 norm_tty=rctx.norm_tty,
@@ -2628,7 +2683,13 @@ class SessionTracker:
                 allowed_pids=(rctx.darwin_win_desc_pids if rctx.darwin_win_desc_pids else None),
                 rows=rctx.darwin_ps_rows,
                 rows_probed=rctx.darwin_ps_probed,
-            ):
+            )
+            if liveness == "indeterminate":
+                is_rem_hint, rem_hit = self._detect_window_or_tmux_remote_fg(rctx)
+                if is_rem_hint:
+                    return True, rem_hit
+                return True, None
+            if liveness == "dead":
                 if rctx.active_target is None and not rctx.norm_tty:
                     is_rem_hint, rem_hit = self._detect_window_or_tmux_remote_fg(rctx)
                     if is_rem_hint:

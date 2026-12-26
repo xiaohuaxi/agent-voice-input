@@ -191,6 +191,12 @@ def _is_trunc_uuid_token(tok: str) -> bool:
     return bool(len(clean) < 36 and _UUID_OR_TRUNC_PREFIX_RE.match(clean))
 
 
+def _token_requires_unique_match(tok: str) -> bool:
+    """Return True iff ``tok`` is a short (<8-char) tag or a truncated UUID prefix."""
+    clean = (tok or "").strip().lower()
+    return bool(clean) and (len(clean) < 8 or _is_trunc_uuid_token(clean))
+
+
 def _ci_hex_glob(hex_str: str) -> str:
     """Return a case-insensitive glob pattern for hex/UUID filename prefix matching."""
     return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in hex_str)
@@ -2209,7 +2215,12 @@ def _load_codex_thread_names(home: Path, *, wsl: bool = False) -> dict[str, str]
     return out
 
 
-def _candidate_runtime_dirs(home: Path, env: Mapping[str, str]) -> list[Path]:
+def _candidate_runtime_dirs(
+    home: Path,
+    env: Mapping[str, str],
+    *,
+    allow_host_runtime_dir: bool = True,
+) -> list[Path]:
     uid = _current_posix_uid()
     cands: list[Path] = []
     v = (env.get("AGENT_VOICE_INPUT_RUNTIME_DIR") or "").strip()
@@ -2219,7 +2230,12 @@ def _candidate_runtime_dirs(home: Path, env: Mapping[str, str]) -> list[Path]:
     if xdg:
         xp = Path(_expand_remote_path(xdg, home))
         cands.append(xp / "agent-voice-input")
-    if uid is not None:
+    if (
+        uid is not None
+        and allow_host_runtime_dir
+        and not (env.get("AVI_REMOTE_PROC_ROOT") or "").strip()
+        and (env.get("AVI_DISABLE_HOST_RUNTIME_DIRS") or "").strip() != "1"
+    ):
         cands.append(Path(f"/run/user/{uid}/agent-voice-input"))
     cache_base = Path(_expand_remote_path(env.get("XDG_CACHE_HOME") or "", home) or (home / ".cache"))
     cands.append(cache_base / "agent-voice-input")
@@ -2855,7 +2871,7 @@ def _scan_remote_registry_token(
     p8 = tok[:8]
     if not _HEX_PREFIX_RE.match(p8):
         return None, False, False, set()
-    require_unique = len(tok) < 8 or _is_trunc_uuid_token(tok)
+    require_unique = _token_requires_unique_match(tok)
     reg_hits: list[tuple[int, int, float, dict[str, Any]]] = []
     agy_blocked = False
     agy_hard_reject = False
@@ -2927,7 +2943,7 @@ def _lookup_by_token(
     codex_names: Mapping[str, str],
 ) -> dict[str, Any] | None:
     tok = token.lower()
-    require_unique = len(tok) < 8 or _is_trunc_uuid_token(tok)
+    require_unique = _token_requires_unique_match(tok)
     clis = (cli_hint,) if (explicit_cli and cli_hint) else _ordered_clis(cli_hint)
 
     # 1. Trusted 0600 runtime session registry (valid hits beat negative evidence; fail-closed if none)
@@ -4927,6 +4943,7 @@ def _resolve_remote_session(
     env: Mapping[str, str],
     *,
     deadline: float | None = None,
+    allow_host_runtime_dir: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
     raw_tok = str(req.get("token") or "").strip().lower()
     raw_cli = str(req.get("cli") or "").strip().lower()
@@ -4943,7 +4960,8 @@ def _resolve_remote_session(
             raw_cli = raw_cli or (t_cli or "")
             explicit_cli = explicit_cli or t_exp
 
-    rt_dirs = _candidate_runtime_dirs(home, env)
+    eff_allow_host_rt = allow_host_runtime_dir and proc_root == Path("/proc")
+    rt_dirs = _candidate_runtime_dirs(home, env, allow_host_runtime_dir=eff_allow_host_rt)
     codex_names = _load_codex_thread_names(home)
 
     if raw_tok and not _TOKEN_RE.match(raw_tok):
@@ -5099,7 +5117,7 @@ def _resolve_remote_session(
                     ]
                     if tok_cands:
                         if (
-                            (len(eff_tok) < 8 or _is_trunc_uuid_token(eff_tok))
+                            _token_requires_unique_match(eff_tok)
                             and len({(c["cli"], c["session_id"].lower()) for c in tok_cands}) > 1
                         ):
                             short_tok_ambiguous = True
@@ -6257,8 +6275,14 @@ def run_probe(
         probe_budget = min(REMOTE_PROBE_TOTAL_BUDGET_SEC, float(raw_probe_budget))
     probe_deadline = time.monotonic() + probe_budget
 
+    explicit_non_proc = proc_root is not None and Path(proc_root) != Path("/proc")
     hit, err_reason = _resolve_remote_session(
-        req, home, eff_proc, eff_env, deadline=probe_deadline
+        req,
+        home,
+        eff_proc,
+        eff_env,
+        deadline=probe_deadline,
+        allow_host_runtime_dir=not explicit_non_proc,
     )
     if hit is None:
         return {"ok": False, "reason": err_reason or "not_found"}

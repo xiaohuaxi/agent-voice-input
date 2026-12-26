@@ -32,6 +32,7 @@ from ._remote_probe import (
     _resolve_agy_transcript_path,
     _safe_mtime,
     _safe_realpath,
+    _token_requires_unique_match,
 )
 from ._tmux import (
     _MAX_TMUX_SOCKET_TARGETS,
@@ -950,7 +951,7 @@ def _lookup_in_registry_detailed(
                 matched_records.append((dir_idx, cli_rank, cli, rec))
                 distinct_sessions.add((cli, sid))
 
-    if (len(token) < 8 or hint.is_truncated_uuid) and len(distinct_sessions) > 1:
+    if _token_requires_unique_match(token) and len(distinct_sessions) > 1:
         return (
             None,
             RegistryVerdict(
@@ -1310,8 +1311,7 @@ def _lookup_by_short_prefix(
     proc_candidates: Sequence[SessionMatch],
 ) -> tuple[SessionMatch | None, RegistryVerdict]:
     prefix = hint.session_token.lower()
-    is_short_tag = len(prefix) < 8
-    require_unique = is_short_tag or hint.is_truncated_uuid
+    require_unique = _token_requires_unique_match(prefix)
     clis = _candidate_clis_for_hint(hint)
 
     # 1. Prefer live /proc foreground root sessions matching the prefix

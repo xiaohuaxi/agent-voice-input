@@ -1044,6 +1044,91 @@ class TestCrossPlatformGuardsAndDeferredPaste(unittest.TestCase):
         self.assertIn("sessionTokensMatch", _GHOSTTY_INPUT_SCRIPT)
         self.assertIn(".replace(/-+$/, \"\")", _GHOSTTY_INPUT_SCRIPT)
 
+    def test_v0306_token_requires_unique_match_truth_table_and_manual_hint(self) -> None:
+        from agent_voice_input.session_model import TitleHint
+        from agent_voice_input.workspace_ctx import SessionMatch
+
+        cases: list[tuple[str, bool]] = [
+            ("", False),
+            ("   ", False),
+            ("a", True),
+            ("a1b2c3", True),
+            ("  A1B2C3D  ", True),
+            ("a1b2c3d4", False),
+            ("A1B2C3D4", False),
+            ("a1b2c3d4e5", False),
+            # 20..35-char canonical truncated UUID prefixes (8-4-4-x)
+            ("0196abcd-1111-4222-8", True),
+            ("0196abcd-1111-4222-8333", True),
+            ("0196ABCD-1111-4222-8333-44444", True),
+            ("  0196abcd-1111-4222-8333-44444444444  ", True),
+            # Full 36-char UUID -> exact match, not short/truncated
+            ("0196abcd-1111-4222-8333-444444444444", False),
+            ("0196ABCD-1111-4222-8333-444444444444", False),
+            # Malformed 19-char trailing dash -> not canonical truncated UUID
+            ("0196abcd-1111-4222-", False),
+        ]
+        for tok, want in cases:
+            with self.subTest(tok=tok):
+                self.assertEqual(_remote_probe._token_requires_unique_match(tok), want)
+
+        # Hand-crafted TitleHint with is_truncated_uuid=False MUST still enforce uniqueness!
+        trunc_tok = "0196abcd-1111-4222-8333-44444"
+        sid1 = f"{trunc_tok}1111111"
+        sid2 = f"{trunc_tok}2222222"
+        manual_hint = TitleHint(
+            session_token=trunc_tok,
+            cli="codex",
+            explicit_cli=True,
+            is_full_uuid=False,
+            is_truncated_uuid=False,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt_dir1 = Path(td) / "rt1"
+            rt_dir2 = Path(td) / "rt2"
+            write_session_registry_entry(
+                rt_dir1, cli="codex", session_id=sid1, jsonl_path="", cwd=td, agent_pid=os.getpid()
+            )
+            write_session_registry_entry(
+                rt_dir2, cli="codex", session_id=sid2, jsonl_path="", cwd=td, agent_pid=os.getpid()
+            )
+            reg_hit, reg_verd = _lookup_in_registry_detailed(
+                manual_hint, [rt_dir1, rt_dir2], home, None
+            )
+            self.assertIsNone(reg_hit)
+            self.assertTrue(reg_verd.ambiguous)
+
+            proc_cands = [
+                SessionMatch(cli="codex", session_id=sid1, jsonl_path="", cwd=td, matched_by="proc"),
+                SessionMatch(cli="codex", session_id=sid2, jsonl_path="", cwd=td, matched_by="proc"),
+            ]
+            hit_short, verd_short = _lookup_by_short_prefix(manual_hint, home, None, proc_cands)
+            self.assertIsNone(hit_short)
+            self.assertTrue(verd_short.ambiguous)
+
+            # Cached remote state lookup also enforces uniqueness for manual_hint
+            tracker = SessionTracker(home_dir=home, runtime_dir=rt_dir1, proc_root=None)
+            try:
+                for sid in (sid1, sid2):
+                    skey = f"remote:devbox:codex:{sid}"
+                    tracker._states[skey] = SessionState(
+                        session_key=skey,
+                        cli="codex",
+                        session_id=sid,
+                        jsonl_path="",
+                        cwd="/srv/app",
+                        is_remote=True,
+                        host_name="devbox",
+                        matched_by="remote_ssh",
+                    )
+                amb_flag: list[bool] = []
+                cached = tracker._find_cached_remote_state("devbox", hint=manual_hint, ambiguous_out=amb_flag)
+                self.assertIsNone(cached)
+                self.assertEqual(amb_flag, [True])
+            finally:
+                tracker.close()
+
 
 if __name__ == "__main__":
     unittest.main()

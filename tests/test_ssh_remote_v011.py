@@ -810,6 +810,7 @@ aliases = ["gpu01", "prod-linux"]
                 env={
                     **win_base_subproc_env(),
                     "HOME": str(root),
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(root / "rt"),
                     "AVI_REMOTE_PROC_ROOT": str(root / "empty_proc"),
                 },
                 timeout=5.0,
@@ -940,12 +941,18 @@ aliases = ["gpu01", "prod-linux"]
             _write_fake_proc(rproc, 901, comm="agy", cwd=str(proj_a), cmdline=["agy"], fds={"7": str(agy_lock)})
 
             probe_env = {
-                **os.environ,
-                "HOME": str(rhome),
-                "AVI_REMOTE_PROC_ROOT": str(rproc),
-                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rrt),
-                "AVI_DISABLE_TMUX_PROBE": "1",
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "AGENT_VOICE_INPUT_RUNTIME_DIR")
             }
+            probe_env.update(
+                {
+                    "HOME": str(rhome),
+                    "AVI_REMOTE_PROC_ROOT": str(rproc),
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rrt),
+                    "AVI_DISABLE_TMUX_PROBE": "1",
+                }
+            )
 
             def _exec_probe_subproc(req: dict[str, object]) -> dict[str, object]:
                 p = subprocess.run(
@@ -1158,7 +1165,12 @@ aliases = ["gpu01", "prod-linux"]
 
                 probe_resp = _remote_probe.run_probe(
                     {"v": 1, "token": sid[:8], "cli": "claude", "include_git": False},
-                    env={"HOME": str(rhome), "AVI_REMOTE_PROC_ROOT": str(root / "no_proc"), "AVI_DISABLE_TMUX_PROBE": "1"},
+                    env={
+                        "HOME": str(rhome),
+                        "AGENT_VOICE_INPUT_RUNTIME_DIR": str(root / "rt"),
+                        "AVI_REMOTE_PROC_ROOT": str(root / "no_proc"),
+                        "AVI_DISABLE_TMUX_PROBE": "1",
+                    },
                     home_dir=rhome,
                     proc_root=root / "no_proc",
                 )
@@ -2583,12 +2595,18 @@ sys.exit(p.returncode)
             )
 
             probe_env = {
-                **os.environ,
-                "HOME": str(home),
-                "AVI_REMOTE_PROC_ROOT": str(proc_root),
-                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
-                "AVI_DISABLE_TMUX_PROBE": "1",
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "AGENT_VOICE_INPUT_RUNTIME_DIR")
             }
+            probe_env.update(
+                {
+                    "HOME": str(home),
+                    "AVI_REMOTE_PROC_ROOT": str(proc_root),
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                    "AVI_DISABLE_TMUX_PROBE": "1",
+                }
+            )
             max_chars = 4096
             chunk_chars = 1024
 
@@ -3415,6 +3433,57 @@ sys.exit(p.returncode)
             self.assertIsNotNone(decoded, raw_val)
             assert decoded is not None
             self.assertEqual(decoded["prior_scan_status"], "not_requested")
+
+    def test_v0306_remote_probe_host_runtime_dir_isolation(self) -> None:
+        """_candidate_runtime_dirs excludes /run/user/<uid> under isolated proc_root or opt-out flags while keeping production default."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            fake_proc = Path(td) / "fake_proc"
+            fake_proc.mkdir()
+            host_run_dir = Path("/run/user/1000/agent-voice-input")
+
+            with mock.patch.object(_remote_probe, "_current_posix_uid", return_value=1000):
+                # Production default: includes /run/user/<uid>/agent-voice-input
+                default_dirs = _remote_probe._candidate_runtime_dirs(home, {"HOME": str(home)})
+                self.assertIn(host_run_dir, default_dirs)
+
+                # AVI_REMOTE_PROC_ROOT set -> excludes host /run/user/<uid>
+                iso_proc_dirs = _remote_probe._candidate_runtime_dirs(
+                    home, {"HOME": str(home), "AVI_REMOTE_PROC_ROOT": str(fake_proc)}
+                )
+                self.assertNotIn(host_run_dir, iso_proc_dirs)
+
+                # AVI_DISABLE_HOST_RUNTIME_DIRS=1 -> excludes host /run/user/<uid>
+                disabled_dirs = _remote_probe._candidate_runtime_dirs(
+                    home, {"HOME": str(home), "AVI_DISABLE_HOST_RUNTIME_DIRS": "1"}
+                )
+                self.assertNotIn(host_run_dir, disabled_dirs)
+
+                # Explicit allow_host_runtime_dir=False -> excludes host /run/user/<uid>
+                no_host_dirs = _remote_probe._candidate_runtime_dirs(
+                    home, {"HOME": str(home)}, allow_host_runtime_dir=False
+                )
+                self.assertNotIn(host_run_dir, no_host_dirs)
+
+                # run_probe(..., proc_root=<non-/proc>) automatically passes allow_host_runtime_dir=False
+                captured_rt_dirs: list[list[Path]] = []
+                orig_cand_dirs = _remote_probe._candidate_runtime_dirs
+
+                def _spy_cand_dirs(h: Path, e: dict[str, str], **kw: object) -> list[Path]:
+                    res = orig_cand_dirs(h, e, **kw)
+                    captured_rt_dirs.append(list(res))
+                    return res
+
+                with mock.patch.object(_remote_probe, "_candidate_runtime_dirs", side_effect=_spy_cand_dirs):
+                    _remote_probe.run_probe(
+                        {"v": 2, "token": "deadbeef", "include_git": False},
+                        env={"HOME": str(home), "AVI_DISABLE_TMUX_PROBE": "1"},
+                        home_dir=home,
+                        proc_root=fake_proc,
+                    )
+                self.assertEqual(len(captured_rt_dirs), 1)
+                self.assertNotIn(host_run_dir, captured_rt_dirs[0])
 
 
 if __name__ == "__main__":
