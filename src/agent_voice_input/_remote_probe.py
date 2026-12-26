@@ -217,6 +217,16 @@ _WORD_CLI_RE = re.compile(
     r"(?:^|[\s\[\(\{·|:])(agy|antigravity|claude|codex)(?=$|[\s\]\)\}·|:])",
     re.IGNORECASE,
 )
+_TAB_PREFIX_RE = re.compile(
+    r"^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+"
+)
+_ELEVATION_PREFIX_RE = re.compile(r"^(?:Administrator:\s+|管理员:\s*)", re.IGNORECASE)
+_STRUCTURED_CLI_PREFIX_RE = re.compile(
+    r"^(?:\[\d+/\d+\]\s*)?(?:[^\w\s]\s*)*"
+    r"(?:(claude\s+code)(?=$|\s*[·|:]|\s+[\-–—]\s+|\s+\[)"
+    r"|(agy|antigravity|claude|codex)(?:\s*[·|:]|\s+[\-–—]\s+|\s+\[))",
+    re.IGNORECASE,
+)
 _CLAUDE_VER_COMM_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
 _PYTHON_COMM_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _INTERP_COMMS = frozenset({"node", "nodejs", "bun", "deno"})
@@ -2304,6 +2314,29 @@ def _strip_host_tags_linear(title: str) -> str:
     return "".join(parts).strip()
 
 
+def _strip_title_prefixes(title: str) -> str:
+    cur = (title or "").strip()
+    while cur:
+        nxt = _TAB_PREFIX_RE.sub("", cur).strip()
+        nxt = _ELEVATION_PREFIX_RE.sub("", nxt).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _infer_structured_cli_prefix(title: str) -> str | None:
+    """Return canonical CLI name only when ``title`` begins with a structured CLI prefix."""
+    body = _strip_title_prefixes(title)
+    m = _STRUCTURED_CLI_PREFIX_RE.match(body)
+    if not m:
+        return None
+    if m.group(1):
+        return "claude"
+    w = m.group(2).lower()
+    return "agy" if w == "antigravity" else w
+
+
 def _parse_title_hint(title: str) -> tuple[str, bool, str | None, bool]:
     """Return ``(token, is_full_uuid, cli, explicit_cli)``."""
     if not title:
@@ -2320,11 +2353,13 @@ def _parse_title_hint(title: str) -> tuple[str, bool, str | None, bool]:
     hm = list(_HASH_TAG_RE.finditer(clean))
     if hm:
         tok = hm[-1].group(1).lower()
-        return tok, bool(_STRICT_UUID_RE.match(tok)), _infer_cli_word(clean), False
+        cli = _infer_structured_cli_prefix(clean) or _infer_cli_word(clean)
+        return tok, bool(_STRICT_UUID_RE.match(tok)), cli, False
     um = list(_FULL_UUID_RE.finditer(clean))
     if um:
         tok = um[-1].group(1).rstrip("-").lower()
-        return tok, bool(_STRICT_UUID_RE.match(tok)), (_infer_cli_word(clean) or "codex"), False
+        cli = _infer_structured_cli_prefix(clean) or _infer_cli_word(clean) or "codex"
+        return tok, bool(_STRICT_UUID_RE.match(tok)), cli, False
     return "", False, None, False
 
 

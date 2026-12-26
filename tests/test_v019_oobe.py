@@ -744,9 +744,11 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         secret_url = "https://internal.secret.local/v1?token=sk-leak-99999"
         cases = [
             (f"ffmpeg binary not found ({secret_url})", "缺少 ffmpeg", "ffmpeg not found"),
+            (f"codex CLI not found in PATH ({secret_url})", "缺少本地 CLI", "CLI not found"),
             (f"missing openai API key ({secret_url})", "未配语音 Key", "missing ASR key"),
             (f"HTTP 401 unauthorized ({secret_url})", "语音鉴权失败", "ASR auth failed"),
             (f"HTTP 429 rate limit exceeded ({secret_url})", "语音额度/限流", "ASR quota/rate limit"),
+            (f"unknown codex-cli model gpt-9 ({secret_url})", "语音模型不可用", "ASR model unavailable"),
             (f"connection timed out after 403ms ({secret_url})", "语音网络超时", "ASR network timeout"),
             (f"HTTP 502 bad gateway ({secret_url})", "识别失败", "Transcription failed"),
         ]

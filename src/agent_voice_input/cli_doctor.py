@@ -1304,8 +1304,15 @@ def _doctor_check_asr(st: _DoctorState) -> None:
                     "unset CODEX_BIN, or switch asr.provider"
                 )
             elif c_state == "missing_cli":
-                detail = "codex CLI not found in PATH"
-                fix = "install Codex CLI ('codex'), set CODEX_BIN, or configure a Stage 1 ASR API key"
+                if st.platform_kind == "windows":
+                    detail = "codex CLI not found in PATH or Microsoft Store ChatGPT/Codex desktop app"
+                    fix = (
+                        "install Codex CLI ('codex') or Microsoft Store ChatGPT/Codex desktop app "
+                        "(bundled codex.exe is auto-detected), set CODEX_BIN, or configure a Stage 1 ASR API key"
+                    )
+                else:
+                    detail = "codex CLI not found in PATH"
+                    fix = "install Codex CLI ('codex'), set CODEX_BIN, or configure a Stage 1 ASR API key"
             elif c_state == "not_logged_in":
                 detail = "Codex CLI is not logged in"
                 fix = "run 'codex login' (with a ChatGPT subscription) or configure a Stage 1 ASR API key"
@@ -1884,11 +1891,19 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
                     "unset CODEX_BIN, or switch refiner.provider"
                 )
             elif c_state == "missing_cli":
-                detail = "codex CLI not found in PATH"
-                fix = (
-                    "install Codex CLI ('codex'), set CODEX_BIN, run 'agent-voice-input auth login', "
-                    "or switch refiner.provider"
-                )
+                if st.platform_kind == "windows":
+                    detail = "codex CLI not found in PATH or Microsoft Store ChatGPT/Codex desktop app"
+                    fix = (
+                        "install Codex CLI ('codex') or Microsoft Store ChatGPT/Codex desktop app "
+                        "(bundled codex.exe is auto-detected), set CODEX_BIN, run 'agent-voice-input auth login', "
+                        "or switch refiner.provider"
+                    )
+                else:
+                    detail = "codex CLI not found in PATH"
+                    fix = (
+                        "install Codex CLI ('codex'), set CODEX_BIN, run 'agent-voice-input auth login', "
+                        "or switch refiner.provider"
+                    )
             elif c_state == "not_logged_in":
                 detail = "Codex CLI is not logged in"
                 fix = (
@@ -2004,10 +2019,12 @@ def _ping_failure_fix_hint(
     provider: str,
     env: Mapping[str, str],
     cfg: Config,
+    stage: str = "refiner",
 ) -> str | None:
-    """Return an actionable Fix: hint for classified ping timeout/quota failures."""
+    """Return an actionable Fix: hint for classified ping timeout/quota/auth/model failures."""
     from .hud import _classify_upstream_error
 
+    eff_stage = (stage or "refiner").strip().lower()
     kind = _classify_upstream_error(detail)
     if kind == "timeout":
         env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
@@ -2018,6 +2035,49 @@ def _ping_failure_fix_hint(
         )
     low_detail = (detail or "").lower()
     if provider == "codex-cli":
+        if eff_stage == "asr":
+            if "openai_base_url" in low_detail:
+                return (
+                    "clear openai_base_url in ~/.codex/config.toml, or configure a dedicated "
+                    "[asr] provider (e.g. openrouter / dashscope)"
+                )
+            if "no audio" in low_detail or "does not support audio" in low_detail or "no_audio_model" in low_detail:
+                return (
+                    "upgrade Codex CLI / verify an audio-capable model is available, "
+                    "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
+                )
+            if kind == "quota":
+                return (
+                    "ChatGPT subscription quota/limit reached — check usage at "
+                    "https://chatgpt.com/settings/usage, or configure a dedicated "
+                    "[asr] provider (e.g. openrouter / dashscope)"
+                )
+            if kind == "model":
+                return (
+                    "verify your configured [asr].model is audio-capable in Codex CLI "
+                    "(or unset [asr].model to auto-select), or configure a dedicated "
+                    "[asr] provider (e.g. openrouter / dashscope)"
+                )
+            if kind == "missing_cli":
+                if _os_compat.host_platform_tag(env) == "windows":
+                    return (
+                        "install Codex CLI ('codex') or Microsoft Store ChatGPT/Codex desktop app "
+                        "(bundled codex.exe is auto-detected), set CODEX_BIN, or configure a dedicated "
+                        "[asr] provider (e.g. openrouter / dashscope)"
+                    )
+                return (
+                    "install Codex CLI ('codex'), set CODEX_BIN, or configure a dedicated "
+                    "[asr] provider (e.g. openrouter / dashscope)"
+                )
+            if kind == "auth" or "not logged in" in low_detail or "api key" in low_detail or "apikey" in low_detail:
+                return (
+                    "run 'codex login' (with a ChatGPT subscription) and verify 'codex login status', "
+                    "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
+                )
+            return (
+                "verify 'codex login status' and an audio-capable model/quota are available, "
+                "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
+            )
         if "openai_base_url" in low_detail:
             return (
                 "clear openai_base_url in ~/.codex/config.toml, run 'agent-voice-input auth login', "
@@ -2097,7 +2157,7 @@ def _doctor_run_pings(
             if st_asr == "FAIL":
                 st.mark_failed("asr")
                 if p_hint := _ping_failure_fix_hint(
-                    msg_asr, provider=st.eff_asr, env=st.env, cfg=st.cfg
+                    msg_asr, provider=st.eff_asr, env=st.env, cfg=st.cfg, stage="asr"
                 ):
                     st.emit_fix(p_hint)
         if st.ref_ping_needed:
@@ -2124,7 +2184,7 @@ def _doctor_run_pings(
             if st_ref == "FAIL":
                 st.mark_failed("refiner")
                 if p_hint := _ping_failure_fix_hint(
-                    msg_ref, provider=st.resolved_ref_prov, env=st.env, cfg=st.cfg
+                    msg_ref, provider=st.resolved_ref_prov, env=st.env, cfg=st.cfg, stage="refiner"
                 ):
                     st.emit_fix(p_hint)
 

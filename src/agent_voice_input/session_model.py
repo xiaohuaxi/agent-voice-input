@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
-import re
 from typing import Any, Sequence
 
 from ._remote_probe import (
@@ -13,13 +12,14 @@ from ._remote_probe import (
     _HASH_TAG_RE,
     _PREFIXED_TAG_RE,
     _STRICT_UUID_RE,
+    _STRUCTURED_CLI_PREFIX_RE,
     _infer_cli_word,
+    _infer_structured_cli_prefix,
 )
 from .remote_foreground import (
     is_explicit_windows_shell_title,
     parse_window_host_tag,
     strip_host_tags_from_title,
-    strip_window_title_prefixes,
 )
 from .workspace_ctx import SessionMatch
 
@@ -117,24 +117,6 @@ class SessionSnapshot:
 # ---------------------------------------------------------------------------
 
 _infer_cli_word_from_title = _infer_cli_word
-_STRUCTURED_CLI_PREFIX_RE = re.compile(
-    r"^(?:\[\d+/\d+\]\s*)?(?:[^\w\s]\s*)*"
-    r"(?:(claude\s+code)(?=$|\s*[·|:]|\s+[\-–—]\s+|\s+\[)"
-    r"|(agy|antigravity|claude|codex)(?:\s*[·|:]|\s+[\-–—]\s+|\s+\[))",
-    re.IGNORECASE,
-)
-
-
-def _infer_structured_cli_prefix(title: str) -> str | None:
-    """Return canonical CLI name only when ``title`` begins with a structured CLI prefix."""
-    body = strip_window_title_prefixes(title)
-    m = _STRUCTURED_CLI_PREFIX_RE.match(body)
-    if not m:
-        return None
-    if m.group(1):
-        return "claude"
-    w = m.group(2).lower()
-    return "agy" if w == "antigravity" else w
 
 
 def parse_window_title_hint(window_title: str) -> TitleHint | None:

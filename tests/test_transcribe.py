@@ -2685,5 +2685,125 @@ class TestConcurrencyCliAndSignals(unittest.TestCase):
             self.assertEqual(resp3["request_id"], "late-1")
 
 
+class TestTranscribeLifecycleAndPipeCancel(unittest.TestCase):
+    """Verify ASR provider close() cleanup on all exits and in-process POSIX pipe cancellation."""
+
+    def test_transcribe_audio_closes_asr_provider_on_single_hop_success_and_exception(self) -> None:
+        wav = _make_speech_wav()
+        env = {"HOME": "/nonexistent-test-home", "OPENAI_API_KEY": "sk-openai-test-key"}
+
+        # 1. single_hop early exit still calls asr_provider.close()
+        closed_single = []
+        single_prov = mock.Mock(provider_name="codex-cli", single_hop=True)
+        single_prov.close.side_effect = lambda: closed_single.append("closed")
+        with mock.patch.object(transcribe, "create_asr_provider", return_value=single_prov):
+            resp = transcribe.transcribe_audio(wav, "wav", env=env)
+        self.assertFalse(resp["ok"])
+        self.assertEqual(resp["error_code"], "unsupported_asr_mode")
+        self.assertEqual(closed_single, ["closed"])
+
+        # 2. normal success return calls asr_provider.close()
+        closed_ok = []
+        ok_prov = mock.Mock(provider_name="openai", single_hop=False, supports_deadline=False)
+        ok_prov.transcribe.return_value = AsrResult(
+            text="hello", provider="openai", model="gpt-4o-mini-transcribe", latency_ms=10
+        )
+        ok_prov.close.side_effect = lambda: closed_ok.append("closed")
+        with mock.patch.object(transcribe, "create_asr_provider", return_value=ok_prov):
+            resp_ok = transcribe.transcribe_audio(wav, "wav", env=env)
+        self.assertTrue(resp_ok["ok"])
+        self.assertEqual(resp_ok["text"], "hello")
+        self.assertEqual(closed_ok, ["closed"])
+
+        # 3. unexpected exception propagates cleanly while still calling asr_provider.close()
+        closed_err = []
+        err_prov = mock.Mock(provider_name="openai", single_hop=False, supports_deadline=False)
+        err_prov.transcribe.side_effect = RuntimeError("unexpected boom")
+        err_prov.close.side_effect = lambda: closed_err.append("closed")
+        with mock.patch.object(transcribe, "create_asr_provider", return_value=err_prov):
+            with self.assertRaisesRegex(RuntimeError, "unexpected boom"):
+                transcribe.transcribe_audio(wav, "wav", env=env)
+        self.assertEqual(closed_err, ["closed"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX os.pipe() selector wakeup")
+    def test_read_stdin_interruptible_real_posix_pipe_cancel_eof_and_limit(self) -> None:
+        # 1. Pre-cancelled flag raises immediately
+        with self.assertRaises(OperationCancelled):
+            transcribe._read_stdin_interruptible(io.BytesIO(b"abc"), 64, -1, lambda: True)
+
+        # 2. Blocking real os.pipe() wakes immediately when sig_r_fd becomes readable
+        in_r, in_w = os.pipe()
+        sig_r, sig_w = os.pipe()
+        in_f = os.fdopen(in_r, "rb", buffering=0)
+        try:
+            os.set_blocking(sig_r, False)
+            os.write(in_w, b'{"partial":')
+
+            def _trigger_sig() -> None:
+                time.sleep(0.03)
+                os.write(sig_w, b"\x01")
+
+            th = threading.Thread(target=_trigger_sig, daemon=True)
+            th.start()
+            t0 = time.monotonic()
+            with self.assertRaises(OperationCancelled):
+                transcribe._read_stdin_interruptible(in_f, 1024, sig_r, lambda: False)
+            elapsed = time.monotonic() - t0
+            th.join(timeout=2.0)
+            self.assertLess(elapsed, 2.0)
+        finally:
+            in_f.close()
+            for fd in (in_w, sig_r, sig_w):
+                os.close(fd)
+
+        # 3. Real os.pipe() normal read to EOF returns complete payload
+        in_r2, in_w2 = os.pipe()
+        sig_r2, sig_w2 = os.pipe()
+        in_f2 = os.fdopen(in_r2, "rb", buffering=0)
+        try:
+            os.write(in_w2, b"hello ")
+            os.write(in_w2, b"world")
+            os.close(in_w2)
+            in_w2 = -1
+            got = transcribe._read_stdin_interruptible(in_f2, 1024, sig_r2, lambda: False)
+            self.assertEqual(got, b"hello world")
+        finally:
+            in_f2.close()
+            for fd in (in_w2, sig_r2, sig_w2):
+                if fd >= 0:
+                    os.close(fd)
+
+        # 4. Real os.pipe() stops at max_bytes + 1 without blocking for EOF
+        in_r3, in_w3 = os.pipe()
+        sig_r3, sig_w3 = os.pipe()
+        in_f3 = os.fdopen(in_r3, "rb", buffering=0)
+        try:
+            os.write(in_w3, b"0123456789")
+            got3 = transcribe._read_stdin_interruptible(in_f3, 4, sig_r3, lambda: False)
+            self.assertEqual(got3, b"01234")
+        finally:
+            in_f3.close()
+            for fd in (in_w3, sig_r3, sig_w3):
+                os.close(fd)
+
+        # 5. Regular file takes direct read fast path
+        sig_r4, sig_w4 = os.pipe()
+        try:
+            with tempfile.TemporaryFile() as tf:
+                tf.write(b"regular-file-payload")
+                tf.seek(0)
+                got4 = transcribe._read_stdin_interruptible(tf, 64, sig_r4, lambda: False)
+                self.assertEqual(got4, b"regular-file-payload")
+        finally:
+            os.close(sig_r4)
+            os.close(sig_w4)
+
+        # 6. sig_r_fd < 0 fallback reads directly
+        self.assertEqual(
+            transcribe._read_stdin_interruptible(io.BytesIO(b"fallback"), 64, -1, lambda: False),
+            b"fallback",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

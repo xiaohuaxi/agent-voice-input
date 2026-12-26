@@ -351,18 +351,7 @@ function Test-WinPasteTargetMatch(
     return $true
 }
 function Get-NormalizedWindowsShellTitle([string]$title) {
-    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
-    $body = $title.Trim()
-    while ($body.Length -gt 0) {
-        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
-        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
-        if ($next -eq $body) { break }
-        $body = $next
-    }
-    if ([string]::IsNullOrWhiteSpace($body)) { return "" }
-    if (-not [regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
-        return ""
-    }
+    if (-not (Test-ExplicitWindowsShellTitle $title)) { return "" }
     return (Get-NormalizedTerminalTitle $title).Replace('\', '/').ToLowerInvariant()
 }
 function Remove-TitleHostTags([string]$title) {
@@ -392,18 +381,7 @@ function Remove-TitleHostTags([string]$title) {
     return $sb.ToString().Trim()
 }
 function Get-TitleSessionToken([string]$title) {
-    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
-    $body = $title.Trim()
-    while ($body.Length -gt 0) {
-        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
-        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
-        if ($next -eq $body) { break }
-        $body = $next
-    }
-    if ([string]::IsNullOrWhiteSpace($body)) { return "" }
-    if ([regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
-        return ""
-    }
+    if ([string]::IsNullOrWhiteSpace($title) -or (Test-ExplicitWindowsShellTitle $title)) { return "" }
     $clean = Remove-TitleHostTags $title
     if ([string]::IsNullOrWhiteSpace($clean)) { return "" }
     $m1 = [regex]::Matches($clean, '(?i)\[(agy|claude|codex):#?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,36})\]')
@@ -415,18 +393,7 @@ function Get-TitleSessionToken([string]$title) {
     return ""
 }
 function Get-TitleSessionCli([string]$title) {
-    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
-    $body = $title.Trim()
-    while ($body.Length -gt 0) {
-        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
-        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
-        if ($next -eq $body) { break }
-        $body = $next
-    }
-    if ([string]::IsNullOrWhiteSpace($body)) { return "" }
-    if ([regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')) {
-        return ""
-    }
+    if ([string]::IsNullOrWhiteSpace($title) -or (Test-ExplicitWindowsShellTitle $title)) { return "" }
     $clean = Remove-TitleHostTags $title
     if ([string]::IsNullOrWhiteSpace($clean)) { return "" }
     $m1 = [regex]::Matches($clean, '(?i)\[(agy|claude|codex):#?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,36})\]')
@@ -438,13 +405,7 @@ function Get-TitleSessionCli([string]$title) {
         if ($m3.Count -eq 0) { return "" }
         $isUuid = $true
     }
-    $cleanBody = $clean
-    while ($cleanBody.Length -gt 0) {
-        $nextClean = [regex]::Replace($cleanBody, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
-        $nextClean = [regex]::Replace($nextClean, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
-        if ($nextClean -eq $cleanBody) { break }
-        $cleanBody = $nextClean
-    }
+    $cleanBody = Remove-TitleLeadPrefixes $clean
     $ms = [regex]::Match($cleanBody, '(?i)^(?:\[\d+/\d+\]\s*)?(?:[^\w\s]\s*)*(?:(claude\s+code)(?=$|\s*[\u00b7|:]|\s+[-\u2013\u2014]\s+|\s+\[)|(agy|antigravity|claude|codex)(?:\s*[\u00b7|:]|\s+[-\u2013\u2014]\s+|\s+\[))')
     if ($ms.Success) {
         if ($ms.Groups[1].Success) { return "claude" }
@@ -458,6 +419,22 @@ function Get-TitleSessionCli([string]$title) {
     }
     if ($isUuid) { return "codex" }
     return ""
+}
+function Remove-TitleLeadPrefixes([string]$title) {
+    if ([string]::IsNullOrWhiteSpace($title)) { return "" }
+    $body = $title.Trim()
+    while ($body.Length -gt 0) {
+        $next = [regex]::Replace($body, '^(?:\[\d+/\d+\]\s+|\[\d+:\d+(?:\.\d+)?\*?\]\s+|\d+:\d+(?:\.\d+)?\*?\s+|[\u25cf\u2022*]\s+)+', '').Trim()
+        $next = [regex]::Replace($next, '(?i)^(?:Administrator:\s+|\u7ba1\u7406\u5458:\s*)', '').Trim()
+        if ($next -eq $body) { break }
+        $body = $next
+    }
+    return $body
+}
+function Test-ExplicitWindowsShellTitle([string]$title) {
+    $body = Remove-TitleLeadPrefixes $title
+    if ([string]::IsNullOrWhiteSpace($body)) { return $false }
+    return [regex]::IsMatch($body, '(?i)^(?:(?:pwsh|powershell|cmd)\s*[\u00b7|]\s*|PS\s+(?:[A-Za-z]:[/\\]|~(?:[/\\]|$)|[/\\]{2})|[A-Za-z]:[/\\])')
 }
 function Get-NormalizedTerminalTitle([string]$title) {
     if ($null -eq $title) { return "" }

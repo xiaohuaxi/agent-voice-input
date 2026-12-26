@@ -387,9 +387,11 @@ _REFINER_FALLBACK_COPY: dict[str, tuple[str, str]] = {
 
 _ASR_ERROR_COPY: dict[str, tuple[str, str]] = {
     "missing_ffmpeg": ("缺少 ffmpeg", "ffmpeg not found"),
+    "missing_cli": ("缺少本地 CLI", "CLI not found"),
     "missing_key": ("未配语音 Key", "missing ASR key"),
     "auth": ("语音鉴权失败", "ASR auth failed"),
     "quota": ("语音额度/限流", "ASR quota/rate limit"),
+    "model": ("语音模型不可用", "ASR model unavailable"),
     "timeout": ("语音网络超时", "ASR network timeout"),
 }
 

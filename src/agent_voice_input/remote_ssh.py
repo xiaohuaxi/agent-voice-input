@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import struct
 import subprocess
 import sys
@@ -19,7 +18,7 @@ from typing import Any, Callable, Mapping, Sequence
 import unicodedata
 import zlib
 
-from . import _remote_probe
+from . import _os_compat, _remote_probe
 from .config import (
     Config,
     RemoteConfig,
@@ -91,19 +90,46 @@ class _PrefetchJob:
 # ---------------------------------------------------------------------------
 
 
+def _native_windows_openssh_candidates(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Return standard native Windows OpenSSH ``ssh.exe`` locations in priority order."""
+    sys_root = (
+        _os_compat.env_lookup_ci(env, "SystemRoot")
+        or _os_compat.env_lookup_ci(env, "WINDIR")
+        or r"C:\Windows"
+    ).strip() or r"C:\Windows"
+    prog_files = (
+        _os_compat.env_lookup_ci(env, "ProgramFiles") or r"C:\Program Files"
+    ).strip() or r"C:\Program Files"
+    raw_cands: list[str] = [
+        os.path.join(sys_root, "System32", "OpenSSH", "ssh.exe"),
+        os.path.join(prog_files, "OpenSSH", "ssh.exe"),
+    ]
+    prog_files_x86 = (_os_compat.env_lookup_ci(env, "ProgramFiles(x86)") or "").strip()
+    if prog_files_x86:
+        raw_cands.append(os.path.join(prog_files_x86, "OpenSSH", "ssh.exe"))
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in raw_cands:
+        key = cand.replace("/", "\\").lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cand)
+    return tuple(out)
+
+
 def resolve_ssh_executable(
     raw_ssh_bin: str = "ssh",
     *,
     env: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Resolve ``ssh`` or Windows ``ssh.exe`` safely (compatible with WSL2 ``appendWindowsPath=false``)."""
+    """Resolve ``ssh`` or Windows ``ssh.exe`` safely (native Windows, WSL2, macOS, and Linux)."""
     src_env = os.environ if env is None else env
     s = (raw_ssh_bin or "ssh").strip()
     if not s or s.startswith("-") or any(ord(c) < 0x20 or ord(c) == 0x7F for c in s):
         return None
 
     hermetic = is_hermetic_env(env)
-    raw_path = src_env.get("PATH")
+    raw_path = _os_compat.env_lookup_ci(src_env, "PATH")
 
     if "/" in s or "\\" in s or s.startswith("~"):
         s_unq = s[1:-1].strip() if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'") else s
@@ -112,7 +138,7 @@ def resolve_ssh_executable(
         p = expand_user_path(s_unq, env=src_env)
         if p.is_file() and (os.access(str(p), os.X_OK) or str(p).lower().endswith(".exe")):
             return str(p)
-        if m_win := _WIN_DRIVE_SSH_PATH_RE.match(s_unq):
+        if _os_compat.is_wsl_or_posix_host() and (m_win := _WIN_DRIVE_SSH_PATH_RE.match(s_unq)):
             rest_posix = m_win.group(2).replace("\\", "/").lstrip("/")
             wsl_cand = Path(f"/mnt/{m_win.group(1).lower()}/{rest_posix}")
             if wsl_cand.is_file():
@@ -126,6 +152,12 @@ def resolve_ssh_executable(
         elif not hermetic:
             if found := shutil.which("ssh.exe"):
                 return found
+        if not _os_compat.is_wsl_or_posix_host():
+            if not hermetic:
+                for cand in _native_windows_openssh_candidates(src_env):
+                    if os.path.isfile(cand):
+                        return cand
+            return None
         if not hermetic or bool(src_env.get("WSL_DISTRO_NAME") or src_env.get("WSL_INTEROP")):
             for cand in WSL_SYSTEM32_OPENSSH_Candidates:
                 if os.path.isfile(cand):
@@ -141,6 +173,12 @@ def resolve_ssh_executable(
         if found := shutil.which(s):
             return found
     if not hermetic:
+        if not _os_compat.is_wsl_or_posix_host():
+            if s.lower() == "ssh":
+                for cand in _native_windows_openssh_candidates(src_env):
+                    if os.path.isfile(cand):
+                        return cand
+            return None
         for std_p in (
             f"/usr/bin/{s}",
             f"/bin/{s}",
@@ -155,7 +193,9 @@ def resolve_ssh_executable(
 
 def _resolve_control_socket_pattern(runtime_dir: Path | None) -> str:
     """Return a short POSIX ``ControlPath`` off ``/mnt/`` (must fit 104-byte macOS ``sun_path`` limit)."""
-    uid = os.getuid()
+    uid = _os_compat.current_posix_uid()
+    if uid is None:
+        return ""
     if runtime_dir is not None:
         rt_str = str(runtime_dir)
         if not rt_str.startswith("/mnt/") and len(rt_str) <= 68:
@@ -187,7 +227,7 @@ def build_safe_ssh_argv(
     if not ssh_bin_path or ssh_bin_path.startswith("-"):
         raise ValueError(f"unsafe ssh_bin rejected: {ssh_bin_path!r}")
 
-    is_win_exe = ssh_bin_path.lower().endswith(".exe")
+    is_win_exe = ssh_bin_path.lower().endswith(".exe") or not _os_compat.is_wsl_or_posix_host()
     mux_args: list[str] = []
     if not is_win_exe:
         if enable_multiplexing:
@@ -466,25 +506,34 @@ def _is_auth_or_hostkey_failure(stderr_text: str) -> bool:
     )
 
 
-def _terminate_and_reap_proc(proc: subprocess.Popen[bytes]) -> None:
+def _terminate_and_reap_proc(
+    target: _os_compat.ChildProcessTree | subprocess.Popen[bytes],
+) -> None:
+    if isinstance(target, _os_compat.ChildProcessTree):
+        tree: _os_compat.ChildProcessTree | None = target
+        proc = target.proc
+    else:
+        tree = None
+        proc = target
     try:
         if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            if tree is not None:
+                tree.terminate(hard=True)
+            else:
+                _os_compat.ChildProcessTree(proc).terminate(hard=True)
         try:
             proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
+            if tree is not None:
+                tree.terminate(hard=True)
             try:
                 proc.kill()
                 proc.wait(timeout=0.5)
             except Exception:
                 pass
     finally:
+        if tree is not None:
+            tree.close()
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             if pipe is not None:
                 try:
@@ -552,7 +601,7 @@ class RemoteSshManager:
         self._host_gen: dict[str, int] = {}
         self._host_latest_seq: dict[str, int] = {}
         self._cancelled_seqs: set[int] = set()
-        self._active_procs: set[subprocess.Popen[bytes]] = set()
+        self._active_procs: set[_os_compat.ChildProcessTree] = set()
         self._bg_threads: set[threading.Thread] = set()
 
     def update_config(self, remote_cfg: RemoteConfig, *, runtime_dir: Path | None = None) -> None:
@@ -656,17 +705,18 @@ class RemoteSshManager:
             if self._closed or (abort_evt is not None and abort_evt.is_set()):
                 return None, "aborted", False, True
             try:
-                proc = subprocess.Popen(
+                tree = _os_compat.spawn_process_tree(
                     argv,
+                    popen_fn=subprocess.Popen,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    start_new_session=True,
                     env=child_env,
                 )
             except OSError as exc:
                 return None, f"failed to spawn ssh: {exc}", False, False
-            self._active_procs.add(proc)
+            proc = tree.proc
+            self._active_procs.add(tree)
 
         out_buf = bytearray()
         err_buf = bytearray()
@@ -701,14 +751,14 @@ class RemoteSshManager:
             deadline = time.monotonic() + eff_timeout
             while proc.poll() is None:
                 if self._closed or (abort_evt is not None and abort_evt.is_set()):
-                    _terminate_and_reap_proc(proc)
+                    _terminate_and_reap_proc(tree)
                     t_in.join(timeout=0.3)
                     t_out.join(timeout=0.3)
                     t_err.join(timeout=0.3)
                     return None, "aborted", False, True
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
-                    _terminate_and_reap_proc(proc)
+                    _terminate_and_reap_proc(tree)
                     t_in.join(timeout=0.3)
                     t_out.join(timeout=0.3)
                     t_err.join(timeout=0.3)
@@ -740,8 +790,8 @@ class RemoteSshManager:
                 except Exception:
                     pass
             with self._lock:
-                self._active_procs.discard(proc)
-            _terminate_and_reap_proc(proc)
+                self._active_procs.discard(tree)
+            _terminate_and_reap_proc(tree)
 
     def spawn_async_task(self, fn: Callable[[], None], *, seq_id: int = 0) -> bool:
         """Run a short-lived preflight/routing task off the hotkey trigger lock."""
@@ -1071,7 +1121,11 @@ class RemoteSshManager:
             hint = f"; Fix: verify 'ssh {host_cfg.ssh_target}' succeeds without password prompt"
         else:
             raw_sbin = (host_cfg.ssh_bin or self.remote_cfg.ssh_bin or "ssh").strip().lower()
-            if raw_sbin != "ssh.exe" and any(os.path.isfile(c) for c in WSL_SYSTEM32_OPENSSH_Candidates):
+            if (
+                _os_compat.is_wsl_or_posix_host()
+                and raw_sbin != "ssh.exe"
+                and any(os.path.isfile(c) for c in WSL_SYSTEM32_OPENSSH_Candidates)
+            ):
                 hint = (
                     f"; WSL2 hint: if VPN/keys live on Windows, set ssh_bin = \"ssh.exe\" "
                     f"or enable networkingMode=mirrored in .wslconfig"
@@ -1100,4 +1154,4 @@ class RemoteSshManager:
         with self._lock:
             self._inflight.clear()
             self._bg_threads = {t for t in self._bg_threads if t.is_alive()}
-            self._active_procs = {p for p in self._active_procs if p.poll() is None}
+            self._active_procs = {t for t in self._active_procs if t.proc.poll() is None}

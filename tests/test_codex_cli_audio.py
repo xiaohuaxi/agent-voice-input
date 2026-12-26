@@ -3805,5 +3805,126 @@ class TestCodexCliAudioStage2Integration(unittest.TestCase):
                 prov_b2.close()
 
 
+class TestCodexCliDoctorHints(unittest.TestCase):
+    """Verify stage-aware doctor --ping hints and Windows Store codex.exe guidance."""
+
+    def test_ping_failure_fix_hint_stage_asr_vs_refiner_for_codex_cli(self) -> None:
+        from agent_voice_input import _os_compat, cli_doctor
+
+        cfg = Config(asr=AsrConfig(provider="codex-cli"), refiner=RefinerConfig(provider="codex-cli"))
+        env = {"HOME": "/nonexistent-test-home"}
+
+        asr_cases = (
+            ("openai_base_url is set in config.toml", "openai_base_url"),
+            ("no audio-capable model found (no_audio_model)", "audio-capable"),
+            ("HTTP 429 usage_limit_exceeded", "chatgpt.com/settings/usage"),
+            ("unknown codex-cli model gpt-9", "[asr].model"),
+            ("codex CLI not found in PATH", "CODEX_BIN"),
+            ("HTTP 401 not logged in", "codex login"),
+            ("unexpected app-server error", "codex login status"),
+        )
+        for detail, expected_sub in asr_cases:
+            with self.subTest(asr_detail=detail):
+                with mock.patch.object(_os_compat, "is_windows", return_value=False):
+                    hint = cli_doctor._ping_failure_fix_hint(
+                        detail, provider="codex-cli", env=env, cfg=cfg, stage="asr"
+                    )
+                self.assertIsNotNone(hint)
+                assert hint is not None
+                self.assertIn(expected_sub, hint)
+                self.assertIn("[asr]", hint)
+                self.assertIn("openrouter", hint)
+                self.assertNotIn("agent-voice-input auth login", hint)
+                self.assertNotIn("refiner.provider", hint)
+
+        # Windows missing_cli ASR ping hint mentions Microsoft Store ChatGPT/Codex desktop app
+        with mock.patch.object(_os_compat, "is_windows", return_value=True):
+            win_asr_hint = cli_doctor._ping_failure_fix_hint(
+                "codex CLI not found", provider="codex-cli", env=env, cfg=cfg, stage="asr"
+            )
+        self.assertIsNotNone(win_asr_hint)
+        assert win_asr_hint is not None
+        self.assertIn("Microsoft Store", win_asr_hint)
+        self.assertIn("codex.exe", win_asr_hint)
+        self.assertNotIn("agent-voice-input auth login", win_asr_hint)
+
+        # Refiner stage continues to suggest auth login / [refiner].provider
+        ref_auth = cli_doctor._ping_failure_fix_hint(
+            "HTTP 401 not logged in", provider="codex-cli", env=env, cfg=cfg, stage="refiner"
+        )
+        self.assertIsNotNone(ref_auth)
+        assert ref_auth is not None
+        self.assertIn("agent-voice-input auth login", ref_auth)
+
+        ref_quota = cli_doctor._ping_failure_fix_hint(
+            "HTTP 429 usage_limit_exceeded", provider="codex-cli", env=env, cfg=cfg, stage="refiner"
+        )
+        self.assertIsNotNone(ref_quota)
+        assert ref_quota is not None
+        self.assertIn("[refiner].provider", ref_quota)
+
+        ref_base = cli_doctor._ping_failure_fix_hint(
+            "openai_base_url is set", provider="codex-cli", env=env, cfg=cfg, stage="refiner"
+        )
+        self.assertIsNotNone(ref_base)
+        assert ref_base is not None
+        self.assertIn("agent-voice-input auth login", ref_base)
+
+    def test_doctor_windows_missing_codex_cli_mentions_microsoft_store_desktop_app(self) -> None:
+        from agent_voice_input import _os_compat, cli_doctor
+
+        cfg = Config(asr=AsrConfig(provider="codex-cli"), refiner=RefinerConfig(provider="codex-cli"))
+        creds = resolve_credentials(cfg, {})
+        missing_status = {"state": "missing_cli", "bin": "", "reason": "codex CLI not found"}
+        pipeline = {
+            "asr": {
+                "configured_provider": "codex-cli",
+                "provider": "codex-cli",
+                "model": "gpt-6.3-astra",
+                "api": "codex-app-server",
+                "effort": "low",
+                "ready": False,
+                "single_hop": True,
+                "reason": "codex CLI not found",
+                "alternatives": [],
+                "codex_cli_state": "missing_cli",
+            },
+            "refiner": {
+                "configured_provider": "codex-cli",
+                "provider": "codex-cli",
+                "model": "gpt-6.3-astra",
+                "api": "codex-app-server",
+                "effort": "low",
+                "ready": False,
+                "bypassed": False,
+                "reason": "codex CLI not found",
+                "alternatives": [],
+                "codex_cli_state": "missing_cli",
+            },
+            "summary": "",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            st = cli_doctor._DoctorState(
+                cfg=cfg,
+                env={"HOME": td},
+                creds=creds,
+                rt_dir=Path(td),
+                as_json=True,
+                all_secrets=(),
+                platform_kind="windows",
+                codex_cli_status=missing_status,
+                pipeline=pipeline,
+            )
+            with mock.patch.object(_os_compat, "is_windows", return_value=True):
+                cli_doctor._doctor_check_asr(st)
+                cli_doctor._doctor_check_refiner(st)
+
+            joined = "\n".join(st.lines_out)
+            self.assertIn("Microsoft Store ChatGPT/Codex desktop app", joined)
+            self.assertIn("codex.exe", joined)
+            self.assertTrue(any("Microsoft Store" in f and "Stage 1 ASR" in f for f in st.fixes))
+            self.assertTrue(any("Microsoft Store" in f and "refiner.provider" in f for f in st.fixes))
+
+
 if __name__ == "__main__":
     unittest.main()

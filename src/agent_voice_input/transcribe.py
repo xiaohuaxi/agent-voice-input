@@ -644,100 +644,108 @@ def transcribe_audio(
     except (ConfigError, AsrError):
         return _resp(error_code="config_error")
 
-    asr_prov_name = str(getattr(asr_provider, "provider_name", "") or "")
-    if bool(getattr(asr_provider, "single_hop", False)):
-        return _resp(provider=asr_prov_name, error_code="unsupported_asr_mode")
-
-    # 1. Decode to bounded canonical 16 kHz mono WAV
-    t_dec = clock_fn()
     try:
-        wav_bytes = decode_audio_bytes_to_wav(
-            raw_audio, fmt, max_input_bytes=MAX_AUDIO_BYTES, max_duration_sec=MAX_DURATION_SEC,
-            timeout_sec=DECODE_DEFAULT_TIMEOUT_SEC,
-            deadline=abs_deadline,
-            env=merged_env, cancel_token=ext_tok, clock_fn=clock_fn, sleep_fn=sleep_fn,
-        )
-    except OperationCancelled:
-        timings["decode"] = _elapsed_ms(t_dec, clock_fn)
-        return _resp(error_code="cancelled")
-    except AudioError as exc:
-        timings["decode"] = _elapsed_ms(t_dec, clock_fn)
-        return _resp(error_code=exc.code if exc.code in _ERROR_MESSAGES else "audio_decode_failed")
-    timings["decode"] = _elapsed_ms(t_dec, clock_fn)
-    if ext_tok.is_cancelled():
-        return _resp(error_code="cancelled")
+        asr_prov_name = str(getattr(asr_provider, "provider_name", "") or "")
+        if bool(getattr(asr_provider, "single_hop", False)):
+            return _resp(provider=asr_prov_name, error_code="unsupported_asr_mode")
 
-    # 2. Audio gate (default AudioConfig + reject_steady_noise=True)
-    t_gate = clock_fn()
-    try:
-        gate = process_wav(wav_bytes, AudioConfig(), reject_steady_noise=True)
-    except AudioError:
+        # 1. Decode to bounded canonical 16 kHz mono WAV
+        t_dec = clock_fn()
+        try:
+            wav_bytes = decode_audio_bytes_to_wav(
+                raw_audio, fmt, max_input_bytes=MAX_AUDIO_BYTES, max_duration_sec=MAX_DURATION_SEC,
+                timeout_sec=DECODE_DEFAULT_TIMEOUT_SEC,
+                deadline=abs_deadline,
+                env=merged_env, cancel_token=ext_tok, clock_fn=clock_fn, sleep_fn=sleep_fn,
+            )
+        except OperationCancelled:
+            timings["decode"] = _elapsed_ms(t_dec, clock_fn)
+            return _resp(error_code="cancelled")
+        except AudioError as exc:
+            timings["decode"] = _elapsed_ms(t_dec, clock_fn)
+            return _resp(error_code=exc.code if exc.code in _ERROR_MESSAGES else "audio_decode_failed")
+        timings["decode"] = _elapsed_ms(t_dec, clock_fn)
+        if ext_tok.is_cancelled():
+            return _resp(error_code="cancelled")
+
+        # 2. Audio gate (default AudioConfig + reject_steady_noise=True)
+        t_gate = clock_fn()
+        try:
+            gate = process_wav(wav_bytes, AudioConfig(), reject_steady_noise=True)
+        except AudioError:
+            timings["gate"] = _elapsed_ms(t_gate, clock_fn)
+            return _resp(error_code="audio_decode_failed")
         timings["gate"] = _elapsed_ms(t_gate, clock_fn)
-        return _resp(error_code="audio_decode_failed")
-    timings["gate"] = _elapsed_ms(t_gate, clock_fn)
-    audio_duration_ms = max(0, int(round(gate.duration_sec * 1000)))
-    if not gate.passed:
-        skipped = "steady_noise" if gate.steady_noise_gated else (gate.reason or "silence")
-        return _resp(ok=False, skipped_reason=skipped)
+        audio_duration_ms = max(0, int(round(gate.duration_sec * 1000)))
+        if not gate.passed:
+            skipped = "steady_noise" if gate.steady_noise_gated else (gate.reason or "silence")
+            return _resp(ok=False, skipped_reason=skipped)
 
-    # 3. Stage 1 ASR (strictly isolated hotwords, zero personal.txt read, no context leakage)
-    rem_asr = remaining(abs_deadline, clock=clock_fn)
-    if ext_tok.is_cancelled():
-        return _resp(error_code="cancelled")
-    if rem_asr is not None and rem_asr <= 0.02:
-        return _resp(error_code="timeout")
-    if rem_asr is not None:
-        cfg.asr.timeout_sec = min(float(cfg.asr.timeout_sec), rem_asr)
+        # 3. Stage 1 ASR (strictly isolated hotwords, zero personal.txt read, no context leakage)
+        rem_asr = remaining(abs_deadline, clock=clock_fn)
+        if ext_tok.is_cancelled():
+            return _resp(error_code="cancelled")
+        if rem_asr is not None and rem_asr <= 0.02:
+            return _resp(error_code="timeout")
+        if rem_asr is not None:
+            cfg.asr.timeout_sec = min(float(cfg.asr.timeout_sec), rem_asr)
 
-    asr_ctx = AsrContext(
-        mode="general", hotwords=list(terms), manual_hotwords_loaded=True,
-        hotwords_bucketed=True, personal_hotwords=terms, dynamic_hotwords=(),
-        builtin_hotwords=(), git_status="", dialog_text="", context_blocks=(),
-        git_block="", tail_vocabulary="",
-    )
-    t_asr = clock_fn()
-    try:
-        asr_kw: dict[str, Any] = {"context": asr_ctx, "cancel_token": ext_tok}
-        if getattr(asr_provider, "supports_deadline", False):
-            asr_kw["deadline"] = abs_deadline
-        asr_res = asr_provider.transcribe(gate.wav_bytes, **asr_kw)
-    except OperationCancelled:
-        timings["asr"] = _elapsed_ms(t_asr, clock_fn)
-        return _resp(provider=asr_prov_name, error_code="cancelled")
-    except ConfigError:
-        timings["asr"] = _elapsed_ms(t_asr, clock_fn)
-        return _resp(provider=asr_prov_name, error_code="config_error")
-    except AsrError as exc:
+        asr_ctx = AsrContext(
+            mode="general", hotwords=list(terms), manual_hotwords_loaded=True,
+            hotwords_bucketed=True, personal_hotwords=terms, dynamic_hotwords=(),
+            builtin_hotwords=(), git_status="", dialog_text="", context_blocks=(),
+            git_block="", tail_vocabulary="",
+        )
+        t_asr = clock_fn()
+        try:
+            asr_kw: dict[str, Any] = {"context": asr_ctx, "cancel_token": ext_tok}
+            if getattr(asr_provider, "supports_deadline", False):
+                asr_kw["deadline"] = abs_deadline
+            asr_res = asr_provider.transcribe(gate.wav_bytes, **asr_kw)
+        except OperationCancelled:
+            timings["asr"] = _elapsed_ms(t_asr, clock_fn)
+            return _resp(provider=asr_prov_name, error_code="cancelled")
+        except ConfigError:
+            timings["asr"] = _elapsed_ms(t_asr, clock_fn)
+            return _resp(provider=asr_prov_name, error_code="config_error")
+        except AsrError as exc:
+            timings["asr"] = _elapsed_ms(t_asr, clock_fn)
+            if ext_tok.is_cancelled():
+                code = "cancelled"
+            elif _is_asr_config_error(exc):
+                code = "config_error"
+            elif _is_asr_timeout_error(exc, abs_deadline, clock_fn):
+                code = "timeout"
+            else:
+                code = "asr_failed"
+            return _resp(provider=asr_prov_name, error_code=code)
         timings["asr"] = _elapsed_ms(t_asr, clock_fn)
         if ext_tok.is_cancelled():
-            code = "cancelled"
-        elif _is_asr_config_error(exc):
-            code = "config_error"
-        elif _is_asr_timeout_error(exc, abs_deadline, clock_fn):
-            code = "timeout"
-        else:
-            code = "asr_failed"
-        return _resp(provider=asr_prov_name, error_code=code)
-    timings["asr"] = _elapsed_ms(t_asr, clock_fn)
-    if ext_tok.is_cancelled():
-        return _resp(provider=asr_res.provider, model=asr_res.model, error_code="cancelled")
-    rem_post_asr = remaining(abs_deadline, clock=clock_fn)
-    if rem_post_asr is not None and rem_post_asr <= 0.0:
-        return _resp(provider=asr_res.provider, model=asr_res.model, error_code="timeout")
+            return _resp(provider=asr_res.provider, model=asr_res.model, error_code="cancelled")
+        rem_post_asr = remaining(abs_deadline, clock=clock_fn)
+        if rem_post_asr is not None and rem_post_asr <= 0.0:
+            return _resp(provider=asr_res.provider, model=asr_res.model, error_code="timeout")
 
-    raw_text = strip_lenticular_artifacts(asr_res.text).strip()
-    if not raw_text:
-        return _resp(provider=asr_res.provider, model=asr_res.model, error_code="empty_asr")
-    if not refine:
-        return _resp(ok=True, text=raw_text, raw_text=raw_text, provider=asr_res.provider, model=asr_res.model)
+        raw_text = strip_lenticular_artifacts(asr_res.text).strip()
+        if not raw_text:
+            return _resp(provider=asr_res.provider, model=asr_res.model, error_code="empty_asr")
+        if not refine:
+            return _resp(ok=True, text=raw_text, raw_text=raw_text, provider=asr_res.provider, model=asr_res.model)
 
-    # 4. Optional Stage 2 refinement (subscription-first routing, allow_fast=False, cancel beats fallback)
-    ref_kw, timings["refine"] = _run_stateless_refinement(
-        cfg=cfg, creds=creds, merged_env=merged_env, asr_res=asr_res, raw_text=raw_text,
-        terms=terms, clean_ctx=clean_ctx, abs_deadline=abs_deadline, ext_tok=ext_tok,
-        transport=transport, clock_fn=clock_fn, sleep_fn=sleep_fn,
-    )
-    return _resp(**ref_kw)
+        # 4. Optional Stage 2 refinement (subscription-first routing, allow_fast=False, cancel beats fallback)
+        ref_kw, timings["refine"] = _run_stateless_refinement(
+            cfg=cfg, creds=creds, merged_env=merged_env, asr_res=asr_res, raw_text=raw_text,
+            terms=terms, clean_ctx=clean_ctx, abs_deadline=abs_deadline, ext_tok=ext_tok,
+            transport=transport, clock_fn=clock_fn, sleep_fn=sleep_fn,
+        )
+        return _resp(**ref_kw)
+    finally:
+        close_asr = getattr(asr_provider, "close", None)
+        if callable(close_asr):
+            try:
+                close_asr()
+            except Exception:  # pragma: no cover - best-effort asr provider close
+                pass
 
 
 def _handle_request_payload(

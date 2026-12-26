@@ -44,6 +44,8 @@ from agent_voice_input import remote_foreground  # noqa: E402
 from agent_voice_input import session_model  # noqa: E402
 
 _PS_REQUIRED_FUNCTIONS: tuple[str, ...] = (
+    "Remove-TitleLeadPrefixes",
+    "Test-ExplicitWindowsShellTitle",
     "Get-TitleHostTag",
     "Test-SessionTokensMatch",
     "Get-NormalizedWindowsShellTitle",
