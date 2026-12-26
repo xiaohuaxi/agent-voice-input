@@ -87,12 +87,33 @@ _CTYPES_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+# Minimal allowlists for bare POSIX `os.killpg` / `os.getuid` / `os.geteuid` access.
+# Cross-platform core modules (e.g. `remote_ssh.py`, `daemon*.py`, `session_*.py`) MUST use
+# `_os_compat` or safe `getattr(os, ..., None)` instead of bare POSIX attributes.
+_POSIX_UID_KILLPG_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "_os_compat.py",      # Layer-4 OS compat layer (all bare calls gated behind `if is_windows():`)
+        "platform_linux.py",  # Linux-only platform bridge
+        "platform_macos.py",  # macOS-only platform bridge
+    }
+)
+
+# Cross-platform modules with existing inline `hasattr(os, "<sym>")`-guarded POSIX calls only.
+# Every bare access in these files MUST be inside an `if` / `and` guard checking `hasattr(os, "<sym>")`.
+_GUARDED_POSIX_UID_KILLPG_ALLOWLIST: dict[str, frozenset[str]] = {
+    "openai_oauth.py": frozenset({"geteuid"}),
+}
+
+_SUBPROCESS_TEXT_CALL_NAMES: frozenset[str] = frozenset(
+    {"run", "Popen", "check_output", "check_call", "call"}
+)
+_POSIX_UID_KILLPG_ATTRS: frozenset[str] = frozenset({"killpg", "getuid", "geteuid"})
+
 # Explicit complement to ``scripts/run_windows_ci_tests.py::WINDOWS_CI_TEST_MODULES``.
 # Every ``tests/test_*.py`` module MUST belong to exactly one of the two sets so newly
 # added cross-platform tests cannot silently escape native Windows CI.
 POSIX_ONLY_TEST_MODULES: frozenset[str] = frozenset(
     {
-        "tests.test_cli_pipeline_diagnose_v010",
         "tests.test_daemon_multiprocess_e2e",
         "tests.test_grokbot_session",  # macOS-only Grok Bot paths exceed Win32 MAX_PATH under %TEMP%
         "tests.test_linux_cli_and_entry",
@@ -101,8 +122,6 @@ POSIX_ONLY_TEST_MODULES: frozenset[str] = frozenset(
         "tests.test_pipeline_e2e",
         "tests.test_remote_agy_lock",
         "tests.test_remote_ssh_loopback_e2e",
-        "tests.test_runtime_v010_2",
-        "tests.test_ssh_remote_v011",
         "tests.test_tmux",
     }
 )
@@ -332,6 +351,136 @@ def _iter_non_vendor_pkg_py() -> list[Path]:
     )
 
 
+def _find_subprocess_text_without_encoding(tree: ast.AST) -> list[tuple[int, str]]:
+    """Return ``(lineno, call_desc)`` for ``subprocess.*(..., text=True / universal_newlines=True)`` missing explicit ``encoding=``."""
+    sub_mods: set[str] = {"subprocess"}
+    sub_funcs: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "subprocess":
+                    sub_mods.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in _SUBPROCESS_TEXT_CALL_NAMES:
+                    sub_funcs[alias.asname or alias.name] = alias.name
+
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        call_desc = ""
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in _SUBPROCESS_TEXT_CALL_NAMES
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in sub_mods
+        ):
+            call_desc = f"{node.func.value.id}.{node.func.attr}"
+        elif isinstance(node.func, ast.Name) and node.func.id in sub_funcs:
+            call_desc = f"subprocess.{sub_funcs[node.func.id]}"
+        if not call_desc:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        text_mode_kw: str | None = None
+        for key in ("text", "universal_newlines"):
+            if key in kw_map:
+                val = kw_map[key]
+                if isinstance(val, ast.Constant) and val.value in (False, None):
+                    continue
+                text_mode_kw = key
+                break
+        if text_mode_kw is None:
+            continue
+
+        enc_node = kw_map.get("encoding")
+        if enc_node is None or (isinstance(enc_node, ast.Constant) and enc_node.value is None):
+            hits.append((node.lineno, f"{call_desc}({text_mode_kw}=...) without explicit encoding="))
+    return hits
+
+
+def _extract_hasattr_os_guards(expr: ast.AST, os_mods: set[str]) -> set[str]:
+    """Extract target attribute names guarded by ``hasattr(os, '<attr>')`` in a positive condition."""
+    guarded: set[str] = set()
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "hasattr"
+        and len(expr.args) == 2
+        and isinstance(expr.args[0], ast.Name)
+        and expr.args[0].id in os_mods
+        and isinstance(expr.args[1], ast.Constant)
+        and isinstance(expr.args[1].value, str)
+        and expr.args[1].value in _POSIX_UID_KILLPG_ATTRS
+    ):
+        guarded.add(expr.args[1].value)
+    elif isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+        for val in expr.values:
+            guarded.update(_extract_hasattr_os_guards(val, os_mods))
+    return guarded
+
+
+def _find_bare_posix_uid_killpg_uses(tree: ast.AST) -> list[tuple[int, str, bool]]:
+    """Return ``(lineno, attr_name, guarded_by_hasattr)`` for bare ``os.killpg`` / ``os.getuid`` / ``os.geteuid`` uses.
+
+    Safe dynamic lookups ``getattr(os, "killpg", None)`` and ``hasattr(os, "geteuid")`` are NOT flagged.
+    """
+    os_mods: set[str] = {"os"}
+    direct_imports: dict[str, str] = {}
+    hits: list[tuple[int, str, bool]] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    os_mods.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            for alias in node.names:
+                if alias.name in _POSIX_UID_KILLPG_ATTRS:
+                    direct_imports[alias.asname or alias.name] = alias.name
+                    hits.append((node.lineno, alias.name, False))
+
+    def _visit(node: ast.AST, active_guards: frozenset[str]) -> None:
+        if isinstance(node, ast.If):
+            _visit(node.test, active_guards)
+            then_guards = active_guards | _extract_hasattr_os_guards(node.test, os_mods)
+            for stmt in node.body:
+                _visit(stmt, then_guards)
+            for stmt in node.orelse:
+                _visit(stmt, active_guards)
+            return
+        if isinstance(node, ast.IfExp):
+            _visit(node.test, active_guards)
+            then_guards = active_guards | _extract_hasattr_os_guards(node.test, os_mods)
+            _visit(node.body, then_guards)
+            _visit(node.orelse, active_guards)
+            return
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            cur_guards = active_guards
+            for val in node.values:
+                _visit(val, cur_guards)
+                cur_guards = cur_guards | _extract_hasattr_os_guards(val, os_mods)
+            return
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in _POSIX_UID_KILLPG_ATTRS
+            and isinstance(node.value, ast.Name)
+            and node.value.id in os_mods
+        ):
+            hits.append((node.lineno, node.attr, node.attr in active_guards))
+            return
+        if isinstance(node, ast.Name) and node.id in direct_imports:
+            attr = direct_imports[node.id]
+            hits.append((node.lineno, attr, attr in active_guards))
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child, active_guards)
+
+    _visit(tree, frozenset())
+    return hits
+
+
 class TestArchitectureBoundaries(unittest.TestCase):
     """Static AST redlines enforcing the 4-layer cross-platform architecture."""
 
@@ -395,6 +544,54 @@ class TestArchitectureBoundaries(unittest.TestCase):
             _find_isinstance_wsl_platform(ast.parse("isinstance(x, WinShimPlatformBase)")),
             [],
         )
+
+        # Redline A self-checks: subprocess text/universal_newlines requires explicit encoding=
+        for bad_sp in (
+            "import subprocess\nsubprocess.run(['a'], text=True)",
+            "import subprocess as sp\nsp.Popen(['a'], universal_newlines=True)",
+            "from subprocess import check_output as co\nco(['a'], text=True)",
+            "import subprocess\nsubprocess.check_call(['a'], text=True, encoding=None)",
+            "import subprocess\nsubprocess.call(['a'], text=flag)",
+        ):
+            with self.subTest(bad_subprocess_text=bad_sp):
+                self.assertTrue(_find_subprocess_text_without_encoding(ast.parse(bad_sp)))
+
+        for ok_sp in (
+            "import subprocess\nsubprocess.run(['a'], text=True, encoding='utf-8')",
+            "import subprocess as sp\nsp.Popen(['a'], universal_newlines=True, encoding='utf-8', errors='replace')",
+            "import subprocess\nsubprocess.run(['a'], text=False)",
+            "import subprocess\nsubprocess.run(['a'])",
+        ):
+            with self.subTest(ok_subprocess_text=ok_sp):
+                self.assertEqual(_find_subprocess_text_without_encoding(ast.parse(ok_sp)), [])
+
+        # Redline B self-checks: bare os.killpg / os.getuid / os.geteuid vs safe getattr / guarded hasattr
+        self.assertEqual(
+            _find_bare_posix_uid_killpg_uses(ast.parse("import os\nos.killpg(1, 9)")),
+            [(2, "killpg", False)],
+        )
+        self.assertEqual(
+            _find_bare_posix_uid_killpg_uses(ast.parse("import os as o\no.getuid()")),
+            [(2, "getuid", False)],
+        )
+        self.assertTrue(
+            any(
+                sym == "geteuid" and not guarded
+                for _, sym, guarded in _find_bare_posix_uid_killpg_uses(
+                    ast.parse("from os import geteuid\ngeteuid()")
+                )
+            )
+        )
+        self.assertEqual(
+            _find_bare_posix_uid_killpg_uses(
+                ast.parse("import os\nfn = getattr(os, 'killpg', None)\nhasattr(os, 'getuid')")
+            ),
+            [],
+        )
+        guarded_hits = _find_bare_posix_uid_killpg_uses(
+            ast.parse("import os\nif hasattr(os, 'geteuid') and os.geteuid() == 0:\n    pass")
+        )
+        self.assertEqual(guarded_hits, [(2, "geteuid", True)])
 
     def test_layer1_modules_free_of_win32_nt_ctypes_and_fcntl(self) -> None:
         violations: list[str] = []
@@ -508,6 +705,79 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 violations.append(f"tests/{rel}:{lineno} top-level fcntl import")
         self.assertEqual(violations, [], "\n".join(violations))
 
+    def test_subprocess_text_mode_requires_explicit_encoding(self) -> None:
+        """AST Redline A: subprocess text/universal_newlines calls in src/ MUST pass explicit encoding=."""
+        violations: list[str] = []
+        for py_path in _iter_non_vendor_pkg_py():
+            rel = py_path.relative_to(PKG_DIR)
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(rel))
+            for lineno, desc in _find_subprocess_text_without_encoding(tree):
+                violations.append(f"{rel}:{lineno} {desc}")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_cross_platform_core_forbids_bare_os_killpg_getuid_geteuid(self) -> None:
+        """AST Redline B: bare os.killpg/getuid/geteuid restricted to minimal verified POSIX allowlist."""
+        # 1. Allowlist existence check (prevents stale filenames after refactors)
+        all_allowlisted = set(_POSIX_UID_KILLPG_ALLOWLIST) | set(_GUARDED_POSIX_UID_KILLPG_ALLOWLIST)
+        for fname in sorted(all_allowlisted):
+            self.assertTrue(
+                (PKG_DIR / fname).is_file(),
+                f"stale allowlist entry missing in src/agent_voice_input/: {fname}",
+            )
+        self.assertEqual(
+            set(_POSIX_UID_KILLPG_ALLOWLIST) & set(_GUARDED_POSIX_UID_KILLPG_ALLOWLIST),
+            set(),
+            "allowlist sets must be disjoint",
+        )
+
+        # 2. Scan all non-vendor package modules and track actual hits per allowlisted file
+        violations: list[str] = []
+        seen_allowlist_hits: dict[str, set[str]] = {fn: set() for fn in all_allowlisted}
+        for py_path in _iter_non_vendor_pkg_py():
+            rel = str(py_path.relative_to(PKG_DIR))
+            fname = py_path.name
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
+            hits = _find_bare_posix_uid_killpg_uses(tree)
+            if not hits:
+                continue
+            if fname in _POSIX_UID_KILLPG_ALLOWLIST and rel == fname:
+                seen_allowlist_hits[fname].update(sym for _, sym, _ in hits)
+                continue
+            if fname in _GUARDED_POSIX_UID_KILLPG_ALLOWLIST and rel == fname:
+                allowed_syms = _GUARDED_POSIX_UID_KILLPG_ALLOWLIST[fname]
+                for lineno, sym, guarded in hits:
+                    if sym not in allowed_syms:
+                        violations.append(
+                            f"{rel}:{lineno} forbidden bare os.{sym} (only guarded {sorted(allowed_syms)} allowed)"
+                        )
+                    elif not guarded:
+                        violations.append(
+                            f"{rel}:{lineno} unguarded bare os.{sym} (must be guarded by hasattr(os, {sym!r}))"
+                        )
+                    else:
+                        seen_allowlist_hits[fname].add(sym)
+                continue
+            for lineno, sym, _ in hits:
+                violations.append(
+                    f"{rel}:{lineno} forbidden bare os.{sym} in cross-platform module "
+                    "(use _os_compat or getattr(os, ..., None))"
+                )
+
+        # 3. Non-staleness check: every allowlist entry/symbol must still have at least one real hit
+        for fname in sorted(_POSIX_UID_KILLPG_ALLOWLIST):
+            if not seen_allowlist_hits[fname]:
+                violations.append(
+                    f"stale _POSIX_UID_KILLPG_ALLOWLIST entry (no bare os.killpg/getuid/geteuid found): {fname}"
+                )
+        for fname, req_syms in sorted(_GUARDED_POSIX_UID_KILLPG_ALLOWLIST.items()):
+            missing_syms = sorted(req_syms - seen_allowlist_hits[fname])
+            if missing_syms:
+                violations.append(
+                    f"stale _GUARDED_POSIX_UID_KILLPG_ALLOWLIST entry for {fname}: unused symbols {missing_syms}"
+                )
+
+        self.assertEqual(violations, [], "\n".join(violations))
+
     def test_windows_ci_and_posix_only_test_modules_partition_all_tests(self) -> None:
         import importlib.util
 
@@ -520,6 +790,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
         try:
             spec.loader.exec_module(mod)
             win_list = list(mod.WINDOWS_CI_TEST_MODULES)
+            max_skipped_map = dict(mod.MAX_SKIPPED_BY_MODULE)
         finally:
             sys.modules.pop(spec.name, None)
 
@@ -527,6 +798,21 @@ class TestArchitectureBoundaries(unittest.TestCase):
         self.assertEqual(len(win_list), len(win_set), "duplicate entries in WINDOWS_CI_TEST_MODULES")
         overlap = sorted(win_set & POSIX_ONLY_TEST_MODULES)
         self.assertEqual(overlap, [], f"modules in both WINDOWS_CI_TEST_MODULES and POSIX_ONLY_TEST_MODULES: {overlap}")
+
+        orphan_skip_keys = sorted(set(max_skipped_map) - win_set)
+        self.assertEqual(
+            orphan_skip_keys,
+            [],
+            f"orphan key(s) in MAX_SKIPPED_BY_MODULE not present in WINDOWS_CI_TEST_MODULES: {orphan_skip_keys}",
+        )
+        for mod_name, cap in sorted(max_skipped_map.items()):
+            self.assertIsInstance(cap, int, f"MAX_SKIPPED_BY_MODULE[{mod_name!r}] must be int")
+            self.assertNotIsInstance(cap, bool, f"MAX_SKIPPED_BY_MODULE[{mod_name!r}] must not be bool")
+            self.assertGreater(
+                cap,
+                0,
+                f"MAX_SKIPPED_BY_MODULE[{mod_name!r}] must be > 0 (default ceiling is already 0)",
+            )
 
         all_discovered = {f"tests.{p.stem}" for p in TESTS_DIR.glob("test_*.py")}
         unclassified = sorted(all_discovered - (win_set | POSIX_ONLY_TEST_MODULES))

@@ -14,7 +14,7 @@ import argparse
 from dataclasses import dataclass
 from pathlib import Path
 import sys
-from typing import Sequence, TextIO
+from typing import Mapping, Sequence, TextIO
 import unittest
 
 WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
@@ -99,12 +99,67 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_remote_ssh_windows",
     "tests.test_transcribe",
     "tests.test_eval_recordings",
+    # Expanded cross-platform CLI, runtime, and SSH remote suites (POSIX-only cases selectively skipped on nt)
+    "tests.test_cli_pipeline_diagnose_v010",
+    "tests.test_runtime_v010_2",
+    "tests.test_ssh_remote_v011",
     # Local CLI refiners (agy ACP, codex-cli app-server) & CLI integration manager
     "tests.test_agy_refiner",
     "tests.test_refiner_codex_cli",
     "tests.test_codex_cli_audio",
     "tests.test_integrate",
 )
+
+# Per-module maximum legitimate skipped tests on native Windows (unlisted modules default to 0).
+# Ceilings accommodate both bare Windows 11 hosts (without optional git.exe / ffmpeg / openssl)
+# and GitHub `windows-latest` runners, while catching accidental broad/silent skips immediately.
+MAX_SKIPPED_BY_MODULE: dict[str, int] = {
+    "tests.test_windows_m1a_ipc_and_transport": 1,  # POSIX pipe fd test
+    "tests.test_windows_m1b_runtime": 1,  # POSIX fchmod deduplication check
+    "tests.test_arch_boundaries": 4,  # POSIX host-specific uid/fchmod/flock/kill checks
+    "tests.test_architecture_contracts": 3,  # POSIX AF_UNIX / SIGTERM tests
+    "tests.test_openai_oauth": 5,  # POSIX S_IMODE / symlink / select(stdin) / mkfifo tests
+    "tests.test_cli_auth": 1,  # POSIX chmod/S_IMODE warning test
+    "tests.test_chatgpt_oauth_integration": 6,  # POSIX chmod 0644/0755 OAuth permission tests
+    "tests.test_config_and_audio": 9,  # 8 POSIX-only + 1 optional host ffmpeg conversion test
+    "tests.test_initial_silence_alert": 6,  # POSIX FfmpegWavRecorder / Wsl / macOS / Linux routing
+    "tests.test_capture_lane_b1": 2,  # POSIX platform / WslPlatform tests
+    "tests.test_batch_a_reliability": 3,  # 2 POSIX WslPlatform RPC + 1 WslPlatform subTest skip
+    "tests.test_long_running_resilience": 5,  # 1 POSIX log mode/symlink + up to 4 optional openssl TLS tests
+    "tests.test_concurrency_races": 13,  # POSIX non-blocking os.pipe() / select() backpressure tests
+    "tests.test_hotwords": 2,  # POSIX symlink / flock / mode assertions
+    "tests.test_hotwords_suppress": 2,  # POSIX symlink / dir fsync / mode assertions
+    "tests.test_hotwords_tail_recall": 1,  # POSIX shebang fake agy script
+    "tests.test_general_history": 8,  # 6 POSIX shebang fake agy + 2 macOS Grok Bot MAX_PATH tests
+    "tests.test_general_history_persistence": 5,  # 4 POSIX mode/flock/symlink/uid + 1 SIGHUP unavailable
+    "tests.test_title_contract_vectors": 2,  # 2 macOS-only (Swift/JXA); Windows PowerShell differential MUST run
+    "tests.test_title_hooks": 5,  # POSIX fcntl/pty/remote-title-hook.sh tests
+    "tests.test_regress_matrix": 7,  # 6 POSIX AF_UNIX/symlink + 1 POSIX /tmp tempdir test
+    "tests.test_resume_routing_and_diag": 16,  # POSIX /proc symlink tests
+    "tests.test_cold_start_fallback": 22,  # 19 POSIX /proc/symlink/chmod + up to 3 optional git.exe tests
+    "tests.test_hud_language": 6,  # POSIX Wsl / macOS / FfmpegWavRecorder HUD RPC tests
+    "tests.test_diagnose": 1,  # POSIX LinuxPlatform / PulseAudio path
+    "tests.test_truncated_uuid_routing": 3,  # POSIX /proc symlink fixtures
+    "tests.test_bridge_rpc_and_delivery": 4,  # POSIX macOS swiftc binary / process-group tests
+    "tests.test_desktop_context_v093": 1,  # POSIX/WSL2 /mnt/ slow-mount symlink guard
+    "tests.test_v018_batch2_leaf1": 2,  # POSIX XDG runtime dir / SIGTERM tests
+    "tests.test_v018_batch3a_archive_config": 2,  # POSIX 0700/0600 mode / symlink tests
+    "tests.test_v018_batch3b_fixes": 1,  # POSIX AF_UNIX control.sock sun_path test
+    "tests.test_v018_r1_review_fixes": 1,  # POSIX /bin/sh PGID reaping test
+    "tests.test_v0181_fixes": 3,  # POSIX 0600 / bin symlink / WSL2 doctor tests
+    "tests.test_v019_oobe": 1,  # POSIX install.sh sh execution test
+    "tests.test_v0191_oobe_polish": 2,  # POSIX install.sh sh execution tests
+    "tests.test_v100_audit_fixes": 3,  # POSIX macOS Ghostty + tmux pane drift tests
+    "tests.test_core_scenarios_coverage": 1,  # POSIX Linux _remote_probe /proc + fcntl test
+    "tests.test_asr_and_session": 4,  # 3 POSIX /proc/flock/Ghostty + 1 optional git.exe test
+    "tests.test_refiner_and_daemon": 1,  # POSIX AF_UNIX SHUT_WR vs close() test
+    "tests.test_remote_ssh_windows": 2,  # POSIX process-group / ControlPersist regressions
+    "tests.test_transcribe": 3,  # 2 POSIX SIGTERM/os.pipe() + 1 optional host ffmpeg test
+    "tests.test_integrate": 2,  # POSIX sh -c hook / dotfiles symlink tests
+    "tests.test_cli_pipeline_diagnose_v010": 3,  # POSIX fcntl/AF_UNIX, remote-title-hook.sh/pty, LC_ALL=C surrogate
+    "tests.test_runtime_v010_2": 2,  # POSIX daemon.lock fcntl/AF_UNIX/symlink + session registry /proc/fcntl prune
+    "tests.test_ssh_remote_v011": 8,  # POSIX /proc, pty, ControlMaster, shebang fake_ssh, symlink & setgid tests
+}
 
 
 class _CountingTestResult(unittest.TextTestResult):
@@ -179,13 +234,14 @@ class _CountingTestResult(unittest.TextTestResult):
 @dataclass(frozen=True)
 class ModuleRunReport:
     module: str
-    status: str  # "OK", "FAIL", or "ZERO-EXEC"
+    status: str  # "OK", "FAIL", "ZERO-EXEC", or "SKIP-EXCEEDED"
     discovered: int
     ran: int
     executed: int
     skipped: int
     failures: int
     errors: int
+    max_skipped: int | None = None
 
 
 def run_modules(
@@ -195,18 +251,23 @@ def run_modules(
     stream: TextIO | None = None,
     out: TextIO | None = None,
     err: TextIO | None = None,
+    max_skipped_by_module: Mapping[str, int] | None = None,
+    default_max_skipped: int | None = 0,
 ) -> tuple[int, list[ModuleRunReport]]:
-    """Run each test module individually and enforce ``discovered > 0`` and ``executed > 0``."""
+    """Run each test module individually and enforce ``executed > 0``, 0 failures/errors, and skip ceilings."""
     out_stream = sys.stdout if out is None else out
     err_stream = sys.stderr if err is None else err
     runner_stream = sys.stderr if stream is None else stream
+    skip_caps: Mapping[str, int] = MAX_SKIPPED_BY_MODULE if max_skipped_by_module is None else max_skipped_by_module
 
     loader = unittest.TestLoader()
     reports: list[ModuleRunReport] = []
     failed_modules: list[str] = []
     zero_exec_modules: list[str] = []
+    skip_exceeded_modules: list[str] = []
 
     for mod in modules:
+        mod_max_skip = skip_caps.get(mod, default_max_skipped)
         try:
             suite = loader.loadTestsFromName(mod)
         except Exception as exc:
@@ -220,6 +281,7 @@ def run_modules(
                 skipped=0,
                 failures=0,
                 errors=1,
+                max_skipped=mod_max_skip,
             )
             reports.append(rep)
             failed_modules.append(mod)
@@ -249,6 +311,9 @@ def run_modules(
         elif discovered <= 0 or executed <= 0:
             status = "ZERO-EXEC"
             zero_exec_modules.append(mod)
+        elif mod_max_skip is not None and skipped > mod_max_skip:
+            status = "SKIP-EXCEEDED"
+            skip_exceeded_modules.append(f"{mod} ({skipped} > {mod_max_skip})")
         else:
             status = "OK"
 
@@ -261,11 +326,13 @@ def run_modules(
             skipped=skipped,
             failures=failures,
             errors=errors,
+            max_skipped=mod_max_skip,
         )
         reports.append(rep)
+        cap_detail = f" max_skipped={mod_max_skip}" if mod_max_skip is not None else ""
         print(
             f"[{status}] {mod}: discovered={discovered} ran={ran} executed={executed} "
-            f"skipped={skipped} failures={failures} errors={errors}",
+            f"skipped={skipped}{cap_detail} failures={failures} errors={errors}",
             file=out_stream,
         )
 
@@ -278,7 +345,8 @@ def run_modules(
     print(
         f"windows-ci-tests summary: modules={len(reports)} discovered={tot_disc} "
         f"ran={tot_ran} executed={tot_exec} skipped={tot_skip} "
-        f"failures={tot_fail} errors={tot_err} zero_exec={len(zero_exec_modules)}",
+        f"failures={tot_fail} errors={tot_err} zero_exec={len(zero_exec_modules)} "
+        f"skip_exceeded={len(skip_exceeded_modules)}",
         file=out_stream,
     )
     if failed_modules:
@@ -294,6 +362,12 @@ def run_modules(
             file=err_stream,
         )
         return 2, reports
+    if skip_exceeded_modules:
+        print(
+            f"error: skip ceiling exceeded in module(s): {', '.join(skip_exceeded_modules)}",
+            file=err_stream,
+        )
+        return 3, reports
     return 0, reports
 
 

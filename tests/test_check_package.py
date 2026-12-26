@@ -695,15 +695,38 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
                 self.assertIn(f"[ZERO-EXEC] {bad_name}:", out_z.getvalue())
                 self.assertIn(bad_name, err_z.getvalue())
 
-            # 3. Partial subTest (1 pass + 1 skip) -> rc=0, executed=1, [OK] (no false ZERO-EXEC)
+            # 3. Partial subTest (1 pass + 1 skip) within explicit cap -> rc=0, executed=1, [OK] (no false ZERO-EXEC)
             out_m, err_m, runner_m = io.StringIO(), io.StringIO(), io.StringIO()
             rc_m, reps_m = runner_mod.run_modules(
-                ["_avi_fake_win_ci_sub_mixed"], verbosity=0, stream=runner_m, out=out_m, err=err_m
+                ["_avi_fake_win_ci_sub_mixed"],
+                verbosity=0,
+                stream=runner_m,
+                out=out_m,
+                err=err_m,
+                max_skipped_by_module={"_avi_fake_win_ci_sub_mixed": 1},
             )
             self.assertEqual(rc_m, 0, (out_m.getvalue(), err_m.getvalue()))
             self.assertEqual([r.status for r in reps_m], ["OK"])
             self.assertEqual(reps_m[0].executed, 1)
             self.assertEqual(reps_m[0].skipped, 1)
+
+            # 3b. Per-module skip ceiling exceeded (default cap 0 or explicit cap exceeded) -> rc=3, [SKIP-EXCEEDED]
+            out_se0, err_se0, runner_se0 = io.StringIO(), io.StringIO(), io.StringIO()
+            rc_se0, reps_se0 = runner_mod.run_modules(
+                ["_avi_fake_win_ci_sub_mixed"],
+                verbosity=0,
+                stream=runner_se0,
+                out=out_se0,
+                err=err_se0,
+            )
+            self.assertEqual(rc_se0, 3, (out_se0.getvalue(), err_se0.getvalue()))
+            self.assertEqual([r.status for r in reps_se0], ["SKIP-EXCEEDED"])
+            self.assertEqual(reps_se0[0].executed, 1)
+            self.assertEqual(reps_se0[0].skipped, 1)
+            self.assertEqual(reps_se0[0].max_skipped, 0)
+            self.assertIn("[SKIP-EXCEEDED] _avi_fake_win_ci_sub_mixed:", out_se0.getvalue())
+            self.assertIn("skip ceiling exceeded", err_se0.getvalue())
+            self.assertIn("_avi_fake_win_ci_sub_mixed (1 > 0)", err_se0.getvalue())
 
             # 4. subTest assertion failure -> rc=1, executed=1, failures=1, [FAIL]
             out_sf, err_sf, runner_sf = io.StringIO(), io.StringIO(), io.StringIO()

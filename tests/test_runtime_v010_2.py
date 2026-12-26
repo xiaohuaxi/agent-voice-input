@@ -121,6 +121,10 @@ class _DummyPlatform:
 
 
 class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX-only: fcntl.flock, AF_UNIX control.sock, and unprivileged symlink daemon.lock checks",
+    )
     def test_daemon_flock_single_instance_cloexec_no_unlink_and_cli_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
@@ -463,6 +467,10 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
             self.assertEqual(rc4, 0)
             self.assertEqual(out4.getvalue().strip(), expected_text)
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX-only: /proc, fcntl.flock, os.kill, and unprivileged symlink session registry prune checks",
+    )
     def test_prune_stale_session_registry_ttl_live_pid_and_atomic_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")

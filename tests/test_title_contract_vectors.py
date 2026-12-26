@@ -56,6 +56,14 @@ _PS_REQUIRED_FUNCTIONS: tuple[str, ...] = (
 )
 
 
+def _is_ci() -> bool:
+    """Return True in CI environments where missing native differential tools must fail fast."""
+    return (
+        os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
+        or os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}
+    )
+
+
 def _load_fixture() -> dict:
     data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not data.get("vectors"):
@@ -447,6 +455,8 @@ class TestTitleContractVectors(unittest.TestCase):
     def test_windows_powershell_win_shim_differential(self) -> None:
         ps_exe = _find_powershell_exe()
         if not ps_exe:
+            if sys.platform == "win32" and _is_ci():
+                self.fail("powershell.exe must be available on native Windows CI (silent skip forbidden)")
             self.skipTest("powershell.exe not available on this host")
         ps_src = WIN_SHIM_PS1_PATH.read_text(encoding="utf-8")
         script_text = _build_ps_harness_script(ps_src)
@@ -518,6 +528,8 @@ class TestTitleContractVectors(unittest.TestCase):
             self.skipTest("macOS Swift WindowProbe differential runs on darwin only")
         swiftc = shutil.which("swiftc")
         if not swiftc:
+            if _is_ci():
+                self.fail("swiftc must be available on macOS CI (silent skip forbidden)")
             self.skipTest("swiftc not available on this macOS host")
 
         with tempfile.TemporaryDirectory(prefix="avi-swift-vec-") as td:
@@ -585,6 +597,8 @@ class TestTitleContractVectors(unittest.TestCase):
             self.skipTest("macOS Ghostty JXA differential runs on darwin only")
         osascript = shutil.which("osascript")
         if not osascript:
+            if _is_ci():
+                self.fail("osascript must be available on macOS CI (silent skip forbidden)")
             self.skipTest("osascript not available on this macOS host")
 
         jxa_script = _build_jxa_harness_script(platform_macos._GHOSTTY_INPUT_SCRIPT)
@@ -621,6 +635,44 @@ class TestTitleContractVectors(unittest.TestCase):
         for p in self.pairs:
             with self.subTest(jxa_pair=p["id"]):
                 self.assertEqual(pair_by_id[p["id"]]["match"], p["match"])
+
+    def test_ci_forbids_silent_skip_when_windows_powershell_missing(self) -> None:
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.dict(os.environ, {"CI": "true", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""}, clear=False),
+            mock.patch(f"{__name__}._find_powershell_exe", return_value=None),
+        ):
+            with self.assertRaisesRegex(AssertionError, "powershell.exe"):
+                self.test_windows_powershell_win_shim_differential()
+
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.dict(os.environ, {"CI": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""}, clear=False),
+            mock.patch(f"{__name__}._find_powershell_exe", return_value=None),
+        ):
+            with self.assertRaises(unittest.SkipTest):
+                self.test_windows_powershell_win_shim_differential()
+
+    def test_ci_forbids_silent_skip_when_macos_swiftc_or_osascript_missing(self) -> None:
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.dict(os.environ, {"CI": "true", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""}, clear=False),
+            mock.patch.object(shutil, "which", return_value=None),
+        ):
+            with self.assertRaisesRegex(AssertionError, "swiftc"):
+                self.test_macos_swift_window_probe_differential()
+            with self.assertRaisesRegex(AssertionError, "osascript"):
+                self.test_macos_ghostty_jxa_differential()
+
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.dict(os.environ, {"CI": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""}, clear=False),
+            mock.patch.object(shutil, "which", return_value=None),
+        ):
+            with self.assertRaises(unittest.SkipTest):
+                self.test_macos_swift_window_probe_differential()
+            with self.assertRaises(unittest.SkipTest):
+                self.test_macos_ghostty_jxa_differential()
 
 
 if __name__ == "__main__":

@@ -7,7 +7,6 @@ import io
 import json
 import os
 from pathlib import Path
-import pty
 import random
 import select
 import stat
@@ -46,6 +45,7 @@ from agent_voice_input.config import (  # noqa: E402
     RefinerConfig,
     RemoteConfig,
     RemoteHostConfig,
+    ensure_secure_dir,
     load_config,
 )
 from agent_voice_input.daemon import VoiceInputDaemon, create_platform, run_pipeline_once  # noqa: E402
@@ -94,6 +94,11 @@ from agent_voice_input.workspace_ctx import (  # noqa: E402
     SessionMatch,
     _resolve_safe_local_dir,
     resolve_ide_workspace_cwd,
+)
+from tests._win_test_helpers import (  # noqa: E402
+    harden_private_path,
+    win_base_subproc_env,
+    win_live_registry_pid_context,
 )
 
 
@@ -369,22 +374,14 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_phase0_all_four_crosstalk_veto_paths_and_tightening(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+    def test_phase0_crosstalk_veto_ssh_clients_remote_titles_ide_and_dead_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as td, win_live_registry_pid_context():
             root = Path(td)
-            home, rt, proc = root / "home", root / "rt", root / "proc"
+            home, proc = root / "home", root / "proc"
+            rt = ensure_secure_dir(root / "rt")
             same_repo = home / "repos" / "agent-voice-input"
             (same_repo / ".git").mkdir(parents=True)
-            for d in (home, rt, proc):
-                d.mkdir(parents=True, exist_ok=True)
-
-            pts_local = root / "pts_local"
-            pts_ssh = root / "pts_ssh"
-            pts_tmux_0 = root / "pts_tmux0"
-            pts_tmux_1 = root / "pts_tmux1"
-            for p, mt in ((pts_local, 1500.0), (pts_ssh, 2500.0), (pts_tmux_0, 1800.0), (pts_tmux_1, 2200.0)):
-                p.write_text("", encoding="utf-8")
-                os.utime(p, (mt, mt))
+            home.mkdir(parents=True, exist_ok=True)
 
             # Background live local Claude session in ~/repos/agent-voice-input
             local_sid = "11112222-3333-4444-8555-666677778888"
@@ -395,22 +392,35 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
                 [("user", "LOCAL_BACKGROUND_SECRET_TURN")],
                 mtime=1500.0,
             )
-            _write_fake_proc(
-                proc,
-                501,
-                comm="claude",
-                cwd=str(same_repo),
-                cmdline=["claude"],
-                fds={"0": str(pts_local)},
-            )
+            if os.name != "nt":
+                proc.mkdir(parents=True, exist_ok=True)
+                pts_local = root / "pts_local"
+                pts_local.write_text("", encoding="utf-8")
+                os.utime(pts_local, (1500.0, 1500.0))
+                _write_fake_proc(
+                    proc,
+                    501,
+                    comm="claude",
+                    cwd=str(same_repo),
+                    cmdline=["claude"],
+                    fds={"0": str(pts_local)},
+                )
+                reg_pid = 501
+                reg_tty = str(pts_local)
+                eff_proc: Path | None = proc
+            else:
+                reg_pid = os.getpid()
+                reg_tty = ""
+                eff_proc = None
+
             write_session_registry_entry(
                 rt,
                 cli="claude",
                 session_id=local_sid,
                 jsonl_path=str(local_jf),
                 cwd=str(same_repo),
-                tty=str(pts_local),
-                agent_pid=501,
+                tty=reg_tty,
+                agent_pid=reg_pid,
             )
 
             # Exited historical transcript on local disk (for Bug D 8-hex collision check)
@@ -426,14 +436,19 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
             tracker = SessionTracker(
                 home_dir=home,
                 runtime_dir=rt,
-                proc_root=proc,
+                proc_root=eff_proc,
                 env={"HOME": str(home), "HOSTNAME": "my-local-pc"},
                 local_hostnames=("my-local-pc",),
             )
 
             # Sanity check: explicit local session resolves normally
+            sanity_title = (
+                f"claude · ~/repos/agent-voice-input [#{local_sid[:8]}]"
+                if os.name == "nt"
+                else "dev@my-local-pc: ~/repos/agent-voice-input"
+            )
             m_local_ok = tracker.resolve_session(
-                "dev@my-local-pc: ~/repos/agent-voice-input",
+                sanity_title,
                 window_process="WindowsTerminal.exe",
             )
             assert m_local_ok is not None
@@ -499,6 +514,107 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
                     tracker.resolve_session(non_agent_local_title, window_process=wproc),
                     f"unrelated local prompt {non_agent_local_title!r} hijacked background session!",
                 )
+
+            # --- Path 4: Remote IDE windows (`[SSH: host]` & `vscode-remote://ssh-remote+...`) ---
+            for ide_win in (
+                ForegroundWindow(20, "Code.exe", "daemon.py - agent-voice-input [SSH: devbox] - Visual Studio Code"),
+                ForegroundWindow(
+                    21,
+                    "Cursor",
+                    "daemon.py — agent-voice-input",
+                    bundle_id="com.todesktop.230313mzl4w4u92",
+                    document="vscode-remote://ssh-remote+devbox/home/dev/repos/agent-voice-input/daemon.py",
+                ),
+                ForegroundWindow(22, "Zed", "agent-voice-input — ssh://devbox/home/dev/repos/agent-voice-input", bundle_id="dev.zed.Zed"),
+            ):
+                self.assertTrue(is_remote_ide_window(ide_win), ide_win.title)
+                self.assertEqual(
+                    resolve_ide_workspace_cwd(
+                        ide_win,
+                        home=home,
+                        known_cwds=[str(same_repo)],
+                        wsl=False,
+                        env={"HOME": str(home)},
+                    ),
+                    "",
+                )
+                self.assertIsNone(
+                    tracker.resolve_session(
+                        ide_win.title,
+                        window_process=ide_win.process,
+                        bundle_id=ide_win.bundle_id,
+                        document=ide_win.document,
+                    )
+                )
+
+            # --- Bug D: 8-hex collision with dead historical local transcript MUST return None ---
+            self.assertIsNone(
+                tracker.resolve_session(
+                    f"claude · ~/remote-only [#{dead_sid[:8]}]",
+                    window_process="WindowsTerminal.exe",
+                )
+            )
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX-only: /proc symlink TTY/tmux ssh veto and macOS iTerm2 AppleScript probe",
+    )
+    def test_phase0_posix_proc_tty_tmux_ssh_veto_and_iterm2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, proc = root / "home", root / "rt", root / "proc"
+            same_repo = home / "repos" / "agent-voice-input"
+            (same_repo / ".git").mkdir(parents=True)
+            for d in (home, rt, proc):
+                d.mkdir(parents=True, exist_ok=True)
+
+            pts_local = root / "pts_local"
+            pts_ssh = root / "pts_ssh"
+            pts_tmux_0 = root / "pts_tmux0"
+            pts_tmux_1 = root / "pts_tmux1"
+            for p, mt in ((pts_local, 1500.0), (pts_ssh, 2500.0), (pts_tmux_0, 1800.0), (pts_tmux_1, 2200.0)):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            local_sid = "11112222-3333-4444-8555-666677778888"
+            local_jf = _write_claude_jsonl(
+                home,
+                local_sid,
+                str(same_repo),
+                [("user", "LOCAL_BACKGROUND_SECRET_TURN")],
+                mtime=1500.0,
+            )
+            _write_fake_proc(
+                proc,
+                501,
+                comm="claude",
+                cwd=str(same_repo),
+                cmdline=["claude"],
+                fds={"0": str(pts_local)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="claude",
+                session_id=local_sid,
+                jsonl_path=str(local_jf),
+                cwd=str(same_repo),
+                tty=str(pts_local),
+                agent_pid=501,
+            )
+            _write_claude_jsonl(
+                home,
+                "deadbeef-9999-4888-a777-000011112222",
+                str(same_repo),
+                [("user", "DEAD_HISTORICAL_TURN")],
+                mtime=900.0,
+            )
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=proc,
+                env={"HOME": str(home), "HOSTNAME": "my-local-pc"},
+                local_hostnames=("my-local-pc",),
+            )
 
             # --- Path 3: Fake `/proc` local terminal & local `tmux` pane running interactive `ssh` ---
             # 3a. Background `git fetch` (`ssh git@github.com git-upload-pack ...`) on local CLI's TTY MUST NOT veto!
@@ -575,46 +691,6 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
             _shutil.rmtree(proc / "700")
             _shutil.rmtree(proc / "710")
 
-            # --- Path 4: Remote IDE windows (`[SSH: host]` & `vscode-remote://ssh-remote+...`) ---
-            for ide_win in (
-                ForegroundWindow(20, "Code.exe", "daemon.py - agent-voice-input [SSH: devbox] - Visual Studio Code"),
-                ForegroundWindow(
-                    21,
-                    "Cursor",
-                    "daemon.py — agent-voice-input",
-                    bundle_id="com.todesktop.230313mzl4w4u92",
-                    document="vscode-remote://ssh-remote+devbox/home/dev/repos/agent-voice-input/daemon.py",
-                ),
-                ForegroundWindow(22, "Zed", "agent-voice-input — ssh://devbox/home/dev/repos/agent-voice-input", bundle_id="dev.zed.Zed"),
-            ):
-                self.assertTrue(is_remote_ide_window(ide_win), ide_win.title)
-                self.assertEqual(
-                    resolve_ide_workspace_cwd(
-                        ide_win,
-                        home=home,
-                        known_cwds=[str(same_repo)],
-                        wsl=False,
-                        env={"HOME": str(home)},
-                    ),
-                    "",
-                )
-                self.assertIsNone(
-                    tracker.resolve_session(
-                        ide_win.title,
-                        window_process=ide_win.process,
-                        bundle_id=ide_win.bundle_id,
-                        document=ide_win.document,
-                    )
-                )
-
-            # --- Bug D: 8-hex collision with dead historical local transcript MUST return None ---
-            self.assertIsNone(
-                tracker.resolve_session(
-                    f"claude · ~/remote-only [#{dead_sid[:8]}]",
-                    window_process="WindowsTerminal.exe",
-                )
-            )
-
             # --- macOS iTerm2 AppleScript TTY lookup & `-1744` zero-popup preflight ---
             mac_plat = pmac.MacOSPlatform(Config(), env={"HOME": str(home)}, cache_dir=root / "mcache")
             with (
@@ -648,7 +724,7 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
                 self.assertEqual(it_tty, "/dev/ttys917")
                 self.assertIn("claude · ~/repo [#12345678]", it_title)
 
-    def test_osc2_red_team_injection_and_wsl2_ssh_exe_safety(self) -> None:
+    def test_osc2_red_team_injection_and_gzip_bomb_safety(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # 1. Config TOML parser (including Python 3.10 `_parse_simple_toml` `[[remote.hosts]]`) & strict validation
@@ -666,7 +742,7 @@ aliases = ["gpu01", "prod-linux"]
 """.lstrip(),
                 encoding="utf-8",
             )
-            os.chmod(good_toml, 0o600)
+            harden_private_path(good_toml, mode=0o600, is_dir=False)
             cfg, _ = load_config(config_path=good_toml, env={"HOME": str(root)})
             self.assertTrue(cfg.remote.enabled)
             self.assertEqual(cfg.remote.timeout_ms, 350)
@@ -684,7 +760,7 @@ aliases = ["gpu01", "prod-linux"]
             ):
                 bad_p = root / "bad.toml"
                 bad_p.write_text(bad_body, encoding="utf-8")
-                os.chmod(bad_p, 0o600)
+                harden_private_path(bad_p, mode=0o600, is_dir=False)
                 with self.assertRaises(ConfigError):
                     load_config(config_path=bad_p, env={"HOME": str(root)})
 
@@ -731,7 +807,11 @@ aliases = ["gpu01", "prod-linux"]
                 input=payload_bytes,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env={"HOME": str(root), "AVI_REMOTE_PROC_ROOT": str(root / "empty_proc")},
+                env={
+                    **win_base_subproc_env(),
+                    "HOME": str(root),
+                    "AVI_REMOTE_PROC_ROOT": str(root / "empty_proc"),
+                },
                 timeout=5.0,
                 check=True,
             )
@@ -752,6 +832,15 @@ aliases = ["gpu01", "prod-linux"]
             bomb_framed = _remote_probe.PROBE_FRAME_MAGIC + struct.pack(">I", len(bomb_gz)) + bomb_gz
             with self.assertRaisesRegex(ValueError, "exceeded 2 MiB decompression cap"):
                 decode_probe_stdout(bomb_framed)
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX/WSL2-only: WSL2 ssh.exe fallback and POSIX ControlMaster multiplexing",
+    )
+    def test_wsl2_ssh_exe_and_posix_control_master_mux(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            h_gpu = RemoteHostConfig(name="devbox", ssh_target="ubuntu@10.0.0.42", aliases=("gpu01",))
 
             # 5. WSL2 `ssh.exe` resolution when `appendWindowsPath=false` + no POSIX `ControlMaster` on `.exe`
             fake_sys32_ssh = root / "Windows" / "System32" / "OpenSSH" / "ssh.exe"
@@ -787,7 +876,12 @@ aliases = ["gpu01", "prod-linux"]
             self.assertEqual(argv_no_mux[argv_no_mux.index("ControlPath=none") - 1], "-o")
             self.assertTrue(all(not a.startswith("ControlPersist=") for a in argv_no_mux))
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX-only: remote Linux _remote_probe /proc symlinks and pty OSC 2 hook",
+    )
     def test_remote_probe_tier1_tier2_non_git_privacy_and_etag_short_circuit(self) -> None:
+        import pty
         # Static AST check: `_remote_probe.py` MUST have zero intra-package imports!
         probe_ast = ast.parse((SRC_ROOT / "agent_voice_input" / "_remote_probe.py").read_text(encoding="utf-8"))
         for node in ast.walk(probe_ast):
@@ -1148,6 +1242,10 @@ aliases = ["gpu01", "prod-linux"]
             finally:
                 tracker.close()
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX-only: shebang fake_ssh script, os.kill(pid, 0) orphan check, and WSL2 doctor",
+    )
     @mock.patch("agent_voice_input.remote_ssh.ensure_secure_dir")
     def test_daemon_async_prefetch_400ms_timeout_breaker_cancel_and_doctor(
         self, _mock_ensure_dir: Any
@@ -1503,8 +1601,13 @@ sys.exit(p.returncode)
             with self.assertRaisesRegex(RuntimeError, "No Linux graphical desktop session detected"):
                 create_platform(Config(), env={})
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX-only: remote-title-hook.sh pty, unprivileged symlinks, /proc, and shebang fake_ssh2",
+    )
     @mock.patch("agent_voice_input.remote_ssh.ensure_secure_dir")
     def test_codex_cold_review_regressions(self, _mock_ensure_dir: Any) -> None:
+        import pty
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rhome = root / "rhome"
@@ -1813,6 +1916,10 @@ sys.exit(p.returncode)
             self.assertEqual(res_once.session.session_key, f"remote:devbox:claude:{sid_b}")
             _ = jf_b
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX/WSL2-only: unprivileged symlinks, /mnt/ slow-mount guards, and 0700/0755 dir mode checks",
+    )
     def test_unified_five_semantic_forks_and_wsl_slow_mount_guard(self) -> None:
         # 1. Fork #1: open-source `gemini` / `@google/gemini-cli` is NOT misclassified as `agy`,
         # while `session-hook --cli gemini` hook mode compatibility remains intact.
@@ -2219,6 +2326,10 @@ sys.exit(p.returncode)
                 os.chmod(rt_dir, 0o700)
             self.assertEqual(_read_trusted_registry_json(reg_path), payload_obj)
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX-only: /proc symlink fixtures and remote Linux _remote_probe subprocess differential",
+    )
     def test_local_session_tracker_and_subprocess_remote_probe_differential_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2581,34 +2692,14 @@ sys.exit(p.returncode)
                 local_tracker.close()
                 remote_tracker.close()
 
-    def test_win_ssh_path_spaces_runtime_setgid_broad_dirs_and_half_open_preservation(self) -> None:
-        from agent_voice_input._remote_probe import _is_trusted_runtime_dir
-        from agent_voice_input.remote_foreground import _parse_title_remote_hints
+    def test_ssh_et_title_argv_parsing_and_half_open_probe_preservation(self) -> None:
+        from agent_voice_input.remote_foreground import (
+            _parse_title_remote_hints,
+            extract_ssh_target_from_argv,
+        )
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 1. Windows drive path with spaces in `ssh_bin` & SSH command titles
-            fake_pf_ssh = root / "Program Files" / "OpenSSH" / "ssh.exe"
-            fake_pf_ssh.parent.mkdir(parents=True)
-            fake_pf_ssh.write_text("", encoding="utf-8")
-            orig_is_file = Path.is_file
-
-            def _map_mnt_c(p_self: Path) -> bool:
-                s = str(p_self)
-                if s == "/mnt/c/Program Files/OpenSSH/ssh.exe":
-                    return orig_is_file(fake_pf_ssh)
-                return orig_is_file(p_self)
-
-            with mock.patch.object(Path, "is_file", _map_mnt_c):
-                self.assertEqual(
-                    resolve_ssh_executable(r"C:\Program Files\OpenSSH\ssh.exe", env={"PATH": "/usr/bin"}),
-                    "/mnt/c/Program Files/OpenSSH/ssh.exe",
-                )
-                self.assertEqual(
-                    resolve_ssh_executable(r'"C:\Program Files\OpenSSH\ssh.exe"', env={"PATH": "/usr/bin"}),
-                    "/mnt/c/Program Files/OpenSSH/ssh.exe",
-                )
-
             self.assertEqual(
                 _parse_title_remote_hints(r"C:\Program Files\OpenSSH\ssh.exe _svc@dev_box", set()),
                 (True, "dev_box", ""),
@@ -2618,8 +2709,6 @@ sys.exit(p.returncode)
                 (True, "192.168.1.10", ""),
             )
             # Eternal Terminal (`et`) & general SSH client title + argv recognition
-            from agent_voice_input.remote_foreground import extract_ssh_target_from_argv
-
             self.assertEqual(_parse_title_remote_hints("et user@devbox", set()), (True, "devbox", ""))
             self.assertEqual(_parse_title_remote_hints("et -p 2022 prod", set()), (True, "prod", ""))
             self.assertEqual(_parse_title_remote_hints("et -u alice devbox", set()), (True, "devbox", ""))
@@ -2700,54 +2789,15 @@ sys.exit(p.returncode)
             h_corp = RemoteHostConfig(name="_dev_box", ssh_target="alice+ops@192.168.1.10")
             self.assertEqual(h_corp.name, "_dev_box")
 
-            # Copied daemon env dict (matching host HOME, PATH='/opt/homebrew/bin') falls back to /usr/bin/ssh
-            with mock.patch.dict(os.environ, {"HOME": str(root), "PATH": "/opt/homebrew/bin"}, clear=False), mock.patch(
-                "agent_voice_input.remote_ssh.os.path.isfile",
-                side_effect=lambda p: str(p) == "/usr/bin/ssh",
-            ), mock.patch(
-                "agent_voice_input.remote_ssh.os.access",
-                side_effect=lambda p, _m: str(p) == "/usr/bin/ssh",
-            ):
-                self.assertEqual(
-                    resolve_ssh_executable("ssh", env={"HOME": str(root), "PATH": "/opt/homebrew/bin"}),
-                    "/usr/bin/ssh",
-                )
-
-            # 2. `_is_trusted_runtime_dir` tolerates setgid/sticky (`02700`/`01700`) while rejecting group/other bits
-            rt_sgid = root / "rt_sgid"
-            rt_sgid.mkdir(mode=0o700)
-            with mock.patch(
-                "agent_voice_input._remote_probe.os.lstat",
-                return_value=os.stat_result((stat.S_IFDIR | 0o2700, 1, 1, 2, os.getuid(), os.getgid(), 0, 0, 0, 0)),
-            ):
-                self.assertTrue(_is_trusted_runtime_dir(rt_sgid))
-            with mock.patch(
-                "agent_voice_input._remote_probe.os.lstat",
-                return_value=os.stat_result((stat.S_IFDIR | 0o1700, 1, 1, 2, os.getuid(), os.getgid(), 0, 0, 0, 0)),
-            ):
-                self.assertTrue(_is_trusted_runtime_dir(rt_sgid))
-            with mock.patch(
-                "agent_voice_input._remote_probe.os.lstat",
-                return_value=os.stat_result((stat.S_IFDIR | 0o0750, 1, 1, 2, os.getuid(), os.getgid(), 0, 0, 0, 0)),
-            ):
-                self.assertFalse(_is_trusted_runtime_dir(rt_sgid))
-
-            # 3. `_is_broad_or_unsafe_workspace_dir` blocks `/opt`, `/srv`, `/home/u` roots only, never real repos or data-disk symlinks
+            # `_is_broad_or_unsafe_workspace_dir` blocks `/opt`, `/srv` roots only, never real repos
             fake_home = root / "home" / "alice"
-            data_repo = root / "data" / "my-repo"
-            opt_repo = root / "opt_sim"
             (fake_home / "work").mkdir(parents=True)
-            data_repo.mkdir(parents=True)
-            opt_repo.mkdir(parents=True)
-            sym_repo = fake_home / "work" / "my-repo"
-            sym_repo.symlink_to(data_repo)
             self.assertTrue(_is_broad_or_unsafe_workspace_dir("/srv", fake_home))
             self.assertTrue(_is_broad_or_unsafe_workspace_dir("/opt", fake_home))
             self.assertFalse(_is_broad_or_unsafe_workspace_dir("/srv/web-app", fake_home))
             self.assertFalse(_is_broad_or_unsafe_workspace_dir("/opt/my-company-repo", fake_home))
-            self.assertFalse(_is_broad_or_unsafe_workspace_dir(str(sym_repo), fake_home))
 
-            # 4. In-flight half-open recovery probe is NOT aborted when `fetch_with_budget(allow_half_open=False)` misses cache_key
+            # In-flight half-open recovery probe is NOT aborted when `fetch_with_budget(allow_half_open=False)` misses cache_key
             fake_clock = [1000.0]
             rem_cfg = RemoteConfig(hosts=(RemoteHostConfig(name="devbox", ssh_target="devbox"),))
             mgr = RemoteSshManager(rem_cfg, runtime_dir=root / "rt", clock_fn=lambda: fake_clock[0])
@@ -2791,6 +2841,78 @@ sys.exit(p.returncode)
             finally:
                 release_probe.set()
                 mgr.close()
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX/WSL2-only: WSL /mnt/c ssh_bin translation, os.getuid() setgid check, and symlink workspace",
+    )
+    def test_win_ssh_path_spaces_runtime_setgid_and_symlink_workspace(self) -> None:
+        from agent_voice_input._remote_probe import _is_trusted_runtime_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Windows drive path with spaces in `ssh_bin` on WSL2
+            fake_pf_ssh = root / "Program Files" / "OpenSSH" / "ssh.exe"
+            fake_pf_ssh.parent.mkdir(parents=True)
+            fake_pf_ssh.write_text("", encoding="utf-8")
+            orig_is_file = Path.is_file
+
+            def _map_mnt_c(p_self: Path) -> bool:
+                s = str(p_self)
+                if s == "/mnt/c/Program Files/OpenSSH/ssh.exe":
+                    return orig_is_file(fake_pf_ssh)
+                return orig_is_file(p_self)
+
+            with mock.patch.object(Path, "is_file", _map_mnt_c):
+                self.assertEqual(
+                    resolve_ssh_executable(r"C:\Program Files\OpenSSH\ssh.exe", env={"PATH": "/usr/bin"}),
+                    "/mnt/c/Program Files/OpenSSH/ssh.exe",
+                )
+                self.assertEqual(
+                    resolve_ssh_executable(r'"C:\Program Files\OpenSSH\ssh.exe"', env={"PATH": "/usr/bin"}),
+                    "/mnt/c/Program Files/OpenSSH/ssh.exe",
+                )
+
+            # Copied daemon env dict (matching host HOME, PATH='/opt/homebrew/bin') falls back to /usr/bin/ssh
+            with mock.patch.dict(os.environ, {"HOME": str(root), "PATH": "/opt/homebrew/bin"}, clear=False), mock.patch(
+                "agent_voice_input.remote_ssh.os.path.isfile",
+                side_effect=lambda p: str(p) == "/usr/bin/ssh",
+            ), mock.patch(
+                "agent_voice_input.remote_ssh.os.access",
+                side_effect=lambda p, _m: str(p) == "/usr/bin/ssh",
+            ):
+                self.assertEqual(
+                    resolve_ssh_executable("ssh", env={"HOME": str(root), "PATH": "/opt/homebrew/bin"}),
+                    "/usr/bin/ssh",
+                )
+
+            # 2. `_is_trusted_runtime_dir` tolerates setgid/sticky (`02700`/`01700`) while rejecting group/other bits
+            rt_sgid = root / "rt_sgid"
+            rt_sgid.mkdir(mode=0o700)
+            with mock.patch(
+                "agent_voice_input._remote_probe.os.lstat",
+                return_value=os.stat_result((stat.S_IFDIR | 0o2700, 1, 1, 2, os.getuid(), os.getgid(), 0, 0, 0, 0)),
+            ):
+                self.assertTrue(_is_trusted_runtime_dir(rt_sgid))
+            with mock.patch(
+                "agent_voice_input._remote_probe.os.lstat",
+                return_value=os.stat_result((stat.S_IFDIR | 0o1700, 1, 1, 2, os.getuid(), os.getgid(), 0, 0, 0, 0)),
+            ):
+                self.assertTrue(_is_trusted_runtime_dir(rt_sgid))
+            with mock.patch(
+                "agent_voice_input._remote_probe.os.lstat",
+                return_value=os.stat_result((stat.S_IFDIR | 0o0750, 1, 1, 2, os.getuid(), os.getgid(), 0, 0, 0, 0)),
+            ):
+                self.assertFalse(_is_trusted_runtime_dir(rt_sgid))
+
+            # 3. Data-disk symlink workspace
+            fake_home = root / "home" / "alice"
+            data_repo = root / "data" / "my-repo"
+            (fake_home / "work").mkdir(parents=True)
+            data_repo.mkdir(parents=True)
+            sym_repo = fake_home / "work" / "my-repo"
+            sym_repo.symlink_to(data_repo)
+            self.assertFalse(_is_broad_or_unsafe_workspace_dir(str(sym_repo), fake_home))
 
     def test_validate_probe_response_schema_rejects_oversized_session_id_without_truncation(self) -> None:
         from agent_voice_input.remote_ssh import _validate_probe_response_schema

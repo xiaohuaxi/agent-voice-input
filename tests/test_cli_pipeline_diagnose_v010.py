@@ -63,6 +63,7 @@ from agent_voice_input.diagnose import (  # noqa: E402
     summarize_diag_records,
 )
 from agent_voice_input.refiner_core import NoopRefiner  # noqa: E402
+from tests._win_test_helpers import harden_private_path  # noqa: E402
 
 
 def _fake_jwt(exp_offset_sec: int = 7200) -> str:
@@ -180,6 +181,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
             root = Path(td)
             rt = root / "rt"
             rt.mkdir(mode=0o700)
+            harden_private_path(rt, mode=0o700, is_dir=True)
             env = {
                 "HOME": str(root / "home"),
                 "PATH": "",
@@ -253,6 +255,8 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
             out_doc_perm = io.StringIO()
             with (
                 mock.patch("sys.platform", "linux"),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
+                mock.patch("agent_voice_input.cli_doctor._os_compat.host_platform_tag", return_value="linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch(
@@ -265,9 +269,141 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
             self.assertEqual(rc_doc_perm, 1)
             self.assertEqual(json.loads(out_doc_perm.getvalue())["daemon"]["state"], "error")
 
-            # 2. `status` when daemon.lock is actively held but control.sock is missing -> reports "unresponsive" (NOT "stopped"!)
-            import fcntl
+            # 2. `status` & `doctor` when daemon is online with drifted build_id -> surfaces code_drift + pipeline
+            drifted_resp = {
+                "ok": True,
+                "pid": 7777,
+                "state": "idle",
+                "version": __version__,
+                "build_id": "deadbeef0000",
+                "asr_provider": "dashscope",
+                "refiner_provider": "dashscope",
+                "pipeline": {
+                    "asr": {"provider": "dashscope", "model": "qwen3-asr-flash"},
+                    "refiner": {"provider": "dashscope", "model": "qwen3-max"},
+                    "summary": "ASR dashscope -> Refiner dashscope",
+                },
+            }
+            out_st_drift = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(drifted_resp)),
+                mock.patch("sys.stdout", out_st_drift),
+            ):
+                rc_st_drift = cli_mod.main(["status", "--json"])
+            self.assertEqual(rc_st_drift, 0)
+            obj_drift = json.loads(out_st_drift.getvalue())
+            self.assertTrue(obj_drift["code_drift"])
+            self.assertIn("restart", obj_drift["drift_warning"])
+            self.assertIn("pipeline", obj_drift)
 
+            out_st_drift_h = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(drifted_resp)),
+                mock.patch("sys.stdout", out_st_drift_h),
+            ):
+                rc_st_drift_h = cli_mod.main(["status"])
+            self.assertEqual(rc_st_drift_h, 0)
+            txt_drift_h = out_st_drift_h.getvalue()
+            self.assertIn("Daemon    running (pid=7777, state=idle", txt_drift_h)
+            self.assertIn("Notice    ", txt_drift_h)
+            self.assertIn("agent-voice-input restart", txt_drift_h)
+
+            out_doc_drift = io.StringIO()
+            with (
+                mock.patch("sys.platform", "linux"),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
+                mock.patch("agent_voice_input.cli_doctor._os_compat.host_platform_tag", return_value="linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(drifted_resp)),
+                mock.patch("sys.stdout", out_doc_drift),
+            ):
+                rc_doc_drift = cli_doctor_mod._cmd_doctor(cfg, env, as_json=True)
+            self.assertEqual(rc_doc_drift, 0)
+            doc_d = json.loads(out_doc_drift.getvalue())
+            self.assertTrue(doc_d["daemon"]["code_drift"])
+            self.assertEqual(doc_d["daemon"]["build_id"], "deadbeef0000")
+            self.assertIn("pipeline", doc_d)
+            self.assertTrue(any("agent-voice-input restart" in ln for ln in doc_d["lines"]))
+
+            # 3. Daemon with injected refiner freezes `active_pipeline` at startup even if chatgpt.json disappears later
+            from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
+            iso_h = root / "iso_daemon_home"
+            a_dir = iso_h / ".agent-voice-input" / "auth"
+            a_dir.mkdir(parents=True, mode=0o700)
+            harden_private_path(a_dir, mode=0o700, is_dir=True)
+            auth_f = a_dir / STORE_FILENAME
+            auth_f.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_freeze_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "tok-freeze-123",
+                                "refresh_token": "rt-freeze-123",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-freeze",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            harden_private_path(auth_f, mode=0o600, is_dir=False)
+            env_d = {
+                "HOME": str(iso_h),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-dash-freeze-1111",
+            }
+            class _MinPlat:
+                _shim_disabled = False
+                last_shim_error = ""
+                def close(self, *, deadline: float | None = None) -> None:
+                    pass
+            d_freeze = VoiceInputDaemon(
+                Config(), env=env_d, runtime_dir=rt, platform=_MinPlat(), refiner=NoopRefiner()
+            )
+            try:
+                auth_f.unlink()  # Delete chatgpt.json after startup
+                st_fr = d_freeze.handle_control({"cmd": "status"})
+                self.assertEqual(st_fr["refiner_provider"], "chatgpt")
+                self.assertEqual(st_fr["pipeline"]["refiner"]["provider"], "chatgpt")
+            finally:
+                d_freeze.close()
+
+    @unittest.skipIf(os.name == "nt", "POSIX-only: fcntl.flock daemon.lock and AF_UNIX control.sock")
+    def test_start_status_doctor_unresponsive_flock_and_af_unix_control_socket(self) -> None:
+        import fcntl
+
+        parser = cli_mod._build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o700)
+            harden_private_path(rt, mode=0o700, is_dir=True)
+            env = {
+                "HOME": str(root / "home"),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-dash-unit-0001",
+            }
+            cfg = Config()
+
+            # 1. `status` when daemon.lock is actively held but control.sock is missing -> reports "unresponsive" (NOT "stopped"!)
             lock_path = rt / "daemon.lock"
             lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
             os.fchmod(lfd, 0o600)
@@ -327,64 +463,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 fcntl.flock(lfd, fcntl.LOCK_UN)
                 os.close(lfd)
 
-            # 3. `status` & `doctor` when daemon is online with drifted build_id -> surfaces code_drift + pipeline
-            drifted_resp = {
-                "ok": True,
-                "pid": 7777,
-                "state": "idle",
-                "version": __version__,
-                "build_id": "deadbeef0000",
-                "asr_provider": "dashscope",
-                "refiner_provider": "dashscope",
-                "pipeline": {
-                    "asr": {"provider": "dashscope", "model": "qwen3-asr-flash"},
-                    "refiner": {"provider": "dashscope", "model": "qwen3-max"},
-                    "summary": "ASR dashscope -> Refiner dashscope",
-                },
-            }
-            out_st_drift = io.StringIO()
-            with (
-                mock.patch.dict(os.environ, env, clear=True),
-                mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(drifted_resp)),
-                mock.patch("sys.stdout", out_st_drift),
-            ):
-                rc_st_drift = cli_mod.main(["status", "--json"])
-            self.assertEqual(rc_st_drift, 0)
-            obj_drift = json.loads(out_st_drift.getvalue())
-            self.assertTrue(obj_drift["code_drift"])
-            self.assertIn("restart", obj_drift["drift_warning"])
-            self.assertIn("pipeline", obj_drift)
-
-            out_st_drift_h = io.StringIO()
-            with (
-                mock.patch.dict(os.environ, env, clear=True),
-                mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(drifted_resp)),
-                mock.patch("sys.stdout", out_st_drift_h),
-            ):
-                rc_st_drift_h = cli_mod.main(["status"])
-            self.assertEqual(rc_st_drift_h, 0)
-            txt_drift_h = out_st_drift_h.getvalue()
-            self.assertIn("Daemon    running (pid=7777, state=idle", txt_drift_h)
-            self.assertIn("Notice    ", txt_drift_h)
-            self.assertIn("agent-voice-input restart", txt_drift_h)
-
-            out_doc_drift = io.StringIO()
-            with (
-                mock.patch("sys.platform", "linux"),
-                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
-                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
-                mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(drifted_resp)),
-                mock.patch("sys.stdout", out_doc_drift),
-            ):
-                rc_doc_drift = cli_doctor_mod._cmd_doctor(cfg, env, as_json=True)
-            self.assertEqual(rc_doc_drift, 0)
-            doc_d = json.loads(out_doc_drift.getvalue())
-            self.assertTrue(doc_d["daemon"]["code_drift"])
-            self.assertEqual(doc_d["daemon"]["build_id"], "deadbeef0000")
-            self.assertIn("pipeline", doc_d)
-            self.assertTrue(any("agent-voice-input restart" in ln for ln in doc_d["lines"]))
-
-            # 4. `probe_daemon_status` rejects EOF/malformed/incomplete responses as `unresponsive` (never `stopped`),
+            # 2. `probe_daemon_status` rejects EOF/malformed/incomplete responses as `unresponsive` (never `stopped`),
             #    and `send_control_command` handles >64 KiB responses cleanly (up to 1 MiB).
             sock_p = rt / "control.sock"
             sock_p.write_text("placeholder", encoding="utf-8")
@@ -427,63 +506,6 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 th.join(timeout=2.0)
                 srv.close()
                 sock_p.unlink(missing_ok=True)
-
-            # 5. Daemon with injected refiner freezes `active_pipeline` at startup even if chatgpt.json disappears later
-            from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
-
-            iso_h = root / "iso_daemon_home"
-            a_dir = iso_h / ".agent-voice-input" / "auth"
-            a_dir.mkdir(parents=True, mode=0o700)
-            os.chmod(a_dir, 0o700)
-            auth_f = a_dir / STORE_FILENAME
-            auth_f.write_text(
-                json.dumps(
-                    {
-                        "version": STORE_VERSION,
-                        "active_profile": "default",
-                        "profiles": {
-                            "default": {
-                                "client_id": "oaiapp_freeze_1234",
-                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
-                                "status": "connected",
-                                "access_token": "tok-freeze-123",
-                                "refresh_token": "rt-freeze-123",
-                                "token_type": "Bearer",
-                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
-                                "expires_at": int(time.time()) + 3600,
-                                "earliest_refresh_at": int(time.time()) + 1800,
-                                "obtained_at": int(time.time()),
-                                "refreshed_at": int(time.time()),
-                                "account_sub": "sub-freeze",
-                                "account_email": "alice@example.com",
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            os.chmod(auth_f, 0o600)
-            env_d = {
-                "HOME": str(iso_h),
-                "PATH": "",
-                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
-                "DASHSCOPE_API_KEY": "sk-dash-freeze-1111",
-            }
-            class _MinPlat:
-                _shim_disabled = False
-                last_shim_error = ""
-                def close(self, *, deadline: float | None = None) -> None:
-                    pass
-            d_freeze = VoiceInputDaemon(
-                Config(), env=env_d, runtime_dir=rt, platform=_MinPlat(), refiner=NoopRefiner()
-            )
-            try:
-                auth_f.unlink()  # Delete chatgpt.json after startup
-                st_fr = d_freeze.handle_control({"cmd": "status"})
-                self.assertEqual(st_fr["refiner_provider"], "chatgpt")
-                self.assertEqual(st_fr["pipeline"]["refiner"]["provider"], "chatgpt")
-            finally:
-                d_freeze.close()
 
     def test_all_cli_subcommands_expose_help_summaries(self) -> None:
         parser = cli_mod._build_parser()
@@ -529,7 +551,7 @@ class PipelineExplainAliasesAndDoubaoPingTests(unittest.TestCase):
         ) -> Path:
             auth_dir = home_dir / ".agent-voice-input" / "auth"
             auth_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(auth_dir, 0o700)
+            harden_private_path(auth_dir, mode=0o700, is_dir=True)
             store_path = auth_dir / STORE_FILENAME
             store_path.write_text(
                 json.dumps(
@@ -557,7 +579,7 @@ class PipelineExplainAliasesAndDoubaoPingTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            os.chmod(store_path, file_mode)
+            harden_private_path(store_path, mode=file_mode, is_dir=False)
             return store_path
 
         with tempfile.TemporaryDirectory() as td:
@@ -850,6 +872,8 @@ class OfficialDiagnoseSubcommandTests(unittest.TestCase):
             rt = root / "rt"
             rt.mkdir(parents=True, mode=0o700)
             home.mkdir(parents=True, mode=0o700)
+            harden_private_path(rt, mode=0o700, is_dir=True)
+            harden_private_path(home, mode=0o700, is_dir=True)
             cfg_path = root / "cfg.toml"
             cfg_path.write_text('[asr]\nprovider = "dashscope"\n[refiner]\nprovider = "deepseek"\n', encoding="utf-8")
 
@@ -1106,10 +1130,7 @@ class OfficialDiagnoseSubcommandTests(unittest.TestCase):
         flags_exact = diagnose_record_flags({**base_rec, "deliver_ms": 600}, is_first_for_session=True)
         self.assertIn("DELIVER_STALL", flags_exact)
 
-    def test_probe_stage_ping_invalid_ipv6_url_returns_fail_and_remote_hook_path_fallback(self) -> None:
-        import pty
-        import select
-        import subprocess
+    def test_probe_stage_ping_invalid_ipv6_url_returns_fail(self) -> None:
         from agent_voice_input.config import Config, resolve_credentials
 
         # 1. P2-ipv6-url: _probe_stage_ping catches ValueError from malformed IPv6 base_url cleanly
@@ -1132,6 +1153,12 @@ class OfficialDiagnoseSubcommandTests(unittest.TestCase):
         self.assertEqual(st, "FAIL")
         self.assertTrue(msg.startswith("FAIL ("))
         self.assertNotIn(secret, msg)
+
+    @unittest.skipIf(os.name == "nt", "POSIX-only: remote-title-hook.sh #!/bin/sh, /bin/bash, and pty tests")
+    def test_remote_hook_path_fallback_and_missing_python3(self) -> None:
+        import pty
+        import select
+        import subprocess
 
         # 2. P2-remote-hook: direct execution (shebang #!/bin/sh, not via /bin/bash) works under stripped PATH=""
         hook_sh = Path(__file__).resolve().parents[1] / "integrations" / "remote" / "remote-title-hook.sh"
@@ -1213,6 +1240,8 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             rt = root / "rt"
             home.mkdir(mode=0o700)
             rt.mkdir(mode=0o700)
+            harden_private_path(home, mode=0o700, is_dir=True)
+            harden_private_path(rt, mode=0o700, is_dir=True)
 
             env_base = {
                 "HOME": str(home),
@@ -1294,6 +1323,8 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             out_doc = io.StringIO()
             with (
                 mock.patch("sys.platform", "linux"),
+                mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
+                mock.patch("agent_voice_input.cli_doctor._os_compat.host_platform_tag", return_value="linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(fake_code_drift)),
@@ -1350,8 +1381,11 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                     **extra_env,
                 }
                 buf = io.StringIO()
+                eff_tag = "wsl" if is_wsl_val else plat
                 with (
                     mock.patch("sys.platform", plat),
+                    mock.patch("agent_voice_input.platform_windows.is_native_windows", return_value=False),
+                    mock.patch("agent_voice_input.integrate._os_compat.host_platform_tag", return_value=eff_tag),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=is_wsl_val),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(None, "")),
@@ -1440,6 +1474,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             stop_live_out = io.StringIO()
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value={"ok": True}),
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="gone"),
                 mock.patch.object(cli_run_mod.os, "kill", side_effect=ProcessLookupError(3, "gone")),
                 mock.patch("sys.stdout", stop_live_out),
             ):
@@ -1470,6 +1505,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 self.assertNotIn("Traceback", err_txt)
                 self.assertEqual(len(err_txt.strip().splitlines()), 1, err_txt)
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: LC_ALL=C surrogate-escaped UTF-8 filesystem path recovery")
     def test_hotwords_path_json_recovers_surrogate_escaped_cjk_and_ascii_stdout(self) -> None:
         # Simulate Linux strict LC_ALL=C surrogate-escaped UTF-8 path bytes in str
         cjk_bytes = "/tmp/中文家目录/hotwords/personal.txt".encode("utf-8")
