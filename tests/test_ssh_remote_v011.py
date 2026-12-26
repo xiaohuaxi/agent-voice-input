@@ -3685,6 +3685,24 @@ sys.exit(p.returncode)
                         "cli": "claude",
                         "session_id": sid_b,
                         "cwd": "/srv/repo_b",
+                        "etag": "etag-b-anon",
+                        "turns": [["user", "TURN_ANON_CONTEXT"]],
+                    }
+                )
+                # Unsequenced (anonymous key) sync_session must NOT consume Turn C (seq_id=12)
+                snap_anon = tracker.sync_session(window_title=untagged_title)
+                self.assertIsNotNone(snap_anon)
+                assert snap_anon is not None
+                self.assertEqual(snap_anon.match.session_id, sid_b)
+                self.assertEqual(snap_anon.clean_turns, (("user", "TURN_ANON_CONTEXT"),))
+                self.assertEqual(len(calls), 4)
+
+                resps.append(
+                    {
+                        "ok": True,
+                        "cli": "claude",
+                        "session_id": sid_b,
+                        "cwd": "/srv/repo_b",
                         "etag": "etag-b13",
                         "turns": [["user", "TURN_D_CONTEXT"]],
                     }
@@ -3693,7 +3711,7 @@ sys.exit(p.returncode)
                 self.assertIsNotNone(snap_d)
                 assert snap_d is not None
                 self.assertEqual(snap_d.match.session_id, sid_b)
-                self.assertEqual(len(calls), 4)
+                self.assertEqual(len(calls), 5)
 
                 # Same-turn untagged prefetch + sync (seq_id=14) consumes in 0ms
                 resps.append(
@@ -3708,12 +3726,12 @@ sys.exit(p.returncode)
                 )
                 self.assertTrue(tracker.prefetch_remote_session(untagged_title, seq_id=14))
                 _wait_idle()
-                self.assertEqual(len(calls), 5)
+                self.assertEqual(len(calls), 6)
                 snap_e = tracker.sync_session(window_title=untagged_title, seq_id=14)
                 self.assertIsNotNone(snap_e)
                 assert snap_e is not None
                 self.assertEqual(snap_e.clean_turns, (("user", "TURN_E_SAME_TURN"),))
-                self.assertEqual(len(calls), 5)
+                self.assertEqual(len(calls), 6)
 
                 # 3. Explicit 8-char session tag retains cross-turn ETag reuse!
                 tagged_title = f"claude [#{sid_a[:8]}] [@devbox]"
@@ -3729,7 +3747,7 @@ sys.exit(p.returncode)
                 )
                 snap_t1 = tracker.sync_session(window_title=tagged_title, seq_id=20)
                 self.assertIsNotNone(snap_t1)
-                self.assertEqual(len(calls), 6)
+                self.assertEqual(len(calls), 7)
 
                 resps.append(
                     {
@@ -3743,7 +3761,7 @@ sys.exit(p.returncode)
                 )
                 snap_t2 = tracker.sync_session(window_title=tagged_title, seq_id=21)
                 self.assertIsNotNone(snap_t2)
-                self.assertEqual(len(calls), 7)
+                self.assertEqual(len(calls), 8)
                 self.assertEqual(calls[-1]["etag"], "etag-explicit-1")
             finally:
                 release.set()
@@ -3854,6 +3872,288 @@ sys.exit(p.returncode)
                 self.assertEqual(snap_b.match.session_id, sid_b)
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(len(resps), 1)
+            finally:
+                release.set()
+                tracker.close()
+
+    def test_empty_title_tty_ssh_does_not_fabricate_explicit_tag_from_remote_cache(self) -> None:
+        """Empty-title TTY SSH sync MUST NOT turn a prior ``remote_cache`` match into an explicit
+        ``[cli:#UUID]`` probe when the next turn is ambiguous on the remote host."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, empty_proc = root / "home", root / "rt", root / "empty_proc"
+            for d in (home, rt, empty_proc):
+                d.mkdir(parents=True)
+
+            sid_a = "aaaaaaaa-1111-4111-8111-111111111111"
+            hcfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
+            rem_cfg = RemoteConfig(timeout_ms=1500, hosts=(hcfg,))
+            mgr = RemoteSshManager(rem_cfg, runtime_dir=rt, clock_fn=lambda: 1000.0)
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=empty_proc,
+                remote_cfg=rem_cfg,
+                remote_manager=mgr,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+            calls: list[dict[str, Any]] = []
+            remote_state = {"ambiguous": False}
+
+            def _fake_probe(
+                _hcfg: RemoteHostConfig,
+                req: Any,
+                *,
+                abort_evt: threading.Event | None = None,
+                timeout_sec: float | None = None,
+            ) -> tuple[dict[str, Any] | None, str, bool, bool]:
+                del abort_evt, timeout_sec
+                calls.append(dict(req))
+                tok = str(req.get("token") or "")
+                if tok:
+                    # Explicit token would bypass untagged ambiguity and return A!
+                    return (
+                        {
+                            "ok": True,
+                            "cli": "claude",
+                            "session_id": sid_a,
+                            "cwd": "/srv/repo_a",
+                            "etag": "etag-explicit-a",
+                            "turns": [["user", "STALE_A_SHOULD_NOT_WIN"]],
+                        },
+                        "",
+                        False,
+                        False,
+                    )
+                if remote_state["ambiguous"]:
+                    return {"ok": False, "error": "ambiguous"}, "", False, False
+                return (
+                    {
+                        "ok": True,
+                        "cli": "claude",
+                        "session_id": sid_a,
+                        "cwd": "/srv/repo_a",
+                        "etag": "etag-a10",
+                        "turns": [["user", "TURN_10_A"]],
+                    },
+                    "",
+                    False,
+                    False,
+                )
+
+            mgr._run_ssh_probe_once = _fake_probe  # type: ignore[method-assign]
+
+            def _wait_idle() -> None:
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with mgr._lock:
+                        if "devbox" not in mgr._inflight:
+                            return
+                    time.sleep(0.01)
+                self.fail("prefetch thread did not settle in time")
+
+            try:
+                with mock.patch.object(tracker, "_find_tty_ssh_target", return_value="devbox"):
+                    # Turn 10: single session A prefetched via empty title + TTY SSH, then cancelled.
+                    self.assertTrue(
+                        tracker.prefetch_remote_session("", window_tty="/dev/ttys001", seq_id=10)
+                    )
+                    _wait_idle()
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0]["token"], "")
+                    tracker.cancel_remote_prefetch(seq_id=10)
+
+                    # Confirm resolve_session now sees remote_cache hit for A with empty remote_title.
+                    m11 = tracker.resolve_session("", window_tty="/dev/ttys001")
+                    self.assertIsNotNone(m11)
+                    assert m11 is not None
+                    self.assertEqual(m11.matched_by, "remote_cache")
+                    self.assertEqual(m11.session_id, sid_a)
+                    self.assertEqual(m11.remote_title, "")
+
+                    # Turn 11: remote host now has two sessions (A and B) -> untagged probe is ambiguous.
+                    remote_state["ambiguous"] = True
+                    self.assertTrue(
+                        tracker.prefetch_remote_session("", window_tty="/dev/ttys001", seq_id=11)
+                    )
+                    _wait_idle()
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[1]["token"], "")
+                    # ETag + session_key_hint optimization is preserved on untagged requests.
+                    self.assertEqual(calls[1]["etag"], "etag-a10")
+                    self.assertEqual(calls[1]["session_key_hint"], f"claude:{sid_a}")
+
+                    # Sync for Turn 11 MUST return None (never fabricate `[claude:#sid_a]`) and
+                    # MUST NOT issue an extra explicit-SID probe.
+                    snap11 = tracker.sync_session(
+                        window_title="", window_tty="/dev/ttys001", seq_id=11
+                    )
+                    self.assertIsNone(snap11)
+                    self.assertEqual(len(calls), 2)
+                    self.assertTrue(all(c["token"] == "" for c in calls))
+
+                    # Explicit caller-supplied SessionMatch (not remote_cache) still retains explicit token.
+                    explicit_match = SessionMatch(
+                        cli="claude",
+                        session_id=sid_a,
+                        jsonl_path="",
+                        cwd="",
+                        matched_by="remote",
+                        origin="remote",
+                        host_name="devbox",
+                    )
+                    snap_exp = tracker.sync_session(match=explicit_match, seq_id=12)
+                    self.assertIsNotNone(snap_exp)
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(calls[2]["token"], sid_a)
+            finally:
+                tracker.close()
+
+    def test_same_8char_tag_stale_seq_does_not_pop_or_abort_newer_prefetch(self) -> None:
+        """Under the *same* explicit 8-char session tag:
+        1) A late seq_id=10 sync MUST NOT pop seq_id=11's completed prefetch;
+        2) When seq_id=10 is waiting on an in-flight job and seq_id=11 takes over that job,
+           cancelling seq_id=10 MUST NOT abort seq_id=11's shared job or pop its completion."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, empty_proc = root / "home", root / "rt", root / "empty_proc"
+            for d in (home, rt, empty_proc):
+                d.mkdir(parents=True)
+
+            sid_a = "aaaaaaaa-1111-4111-8111-111111111111"
+            title_a = f"claude [#{sid_a[:8]}] [@devbox]"
+            hcfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
+            rem_cfg = RemoteConfig(timeout_ms=1500, hosts=(hcfg,))
+            mgr = RemoteSshManager(rem_cfg, runtime_dir=rt, clock_fn=lambda: 1000.0)
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=empty_proc,
+                remote_cfg=rem_cfg,
+                remote_manager=mgr,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+            calls: list[dict[str, Any]] = []
+            resps: list[dict[str, Any]] = []
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _fake_probe(
+                _hcfg: RemoteHostConfig,
+                req: Any,
+                *,
+                abort_evt: threading.Event | None = None,
+                timeout_sec: float | None = None,
+            ) -> tuple[dict[str, Any] | None, str, bool, bool]:
+                del timeout_sec
+                calls.append(dict(req))
+                entered.set()
+                release.wait(timeout=3.0)
+                if abort_evt is not None and abort_evt.is_set():
+                    return None, "aborted", False, True
+                return resps.pop(0), "", False, False
+
+            mgr._run_ssh_probe_once = _fake_probe  # type: ignore[method-assign]
+
+            def _wait_idle() -> None:
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with mgr._lock:
+                        if "devbox" not in mgr._inflight:
+                            return
+                    time.sleep(0.01)
+                self.fail("prefetch thread did not settle in time")
+
+            try:
+                # 1) Turn 11 prefetches & completes -> late Turn 10 sync MUST NOT pop Turn 11's _completed
+                release.set()
+                resps.append(
+                    {
+                        "ok": True,
+                        "cli": "claude",
+                        "session_id": sid_a,
+                        "cwd": "/srv/repo_a",
+                        "etag": "etag-a11",
+                        "turns": [["user", "TURN_11_COMPLETED"]],
+                    }
+                )
+                self.assertTrue(tracker.prefetch_remote_session(title_a, seq_id=11))
+                _wait_idle()
+                self.assertEqual(len(calls), 1)
+                self.assertIn("devbox", mgr._completed)
+
+                self.assertIsNone(tracker.sync_session(window_title=title_a, seq_id=10))
+                self.assertIn("devbox", mgr._completed)
+                self.assertEqual(len(calls), 1)
+
+                snap_11 = tracker.sync_session(window_title=title_a, seq_id=11)
+                self.assertIsNotNone(snap_11)
+                assert snap_11 is not None
+                self.assertEqual(snap_11.clean_turns, (("user", "TURN_11_COMPLETED"),))
+                self.assertEqual(len(calls), 1)
+
+                # 2) Turn 20 is waiting in-flight -> Turn 21 takes over the same job -> cancelling Turn 20
+                #    MUST NOT set job.abort_evt or pop Turn 21's completed result!
+                entered.clear()
+                release.clear()
+                resps.append(
+                    {
+                        "ok": True,
+                        "cli": "claude",
+                        "session_id": sid_a,
+                        "cwd": "/srv/repo_a",
+                        "etag": "etag-a21",
+                        "turns": [["user", "TURN_21_HANDOVER"]],
+                    }
+                )
+                cancel_20 = threading.Event()
+                res_20: list[Any] = []
+                done_20 = threading.Event()
+
+                def _run_sync_20() -> None:
+                    try:
+                        res_20.append(
+                            tracker.sync_session(
+                                window_title=title_a,
+                                seq_id=20,
+                                cancel_token=cancel_20,
+                            )
+                        )
+                    finally:
+                        done_20.set()
+
+                t20 = threading.Thread(target=_run_sync_20, daemon=True)
+                t20.start()
+                self.assertTrue(entered.wait(timeout=2.0))
+                with mgr._lock:
+                    shared_job = mgr._inflight.get("devbox")
+                self.assertIsNotNone(shared_job)
+                assert shared_job is not None
+                self.assertEqual(shared_job.seq_id, 20)
+
+                # Turn 21 takes over the exact same in-flight job
+                self.assertTrue(tracker.prefetch_remote_session(title_a, seq_id=21))
+                with mgr._lock:
+                    self.assertIs(mgr._inflight.get("devbox"), shared_job)
+                    self.assertEqual(shared_job.seq_id, 21)
+
+                # Cancel Turn 20 via both cancel_token and cancel_remote_prefetch
+                cancel_20.set()
+                tracker.cancel_remote_prefetch(seq_id=20)
+                self.assertTrue(done_20.wait(timeout=2.0))
+                t20.join(timeout=2.0)
+                self.assertEqual(res_20, [None])
+                self.assertFalse(shared_job.abort_evt.is_set())
+
+                # Release SSH probe: Turn 21 completes intact and consumes in 0ms
+                release.set()
+                _wait_idle()
+                self.assertIn("devbox", mgr._completed)
+                snap_21 = tracker.sync_session(window_title=title_a, seq_id=21)
+                self.assertIsNotNone(snap_21)
+                assert snap_21 is not None
+                self.assertEqual(snap_21.clean_turns, (("user", "TURN_21_HANDOVER"),))
+                self.assertEqual(len(calls), 2)
             finally:
                 release.set()
                 tracker.close()

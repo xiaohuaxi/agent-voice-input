@@ -1029,9 +1029,20 @@ class RemoteSshManager:
     ) -> dict[str, Any] | None:
         """Return fresh prefetched response in 0ms, or wait up to ``budget_ms`` without blocking longer."""
         now = self.clock_fn()
+        eff_forbid_seq = (
+            forbid_superseded_seq
+            if (forbid_superseded_seq is not None and forbid_superseded_seq > 0)
+            else 0
+        )
         job: _PrefetchJob | None = None
+        joined_seq = 0
         with self._lock:
             if self._closed:
+                return None
+            if eff_forbid_seq > 0 and (
+                eff_forbid_seq in self._cancelled_seqs
+                or self._host_latest_seq.get(host_cfg.name, 0) > eff_forbid_seq
+            ):
                 return None
             comp = self._completed.get(host_cfg.name)
             if (
@@ -1040,6 +1051,8 @@ class RemoteSshManager:
                 and comp.response is not None
                 and 0.0 <= (now - comp.completed_mono) <= PREFETCH_FRESH_TTL_SEC
             ):
+                if eff_forbid_seq > self._host_latest_seq.get(host_cfg.name, 0):
+                    self._host_latest_seq[host_cfg.name] = eff_forbid_seq
                 self._completed.pop(host_cfg.name, None)
                 out_fast = dict(comp.response)
                 out_fast["_already_applied"] = comp.applied
@@ -1053,32 +1066,53 @@ class RemoteSshManager:
                 and not inflight.done_evt.is_set()
                 and not inflight.abort_evt.is_set()
             ):
+                if eff_forbid_seq > 0:
+                    if inflight.seq_id < eff_forbid_seq:
+                        inflight.seq_id = eff_forbid_seq
+                    if eff_forbid_seq > self._host_latest_seq.get(host_cfg.name, 0):
+                        self._host_latest_seq[host_cfg.name] = eff_forbid_seq
                 job = inflight
             elif allow_start_if_missing:
-                if (
-                    forbid_superseded_seq is not None
-                    and forbid_superseded_seq > 0
-                    and self._host_latest_seq.get(host_cfg.name, 0) > forbid_superseded_seq
-                ):
-                    return None
                 job = self._start_or_join_job(
                     host_cfg,
                     req_dict,
                     cache_key=cache_key,
-                    seq_id=forbid_superseded_seq or 0,
+                    seq_id=eff_forbid_seq,
                     allow_half_open=allow_half_open,
                     on_result=on_result,
                 )
+            if job is not None:
+                joined_seq = job.seq_id
 
         if job is None:
             return None
 
+        def _job_superseded_locked() -> bool:
+            if job.seq_id > joined_seq:
+                return True
+            return (
+                eff_forbid_seq > 0
+                and self._host_latest_seq.get(host_cfg.name, 0) > eff_forbid_seq
+            )
+
         eff_wait_sec = max(0.0, float(budget_ms) / 1000.0)
         deadline = time.monotonic() + eff_wait_sec
         while not job.done_evt.is_set():
-            if self._closed or job.abort_evt.is_set() or (is_cancelled is not None and is_cancelled()):
+            if self._closed:
                 job.abort_evt.set()
                 return None
+            if job.abort_evt.is_set():
+                return None
+            waiter_cancelled = is_cancelled is not None and is_cancelled()
+            with self._lock:
+                superseded = _job_superseded_locked()
+                if not waiter_cancelled and eff_forbid_seq > 0:
+                    waiter_cancelled = eff_forbid_seq in self._cancelled_seqs
+                if superseded:
+                    return None
+                if waiter_cancelled:
+                    job.abort_evt.set()
+                    return None
             rem = deadline - time.monotonic()
             if rem <= 0.0:
                 # Budget expired: return None immediately for smooth 400ms fallback while
@@ -1087,15 +1121,18 @@ class RemoteSshManager:
             job.done_evt.wait(timeout=min(0.02, rem))
 
         with self._lock:
-            if self._completed.get(host_cfg.name) is job:
-                self._completed.pop(host_cfg.name, None)
             if (
                 job.abort_evt.is_set()
                 or self._closed
                 or job.cache_key != cache_key
                 or job.response is None
+                or (is_cancelled is not None and is_cancelled())
+                or (eff_forbid_seq > 0 and eff_forbid_seq in self._cancelled_seqs)
+                or _job_superseded_locked()
             ):
                 return None
+            if self._completed.get(host_cfg.name) is job:
+                self._completed.pop(host_cfg.name, None)
             out_resp = dict(job.response)
             out_resp["_already_applied"] = job.applied
             out_resp.setdefault("_probe_gen", job.gen)

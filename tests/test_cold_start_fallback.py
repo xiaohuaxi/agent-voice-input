@@ -13965,12 +13965,12 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                         patch.object(
                             sc,
                             "_query_pids_codex_rollout_paths_status",
-                            return_value=({str(other_path.resolve())}, True),
+                            return_value=({sc._safe_realpath(str(other_path))}, True),
                         ),
                         patch.object(
                             sc,
                             "_query_pids_codex_rollout_paths",
-                            return_value={str(other_path.resolve())},
+                            return_value={sc._safe_realpath(str(other_path))},
                         ),
                     ):
                         st_partial: list[str] = []
@@ -14010,6 +14010,130 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                             "indeterminate",
                         )
 
+                    # Partial single-PID fallback hitting a same-CLI process (e.g. `codex resume B`)
+                    # when lsof fails / FDs are unobservable (rollouts_ok=False) and stale mtime is
+                    # recent MUST return "indeterminate" and resolve_session() MUST return None.
+                    recent_stale_cand = sc.SessionMatch(
+                        cli="codex",
+                        session_id=sid_stale,
+                        jsonl_path=str(stale_path),
+                        cwd=str(repo),
+                        matched_by="title_uuid",
+                        jsonl_mtime=now - 1,
+                    )
+                    with (
+                        patch.object(sdisc.subprocess, "run", side_effect=_ghostty_ps_run),
+                        patch.object(sc, "_list_tty_processes_detailed", sdisc._list_tty_processes_detailed),
+                        patch.object(
+                            sc,
+                            "_query_pids_codex_rollout_paths_status",
+                            return_value=([], False),
+                        ),
+                    ):
+                        ps_t_calls[0] = 0
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                recent_stale_cand, empty_tmux, norm_tty="/dev/ttys905", window_pid=5556
+                            ),
+                            "indeterminate",
+                        )
+                        ps_t_calls[0] = 0
+                        self.assertIsNone(
+                            tracker.resolve_session(
+                                window_title=f"codex | {sid_stale}",
+                                window_cwd=str(repo),
+                                window_tty="/dev/ttys905",
+                                window_pid=5556,
+                                window_process="Ghostty",
+                                bundle_id="com.mitchellh.ghostty",
+                                allow_unscoped_fallback=False,
+                            )
+                        )
+
+                    # Same partial positive-identity guard for Claude (plain `claude` without FD/argv
+                    # identity -> indeterminate; explicit `--resume <sid>` -> live) and AGY (no lock
+                    # evidence -> indeterminate; matching presence lock -> live).
+                    sid_claude = "cccccccc-4444-4444-8444-444444444444"
+                    claude_cand = sc.SessionMatch(
+                        cli="claude",
+                        session_id=sid_claude,
+                        jsonl_path="",
+                        cwd=str(repo),
+                        matched_by="title_uuid",
+                        jsonl_mtime=now - 1,
+                    )
+                    sid_agy = "dddddddd-5555-4555-8555-555555555555"
+                    agy_cand = sc.SessionMatch(
+                        cli="agy",
+                        session_id=sid_agy,
+                        jsonl_path="",
+                        cwd=str(repo),
+                        matched_by="title_uuid",
+                        jsonl_mtime=now - 1,
+                    )
+
+                    def _partial_cli_ps_run(cmd, *_a, **_kw):
+                        if "-t" in cmd:
+                            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+                        if "-p" in cmd and "5560" in cmd:
+                            return subprocess.CompletedProcess(
+                                cmd, returncode=0, stdout=b"5560 5555 S+ ttys905 00:05 claude\n", stderr=b""
+                            )
+                        if "-p" in cmd and "5561" in cmd:
+                            return subprocess.CompletedProcess(
+                                cmd,
+                                returncode=0,
+                                stdout=f"5561 5555 S+ ttys905 00:05 claude --resume {sid_claude}\n".encode(),
+                                stderr=b"",
+                            )
+                        if "-p" in cmd and "5562" in cmd:
+                            return subprocess.CompletedProcess(
+                                cmd, returncode=0, stdout=b"5562 5555 S+ ttys905 00:05 agy\n", stderr=b""
+                            )
+                        return subprocess.CompletedProcess(cmd, returncode=1, stdout=b"", stderr=b"")
+
+                    with (
+                        patch.object(sdisc.subprocess, "run", side_effect=_partial_cli_ps_run),
+                        patch.object(sc, "_list_tty_processes_detailed", sdisc._list_tty_processes_detailed),
+                        patch.object(sc, "_query_pids_open_files_and_cwds", return_value=({}, {})),
+                    ):
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                claude_cand, empty_tmux, norm_tty="/dev/ttys905", window_pid=5560
+                            ),
+                            "indeterminate",
+                        )
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                claude_cand, empty_tmux, norm_tty="/dev/ttys905", window_pid=5561
+                            ),
+                            "live",
+                        )
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                agy_cand, empty_tmux, norm_tty="/dev/ttys905", window_pid=5562
+                            ),
+                            "indeterminate",
+                        )
+                    agy_lock = home / ".gemini" / "antigravity" / "presence" / f"{sid_agy}.lock"
+                    agy_lock.parent.mkdir(parents=True, exist_ok=True)
+                    agy_lock.write_text("", encoding="utf-8")
+                    with (
+                        patch.object(sdisc.subprocess, "run", side_effect=_partial_cli_ps_run),
+                        patch.object(sc, "_list_tty_processes_detailed", sdisc._list_tty_processes_detailed),
+                        patch.object(
+                            sc,
+                            "_query_pids_open_files_and_cwds",
+                            return_value=({5562: [str(agy_lock)]}, {}),
+                        ),
+                    ):
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                agy_cand, empty_tmux, norm_tty="/dev/ttys905", window_pid=5562
+                            ),
+                            "live",
+                        )
+
                     # Positive evidence: when ps -t times out ("partial") but ps -p window_pid directly
                     # matches the target codex process with its rollout open, liveness still returns "live".
                     with (
@@ -14018,7 +14142,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                         patch.object(
                             sc,
                             "_query_pids_codex_rollout_paths_status",
-                            return_value=({str(stale_path.resolve())}, True),
+                            return_value=({sc._safe_realpath(str(stale_path))}, True),
                         ),
                     ):
                         ps_t_calls[0] = 0

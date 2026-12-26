@@ -1740,10 +1740,13 @@ class SessionTracker:
                         if safe_cand_p and safe_cand_p in open_rollouts:
                             return "live"
                         return "indeterminate" if tty_probe_incomplete else "dead"
+                    if tty_probe_incomplete:
+                        return "indeterminate"
                     starts = [tty_starts[p] for p in codex_pids if tty_starts.get(p, 0.0) > 0.0]
                     if starts and cand.jsonl_mtime > 0.0:
                         if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
-                            return "indeterminate" if tty_probe_incomplete else "dead"
+                            return "dead"
+                    return "live"
                 elif cand.cli == "claude":
                     claude_pids = [pid for pid, cli_k in tty_agents if cli_k == "claude"]
                     if claude_pids and not self._darwin_claude_pids_corroborate_cand(
@@ -1752,8 +1755,10 @@ class SessionTracker:
                         tty_argvs,
                         tty_starts,
                         reject_if_any_fork_excluded=True,
+                        require_positive_identity=tty_probe_incomplete,
                     ):
                         return "indeterminate" if tty_probe_incomplete else "dead"
+                    return "live"
                 elif cand.cli == "agy" and cand.session_id:
                     agy_root = self.home / ".gemini"
                     open_by_pid, _ = _query_pids_open_files_and_cwds(
@@ -1768,9 +1773,14 @@ class SessionTracker:
                         and "/presence/" in target.replace("\\", "/")
                         and _is_path_under_dir(target, agy_root)
                     }
-                    if open_stems and cand.session_id.lower() not in open_stems:
-                        return "indeterminate" if tty_probe_incomplete else "dead"
-                return "live"
+                    if cand.session_id.lower() in open_stems:
+                        return "live"
+                    if tty_probe_incomplete:
+                        return "indeterminate"
+                    if open_stems:
+                        return "dead"
+                    return "live"
+                return "indeterminate" if tty_probe_incomplete else "live"
             if tty_probe_incomplete:
                 return "indeterminate"
             if probe_status == ["ok"]:
@@ -1881,6 +1891,7 @@ class SessionTracker:
         *,
         files_by_pid: Mapping[int, Sequence[str]] | None = None,
         reject_if_any_fork_excluded: bool = False,
+        require_positive_identity: bool = False,
     ) -> bool:
         """Shared Darwin Claude live-identity verifier across tmux pane titles, TTYs, and ps rows."""
         eff_wsl = _effective_is_wsl(env=self.env)
@@ -1891,12 +1902,12 @@ class SessionTracker:
             if reject_if_any_fork_excluded and cand.session_id in p_excl:
                 return False
             intents.append((p, p_sid, p_excl, p_res))
-        fresh_eligible_pids: list[int] = []
+        fresh_eligible_pids: list[tuple[int, set[str]]] = []
         unpinned_resume_pids: list[tuple[int, set[str]]] = []
         for p, p_sid, p_excl, p_res in intents:
             if cand.session_id in p_excl:
                 continue
-            if p_sid == cand.session_id:
+            if p_sid and p_sid == cand.session_id:
                 return True
             if p_sid:
                 # Explicitly pinned to a DIFFERENT UUID (e.g. `claude --resume A` while stale
@@ -1905,28 +1916,33 @@ class SessionTracker:
             if p_res:
                 unpinned_resume_pids.append((p, p_excl))
             else:
-                fresh_eligible_pids.append(p)
-        if unpinned_resume_pids:
+                fresh_eligible_pids.append((p, p_excl))
+        fd_check_pids = (
+            [*unpinned_resume_pids, *fresh_eligible_pids]
+            if require_positive_identity
+            else unpinned_resume_pids
+        )
+        if fd_check_pids:
             if files_by_pid is not None:
                 open_by_pid: Mapping[int, Sequence[str]] = files_by_pid
             else:
                 open_by_pid, _ = _query_pids_open_files_and_cwds(
-                    [p for p, _ in unpinned_resume_pids], None
+                    [p for p, _ in fd_check_pids], None
                 )
-            for p, p_excl in unpinned_resume_pids:
+            for p, p_excl in fd_check_pids:
                 fd_map = _extract_claude_fd_matches(
                     open_by_pid.get(p, ()),
                     cl_proj_dir,
                     p_excl,
                     wsl=eff_wsl,
                 )
-                if len(fd_map) == 1 and cand.session_id in fd_map:
+                if cand.session_id and len(fd_map) == 1 and cand.session_id in fd_map:
                     return True
-        if not fresh_eligible_pids:
+        if require_positive_identity or not fresh_eligible_pids:
             return False
-        if any(starts_by_pid.get(p, 0.0) <= 0.0 for p in fresh_eligible_pids):
+        if any(starts_by_pid.get(p, 0.0) <= 0.0 for p, _ in fresh_eligible_pids):
             return True
-        starts = [starts_by_pid[p] for p in fresh_eligible_pids]
+        starts = [starts_by_pid[p] for p, _ in fresh_eligible_pids]
         if cand.jsonl_mtime > 0.0 and cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
             return False
         return True
@@ -5354,6 +5370,7 @@ class SessionTracker:
                 eff_cwd_hint = rfg_now.cwd_hint
         elif (
             not synth_title
+            and eff_match.matched_by != "remote_cache"
             and eff_match.cli in ("codex", "claude", "agy")
             and eff_match.session_id
             and not eff_match.session_id.startswith("pending-")
