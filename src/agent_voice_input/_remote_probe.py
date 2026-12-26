@@ -2394,6 +2394,11 @@ def _infer_cli_word(title: str) -> str | None:
     return "agy" if w == "antigravity" else w
 
 
+def _infer_cli_from_title(title: str) -> str | None:
+    """Prefer structured CLI prefix before falling back to generic word scan."""
+    return _infer_structured_cli_prefix(title) or _infer_cli_word(title)
+
+
 def _parse_claude_argv_intent(args: Sequence[str]) -> tuple[str, set[str], bool]:
     """Parse Claude CLI argv into ``(pinned_sid, excluded_parent_sids, is_continue)``.
 
@@ -4892,7 +4897,7 @@ def _pick_best_for_same_cwd(
 ) -> dict[str, Any] | None:
     if not cands:
         return None
-    cli_hint = _infer_cli_word(title)
+    cli_hint = _infer_cli_from_title(title)
     ranked: list[tuple[int, int, float, float, dict[str, Any]]] = []
     for c in cands:
         crank = _cwd_match_rank(target_cwd, c["cwd"], home)
@@ -4917,7 +4922,7 @@ def _disambiguate_unscoped_cands(
     pool = list(cands)
     title_low = (title or "").lower()
     if title_low:
-        cli_hint = _infer_cli_word(title)
+        cli_hint = _infer_cli_from_title(title)
         scored: list[tuple[int, dict[str, Any]]] = []
         for c in pool:
             sc = 0

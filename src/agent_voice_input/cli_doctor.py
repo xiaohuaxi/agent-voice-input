@@ -2076,11 +2076,17 @@ def _ping_failure_fix_hint(
                     "clear openai_base_url in ~/.codex/config.toml, or configure a dedicated "
                     "[asr] provider (e.g. openrouter / dashscope)"
                 )
-            if "multiple audio-capable models" in low_detail or "explicitly set asr.model" in low_detail:
+            if "multiple audio-capable models" in low_detail:
                 return (
                     'explicitly set provider = "codex-cli" and model = "<audio-model>" under [asr] '
                     "in config.toml (using one of the available audio-capable Codex CLI models), "
                     "or configure a dedicated [asr] provider (e.g. openrouter / dashscope) with its API key"
+                )
+            if "does not accept effort" in low_detail:
+                return (
+                    "update [asr].effort in config.toml to a value supported by the audio model "
+                    "(or unset [asr].effort to use the default), or configure a dedicated "
+                    "[asr] provider (e.g. openrouter / dashscope)"
                 )
             if (
                 "no audio" in low_detail
@@ -2104,29 +2110,12 @@ def _ping_failure_fix_hint(
                     "[asr] provider (e.g. openrouter / dashscope)"
                 )
             if kind == "missing_cli":
-                explicit_codex_bin = bool((_os_compat.env_lookup_ci(env, "CODEX_BIN") or "").strip())
-                is_win = _os_compat.host_platform_tag(env) == "windows"
-                if explicit_codex_bin:
-                    if is_win:
-                        return (
-                            "check or unset CODEX_BIN (auto-discovery of Microsoft Store ChatGPT/Codex "
-                            "desktop app bundled codex.exe requires CODEX_BIN to be unset), or configure "
-                            "a dedicated [asr] provider (e.g. openrouter / dashscope)"
-                        )
-                    return (
-                        "check or unset CODEX_BIN, install Codex CLI ('codex'), or configure a dedicated "
-                        "[asr] provider (e.g. openrouter / dashscope)"
-                    )
-                if is_win:
-                    return (
-                        "install Codex CLI ('codex') or Microsoft Store ChatGPT/Codex desktop app "
-                        "(bundled codex.exe is auto-detected when CODEX_BIN is unset), set CODEX_BIN, "
-                        "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
-                    )
-                return (
-                    "install Codex CLI ('codex'), set CODEX_BIN, or configure a dedicated "
-                    "[asr] provider (e.g. openrouter / dashscope)"
+                _, fix = _format_missing_codex_cli_detail_and_fix(
+                    platform_kind=_os_compat.host_platform_tag(env),
+                    env=env,
+                    stage="asr",
                 )
+                return fix
             if kind == "auth" or "not logged in" in low_detail or "api key" in low_detail or "apikey" in low_detail:
                 return (
                     "run 'codex login' (with a ChatGPT subscription) and verify 'codex login status', "

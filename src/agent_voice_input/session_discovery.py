@@ -1408,9 +1408,10 @@ def _list_tty_processes_detailed(
                 agent_rows.append((pid, _read_proc_ppid(pdir), cli_k, pstart, argv))
 
     if probe_status_out is not None:
-        probe_status_out.append(
-            "failed" if (ps_failed and not live_pids and not proc_fallback_checked) else "ok"
-        )
+        if ps_failed and not proc_fallback_checked:
+            probe_status_out.append("partial" if live_pids else "failed")
+        else:
+            probe_status_out.append("ok")
 
     parent_pids = {ppid for _pid, ppid, _cli, _st, _argv in agent_rows if ppid > 0}
     agent_rows.sort(key=lambda item: (0 if item[0] in parent_pids else 1, item[0]), reverse=True)

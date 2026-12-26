@@ -149,6 +149,7 @@ from .session_model import (
     SessionState,
     TitleHint,
     _infer_cli_word_from_title,
+    _infer_structured_cli_prefix,
     _resolve_refiner_chunk_params,
     chunk_turns_for_refiner,
     compute_sealed_turn_boundaries,
@@ -1722,9 +1723,10 @@ class SessionTracker:
                 window_pid=window_pid,
                 probe_status_out=probe_status,
             )
+            tty_probe_incomplete = probe_status in (["failed"], ["partial"])
             if live_pids:
                 if cand.cli not in {cli_k for _pid, cli_k in tty_agents}:
-                    return "dead"
+                    return "indeterminate" if tty_probe_incomplete else "dead"
                 if cand.cli == "codex" and cand.jsonl_path:
                     eff_wsl = _effective_is_wsl(env=self.env)
                     codex_pids = [pid for pid, cli_k in tty_agents if cli_k == "codex"]
@@ -1735,11 +1737,13 @@ class SessionTracker:
                     )
                     safe_cand_p = _safe_realpath(cand.jsonl_path, wsl=eff_wsl)
                     if open_rollouts or fds_observed:
-                        return "live" if (safe_cand_p and safe_cand_p in open_rollouts) else "dead"
+                        if safe_cand_p and safe_cand_p in open_rollouts:
+                            return "live"
+                        return "indeterminate" if tty_probe_incomplete else "dead"
                     starts = [tty_starts[p] for p in codex_pids if tty_starts.get(p, 0.0) > 0.0]
                     if starts and cand.jsonl_mtime > 0.0:
                         if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
-                            return "dead"
+                            return "indeterminate" if tty_probe_incomplete else "dead"
                 elif cand.cli == "claude":
                     claude_pids = [pid for pid, cli_k in tty_agents if cli_k == "claude"]
                     if claude_pids and not self._darwin_claude_pids_corroborate_cand(
@@ -1749,7 +1753,7 @@ class SessionTracker:
                         tty_starts,
                         reject_if_any_fork_excluded=True,
                     ):
-                        return "dead"
+                        return "indeterminate" if tty_probe_incomplete else "dead"
                 elif cand.cli == "agy" and cand.session_id:
                     agy_root = self.home / ".gemini"
                     open_by_pid, _ = _query_pids_open_files_and_cwds(
@@ -1765,9 +1769,9 @@ class SessionTracker:
                         and _is_path_under_dir(target, agy_root)
                     }
                     if open_stems and cand.session_id.lower() not in open_stems:
-                        return "dead"
+                        return "indeterminate" if tty_probe_incomplete else "dead"
                 return "live"
-            if probe_status == ["failed"]:
+            if tty_probe_incomplete:
                 return "indeterminate"
             if probe_status == ["ok"]:
                 return "dead"
@@ -4787,7 +4791,15 @@ class SessionTracker:
         clean_title = strip_host_tags_from_title(effective_title or "")
         hint = parse_window_title_hint(clean_title)
         token = hint.session_token if hint is not None else ""
-        cli_hint = (hint.cli or "") if hint is not None else (_infer_cli_word_from_title(clean_title) or "")
+        cli_hint = (
+            (hint.cli or "")
+            if hint is not None
+            else (
+                _infer_structured_cli_prefix(clean_title)
+                or _infer_cli_word_from_title(clean_title)
+                or ""
+            )
+        )
         explicit_cli = bool(hint.explicit_cli) if hint is not None else False
         spin_free_title = _TUI_SPINNER_RE.sub("", clean_title).strip()
 
@@ -4865,9 +4877,9 @@ class SessionTracker:
             )
 
         retry_tag = "retry" if retry_prior_due else ""
+        has_seq = seq_id is not None and seq_id > 0
         if token:
             short_tok = len(token) < 8
-            has_seq = seq_id is not None and seq_id > 0
             cache_key: tuple[Any, ...] = (
                 host_cfg.name,
                 f"tok:{cli_hint}:{token}",
@@ -4891,7 +4903,8 @@ class SessionTracker:
                 eff_max_chars,
                 PROBE_PROTOCOL_VERSION,
                 eff_fb,
-                retry_tag,
+                "" if has_seq else retry_tag,
+                f"untagged-seq:{seq_id}" if has_seq else f"untagged-anon:{next(self._ambiguous_remote_nonce)}",
             )
         else:
             cache_key = (
@@ -4902,7 +4915,8 @@ class SessionTracker:
                 eff_max_chars,
                 PROBE_PROTOCOL_VERSION,
                 eff_fb,
-                retry_tag,
+                "" if has_seq else retry_tag,
+                f"untagged-seq:{seq_id}" if has_seq else f"untagged-anon:{next(self._ambiguous_remote_nonce)}",
             )
 
         req_dict: dict[str, Any] = {
@@ -5373,10 +5387,9 @@ class SessionTracker:
                 elif callable(cancel_token):
                     cancel_fn = cancel_token
             fetch_t0 = time.monotonic()
-            req_token = str(req_dict.get("token") or "")
             fetch_extra: dict[str, Any] = (
                 {"forbid_superseded_seq": seq_id}
-                if (seq_id is not None and seq_id > 0 and req_token and len(req_token) < 8)
+                if (seq_id is not None and seq_id > 0)
                 else {}
             )
             resp = self.remote_manager.fetch_with_budget(

@@ -498,6 +498,7 @@ def _classify_upstream_error(text: str) -> str:
             "unknown codex-cli model",
             "unknown codex-cli audio model",
             "codex-cli default models",
+            "does not accept effort",
             "does not support audio input",
             "no audio-capable models",
             "no_audio_model",

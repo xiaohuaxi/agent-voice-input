@@ -13922,6 +13922,113 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                             )
                             self.assertIsNone(resolved)
 
+                    # 1b) Ghostty real shape: non-zero shell window_pid + valid tty + ps -t timeout +
+                    # ps -p window_pid returns shell on same tty -> probe_status=["partial"], liveness="indeterminate",
+                    # and resolve_session returns None (never triggers stale_hint_fallthrough onto another session).
+                    ps_t_calls = [0]
+
+                    def _ghostty_ps_run(cmd, *_a, **_kw):
+                        if "-t" in cmd:
+                            ps_t_calls[0] += 1
+                            if ps_t_calls[0] == 1:
+                                raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+                            # Even if TTY ps recovers on a subsequent call showing another codex on same TTY,
+                            # fail-closed indeterminate must prevent stale_hint_fallthrough from reaching it.
+                            return subprocess.CompletedProcess(
+                                cmd,
+                                returncode=0,
+                                stdout=(
+                                    b"5555 5000 Ss ttys905 00:10 -zsh\n"
+                                    b"5556 5555 S+ ttys905 00:05 codex\n"
+                                ),
+                                stderr=b"",
+                            )
+                        if "-p" in cmd and "5555" in cmd:
+                            return subprocess.CompletedProcess(
+                                cmd,
+                                returncode=0,
+                                stdout=b"5555 5000 Ss ttys905 00:10 -zsh\n",
+                                stderr=b"",
+                            )
+                        if "-p" in cmd and "5556" in cmd:
+                            return subprocess.CompletedProcess(
+                                cmd,
+                                returncode=0,
+                                stdout=b"5556 5555 S+ ttys905 00:05 codex\n",
+                                stderr=b"",
+                            )
+                        return subprocess.CompletedProcess(cmd, returncode=1, stdout=b"", stderr=b"")
+
+                    with (
+                        patch.object(sdisc.subprocess, "run", side_effect=_ghostty_ps_run),
+                        patch.object(sc, "_list_tty_processes_detailed", sdisc._list_tty_processes_detailed),
+                        patch.object(
+                            sc,
+                            "_query_pids_codex_rollout_paths_status",
+                            return_value=({str(other_path.resolve())}, True),
+                        ),
+                        patch.object(
+                            sc,
+                            "_query_pids_codex_rollout_paths",
+                            return_value={str(other_path.resolve())},
+                        ),
+                    ):
+                        st_partial: list[str] = []
+                        ps_t_calls[0] = 0
+                        sdisc._list_tty_processes_detailed(
+                            "/dev/ttys905", None, window_pid=5555, probe_status_out=st_partial
+                        )
+                        self.assertEqual(st_partial, ["partial"])
+
+                        ps_t_calls[0] = 0
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                stale_cand, empty_tmux, norm_tty="/dev/ttys905", window_pid=5555
+                            ),
+                            "indeterminate",
+                        )
+
+                        ps_t_calls[0] = 0
+                        resolved_ghostty = tracker.resolve_session(
+                            window_title=f"codex | {sid_stale}",
+                            window_cwd=str(repo),
+                            window_tty="/dev/ttys905",
+                            window_pid=5555,
+                            window_process="Ghostty",
+                            bundle_id="com.mitchellh.ghostty",
+                            allow_unscoped_fallback=False,
+                        )
+                        self.assertIsNone(resolved_ghostty)
+
+                        # Partial single-PID fallback hitting a *different* codex rollout on the same TTY
+                        # still cannot falsify the entire TTY -> returns "indeterminate" (not "dead").
+                        ps_t_calls[0] = 0
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                stale_cand, empty_tmux, norm_tty="/dev/ttys905", window_pid=5556
+                            ),
+                            "indeterminate",
+                        )
+
+                    # Positive evidence: when ps -t times out ("partial") but ps -p window_pid directly
+                    # matches the target codex process with its rollout open, liveness still returns "live".
+                    with (
+                        patch.object(sdisc.subprocess, "run", side_effect=_ghostty_ps_run),
+                        patch.object(sc, "_list_tty_processes_detailed", sdisc._list_tty_processes_detailed),
+                        patch.object(
+                            sc,
+                            "_query_pids_codex_rollout_paths_status",
+                            return_value=({str(stale_path.resolve())}, True),
+                        ),
+                    ):
+                        ps_t_calls[0] = 0
+                        self.assertEqual(
+                            tracker._darwin_check_unhooked_session_liveness(
+                                stale_cand, empty_tmux, norm_tty="/dev/ttys905", window_pid=5556
+                            ),
+                            "live",
+                        )
+
                     # 2) No norm_tty + _list_darwin_user_ps_rows returns None -> indeterminate & fail-closed
                     with (
                         patch.object(tracker, "_list_darwin_user_ps_rows", return_value=None),

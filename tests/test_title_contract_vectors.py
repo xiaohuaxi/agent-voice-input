@@ -382,6 +382,24 @@ class TestTitleContractVectors(unittest.TestCase):
             self.assertEqual(_find_powershell_exe({"SystemRoot": r"D:\Windows"}), expected_win_ps)
 
     def test_python_title_contract_vectors(self) -> None:
+        # Lock duplicated title-prefix stripping regexes between remote_foreground.py and
+        # self-contained _remote_probe.py so edits to one cannot silently drift from the other.
+        self.assertEqual(
+            remote_foreground._TAB_PREFIX_RE.pattern,
+            _remote_probe._TAB_PREFIX_RE.pattern,
+        )
+        self.assertEqual(
+            remote_foreground._TAB_PREFIX_RE.flags,
+            _remote_probe._TAB_PREFIX_RE.flags,
+        )
+        self.assertEqual(
+            remote_foreground._ELEVATION_PREFIX_RE.pattern,
+            _remote_probe._ELEVATION_PREFIX_RE.pattern,
+        )
+        self.assertEqual(
+            remote_foreground._ELEVATION_PREFIX_RE.flags,
+            _remote_probe._ELEVATION_PREFIX_RE.flags,
+        )
         for v in self.vectors:
             vid = v["id"]
             title = v["title"]
@@ -392,6 +410,10 @@ class TestTitleContractVectors(unittest.TestCase):
                 )
                 self.assertEqual(
                     remote_foreground.strip_window_title_prefixes(title),
+                    v["stripped_prefixes"],
+                )
+                self.assertEqual(
+                    _remote_probe._strip_title_prefixes(title),
                     v["stripped_prefixes"],
                 )
                 self.assertEqual(

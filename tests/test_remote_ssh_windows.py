@@ -457,27 +457,56 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
                 self.assertFalse(is_auth_to)
                 self.assertFalse(aborted_to)
 
-                # 5. Real subprocess abort kills child promptly
+                # 5. Real subprocess abort kills child promptly (synchronized on child creation & ready marker)
                 abort_mid = threading.Event()
+                spawned_evt = threading.Event()
+                spawned_trees: list[Any] = []
+                ready_file = Path(td) / "abort_child_ready.txt"
+                ready_seen = [False]
+                orig_spawn = remote_ssh._os_compat.spawn_process_tree
+
+                def _spy_spawn(*args: Any, **kwargs: Any) -> Any:
+                    tree = orig_spawn(*args, **kwargs)
+                    spawned_trees.append(tree)
+                    spawned_evt.set()
+                    return tree
 
                 def _set_abort() -> None:
-                    time.sleep(0.04)
+                    if spawned_evt.wait(timeout=4.0):
+                        dl_ready = time.monotonic() + 4.0
+                        while time.monotonic() < dl_ready and not ready_file.exists():
+                            time.sleep(0.01)
+                        ready_seen[0] = ready_file.exists()
                     abort_mid.set()
 
                 th_ab = threading.Thread(target=_set_abort, daemon=True)
                 th_ab.start()
+                child_code = (
+                    "from pathlib import Path; import time; "
+                    f"Path({str(ready_file)!r}).write_text('1', encoding='utf-8'); "
+                    "time.sleep(10)"
+                )
                 with (
                     mock.patch.object(remote_ssh, "resolve_ssh_executable", return_value=sys.executable),
                     mock.patch.object(
                         remote_ssh,
                         "build_safe_ssh_argv",
-                        return_value=[sys.executable, "-c", "import time; time.sleep(10)"],
+                        return_value=[sys.executable, "-c", child_code],
+                    ),
+                    mock.patch.object(
+                        remote_ssh._os_compat,
+                        "spawn_process_tree",
+                        side_effect=_spy_spawn,
                     ),
                 ):
                     resp_ab, err_ab, _, aborted_ab = mgr._run_ssh_probe_once(
                         hcfg, {"v": 1}, abort_evt=abort_mid, timeout_sec=5.0
                     )
                 th_ab.join(timeout=2.0)
+                self.assertEqual(len(spawned_trees), 1, "abort fired before child subprocess was spawned")
+                self.assertTrue(ready_seen[0], "child subprocess did not enter sleep before abort")
+                self.assertIsNotNone(spawned_trees[0].proc.poll(), "aborted child process did not exit")
+                self.assertFalse(spawned_trees[0].is_alive(), "aborted child process tree still alive")
                 self.assertIsNone(resp_ab)
                 self.assertEqual(err_ab, "aborted")
                 self.assertTrue(aborted_ab)

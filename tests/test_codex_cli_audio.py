@@ -3855,9 +3855,20 @@ class TestCodexCliDoctorHints(unittest.TestCase):
         )
         assert rejected_rpc is not None
         err_rejected = str(rejected_rpc)
+        with self.assertRaises(codex_mod._CodexCliRpcError) as effort_ctx:
+            codex_mod._codex_select_model_and_effort(
+                (audio_a,),
+                "",
+                model_explicit=False,
+                requested_effort="high",
+                effort_explicit=True,
+                require_audio=True,
+            )
+        err_effort = str(effort_ctx.exception)
+        self.assertIn("does not accept effort", err_effort)
 
-        # 1. All 5 real audio model errors classify as 'model' in HUD (both raw and wrapped in FAIL(...))
-        for raw_err in (err_unknown, err_text_only, err_no_audio, err_ambiguous, err_rejected):
+        # 1. All 6 real audio model/effort errors classify as 'model' in HUD (raw and wrapped in FAIL(...))
+        for raw_err in (err_unknown, err_text_only, err_no_audio, err_ambiguous, err_rejected, err_effort):
             for sample in (raw_err, f"FAIL (120ms: {raw_err})"):
                 with self.subTest(hud_sample=sample):
                     self.assertEqual(hud._classify_upstream_error(sample), "model")
@@ -3868,7 +3879,7 @@ class TestCodexCliDoctorHints(unittest.TestCase):
                         hud.format_asr_error_hud_text(sample, lang="en"), "✕ ASR model unavailable"
                     )
 
-        # 2. doctor _ping_failure_fix_hint gives accurate [asr].model guidance for each real error
+        # 2. doctor _ping_failure_fix_hint gives accurate [asr] guidance for each real error
         with mock.patch.object(_os_compat, "is_windows", return_value=False):
             hint_unknown = cli_doctor._ping_failure_fix_hint(
                 f"FAIL (80ms: {err_unknown})", provider="codex-cli", env=env, cfg=cfg, stage="asr"
@@ -3885,6 +3896,9 @@ class TestCodexCliDoctorHints(unittest.TestCase):
             hint_rejected = cli_doctor._ping_failure_fix_hint(
                 f"FAIL (80ms: {err_rejected})", provider="codex-cli", env=env, cfg=cfg, stage="asr"
             )
+            hint_effort = cli_doctor._ping_failure_fix_hint(
+                f"FAIL (80ms: {err_effort})", provider="codex-cli", env=env, cfg=cfg, stage="asr"
+            )
 
         for label, hint in (
             ("unknown", hint_unknown),
@@ -3892,6 +3906,7 @@ class TestCodexCliDoctorHints(unittest.TestCase):
             ("no_audio", hint_no_audio),
             ("ambiguous", hint_ambiguous),
             ("rejected", hint_rejected),
+            ("effort", hint_effort),
         ):
             self.assertIsNotNone(hint, label)
             assert hint is not None
@@ -3899,7 +3914,14 @@ class TestCodexCliDoctorHints(unittest.TestCase):
             self.assertNotIn("agent-voice-input auth login", hint, label)
             self.assertNotIn("refiner.provider", hint, label)
 
-        assert hint_unknown and hint_text_only and hint_no_audio and hint_ambiguous and hint_rejected
+        assert (
+            hint_unknown
+            and hint_text_only
+            and hint_no_audio
+            and hint_ambiguous
+            and hint_rejected
+            and hint_effort
+        )
         self.assertIn("[asr].model", hint_unknown)
         self.assertIn("unset [asr].model", hint_unknown)
         self.assertIn("[asr].model", hint_text_only)
@@ -3911,6 +3933,61 @@ class TestCodexCliDoctorHints(unittest.TestCase):
         self.assertIn('model = "<audio-model>"', hint_ambiguous)
         self.assertNotIn("unset [asr].model", hint_ambiguous)
         self.assertIn("audio-capable", hint_rejected)
+        self.assertIn("[asr].effort", hint_effort)
+        self.assertIn("unset [asr].effort", hint_effort)
+        self.assertNotIn("codex login status", hint_effort)
+        self.assertNotIn("chatgpt.com/settings/usage", hint_effort)
+
+        # 3. End-to-end `doctor --ping --json` via real _doctor_run_pings surfaces the [asr].effort fix
+        from contextlib import redirect_stdout
+
+        cfg_eff = Config(
+            asr=AsrConfig(provider="codex-cli", effort="high"),
+            refiner=RefinerConfig(provider="off"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            doc_env = {"HOME": td}
+            st_eff = cli_doctor._DoctorState(
+                cfg=cfg_eff,
+                env=doc_env,
+                creds=resolve_credentials(cfg_eff, doc_env),
+                rt_dir=Path(td),
+                as_json=True,
+                all_secrets=(),
+                platform_kind="linux",
+                asr_ready=True,
+                eff_asr="codex-cli",
+                eff_asr_model="audio-alpha",
+                ref_ping_needed=False,
+            )
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=False),
+                mock.patch.object(
+                    codex_mod, "inspect_codex_bin", return_value=("/usr/local/bin/codex", "")
+                ),
+                mock.patch.object(
+                    codex_mod.CodexCliRefiner,
+                    "_ensure_empty_workdir",
+                    return_value=Path(td),
+                ),
+                mock.patch.object(
+                    codex_mod.CodexCliRefiner,
+                    "_run_app_server_session",
+                    side_effect=codex_mod._CodexCliRpcError(err_effort, source="config"),
+                ),
+            ):
+                cli_doctor._doctor_run_pings(st_eff, ping=True, remote_ping=False, transport=None)
+                buf_eff = io.StringIO()
+                with redirect_stdout(buf_eff):
+                    cli_doctor._doctor_emit_json_report(st_eff, include_ping=True)
+            rep_eff = json.loads(buf_eff.getvalue())
+        self.assertEqual(rep_eff["ping"]["asr"]["status"], "FAIL")
+        self.assertIn("does not accept effort", rep_eff["ping"]["asr"]["detail"])
+        joined_eff_fixes = "\n".join(rep_eff.get("fixes") or [])
+        self.assertIn("[asr].effort", joined_eff_fixes)
+        self.assertIn("unset [asr].effort", joined_eff_fixes)
+        self.assertNotIn("codex login status", joined_eff_fixes)
+        self.assertNotIn("chatgpt.com/settings/usage", joined_eff_fixes)
 
     def test_zero_key_auto_asr_ambiguous_audio_model_guidance_preserves_codex_cli_routing(self) -> None:
         """R2 P1-2: zero-key asr.provider=auto requires setting BOTH provider='codex-cli' and model."""

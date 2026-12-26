@@ -800,8 +800,8 @@ class RemoteSshManager:
             io_threads = (t_in, t_out, t_err)
             try:
                 io_alive = any(th is not None and th.is_alive() for th in io_threads)
-                # Preserve ControlPersist background masters on clean rc==0 exit where I/O threads drained;
-                # otherwise reap any surviving process group so blocked readers observe EOF and close pipes.
+                # Preserve same-pgrp ControlPersist/ProxyCommand/ProxyJump helpers on clean rc==0 exit
+                # where I/O threads drained; otherwise reap any surviving process group so blocked readers observe EOF and close pipes.
                 _terminate_and_reap_proc(
                     tree,
                     terminate_residual=(not clean_success or io_alive),
@@ -928,6 +928,7 @@ class RemoteSshManager:
                             aborted
                             or job.abort_evt.is_set()
                             or self._closed
+                            or (job.seq_id > 0 and job.seq_id in self._cancelled_seqs)
                             or job.gen != self._host_gen.get(host_cfg.name, 0)
                         )
                         if is_stale:
@@ -960,6 +961,7 @@ class RemoteSshManager:
                             resp is not None
                             and not job.abort_evt.is_set()
                             and not self._closed
+                            and not (job.seq_id > 0 and job.seq_id in self._cancelled_seqs)
                             and job.gen == self._host_gen.get(host_cfg.name, 0)
                         ):
                             self._completed[host_cfg.name] = job
@@ -1113,6 +1115,10 @@ class RemoteSshManager:
                     to_abort.append(job)
             if seq_id is None:
                 self._completed.clear()
+            else:
+                for host_name, comp in list(self._completed.items()):
+                    if comp.seq_id == seq_id:
+                        self._completed.pop(host_name, None)
         if seq_id is None:
             with self._lock:
                 procs = list(self._active_procs)

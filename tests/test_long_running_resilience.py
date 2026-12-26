@@ -4464,6 +4464,7 @@ class SleepHibernateResilienceTests(unittest.TestCase):
                 self._codex = codex
                 self.stop_entered = threading.Event()
                 self.stop_release: threading.Event | None = None
+                self.stop_released_cleanly: bool | None = None
                 self.stop_done = threading.Event()
 
             def is_alive(self) -> bool:
@@ -4482,7 +4483,7 @@ class SleepHibernateResilienceTests(unittest.TestCase):
                 self.stop_calls.append(bool(fast))
                 self.stop_entered.set()
                 if self.stop_release is not None:
-                    self.stop_release.wait(timeout=3.0)
+                    self.stop_released_cleanly = self.stop_release.wait(timeout=3.0)
                 self._alive = False
                 self.stop_done.set()
 
@@ -4569,9 +4570,9 @@ class SleepHibernateResilienceTests(unittest.TestCase):
                     ref._worker = w2  # type: ignore[assignment]
                     ref._worker_busy = False
                     ref._worker_is_prewarm = False
-                    t_ev0 = time.monotonic()
                     self.assertEqual(ref.evict_connections(), 1)
-                    self.assertLess(time.monotonic() - t_ev0, 0.25)
+                    # Returned before w2.stop_release was set -> strictly non-blocking eviction.
+                    self.assertFalse(w2.stop_done.is_set())
                     self.assertIsNone(ref._worker)
                     self.assertTrue(w2.stop_entered.wait(timeout=2.0))
                     self.assertFalse(w2.stop_done.is_set())
@@ -4597,21 +4598,29 @@ class SleepHibernateResilienceTests(unittest.TestCase):
                     # P2-3: Run close() on a dedicated thread and prove it stays blocked until w2.stop_release is set.
                     close_started = threading.Event()
                     close_done = threading.Event()
+                    w2_done_on_close_return: list[bool] = []
 
                     def _run_codex_close() -> None:
                         close_started.set()
                         ref.close()
+                        w2_done_on_close_return.append(w2.stop_done.is_set())
                         close_done.set()
 
                     close_th = threading.Thread(target=_run_codex_close, daemon=True)
                     close_th.start()
                     self.assertTrue(close_started.wait(timeout=2.0))
-                    self.assertFalse(close_done.wait(timeout=0.05))
+                    dl_closed = time.monotonic() + 2.0
+                    while time.monotonic() < dl_closed and not ref._closed:
+                        time.sleep(0.005)
+                    self.assertTrue(ref._closed)
+                    self.assertFalse(close_done.is_set())
                     self.assertFalse(w2.stop_done.is_set())
                     w2.stop_release.set()
                     self.assertTrue(close_done.wait(timeout=2.0))
                     close_th.join(timeout=2.0)
+                    self.assertTrue(w2.stop_released_cleanly)
                     self.assertTrue(w2.stop_done.is_set())
+                    self.assertEqual(w2_done_on_close_return, [True])
                     self.assertEqual(len(ref._bg_stop_threads), 0)
 
                     # Closed refiner evict_connections() falls back to bounded inline reap.
@@ -4701,9 +4710,9 @@ class SleepHibernateResilienceTests(unittest.TestCase):
                 agy._worker = aw2  # type: ignore[assignment]
                 agy._worker_busy = False
                 agy._worker_is_prewarm = False
-                t_aev0 = time.monotonic()
                 self.assertEqual(agy.evict_connections(), 1)
-                self.assertLess(time.monotonic() - t_aev0, 0.25)
+                # Returned before aw2.stop_release was set -> strictly non-blocking eviction.
+                self.assertFalse(aw2.stop_done.is_set())
                 self.assertIsNone(agy._worker)
                 self.assertTrue(aw2.stop_entered.wait(timeout=2.0))
                 self.assertFalse(aw2.stop_done.is_set())
@@ -4712,21 +4721,29 @@ class SleepHibernateResilienceTests(unittest.TestCase):
 
                 agy_close_started = threading.Event()
                 agy_close_done = threading.Event()
+                aw2_done_on_close_return: list[bool] = []
 
                 def _run_agy_close() -> None:
                     agy_close_started.set()
                     agy.close()
+                    aw2_done_on_close_return.append(aw2.stop_done.is_set())
                     agy_close_done.set()
 
                 agy_close_th = threading.Thread(target=_run_agy_close, daemon=True)
                 agy_close_th.start()
                 self.assertTrue(agy_close_started.wait(timeout=2.0))
-                self.assertFalse(agy_close_done.wait(timeout=0.05))
+                dl_agy_closed = time.monotonic() + 2.0
+                while time.monotonic() < dl_agy_closed and not agy._closed:
+                    time.sleep(0.005)
+                self.assertTrue(agy._closed)
+                self.assertFalse(agy_close_done.is_set())
                 self.assertFalse(aw2.stop_done.is_set())
                 aw2.stop_release.set()
                 self.assertTrue(agy_close_done.wait(timeout=2.0))
                 agy_close_th.join(timeout=2.0)
+                self.assertTrue(aw2.stop_released_cleanly)
                 self.assertTrue(aw2.stop_done.is_set())
+                self.assertEqual(aw2_done_on_close_return, [True])
                 self.assertEqual(len(agy._bg_stop_threads), 0)
 
                 # Closed refiner evict_connections() reaps inline without spawning a thread.

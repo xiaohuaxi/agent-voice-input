@@ -12,7 +12,6 @@ from ._remote_probe import (
     _HASH_TAG_RE,
     _PREFIXED_TAG_RE,
     _STRICT_UUID_RE,
-    _STRUCTURED_CLI_PREFIX_RE,
     _infer_cli_word,
     _infer_structured_cli_prefix,
 )
