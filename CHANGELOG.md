@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.8] - 2026-12-26
+
+### Fixed
+- **macOS `partial` TTY liveness fail-closed & SSH routing isolation (`session_ctx.py`, `session_discovery.py`, `remote_ssh.py`, `_remote_probe.py`, `session_model.py`, `tests/test_cold_start_fallback.py`, `tests/test_ssh_remote_v011.py`, `tests/test_title_contract_vectors.py`)**:
+  - Prevented macOS single-PID `partial` process lookups from masking failed `ps -t` snapshots and failed closed (`indeterminate`) whenever positive session identity evidence is missing, blocking stale-hint fallthrough misbinding.
+  - Isolated untagged SSH prefetch cancellation and turn ownership, prevented empty/missing terminal titles from synthesizing an explicit tag from `remote_cache`, and guarded same-8-char explicit-tag prefetches against out-of-order eviction or cancelling a newer prefetch.
+  - Prioritized structured CLI prefixes over generic fallbacks when resolving untagged remote SSH terminal titles.
+- **`codex-cli` audio `effort` error classification & deduplicated `doctor` hints (`hud.py`, `cli_doctor.py`, `tests/test_codex_cli_audio.py`)**:
+  - Classified `does not accept effort` audio errors cleanly for HUD and `doctor` diagnostics and deduplicated overlapping `codex-cli` audio failure hints.
+- **Deterministic SSH & power-resume resilience tests (`tests/test_ssh_remote_v011.py`, `tests/test_remote_ssh_windows.py`, `tests/test_long_running_resilience.py`, `tests/test_cold_start_fallback.py`)**:
+  - Replaced wall-clock timing assumptions in SSH and power-resume recovery tests with deterministic synchronization and tightened Windows POSIX-mock test isolation to eliminate CI false positives.
+
 ## [0.30.7] - 2026-12-26
 
 > Note: `0.30.6` was not published to PyPI or GitHub Releases due to pre-existing wall-clock test flakiness on macOS CI; `0.30.7` carries forward all changes from `0.30.6` alongside the test stability fix below.
@@ -21,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **macOS explicit-title `ps` timeout fail-closed, token uniqueness consolidation, and remote probe runtime isolation (`session_ctx.py`, `session_discovery.py`, `session_registry.py`, `_remote_probe.py`, `tests/test_cold_start_fallback.py`, `tests/test_truncated_uuid_routing.py`, `tests/test_ssh_remote_v011.py`)**:
   - Made Darwin TTY process inspection (`_list_tty_processes_detailed`) return a tri-state liveness result (`alive` / `dead` / `indeterminate`) and hardened `SessionTracker` explicit-title routing so `ps` timeouts fail closed instead of falling through `stale_hint_fallthrough` onto an unrelated foreground or background session.
   - Consolidated short-tag / truncated-UUID unique-match checks across `_remote_probe.py`, `session_registry.py`, and `session_ctx.py` into a single shared `_token_requires_unique_match()` helper.
-  - Hardened `_remote_probe._candidate_runtime_dirs()` and SSH remote probe tests to isolate `/run/user/<uid>` fallback lookups when an explicit runtime directory is configured or host runtime environment variables are unset.
+  - Hardened `_remote_probe._candidate_runtime_dirs()` and SSH remote probe tests to exclude host `/run/user/<uid>` fallback lookups when probing under a mocked `/proc` tree, when `AVI_REMOTE_PROC_ROOT` is set, or when host runtime directories are explicitly disabled (while preserving the standard production fallback when only `AGENT_VOICE_INPUT_RUNTIME_DIR` is set).
 - **Static AST redlines, anti-silent-skip CI gates, and 78-module native Windows CI matrix (`tests/test_arch_boundaries.py`, `scripts/run_windows_ci_tests.py`, `tests/test_title_contract_vectors.py`, `tests/test_check_package.py`, `tests/test_cli_pipeline_diagnose_v010.py`, `tests/test_runtime_v010_2.py`, `tests/test_ssh_remote_v011.py`)**:
   - Added two AST architecture gates in `tests/test_arch_boundaries.py`: requiring explicit `encoding=` on `subprocess` text-mode calls and forbidding unguarded POSIX-only `os.killpg` / `os.getuid` / `os.geteuid` calls in cross-platform core modules.
   - Expanded native Windows CI `WINDOWS_CI_TEST_MODULES` to 78/87 modules and added dual anti-silent-skip gates: per-module `MAX_SKIPPED_BY_MODULE` skip ceilings, `ran < discovered` non-silent-skip enforcement, and strict CI fail-fast checks on native shim / title-vector toolchains.
