@@ -242,6 +242,7 @@ class ModuleRunReport:
     failures: int
     errors: int
     max_skipped: int | None = None
+    effective_skipped: int = 0
 
 
 def run_modules(
@@ -282,11 +283,12 @@ def run_modules(
                 failures=0,
                 errors=1,
                 max_skipped=mod_max_skip,
+                effective_skipped=0,
             )
             reports.append(rep)
             failed_modules.append(mod)
             print(
-                f"[FAIL] {mod}: discovered=0 ran=0 executed=0 skipped=0 failures=0 errors=1",
+                f"[FAIL] {mod}: discovered=0 ran=0 executed=0 skipped=0 effective_skipped=0 failures=0 errors=1",
                 file=out_stream,
             )
             continue
@@ -304,6 +306,7 @@ def run_modules(
         failures = len(result.failures)
         errors = len(result.errors)
         executed = int(result.executed_count)
+        effective_skipped = max(skipped, max(0, discovered - executed))
 
         if failures > 0 or errors > 0 or not result.wasSuccessful():
             status = "FAIL"
@@ -311,9 +314,18 @@ def run_modules(
         elif discovered <= 0 or executed <= 0:
             status = "ZERO-EXEC"
             zero_exec_modules.append(mod)
-        elif mod_max_skip is not None and skipped > mod_max_skip:
+        elif ran < discovered or (mod_max_skip is not None and effective_skipped > mod_max_skip):
             status = "SKIP-EXCEEDED"
-            skip_exceeded_modules.append(f"{mod} ({skipped} > {mod_max_skip})")
+            if ran < discovered and mod_max_skip is not None and effective_skipped > mod_max_skip:
+                skip_exceeded_modules.append(
+                    f"{mod} (ran={ran} < discovered={discovered}, effective_skipped={effective_skipped} > {mod_max_skip})"
+                )
+            elif ran < discovered:
+                skip_exceeded_modules.append(
+                    f"{mod} (ran={ran} < discovered={discovered}, effective_skipped={effective_skipped})"
+                )
+            else:
+                skip_exceeded_modules.append(f"{mod} ({effective_skipped} > {mod_max_skip})")
         else:
             status = "OK"
 
@@ -327,12 +339,14 @@ def run_modules(
             failures=failures,
             errors=errors,
             max_skipped=mod_max_skip,
+            effective_skipped=effective_skipped,
         )
         reports.append(rep)
         cap_detail = f" max_skipped={mod_max_skip}" if mod_max_skip is not None else ""
         print(
             f"[{status}] {mod}: discovered={discovered} ran={ran} executed={executed} "
-            f"skipped={skipped}{cap_detail} failures={failures} errors={errors}",
+            f"skipped={skipped} effective_skipped={effective_skipped}{cap_detail} "
+            f"failures={failures} errors={errors}",
             file=out_stream,
         )
 
@@ -340,13 +354,14 @@ def run_modules(
     tot_ran = sum(r.ran for r in reports)
     tot_exec = sum(r.executed for r in reports)
     tot_skip = sum(r.skipped for r in reports)
+    tot_eff_skip = sum(r.effective_skipped for r in reports)
     tot_fail = sum(r.failures for r in reports)
     tot_err = sum(r.errors for r in reports)
     print(
         f"windows-ci-tests summary: modules={len(reports)} discovered={tot_disc} "
         f"ran={tot_ran} executed={tot_exec} skipped={tot_skip} "
-        f"failures={tot_fail} errors={tot_err} zero_exec={len(zero_exec_modules)} "
-        f"skip_exceeded={len(skip_exceeded_modules)}",
+        f"effective_skipped={tot_eff_skip} failures={tot_fail} errors={tot_err} "
+        f"zero_exec={len(zero_exec_modules)} skip_exceeded={len(skip_exceeded_modules)}",
         file=out_stream,
     )
     if failed_modules:

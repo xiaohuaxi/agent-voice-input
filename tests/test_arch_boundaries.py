@@ -351,52 +351,463 @@ def _iter_non_vendor_pkg_py() -> list[Path]:
     )
 
 
+_SUBPROCESS_TEXT_MODE_KEYS: tuple[str, ...] = ("text", "universal_newlines", "errors")
+
+
+def _is_falsy_constant(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value in (False, None, 0, "")
+
+
+def _is_missing_encoding_value(node: ast.AST | None) -> bool:
+    return node is None or (isinstance(node, ast.Constant) and node.value in (None, ""))
+
+
+def _extract_dict_literal_entries(
+    expr: ast.AST,
+    local_dicts: dict[str, dict[str, ast.AST]],
+) -> dict[str, ast.AST] | None:
+    """Extract static string-keyed entries from a dict literal, ``dict(...)``, or dict unpacking."""
+    if isinstance(expr, ast.Dict):
+        out: dict[str, ast.AST] = {}
+        for k, v in zip(expr.keys, expr.values):
+            if k is None:
+                if isinstance(v, ast.Name) and v.id in local_dicts:
+                    out.update(local_dicts[v.id])
+                else:
+                    sub = _extract_dict_literal_entries(v, local_dicts)
+                    if sub:
+                        out.update(sub)
+            elif isinstance(k, ast.Constant) and isinstance(k.value, str):
+                out[k.value] = v
+        return out
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict":
+        out = {}
+        if expr.args:
+            first = expr.args[0]
+            if isinstance(first, ast.Name) and first.id in local_dicts:
+                out.update(local_dicts[first.id])
+            else:
+                sub = _extract_dict_literal_entries(first, local_dicts)
+                if sub:
+                    out.update(sub)
+        for kw in expr.keywords:
+            if kw.arg is not None:
+                out[kw.arg] = kw.value
+            elif isinstance(kw.value, ast.Name) and kw.value.id in local_dicts:
+                out.update(local_dicts[kw.value.id])
+        return out
+    return None
+
+
+def _merge_branch_dicts(
+    dicts_a: dict[str, dict[str, ast.AST]],
+    dicts_b: dict[str, dict[str, ast.AST]],
+) -> dict[str, dict[str, ast.AST]]:
+    """Conservatively merge local dict states from two control-flow branches.
+
+    Text-mode keys (``text``/``universal_newlines``/``errors``) propagate if EITHER branch enables
+    text mode, while ``encoding`` is kept only when present and non-missing in BOTH branches.
+    """
+    merged: dict[str, dict[str, ast.AST]] = {}
+    for var in set(dicts_a) | set(dicts_b):
+        da = dicts_a.get(var, {})
+        db = dicts_b.get(var, {})
+        out: dict[str, ast.AST] = {}
+        for key in set(da) | set(db):
+            va = da.get(key)
+            vb = db.get(key)
+            if key == "encoding":
+                if not _is_missing_encoding_value(va) and not _is_missing_encoding_value(vb):
+                    assert va is not None
+                    out[key] = va
+            elif key in _SUBPROCESS_TEXT_MODE_KEYS:
+                if va is not None and not _is_falsy_constant(va):
+                    out[key] = va
+                elif vb is not None and not _is_falsy_constant(vb):
+                    out[key] = vb
+                elif va is not None:
+                    out[key] = va
+                elif vb is not None:
+                    out[key] = vb
+            else:
+                val = va if va is not None else vb
+                if val is not None:
+                    out[key] = val
+        if out:
+            merged[var] = out
+    return merged
+
+
 def _find_subprocess_text_without_encoding(tree: ast.AST) -> list[tuple[int, str]]:
-    """Return ``(lineno, call_desc)`` for ``subprocess.*(..., text=True / universal_newlines=True)`` missing explicit ``encoding=``."""
+    """Return ``(lineno, call_desc)`` for subprocess text-mode calls missing explicit ``encoding=``.
+
+    Covers:
+    - Direct ``subprocess.{run,Popen,check_output,check_call,call}`` (with module/from aliases)
+    - ``_os_compat.spawn_process_tree`` / ``spawn_process_tree`` wrappers
+    - Local function parameter defaults, conditional/direct variable aliases (e.g.
+      ``runner = subprocess.run if run_fn is None else run_fn``), and helper factories returning
+      a subprocess callable (e.g. ``self._standalone_subprocess_run()(...)``)
+    - Text mode activated via ``text=``, ``universal_newlines=``, OR non-empty ``errors=``
+    - Static local ``dict`` literal / subscript-assigned ``**kwargs`` unpacked into the call
+    """
     sub_mods: set[str] = {"subprocess"}
+    os_compat_mods: set[str] = {"_os_compat"}
     sub_funcs: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
+                bound = alias.asname or alias.name
                 if alias.name == "subprocess":
-                    sub_mods.add(alias.asname or alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                    sub_mods.add(bound)
+                elif alias.name in ("_os_compat", "agent_voice_input._os_compat"):
+                    os_compat_mods.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
             for alias in node.names:
-                if alias.name in _SUBPROCESS_TEXT_CALL_NAMES:
-                    sub_funcs[alias.asname or alias.name] = alias.name
+                bound = alias.asname or alias.name
+                if mod == "subprocess" and alias.name in _SUBPROCESS_TEXT_CALL_NAMES:
+                    sub_funcs[bound] = f"subprocess.{alias.name}"
+                elif mod in ("", "agent_voice_input") and alias.name == "_os_compat":
+                    os_compat_mods.add(bound)
+                elif mod in ("_os_compat", "agent_voice_input._os_compat") and alias.name == "spawn_process_tree":
+                    sub_funcs[bound] = "_os_compat.spawn_process_tree"
 
+    def _resolve_target(
+        expr: ast.AST,
+        local_aliases: dict[str, str],
+        module_factories: dict[str, str],
+        class_factories: dict[str, str],
+    ) -> str:
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            if expr.value.id in sub_mods and expr.attr in _SUBPROCESS_TEXT_CALL_NAMES:
+                return f"{expr.value.id}.{expr.attr}"
+            if expr.value.id in os_compat_mods and expr.attr == "spawn_process_tree":
+                return f"{expr.value.id}.spawn_process_tree"
+        if isinstance(expr, ast.Name):
+            if expr.id in local_aliases:
+                return local_aliases[expr.id]
+            if expr.id in sub_funcs:
+                return sub_funcs[expr.id]
+        if isinstance(expr, ast.IfExp):
+            return _resolve_target(
+                expr.body, local_aliases, module_factories, class_factories
+            ) or _resolve_target(expr.orelse, local_aliases, module_factories, class_factories)
+        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+            for val in expr.values:
+                hit = _resolve_target(val, local_aliases, module_factories, class_factories)
+                if hit:
+                    return hit
+        if isinstance(expr, ast.Call):
+            if (
+                isinstance(expr.func, ast.Attribute)
+                and isinstance(expr.func.value, ast.Name)
+                and expr.func.value.id in ("self", "cls")
+                and expr.func.attr in class_factories
+            ):
+                return class_factories[expr.func.attr]
+            if isinstance(expr.func, ast.Name) and expr.func.id in module_factories:
+                return module_factories[expr.func.id]
+        return ""
+
+    def _collect_factories(stmts: list[ast.stmt]) -> dict[str, str]:
+        factories: dict[str, str] = {}
+        for stmt in stmts:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for sub in stmt.body:
+                if isinstance(sub, ast.Return) and sub.value is not None:
+                    tgt = _resolve_target(sub.value, {}, {}, {})
+                    if tgt:
+                        factories[stmt.name] = tgt
+                        break
+        return factories
+
+    top_stmts = tree.body if isinstance(tree, ast.Module) else []
+    module_factories = _collect_factories(top_stmts)
     hits: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        call_desc = ""
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in _SUBPROCESS_TEXT_CALL_NAMES
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in sub_mods
-        ):
-            call_desc = f"{node.func.value.id}.{node.func.attr}"
-        elif isinstance(node.func, ast.Name) and node.func.id in sub_funcs:
-            call_desc = f"subprocess.{sub_funcs[node.func.id]}"
-        if not call_desc:
-            continue
 
-        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+    def _check_call(
+        call: ast.Call,
+        local_aliases: dict[str, str],
+        local_dicts: dict[str, dict[str, ast.AST]],
+        class_factories: dict[str, str],
+    ) -> None:
+        call_desc = _resolve_target(call.func, local_aliases, module_factories, class_factories)
+        if not call_desc:
+            return
+        kw_map: dict[str, ast.AST] = {}
+        for kw in call.keywords:
+            if kw.arg is None:
+                if isinstance(kw.value, ast.Name) and kw.value.id in local_dicts:
+                    kw_map.update(local_dicts[kw.value.id])
+                else:
+                    inline = _extract_dict_literal_entries(kw.value, local_dicts)
+                    if inline:
+                        kw_map.update(inline)
+        for kw in call.keywords:
+            if kw.arg is not None:
+                kw_map[kw.arg] = kw.value
+
         text_mode_kw: str | None = None
-        for key in ("text", "universal_newlines"):
-            if key in kw_map:
-                val = kw_map[key]
-                if isinstance(val, ast.Constant) and val.value in (False, None):
-                    continue
+        for key in _SUBPROCESS_TEXT_MODE_KEYS:
+            if key in kw_map and not _is_falsy_constant(kw_map[key]):
                 text_mode_kw = key
                 break
         if text_mode_kw is None:
-            continue
+            return
+        if _is_missing_encoding_value(kw_map.get("encoding")):
+            hits.append((call.lineno, f"{call_desc}({text_mode_kw}=...) without explicit encoding="))
 
-        enc_node = kw_map.get("encoding")
-        if enc_node is None or (isinstance(enc_node, ast.Constant) and enc_node.value is None):
-            hits.append((node.lineno, f"{call_desc}({text_mode_kw}=...) without explicit encoding="))
+    def _visit_expr(
+        expr: ast.AST | None,
+        local_aliases: dict[str, str],
+        local_dicts: dict[str, dict[str, ast.AST]],
+        class_factories: dict[str, str],
+    ) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, ast.Call):
+            _check_call(expr, local_aliases, local_dicts, class_factories)
+        for child in ast.iter_child_nodes(expr):
+            _visit_expr(child, local_aliases, local_dicts, class_factories)
+
+    def _apply_binding(
+        target: ast.AST,
+        value: ast.AST | None,
+        local_aliases: dict[str, str],
+        local_dicts: dict[str, dict[str, ast.AST]],
+        class_factories: dict[str, str],
+    ) -> None:
+        if isinstance(target, ast.Name):
+            if value is None:
+                return
+            tgt = _resolve_target(value, local_aliases, module_factories, class_factories)
+            if tgt:
+                local_aliases[target.id] = tgt
+            else:
+                local_aliases.pop(target.id, None)
+            entries = _extract_dict_literal_entries(value, local_dicts)
+            if entries is not None:
+                local_dicts[target.id] = entries
+            elif isinstance(value, ast.IfExp):
+                ea = _extract_dict_literal_entries(value.body, local_dicts)
+                eb = _extract_dict_literal_entries(value.orelse, local_dicts)
+                if ea is not None and eb is not None:
+                    merged = _merge_branch_dicts({target.id: ea}, {target.id: eb})
+                    local_dicts[target.id] = merged.get(target.id, {})
+                else:
+                    local_dicts.pop(target.id, None)
+            else:
+                local_dicts.pop(target.id, None)
+        elif (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and isinstance(target.slice, ast.Constant)
+            and isinstance(target.slice.value, str)
+            and value is not None
+        ):
+            local_dicts.setdefault(target.value.id, {})[target.slice.value] = value
+
+    def _apply_dict_method_mutation(
+        expr: ast.AST,
+        local_dicts: dict[str, dict[str, ast.AST]],
+    ) -> None:
+        if not (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and isinstance(expr.func.value, ast.Name)
+        ):
+            return
+        var = expr.func.value.id
+        method = expr.func.attr
+        if method == "update":
+            d = local_dicts.setdefault(var, {})
+            if expr.args:
+                arg0 = expr.args[0]
+                if isinstance(arg0, ast.Name) and arg0.id in local_dicts:
+                    d.update(local_dicts[arg0.id])
+                else:
+                    sub = _extract_dict_literal_entries(arg0, local_dicts)
+                    if sub:
+                        d.update(sub)
+            for kw in expr.keywords:
+                if kw.arg is not None:
+                    d[kw.arg] = kw.value
+        elif (
+            method == "setdefault"
+            and len(expr.args) == 2
+            and isinstance(expr.args[0], ast.Constant)
+            and isinstance(expr.args[0].value, str)
+        ):
+            local_dicts.setdefault(var, {}).setdefault(expr.args[0].value, expr.args[1])
+        elif (
+            method == "pop"
+            and expr.args
+            and isinstance(expr.args[0], ast.Constant)
+            and isinstance(expr.args[0].value, str)
+            and var in local_dicts
+        ):
+            local_dicts[var].pop(expr.args[0].value, None)
+
+    def _visit_stmts(
+        stmts: list[ast.stmt],
+        local_aliases: dict[str, str],
+        local_dicts: dict[str, dict[str, ast.AST]],
+        class_factories: dict[str, str],
+    ) -> tuple[dict[str, str], dict[str, dict[str, ast.AST]]]:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    _visit_expr(dec, local_aliases, local_dicts, class_factories)
+                for dv in stmt.args.defaults:
+                    _visit_expr(dv, local_aliases, local_dicts, class_factories)
+                for dv in stmt.args.kw_defaults:
+                    _visit_expr(dv, local_aliases, local_dicts, class_factories)
+
+                child_aliases = dict(local_aliases)
+                child_dicts = {k: dict(v) for k, v in local_dicts.items()}
+                all_params = [*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs]
+                if stmt.args.vararg is not None:
+                    all_params.append(stmt.args.vararg)
+                if stmt.args.kwarg is not None:
+                    all_params.append(stmt.args.kwarg)
+                for arg in all_params:
+                    child_aliases.pop(arg.arg, None)
+                    child_dicts.pop(arg.arg, None)
+
+                pos_args = [*stmt.args.posonlyargs, *stmt.args.args]
+                pos_offset = len(pos_args) - len(stmt.args.defaults)
+                for arg, default_expr in zip(pos_args[pos_offset:], stmt.args.defaults):
+                    tgt = _resolve_target(default_expr, local_aliases, module_factories, class_factories)
+                    if tgt:
+                        child_aliases[arg.arg] = tgt
+                for arg, default_expr in zip(stmt.args.kwonlyargs, stmt.args.kw_defaults):
+                    if default_expr is not None:
+                        tgt = _resolve_target(default_expr, local_aliases, module_factories, class_factories)
+                        if tgt:
+                            child_aliases[arg.arg] = tgt
+
+                _visit_stmts(stmt.body, child_aliases, child_dicts, class_factories)
+            elif isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    _visit_expr(dec, local_aliases, local_dicts, class_factories)
+                for base in stmt.bases:
+                    _visit_expr(base, local_aliases, local_dicts, class_factories)
+                cls_factories = dict(class_factories)
+                cls_factories.update(_collect_factories(stmt.body))
+                _visit_stmts(
+                    stmt.body,
+                    dict(local_aliases),
+                    {k: dict(v) for k, v in local_dicts.items()},
+                    cls_factories,
+                )
+            elif isinstance(stmt, ast.Assign):
+                _visit_expr(stmt.value, local_aliases, local_dicts, class_factories)
+                for t in stmt.targets:
+                    _apply_binding(t, stmt.value, local_aliases, local_dicts, class_factories)
+            elif isinstance(stmt, ast.AnnAssign):
+                _visit_expr(stmt.value, local_aliases, local_dicts, class_factories)
+                _apply_binding(stmt.target, stmt.value, local_aliases, local_dicts, class_factories)
+            elif isinstance(stmt, ast.Delete):
+                for t in stmt.targets:
+                    if (
+                        isinstance(t, ast.Subscript)
+                        and isinstance(t.value, ast.Name)
+                        and isinstance(t.slice, ast.Constant)
+                        and isinstance(t.slice.value, str)
+                        and t.value.id in local_dicts
+                    ):
+                        local_dicts[t.value.id].pop(t.slice.value, None)
+            elif isinstance(stmt, ast.Expr):
+                _visit_expr(stmt.value, local_aliases, local_dicts, class_factories)
+                _apply_dict_method_mutation(stmt.value, local_dicts)
+            elif isinstance(stmt, ast.If):
+                _visit_expr(stmt.test, local_aliases, local_dicts, class_factories)
+                a_then, d_then = _visit_stmts(
+                    stmt.body,
+                    dict(local_aliases),
+                    {k: dict(v) for k, v in local_dicts.items()},
+                    class_factories,
+                )
+                a_else, d_else = _visit_stmts(
+                    stmt.orelse,
+                    dict(local_aliases),
+                    {k: dict(v) for k, v in local_dicts.items()},
+                    class_factories,
+                )
+                merged_aliases = dict(a_else)
+                merged_aliases.update(a_then)
+                local_aliases = merged_aliases
+                local_dicts = _merge_branch_dicts(d_then, d_else)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                if isinstance(stmt, ast.While):
+                    _visit_expr(stmt.test, local_aliases, local_dicts, class_factories)
+                else:
+                    _visit_expr(stmt.iter, local_aliases, local_dicts, class_factories)
+                pre_aliases = dict(local_aliases)
+                pre_dicts = {k: dict(v) for k, v in local_dicts.items()}
+                a_body, d_body = _visit_stmts(
+                    stmt.body,
+                    dict(local_aliases),
+                    {k: dict(v) for k, v in local_dicts.items()},
+                    class_factories,
+                )
+                a_else, d_else = _visit_stmts(stmt.orelse, pre_aliases, pre_dicts, class_factories)
+                merged_aliases = dict(a_else)
+                merged_aliases.update(a_body)
+                local_aliases = merged_aliases
+                local_dicts = _merge_branch_dicts(d_body, d_else)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _visit_expr(item.context_expr, local_aliases, local_dicts, class_factories)
+                local_aliases, local_dicts = _visit_stmts(
+                    stmt.body, local_aliases, local_dicts, class_factories
+                )
+            elif isinstance(stmt, ast.Try):
+                pre_aliases = dict(local_aliases)
+                pre_dicts = {k: dict(v) for k, v in local_dicts.items()}
+                local_aliases, local_dicts = _visit_stmts(
+                    stmt.body, local_aliases, local_dicts, class_factories
+                )
+                for h in stmt.handlers:
+                    _visit_stmts(
+                        h.body,
+                        dict(pre_aliases),
+                        {k: dict(v) for k, v in pre_dicts.items()},
+                        class_factories,
+                    )
+                local_aliases, local_dicts = _visit_stmts(
+                    stmt.orelse, local_aliases, local_dicts, class_factories
+                )
+                local_aliases, local_dicts = _visit_stmts(
+                    stmt.finalbody, local_aliases, local_dicts, class_factories
+                )
+            elif isinstance(stmt, ast.Match):
+                _visit_expr(stmt.subject, local_aliases, local_dicts, class_factories)
+                case_results = [
+                    _visit_stmts(
+                        c.body,
+                        dict(local_aliases),
+                        {k: dict(v) for k, v in local_dicts.items()},
+                        class_factories,
+                    )
+                    for c in stmt.cases
+                ]
+                if case_results:
+                    cur_a, cur_d = case_results[0]
+                    for ca, cd in case_results[1:]:
+                        cur_a = {**cur_a, **ca}
+                        cur_d = _merge_branch_dicts(cur_d, cd)
+                    local_aliases, local_dicts = cur_a, cur_d
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    _visit_expr(child, local_aliases, local_dicts, class_factories)
+        return local_aliases, local_dicts
+
+    if isinstance(tree, ast.Module):
+        _visit_stmts(tree.body, {}, {}, {})
+    else:
+        _visit_expr(tree, {}, {}, {})
     return hits
 
 
@@ -461,6 +872,21 @@ def _find_bare_posix_uid_killpg_uses(tree: ast.AST) -> list[tuple[int, str, bool
             for val in node.values:
                 _visit(val, cur_guards)
                 cur_guards = cur_guards | _extract_hasattr_os_guards(val, os_mods)
+            return
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) == 2
+            and not node.keywords
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in os_mods
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in _POSIX_UID_KILLPG_ATTRS
+        ):
+            attr = node.args[1].value
+            hits.append((node.lineno, attr, attr in active_guards))
             return
         if (
             isinstance(node, ast.Attribute)
@@ -545,13 +971,26 @@ class TestArchitectureBoundaries(unittest.TestCase):
             [],
         )
 
-        # Redline A self-checks: subprocess text/universal_newlines requires explicit encoding=
+        # Redline A self-checks: subprocess text/universal_newlines/errors requires explicit encoding=
+        # (including spawn_process_tree, local/default-arg aliases, factory helpers, and **kwargs dicts)
         for bad_sp in (
             "import subprocess\nsubprocess.run(['a'], text=True)",
             "import subprocess as sp\nsp.Popen(['a'], universal_newlines=True)",
             "from subprocess import check_output as co\nco(['a'], text=True)",
             "import subprocess\nsubprocess.check_call(['a'], text=True, encoding=None)",
             "import subprocess\nsubprocess.call(['a'], text=flag)",
+            "import subprocess\nsubprocess.run(['a'], capture_output=True, errors='replace')",
+            "import subprocess\nsubprocess.Popen(['a'], stdout=subprocess.PIPE, text=False, errors='strict')",
+            "import subprocess\nsubprocess.run(['a'], text=True, encoding='')",
+            "from . import _os_compat\n_os_compat.spawn_process_tree(['a'], text=True)",
+            "from ._os_compat import spawn_process_tree as spt\nspt(['a'], errors='replace')",
+            "import subprocess\ndef f(run_fn=None):\n    runner = subprocess.run if run_fn is None else run_fn\n    runner(['a'], text=True)",
+            "import subprocess\ndef f(subprocess_run=subprocess.run):\n    subprocess_run(['a'], text=True)",
+            "import subprocess\ndef f(popen_fn=subprocess.Popen):\n    popen_fn(['a'], errors='replace')",
+            "import subprocess\nclass C:\n    def _run(self): return subprocess.run\n    def f(self): self._run()(['a'], text=True)",
+            "import subprocess\ndef f():\n    kw = {'capture_output': True, 'text': True}\n    subprocess.run(['a'], **kw)",
+            "import subprocess\ndef f():\n    kw = {}\n    kw['text'] = True\n    subprocess.run(['a'], **kw)",
+            "import subprocess\ndef f(cond):\n    kw = {'text': True}\n    if cond:\n        kw['encoding'] = 'utf-8'\n    subprocess.run(['a'], **kw)",
         ):
             with self.subTest(bad_subprocess_text=bad_sp):
                 self.assertTrue(_find_subprocess_text_without_encoding(ast.parse(bad_sp)))
@@ -559,13 +998,24 @@ class TestArchitectureBoundaries(unittest.TestCase):
         for ok_sp in (
             "import subprocess\nsubprocess.run(['a'], text=True, encoding='utf-8')",
             "import subprocess as sp\nsp.Popen(['a'], universal_newlines=True, encoding='utf-8', errors='replace')",
+            "import subprocess\nsubprocess.run(['a'], capture_output=True, errors='replace', encoding='utf-8')",
+            "import subprocess\nsubprocess.run(['a'], text=False, errors=None)",
+            "import subprocess\nsubprocess.run(['a'], text=False, errors='')",
             "import subprocess\nsubprocess.run(['a'], text=False)",
             "import subprocess\nsubprocess.run(['a'])",
+            "from . import _os_compat\n_os_compat.spawn_process_tree(['a'], text=True, encoding='utf-8')",
+            "from . import _os_compat\n_os_compat.spawn_process_tree(['a'], stdout=1)",
+            "import subprocess\ndef f(run_fn=None):\n    runner = subprocess.run if run_fn is None else run_fn\n    runner(['a'], text=True, encoding='utf-8')",
+            "import subprocess\ndef f(subprocess_run=subprocess.run):\n    subprocess_run(['a'], text=True, encoding='utf-8')",
+            "import subprocess\nclass C:\n    def _run(self): return subprocess.run\n    def f(self): self._run()(['a'], text=True, encoding='utf-8')",
+            "import subprocess\ndef f():\n    kw = {'capture_output': True, 'text': True, 'encoding': 'utf-8'}\n    subprocess.run(['a'], **kw)",
+            "import subprocess\ndef f():\n    kw = {'text': True}\n    kw['encoding'] = 'utf-8'\n    subprocess.run(['a'], **kw)",
+            "import subprocess\ndef f():\n    kw = {'text': True}\n    subprocess.run(['a'], encoding='utf-8', **kw)",
         ):
             with self.subTest(ok_subprocess_text=ok_sp):
                 self.assertEqual(_find_subprocess_text_without_encoding(ast.parse(ok_sp)), [])
 
-        # Redline B self-checks: bare os.killpg / os.getuid / os.geteuid vs safe getattr / guarded hasattr
+        # Redline B self-checks: bare os.killpg / os.getuid / os.geteuid (incl. 2-arg getattr) vs safe 3-arg getattr / guarded hasattr
         self.assertEqual(
             _find_bare_posix_uid_killpg_uses(ast.parse("import os\nos.killpg(1, 9)")),
             [(2, "killpg", False)],
@@ -573,6 +1023,18 @@ class TestArchitectureBoundaries(unittest.TestCase):
         self.assertEqual(
             _find_bare_posix_uid_killpg_uses(ast.parse("import os as o\no.getuid()")),
             [(2, "getuid", False)],
+        )
+        self.assertEqual(
+            _find_bare_posix_uid_killpg_uses(ast.parse("import os\ngetattr(os, 'getuid')()")),
+            [(2, "getuid", False)],
+        )
+        self.assertEqual(
+            _find_bare_posix_uid_killpg_uses(ast.parse("import os as o\ngetattr(o, 'killpg')")),
+            [(2, "killpg", False)],
+        )
+        self.assertEqual(
+            _find_bare_posix_uid_killpg_uses(ast.parse("import os\nif hasattr(os, 'geteuid'):\n    getattr(os, 'geteuid')()")),
+            [(3, "geteuid", True)],
         )
         self.assertTrue(
             any(
@@ -584,7 +1046,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
         )
         self.assertEqual(
             _find_bare_posix_uid_killpg_uses(
-                ast.parse("import os\nfn = getattr(os, 'killpg', None)\nhasattr(os, 'getuid')")
+                ast.parse("import os\nfn = getattr(os, 'killpg', None)\nfn2 = getattr(os, 'getuid', lambda: 0)\nhasattr(os, 'getuid')")
             ),
             [],
         )

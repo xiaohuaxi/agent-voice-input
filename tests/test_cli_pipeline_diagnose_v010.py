@@ -1472,10 +1472,14 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             # 8. `_cmd_stop` aligned output: running vs already stopped
             (rt / "daemon.pid").write_text("999998\n", encoding="utf-8")
             stop_live_out = io.StringIO()
+            pid_probe_patch = (
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="gone")
+                if os.name == "nt"
+                else mock.patch.object(cli_run_mod.os, "kill", side_effect=ProcessLookupError(3, "gone"))
+            )
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value={"ok": True}),
-                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="gone"),
-                mock.patch.object(cli_run_mod.os, "kill", side_effect=ProcessLookupError(3, "gone")),
+                pid_probe_patch,
                 mock.patch("sys.stdout", stop_live_out),
             ):
                 self.assertEqual(cli_run_mod._cmd_stop({"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}), 0)

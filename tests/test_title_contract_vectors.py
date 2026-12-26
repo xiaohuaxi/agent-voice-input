@@ -56,11 +56,14 @@ _PS_REQUIRED_FUNCTIONS: tuple[str, ...] = (
 )
 
 
+_CI_TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes"})
+
+
 def _is_ci() -> bool:
     """Return True in CI environments where missing native differential tools must fail fast."""
-    return (
-        os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
-        or os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}
+    return any(
+        os.environ.get(var, "").strip().lower() in _CI_TRUTHY_VALUES
+        for var in ("CI", "GITHUB_ACTIONS", "AGENT_VOICE_INPUT_CI_NO_SKIP")
     )
 
 
@@ -637,36 +640,56 @@ class TestTitleContractVectors(unittest.TestCase):
                 self.assertEqual(pair_by_id[p["id"]]["match"], p["match"])
 
     def test_ci_forbids_silent_skip_when_windows_powershell_missing(self) -> None:
-        with (
-            mock.patch.object(sys, "platform", "win32"),
-            mock.patch.dict(os.environ, {"CI": "true", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""}, clear=False),
-            mock.patch(f"{__name__}._find_powershell_exe", return_value=None),
+        for ci_env in (
+            {"CI": "true", "GITHUB_ACTIONS": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""},
+            {"CI": "false", "GITHUB_ACTIONS": "true", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""},
+            {"CI": "", "GITHUB_ACTIONS": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": "1"},
         ):
-            with self.assertRaisesRegex(AssertionError, "powershell.exe"):
-                self.test_windows_powershell_win_shim_differential()
+            with self.subTest(ci_env=ci_env):
+                with (
+                    mock.patch.object(sys, "platform", "win32"),
+                    mock.patch.dict(os.environ, ci_env, clear=False),
+                    mock.patch(f"{__name__}._find_powershell_exe", return_value=None),
+                ):
+                    with self.assertRaisesRegex(AssertionError, "powershell.exe"):
+                        self.test_windows_powershell_win_shim_differential()
 
         with (
             mock.patch.object(sys, "platform", "win32"),
-            mock.patch.dict(os.environ, {"CI": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""}, clear=False),
+            mock.patch.dict(
+                os.environ,
+                {"CI": "", "GITHUB_ACTIONS": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""},
+                clear=False,
+            ),
             mock.patch(f"{__name__}._find_powershell_exe", return_value=None),
         ):
             with self.assertRaises(unittest.SkipTest):
                 self.test_windows_powershell_win_shim_differential()
 
     def test_ci_forbids_silent_skip_when_macos_swiftc_or_osascript_missing(self) -> None:
-        with (
-            mock.patch.object(sys, "platform", "darwin"),
-            mock.patch.dict(os.environ, {"CI": "true", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""}, clear=False),
-            mock.patch.object(shutil, "which", return_value=None),
+        for ci_env in (
+            {"CI": "true", "GITHUB_ACTIONS": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""},
+            {"CI": "false", "GITHUB_ACTIONS": "true", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""},
+            {"CI": "", "GITHUB_ACTIONS": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": "yes"},
         ):
-            with self.assertRaisesRegex(AssertionError, "swiftc"):
-                self.test_macos_swift_window_probe_differential()
-            with self.assertRaisesRegex(AssertionError, "osascript"):
-                self.test_macos_ghostty_jxa_differential()
+            with self.subTest(ci_env=ci_env):
+                with (
+                    mock.patch.object(sys, "platform", "darwin"),
+                    mock.patch.dict(os.environ, ci_env, clear=False),
+                    mock.patch.object(shutil, "which", return_value=None),
+                ):
+                    with self.assertRaisesRegex(AssertionError, "swiftc"):
+                        self.test_macos_swift_window_probe_differential()
+                    with self.assertRaisesRegex(AssertionError, "osascript"):
+                        self.test_macos_ghostty_jxa_differential()
 
         with (
             mock.patch.object(sys, "platform", "darwin"),
-            mock.patch.dict(os.environ, {"CI": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""}, clear=False),
+            mock.patch.dict(
+                os.environ,
+                {"CI": "", "GITHUB_ACTIONS": "", "AGENT_VOICE_INPUT_CI_NO_SKIP": ""},
+                clear=False,
+            ),
             mock.patch.object(shutil, "which", return_value=None),
         ):
             with self.assertRaises(unittest.SkipTest):

@@ -637,6 +637,35 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             def test_boom(self) -> None:
                 self.fail("expected failure")
 
+        class _MixedPassAndTwoSkipsCase(unittest.TestCase):
+            def test_ok(self) -> None:
+                self.assertTrue(True)
+
+            @unittest.skip("skip one")
+            def test_skip_one(self) -> None:
+                self.fail("unreachable")
+
+            @unittest.skip("skip two")
+            def test_skip_two(self) -> None:
+                self.fail("unreachable")
+
+        class _WholeClassSkippedWithMultiTests(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls) -> None:
+                raise unittest.SkipTest("whole class skipped via setUpClass")
+
+            def test_skipped_a(self) -> None:
+                self.fail("unreachable")
+
+            def test_skipped_b(self) -> None:
+                self.fail("unreachable")
+
+            def test_skipped_c(self) -> None:
+                self.fail("unreachable")
+
+            def test_skipped_d(self) -> None:
+                self.fail("unreachable")
+
         fake_mods: dict[str, types.ModuleType] = {}
         for name, cls in (
             ("_avi_fake_win_ci_ok", _OkCase),
@@ -650,6 +679,7 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             ("_avi_fake_win_ci_fail_td", _FailAndTearDownErrCase),
             ("_avi_fake_win_ci_empty", None),
             ("_avi_fake_win_ci_fail", _FailCase),
+            ("_avi_fake_win_ci_two_skips", _MixedPassAndTwoSkipsCase),
         ):
             m = types.ModuleType(name)
             if cls is not None:
@@ -667,6 +697,12 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
                 setattr(m, "setUpModule", _skip_module)
             fake_mods[name] = m
 
+        # Multi-class module: one normal passing class + one class skipped wholesale in setUpClass (4 tests)
+        m_partial_cls = types.ModuleType("_avi_fake_win_ci_partial_setupclass_skip")
+        setattr(m_partial_cls, "_OkCase", _OkCase)
+        setattr(m_partial_cls, "_WholeClassSkippedWithMultiTests", _WholeClassSkippedWithMultiTests)
+        fake_mods["_avi_fake_win_ci_partial_setupclass_skip"] = m_partial_cls
+
         with mock.patch.dict(sys.modules, fake_mods):
             # 1. Passing module -> rc=0, [OK]
             out_ok, err_ok, runner_ok = io.StringIO(), io.StringIO(), io.StringIO()
@@ -675,7 +711,10 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             )
             self.assertEqual(rc_ok, 0)
             self.assertEqual([r.status for r in reps_ok], ["OK"])
-            self.assertIn("[OK] _avi_fake_win_ci_ok: discovered=1 ran=1 executed=1 skipped=0", out_ok.getvalue())
+            self.assertIn(
+                "[OK] _avi_fake_win_ci_ok: discovered=1 ran=1 executed=1 skipped=0 effective_skipped=0",
+                out_ok.getvalue(),
+            )
 
             # 2. Full-module skip (decorator, setUpClass, setUpModule, all-skipped subTests, or empty) -> rc=2, executed=0, [ZERO-EXEC]
             for bad_name in (
@@ -709,8 +748,9 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             self.assertEqual([r.status for r in reps_m], ["OK"])
             self.assertEqual(reps_m[0].executed, 1)
             self.assertEqual(reps_m[0].skipped, 1)
+            self.assertEqual(reps_m[0].effective_skipped, 1)
 
-            # 3b. Per-module skip ceiling exceeded (default cap 0 or explicit cap exceeded) -> rc=3, [SKIP-EXCEEDED]
+            # 3b. Per-module skip ceiling exceeded (default cap 0 or explicit non-zero cap exceeded) -> rc=3, [SKIP-EXCEEDED]
             out_se0, err_se0, runner_se0 = io.StringIO(), io.StringIO(), io.StringIO()
             rc_se0, reps_se0 = runner_mod.run_modules(
                 ["_avi_fake_win_ci_sub_mixed"],
@@ -723,10 +763,57 @@ class TestWindowsCiRunnerPerModuleGate(unittest.TestCase):
             self.assertEqual([r.status for r in reps_se0], ["SKIP-EXCEEDED"])
             self.assertEqual(reps_se0[0].executed, 1)
             self.assertEqual(reps_se0[0].skipped, 1)
+            self.assertEqual(reps_se0[0].effective_skipped, 1)
             self.assertEqual(reps_se0[0].max_skipped, 0)
             self.assertIn("[SKIP-EXCEEDED] _avi_fake_win_ci_sub_mixed:", out_se0.getvalue())
             self.assertIn("skip ceiling exceeded", err_se0.getvalue())
             self.assertIn("_avi_fake_win_ci_sub_mixed (1 > 0)", err_se0.getvalue())
+
+            out_se1, err_se1, runner_se1 = io.StringIO(), io.StringIO(), io.StringIO()
+            rc_se1, reps_se1 = runner_mod.run_modules(
+                ["_avi_fake_win_ci_two_skips"],
+                verbosity=0,
+                stream=runner_se1,
+                out=out_se1,
+                err=err_se1,
+                max_skipped_by_module={"_avi_fake_win_ci_two_skips": 1},
+            )
+            self.assertEqual(rc_se1, 3, (out_se1.getvalue(), err_se1.getvalue()))
+            self.assertEqual([r.status for r in reps_se1], ["SKIP-EXCEEDED"])
+            self.assertEqual(reps_se1[0].discovered, 3)
+            self.assertEqual(reps_se1[0].ran, 3)
+            self.assertEqual(reps_se1[0].executed, 1)
+            self.assertEqual(reps_se1[0].skipped, 2)
+            self.assertEqual(reps_se1[0].effective_skipped, 2)
+            self.assertIn("_avi_fake_win_ci_two_skips (2 > 1)", err_se1.getvalue())
+
+            # 3c. Multi-class module where one class passes and another skips wholesale in setUpClass:
+            # raw result.skipped is only 1, while ran=1 < discovered=5 and effective_skipped=4.
+            # MUST fail with rc=3 [SKIP-EXCEEDED] even when cap >= raw skipped (2) or cap >= effective_skipped (10).
+            for cap in (2, 10):
+                with self.subTest(partial_setupclass_cap=cap):
+                    out_ps, err_ps, runner_ps = io.StringIO(), io.StringIO(), io.StringIO()
+                    rc_ps, reps_ps = runner_mod.run_modules(
+                        ["_avi_fake_win_ci_partial_setupclass_skip"],
+                        verbosity=0,
+                        stream=runner_ps,
+                        out=out_ps,
+                        err=err_ps,
+                        max_skipped_by_module={"_avi_fake_win_ci_partial_setupclass_skip": cap},
+                    )
+                    self.assertEqual(rc_ps, 3, (out_ps.getvalue(), err_ps.getvalue()))
+                    self.assertEqual([r.status for r in reps_ps], ["SKIP-EXCEEDED"])
+                    self.assertEqual(reps_ps[0].discovered, 5)
+                    self.assertEqual(reps_ps[0].ran, 1)
+                    self.assertEqual(reps_ps[0].executed, 1)
+                    self.assertEqual(reps_ps[0].skipped, 1)
+                    self.assertEqual(reps_ps[0].effective_skipped, 4)
+                    self.assertIn(
+                        "[SKIP-EXCEEDED] _avi_fake_win_ci_partial_setupclass_skip: "
+                        f"discovered=5 ran=1 executed=1 skipped=1 effective_skipped=4 max_skipped={cap}",
+                        out_ps.getvalue(),
+                    )
+                    self.assertIn("ran=1 < discovered=5", err_ps.getvalue())
 
             # 4. subTest assertion failure -> rc=1, executed=1, failures=1, [FAIL]
             out_sf, err_sf, runner_sf = io.StringIO(), io.StringIO(), io.StringIO()
