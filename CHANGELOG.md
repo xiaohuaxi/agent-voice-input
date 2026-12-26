@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.9] - 2026-12-26
+
+> Note: `0.30.8` was not published to PyPI or GitHub Releases because Windows CI uncovered a pre-existing async `failed/` stash test race after `handle_cancel`; `0.30.9` carries forward all routing and diagnostics hardening from `0.30.8` alongside the test synchronization fix below.
+
+### Fixed
+- **Deterministic post-cancel `failed/` stash synchronization in pipeline tests (`tests/test_phase3b_linear_pipeline.py`, `tests/test_refiner_and_daemon.py`)**:
+  - Waited for cancelled pipeline workers to finish draining and stashing (`_raw_pending_count_locked() == 0 and _active_workers == 0`) across 4 post-`handle_cancel` assertions in `tests/test_phase3b_linear_pipeline.py` and `tests/test_refiner_and_daemon.py` before inspecting `failed/`, eliminating async stash race flakiness on CI runners.
+
 ## [0.30.8] - 2026-12-26
 
 ### Fixed
