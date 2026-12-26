@@ -4000,6 +4000,11 @@ class TestCodexCliDoctorHints(unittest.TestCase):
                 ),
                 mock.patch.object(
                     codex_mod.CodexCliRefiner,
+                    "_ensure_empty_workdir",
+                    return_value=Path(td),
+                ),
+                mock.patch.object(
+                    codex_mod.CodexCliRefiner,
                     "_run_app_server_session",
                     side_effect=codex_mod._CodexCliRpcError(err_msg, source=err_src),
                 ),

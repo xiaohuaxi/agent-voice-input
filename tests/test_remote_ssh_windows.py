@@ -805,11 +805,17 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
                         enable_multiplexing=False,
                     )
                     pid_file = td_path / f"cp_{action}.pid"
+                    pid_tmp = td_path / f"cp_{action}.pid.tmp"
                     ack_file = td_path / f"cp_{action}.ack"
+                    ack_tmp = td_path / f"cp_{action}.ack.tmp"
                     helper_code = (
                         "import os, pathlib, signal, time; "
-                        f"signal.signal(signal.SIGUSR1, lambda *_: (pathlib.Path({str(ack_file)!r}).write_text('alive', encoding='utf-8'), os._exit(0))); "
-                        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+                        f"signal.signal(signal.SIGUSR1, lambda *_: ("
+                        f"pathlib.Path({str(ack_tmp)!r}).write_text('alive', encoding='utf-8'), "
+                        f"os.replace({str(ack_tmp)!r}, {str(ack_file)!r}), "
+                        "os._exit(0))); "
+                        f"pathlib.Path({str(pid_tmp)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+                        f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r}); "
                         "time.sleep(10)"
                     )
                     root_script = (
@@ -832,6 +838,7 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
                         return real_decode(raw)
 
                     helper_pid = 0
+                    worker: threading.Thread | None = None
                     try:
                         with (
                             mock.patch.object(remote_ssh, "resolve_ssh_executable", return_value=sys.executable),
@@ -849,16 +856,22 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
                                 daemon=True,
                             )
                             worker.start()
-                            self.assertTrue(in_decode.wait(timeout=3.0), f"{action}: probe did not reach decode")
-                            with mgr._lock:
-                                self.assertEqual(len(mgr._active_procs), 1)
-                            if action == "cancel_prefetch":
-                                mgr.cancel_prefetch(seq_id=None)
-                            else:
-                                mgr.close()
-                            allow_finish.set()
-                            worker.join(timeout=3.0)
-                            self.assertFalse(worker.is_alive())
+                            try:
+                                self.assertTrue(in_decode.wait(timeout=3.0), f"{action}: probe did not reach decode")
+                                with mgr._lock:
+                                    self.assertEqual(len(mgr._active_procs), 1)
+                                if action == "cancel_prefetch":
+                                    mgr.cancel_prefetch(seq_id=None)
+                                else:
+                                    mgr.close()
+                                allow_finish.set()
+                                worker.join(timeout=3.0)
+                                self.assertFalse(worker.is_alive())
+                            finally:
+                                allow_finish.set()
+                                if worker.is_alive():
+                                    mgr.close()
+                                    worker.join(timeout=3.0)
 
                         self.assertEqual(len(result_box), 1)
                         resp, err, _, aborted = result_box[0]
@@ -883,11 +896,27 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
                     finally:
                         allow_finish.set()
                         mgr.close()
-                        if helper_pid > 0:
+                        if worker is not None and worker.is_alive():
+                            worker.join(timeout=3.0)
+                        if helper_pid <= 0 and pid_file.exists():
                             try:
-                                os.kill(helper_pid, signal.SIGKILL)
-                            except ProcessLookupError:
-                                pass
+                                helper_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                            except (OSError, ValueError):
+                                helper_pid = 0
+                        if helper_pid > 0:
+                            for sig in (signal.SIGTERM, signal.SIGKILL):
+                                try:
+                                    os.kill(helper_pid, sig)
+                                except ProcessLookupError:
+                                    break
+                                if sig == signal.SIGTERM:
+                                    term_dl = time.monotonic() + 0.5
+                                    while time.monotonic() < term_dl:
+                                        try:
+                                            os.kill(helper_pid, 0)
+                                        except ProcessLookupError:
+                                            break
+                                        time.sleep(0.01)
 
 
 if __name__ == "__main__":
