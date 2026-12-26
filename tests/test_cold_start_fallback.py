@@ -5942,12 +5942,17 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            t0 = time.monotonic()
-            res = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home, max_scan_sec=2.0)
-            elapsed = time.monotonic() - t0
+            with (
+                patch.object(rp_mod.time, "monotonic", return_value=0.0),
+                patch.object(
+                    rp_mod, "_classify_agy_db_row_veto", wraps=rp_mod._classify_agy_db_row_veto
+                ) as spy_classify,
+            ):
+                res = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home, max_scan_sec=2.0)
             self.assertEqual(res.status, "complete")
             self.assertEqual([c["session_id"] for c in res.candidates], [root_cid])
-            self.assertLess(elapsed, 2.0)
+            # SQL LIKE filter rejects all 16,000 unrelated rows before Python row classification
+            self.assertLessEqual(spy_classify.call_count, 2)
 
             # Part B: When AGY hits scan_incomplete, healthy Claude candidate still provides Layer 2 prior
             # body on BOTH local and remote paths while keeping checked=False & needs_retry=True;
@@ -6523,14 +6528,21 @@ class TestR3ColdReviewFixes(unittest.TestCase):
                 ],
             )
             conn.commit()
-            res_a = rp_mod.discover_cli_prior_sessions_with_status(
-                str(repo), home=home, max_scan_sec=0.20, file_cache=None
-            )
+            with (
+                patch.object(rp_mod.time, "monotonic", return_value=0.0),
+                patch.object(
+                    rp_mod, "_classify_agy_db_row_veto", wraps=rp_mod._classify_agy_db_row_veto
+                ) as spy_classify_a,
+            ):
+                res_a = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20, file_cache=None
+                )
             self.assertEqual(res_a.status, "complete")
             self.assertEqual([c["session_id"] for c in res_a.candidates], [cl_sid])
+            self.assertEqual(spy_classify_a.call_count, 0)
 
             # Part B: Even when AGY hits its own bounded sub-budget timeout (16,000 exact-basename collisions
-            # `/other_i/app` with tight clock), cold-cached Claude (file_cache=None!) STILL gets deep-read!
+            # `/other_i/app` with controlled clock), cold-cached Claude (file_cache=None!) STILL gets deep-read!
             conn.execute("DELETE FROM conversation_summaries")
             conn.executemany(
                 "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
@@ -6542,10 +6554,23 @@ class TestR3ColdReviewFixes(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # Real wall clock with 0.02s total (agy_budget gets 0.008s, outer keeps 0.012s for cold Claude deep read!)
-            res_b = rp_mod.discover_cli_prior_sessions_with_status(
-                str(repo), home=home, max_scan_sec=0.05, file_cache=None
-            )
+            # Controlled clock with 0.05s total (deep_reserve=0.0125s, agy_budget=0.025s):
+            # AGY burns past its 0.025s sub-budget to t=0.03s while outer keeps 0.02s for cold Claude deep-read!
+            clock_b = {"t": 0.0}
+            orig_classify = rp_mod._classify_agy_db_row_veto
+
+            def _slow_agy_classify(*args: Any, **kwargs: Any) -> Any:
+                clock_b["t"] = 0.03
+                return orig_classify(*args, **kwargs)
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock_b["t"]),
+                patch.object(rp_mod, "_classify_agy_db_row_veto", side_effect=_slow_agy_classify),
+            ):
+                res_b = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.05, file_cache=None
+                )
+            self.assertEqual(res_b.status, "scan_incomplete")
             self.assertEqual([c["session_id"] for c in res_b.candidates], [cl_sid])
 
     @unittest.skipIf(os.name == "nt", "POSIX symlink alias resolution only")
@@ -7402,7 +7427,12 @@ class TestR5ColdReviewFixes(unittest.TestCase):
                 _make_rich_turns("HealthyNewerAgyPrior", pairs=2, pad_chars=650),
                 mtime=now - 2,
             )
-            res3 = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home, max_scan_sec=1.0)
+            clock["t"] = 0.0
+            with patch.object(rp_mod.time, "monotonic", side_effect=_fake_monotonic):
+                res3 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=1.0
+                )
+            self.assertEqual(res3.status, "complete")
             self.assertEqual([c["session_id"] for c in res3.candidates], [agy_cid, cl_sid])
 
 

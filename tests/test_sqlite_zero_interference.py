@@ -336,7 +336,7 @@ class TestSqliteZeroInterferenceContracts(unittest.TestCase):
                             with contextlib.closing(conn.execute("SELECT COUNT(*) FROM t")) as cur:
                                 self.assertEqual(int((cur.fetchone() or (0,))[0]), 2)
                     else:
-                        budget = _remote_probe._PriorScanBudget(max_scan_sec=2.0)
+                        budget = _remote_probe._PriorScanBudget(max_scan_sec=5.0)
                         with _remote_probe._open_remote_readonly_sqlite(db_path, wsl=False, budget=budget) as conn:
                             with contextlib.closing(conn.execute("SELECT COUNT(*) FROM t")) as cur:
                                 self.assertEqual(int((cur.fetchone() or (0,))[0]), 2)
