@@ -419,11 +419,13 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
                 with (
                     mock.patch.object(remote_ssh, "resolve_ssh_executable", return_value=sys.executable),
                     mock.patch.object(remote_ssh, "ensure_secure_dir") as mock_ensure,
+                    mock.patch.object(remote_ssh._os_compat, "spawn_process_tree") as mock_spawn,
                 ):
                     resp2, err2, _, aborted2 = mgr._run_ssh_probe_once(
                         hcfg, {"v": 1}, abort_evt=pre_abort
                     )
                 mock_ensure.assert_not_called()
+                mock_spawn.assert_not_called()
                 self.assertIsNone(resp2)
                 self.assertEqual(err2, "aborted")
                 self.assertTrue(aborted2)
@@ -782,6 +784,110 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
                             pass
             finally:
                 mgr.close()
+
+    @unittest.skipIf(os.name == "nt", "POSIX ControlPersist concurrent cancel/close regression")
+    def test_posix_external_cancel_and_close_preserve_clean_control_persist_helper(self) -> None:
+        """R3 P1-1: cancel_prefetch(None) and close() during post-rc==0 decode MUST NOT kill ControlPersist helper."""
+        hcfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
+        rem_cfg = RemoteConfig(timeout_ms=1500, hosts=(hcfg,))
+        framed_ok = _remote_probe.pack_probe_stdout({"ok": True, "pong": True})
+        real_decode = remote_ssh.decode_probe_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for action in ("cancel_prefetch", "close"):
+                with self.subTest(action=action):
+                    mgr = RemoteSshManager(
+                        rem_cfg,
+                        env={"PATH": "/usr/bin"},
+                        runtime_dir=td_path,
+                        hard_timeout_sec=2.0,
+                        enable_multiplexing=False,
+                    )
+                    pid_file = td_path / f"cp_{action}.pid"
+                    ack_file = td_path / f"cp_{action}.ack"
+                    helper_code = (
+                        "import os, pathlib, signal, time; "
+                        f"signal.signal(signal.SIGUSR1, lambda *_: (pathlib.Path({str(ack_file)!r}).write_text('alive', encoding='utf-8'), os._exit(0))); "
+                        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+                        "time.sleep(10)"
+                    )
+                    root_script = (
+                        "import pathlib, subprocess, sys, time; "
+                        f"p = subprocess.Popen([sys.executable, '-c', {helper_code!r}], "
+                        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                        f"dl = time.monotonic() + 2.0\n"
+                        f"while not pathlib.Path({str(pid_file)!r}).exists() and time.monotonic() < dl: time.sleep(0.01)\n"
+                        f"sys.stdout.buffer.write({framed_ok!r}); sys.stdout.buffer.flush(); "
+                        "sys.exit(0)"
+                    )
+
+                    in_decode = threading.Event()
+                    allow_finish = threading.Event()
+                    result_box: list[tuple[dict[str, object] | None, str, bool, bool]] = []
+
+                    def _paused_decode(raw: bytes) -> dict[str, object]:
+                        in_decode.set()
+                        allow_finish.wait(timeout=3.0)
+                        return real_decode(raw)
+
+                    helper_pid = 0
+                    try:
+                        with (
+                            mock.patch.object(remote_ssh, "resolve_ssh_executable", return_value=sys.executable),
+                            mock.patch.object(
+                                remote_ssh,
+                                "build_safe_ssh_argv",
+                                return_value=[sys.executable, "-c", root_script],
+                            ),
+                            mock.patch.object(remote_ssh, "decode_probe_stdout", side_effect=_paused_decode),
+                        ):
+                            worker = threading.Thread(
+                                target=lambda: result_box.append(
+                                    mgr._run_ssh_probe_once(hcfg, {"v": 1}, timeout_sec=2.0)
+                                ),
+                                daemon=True,
+                            )
+                            worker.start()
+                            self.assertTrue(in_decode.wait(timeout=3.0), f"{action}: probe did not reach decode")
+                            with mgr._lock:
+                                self.assertEqual(len(mgr._active_procs), 1)
+                            if action == "cancel_prefetch":
+                                mgr.cancel_prefetch(seq_id=None)
+                            else:
+                                mgr.close()
+                            allow_finish.set()
+                            worker.join(timeout=3.0)
+                            self.assertFalse(worker.is_alive())
+
+                        self.assertEqual(len(result_box), 1)
+                        resp, err, _, aborted = result_box[0]
+                        self.assertIsNotNone(resp)
+                        assert resp is not None
+                        self.assertTrue(resp["ok"])
+                        self.assertEqual(err, "")
+                        self.assertFalse(aborted)
+                        with mgr._lock:
+                            self.assertEqual(len(mgr._active_procs), 0)
+
+                        helper_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                        os.kill(helper_pid, signal.SIGUSR1)
+                        ack_dl = time.monotonic() + 2.0
+                        while not ack_file.exists() and time.monotonic() < ack_dl:
+                            time.sleep(0.01)
+                        self.assertTrue(
+                            ack_file.exists(),
+                            f"{action} killed live ControlPersist helper (pid={helper_pid})",
+                        )
+                        self.assertEqual(ack_file.read_text(encoding="utf-8"), "alive")
+                    finally:
+                        allow_finish.set()
+                        mgr.close()
+                        if helper_pid > 0:
+                            try:
+                                os.kill(helper_pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
 
 
 if __name__ == "__main__":

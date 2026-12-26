@@ -1117,7 +1117,7 @@ class RemoteSshManager:
             with self._lock:
                 procs = list(self._active_procs)
             for p in procs:
-                _terminate_and_reap_proc(p, terminate_residual=True, close_tree=False)
+                _terminate_and_reap_proc(p, terminate_residual=False, close_tree=False)
         else:
             for job in to_abort:
                 if job.thread is not None and job.thread.is_alive():
@@ -1161,7 +1161,7 @@ class RemoteSshManager:
             threads = [t for t in self._bg_threads if t.is_alive()]
             self._completed.clear()
         for p in procs:
-            _terminate_and_reap_proc(p, terminate_residual=True, close_tree=False)
+            _terminate_and_reap_proc(p, terminate_residual=False, close_tree=False)
         cur = threading.current_thread()
         deadline = time.monotonic() + 1.5
         for th in threads:

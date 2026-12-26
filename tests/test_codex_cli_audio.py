@@ -3953,16 +3953,19 @@ class TestCodexCliDoctorHints(unittest.TestCase):
         )
 
         # 4. Both upstream error and doctor Fix hint spell out setting provider="codex-cli" and model
+        #    AND survive the real 160-char truncation in CodexCliAudioProvider.probe_ping -> doctor --ping.
+        from contextlib import redirect_stdout
+
         audio_a = codex_mod._CodexModelInfo(
-            model="audio-alpha",
-            id="audio-alpha",
+            model="audio-alpha-preview-2026",
+            id="audio-alpha-preview-2026",
             default_effort="low",
             supported_efforts=("low",),
             input_modalities=("text", "audio"),
         )
         audio_b = codex_mod._CodexModelInfo(
-            model="audio-beta",
-            id="audio-beta",
+            model="audio-beta-preview-2026",
+            id="audio-beta-preview-2026",
             default_effort="low",
             supported_efforts=("low",),
             input_modalities=("text", "audio"),
@@ -3972,17 +3975,49 @@ class TestCodexCliDoctorHints(unittest.TestCase):
         )
         self.assertIsNone(chosen)
         self.assertEqual(err_src, "config")
+        self.assertGreater(len(err_msg), 160)
         self.assertIn('[asr] provider = "codex-cli"', err_msg)
         self.assertIn('model = "<audio-model>"', err_msg)
-        with mock.patch.object(_os_compat, "is_windows", return_value=False):
-            fix_hint = cli_doctor._ping_failure_fix_hint(
-                f"FAIL (50ms: {err_msg})", provider="codex-cli", env=env, cfg=cfg_auto, stage="asr"
+        with tempfile.TemporaryDirectory() as td:
+            doc_env = {"HOME": td}
+            st = cli_doctor._DoctorState(
+                cfg=cfg_auto,
+                env=doc_env,
+                creds=creds,
+                rt_dir=Path(td),
+                as_json=True,
+                all_secrets=(),
+                platform_kind="linux",
+                asr_ready=True,
+                eff_asr="codex-cli",
+                eff_asr_model="",
+                ref_ping_needed=False,
             )
-        self.assertIsNotNone(fix_hint)
-        assert fix_hint is not None
-        self.assertIn('provider = "codex-cli"', fix_hint)
-        self.assertIn('model = "<audio-model>"', fix_hint)
-        self.assertIn("[asr]", fix_hint)
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=False),
+                mock.patch.object(
+                    codex_mod, "inspect_codex_bin", return_value=("/usr/local/bin/codex", "")
+                ),
+                mock.patch.object(
+                    codex_mod.CodexCliRefiner,
+                    "_run_app_server_session",
+                    side_effect=codex_mod._CodexCliRpcError(err_msg, source=err_src),
+                ),
+            ):
+                cli_doctor._doctor_run_pings(st, ping=True, remote_ping=False, transport=None)
+                json_buf = io.StringIO()
+                with redirect_stdout(json_buf):
+                    cli_doctor._doctor_emit_json_report(st, include_ping=True)
+
+            report = json.loads(json_buf.getvalue())
+            self.assertEqual(report["ping"]["asr"]["status"], "FAIL")
+            ping_detail = report["ping"]["asr"]["detail"]
+            self.assertIn('[asr] provider = "codex-cli"', ping_detail)
+            self.assertIn('model = "<audio-model>"', ping_detail)
+            joined_fixes = "\n".join(report["fixes"])
+            self.assertIn('provider = "codex-cli"', joined_fixes)
+            self.assertIn('model = "<audio-model>"', joined_fixes)
+            self.assertIn("[asr]", joined_fixes)
 
     def test_doctor_ping_single_hop_asr_detail_and_fixes_never_leak_refiner_advice(self) -> None:
         """P1-4 regression: doctor --ping for asr.provider=codex-cli keeps text, JSON detail, and fixes stage-pure."""

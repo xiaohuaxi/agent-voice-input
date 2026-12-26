@@ -1148,7 +1148,10 @@ aliases = ["gpu01", "prod-linux"]
             finally:
                 tracker.close()
 
-    def test_daemon_async_prefetch_400ms_timeout_breaker_cancel_and_doctor(self) -> None:
+    @mock.patch("agent_voice_input.remote_ssh.ensure_secure_dir")
+    def test_daemon_async_prefetch_400ms_timeout_breaker_cancel_and_doctor(
+        self, _mock_ensure_dir: Any
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             lhome, lrt = root / "lhome", root / "lrt"
@@ -1500,7 +1503,8 @@ sys.exit(p.returncode)
             with self.assertRaisesRegex(RuntimeError, "No Linux graphical desktop session detected"):
                 create_platform(Config(), env={})
 
-    def test_codex_cold_review_regressions(self) -> None:
+    @mock.patch("agent_voice_input.remote_ssh.ensure_secure_dir")
+    def test_codex_cold_review_regressions(self, _mock_ensure_dir: Any) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rhome = root / "rhome"

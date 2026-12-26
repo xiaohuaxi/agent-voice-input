@@ -347,7 +347,9 @@ class TestTranscribeProtocolValidation(unittest.TestCase):
         )
         tok = CancelToken()
         tok.cancel("cancelled")
-        res = transcribe.transcribe_audio(_make_speech_wav(0.5), "wav", cancel_token=tok)
+        with mock.patch.object(transcribe, "create_asr_provider") as mock_create_asr:
+            res = transcribe.transcribe_audio(_make_speech_wav(0.5), "wav", cancel_token=tok)
+        mock_create_asr.assert_not_called()
         self.assertEqual(res["error_code"], "cancelled")
         self.assertEqual(transcribe.exit_code_for_response(res), transcribe.EXIT_ERROR)
 
@@ -783,8 +785,10 @@ class TestBoundedAudioDecode(unittest.TestCase):
         # Direct boundary checks: pre-cancelled, unsupported format, empty, oversized
         tok_pre = CancelToken()
         tok_pre.cancel("cancelled")
-        with self.assertRaises(OperationCancelled):
-            audio_proc.decode_audio_bytes_to_wav(b"mp3data", "mp3", cancel_token=tok_pre)
+        with mock.patch.object(audio_proc._os_compat, "spawn_process_tree") as mock_spawn:
+            with self.assertRaises(OperationCancelled):
+                audio_proc.decode_audio_bytes_to_wav(b"mp3data", "mp3", cancel_token=tok_pre)
+        mock_spawn.assert_not_called()
         with self.assertRaises(audio_proc.AudioError) as cm:
             audio_proc.decode_audio_bytes_to_wav(b"data", "flac")
         self.assertEqual(cm.exception.code, "unsupported_audio_format")
