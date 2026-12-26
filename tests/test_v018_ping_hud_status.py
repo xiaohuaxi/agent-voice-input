@@ -850,6 +850,8 @@ class StatusContractAndJsonCleanupTests(unittest.TestCase):
         self.assertIn("recording (seq=3)", cli_mod._format_control_action_human("toggle", {"ok": True, "state": "recording", "seq_id": 3}))
         self.assertIn("toggle failed (busy)", cli_mod._format_control_action_human("toggle", {"ok": False, "error": "busy"}))
         self.assertIn("cancelled (seq=2,3, state=idle)", cli_mod._format_control_action_human("cancel", {"ok": True, "cancelled_ids": [2, 3], "state": "idle"}))
+        self.assertIn("dismissed active alert (state=idle)", cli_mod._format_control_action_human("cancel", {"ok": True, "dismissed_toast": True, "cancelled_ids": [], "state": "idle"}))
+        self.assertIn("dismissed active alert", cli_mod._format_control_action_human("cancel", {"ok": True, "dismissed_toast": True, "cancelled_ids": []}))
         self.assertIn("not cancelled (nothing active, state=idle)", cli_mod._format_control_action_human("cancel", {"ok": True, "cancelled_ids": [], "state": "idle"}))
         self.assertIn("cancel failed (boom)", cli_mod._format_control_action_human("cancel", {"ok": False, "error": "boom"}))
 

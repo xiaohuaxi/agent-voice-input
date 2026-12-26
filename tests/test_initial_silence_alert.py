@@ -77,6 +77,7 @@ class _FakeDaemonPlatform:
 
     def __init__(self, *, support_silence_cb: bool = True, wav_bytes: bytes = b"") -> None:
         self.hud_calls: list[tuple[str, dict[str, object]]] = []
+        self.beeps: list[str] = []
         self.silence_cb = None
         self.wav_bytes = wav_bytes
         self.recording = False
@@ -113,7 +114,7 @@ class _FakeDaemonPlatform:
         self.hud_calls.append((state, dict(kwargs)))
 
     def beep(self, kind: str) -> None:
-        del kind
+        self.beeps.append(kind)
 
     def deliver_text(self, text: str, seq_id: int, target_hwnd: int = 0, **kwargs: object) -> PasteOutcome:
         del text, seq_id, target_hwnd, kwargs
@@ -1414,9 +1415,14 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                     self.assertEqual(daemon._initial_silence_toast_seq, seq1)
 
                 for tf_st in sorted(hud_mod.TERMINAL_FAILURE_HUD_STATES):
+                    # P2-2: Advance clock past prior 15s terminal failure protection window so each
+                    # iteration genuinely establishes initial_silence before proving preemption.
+                    now_box[0] += 20.0
                     plat.hud_calls.clear()
                     with daemon._hud_lock:
                         daemon._emit_initial_silence_toast_unlocked(seq1, "low_level")
+                        self.assertEqual(daemon._initial_silence_toast_seq, seq1, tf_st)
+                    self.assertEqual([c[0] for c in plat.hud_calls], ["initial_silence"], tf_st)
                     plat.hud_calls.clear()
                     daemon._hud(tf_st, clear_main=False)
                     self.assertEqual([c[0] for c in plat.hud_calls], [tf_st], tf_st)
@@ -1424,6 +1430,12 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                         self.assertIsNone(daemon._initial_silence_toast_seq, tf_st)
                         self.assertAlmostEqual(
                             daemon._active_center_toast_until,
+                            now_box[0] + 15.0,
+                            places=3,
+                            msg=tf_st,
+                        )
+                        self.assertAlmostEqual(
+                            daemon._active_terminal_failure_until,
                             now_box[0] + 15.0,
                             places=3,
                             msg=tf_st,
@@ -1437,6 +1449,7 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 # 1b. Reverse order (P1-2): active 15s terminal failure MUST NOT be overwritten
                 #     by a subsequent initial_silence during ongoing recording, nor cleared by
                 #     subsequent silence active or non-timed stop dismiss.
+                now_box[0] += 20.0
                 plat.hud_calls.clear()
                 daemon._hud("error_retry", clear_main=False)
                 self.assertEqual([c[0] for c in plat.hud_calls], ["error_retry"])
@@ -1891,6 +1904,182 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 self.assertNotIn("hide_all", emitted_states)
             finally:
                 release_a.set()
+                daemon.close()
+
+    def test_r2_unscoped_pipeline_cancel_clears_terminal_failure_and_shows_cancelled(self) -> None:
+        """R2 P1-3 regression: When utterance A has an active 15s terminal failure alert while
+        utterance B is still running in the background pipeline, an unscoped cancel (seq_id=None)
+        MUST clear A's stale failure alert (with clear_toast=True for Linux standalone alerts) and
+        display the 'cancelled' HUD instead of letting the old 15s guard suppress it.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rt = base / "rt"
+            home = base / "home"
+            empty_proc = base / "empty_proc"
+            rt.mkdir(mode=0o700)
+            home.mkdir(mode=0o700)
+            empty_proc.mkdir(mode=0o700)
+            now_box = [300.0]
+            voiced_wav = pack_pcm16_mono_wav(
+                [int(8000 * math.sin(2.0 * math.pi * 440.0 * i / 16000)) for i in range(9600)],
+                sample_rate=16000,
+            )
+            entered_b = threading.Event()
+            release_b = threading.Event()
+
+            class _BlockingAsr:
+                provider_name = "dashscope"
+
+                def transcribe(self, wav_bytes: bytes, *, context=None, cancel_token=None, **kwargs):
+                    del wav_bytes, context, kwargs
+                    entered_b.set()
+                    while not release_b.is_set():
+                        if cancel_token is not None and cancel_token.is_cancelled():
+                            cancel_token.raise_if_cancelled()
+                        release_b.wait(timeout=0.02)
+                    return AsrResult(text="task B", provider="dashscope", model="dummy", latency_ms=1)
+
+            plat = _FakeDaemonPlatform(support_silence_cb=True, wav_bytes=voiced_wav)
+            env = {"HOME": str(home), "DASHSCOPE_API_KEY": "sk-test-key"}
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_BlockingAsr(),
+                tracker=SessionTracker(env=env, runtime_dir=rt, proc_root=empty_proc),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            try:
+                # Start & stop utterance B -> blocks in Stage 1 ASR
+                r_b1 = daemon.handle_trigger("toggle")
+                self.assertTrue(r_b1["ok"], r_b1)
+                seq_b = int(r_b1["seq_id"])
+                r_b2 = daemon.handle_trigger("toggle")
+                self.assertTrue(r_b2["ok"], r_b2)
+                self.assertTrue(entered_b.wait(timeout=5.0), "B did not reach Stage 1 ASR")
+
+                # Earlier utterance A surfaces a 15s terminal failure alert
+                daemon._hud("error_retry", clear_main=False)
+                with daemon._hud_lock:
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, 315.0, places=3)
+                    self.assertAlmostEqual(daemon._active_center_toast_until, 315.0, places=3)
+
+                # Unscoped cancel (seq_id=None) while B is in pipeline clears A's failure AND emits cancelled
+                now_box[0] = 302.0
+                plat.hud_calls.clear()
+                res = daemon.handle_cancel(seq_id=None, silent_hud=False)
+                self.assertTrue(res["ok"], res)
+                self.assertIn(seq_b, res["cancelled_ids"])
+                with daemon._hud_lock:
+                    self.assertEqual(daemon._active_terminal_failure_until, 0.0)
+                    self.assertEqual(daemon._active_center_toast_until, 0.0)
+                    self.assertEqual(daemon._active_standalone_alert_until, 0.0)
+                hide_toast_calls = [c for c in plat.hud_calls if c[0] == "hide_toast"]
+                self.assertTrue(hide_toast_calls, plat.hud_calls)
+                self.assertIs(hide_toast_calls[0][1].get("clear_toast"), True)
+                self.assertIn("cancelled", [c[0] for c in plat.hud_calls])
+            finally:
+                release_b.set()
+                daemon.close()
+
+    def test_r2_countdown_and_max_duration_yield_to_active_terminal_failure(self) -> None:
+        """R2 P1-2 regression: While an unexpired 15s terminal failure alert is active,
+        _on_max_duration_warn_timeout() and max_duration auto-stop MUST NOT overwrite the
+        terminal failure or clear _active_terminal_failure_until (and warn skip must NOT
+        register _max_dur_warn_toast_seq), while auto-stop itself still stops recording cleanly.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            empty_proc = Path(td) / "empty_proc"
+            rt.mkdir(mode=0o700)
+            empty_proc.mkdir(mode=0o700)
+            now_box = [400.0]
+            voiced_wav = pack_pcm16_mono_wav(
+                [int(8000 * math.sin(2.0 * math.pi * 440.0 * i / 16000)) for i in range(9600)],
+                sample_rate=16000,
+            )
+
+            class _DummyAsr:
+                provider_name = "dashscope"
+
+                def transcribe(self, wav_bytes: bytes, *, context=None, cancel_token=None, **kwargs):
+                    del wav_bytes, context, cancel_token, kwargs
+                    return AsrResult(text="auto stopped", provider="dashscope", model="dummy", latency_ms=1)
+
+            plat = _FakeDaemonPlatform(support_silence_cb=True, wav_bytes=voiced_wav)
+            plat._hud_has_native_countdown_warn = False
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=True, max_duration_sec=60.0, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td, "DASHSCOPE_API_KEY": "sk-test-key"},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_DummyAsr(),
+                tracker=SessionTracker(env={"HOME": td}, runtime_dir=rt, proc_root=empty_proc),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            try:
+                r1 = daemon.handle_trigger("toggle")
+                seq1 = int(r1["seq_id"])
+                wt = daemon._max_dur_warn_timer
+                if wt is not None:
+                    wt.cancel()
+                    wt.join(timeout=1.0)
+                mt = daemon._max_dur_timer
+                if mt is not None:
+                    mt.cancel()
+                    mt.join(timeout=1.0)
+
+                # Background utterance A emits non-retryable terminal failure (15s protection)
+                plat.hud_calls.clear()
+                daemon._hud("error", clear_main=False)
+                self.assertEqual([c[0] for c in plat.hud_calls], ["error"])
+                exp_until = now_box[0] + 15.0
+                with daemon._hud_lock:
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, exp_until, places=3)
+
+                # Countdown warn fires during 15s protection -> skipped, no _max_dur_warn_toast_seq!
+                now_box[0] += 2.0
+                plat.hud_calls.clear()
+                daemon._on_max_duration_warn_timeout(seq1, 15)
+                self.assertEqual(plat.hud_calls, [])
+                with daemon._hud_lock:
+                    self.assertIsNone(daemon._max_dur_warn_toast_seq)
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, exp_until, places=3)
+
+                # Auto-stop at max_duration still stops recording cleanly, but does NOT emit max_duration HUD
+                now_box[0] += 2.0
+                plat.hud_calls.clear()
+                plat.beeps.clear()
+                daemon._on_max_duration_timeout(seq1)
+                self.assertFalse(daemon._recording_active)
+                self.assertIn("stop", plat.beeps)
+                self.assertNotIn("max_duration", [c[0] for c in plat.hud_calls])
+                with daemon._hud_lock:
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, exp_until, places=3)
+                    self.assertAlmostEqual(daemon._active_center_toast_until, exp_until, places=3)
+
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl and daemon.last_result.get("seq_id") != seq1:
+                    time.sleep(0.005)
+            finally:
                 daemon.close()
 
 

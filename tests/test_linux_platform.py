@@ -3406,10 +3406,18 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 self.assertNotIn(801, closed_ids)
                 self.assertNotIn(802, closed_ids)
 
-                # 5) Explicit hide_toast (cancel) closes both ordinary toast 901 AND active standalone
-                #    failure alerts 801 / 802 immediately.
+                # 5) Plain hide_toast (e.g. normal silence-alert dismissal) closes ordinary toast 901
+                #    while preserving active standalone failure alerts 801 / 802; explicit cancel
+                #    (hide_toast with clear_toast=True) closes 801 / 802 immediately.
                 plat.hud("hide_toast")
+                self.assertTrue(_wait_for(lambda: 901 in closed_ids))
+                self.assertNotIn(801, closed_ids)
+                self.assertNotIn(802, closed_ids)
+                self.assertTrue(plat.has_pending_or_active_alerts())
+
+                plat.hud("hide_toast", clear_toast=True)
                 self.assertTrue(_wait_for(lambda: {901, 801, 802}.issubset(set(closed_ids))))
+                self.assertFalse(plat.has_pending_or_active_alerts())
 
                 # 6) Recording bg_count refresh with clear_toast=False preserves a new standalone alert (803),
                 #    while fresh recording (default clear_toast=True) closes it immediately.
@@ -3520,14 +3528,19 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 self.assertTrue(_wait_count(red_idx))
                 self.assertNotIn("sk-1234567890abcdef1234567890", notify_cmds[red_idx - 1][-5])
 
-                # 4) In-flight standalone failure interrupted by hide_toast (cancel) is closed
-                #    immediately upon returning its notification ID, and pending queued alerts are cleared.
+                # 4) In-flight standalone failure: plain hide_toast MUST NOT revoke it or clear
+                #    pending alerts, while explicit cancel (hide_toast clear_toast=True) clears
+                #    pending alerts and closes the in-flight ID immediately upon return.
                 gate_next[0] = True
                 plat.hud("error_retry", clear_main=True)
                 self.assertTrue(inflight_entered.wait(timeout=2.0))
+                self.assertTrue(plat.has_pending_or_active_alerts())
                 cancelled_alert_id = next_nid[0] + 1
                 plat.hud("partial_asr", clear_main=False)
                 plat.hud("hide_toast")
+                with plat._hud_cv:
+                    self.assertEqual(len(plat._hud_pending_alerts), 1)
+                plat.hud("hide_toast", clear_toast=True)
                 with plat._hud_cv:
                     self.assertEqual(plat._hud_pending_alerts, [])
                 release_inflight.set()
@@ -3536,29 +3549,328 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                     time.sleep(0.005)
                 self.assertIn(cancelled_alert_id, closed_ids)
 
-                # 5) In-flight standalone failure completing during close() teardown must NOT be closed
+                # 4b) P2-1: Revoked in-flight alert returning AFTER close() sets _hud_stop=True
+                #     (both before and after _hud_closed_done) MUST still be closed cleanly.
                 inflight_entered.clear()
                 release_inflight.clear()
                 gate_next[0] = True
                 plat.hud("error_retry", clear_main=True)
                 self.assertTrue(inflight_entered.wait(timeout=2.0))
-                inflight_id = next_nid[0] + 1
-                t_close = threading.Thread(
+                revoked_during_close_id = next_nid[0] + 1
+                plat.hud("hide_toast", clear_toast=True)
+                t_close_revoked = threading.Thread(
                     target=lambda: plat.close(deadline=time.monotonic() + 2.0),
                     daemon=True,
                 )
-                t_close.start()
+                t_close_revoked.start()
                 with plat._hud_cv:
-                    stopped = plat._hud_cv.wait_for(lambda: plat._hud_stop, timeout=2.0)
-                self.assertTrue(stopped)
+                    stopped_rev = plat._hud_cv.wait_for(lambda: plat._hud_stop, timeout=2.0)
+                self.assertTrue(stopped_rev)
                 release_inflight.set()
-                t_close.join(timeout=3.0)
-                self.assertFalse(t_close.is_alive())
+                t_close_revoked.join(timeout=3.0)
+                self.assertFalse(t_close_revoked.is_alive())
+                self.assertIn(revoked_during_close_id, closed_ids)
+
+                # 5) Fresh platform: unrevoked in-flight standalone failure completing during
+                #    close() teardown must NOT be closed (direct-teardown retention contract).
+                plat2 = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+                inflight_entered.clear()
+                release_inflight.clear()
+                gate_next[0] = True
+                try:
+                    with mock.patch.object(plat2, "_which", side_effect=lambda n: f"/usr/bin/{n}"):
+                        plat2.hud("error_retry", clear_main=True)
+                        self.assertTrue(inflight_entered.wait(timeout=2.0))
+                        inflight_id = next_nid[0] + 1
+                        t_close = threading.Thread(
+                            target=lambda: plat2.close(deadline=time.monotonic() + 2.0),
+                            daemon=True,
+                        )
+                        t_close.start()
+                        with plat2._hud_cv:
+                            stopped = plat2._hud_cv.wait_for(lambda: plat2._hud_stop, timeout=2.0)
+                        self.assertTrue(stopped)
+                        release_inflight.set()
+                        t_close.join(timeout=3.0)
+                        self.assertFalse(t_close.is_alive())
+                finally:
+                    release_inflight.set()
+                    plat2.close()
             finally:
                 release_inflight.set()
                 plat.close()
 
         self.assertNotIn(inflight_id, closed_ids)
+
+    def test_r2_linux_silence_dismiss_preserves_standalone_alert_delayed_cancel_and_late_close(
+        self,
+    ) -> None:
+        """R2 regressions P1-1, P1-4, P2-1:
+        - P1-1: Ordinary silence-alert dismissal (active / normal stop -> plain hide_toast)
+          MUST NOT close an active OR queued standalone failure alert from another utterance,
+          while explicit cancel (hide_toast clear_toast=True) and fresh recording still close it.
+        - P1-4: After D-Bus backoff delays a queued standalone alert past daemon's 15s enqueue
+          timestamp, idle handle_cancel(seq_id=None) still sees has_pending_or_active_alerts()
+          and cancels it before backoff recovers.
+        - P2-1: Revoked in-flight alert returning AFTER close() join timeout (_hud_closed_done=True)
+          still issues a bounded best-effort CloseNotification without raising.
+        """
+        from agent_voice_input.config import AsrConfig, AudioConfig, HotkeyConfig, RefinerConfig
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.session_ctx import SessionTracker
+
+        # --- Part 1 (P1-1): Active & queued standalone alerts survive silence dismissal ---
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rt = base / "rt"
+            rt.mkdir(mode=0o700)
+            now_box = [1000.0]
+            env = {"HOME": str(base), "DASHSCOPE_API_KEY": "sk-test-key", **_WAYLAND_ENV}
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            lplat = platform_linux.LinuxPlatform(cfg, env=env)
+            next_id = [400]
+            notifies: list[dict[str, Any]] = []
+            closes: list[int] = []
+            notify_ev = threading.Event()
+            close_ev = threading.Event()
+
+            def _fake_notify(
+                *,
+                replaces_id: int,
+                summary: str,
+                expire_ms: int,
+                transient: bool = True,
+                urgency: int = 1,
+            ) -> tuple[bool, int | None]:
+                next_id[0] += 1
+                nid = replaces_id if replaces_id > 0 else next_id[0]
+                notifies.append(
+                    {
+                        "nid": nid,
+                        "replaces_id": replaces_id,
+                        "summary": summary,
+                        "expire_ms": expire_ms,
+                        "transient": transient,
+                        "urgency": urgency,
+                    }
+                )
+                notify_ev.set()
+                return True, nid
+
+            def _fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+                del timeout_sec
+                closes.append(notify_id)
+                close_ev.set()
+                return True
+
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=lplat,
+                tracker=SessionTracker(home_dir=base, runtime_dir=rt, proc_root=None, env=env),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            with (
+                mock.patch.object(lplat, "_run_gdbus_notify", side_effect=_fake_notify),
+                mock.patch.object(lplat, "_run_gdbus_close", side_effect=_fake_close),
+                mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+            ):
+                try:
+                    # Simulate active recording B with initial_silence toast shown
+                    with daemon._lock:
+                        daemon._recording_active = True
+                        daemon._recording_seq_id = 2
+                        daemon._capture_phase = "live"
+                    with daemon._hud_lock:
+                        daemon._last_main_hud = daemon._last_main_hud.__class__(state="recording")
+                    notify_ev.clear()
+                    daemon._on_initial_silence_state(2, "all_zero")
+                    self.assertTrue(notify_ev.wait(timeout=3.0))
+                    silence_nid = notifies[-1]["nid"]
+
+                    # Utterance A emits standalone error_retry alert (active)
+                    notify_ev.clear()
+                    daemon._hud("error_retry", clear_main=False)
+                    self.assertTrue(notify_ev.wait(timeout=3.0))
+                    alert_a_nid = notifies[-1]["nid"]
+                    self.assertFalse(notifies[-1]["transient"])
+                    self.assertGreater(daemon._active_standalone_alert_until, now_box[0])
+
+                    # Recording B resumes speech ("active") -> plain hide_toast closes silence_nid ONLY
+                    close_ev.clear()
+                    daemon._on_initial_silence_state(2, "active")
+                    self.assertTrue(close_ev.wait(timeout=3.0))
+                    self.assertIn(silence_nid, closes)
+                    self.assertNotIn(alert_a_nid, closes)
+                    self.assertTrue(lplat.has_pending_or_active_alerts())
+                    self.assertGreater(daemon._active_standalone_alert_until, now_box[0])
+
+                    # Recording B finishes normally -> idle cancel (seq_id=None) closes alert_a_nid
+                    with daemon._lock:
+                        daemon._recording_active = False
+                        daemon._capture_phase = "idle"
+                    close_ev.clear()
+                    res_cancel = daemon.handle_cancel()
+                    self.assertTrue(res_cancel["ok"] and res_cancel.get("dismissed_toast"))
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and alert_a_nid not in closes:
+                        time.sleep(0.005)
+                    self.assertIn(alert_a_nid, closes)
+                    self.assertFalse(lplat.has_pending_or_active_alerts())
+
+                    # Queued alert case: hold alert in _hud_pending_alerts during min-interval wait,
+                    # dismiss silence via plain hide_toast, confirm queued alert is NOT wiped.
+                    with daemon._lock:
+                        daemon._recording_active = True
+                        daemon._recording_seq_id = 3
+                        daemon._capture_phase = "live"
+                    with daemon._hud_lock:
+                        daemon._last_main_hud = daemon._last_main_hud.__class__(state="recording")
+                    notify_ev.clear()
+                    daemon._on_initial_silence_state(3, "low_level")
+                    self.assertTrue(notify_ev.wait(timeout=3.0))
+                    silence_nid2 = notifies[-1]["nid"]
+                    with mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.25):
+                        lplat._hud_last_send_ts = time.monotonic()
+                        daemon._hud("error_retry", clear_main=False)
+                        with lplat._hud_cv:
+                            self.assertEqual(len(lplat._hud_pending_alerts), 1)
+                        # Plain silence dismissal MUST NOT clear queued alert
+                        daemon._dismiss_initial_silence_toast(3)
+                        with lplat._hud_cv:
+                            self.assertEqual(len(lplat._hud_pending_alerts), 1)
+                        # Wait for min-interval to expire and queued alert to be sent
+                        notify_ev.clear()
+                        self.assertTrue(notify_ev.wait(timeout=3.0))
+                        queued_alert_nid = notifies[-1]["nid"]
+                        self.assertFalse(notifies[-1]["transient"])
+                        self.assertNotIn(queued_alert_nid, closes)
+                        self.assertIn(silence_nid2, closes)
+                    # Fresh recording (clear_toast=True) closes queued_alert_nid immediately
+                    lplat.hud("recording", text="Recording fresh...")
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and queued_alert_nid not in closes:
+                        time.sleep(0.005)
+                    self.assertIn(queued_alert_nid, closes)
+                finally:
+                    daemon.close()
+
+        # --- Part 2 (P1-4): Backoff-delayed standalone alert still cancels on idle cancel past 15s ---
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rt = base / "rt"
+            rt.mkdir(mode=0o700)
+            now_box = [2000.0]
+            env = {"HOME": str(base), "DASHSCOPE_API_KEY": "sk-test-key", **_WAYLAND_ENV}
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            lplat_bo = platform_linux.LinuxPlatform(cfg, env=env)
+            sent_after_backoff: list[str] = []
+
+            def _bo_notify(
+                *,
+                replaces_id: int,
+                summary: str,
+                expire_ms: int,
+                transient: bool = True,
+                urgency: int = 1,
+            ) -> tuple[bool, int | None]:
+                del replaces_id, expire_ms, transient, urgency
+                sent_after_backoff.append(summary)
+                return True, 777
+
+            daemon_bo = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=lplat_bo,
+                tracker=SessionTracker(home_dir=base, runtime_dir=rt, proc_root=None, env=env),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            with (
+                mock.patch.object(lplat_bo, "_run_gdbus_notify", side_effect=_bo_notify),
+                mock.patch.object(lplat_bo, "_run_gdbus_close", return_value=True),
+                mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+            ):
+                try:
+                    # Simulate D-Bus backoff (e.g. 25s) while standalone alert is queued
+                    lplat_bo._hud_backoff_until = time.monotonic() + 25.0
+                    daemon_bo._hud("error_retry", clear_main=False)
+                    self.assertTrue(lplat_bo.has_pending_or_active_alerts())
+
+                    # Advance daemon clock by 20s (>15s daemon enqueue timer) while still in backoff
+                    now_box[0] += 20.0
+                    res_bo_cancel = daemon_bo.handle_cancel()
+                    self.assertTrue(res_bo_cancel["ok"], res_bo_cancel)
+                    self.assertTrue(res_bo_cancel.get("dismissed_toast"), res_bo_cancel)
+                    self.assertFalse(lplat_bo.has_pending_or_active_alerts())
+
+                    # Release backoff and wake worker -> revoked alert must NEVER appear
+                    with lplat_bo._hud_cv:
+                        lplat_bo._hud_backoff_until = 0.0
+                        lplat_bo._hud_cv.notify_all()
+                    time.sleep(0.05)
+                    self.assertEqual(sent_after_backoff, [])
+                finally:
+                    daemon_bo.close()
+
+        # --- Part 3 (P2-1): Revoked in-flight alert returning AFTER close() join timeout ---
+        plat_late = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        late_entered = threading.Event()
+        late_release = threading.Event()
+        late_closed: list[int] = []
+        late_close_ev = threading.Event()
+
+        def _late_notify(
+            *,
+            replaces_id: int,
+            summary: str,
+            expire_ms: int,
+            transient: bool = True,
+            urgency: int = 1,
+        ) -> tuple[bool, int | None]:
+            del replaces_id, summary, expire_ms, transient, urgency
+            late_entered.set()
+            late_release.wait(timeout=3.0)
+            return True, 9991
+
+        def _late_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            late_closed.append(notify_id)
+            late_close_ev.set()
+            return True
+
+        with (
+            mock.patch.object(plat_late, "_run_gdbus_notify", side_effect=_late_notify),
+            mock.patch.object(plat_late, "_run_gdbus_close", side_effect=_late_close),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                plat_late.hud("error_retry", clear_main=True)
+                self.assertTrue(late_entered.wait(timeout=2.0))
+                plat_late.hud("hide_toast", clear_toast=True)
+                # Close with short deadline so join finishes and sets _hud_closed_done=True first
+                plat_late.close(deadline=time.monotonic() + 0.06)
+                with plat_late._hud_cv:
+                    self.assertTrue(plat_late._hud_closed_done)
+                late_release.set()
+                self.assertTrue(late_close_ev.wait(timeout=2.0))
+                self.assertIn(9991, late_closed)
+            finally:
+                late_release.set()
+                plat_late.close()
 
     def test_retryable_failure_alert_survives_prior_close_backoff_and_wakes_on_shutdown(self) -> None:
         notify_cmds: list[list[str]] = []

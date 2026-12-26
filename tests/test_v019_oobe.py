@@ -774,7 +774,10 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         from agent_voice_input.cli_doctor import _ping_failure_fix_hint
         from agent_voice_input.cli_ping import _run_startup_preflight_ping
         from agent_voice_input.config import Config, resolve_credentials
-        from agent_voice_input.http_retry import classify_http_error_category
+        from agent_voice_input.http_retry import (
+            classify_http_error_category,
+            classify_http_failure,
+        )
         from agent_voice_input.http_transport import HttpResponse
         from agent_voice_input.hud import extract_http_status_code
         from agent_voice_input.refiner import OpenAICompatibleRefiner
@@ -815,6 +818,84 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             classify_http_error_category(429, error_code="subscription_sharing_usage_limit_exceeded"),
             "quota_exceeded",
         )
+        # R2 P1-5: 429 rate_limit / quota_exceeded mentioning 'add credits' or 'check billing'
+        # MUST NOT be hijacked into insufficient_balance, matching raw _classify_upstream_error.
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_code="rate_limit_exceeded",
+                error_message="Rate limit exceeded. Add credits to increase your daily limit.",
+            ),
+            "rate_limited",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_code="quota_exceeded",
+                error_message="Daily quota exceeded; check billing details for tiers.",
+            ),
+            "quota_exceeded",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_code="insufficient_balance",
+                error_message="Insufficient balance on account",
+            ),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_message="Your credit balance is too low to access the API.",
+            ),
+            "insufficient_balance",
+        )
+        # R2 P1-6: Explicit insufficient_balance / insufficient_credits / insufficient_quota on 429
+        # MUST return retry_kind="never" (zero wasted backoff retries), while true 429 rate_limit_exceeded
+        # (even mentioning 'add credits' / 'check billing') stays retry_kind="rate_limit".
+        for prov_k in ("openrouter", "openai", "dashscope"):
+            rk_bal, _, _ = classify_http_failure(
+                prov_k,
+                429,
+                {},
+                {"error": {"code": "insufficient_balance", "message": "Insufficient balance"}},
+            )
+            self.assertEqual(rk_bal, "never", prov_k)
+            rk_cred, _, _ = classify_http_failure(
+                prov_k,
+                429,
+                {},
+                {"error": {"code": "insufficient_credits", "message": "Out of credits"}},
+            )
+            self.assertEqual(rk_cred, "never", prov_k)
+            rk_low, _, _ = classify_http_failure(
+                prov_k,
+                429,
+                {},
+                {"error": {"message": "Your credit balance is too low"}},
+            )
+            self.assertEqual(rk_low, "never", prov_k)
+            rk_rl, _, _ = classify_http_failure(
+                prov_k,
+                429,
+                {},
+                {
+                    "error": {
+                        "code": "rate_limit_exceeded",
+                        "message": "Rate limit exceeded. Add credits or check billing.",
+                    }
+                },
+            )
+            self.assertEqual(rk_rl, "rate_limit", prov_k)
+        rk_db_bal, _, _ = classify_http_failure(
+            "doubao", 429, {}, {}, api_code="", api_msg="insufficient_balance"
+        )
+        self.assertEqual(rk_db_bal, "never")
+        rk_gem_bal, _, _ = classify_http_failure(
+            "gemini", 429, {}, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "insufficient_credits"}}
+        )
+        self.assertEqual(rk_gem_bal, "never")
 
         # End-to-end production OpenRouterASRProvider & OpenAICompatRefiner preprocessing -> HUD & CLI summary
         or_env = {"OPENROUTER_API_KEY": "sk-test-key"}
@@ -855,6 +936,27 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
                 "语音额度/限流",
                 "精修额度/限流",
             ),
+            (
+                429,
+                b'{"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded. Add credits to increase daily limit."}}',
+                "quota",
+                "语音额度/限流",
+                "精修额度/限流",
+            ),
+            (
+                429,
+                b'{"error":{"code":"quota_exceeded","message":"Daily limit reached; check billing details."}}',
+                "quota",
+                "语音额度/限流",
+                "精修额度/限流",
+            ),
+            (
+                429,
+                b'{"error":{"code":"insufficient_balance","message":"Insufficient balance"}}',
+                "billing",
+                "语音余额不足",
+                "精修余额不足",
+            ),
         ):
             asr_p = OpenRouterASRProvider(
                 cfg_or,
@@ -888,11 +990,85 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         self.assertEqual(_format_safe_refiner_warning("insufficient credits on account"), "billing_or_balance")
         self.assertEqual(_format_safe_refiner_warning("rate limit exceeded"), "quota_or_rate_limit")
 
-        # P2-1: cli_ping startup preflight aligns with billing vs quota (and rejects Requested: 402)
+        # R2 P1-6: With non-zero max_retries, 429 insufficient_balance MUST fail fast in 1 attempt
+        # (no rate-limit backoff loop) for both ASR and Refiner.
+        cfg_retry = Config()
+        cfg_retry.asr.provider = "openrouter"
+        cfg_retry.asr.max_retries = 2
+        cfg_retry.refiner.provider = "openrouter"
+        cfg_retry.refiner.max_retries = 2
+        asr_attempts = [0]
+
+        def _tx_429_bal_asr(_r):
+            asr_attempts[0] += 1
+            return HttpResponse(
+                429,
+                {"content-type": "application/json"},
+                b'{"error":{"code":"insufficient_balance","message":"Insufficient balance"}}',
+            )
+
+        asr_retry_p = OpenRouterASRProvider(
+            cfg_retry, creds_or, env=or_env, transport=_tx_429_bal_asr
+        )
+        with self.assertRaises(AsrError) as cm_bal:
+            asr_retry_p.transcribe(wav)
+        self.assertEqual(asr_attempts[0], 1)
+        self.assertEqual(_classify_upstream_error(str(cm_bal.exception)), "billing")
+
+        ref_attempts = [0]
+
+        def _tx_429_bal_ref(_r):
+            ref_attempts[0] += 1
+            return HttpResponse(
+                429,
+                {"content-type": "application/json"},
+                b'{"error":{"code":"insufficient_balance","message":"Insufficient balance"}}',
+            )
+
+        ref_retry_p = OpenAICompatibleRefiner(
+            cfg_retry, creds_or, provider_name="openrouter", env=or_env, transport=_tx_429_bal_ref
+        )
+        ref_bal_res = ref_retry_p.refine("hello world")
+        self.assertEqual(ref_attempts[0], 1)
+        self.assertEqual(_classify_upstream_error(ref_bal_res.warning), "billing")
+
+        # P2-1 & R2 P1-5: cli_ping startup preflight aligns with billing vs quota
         pipe_or = {
             "asr": {"provider": "openrouter", "model": "openai/gpt-audio-mini", "ready": True},
             "refiner": {"provider": "off", "model": "", "ready": False, "bypassed": True},
         }
+        rows_429_add_credits = _run_startup_preflight_ping(
+            cfg=cfg_or,
+            creds=creds_or,
+            env=or_env,
+            pipe_info=pipe_or,
+            transport=lambda _r: HttpResponse(
+                429,
+                {"content-type": "application/json"},
+                b'{"error":{"code":"rate_limit_exceeded","message":"Add credits to increase daily rate limit"}}',
+            ),
+            timeout_sec=2.0,
+        )
+        self.assertTrue(
+            any(lbl == "Fix:" and "quota/rate limits" in val for lbl, val in rows_429_add_credits),
+            rows_429_add_credits,
+        )
+        rows_429_quota_billing = _run_startup_preflight_ping(
+            cfg=cfg_or,
+            creds=creds_or,
+            env=or_env,
+            pipe_info=pipe_or,
+            transport=lambda _r: HttpResponse(
+                429,
+                {"content-type": "application/json"},
+                b'{"error":{"code":"quota_exceeded","message":"Daily limit reached; check billing details"}}',
+            ),
+            timeout_sec=2.0,
+        )
+        self.assertTrue(
+            any(lbl == "Fix:" and "quota/rate limits" in val for lbl, val in rows_429_quota_billing),
+            rows_429_quota_billing,
+        )
         rows_402 = _run_startup_preflight_ping(
             cfg=cfg_or,
             creds=creds_or,

@@ -2002,7 +2002,16 @@ class VoiceInputDaemon:
                 ):
                     return
                 self._max_dur_warn_timer = None
-            if self._initial_silence_toast_seq is not None:
+            now = self.clock_fn()
+            if (
+                self._active_terminal_failure_until > 0.0
+                and now >= self._active_terminal_failure_until
+            ):
+                self._active_terminal_failure_until = 0.0
+            if (
+                self._initial_silence_toast_seq is not None
+                or self._active_terminal_failure_until > now
+            ):
                 return
             lang = _resolve_effective_ui_language(
                 self.cfg, env=self.env, platform=self.platform
@@ -2178,6 +2187,15 @@ class VoiceInputDaemon:
     def _platform_has_standalone_failure_slot(self) -> bool:
         return bool(getattr(self.platform, "_hud_has_standalone_failure_slot", False))
 
+    def _platform_has_pending_or_active_alerts(self) -> bool:
+        fn = getattr(self.platform, "has_pending_or_active_alerts", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
     def _is_center_toast_protected_unlocked(self, now: float) -> bool:
         if self._active_center_toast_until > 0.0 and now >= self._active_center_toast_until:
             self._active_center_toast_until = 0.0
@@ -2219,7 +2237,8 @@ class VoiceInputDaemon:
                     self._max_dur_warn_toast_seq = None
                     self._active_center_toast_until = 0.0
                     self._active_terminal_failure_until = 0.0
-                    self._active_standalone_alert_until = 0.0
+                    if st_low == "hide_all" or clr_t_n is True:
+                        self._active_standalone_alert_until = 0.0
                 elif center_protected and clr_t_n is None:
                     clr_t_n = False
                 self._invoke_platform_hud_unlocked(
@@ -2284,16 +2303,16 @@ class VoiceInputDaemon:
                     if clr_m_n is True:
                         self._invoke_platform_hud_unlocked("hide", clear_toast=False)
                     continue
-                if st_low == "initial_silence":
+                if st_low in ("initial_silence", "max_duration_warn", "max_duration"):
                     if self._active_terminal_failure_until > now:
                         if clr_m_n is True:
                             self._invoke_platform_hud_unlocked("hide", clear_toast=False)
                         continue
+                if st_low == "initial_silence":
                     self._max_dur_warn_toast_seq = None
                     self._active_center_toast_until = 0.0
                 elif st_low == "max_duration_warn":
                     self._active_center_toast_until = 0.0
-                    self._active_terminal_failure_until = 0.0
                 else:
                     eff_dur_ms = dur_n if dur_n > 0 else default_hud_duration_ms(st_low)
                     until = now + eff_dur_ms / 1000.0 if eff_dur_ms > 0 else 0.0
@@ -2454,18 +2473,26 @@ class VoiceInputDaemon:
                 self._active_terminal_failure_until = 0.0
             if self._active_standalone_alert_until > 0.0 and now >= self._active_standalone_alert_until:
                 self._active_standalone_alert_until = 0.0
+            clear_alerts = bool(clear_timed and not allow_during_shutdown)
             had_timed = bool(
                 clear_timed
                 and (
                     self._active_center_toast_until > now
                     or self._active_terminal_failure_until > now
-                    or self._active_standalone_alert_until > now
+                    or (
+                        clear_alerts
+                        and (
+                            self._active_standalone_alert_until > now
+                            or self._platform_has_pending_or_active_alerts()
+                        )
+                    )
                 )
             )
             if clear_timed:
                 self._active_center_toast_until = 0.0
                 self._active_terminal_failure_until = 0.0
-                self._active_standalone_alert_until = 0.0
+                if clear_alerts:
+                    self._active_standalone_alert_until = 0.0
             matched_silence = (
                 self._initial_silence_toast_seq is not None
                 and (seq_id is None or self._initial_silence_toast_seq == seq_id)
@@ -2484,7 +2511,9 @@ class VoiceInputDaemon:
             if allow_during_shutdown:
                 self._invoke_platform_hud_unlocked("hide_toast")
             else:
-                self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, None, 0)])
+                self._emit_hud_calls_unlocked(
+                    [("hide_toast", "", 0, None, None, True if clear_alerts else None, 0)]
+                )
 
     def _dismiss_center_toast_on_idle_cancel(self) -> bool:
         """Dismiss an active timed center alert / Linux standalone alert on unscoped idle cancel."""
@@ -2508,14 +2537,41 @@ class VoiceInputDaemon:
                 self._active_center_toast_until > now
                 or self._active_terminal_failure_until > now
                 or self._active_standalone_alert_until > now
+                or self._platform_has_pending_or_active_alerts()
             )
             if not had_active:
                 return False
             self._active_center_toast_until = 0.0
             self._active_terminal_failure_until = 0.0
             self._active_standalone_alert_until = 0.0
-            self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, None, 0)])
+            self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, True, 0)])
             return True
+
+    def _dismiss_active_alerts_on_unscoped_pipeline_cancel(self) -> None:
+        """Clear any active/pending centered or standalone alerts on unscoped (seq_id=None) pipeline cancel."""
+        with self._hud_lock:
+            now = self.clock_fn()
+            if self._active_center_toast_until > 0.0 and now >= self._active_center_toast_until:
+                self._active_center_toast_until = 0.0
+            if self._active_terminal_failure_until > 0.0 and now >= self._active_terminal_failure_until:
+                self._active_terminal_failure_until = 0.0
+            if self._active_standalone_alert_until > 0.0 and now >= self._active_standalone_alert_until:
+                self._active_standalone_alert_until = 0.0
+            had_active = (
+                self._initial_silence_toast_seq is not None
+                or self._max_dur_warn_toast_seq is not None
+                or self._active_center_toast_until > now
+                or self._active_terminal_failure_until > now
+                or self._active_standalone_alert_until > now
+                or self._platform_has_pending_or_active_alerts()
+            )
+            self._initial_silence_toast_seq = None
+            self._max_dur_warn_toast_seq = None
+            self._active_center_toast_until = 0.0
+            self._active_terminal_failure_until = 0.0
+            self._active_standalone_alert_until = 0.0
+            if had_active:
+                self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, True, 0)])
 
     def _emit_initial_silence_toast_unlocked(self, seq_id: int, state: str) -> None:
         now = self.clock_fn()
@@ -4514,6 +4570,7 @@ class VoiceInputDaemon:
             silent_hud=silent_hud,
             resume_state=resume_state,
             cur_seq_now=cur_seq_now,
+            unscoped_cancel=(seq_id is None),
         )
 
     def _handle_idle_cancel_locked(
@@ -4582,6 +4639,7 @@ class VoiceInputDaemon:
         silent_hud: bool,
         resume_state: str,
         cur_seq_now: int,
+        unscoped_cancel: bool = False,
     ) -> dict[str, Any]:
         CancelToken.fire_cancel_callbacks(cancel_events, cancel_hooks)
         cancelled_ids = [t.seq_id for t in cancelled_tasks]
@@ -4618,6 +4676,9 @@ class VoiceInputDaemon:
                 )
             resume_state = self._recompute_state_locked()
             cur_seq_now = self.seq_id
+
+        if unscoped_cancel:
+            self._dismiss_active_alerts_on_unscoped_pipeline_cancel()
 
         if any_visible_cancelled:
             self._sync_hud(

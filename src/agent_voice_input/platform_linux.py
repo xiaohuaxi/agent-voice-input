@@ -921,6 +921,7 @@ class LinuxPlatform:
         self._hud_pending_toast: dict[str, Any] | None = None
         self._hud_pending_alerts: list[dict[str, Any]] = []
         self._hud_alert_gen: int = 0
+        self._hud_alert_inflight: int = 0
         self._hud_alert_ids: dict[int, float] = {}
         self._hud_pending_closes: list[tuple[str, int, int, int, float]] = []
         self._hud_main_id: int = 0
@@ -2823,6 +2824,19 @@ class LinuxPlatform:
                 self._enqueue_hud_close_locked("alert", self._hud_alert_gen, nid)
         self._hud_alert_ids.clear()
 
+    def has_pending_or_active_alerts(self) -> bool:
+        """Return True when any standalone failure alert is queued, in-flight, or still unexpired."""
+        with self._hud_cv:
+            if self._hud_stop or self._closed:
+                return False
+            if self._hud_pending_alerts or self._hud_alert_inflight > 0:
+                return True
+            now = time.monotonic()
+            return any(
+                nid > 0 and (exp_at <= 0.0 or now < exp_at)
+                for nid, exp_at in self._hud_alert_ids.items()
+            )
+
     def _is_hud_close_superseded_locked(self, slot: str, gen: int, nid: int) -> bool:
         if slot == "alert":
             return False
@@ -2885,6 +2899,7 @@ class LinuxPlatform:
             if base_layer == "control":
                 close_main = st in ("", "idle", "hide", "hide_all") or clear_main is True
                 close_toast = st in ("hide_toast", "hide_all") or clear_toast is True
+                close_alerts = st == "hide_all" or clear_toast is True
                 if close_main:
                     self._hud_main_gen += 1
                     self._hud_pending_main = None
@@ -2897,6 +2912,7 @@ class LinuxPlatform:
                     self._cancel_hud_timer_locked("toast")
                     if self._hud_toast_id > 0:
                         self._enqueue_hud_close_locked("toast", self._hud_toast_gen, self._hud_toast_id)
+                if close_alerts:
                     self._dismiss_active_alerts_locked()
                 if self._hud_pending_closes:
                     self._ensure_hud_worker_locked()
@@ -3195,6 +3211,7 @@ class LinuxPlatform:
                             self._hud_cv.wait(timeout=wait_s)
                             continue
                         notify_item = self._hud_pending_alerts.pop(0)
+                        self._hud_alert_inflight += 1
                         replaces_id = 0
                     elif self._hud_pending_toast is not None:
                         wait_s = (self._hud_last_send_ts + HUD_MIN_INTERVAL_SEC) - now
@@ -3263,11 +3280,15 @@ class LinuxPlatform:
                 continue
 
             now = time.monotonic()
+            slot = str(notify_item["slot"])
             if now < self._hud_backoff_until:
+                if slot == "alert":
+                    with self._hud_cv:
+                        self._hud_alert_inflight = max(0, self._hud_alert_inflight - 1)
+                        self._hud_cv.notify_all()
                 self._schedule_stale_hud_cleanup_on_replace_fail(notify_item, replaces_id)
                 continue
 
-            slot = str(notify_item["slot"])
             if slot == "alert":
                 urg = int(notify_item.get("urgency", 1))
                 if urg != 1:
@@ -3302,6 +3323,10 @@ class LinuxPlatform:
                     )
             self._hud_last_send_ts = time.monotonic()
             if not ok:
+                if slot == "alert":
+                    with self._hud_cv:
+                        self._hud_alert_inflight = max(0, self._hud_alert_inflight - 1)
+                        self._hud_cv.notify_all()
                 self._record_hud_failure()
                 self._schedule_stale_hud_cleanup_on_replace_fail(notify_item, replaces_id)
                 continue
@@ -3309,37 +3334,50 @@ class LinuxPlatform:
 
             if slot == "alert":
                 # Detached non-transient notification: stays outside _hud_toast_id / ordinary
-                # toast replacement and daemon teardown, while tracking active IDs so fresh
-                # recording (clear_toast=True) or explicit cancel (hide_toast) closes it promptly.
+                # toast replacement and direct close() teardown, while tracking active IDs so fresh
+                # recording (clear_toast=True) or explicit cancel (hide_toast clear_toast=True / hide_all)
+                # closes it promptly—including revoked in-flight IDs returning during/after close().
                 alert_gen = int(notify_item.get("gen") or 0)
                 alert_exp_ms = int(notify_item.get("expire_ms") or 0)
-                if new_id is not None and new_id > 0:
-                    with self._hud_cv:
-                        if not self._hud_closed_done:
-                            self._reclaim_reused_hud_id_locked(
-                                owner_slot="alert", owner_gen=alert_gen, notify_id=new_id
-                            )
-                            if not self._hud_stop and not self._closed:
-                                if alert_gen < self._hud_alert_gen:
+                late_close_id = 0
+                with self._hud_cv:
+                    self._hud_alert_inflight = max(0, self._hud_alert_inflight - 1)
+                    if new_id is not None and new_id > 0:
+                        revoked = alert_gen < self._hud_alert_gen
+                        if self._hud_stop or self._closed:
+                            if revoked:
+                                if self._hud_closed_done:
+                                    late_close_id = new_id
+                                else:
                                     self._enqueue_hud_close_locked(
                                         "alert", self._hud_alert_gen, new_id
                                     )
-                                else:
-                                    now_a = time.monotonic()
-                                    self._hud_alert_ids = {
-                                        k: v
-                                        for k, v in self._hud_alert_ids.items()
-                                        if v <= 0.0 or now_a < v
-                                    }
-                                    if len(self._hud_alert_ids) >= 16:
-                                        self._hud_alert_ids.pop(next(iter(self._hud_alert_ids)))
-                                    exp_at = (
-                                        (now_a + alert_exp_ms / 1000.0)
-                                        if alert_exp_ms > 0
-                                        else 0.0
-                                    )
-                                    self._hud_alert_ids[new_id] = exp_at
-                        self._hud_cv.notify_all()
+                        else:
+                            self._reclaim_reused_hud_id_locked(
+                                owner_slot="alert", owner_gen=alert_gen, notify_id=new_id
+                            )
+                            if revoked:
+                                self._enqueue_hud_close_locked(
+                                    "alert", self._hud_alert_gen, new_id
+                                )
+                            else:
+                                now_a = time.monotonic()
+                                self._hud_alert_ids = {
+                                    k: v
+                                    for k, v in self._hud_alert_ids.items()
+                                    if v <= 0.0 or now_a < v
+                                }
+                                if len(self._hud_alert_ids) >= 16:
+                                    self._hud_alert_ids.pop(next(iter(self._hud_alert_ids)))
+                                exp_at = (
+                                    (now_a + alert_exp_ms / 1000.0)
+                                    if alert_exp_ms > 0
+                                    else 0.0
+                                )
+                                self._hud_alert_ids[new_id] = exp_at
+                    self._hud_cv.notify_all()
+                if late_close_id > 0 and time.monotonic() >= self._hud_backoff_until:
+                    self._run_gdbus_close(late_close_id, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
                 continue
 
             gen = int(notify_item["gen"])

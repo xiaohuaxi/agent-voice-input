@@ -1127,6 +1127,9 @@ def _format_control_action_human(cmd: str, resp: Mapping[str, Any]) -> str:
             id_csv = ",".join(str(x) for x in ids)
             st_sfx = f", state={state}" if state else ""
             return _kv_line("Daemon", f"cancelled (seq={id_csv}{st_sfx})")
+        if resp.get("dismissed_toast"):
+            st_sfx = f" (state={state})" if state else ""
+            return _kv_line("Daemon", f"dismissed active alert{st_sfx}")
         reason = str(resp.get("reason") or "nothing active").strip()
         st_sfx = f", state={state}" if state else ""
         return _kv_line("Daemon", f"not cancelled ({reason}{st_sfx})")

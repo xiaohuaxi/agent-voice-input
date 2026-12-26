@@ -188,6 +188,7 @@ _RESPONSES_PERM_ERROR_TOKENS = (
     "quota_exceeded",
     "insufficient_quota",
     "insufficient_balance",
+    "insufficient_credits",
     "invalid_prompt",
     "content_filter",
     "content_policy",

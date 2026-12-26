@@ -383,6 +383,7 @@ def extract_http_status_code(text: str) -> int | None:
     return int(m.group(m.lastindex or 0)) if m is not None else None
 
 _EXPLICIT_BILLING_TOKENS: tuple[str, ...] = (
+    "payment_required",
     "payment required",
     "insufficient_quota",
     "insufficient quota",

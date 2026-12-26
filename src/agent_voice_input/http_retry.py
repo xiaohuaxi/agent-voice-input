@@ -62,6 +62,41 @@ def parse_retry_after(
 
 _NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 402, 403, 404, 405, 410, 413, 415, 422})
 
+_EXPLICIT_INSUFFICIENT_QUOTA_TOKENS: tuple[str, ...] = (
+    "insufficient_quota",
+    "insufficient quota",
+)
+_EXPLICIT_INSUFFICIENT_BALANCE_TOKENS: tuple[str, ...] = (
+    "insufficient_balance",
+    "insufficient balance",
+    "insufficient_credits",
+    "insufficient credits",
+    "insufficient credit",
+    "insufficient funds",
+    "out of credits",
+    "credit balance",
+    "payment_required",
+    "payment required",
+    "check your plan and billing",
+    "arrearage",
+)
+_EXPLICIT_RATE_LIMIT_CODES: frozenset[str] = frozenset(
+    {
+        "rate_limit_exceeded",
+        "rate_limit",
+        "ratelimit",
+        "too_many_requests",
+        "rate_limit_error",
+        "throttling",
+    }
+)
+
+
+def _has_explicit_billing_exhaustion(text: str) -> bool:
+    return any(tok in text for tok in _EXPLICIT_INSUFFICIENT_QUOTA_TOKENS) or any(
+        tok in text for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS
+    )
+
 
 def _is_transient_http_status(status: int) -> bool:
     return status in (408, 425, 500, 502, 503, 504) or (520 <= status <= 529)
@@ -72,7 +107,7 @@ def _is_doubao_rate_limit(status: int, api_code: str, api_msg: str) -> tuple[boo
     if api_code in ("45000131", "45000030"):
         return False, False
     low = api_msg.lower()
-    if any(
+    if _has_explicit_billing_exhaustion(low) or any(
         perm in low
         for perm in (
             "lifetime",
@@ -154,7 +189,8 @@ def classify_http_failure(
             api_msg or payload.get("message") or err_dict.get("message") or ""
         ).lower()
         code_low = code_str.lower()
-        if any(
+        ds_combined = f"{code_low} {msg_str}"
+        if _has_explicit_billing_exhaustion(ds_combined) or any(
             perm in code_low or perm in msg_str
             for perm in ("arrearage", "allocationquota", "freetieronly", "invalidapikey")
         ):
@@ -193,7 +229,7 @@ def classify_http_failure(
             "FAILED_PRECONDITION",
         ):
             return "never", None, False
-        if "billing" in g_msg or "limit: 0" in g_msg:
+        if "billing" in g_msg or "limit: 0" in g_msg or _has_explicit_billing_exhaustion(g_msg):
             return "never", None, False
         if status == 429 or g_code == 429 or g_status == "RESOURCE_EXHAUSTED":
             return "rate_limit", retry_after, ("concurrent" in g_msg)
@@ -230,11 +266,8 @@ def classify_http_failure(
         "subscription_sharing_"
     ):
         return "never", None, False
-    if (
-        err_code_low == "insufficient_quota"
-        or err_type == "insufficient_quota"
-        or "check your plan and billing" in err_msg
-    ):
+    err_combined = f"{err_code_low} {err_type} {err_msg}"
+    if _has_explicit_billing_exhaustion(err_combined):
         return "never", None, False
     if err_code in _NON_RETRYABLE_HTTP_STATUSES or err_type in (
         "invalid_request_error",
@@ -397,27 +430,12 @@ def classify_http_error_category(
         return "unauthorized"
     if "subscription_sharing_usage_limit_exceeded" in combined:
         return "quota_exceeded"
-    if any(tok in combined for tok in ("insufficient_quota", "insufficient quota")):
+    if any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_QUOTA_TOKENS):
         return "insufficient_quota"
-    if status == 402 or any(
-        tok in combined
-        for tok in (
-            "insufficient_balance",
-            "insufficient balance",
-            "insufficient_credits",
-            "insufficient credits",
-            "insufficient credit",
-            "insufficient funds",
-            "out of credits",
-            "credit balance",
-            "payment required",
-            "check your plan and billing",
-            "arrearage",
-            "billing",
-            "credit",
-        )
-    ):
+    if status == 402 or any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS):
         return "insufficient_balance"
+    if code_low in _EXPLICIT_RATE_LIMIT_CODES or type_low in _EXPLICIT_RATE_LIMIT_CODES:
+        return "rate_limited"
     if any(
         tok in combined
         for tok in (
