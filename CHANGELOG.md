@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.7] - 2026-12-26
+
+> Note: `0.30.6` was not published to PyPI or GitHub Releases due to pre-existing wall-clock test flakiness on macOS CI; `0.30.7` carries forward all changes from `0.30.6` alongside the test stability fix below.
+
+### Fixed
+- **Deterministic prior-session scan budget tests (`tests/test_cold_start_fallback.py`, `tests/test_sqlite_zero_interference.py`)**:
+  - Replaced wall-clock timing assumptions with deterministic mocked monotonic clocks and row-classification call-count assertions across 3 prior-session scan budget tests in `tests/test_cold_start_fallback.py`, and widened the remote read-only SQLite lock-free read budget in `tests/test_sqlite_zero_interference.py` from `2.0s` to `5.0s` to eliminate CI flakiness under slow/busy runners.
+
 ## [0.30.6] - 2026-12-26
 
 ### Fixed

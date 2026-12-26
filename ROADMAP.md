@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.30.6`（2026-12-26；`v0.30.1`–`v0.30.5` 完成双模型体检、正则线性化、子进程 UTF-8 与 macOS 只读 `osascript` 可取消进程组隔离、跨四端 58 条共享标题契约向量、原生 Windows 远端 SSH 探针与进程组回收、`transcribe_audio()` ASR 生命周期清理及 `codex-cli` ASR `doctor`/HUD 提示加固，`v0.30.6` 新增两项 AST 静态红线、原生 Windows CI `78/87` 模块扩面与防静默跳过双门禁，并收口 macOS 显式标题 `ps` 超时三态 `fail-closed`、`_token_requires_unique_match` 唯一性判定与 `_remote_probe.py` `/run/user/<uid>` 运行目录隔离；完整变更记录见 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.30.7`（2026-12-26；`v0.30.1`–`v0.30.5` 完成双模型体检、正则线性化、子进程 UTF-8 与 macOS 只读 `osascript` 可取消进程组隔离、跨四端 58 条共享标题契约向量、原生 Windows 远端 SSH 探针与进程组回收、`transcribe_audio()` ASR 生命周期清理及 `codex-cli` ASR `doctor`/HUD 提示加固，`v0.30.6`–`v0.30.7` 新增两项 AST 静态红线、原生 Windows CI `78/87` 模块扩面与防静默跳过双门禁，收口 macOS 显式标题 `ps` 超时三态 `fail-closed`、`_token_requires_unique_match` 唯一性判定、`_remote_probe.py` `/run/user/<uid>` 运行目录隔离及 4 处扫描预算壁钟敏感测试确定性修复，`0.30.6` 未发包至 PyPI / GitHub Release、由 `v0.30.7` 完整承接对外发布；完整变更记录见 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
@@ -140,15 +140,15 @@
 
 ---
 
-## 四、已发布里程碑归档（`v0.1.0 – v0.30.6`）
+## 四、已发布里程碑归档（`v0.1.0 – v0.30.7`）
 
 > 以下能力与专项治理均已正式发布闭环且无悬留代码动作，按阶段精炼归档以便追溯核心架构演进；完整细节见 [CHANGELOG.md](CHANGELOG.md) 与 `docs/architecture/*.md`。
 
-### 4.1 近期里程碑（`v0.26.0 – v0.30.6`）
+### 4.1 近期里程碑（`v0.26.0 – v0.30.7`）
 
 | 版本区间 | 主题 | 已闭环交付与关键架构锚点 |
 | --- | --- | --- |
-| **`v0.30.0 – v0.30.6`** | 终端标题信息密度升级与历史问题举一反三加固 | `agy`/Claude 统一前置指纹标题 `<cli> [#id8] · <repo> [· <title>]` 与 `Stop` 钩子自动刷新、自由文本标题防误触发隔离；双模型体检与 8+2 处正则线性化、21 处 `subprocess` UTF-8 卫生、五端 `[0:1]` 与 `[@host]` 对齐、Windows 私有原子写收口、`deferred_paste` 线程失败回滚；macOS 5 处只读 `osascript` 可取消进程组隔离；跨四端 58 条共享标题契约测试向量与 `win_shim.ps1` / `_remote_probe.py` 结构化前缀解析对齐；原生 Windows 远端 SSH 探针与进程组回收加固、`transcribe_audio()` ASR `finally` 释放与 `codex-cli` ASR `doctor`/HUD 提示补齐；收口 macOS 显式标题 `ps` 超时三态 `fail-closed`、`_token_requires_unique_match` 唯一性判定与 `_remote_probe.py` `/run/user/<uid>` 运行目录隔离；落地 `subprocess` 编码与跨平台 POSIX 裸调用两项 AST 静态红线、防静默跳过双门禁并将 Windows CI 矩阵扩至 78/87 模块（期间修 `workspace_agy.py` Windows 8.3 短路径 `~`），收口跨提交健康体检（tmux `[0:1]` 跨标签防串台、`_commit_cv` 锁外取消、普通投递提交前只读探测取消透传与 sdist 共享标题向量补齐）。 |
+| **`v0.30.0 – v0.30.7`** | 终端标题信息密度升级与历史问题举一反三加固 | `agy`/Claude 统一前置指纹标题 `<cli> [#id8] · <repo> [· <title>]` 与 `Stop` 钩子自动刷新、自由文本标题防误触发隔离；双模型体检与 8+2 处正则线性化、21 处 `subprocess` UTF-8 卫生、五端 `[0:1]` 与 `[@host]` 对齐、Windows 私有原子写收口、`deferred_paste` 线程失败回滚；macOS 5 处只读 `osascript` 可取消进程组隔离；跨四端 58 条共享标题契约测试向量与 `win_shim.ps1` / `_remote_probe.py` 结构化前缀解析对齐；原生 Windows 远端 SSH 探针与进程组回收加固、`transcribe_audio()` ASR `finally` 释放与 `codex-cli` ASR `doctor`/HUD 提示补齐；收口 macOS 显式标题 `ps` 超时三态 `fail-closed`、`_token_requires_unique_match` 唯一性判定与 `_remote_probe.py` `/run/user/<uid>` 运行目录隔离；落地 `subprocess` 编码与跨平台 POSIX 裸调用两项 AST 静态红线、防静默跳过双门禁并将 Windows CI 矩阵扩至 78/87 模块（期间修 `workspace_agy.py` Windows 8.3 短路径 `~`），收口跨提交健康体检（tmux `[0:1]` 跨标签防串台、`_commit_cv` 锁外取消、普通投递提交前只读探测取消透传与 sdist 共享标题向量补齐）并消除 4 处扫描预算壁钟敏感测试抖动。 |
 | **`v0.29.0 – v0.29.6`** | 零 Key 原生音频单跳、休眠唤醒韧性与桌面/路由深度收口 | `asr.provider = "codex-cli"` 零 API Key 原生音频单跳（`gpt-6.3-astra`、`32 kbps` MP3、`:audio` 线程缓存与 `general_history` 双向衔接）；双端待机/休眠唤醒 9 项核心韧性修复 + `tap_toggle` 唤醒自动停录（`P1-4`）；`local_cli.py` 独立拆出与 OpenRouter/百炼/官方 OpenAI `32 kbps` MP3 预压缩；超 7 天注册表清理三态进程探测（`alive`/`dead`/`indeterminate`）与严密路由校验；Grok Bot v1.15 `.kblob` 支持与未选会话守卫、17 态居中终态失败 HUD 与矢量徽章；`py-zerokit 0.3.1` 统一 Win32 私有 FS 与 `replace_file()` 重试；四端任意截断 UUID 前缀容错与 20 位不可变延迟粘贴槽位锚点。 |
 | **`v0.28.0 – v0.28.1`** | 原生 Windows 覆盖面与状态收敛 | 原生 Windows CI 矩阵扩充至 65 模块（配逐模块非零实际执行防静默跳过门禁）；新增 `_os_compat.is_private_path()` 只读 Win32 二进制 DACL 核验；将 `WinShimPlatformBase` 9 项单代录音状态与早到事件收敛为 `_RecordingSession` 容器。 |
 | **`v0.27.0 – v0.27.17`** | 原生 Windows 全栈支持、语音内联热词、跨端焦点守卫与待投递信箱 | **原生 Windows M0–M3 全量发布**（零 UAC `install.ps1`/`HKCU\...\Run` 自启、回环 TCP 桥接与 IPC、Win32 Job Object、桌面/终端会话路由、本地 `codex-cli`/`agy` 反 BatBadBut 订阅精修与第三方 SQLite 只读低争用静态 AST + WAL 零干扰门禁）；OpenRouter 默认 ASR 升至 `microsoft/mai-transcribe-2.5`（1,000 词 `keyterms`）；`agy` 默认切 `gemini-helium` 并落地无额外 RPC 动态轻量回退；语音内联词库管理一期发布并升级为全语言无硬编码预门控 Arm B1；全局 `redact_secrets` 升级 ASCII 边界支持中文紧邻前缀与 GitHub PAT；HTTP 畸形协议异常固定分类脱敏；跨端焦点漂移守卫 Wave 1–3 与零 skip 契约矩阵落地；起录初始静音升级居中持久琥珀告警与单 toast 保护；落地按目标窗口分槽的内存 `PendingDeliveryMailbox` 替代跨窗剪贴板拼接并清零 D1/D3、`PreparedRefinerTurn` 等历史技术债。 |
