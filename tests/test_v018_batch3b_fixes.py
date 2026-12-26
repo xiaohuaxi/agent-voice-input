@@ -753,8 +753,24 @@ class TestBatch3BE7HygieneChecks(unittest.TestCase):
 
         zh_readme = (_REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
         self.assertIn(
-            "integrations/README.zh-CN.md#5-ssh-远端-linux-主机零安装直连--可选单文件标题钩子",
+            "integrations/README.zh-CN.md#6-ssh-远端-linux-主机零安装直连--可选单文件标题钩子",
             zh_readme,
+        )
+        zh_integrations = (_REPO_ROOT / "integrations" / "README.zh-CN.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "## 6. SSH 远端 Linux 主机（零安装直连 + 可选单文件标题钩子）",
+            zh_integrations,
+        )
+
+        en_readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "integrations/README.md#6-ssh-remote-linux-hosts-zero-install--optional-title-hook",
+            en_readme,
+        )
+        en_integrations = (_REPO_ROOT / "integrations" / "README.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "## 6. SSH Remote Linux Hosts (Zero-Install + Optional Title Hook)",
+            en_integrations,
         )
 
 
