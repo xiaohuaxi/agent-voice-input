@@ -369,7 +369,7 @@ def classify_http_error_category(
         if status == 401:
             return "unauthorized"
         if status == 402:
-            return "quota_exceeded"
+            return "insufficient_balance"
         if status == 403:
             return "forbidden"
         if status == 404:
@@ -395,19 +395,35 @@ def classify_http_error_category(
         or type_low == "authentication_error"
     ):
         return "unauthorized"
+    if "subscription_sharing_usage_limit_exceeded" in combined:
+        return "quota_exceeded"
+    if any(tok in combined for tok in ("insufficient_quota", "insufficient quota")):
+        return "insufficient_quota"
     if status == 402 or any(
         tok in combined
         for tok in (
-            "subscription_sharing_usage_limit_exceeded",
-            "insufficient_quota",
-            "quota_exceeded",
-            "arrearage",
-            "allocationquota",
-            "freetieronly",
             "insufficient_balance",
+            "insufficient balance",
+            "insufficient_credits",
+            "insufficient credits",
+            "insufficient credit",
+            "insufficient funds",
+            "out of credits",
+            "credit balance",
+            "payment required",
             "check your plan and billing",
+            "arrearage",
             "billing",
             "credit",
+        )
+    ):
+        return "insufficient_balance"
+    if any(
+        tok in combined
+        for tok in (
+            "quota_exceeded",
+            "allocationquota",
+            "freetieronly",
         )
     ):
         return "quota_exceeded"

@@ -856,6 +856,8 @@ def _format_pipeline_rows(
 _SAFE_HTTP_ERROR_CATEGORIES: frozenset[str] = frozenset(
     {
         "unauthorized",
+        "insufficient_balance",
+        "insufficient_quota",
         "quota_exceeded",
         "model_not_found",
         "forbidden",
@@ -893,6 +895,8 @@ def _format_safe_refiner_warning(raw_warning: Any) -> str:
     if m := _SAFE_HTTP_SUMMARY_RE.search(txt):
         status_code, cat = m.group(1), m.group(2)
         if cat in _SAFE_HTTP_ERROR_CATEGORIES:
+            if status_code == "402" and cat == "quota_exceeded":
+                return "HTTP 402 (insufficient_balance)"
             return f"HTTP {status_code} ({cat})"
     low = txt.lower()
     if "protocol block" in low or "echoed protocol" in low:

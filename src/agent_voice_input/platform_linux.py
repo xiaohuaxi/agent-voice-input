@@ -920,6 +920,8 @@ class LinuxPlatform:
         self._hud_pending_main: dict[str, Any] | None = None
         self._hud_pending_toast: dict[str, Any] | None = None
         self._hud_pending_alerts: list[dict[str, Any]] = []
+        self._hud_alert_gen: int = 0
+        self._hud_alert_ids: dict[int, float] = {}
         self._hud_pending_closes: list[tuple[str, int, int, int, float]] = []
         self._hud_main_id: int = 0
         self._hud_toast_id: int = 0
@@ -2797,6 +2799,8 @@ class LinuxPlatform:
             self._hud_toast_id_gen = 0
             self._hud_close_exhausted_ids.pop("toast", None)
             self._cancel_hud_timer_locked("toast")
+        if owner_slot != "alert" and notify_id in self._hud_alert_ids:
+            self._hud_alert_ids.pop(notify_id, None)
         if self._hud_pending_closes:
             reclaimed: list[tuple[str, int, int, int, float]] = []
             for item in self._hud_pending_closes:
@@ -2809,12 +2813,26 @@ class LinuxPlatform:
                     reclaimed.append((item[0], item[1], item[2], 0, 0.0))
             self._hud_pending_closes = reclaimed
 
+    def _dismiss_active_alerts_locked(self) -> None:
+        """Invalidate unsent standalone failure alerts and close active ones (new recording / cancel)."""
+        self._hud_alert_gen += 1
+        self._hud_pending_alerts.clear()
+        now = time.monotonic()
+        for nid, exp_at in list(self._hud_alert_ids.items()):
+            if nid > 0 and (exp_at <= 0.0 or now < exp_at):
+                self._enqueue_hud_close_locked("alert", self._hud_alert_gen, nid)
+        self._hud_alert_ids.clear()
+
     def _is_hud_close_superseded_locked(self, slot: str, gen: int, nid: int) -> bool:
+        if slot == "alert":
+            return False
         cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
         cur_id_gen = self._hud_main_id_gen if slot == "main" else self._hud_toast_id_gen
         return cur_id == nid and cur_id_gen > gen
 
     def _has_superseding_pending_notify_locked(self, slot: str, gen: int, nid: int) -> bool:
+        if slot == "alert":
+            return False
         cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
         if cur_id != nid:
             return False
@@ -2879,6 +2897,7 @@ class LinuxPlatform:
                     self._cancel_hud_timer_locked("toast")
                     if self._hud_toast_id > 0:
                         self._enqueue_hud_close_locked("toast", self._hud_toast_gen, self._hud_toast_id)
+                    self._dismiss_active_alerts_locked()
                 if self._hud_pending_closes:
                     self._ensure_hud_worker_locked()
                     self._hud_cv.notify_all()
@@ -2919,6 +2938,7 @@ class LinuxPlatform:
                 self._cancel_hud_timer_locked("toast")
                 if self._hud_toast_id > 0:
                     self._enqueue_hud_close_locked("toast", self._hud_toast_gen, self._hud_toast_id)
+                self._dismiss_active_alerts_locked()
 
             is_standalone_failure = (
                 eff_layer == "toast" and st in RETRYABLE_FAILURE_HUD_STATES
@@ -2941,7 +2961,7 @@ class LinuxPlatform:
                         "summary": safe_summary,
                         "expire_ms": int(eff_dur),
                         "urgency": 2 if is_center_hud_state(st) else 1,
-                        "gen": 0,
+                        "gen": self._hud_alert_gen,
                         "enqueued_ts": time.monotonic(),
                     }
                 )
@@ -3227,9 +3247,10 @@ class LinuxPlatform:
                                 # the persistent notification in place and close() can still try
                                 # a final CloseNotification. Mark (slot, nid) exhausted so repeated
                                 # hides (e.g. recording with clear_toast=True) do not restart retries.
-                                cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
-                                if cur_id == nid:
-                                    self._hud_close_exhausted_ids[slot] = nid
+                                if slot in ("main", "toast"):
+                                    cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
+                                    if cur_id == nid:
+                                        self._hud_close_exhausted_ids[slot] = nid
                                 self._hud_pending_closes = [
                                     item
                                     for item in self._hud_pending_closes
@@ -3287,15 +3308,37 @@ class LinuxPlatform:
             self._record_hud_success()
 
             if slot == "alert":
-                # Detached non-transient notification: intentionally never registered in
-                # _hud_toast_id / _hud_timers / CloseNotification so desktop notification
-                # history preserves the retryable failure across subsequent toasts and teardown.
+                # Detached non-transient notification: stays outside _hud_toast_id / ordinary
+                # toast replacement and daemon teardown, while tracking active IDs so fresh
+                # recording (clear_toast=True) or explicit cancel (hide_toast) closes it promptly.
+                alert_gen = int(notify_item.get("gen") or 0)
+                alert_exp_ms = int(notify_item.get("expire_ms") or 0)
                 if new_id is not None and new_id > 0:
                     with self._hud_cv:
                         if not self._hud_closed_done:
                             self._reclaim_reused_hud_id_locked(
-                                owner_slot="alert", owner_gen=0, notify_id=new_id
+                                owner_slot="alert", owner_gen=alert_gen, notify_id=new_id
                             )
+                            if not self._hud_stop and not self._closed:
+                                if alert_gen < self._hud_alert_gen:
+                                    self._enqueue_hud_close_locked(
+                                        "alert", self._hud_alert_gen, new_id
+                                    )
+                                else:
+                                    now_a = time.monotonic()
+                                    self._hud_alert_ids = {
+                                        k: v
+                                        for k, v in self._hud_alert_ids.items()
+                                        if v <= 0.0 or now_a < v
+                                    }
+                                    if len(self._hud_alert_ids) >= 16:
+                                        self._hud_alert_ids.pop(next(iter(self._hud_alert_ids)))
+                                    exp_at = (
+                                        (now_a + alert_exp_ms / 1000.0)
+                                        if alert_exp_ms > 0
+                                        else 0.0
+                                    )
+                                    self._hud_alert_ids[new_id] = exp_at
                         self._hud_cv.notify_all()
                 continue
 
@@ -3437,6 +3480,7 @@ class LinuxPlatform:
             self._hud_toast_id = 0
             self._hud_main_id_gen = 0
             self._hud_toast_id_gen = 0
+            self._hud_alert_ids.clear()
             self._hud_close_exhausted_ids.clear()
             self._hud_pending_closes.clear()
             self._hud_closed_done = True

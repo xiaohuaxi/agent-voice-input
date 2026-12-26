@@ -3335,7 +3335,7 @@ class TestLinuxHudAndBeep(unittest.TestCase):
     ) -> None:
         notify_cmds: list[list[str]] = []
         closed_ids: list[int] = []
-        id_seq = iter([700, 701, 801, 802, 901, 902])
+        id_seq = iter([700, 701, 801, 802, 901, 902, 803, 902, 902])
 
         def fake_run(cmd, **kwargs):
             del kwargs
@@ -3397,26 +3397,39 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 self.assertEqual(alert2[-1], "15000")
 
                 # 4) Subsequent ordinary/hotword-style toast uses transient=True and replaces_id=0 (901),
-                #    never replacing standalone failure IDs 801 / 802.
+                #    never replacing or closing standalone failure IDs 801 / 802.
                 plat.hud("copied", text="Copied", layer="toast", clear_main=False)
                 self.assertTrue(_wait_for(lambda: len(notify_cmds) == 5 and plat._hud_toast_id == 901))
                 toast_cmd = notify_cmds[4]
                 self.assertEqual(toast_cmd[-7], "0")
                 self.assertIn("'transient': <true>", toast_cmd[-2])
+                self.assertNotIn(801, closed_ids)
+                self.assertNotIn(802, closed_ids)
 
-                # 5) hide_toast / recording / hide_all / close() close ordinary toast 901 & main 902,
-                #    and MUST NEVER CloseNotification on standalone failure IDs 801 or 802.
+                # 5) Explicit hide_toast (cancel) closes both ordinary toast 901 AND active standalone
+                #    failure alerts 801 / 802 immediately.
                 plat.hud("hide_toast")
-                self.assertTrue(_wait_for(lambda: 901 in closed_ids))
-                plat.hud("recording", text="Recording...")
+                self.assertTrue(_wait_for(lambda: {901, 801, 802}.issubset(set(closed_ids))))
+
+                # 6) Recording bg_count refresh with clear_toast=False preserves a new standalone alert (803),
+                #    while fresh recording (default clear_toast=True) closes it immediately.
+                plat.hud("recording", text="Recording...", clear_toast=False)
                 self.assertTrue(_wait_for(lambda: len(notify_cmds) == 6 and plat._hud_main_id == 902))
+                plat.hud("error_retry", clear_main=False, clear_toast=False)
+                self.assertTrue(_wait_for(lambda: len(notify_cmds) == 7 and 803 in plat._hud_alert_ids))
+                plat.hud("recording", text="Recording bg...", clear_toast=False, bg_count=1)
+                self.assertTrue(_wait_for(lambda: len(notify_cmds) == 8))
+                self.assertNotIn(803, closed_ids)
+
+                # Fresh recording (clear_toast=None -> True) closes active standalone alert 803
+                plat.hud("recording", text="Recording fresh...")
+                self.assertTrue(_wait_for(lambda: 803 in closed_ids))
                 plat.hud("hide_all")
                 self.assertTrue(_wait_for(lambda: 902 in closed_ids))
             finally:
                 plat.close()
 
-        self.assertNotIn(801, closed_ids)
-        self.assertNotIn(802, closed_ids)
+        self.assertTrue({801, 802, 803}.issubset(set(closed_ids)))
 
     def test_retryable_failure_notification_covers_exact_five_states_redacts_and_skips_close_on_teardown(
         self,
@@ -3507,7 +3520,25 @@ class TestLinuxHudAndBeep(unittest.TestCase):
                 self.assertTrue(_wait_count(red_idx))
                 self.assertNotIn("sk-1234567890abcdef1234567890", notify_cmds[red_idx - 1][-5])
 
-                # 4) In-flight standalone failure completing during close() must NOT be closed
+                # 4) In-flight standalone failure interrupted by hide_toast (cancel) is closed
+                #    immediately upon returning its notification ID, and pending queued alerts are cleared.
+                gate_next[0] = True
+                plat.hud("error_retry", clear_main=True)
+                self.assertTrue(inflight_entered.wait(timeout=2.0))
+                cancelled_alert_id = next_nid[0] + 1
+                plat.hud("partial_asr", clear_main=False)
+                plat.hud("hide_toast")
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_pending_alerts, [])
+                release_inflight.set()
+                dl_c = time.monotonic() + 2.0
+                while time.monotonic() < dl_c and cancelled_alert_id not in closed_ids:
+                    time.sleep(0.005)
+                self.assertIn(cancelled_alert_id, closed_ids)
+
+                # 5) In-flight standalone failure completing during close() teardown must NOT be closed
+                inflight_entered.clear()
+                release_inflight.clear()
                 gate_next[0] = True
                 plat.hud("error_retry", clear_main=True)
                 self.assertTrue(inflight_entered.wait(timeout=2.0))
@@ -7591,17 +7622,19 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     if st == "initial_silence":
                         self.assertEqual(notify_log[-1]["expire_ms"], 0)
                         silence_nid = notify_log[-1]["nid"]
-                        close_ev.clear()
                         plat.hud("hide_toast")
-                        self.assertTrue(close_ev.wait(timeout=3.0))
-                        self.assertEqual(close_log[-1], silence_nid)
+                        dl_s = time.monotonic() + 3.0
+                        while time.monotonic() < dl_s and silence_nid not in close_log:
+                            time.sleep(0.005)
+                        self.assertIn(silence_nid, close_log)
                     elif st == "max_duration_warn":
                         self.assertEqual(notify_log[-1]["expire_ms"], 15000)
                         warn_nid = notify_log[-1]["nid"]
-                        close_ev.clear()
                         plat.hud("hide_toast")
-                        self.assertTrue(close_ev.wait(timeout=3.0))
-                        self.assertEqual(close_log[-1], warn_nid)
+                        dl_w = time.monotonic() + 3.0
+                        while time.monotonic() < dl_w and warn_nid not in close_log:
+                            time.sleep(0.005)
+                        self.assertIn(warn_nid, close_log)
 
                 for normal_st in (
                     "recording",
@@ -7785,6 +7818,27 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     with daemon._hud_lock:
                         self.assertIsNone(daemon._initial_silence_toast_seq)
                     daemon._dismiss_initial_silence_toast(42, clear_timed=True)
+
+                    # Idle cancel (P0-1 + P1-3) closes active Linux standalone alert slot immediately
+                    ev_n.clear()
+                    daemon._hud("error_retry", clear_main=True)
+                    self.assertTrue(ev_n.wait(timeout=3.0), "idle error_retry did not notify")
+                    idle_alert_id = int(alert_notify_log[-1]["nid"])
+                    dl_a = time.monotonic() + 3.0
+                    while time.monotonic() < dl_a:
+                        with lplat._hud_cv:
+                            if idle_alert_id in lplat._hud_alert_ids:
+                                break
+                        time.sleep(0.005)
+                    with lplat._hud_cv:
+                        self.assertIn(idle_alert_id, lplat._hud_alert_ids)
+                    idle_c_res = daemon.handle_cancel()
+                    self.assertTrue(idle_c_res["ok"])
+                    self.assertTrue(idle_c_res.get("dismissed_toast"))
+                    dl_c = time.monotonic() + 3.0
+                    while time.monotonic() < dl_c and idle_alert_id not in alert_close_log:
+                        time.sleep(0.005)
+                    self.assertIn(idle_alert_id, alert_close_log)
 
                     # Also verify a real pending (not-yet-sent) centered toast enqueued via hud()
                     # is preserved intact when a standalone failure alert arrives with clear_toast=False.

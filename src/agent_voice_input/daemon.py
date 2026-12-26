@@ -153,6 +153,7 @@ from .hud import (
     center_countdown_warn_sec,
     default_hud_duration_ms,
     derive_main_hud,
+    extract_http_status_code,
     format_asr_error_hud_text,
     format_config_drift_hud_text,
     format_copied_hud_text,
@@ -733,6 +734,8 @@ class VoiceInputDaemon:
         self._initial_silence_toast_seq: int | None = None
         self._max_dur_warn_toast_seq: int | None = None
         self._active_center_toast_until: float = 0.0
+        self._active_terminal_failure_until: float = 0.0
+        self._active_standalone_alert_until: float = 0.0
         self._origin_win, self.last_result, self._srv_sock = ForegroundWindow(), {}, None
         self._ctrl_server: ControlServer | None = None
         self._last_visible_result_seq: int = 0
@@ -2178,6 +2181,10 @@ class VoiceInputDaemon:
     def _is_center_toast_protected_unlocked(self, now: float) -> bool:
         if self._active_center_toast_until > 0.0 and now >= self._active_center_toast_until:
             self._active_center_toast_until = 0.0
+        if self._active_terminal_failure_until > 0.0 and now >= self._active_terminal_failure_until:
+            self._active_terminal_failure_until = 0.0
+        if self._active_standalone_alert_until > 0.0 and now >= self._active_standalone_alert_until:
+            self._active_standalone_alert_until = 0.0
         return (
             self._initial_silence_toast_seq is not None
             or self._max_dur_warn_toast_seq is not None
@@ -2187,6 +2194,8 @@ class VoiceInputDaemon:
     def _emit_hud_calls_unlocked(
         self,
         calls: Sequence[tuple[str, str, int, str | None, bool | None, bool | None, int]],
+        *,
+        non_preempting: bool = False,
     ) -> None:
         if not calls or getattr(self.platform, "hud", None) is None or self._stop_evt.is_set():
             return
@@ -2209,6 +2218,8 @@ class VoiceInputDaemon:
                     self._initial_silence_toast_seq = None
                     self._max_dur_warn_toast_seq = None
                     self._active_center_toast_until = 0.0
+                    self._active_terminal_failure_until = 0.0
+                    self._active_standalone_alert_until = 0.0
                 elif center_protected and clr_t_n is None:
                     clr_t_n = False
                 self._invoke_platform_hud_unlocked(
@@ -2227,6 +2238,8 @@ class VoiceInputDaemon:
                     self._initial_silence_toast_seq = None
                     self._max_dur_warn_toast_seq = None
                     self._active_center_toast_until = 0.0
+                    self._active_terminal_failure_until = 0.0
+                    self._active_standalone_alert_until = 0.0
                 elif center_protected:
                     clr_t_n = False
                 self._invoke_platform_hud_unlocked(
@@ -2242,9 +2255,15 @@ class VoiceInputDaemon:
 
             # eff_layer == "toast"
             if (
-                self._platform_has_standalone_failure_slot()
+                not non_preempting
+                and self._platform_has_standalone_failure_slot()
                 and st_low in RETRYABLE_FAILURE_HUD_STATES
             ):
+                eff_dur_ms = dur_n if dur_n > 0 else default_hud_duration_ms(st_low)
+                if eff_dur_ms > 0:
+                    self._active_standalone_alert_until = max(
+                        self._active_standalone_alert_until, now + eff_dur_ms / 1000.0
+                    )
                 self._invoke_platform_hud_unlocked(
                     st_n,
                     text=txt_n,
@@ -2256,7 +2275,7 @@ class VoiceInputDaemon:
                 )
                 continue
 
-            if is_center_hud_state(st_low):
+            if not non_preempting and is_center_hud_state(st_low):
                 if (
                     st_low != "initial_silence"
                     and st_low not in TERMINAL_FAILURE_HUD_STATES
@@ -2266,16 +2285,23 @@ class VoiceInputDaemon:
                         self._invoke_platform_hud_unlocked("hide", clear_toast=False)
                     continue
                 if st_low == "initial_silence":
+                    if self._active_terminal_failure_until > now:
+                        if clr_m_n is True:
+                            self._invoke_platform_hud_unlocked("hide", clear_toast=False)
+                        continue
                     self._max_dur_warn_toast_seq = None
                     self._active_center_toast_until = 0.0
                 elif st_low == "max_duration_warn":
                     self._active_center_toast_until = 0.0
+                    self._active_terminal_failure_until = 0.0
                 else:
                     eff_dur_ms = dur_n if dur_n > 0 else default_hud_duration_ms(st_low)
+                    until = now + eff_dur_ms / 1000.0 if eff_dur_ms > 0 else 0.0
                     self._initial_silence_toast_seq = None
                     self._max_dur_warn_toast_seq = None
-                    self._active_center_toast_until = (
-                        now + eff_dur_ms / 1000.0 if eff_dur_ms > 0 else 0.0
+                    self._active_center_toast_until = until
+                    self._active_terminal_failure_until = (
+                        until if st_low in TERMINAL_FAILURE_HUD_STATES else 0.0
                     )
                 self._invoke_platform_hud_unlocked(
                     st_n,
@@ -2424,9 +2450,22 @@ class VoiceInputDaemon:
             now = self.clock_fn()
             if self._active_center_toast_until > 0.0 and now >= self._active_center_toast_until:
                 self._active_center_toast_until = 0.0
-            had_timed = bool(clear_timed and self._active_center_toast_until > now)
+            if self._active_terminal_failure_until > 0.0 and now >= self._active_terminal_failure_until:
+                self._active_terminal_failure_until = 0.0
+            if self._active_standalone_alert_until > 0.0 and now >= self._active_standalone_alert_until:
+                self._active_standalone_alert_until = 0.0
+            had_timed = bool(
+                clear_timed
+                and (
+                    self._active_center_toast_until > now
+                    or self._active_terminal_failure_until > now
+                    or self._active_standalone_alert_until > now
+                )
+            )
             if clear_timed:
                 self._active_center_toast_until = 0.0
+                self._active_terminal_failure_until = 0.0
+                self._active_standalone_alert_until = 0.0
             matched_silence = (
                 self._initial_silence_toast_seq is not None
                 and (seq_id is None or self._initial_silence_toast_seq == seq_id)
@@ -2447,7 +2486,43 @@ class VoiceInputDaemon:
             else:
                 self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, None, 0)])
 
+    def _dismiss_center_toast_on_idle_cancel(self) -> bool:
+        """Dismiss an active timed center alert / Linux standalone alert on unscoped idle cancel."""
+        with self._hud_lock:
+            with self._lock:
+                if self._stop_evt.is_set() or self._recording_active:
+                    return False
+            now = self.clock_fn()
+            if self._active_center_toast_until > 0.0 and now >= self._active_center_toast_until:
+                self._active_center_toast_until = 0.0
+            if self._active_terminal_failure_until > 0.0 and now >= self._active_terminal_failure_until:
+                self._active_terminal_failure_until = 0.0
+            if self._active_standalone_alert_until > 0.0 and now >= self._active_standalone_alert_until:
+                self._active_standalone_alert_until = 0.0
+            if (
+                self._initial_silence_toast_seq is not None
+                or self._max_dur_warn_toast_seq is not None
+            ):
+                return False
+            had_active = (
+                self._active_center_toast_until > now
+                or self._active_terminal_failure_until > now
+                or self._active_standalone_alert_until > now
+            )
+            if not had_active:
+                return False
+            self._active_center_toast_until = 0.0
+            self._active_terminal_failure_until = 0.0
+            self._active_standalone_alert_until = 0.0
+            self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, None, 0)])
+            return True
+
     def _emit_initial_silence_toast_unlocked(self, seq_id: int, state: str) -> None:
+        now = self.clock_fn()
+        if self._active_terminal_failure_until > 0.0 and now >= self._active_terminal_failure_until:
+            self._active_terminal_failure_until = 0.0
+        if self._active_terminal_failure_until > now:
+            return
         lang = _resolve_effective_ui_language(
             self.cfg, env=self.env, platform=self.platform
         )
@@ -4373,13 +4448,41 @@ class VoiceInputDaemon:
 
         self._deferred_paste.emit_disarmed_logs(dp_logs)
         if idle_resp is not None:
-            if show_idle_tap_hint:
-                hint_txt = format_tap_mode_hint_hud_text(
-                    _resolve_effective_ui_language(
-                        self.cfg, env=self.env, platform=self.platform
+            dismissed_toast = (
+                self._dismiss_center_toast_on_idle_cancel() if seq_id is None else False
+            )
+            if dismissed_toast:
+                if idle_resp.get("ignored") == "idle":
+                    idle_resp = {
+                        "ok": True,
+                        "dismissed_toast": True,
+                        "cancelled_ids": [],
+                        "committed_ids": [],
+                        "state": idle_resp["state"],
+                        "seq_id": idle_resp["seq_id"],
+                    }
+                else:
+                    idle_resp = {**idle_resp, "dismissed_toast": True}
+            elif show_idle_tap_hint:
+                emit_hint = False
+                with self._lock:
+                    now_hc = self.clock_fn()
+                    if (
+                        self.state == "idle"
+                        and self._idle_hold_hint_count < self._IDLE_HOLD_HINT_MAX_COUNT
+                        and (now_hc - self._last_idle_hold_hint_ts)
+                        >= self._IDLE_HOLD_HINT_COOLDOWN_SEC
+                    ):
+                        self._idle_hold_hint_count += 1
+                        self._last_idle_hold_hint_ts = now_hc
+                        emit_hint = True
+                if emit_hint:
+                    hint_txt = format_tap_mode_hint_hud_text(
+                        _resolve_effective_ui_language(
+                            self.cfg, env=self.env, platform=self.platform
+                        )
                     )
-                )
-                self._hud("empty", text=hint_txt, duration_ms=3600, clear_main=False)
+                    self._hud("empty", text=hint_txt, duration_ms=3600, clear_main=False)
             return idle_resp
 
         if cancel_rec_mode:
@@ -4443,7 +4546,6 @@ class VoiceInputDaemon:
                 False,
             )
         show_idle_tap_hint = False
-        now_hc = self.clock_fn()
         cand_hc_win = yield_window if yield_window is not None else ForegroundWindow()
         if (
             from_hold_cancel
@@ -4453,12 +4555,7 @@ class VoiceInputDaemon:
             and (self.cfg.hotkey.trigger_mode or "tap_toggle").strip().lower()
             == "tap_toggle"
             and self._start_gate_reason(cand_hc_win) is None
-            and self._idle_hold_hint_count < self._IDLE_HOLD_HINT_MAX_COUNT
-            and (now_hc - self._last_idle_hold_hint_ts)
-            >= self._IDLE_HOLD_HINT_COOLDOWN_SEC
         ):
-            self._idle_hold_hint_count += 1
-            self._last_idle_hold_hint_ts = now_hc
             show_idle_tap_hint = True
         return (
             {
@@ -4942,35 +5039,41 @@ class VoiceInputDaemon:
         hud_st: str,
         summary: Mapping[str, Any],
     ) -> None:
-        st_low = (hud_st or "").strip().lower()
-        if st_low not in TERMINAL_FAILURE_HUD_STATES:
-            return
-        raw_err = str(summary.get("error") or "").strip()
-        skip_reason = str(summary.get("skipped_reason") or "").strip()
-        delivery_st = str(summary.get("delivery_status") or "").strip()
-        if raw_err:
-            category = _classify_upstream_error(raw_err)
-            reason_src = raw_err
-        else:
-            category = skip_reason or delivery_st or st_low
-            reason_src = skip_reason or delivery_st or ""
-        safe_reason = " ".join(self._redact_str(reason_src).split())
-        if len(safe_reason) > 200:
-            safe_reason = safe_reason[:197] + "..."
-        raw_saved = str(summary.get("saved_audio") or "").strip()
-        saved_label = Path(raw_saved).name if raw_saved else "none"
-        parts = [
-            f"utterance failure seq_id={int(seq_id)}",
-            f"hud_state={st_low}",
-            f"category={category}",
-            f"saved_audio={saved_label}",
-        ]
-        missed = int(summary.get("asr_missed_chunks") or 0)
-        if missed > 0:
-            parts.append(f"missed_chunks={missed}")
-        if safe_reason:
-            parts.append(f"reason={safe_reason}")
-        self._log_info(" ".join(parts))
+        try:
+            st_low = (hud_st or "").strip().lower()
+            if st_low not in TERMINAL_FAILURE_HUD_STATES:
+                return
+            raw_err = str(summary.get("error") or "").strip()
+            delivery_st = str(summary.get("delivery_status") or "").strip().lower()
+            if st_low.startswith("partial_asr"):
+                category = "partial_asr"
+            elif st_low in ("asr_empty", "asr_empty_retry"):
+                category = "empty_asr"
+            elif st_low in ("paste_failed", "paste_failed_retry"):
+                category = "paste_failed"
+            elif raw_err:
+                category = _classify_upstream_error(raw_err)
+            else:
+                category = "unknown"
+            http_code = extract_http_status_code(raw_err) if raw_err else None
+            http_label = str(http_code) if http_code is not None else "none"
+            raw_saved = str(summary.get("saved_audio") or "").strip()
+            saved_label = Path(raw_saved).name if raw_saved else "none"
+            parts = [
+                f"utterance failure seq_id={int(seq_id)}",
+                f"hud_state={st_low}",
+                f"category={category}",
+                f"http={http_label}",
+                f"saved_audio={saved_label}",
+            ]
+            if st_low.startswith("partial_asr") and delivery_st in ("pasted", "copied"):
+                parts.append(f"delivery={delivery_st}")
+            missed = int(summary.get("asr_missed_chunks") or 0)
+            if missed > 0:
+                parts.append(f"missed_chunks={missed}")
+            self._log_info(" ".join(parts))
+        except Exception:
+            pass
 
     def _publish_utterance_outcome(
         self,
@@ -5037,20 +5140,22 @@ class VoiceInputDaemon:
                 # Publish last_result and _last_main_hud before flipping self.state to idle.
                 self._recompute_state_locked()
                 self._commit_cv.notify_all()
-            if emit_inline_toast and apply_res is not None:
-                hud_calls = [
-                    *hud_calls,
-                    (
-                        _inline_hotwords_toast_hud_state(apply_res),
-                        apply_res.toast_text,
-                        6000,
-                        "toast",
-                        False,
-                        None,
-                        0,
-                    ),
-                ]
             self._emit_hud_calls_unlocked(hud_calls)
+            if emit_inline_toast and apply_res is not None:
+                self._emit_hud_calls_unlocked(
+                    [
+                        (
+                            _inline_hotwords_toast_hud_state(apply_res),
+                            apply_res.toast_text,
+                            6000,
+                            "toast",
+                            False,
+                            None,
+                            0,
+                        )
+                    ],
+                    non_preempting=True,
+                )
         if play_beep:
             self.platform.beep(play_beep)
         apply_res = st.inline_hotwords_apply

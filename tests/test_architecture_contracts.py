@@ -1701,27 +1701,107 @@ class TestHudCrossPlatformContracts(unittest.TestCase):
         self.assertIn("max_duration_sec", self.win_ps1)
 
         # Verify win_shim.ps1 passes duration_ms through unchanged without clamping and both
-        # native SelfChecks exercise all newly centered terminal failure states.
+        # native SelfChecks and style tables match Python's exact 23 CENTER_HUD_STATES and
+        # 10 TERMINAL_FAILURE_HUD_STATES (15000ms) without whole-file substring false positives.
         self.assertIn(
             "$dms = if ($null -ne $cmdObj.duration_ms) { [int]$cmdObj.duration_ms } else { 0 }",
             self.win_ps1,
         )
         self.assertIn("if (durationMs > 0) ms = durationMs;", self.win_ps1)
         self.assertIn("let autoHideMs = (durationMs > 0) ? durationMs : style.autoHideMs", self.mac_swift)
-        for newly_centered in (
-            "partial_asr",
-            "partial_asr_unsaved",
-            "partial_asr_copied",
-            "partial_asr_copied_unsaved",
-            "asr_empty",
-            "paste_failed",
-        ):
-            self.assertIn(f'"{newly_centered}"', self.mac_swift)
-            self.assertIn(f'"{newly_centered}"', self.win_ps1)
+
+        pkg_dir = Path(__file__).resolve().parents[1] / "src" / "agent_voice_input"
+        mac_layout = (pkg_dir / "mac_shim" / "HudLayout.swift").read_text(encoding="utf-8")
+        mac_selfcheck = (pkg_dir / "mac_shim" / "SelfCheck.swift").read_text(encoding="utf-8")
+        win_pill = (pkg_dir / "win_shim" / "HudPill.cs").read_text(encoding="utf-8")
+        win_selfcheck = (pkg_dir / "win_shim" / "SelfCheck.cs").read_text(encoding="utf-8")
+
+        # 1) Exact centered SelfCheck coverage (main loop union dedicated truncate case) == 23 CENTER_HUD_STATES
+        m_mac_center = re.search(r"for\s+cst\s+in\s+\[([^\]]+)\]", mac_selfcheck)
+        self.assertIsNotNone(m_mac_center, "mac SelfCheck.swift centered loop not found")
+        mac_center_loop = set(re.findall(r'"([a-z0-9_]+)"', m_mac_center.group(1)))
+        m_mac_trunc = re.search(
+            r'label:\s*"mac_center_truncate_[^"]*"[\s\S]{0,120}?state:\s*"([a-z0-9_]+)"',
+            mac_selfcheck,
+        )
+        self.assertIsNotNone(m_mac_trunc, "mac SelfCheck.swift center truncate case not found")
+        self.assertEqual(
+            mac_center_loop | {m_mac_trunc.group(1)},
+            set(hud_mod.CENTER_HUD_STATES),
+        )
+
+        m_win_center = re.search(
+            r"string\[\]\s+centerStates\s*=\s*new\s+string\[\]\s*\{([^}]+)\}",
+            win_selfcheck,
+        )
+        self.assertIsNotNone(m_win_center, "win SelfCheck.cs centerStates array not found")
+        win_center_loop = set(re.findall(r'"([a-z0-9_]+)"', m_win_center.group(1)))
+        m_win_trunc = re.search(
+            r'VerifyHudLayoutCase\("center_truncate_[^"]*"[^,]*,\s*"([a-z0-9_]+)"',
+            win_selfcheck,
+        )
+        self.assertIsNotNone(m_win_trunc, "win SelfCheck.cs center truncate case not found")
+        self.assertEqual(
+            win_center_loop | {m_win_trunc.group(1)},
+            set(hud_mod.CENTER_HUD_STATES),
+        )
+
+        # 2) Exact terminal-failure sets in Swift / C# helpers & SelfChecks == 10 TERMINAL_FAILURE_HUD_STATES
+        m_mac_tf_fn = re.search(
+            r"func\s+isTerminalFailureToastState\([^)]*\)\s*->\s*Bool\s*\{([\s\S]*?)\n\}",
+            mac_layout,
+        )
+        self.assertIsNotNone(m_mac_tf_fn, "mac HudLayout.swift isTerminalFailureToastState not found")
+        self.assertEqual(
+            set(re.findall(r'"([a-z0-9_]+)"', m_mac_tf_fn.group(1))),
+            set(hud_mod.TERMINAL_FAILURE_HUD_STATES),
+        )
+
+        m_win_tf_fn = re.search(
+            r"public\s+static\s+bool\s+IsTerminalFailureToastState\([^)]*\)\s*\{([\s\S]*?)\n\s*\}",
+            win_pill,
+        )
+        self.assertIsNotNone(m_win_tf_fn, "win HudPill.cs IsTerminalFailureToastState not found")
+        self.assertEqual(
+            set(re.findall(r'"([a-z0-9_]+)"', m_win_tf_fn.group(1))),
+            set(hud_mod.TERMINAL_FAILURE_HUD_STATES),
+        )
+
+        mac_tf_loops = re.findall(r"for\s+tfSt\s+in\s+\[([^\]]+)\]", mac_selfcheck)
+        self.assertGreaterEqual(len(mac_tf_loops), 2)
+        for body in mac_tf_loops:
+            self.assertEqual(
+                set(re.findall(r'"([a-z0-9_]+)"', body)),
+                set(hud_mod.TERMINAL_FAILURE_HUD_STATES),
+            )
+        m_win_tf_loop = re.search(
+            r"foreach\s*\(string\s+tfSt\s+in\s+new\s+string\[\]\s*\{([^}]+)\}\)",
+            win_selfcheck,
+        )
+        self.assertIsNotNone(m_win_tf_loop, "win SelfCheck.cs terminal failure loop not found")
+        self.assertEqual(
+            set(re.findall(r'"([a-z0-9_]+)"', m_win_tf_loop.group(1))),
+            set(hud_mod.TERMINAL_FAILURE_HUD_STATES),
+        )
+
+        # 3) Every TERMINAL_FAILURE_HUD_STATES style branch in Swift and C# uses exact 15000ms
+        for tf_st in sorted(hud_mod.TERMINAL_FAILURE_HUD_STATES):
+            m_mac_case = re.search(
+                rf'case\s+"{re.escape(tf_st)}":([\s\S]{{0,500}}?autoHideMs:\s*(\d+))',
+                mac_layout,
+            )
+            self.assertIsNotNone(m_mac_case, f"mac HudLayout.swift missing case {tf_st}")
+            self.assertEqual(m_mac_case.group(2), "15000", f"mac HudLayout.swift {tf_st} != 15000ms")
+
+            m_win_case = re.search(
+                rf'st\s*==\s*"{re.escape(tf_st)}"\)([\s\S]{{0,500}}?ms\s*=\s*(\d+);)',
+                win_pill,
+            )
+            self.assertIsNotNone(m_win_case, f"win HudPill.cs missing branch {tf_st}")
+            self.assertEqual(m_win_case.group(2), "15000", f"win HudPill.cs {tf_st} != 15000ms")
 
         # win_shim.ps1 passes cmdObj.position straight through to UpdateHud without whitelist override,
         # and win_shim.ps1 + all win_shim/*.cs are strictly 7-bit ASCII without UTF-8 BOM.
-        pkg_dir = Path(__file__).resolve().parents[1] / "src" / "agent_voice_input"
         ps1_path = pkg_dir / "win_shim.ps1"
         ps1_raw = ps1_path.read_bytes()
         self.assertFalse(ps1_raw.startswith(b"\xef\xbb\xbf"), "win_shim.ps1 must not have UTF-8 BOM")

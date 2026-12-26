@@ -186,6 +186,8 @@ _RESPONSES_PERM_ERROR_TOKENS = (
     "context_length_exceeded",
     "usage_not_included",
     "quota_exceeded",
+    "insufficient_quota",
+    "insufficient_balance",
     "invalid_prompt",
     "content_filter",
     "content_policy",

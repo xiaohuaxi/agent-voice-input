@@ -655,7 +655,7 @@ class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):
 class TestB2SanitizationDeadCodeAndCaptureStatus(unittest.TestCase):
     def test_http_error_category_and_prose_free_asr_and_refiner_errors(self) -> None:
         self.assertEqual(classify_http_error_category(401), "unauthorized")
-        self.assertEqual(classify_http_error_category(402), "quota_exceeded")
+        self.assertEqual(classify_http_error_category(402), "insufficient_balance")
         self.assertEqual(classify_http_error_category(404, error_code="model_not_found"), "model_not_found")
         self.assertEqual(classify_http_error_category(429), "rate_limited")
         self.assertEqual(classify_http_error_category(503), "server_error")

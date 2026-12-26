@@ -362,21 +362,25 @@ def format_copied_hud_text(reason: str = "", lang: str = "en") -> str:
 _MISSING_KEY_RE = re.compile(
     r"\bmissing\b[^\n]{0,40}\bapi key\b|\bapi_key_env\b[^\n]{0,60}\bnot set\b"
 )
-_HTTP_AUTH_CODE_RE = re.compile(
-    r"(?<!\d)(?:401|403)(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
-)
-_HTTP_BILLING_CODE_RE = re.compile(
-    r"(?<!\d)402(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
-)
-_HTTP_QUOTA_CODE_RE = re.compile(
-    r"(?<!\d)429(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
-)
-_HTTP_NOT_FOUND_CODE_RE = re.compile(
-    r"(?<!\d)404(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
+_EXPLICIT_HTTP_STATUS_RE = re.compile(
+    r"\b(?:http(?:/[12](?:\.\d)?)?(?:\s+(?:status|error|code))?|status(?:[_\s]?code)?)\s*[:=]?\s*([45]\d{2})(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
+    r"|\(([45]\d{2})\)(?=\s*[:\-,]|$)"
+    r"|\[([45]\d{2})\]"
+    r"|\b(401)\s+unauthorized\b"
+    r"|\b(402)\s+payment\s+required\b"
+    r"|\b(403)\s+forbidden\b"
+    r"|\b(404)\s+not\s+found\b"
+    r"|\b(429)\s+too\s+many\s+requests\b"
 )
 _DEADLINE_EXCEEDED_RE = re.compile(
     r"\bexceeded\b[^\n]{0,30}\bdeadline\b|\bdeadline\b[^\n]{0,20}\bexceeded\b"
 )
+
+
+def extract_http_status_code(text: str) -> int | None:
+    """Extract the first explicit 4xx/5xx HTTP status code in HTTP/status context, or None."""
+    m = _EXPLICIT_HTTP_STATUS_RE.search((text or "").lower())
+    return int(m.group(m.lastindex or 0)) if m is not None else None
 
 _EXPLICIT_BILLING_TOKENS: tuple[str, ...] = (
     "payment required",
@@ -428,11 +432,12 @@ def _classify_upstream_error(text: str) -> str:
         return "missing_key"
     if "subscription_sharing_usage_limit_exceeded" in low:
         return "quota"
-    if _HTTP_AUTH_CODE_RE.search(low):
+    http_code = extract_http_status_code(low)
+    if http_code in (401, 403):
         return "auth"
-    if _HTTP_BILLING_CODE_RE.search(low):
+    if http_code == 402:
         return "billing"
-    if _HTTP_QUOTA_CODE_RE.search(low):
+    if http_code == 429:
         if any(tok in low for tok in _EXPLICIT_BILLING_TOKENS):
             return "billing"
         return "quota"
@@ -511,7 +516,7 @@ def _classify_upstream_error(text: str) -> str:
         )
     ):
         return "quota"
-    if _HTTP_NOT_FOUND_CODE_RE.search(low) or any(
+    if http_code == 404 or any(
         tok in low
         for tok in (
             "not found",

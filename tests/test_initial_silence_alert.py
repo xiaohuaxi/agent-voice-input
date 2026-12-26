@@ -1070,6 +1070,7 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
             "copied",
             "refiner_fallback",
             "inline_hotwords_done",
+            "inline_hotwords_error",
             "error",
             "error_retry",
         )
@@ -1103,7 +1104,7 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                             entered_a.set()
                             self.assert_true_wait(release_a)
                             raise RuntimeError("injected_asr_outage")
-                        if variant == "inline_hotwords_done":
+                        if variant in ("inline_hotwords_done", "inline_hotwords_error"):
                             return AsrResult(
                                 text="把 Zentrix 加进个人词库",
                                 provider="dashscope",
@@ -1151,6 +1152,21 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                                     clean_body="",
                                     ops=(InlineHotwordOp(op="add_term", term="Zentrix"),),
                                     had_sentinel=True,
+                                ),
+                            )
+                        if variant == "inline_hotwords_error":
+                            return RefinerResult(
+                                text="",
+                                provider="deepseek",
+                                model="dummy-refiner",
+                                latency_ms=2,
+                                inline_hotwords=InlineHotwordParseResult(
+                                    kind="pure_command",
+                                    clean_body="",
+                                    ops=(),
+                                    had_sentinel=True,
+                                    parse_error="malformed_hotword_command",
+                                    reason_codes=("parse_error",),
                                 ),
                             )
                         return RefinerResult(
@@ -1219,10 +1235,10 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 orig_emit = daemon._emit_hud_calls_unlocked
                 planned_hud_states: list[str] = []
 
-                def _spy_emit(calls):
+                def _spy_emit(calls, **kw):
                     for call in calls:
                         planned_hud_states.append(str(call[0]))
-                    return orig_emit(calls)
+                    return orig_emit(calls, **kw)
 
                 def _spy_publish(task, st, outcome):
                     try:
@@ -1316,6 +1332,12 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                             self.assertTrue(hw_file.is_file(), "inline hotword must still persist personal.txt")
                             self.assertIn("Zentrix", hw_file.read_text(encoding="utf-8"))
                             self.assertEqual(plat.deliveries, [])
+                        elif variant == "inline_hotwords_error":
+                            self.assertIn("error", planned_hud_states)
+                            self.assertEqual(plat.deliveries, [])
+                            with daemon._hud_lock:
+                                self.assertEqual(daemon._initial_silence_toast_seq, seq_b)
+                                self.assertEqual(daemon._active_terminal_failure_until, 0.0)
                         elif variant == "error_retry":
                             self.assertIn("error_retry", planned_hud_states)
                             self.assertFalse(daemon.last_result.get("ok"))
@@ -1412,15 +1434,111 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                     daemon._dismiss_initial_silence_toast(seq1)
                     self.assertEqual(plat.hud_calls, [], f"{tf_st}: active/dismiss must not clear alert")
 
-                # Fresh recording start or cancel clears the 15s centered alert immediately
+                # 1b. Reverse order (P1-2): active 15s terminal failure MUST NOT be overwritten
+                #     by a subsequent initial_silence during ongoing recording, nor cleared by
+                #     subsequent silence active or non-timed stop dismiss.
                 plat.hud_calls.clear()
-                daemon._hud("recording", clear_toast=None)
+                daemon._hud("error_retry", clear_main=False)
+                self.assertEqual([c[0] for c in plat.hud_calls], ["error_retry"])
+                with daemon._hud_lock:
+                    exp_until = now_box[0] + 15.0
+                    self.assertAlmostEqual(daemon._active_center_toast_until, exp_until, places=3)
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, exp_until, places=3)
+                plat.hud_calls.clear()
+                plat.silence_cb(seq1, "all_zero")
+                plat.silence_cb(seq1, "low_level")
+                self.assertEqual(plat.hud_calls, [], "initial_silence must not overwrite active 15s failure")
+                with daemon._hud_lock:
+                    self.assertIsNone(daemon._initial_silence_toast_seq)
+                    self.assertAlmostEqual(daemon._active_center_toast_until, exp_until, places=3)
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, exp_until, places=3)
+                # Subsequent active speech and non-timed stop dismiss must leave the 15s failure intact
+                plat.silence_cb(seq1, "active")
+                daemon._dismiss_initial_silence_toast(seq1)
+                self.assertEqual(plat.hud_calls, [])
+
+                # 1c. Secondary non-preempting hotword error toast (6s) MUST NOT overwrite or
+                #     shrink an active 15s terminal failure protection window (P1-5).
+                with daemon._hud_lock:
+                    daemon._emit_hud_calls_unlocked(
+                        [("error", "热词更新失败", 6000, "toast", False, None, 0)],
+                        non_preempting=True,
+                    )
+                    self.assertAlmostEqual(daemon._active_center_toast_until, exp_until, places=3)
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, exp_until, places=3)
+                self.assertEqual(plat.hud_calls, [])
+
+                # Cancel during active recording clears the 15s failure alert and returns to idle
+                plat.hud_calls.clear()
+                daemon.handle_cancel(silent_hud=True)
+                self.assertEqual(daemon.state, "idle")
+                self.assertIn("hide_toast", [c[0] for c in plat.hud_calls])
                 with daemon._hud_lock:
                     self.assertEqual(daemon._active_center_toast_until, 0.0)
+                    self.assertEqual(daemon._active_terminal_failure_until, 0.0)
+
+                # 1d. Idle cancel (P0-1): terminal failure -> daemon already idle ->
+                #     direct handle_cancel() AND hold_cancel MUST immediately clear 15s protection
+                #     and emit hide_toast (without showing tap_toggle idle hint or burning quota);
+                #     scoped cancel(seq_id=999) while idle MUST NOT dismiss the active alert.
+                plat.hud_calls.clear()
+                daemon._hud("error_retry", clear_main=True)
+                self.assertEqual(daemon.state, "idle")
+                with daemon._hud_lock:
+                    self.assertAlmostEqual(daemon._active_center_toast_until, now_box[0] + 15.0, places=3)
+                plat.hud_calls.clear()
+                scoped_res = daemon.handle_cancel(seq_id=999)
+                self.assertFalse(scoped_res["ok"])
+                self.assertEqual(scoped_res.get("ignored"), "not_found")
+                self.assertEqual(plat.hud_calls, [])
+                with daemon._hud_lock:
+                    self.assertAlmostEqual(daemon._active_center_toast_until, now_box[0] + 15.0, places=3)
+
+                idle_cancel_res = daemon.handle_cancel()
+                self.assertTrue(idle_cancel_res["ok"])
+                self.assertTrue(idle_cancel_res.get("dismissed_toast"))
+                self.assertEqual([c[0] for c in plat.hud_calls], ["hide_toast"])
+                with daemon._hud_lock:
+                    self.assertEqual(daemon._active_center_toast_until, 0.0)
+                    self.assertEqual(daemon._active_terminal_failure_until, 0.0)
+
+                # Repeat for real hold_cancel event while idle in tap_toggle mode
+                plat.hud_calls.clear()
+                daemon._hud("paste_failed_retry", clear_main=True)
+                self.assertEqual(daemon.state, "idle")
+                plat.hud_calls.clear()
+                daemon._on_platform_event({"event": "hold_cancel", "process": "Ghostty", "title": "zsh"})
+                self.assertEqual([c[0] for c in plat.hud_calls], ["hide_toast"])
+                self.assertEqual(daemon._idle_hold_hint_count, 0)
+                with daemon._hud_lock:
+                    self.assertEqual(daemon._active_center_toast_until, 0.0)
+                    self.assertEqual(daemon._active_terminal_failure_until, 0.0)
+
+                # Idle non-preempting hotword error toast still renders normally when unprotected
+                plat.hud_calls.clear()
+                with daemon._hud_lock:
+                    daemon._emit_hud_calls_unlocked(
+                        [("error", "热词更新失败", 6000, "toast", False, None, 0)],
+                        non_preempting=True,
+                    )
+                    self.assertEqual(daemon._active_terminal_failure_until, 0.0)
+                self.assertEqual([c[0] for c in plat.hud_calls], ["error"])
+                self.assertEqual(plat.hud_calls[0][1].get("duration_ms"), 6000)
+
+                # Fresh recording start clears an active 15s failure alert immediately
+                daemon._hud("error", clear_main=True)
+                plat.hud_calls.clear()
+                seq_fresh = int(daemon.handle_trigger("toggle")["seq_id"])
+                self.assertGreater(seq_fresh, seq1)
+                with daemon._hud_lock:
+                    self.assertEqual(daemon._active_center_toast_until, 0.0)
+                    self.assertEqual(daemon._active_terminal_failure_until, 0.0)
                 daemon.handle_cancel(silent_hud=True)
 
-                # 2. _publish_utterance_outcome logs one redacted INFO line for terminal failures
-                #    (never echoing spoken transcript or credentials) and skips non-failure outcomes.
+                # 2. _publish_utterance_outcome logs one strictly allowlisted INFO line for terminal
+                #    failures (never echoing free-text exc / hotwords / speech / credentials),
+                #    records category=partial_asr (not pasted) for partial_asr*, and isolates
+                #    logging/rotation exceptions so outcome publication & HUD never break.
                 err_buf = io.StringIO()
                 with mock.patch("sys.stderr", err_buf):
                     task_402 = _QueuedUtterance(
@@ -1439,7 +1557,10 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                     summary_402 = {
                         "seq_id": 11,
                         "ok": False,
-                        "error": f"HTTP 402 Payment Required\nBearer {env_secret} insufficient credits",
+                        "error": (
+                            f"HTTP 402 Payment Required for term SYNTHETIC_HOTWORD_XYZ "
+                            f"and speech SECRET_DICTATED_PHRASE Bearer {env_secret}"
+                        ),
                         "saved_audio": str(rt / "failed" / "20261226-seq11.wav"),
                     }
                     daemon._publish_utterance_outcome(task_402, st_402, (summary_402, "error_retry", 0, ""))
@@ -1468,18 +1589,47 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                         task_ok, st_ok, ({"seq_id": 13, "ok": True}, "done", 900, "")
                     )
 
-                lines = [ln for ln in err_buf.getvalue().splitlines() if "utterance failure" in ln]
-                self.assertEqual(len(lines), 2, err_buf.getvalue())
+                raw_err_log = err_buf.getvalue()
+                lines = [ln for ln in raw_err_log.splitlines() if "utterance failure" in ln]
+                self.assertEqual(len(lines), 2, raw_err_log)
                 self.assertIn("seq_id=11", lines[0])
                 self.assertIn("hud_state=error_retry", lines[0])
                 self.assertIn("category=billing", lines[0])
+                self.assertIn("http=402", lines[0])
                 self.assertIn("saved_audio=20261226-seq11.wav", lines[0])
-                self.assertNotIn(env_secret, lines[0])
-                self.assertNotIn("SECRET_SPOKEN_TRANSCRIPT_DO_NOT_LOG", err_buf.getvalue())
+                self.assertNotIn("reason=", lines[0])
+                self.assertNotIn(env_secret, raw_err_log)
+                self.assertNotIn("SYNTHETIC_HOTWORD_XYZ", raw_err_log)
+                self.assertNotIn("SECRET_DICTATED_PHRASE", raw_err_log)
+                self.assertNotIn("SECRET_SPOKEN_TRANSCRIPT_DO_NOT_LOG", raw_err_log)
                 self.assertIn("seq_id=12", lines[1])
                 self.assertIn("hud_state=partial_asr_unsaved", lines[1])
+                self.assertIn("category=partial_asr", lines[1])
+                self.assertNotIn("category=pasted", lines[1])
+                self.assertIn("http=none", lines[1])
+                self.assertIn("delivery=pasted", lines[1])
                 self.assertIn("saved_audio=none", lines[1])
                 self.assertIn("missed_chunks=2", lines[1])
+
+                # 3. Logging/rotation failure inside _log_terminal_failure_outcome MUST NOT
+                #    abort _publish_utterance_outcome or drop the failure HUD (P2-3).
+                plat.hud_calls.clear()
+                task_rot = _QueuedUtterance(
+                    seq_id=14, raw_wav=b"", audio_source="test", origin_win=ForegroundWindow()
+                )
+                st_rot = _Stage1State(t_total0=0.0, win=ForegroundWindow())
+                with mock.patch.object(
+                    daemon,
+                    "_maybe_rotate_daemon_log",
+                    side_effect=lambda force=False: (_ for _ in ()).throw(OSError("disk full")) if force else None,
+                ):
+                    daemon._publish_utterance_outcome(
+                        task_rot,
+                        st_rot,
+                        ({"seq_id": 14, "ok": False, "error": "HTTP 503 (server_error)"}, "error", 0, ""),
+                    )
+                self.assertTrue(task_rot.outcome_claimed)
+                self.assertIn("error", [c[0] for c in plat.hud_calls])
             finally:
                 daemon.close()
 

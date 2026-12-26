@@ -914,6 +914,8 @@ def _run_startup_preflight_ping(
         else:
             results.append(res)
 
+    from .hud import _classify_upstream_error
+
     all_secrets = tuple(creds.all_secret_values())
     rows: list[tuple[str, str]] = []
     for st_name, prov, st, ms, raw_msg in results:
@@ -927,6 +929,7 @@ def _run_startup_preflight_ping(
             continue
         clean_msg = redact_secrets(raw_msg, env, cfg=cfg, extra_secrets=all_secrets)
         low = clean_msg.lower()
+        err_kind = _classify_upstream_error(clean_msg)
         if "subscription_sharing_" not in low and (
             any(tok in low for tok in ("timed out", "timeout", "deadline exceeded"))
             or ("deadline" in low and "exceeded" in low)
@@ -943,9 +946,25 @@ def _run_startup_preflight_ping(
                     "check network/proxy or run 'agent-voice-input doctor --ping' later",
                 )
             )
-        elif _is_quota_or_rate_limit_text(low):
+        elif err_kind == "billing":
             rows.append(("WARN", f"{st_name}({prov}): {clean_msg} (daemon started normally)"))
-            if prov in ("chatgpt", "codex"):
+            if prov in ("chatgpt", "codex", "codex-cli"):
+                rows.append(
+                    (
+                        "Fix:",
+                        "check ChatGPT subscription usage at https://chatgpt.com/settings/usage or switch [refiner].provider",
+                    )
+                )
+            else:
+                rows.append(
+                    (
+                        "Fix:",
+                        f"account balance/credits exhausted for '{prov}'; top up or check billing in provider console, then run 'agent-voice-input doctor --ping'",
+                    )
+                )
+        elif err_kind == "quota" or _is_quota_or_rate_limit_text(low):
+            rows.append(("WARN", f"{st_name}({prov}): {clean_msg} (daemon started normally)"))
+            if prov in ("chatgpt", "codex", "codex-cli"):
                 rows.append(
                     (
                         "Fix:",

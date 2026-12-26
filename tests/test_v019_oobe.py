@@ -767,12 +767,156 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             format_refiner_fallback_hud_text("HTTP 429 rate limit exceeded", lang="zh"),
             "⚠ 已贴原文(精修额度/限流)",
         )
+        from agent_voice_input.asr_base import AsrError
+        from agent_voice_input.asr_providers import OpenRouterASRProvider
+        from agent_voice_input.audio_proc import pack_pcm16_mono_wav
         from agent_voice_input.cli_common import _format_safe_refiner_warning
         from agent_voice_input.cli_doctor import _ping_failure_fix_hint
-        from agent_voice_input.config import Config
+        from agent_voice_input.cli_ping import _run_startup_preflight_ping
+        from agent_voice_input.config import Config, resolve_credentials
+        from agent_voice_input.http_retry import classify_http_error_category
+        from agent_voice_input.http_transport import HttpResponse
+        from agent_voice_input.hud import extract_http_status_code
+        from agent_voice_input.refiner import OpenAICompatibleRefiner
 
+        # P2-2: Non-HTTP business numbers (e.g. Requested: 402) MUST NOT hijack status code classification
+        self.assertEqual(
+            _classify_upstream_error("HTTP 429 rate limit exceeded, Requested: 402"), "quota"
+        )
+        self.assertEqual(
+            _classify_upstream_error("rate limit exceeded, Requested: 402"), "quota"
+        )
+        self.assertEqual(_classify_upstream_error("Requested (402) tokens"), "unknown")
+        self.assertEqual(extract_http_status_code("HTTP 429 rate limit exceeded, Requested: 402"), 429)
+        self.assertEqual(extract_http_status_code("[402]"), 402)
+        self.assertEqual(extract_http_status_code("402 Payment Required"), 402)
+        self.assertEqual(extract_http_status_code("status=503 service unavailable"), 503)
+        self.assertIsNone(extract_http_status_code("Requested: 402 tokens"))
+
+        # P1-4: Production http_retry preprocessing preserves billing distinction for 429 insufficient_quota,
+        # 400 insufficient_balance / insufficient_credits, and 402 while keeping 429 rate_limit as quota.
+        self.assertEqual(
+            classify_http_error_category(429, error_code="insufficient_quota", error_message="quota exceeded"),
+            "insufficient_quota",
+        )
+        self.assertEqual(
+            classify_http_error_category(400, error_code="insufficient_balance", error_message="balance low"),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            classify_http_error_category(400, error_code="insufficient_credits", error_message="out of credits"),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            classify_http_error_category(402, non_json=True),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            classify_http_error_category(429, error_code="subscription_sharing_usage_limit_exceeded"),
+            "quota_exceeded",
+        )
+
+        # End-to-end production OpenRouterASRProvider & OpenAICompatRefiner preprocessing -> HUD & CLI summary
+        or_env = {"OPENROUTER_API_KEY": "sk-test-key"}
+        cfg_or = Config()
+        cfg_or.asr.provider = "openrouter"
+        cfg_or.asr.max_retries = 0
+        cfg_or.refiner.provider = "openrouter"
+        cfg_or.refiner.max_retries = 0
+        creds_or = resolve_credentials(cfg_or, or_env)
+        wav = pack_pcm16_mono_wav([2500, -2500] * 4000)
+
+        for status_c, body_b, exp_cat, exp_zh_asr, exp_zh_ref in (
+            (
+                429,
+                b'{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}',
+                "billing",
+                "语音余额不足",
+                "精修余额不足",
+            ),
+            (
+                400,
+                b'{"error":{"code":"insufficient_balance","message":"Insufficient balance"}}',
+                "billing",
+                "语音余额不足",
+                "精修余额不足",
+            ),
+            (
+                402,
+                b'{"error":{"code":"quota_exceeded","message":"Payment Required"}}',
+                "billing",
+                "语音余额不足",
+                "精修余额不足",
+            ),
+            (
+                429,
+                b'{"error":{"code":"rate_limit_exceeded","message":"Requested: 402"}}',
+                "quota",
+                "语音额度/限流",
+                "精修额度/限流",
+            ),
+        ):
+            asr_p = OpenRouterASRProvider(
+                cfg_or,
+                creds_or,
+                env=or_env,
+                transport=lambda _r, s=status_c, b=body_b: HttpResponse(s, {"content-type": "application/json"}, b),
+            )
+            with self.assertRaises(AsrError) as cm_asr:
+                asr_p.transcribe(wav)
+            err_msg = str(cm_asr.exception)
+            self.assertEqual(_classify_upstream_error(err_msg), exp_cat, err_msg)
+            self.assertIn(exp_zh_asr, format_asr_error_hud_text(err_msg, lang="zh"), err_msg)
+
+            ref_p = OpenAICompatibleRefiner(
+                cfg_or,
+                creds_or,
+                provider_name="openrouter",
+                env=or_env,
+                transport=lambda _r, s=status_c, b=body_b: HttpResponse(s, {"content-type": "application/json"}, b),
+            )
+            ref_res = ref_p.refine("hello world")
+            self.assertEqual(ref_res.used_fallback, "asr_draft")
+            self.assertEqual(_classify_upstream_error(ref_res.warning), exp_cat, ref_res.warning)
+            self.assertIn(exp_zh_ref, format_refiner_fallback_hud_text(ref_res.warning, lang="zh"))
+            safe_warn = _format_safe_refiner_warning(ref_res.warning)
+            if exp_cat == "billing":
+                self.assertIn("insufficient_", safe_warn)
+
+        self.assertEqual(_format_safe_refiner_warning("HTTP 402 (quota_exceeded)"), "HTTP 402 (insufficient_balance)")
+        self.assertEqual(_format_safe_refiner_warning("HTTP 429 (insufficient_quota)"), "HTTP 429 (insufficient_quota)")
         self.assertEqual(_format_safe_refiner_warning("insufficient credits on account"), "billing_or_balance")
         self.assertEqual(_format_safe_refiner_warning("rate limit exceeded"), "quota_or_rate_limit")
+
+        # P2-1: cli_ping startup preflight aligns with billing vs quota (and rejects Requested: 402)
+        pipe_or = {
+            "asr": {"provider": "openrouter", "model": "openai/gpt-audio-mini", "ready": True},
+            "refiner": {"provider": "off", "model": "", "ready": False, "bypassed": True},
+        }
+        rows_402 = _run_startup_preflight_ping(
+            cfg=cfg_or,
+            creds=creds_or,
+            env=or_env,
+            pipe_info=pipe_or,
+            transport=lambda _r: HttpResponse(402, {}, b"Payment Required"),
+            timeout_sec=2.0,
+        )
+        self.assertTrue(
+            any(lbl == "Fix:" and "balance/credits" in val for lbl, val in rows_402),
+            rows_402,
+        )
+        rows_429_req402 = _run_startup_preflight_ping(
+            cfg=cfg_or,
+            creds=creds_or,
+            env=or_env,
+            pipe_info=pipe_or,
+            transport=lambda _r: HttpResponse(429, {}, b"rate limit exceeded, Requested: 402"),
+            timeout_sec=2.0,
+        )
+        self.assertTrue(
+            any(lbl == "Fix:" and "quota/rate limits" in val for lbl, val in rows_429_req402),
+            rows_429_req402,
+        )
         hint_402 = _ping_failure_fix_hint(
             "HTTP 402 payment required", provider="openrouter", env={}, cfg=Config()
         )
