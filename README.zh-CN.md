@@ -14,7 +14,7 @@
 - **口误改口直出清晰指令，永不自动回车**：支持停顿、中途改口与中英混排，精修后填回输入框由你人工核对再发送。
 - **边想边说，内置 VAD 裁静音**：纯标准库 VAD 预裁空白与长停顿，默认最长 10 分钟不断流（可调或不限），兼降延迟与计费时长。
 - **项目与个人热词库（支持多语言语音管理与 Agent 维护）**：在 `personal.txt` 中维护专词与误听别名贯通两阶段，或直接通过任意语言语音显式增删词条与误听别名——支持纯指令、正文中顺带夹杂指令以及跨轮指代纠错（如“把 KestrelDB 加进热词库”“顺便把卡夫卡识别成 Kafka 记进词库”“刚才那个听错了，不是 X，是 Y，加进词库”，或英文 *“add KestrelDB to hotwords”*）。默认开启（`[hotwords] inline_commands = true`），已识别的纯指令零误贴并弹 toast 提示（仅二阶段文本精修生效，单跳多模态或 `refiner = "off"` 不触发），也可由 Coding Agent 定期复盘迭代。
-- **纯本地、零遥测、零三方依赖**：录音、裁静音与上下文路由均在本机直连所选渠道，无作者服务器、免 SSH 麦克风转发，纯 Python 标准库运行。
+- **纯本地、无后台上报、零三方依赖**：录音、裁静音与上下文路由均在本机直连自选模型提供商，无作者服务器、免 SSH 麦克风转发，纯 Python 标准库运行。
 
 ## 演示
 
@@ -128,10 +128,10 @@ if ($LASTEXITCODE -eq 0) { agent-voice-input start }
 | **自定义词库** | 手动静态词表，单次请求最多发 30 词 | 无跨工具共享词库 | 动态项目与个人热词表（本地上限 2,000 条；OpenRouter `MAI-Transcribe-2.5` 单次最高 1,000 `keyterms`，百炼 150 词），支持 Agent 协助持续维护 |
 | **发送前核对** | 粘贴回输入框等待人工确认 | 填入本地 CLI 输入框待确认 | 跨终端、IDE 与 SSH 统一粘贴回输入框待人工确认，绝不自动按回车 |
 
-**各家内置语音（截至 2026 年底）**：**Claude Code**、**Codex** 与 **Antigravity** 都内置了单工具语音，但听写偏重逐字转写或词级提示，较少结合活跃会话与仓库上下文把中途改口重写成结构化指令；快捷键、中文能力与账号限制各自割裂，且在远端 SSH 或 WSL 2 下仍面临麦克风隔离。
+**各家内置语音（截至 2026 年底）**：**Codex**、**Antigravity** 与 **Claude Code** 都内置了单工具语音，但听写偏重逐字转写或词级提示，较少结合活跃会话与仓库上下文把中途改口重写成结构化指令；快捷键、中文能力与账号限制各自割裂，且在远端 SSH 或 WSL 2 下仍面临麦克风隔离。
 
 **免费语音输入法 + Agent Skill / Hook** 会遇到三道结构限制：
-- **提交前原地改好再审阅，且跨应用统一**：`agent-voice-input` 把精修文本填回输入框、**永不自动回车**，统一覆盖终端、IDE、浏览器与 SSH。提交 Hook 只能在各自 Agent *回车之后*介入（Claude Code 与 Codex 不能原地替换已提交消息，Antigravity 无 `UserPromptSubmit` Hook）。
+- **提交前原地改好再审阅，且跨应用统一**：`agent-voice-input` 把精修文本填回输入框、**永不自动回车**，统一覆盖终端、IDE、浏览器与 SSH。提交 Hook 只能在各自 Agent *回车之后*介入（Antigravity 无 `UserPromptSubmit` Hook，Codex 与 Claude Code 也不能原地替换已提交消息）。
 - **仓库术语贯通两阶段**：通用输入法不读取活跃仓库符号，也无法跨 Agent 共用误听别名。支持热词的 ASR 在一阶段直接注入项目词（如当前默认 OpenRouter `MAI-Transcribe-2.5` 支持高达 1,000 条 `keyterms`，百炼支持 150 词），DeepSeek 等纯音频 ASR 则在二阶段利用词表与别名纠偏。
 - **边际成本极低**：二阶段复用 ChatGPT（官方 OpenAI OAuth）或 Antigravity (`agy`) 订阅，一阶段经本地 VAD 裁掉长停顿后再计费（如 OpenRouter `mai-transcribe-2.5` 送识别音频约 `$0.10/小时`）。
 
@@ -143,10 +143,10 @@ if ($LASTEXITCODE -eq 0) { agent-voice-input start }
 
 | 系统平台 | 热键与反馈 | 已验投递与能力范围 |
 | :--- | :--- | :--- |
-| ✅ **macOS**<br>*（Apple Silicon / Intel）* | **右 Command**（`RCommand`，MacBook）/ **右 Ctrl**（`RControl`，台式机）· Retina 胶囊 HUD | **Ghostty** 与 **`tmux`** 零剪贴板直投（支持可选 `[delivery].deferred_paste_timeout_sec` 切回自动续贴），其余窗口自动粘贴并尽力恢复原剪贴板；支持 CLI Agent（**Claude Code**、**Codex CLI**、**`agy`**）与 **macOS 桌面端只读本地会话绑定**（**Claude 桌面版** Code & Cowork、**Antigravity 桌面版**、**ChatGPT / Codex 桌面版**、**Grok Bot**） |
-| ✅ **Windows**<br>*（WSL 2）* | Windows 全局**右 Ctrl**（`RControl`）· 原生 HiDPI 胶囊 HUD | 在 WSL 2 运行守护进程即可在 **Windows Terminal 与任意 Windows GUI 应用**全局口述 *（原生 WASAPI 采集）*；Windows 桌面版 **Claude / Codex** 提供精修落字与锁窗防串台 *（不支持本地会话绑定；WSL 2 下 Antigravity 仅扫 WSL 目录，🧪）* |
+| ✅ **macOS**<br>*（Apple Silicon / Intel）* | **右 Command**（`RCommand`，MacBook）/ **右 Ctrl**（`RControl`，台式机）· Retina 胶囊 HUD | **Ghostty** 与 **`tmux`** 零剪贴板直投（支持可选 `[delivery].deferred_paste_timeout_sec` 切回自动续贴），其余窗口自动粘贴并尽力恢复原剪贴板；支持 CLI Agent（**Codex CLI**、**`agy`**、**Claude Code**）与 **macOS 桌面端只读本地会话绑定**（**Antigravity 桌面版**、**ChatGPT / Codex 桌面版**、**Claude 桌面版** Code & Cowork、**Grok Bot**） |
+| ✅ **Windows**<br>*（WSL 2）* | Windows 全局**右 Ctrl**（`RControl`）· 原生 HiDPI 胶囊 HUD | 在 WSL 2 运行守护进程即可在 **Windows Terminal 与任意 Windows GUI 应用**全局口述 *（原生 WASAPI 采集）*；Windows 桌面版 **Codex / Claude** 提供精修落字与锁窗防串台 *（不支持本地会话绑定；WSL 2 下 Antigravity 仅扫 WSL 目录，🧪）* |
 | 🧪 **Windows**<br>*（原生）* | Windows 全局**右 Ctrl**（`RControl`）· 原生 HiDPI 胶囊 HUD · 零 UAC `HKCU\...\Run` 自启 | 无需 WSL 2 直接运行于 Windows 10/11 *（原生 WASAPI 采集、回环反向 TCP 桥接、`%LOCALAPPDATA%\agent-voice-input`）*，支持 Windows Terminal / PowerShell / 桌面 IDE 与 Agent 只读会话路由（终端推荐运行 `agent-voice-input integrate`），并完整支持 API Key、官方 ChatGPT OAuth 及本地 **`codex-cli`** / **`agy`** 订阅精修 *（含原生 `.exe`、npm `cmd-shim` 安全解包、Microsoft Store 官方 ChatGPT 桌面端内置 `codex.exe` 回退发现、防 BatBadBut 注入、Win32 Job Object 进程树清理与内置工具 fail-closed 拦截）* |
-| 🧪 **Ubuntu 桌面**<br>*（22.04 / 24.04 CI 验证；26.04 前向兼容）* | **GNOME** & **KDE Plasma 5 / 6** *（Wayland & X11）*：零 root **`F9`** / **`Shift+F9`** + **`🔴`** 桌面通知 | 已绑定 **`tmux`** 窗格（`Alt+V`）在 Wayland 与 X11 下享精准上下文与零剪贴板直投；X11 全局 `F9` 同窗自动粘贴并恢复剪贴板；Wayland 全局 `F9` 走 `wl-copy` 复制待贴 |
+| 🧪 **Ubuntu 桌面**<br>*（22.04 / 24.04 CI 验证；26.04 前向兼容）* | **GNOME** & **KDE Plasma 5 / 6** *（Wayland & X11）*：零 root **`F9`** / **`Shift+F9`** + **`🔴`** 桌面通知 | 已绑定 **`tmux`** 窗格（`Alt+V`）在 Wayland 与 X11 下享准确上下文与零剪贴板直投；X11 全局 `F9` 同窗自动粘贴并恢复剪贴板；Wayland 全局 `F9` 走 `wl-copy` 复制待贴 |
 
 > **平台边界**：不支持 **WSL 1**。原生 Windows（完整 M0–M3 能力：全局口述、桌面与终端会话路由，以及 API / 官方 ChatGPT OAuth / 本地 `codex-cli` 与 `agy` 订阅精修）已纳入 `windows-latest` CI 验证，待更多真机反馈。Ubuntu `22.04 / 24.04 LTS` 经无头 CI 全链路验证，`26.04 LTS` 前向兼容（Plasma 6 已做离线单测覆盖）。
 
@@ -164,7 +164,7 @@ if ($LASTEXITCODE -eq 0) { agent-voice-input start }
 
 ## 隐私与安全
 
-- **无作者服务器、零遥测**：在本机完成录音、静音裁剪与上下文选取，再直连你配置的模型或订阅渠道，无作者中转服务（Apache-2.0 开源）。
+- **无作者服务器、无后台上报**：在本机完成录音、静音裁剪与上下文选取，再直连你配置的模型或订阅提供商（Apache-2.0 开源）。
 - **默认关闭录音与全量转录归档；通用模式最近 4 万字口述历史默认开启**：日志、`status` 与 `diag.jsonl` 均做凭据脱敏，绝不写口述原文、上下文或热词。`[archive]`（`save_transcripts` / `save_audio` 录音与全量转录归档）仍**默认关闭**；仅进入处理管线后失败或管线内取消的有效录音会以 `0600` 暂存 `failed/`（24h 恢复期内最多 10 条）供 `retry`（录音期间主动取消直接丢弃）。在日常非编码应用（`general` 模式）下，`[refiner.general_history]`（最近 4 万字滚动口述历史）**默认开启**且默认持久化（`persist = "always"`），仅存于本机 `0700`/`0600` 的 `~/.agent-voice-input/general/history.json`、受 `.gitignore` 拦截、按接收方指纹隔离，写入前经 `redact_secrets` 整条拦截含密条目，绝不上传至任何作者服务器（仅在 `general` 模式送往你配置的二阶段精修渠道，或在 `codex-cli` 原生音频单跳冷启首轮注入、续轮复用线程缓存、含密输出立即弃置并退订 `:audio` 线程；Gemini 等其余单跳渠道仍完全不接收个人历史）；可随时在配置中一行设为 `enabled = false` 彻底关闭，或设 `persist = "off"` 改为纯内存模式。
 - **最小权限上下文读取**：在受支持的编码窗口读取前台窗口元数据、相关对话片段、只读 `git status` 与工作区文件名，绝不读 VS Code/Cursor `state.vscdb` 或浏览器/聊天正文 DOM（Claude 桌面版仅读顶层路由 URL 与窗口标题）。远端 SSH 上下文**仅对白名单主机启用**，复用本机既有 SSH 认证且不存远端凭据。
 
@@ -224,7 +224,7 @@ fi
 
 </details>
 
-- **使用指南**：[为什么需要它](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md) · [AI Agent 安装契约（英文）](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) · [模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md) · [使用指南与 FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md) · [多窗口钩子](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md) · [SSH 远端接入](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md#5-ssh-远端-linux-主机零安装直连--可选单文件标题钩子)
+- **使用指南**：[为什么需要它](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md) · [AI Agent 安装契约（英文）](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) · [模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md) · [使用指南与 FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md) · [多窗口钩子](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md) · [SSH 远端接入](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md#6-ssh-远端-linux-主机零安装直连--可选单文件标题钩子)
 - **架构文档**：[架构总览](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture.md) · [守护进程与管线](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/daemon-and-pipeline.md) · [平台桥接](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/platform-bridges.md) · [会话路由与防串台](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/context-routing.md) · [精修上下文与前缀缓存](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/refiner-and-caching.md) · [热词与 AI 复盘](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/architecture/hotwords.md)
 - **模板与信息**：[`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh) · [`install.ps1`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.ps1) · [`uninstall.ps1`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/uninstall.ps1) · [SECURITY.md](https://github.com/xiaohuaxi/agent-voice-input/blob/main/SECURITY.md) · [Apache-2.0](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE) · 离线单测：`PYTHONPATH=src python3 -m unittest discover -s tests -v`
 - **致谢**：早期探索受 [`Einstellung/voice-asr`](https://github.com/Einstellung/voice-asr) 启发（`Qwen3-ASR` 技术术语上下文、静音门控与响度归一化思路）。

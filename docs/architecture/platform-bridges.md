@@ -150,7 +150,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
   - `scripts/check_package.py` (`CORE_WHEEL_ENTRIES`, `CORE_SDIST_SUFFIXES`, and strict 7-bit ASCII check on Windows shims).
 - **Coverage Tiers (`scripts/check_coverage.py`)**:
   - Tier 1 (`>=95%` stmt / `>=90%` branch): `app_scope`, `linux_env`.
-  - Tier 2 (`>=85%` / `>=74%`): `_tmux`.
+  - Tier 2 (`>=85%` / `>=74%`): `_tmux`, `deferred_paste`.
   - Tier 3: `_os_compat`, `local_cli`, `_shim_transport`, `platform_common`, `platform_macos`, `platform_win_shim`, `platform_wsl`, `platform_windows`, `platform_linux`, `ffmpeg_recorder`, `linux_hotkeys*`.
 - **Verification Entrypoints**:
   - Bridge & delivery: `tests/test_bridge_rpc_and_delivery.py`, `tests/test_app_scope_and_global_delivery.py`, `tests/test_tmux.py`, `tests/test_windows_m1a_ipc_and_transport.py`, `tests/test_windows_m1b_runtime.py`.

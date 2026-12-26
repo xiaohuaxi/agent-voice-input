@@ -33,6 +33,7 @@ All scanners exclude subagents (Claude `isSidechain`/`agentId`; AGY head `[Messa
 - **Cross-file sync & terminal title contract checklist (7 places: 2 emitters + 5 parsers)**: Whenever modifying OSC 2 / `#{pane_title}` formats, tag syntax, or metacharacter sanitization, update all 7 sites together (alongside `session_registry.py`, `session_ctx.py`, and `integrations/README*.md`):
   - **Emitters (2)**: `session_title.py` (local & full-install remote hook; emits basename-only `<repo>` so `_MIDDOT_CWD_RE` mainly serves legacy/custom full-path titles while `[#id8]` drives routing) and `integrations/remote/remote-title-hook.sh` (zero-dep remote shell hook).
   - **Parsers (5)**: `app_scope.py` (`strip_managed_hook_session_title`), `remote_foreground.py` (`_strip_trailing_tags`, `_strip_term_dim_tail`, `[@host]`, `_MIDDOT_CWD_RE`), `session_model.py` + `_remote_probe.py` (session token / truncated UUID / CLI prefix parsing & `session_tokens_match`), `win_shim.ps1` (Windows/WSL2 pre-paste guard), and `mac_shim/` + `platform_macos.py` (macOS Swift pre-paste guard, Ghostty JXA, and `origin_resolution_conflicted`).
+  - **Shared test vectors**: Synchronize `tests/fixtures/title_contract_vectors.json` and run `tests/test_title_contract_vectors.py` whenever changing title syntax or parsing rules.
 
 ### 2.2 Tier 2: Heuristics, Positive Evidence & Broad-Root Refusal
 

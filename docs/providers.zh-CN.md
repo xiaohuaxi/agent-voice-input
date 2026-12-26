@@ -44,7 +44,7 @@
 | `provider` | 可用阶段 | 状态 | 内置默认 `asr.model` | 内置默认 `refiner.model` | 凭据来源 / 环境变量 |
 | :--- | :--- | :---: | :--- | :--- | :--- |
 | **`chatgpt`** *（别名 `codex`）* | `refiner` | `✅` | — | `gpt-6.1-terra` *（默认 `effort = "low"`；锁定官方 `https://api.openai.com/v1/responses`，禁配 `base_url`、`api_key_env` 与 `chat-completions`）* | 官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`，`0600` 存于 `<app_home>/auth/chatgpt.json`；绝不读取 `~/.codex/auth.json`；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传） |
-| **`codex-cli`** | `refiner` | `✅` | — | `gpt-6.1-terra` *（目录缺失时仅默认回退 `gpt-6-luna`；默认 `effort = "low"`；禁配 `base_url`、`api_key_env` 与非 `"auto"` `api`）* | 本机官方 `codex` CLI（`>= 0.177.3`，经 `codex app-server`，仅限 ChatGPT 订阅；绝不读取 `~/.codex/auth.json`；动态屏蔽 MCP 与工具；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传且绝不修改 `~/.codex/config.toml`） |
+| **`codex-cli`** | `asr`, `refiner` | `✅` | `gpt-6.3-astra` *（经本机 `codex app-server` 原生音频单跳；32 kbps MP3 预压缩并回退 WAV、180s 串行切分、默认 `effort = "low"`；仅在零 ASR Key/OAuth/其他精修渠道时由 `auto` 保守启用；复用缓存估算日均 1 小时约占 ProLite 周额 ~13% / Plus ~60%+）* | `gpt-6.1-terra` *（目录缺失时仅默认回退 `gpt-6-luna`；默认 `effort = "low"`；禁配 `base_url`、`api_key_env` 与非 `"auto"` `api`）* | 本机官方 `codex` CLI（`>= 0.177.3`，经 `codex app-server`，仅限 ChatGPT 订阅；绝不读取 `~/.codex/auth.json`；动态屏蔽 MCP 与工具；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传且绝不修改 `~/.codex/config.toml`） |
 | **`agy`** | `refiner` | `✅` | — | `gemini-helium` *（默认 `effort = "low"`；需显式启用，不参与 `auto`）* | 复用本机已登录的 `agy` CLI *（零工具 `agy acp` stdio JSON-RPC + 增量续接前缀缓存）* |
 | **`deepseek`** | `asr`, `refiner` | `✅` | `deepseek-asr` *（官方 `POST /v1/tools/asr`；仅支持 `asr.api = "auto"`；21 语种自动识别，无热词/语言参数）* | `deepseek-flash` | `DEEPSEEK_API_KEY` *（兼容 `API_KEY_DEEPSEEK`；一把 Key 零配置跑通两段式）* |
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *（或单跳 `qwen3.8-omni-flash`）* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *（兼容 `ALI_API_KEY`）* |
@@ -60,7 +60,7 @@
 
 ### 内置 `auto` 自动选路顺序
 
-- **`asr.provider = "auto"`**（默认）：当显式 `asr.model` 明确归属某个已配置凭据的渠道（且未显式设置 `base_url` / `api_key_env`）时优先选该渠道，否则按 `openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow` 顺序选用首个已配置凭据的渠道。
+- **`asr.provider = "auto"`**（默认）：当显式 `asr.model` 明确归属某个已配置凭据的渠道（且未显式设置 `base_url` / `api_key_env`）时优先选该渠道，否则按 `openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow` 顺序选用首个已配置凭据的渠道；若未配置任何 ASR API Key（且 `asr.api = "auto"`、无显式 ASR 端点/模型、`force_on_single_hop = false`、未被官方 ChatGPT OAuth 锁死或显式指定其他精修渠道，且本机 `codex login status` 确认为 ChatGPT 订阅登录），则保守回落到 `codex-cli` 原生音频单跳。
 - **`refiner.provider = "auto"`**（默认，账单安全选路）：
   1. **显式配置优先**：若用户显式设置了 `refiner.base_url` 或 `refiner.api_key_env`，仍遵循既有“显式配置优先”规则推断并选用对应端点/密钥渠道。
   2. 未显式配置 `base_url` / `api_key_env` 时，纯离线检查本机官方 ChatGPT OAuth 状态（`<app_home>/auth/chatgpt.json`，**绝不**读取 `~/.codex/auth.json`）。若处于已登录态（`connected`），零子进程首位优先选用 `chatgpt`（默认不发 Fast，仅用户手动开启 `[refiner] fast = true` 时按单轮透传）。

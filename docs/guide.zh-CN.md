@@ -15,10 +15,10 @@
 | **宿主机** | **Windows + WSL2** | `✅` | 日常主力；`win_shim` 原生 WASAPI 采集 + Per-Monitor V2 高分屏胶囊 |
 | **宿主机** | **原生 Windows** *（Windows 10/11，无需 WSL 2）* | `🧪` | 完整 M0–M3 能力：本机全局右 Ctrl 守护进程、原生 WASAPI 采集与 Per-Monitor V2 高分屏胶囊、零 UAC `install-service` 开机自启、Windows Terminal / PowerShell / 桌面 IDE 与 Agent 只读会话路由（`integrate`），以及 API Key、官方 ChatGPT OAuth 与本地 `codex-cli` / `agy` 订阅精修（已纳入 `windows-latest` CI 验证，待更多真机反馈） |
 | **宿主机** | **SSH 远端 Linux 主机** | `✅` | 零远端安装探针（仅需 Python `>= 3.10`）+ 本地防串台；Ubuntu CI 真实 `sshd` E2E 验证 |
-| **宿主机** | **Ubuntu 桌面** *（GNOME & KDE Plasma 5/6）* | `🧪` | Ubuntu 22.04 / 24.04 LTS 无头 CI 全链路验证，前向兼容 26.04 LTS（Wayland & X11）；PulseAudio/PipeWire 采集、`hotkey setup`（`F9` / `Shift+F9`）与 `🔴` 桌面通知；已绑定 `tmux` pane（`Alt+V`）享精准上下文与零剪贴板直投；X11 `F9` 自动粘贴并恢复剪贴板；Wayland `F9` 走 `wl-copy` |
+| **宿主机** | **Ubuntu 桌面** *（GNOME & KDE Plasma 5/6）* | `🧪` | Ubuntu 22.04 / 24.04 LTS 无头 CI 全链路验证，前向兼容 26.04 LTS（Wayland & X11）；PulseAudio/PipeWire 采集、`hotkey setup`（`F9` / `Shift+F9`）与 `🔴` 桌面通知；已绑定 `tmux` pane（`Alt+V`）享准确上下文与零剪贴板直投；X11 `F9` 自动粘贴并恢复剪贴板；Wayland `F9` 走 `wl-copy` |
 | **宿主机** | **无头 Linux** | `—` | 无本机热键守护进程；支持单次文件转写（`once --file <wav> --dry-run`，仍调用已配置的云端 ASR/精修渠道，`--dry-run` 仅跳过粘贴）及作为零安装 SSH 远端目标主机 |
 | **终端** | **macOS Ghostty** | `✅` | JXA（`stdin`）零剪贴板直投 + 同分屏切 `tmux` pane 防串台 + 零钩子完整上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
-| **终端** | **Windows Terminal (WSL2)** | `✅` | `win_shim` 瞬态剪贴板 + 快捷键粘贴（不污染原剪贴板）+ 同窗切 Tab 防串台 + 钩子/`tmux` 精准上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
+| **终端** | **Windows Terminal (WSL2)** | `✅` | `win_shim` 瞬态剪贴板 + 快捷键粘贴（不污染原剪贴板）+ 同窗切 Tab 防串台 + 钩子/`tmux` 准确上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
 | **终端** | **本地 & 远端 `tmux`** | `✅` | **macOS** 与 **Linux 已绑定 `tmux` pane** 零剪贴板直投 / **WSL2** 走 `win_shim` 瞬态剪贴板粘贴；进程树按焦点窗格隔离；Linux & macOS CI 真实 `tmux` E2E 验证 |
 | **终端** | **其他内置终端与专用 SSH 客户端** | `🧪` | 已内置粘贴键位路由、防串台与识别规则（名单见下方折叠区）；其他 CLI Agent（OpenCode、Aider 等）走工作区 `git`/文件名兜底 |
 | **桌面 App** | **Antigravity / AGY 桌面版** | `✅` *(macOS)* / `🧪` *(Windows)* | **Antigravity 2.0 独立桌面版** macOS 真机实测通过（只读 `conversation_summaries.db` + 标题匹配、工作区 `git`/文件名与 `brain/` 增量缓存及切会话防串台），兼容老版 VS Code Fork *（WSL2 仅扫 WSL 目录）* |
@@ -63,7 +63,7 @@
 
 - **零 root 桌面快捷键与通知**：在 **Ubuntu 22.04 / 24.04 LTS** 无头 CI 全链路验证，前向兼容 **26.04 LTS**（`🧪`）。执行 `agent-voice-input hotkey setup`（或 `init --setup-hotkey`；非交互脚本传 `--no-setup-hotkey` 跳过确认）即可经 GNOME `gsettings` 或 KDE Plasma `kglobalaccel` D-Bus 注册全局快捷键（默认 `F9` 开/停、`Shift+F9` 取消；KDE 下全局 `F9` 会覆盖 Dolphin 应用内 `F9`，可随时用 `--binding "Meta+Shift+V"` 修改），录音状态以非阻塞 `🔴` 桌面通知（`gdbus`）提示。
 - **三层投递与上下文策略**：
-  - **已绑定 `tmux` pane（`~/.tmux.conf` 配 `Alt+V`）**：在 Wayland 与 X11 下均享精准仓库/会话上下文与零剪贴板 `tmux paste-buffer` 定向直投。
+  - **已绑定 `tmux` pane（`~/.tmux.conf` 配 `Alt+V`）**：在 Wayland 与 X11 下均享准确仓库/会话上下文与零剪贴板 `tmux paste-buffer` 定向直投。
   - **X11 全局 `F9`**：通过 `xprop` + `/proc` 路由窗口并由 `xclip` + `xdotool` 同窗自动粘贴与有界剪贴板恢复。
   - **Wayland 全局 `F9`**：安全退回 `general` 模式，经 `wl-copy` 复制到剪贴板由用户手动粘贴。
 - **音频采集与宿主机依赖**：通过 PulseAudio / PipeWire-Pulse 采集（`ffmpeg`，`[audio].linux_source = "default"`，自动跳过 `*.monitor` 回环源）。Wayland 安装 `ffmpeg pulseaudio-utils wl-clipboard libglib2.0-bin`；X11 安装 `ffmpeg pulseaudio-utils x11-utils xclip xdotool libglib2.0-bin`。
@@ -118,7 +118,7 @@
 | CLI 参数 | 说明 |
 | :--- | :--- |
 | `--config PATH` | 指定 `config.toml` 或 `config.json` 路径（亦支持 `AGENT_VOICE_INPUT_CONFIG` 与 `AGENT_VOICE_INPUT_HOME`） |
-| `--asr`, `--asr-provider` | 一阶段渠道（`auto`, `dashscope`, `doubao`, `deepseek`, `openai`, `gemini`, `groq`, `openrouter`, `siliconflow`, `openai-compatible`；别名 `volcengine`/`volc` → `doubao`、`bailian` → `dashscope`） |
+| `--asr`, `--asr-provider` | 一阶段渠道（`auto`, `codex-cli`, `dashscope`, `doubao`, `deepseek`, `openai`, `gemini`, `groq`, `openrouter`, `siliconflow`, `openai-compatible`；别名 `volcengine`/`volc` → `doubao`、`bailian` → `dashscope`） |
 | `--asr-model`, `--asr-api`, `--asr-effort` | 一阶段上游模型 ID、协议（`auto`, `audio-transcriptions`, `chat-completions`）与思考档位 |
 | `--refiner`, `--refiner-provider` | 二阶段渠道（`auto`, `chatgpt`, `codex-cli`, `agy`, `deepseek`, `dashscope`, `volcengine`, `openrouter`, `gemini`, `openai`, `groq`, `siliconflow`, `openai-compatible`, `off`；别名 `codex` → `chatgpt`、`doubao`/`volc`/`ark` → `volcengine`、`bailian` → `dashscope`） |
 | `--refiner-model`, `--refiner-api`, `--refiner-effort`, `--effort` | 二阶段上游模型 ID、协议（`auto`, `chat-completions`, `responses`）与思考档位 |

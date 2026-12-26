@@ -133,7 +133,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
 - **Non-goals**: No anti-tamper lockouts against same-UID local processes.
 - **Env compatibility**: Preserve `nvm`/`fnm`/Homebrew non-interactive `PATH`, macOS system symlinks, inherited `setgid`/`sticky` bits, enterprise/team subscription accounts, and nullable upstream fields.
 - **Transient-error recovery**: Prefer exponential backoff and cooldown recovery for upstream network or local helper process transient errors rather than permanent lockout on a single timeout.
-- **Zero-prose telemetry**: `redact_secrets` scrubs logs, exceptions, `status`, and `diag.jsonl`. Never write speech prose, session context, or hotword terms into `status`, `daemon.log`, or `diag.jsonl`.
+- **Zero-prose diagnostics**: `redact_secrets` scrubs logs, exceptions, `status`, and `diag.jsonl`. Never write speech prose, session context, or hotword terms into `status`, `daemon.log`, or `diag.jsonl`.
 - **App dir** (`~/.agent-voice-input` on POSIX / `%LOCALAPPDATA%\agent-voice-input` on Windows, or `AGENT_VOICE_INPUT_HOME`):
   - `config.toml`, `.env`, `auth/` (`0700`, containing `0600` `chatgpt.json` and `jwks_cache.json` for official OpenAI OAuth; completely isolated from `~/.codex/auth.json`), `hotwords/personal.txt` (when `init` targets `<app_dir>` and no `.gitignore` exists yet, it creates a default `/*` whitelist `.gitignore` allowing only `.gitignore` and `hotwords/` and ignoring `.env`, `auth/`, `config.toml`, `audio/`, `transcripts/`, and `general/`; external config paths do not create `.gitignore`, and pre-existing user `.gitignore` files are left unmodified).
   - Opt-in `[archive]` (`archive.save_audio` and `archive.save_transcripts` both default `false`, controlled independently):

@@ -118,7 +118,7 @@ For periodic AI-driven incremental review from real transcripts and sessions (wi
 | CLI Flag | Description |
 | :--- | :--- |
 | `--config PATH` | Path to `config.toml` or `config.json` (also supports `AGENT_VOICE_INPUT_CONFIG` and `AGENT_VOICE_INPUT_HOME`) |
-| `--asr`, `--asr-provider` | Stage 1 provider (`auto`, `dashscope`, `doubao`, `deepseek`, `openai`, `gemini`, `groq`, `openrouter`, `siliconflow`, `openai-compatible`; aliases `volcengine`/`volc` → `doubao`, `bailian` → `dashscope`) |
+| `--asr`, `--asr-provider` | Stage 1 provider (`auto`, `codex-cli`, `dashscope`, `doubao`, `deepseek`, `openai`, `gemini`, `groq`, `openrouter`, `siliconflow`, `openai-compatible`; aliases `volcengine`/`volc` → `doubao`, `bailian` → `dashscope`) |
 | `--asr-model`, `--asr-api`, `--asr-effort` | Stage 1 upstream model ID, protocol (`auto`, `audio-transcriptions`, `chat-completions`), and thinking budget |
 | `--refiner`, `--refiner-provider` | Stage 2 provider (`auto`, `chatgpt`, `codex-cli`, `agy`, `deepseek`, `dashscope`, `volcengine`, `openrouter`, `gemini`, `openai`, `groq`, `siliconflow`, `openai-compatible`, `off`; aliases `codex` → `chatgpt`, `doubao`/`volc`/`ark` → `volcengine`, `bailian` → `dashscope`) |
 | `--refiner-model`, `--refiner-api`, `--refiner-effort`, `--effort` | Stage 2 upstream model ID, protocol (`auto`, `chat-completions`, `responses`), and thinking budget |

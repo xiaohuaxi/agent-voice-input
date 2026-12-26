@@ -3,7 +3,7 @@
 # Agent 终端标题与会话注册接入指南
 
 > [!TIP]
-> **约 80% 日常场景零 Hook 即用**：macOS Ghostty（`✅`）、`Terminal.app`（`🧪`）与 `iTerm2`（`🧪`，未授自动化权限时静默回退 PTY 扫描，需精准 `tty` 可在系统设置授予自动化权限）、任意平台本地或远端 `tmux`（无需改动 `~/.tmux.conf`）、所有桌面 App，以及 WSL2 单窗口或不同目录多窗口均已开箱精准绑定，无需配置任何钩子。
+> **约 80% 日常场景零 Hook 即用**：macOS Ghostty（`✅`）、`Terminal.app`（`🧪`）与 `iTerm2`（`🧪`，未授自动化权限时静默回退 PTY 扫描，需精确 `tty` 可在系统设置授予自动化权限）、任意平台本地或远端 `tmux`（无需改动 `~/.tmux.conf`）、所有桌面 App，以及 WSL2 单窗口或不同目录多窗口均已开箱准确绑定，无需配置任何钩子。
 
 以下可选钩子主要服务于**不用 `tmux` 且在同一项目目录多开独立终端窗口**的场景（例如 WSL2 Windows Terminal 同目录多窗，或 macOS 下无 `tty` 查询接口的 WezTerm / Kitty / Alacritty / Warp 多开窗口）。开启后，`agent-voice-input` 可在多窗并发下 **O(1) 精确锁定当前前台根会话**，同时严格排除后台 subagent 与无头子进程。
 
@@ -170,6 +170,6 @@ Codex 会在终端窗口标题末尾输出当前根会话的 `thread-id` UUID，
    set -g set-titles on
    set -g set-titles-string '#T [@#h]'
    ```
-4. **可选标题指纹同机多会话精准消歧**：
+4. **可选标题指纹同机多会话精确消歧**：
    - 若远端已装有本仓库，`agent-voice-input session-hook` 在检测到 `SSH_CONNECTION` 时会自动追加 `[@<short_hostname>]`（亦可通过环境变量 `AGENT_VOICE_INPUT_HOST_TAG` 指定别名）。
    - 若远端保持零安装，只需将单文件脚本 [`remote/remote-title-hook.sh`](remote/remote-title-hook.sh) 拷至远端 `~/.local/bin/remote-title-hook.sh`（`chmod +x`），在 Claude Code（`~/.local/bin/remote-title-hook.sh claude`）或 Antigravity CLI（`~/.local/bin/remote-title-hook.sh agy`）钩子中调用即可。
