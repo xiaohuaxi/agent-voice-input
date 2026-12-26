@@ -2,3 +2,10 @@
 # (`py-zerokit-vendor check` and unit tests) matches vendor.txt on Windows
 # checkouts even when Git core.autocrlf=true.
 src/agent_voice_input/_vendor/** text=auto eol=lf
+
+# Preserve LF line endings for Windows shim sources (asserted by static contracts
+# and cache hashing) and POSIX shell scripts even when Git core.autocrlf=true.
+src/agent_voice_input/win_shim.ps1 text=auto eol=lf
+src/agent_voice_input/win_shim/*.cs text=auto eol=lf
+*.sh text=auto eol=lf
+
