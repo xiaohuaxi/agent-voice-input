@@ -846,7 +846,8 @@ def select_audio_model_from_catalog(
     return (
         None,
         "config",
-        f"codex-cli found multiple audio-capable models without a unique default (available: {avail_str}); explicitly set asr.model",
+        f"codex-cli found multiple audio-capable models without a unique default (available: {avail_str}); "
+        'explicitly set [asr] provider = "codex-cli" and model = "<audio-model>"',
     )
 
 

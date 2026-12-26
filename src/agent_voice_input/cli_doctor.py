@@ -1309,16 +1309,25 @@ def _doctor_check_asr(st: _DoctorState) -> None:
                 )
             elif c_state == "not_logged_in":
                 detail = "Codex CLI is not logged in"
-                fix = "run 'codex login' (with a ChatGPT subscription) or configure a Stage 1 ASR API key"
+                fix = (
+                    "run 'codex login' (with a ChatGPT subscription), "
+                    "or switch [asr].provider (e.g. openrouter / dashscope) and configure its API key"
+                )
             elif c_state == "other_auth":
                 detail = "Codex CLI is authenticated via API key rather than ChatGPT subscription"
-                fix = "re-login via 'codex login' with a ChatGPT subscription or configure a Stage 1 ASR API key"
+                fix = (
+                    "re-login via 'codex login' with a ChatGPT subscription, "
+                    "or switch [asr].provider (e.g. openrouter / dashscope) and configure its API key"
+                )
             elif c_state == "skipped":
                 detail = "codex CLI probe skipped in isolated environment"
                 fix = "set CODEX_BIN or switch asr.provider"
             else:
                 detail = c_reason or "codex login status probe failed"
-                fix = "verify 'codex login status' works or configure a Stage 1 ASR API key"
+                fix = (
+                    "verify 'codex login status' works, "
+                    "or switch [asr].provider (e.g. openrouter / dashscope) and configure its API key"
+                )
             st.emit(
                 f"[asr]       selected={prov_disp} (model={st.eff_asr_model}, api={st.eff_asr_api}, "
                 f"effort={eff_asr_effort}) -> FAIL ({detail})"
@@ -2007,7 +2016,7 @@ def _format_missing_codex_cli_detail_and_fix(
     explicit_codex_bin = bool((_os_compat.env_lookup_ci(env, "CODEX_BIN") or "").strip())
     is_win = platform_kind == "windows"
     fallback = (
-        "or configure a Stage 1 ASR API key"
+        "or switch [asr].provider (e.g. openrouter / dashscope) and configure its API key"
         if stage == "asr"
         else "run 'agent-voice-input auth login', or switch refiner.provider"
     )
@@ -2069,8 +2078,9 @@ def _ping_failure_fix_hint(
                 )
             if "multiple audio-capable models" in low_detail or "explicitly set asr.model" in low_detail:
                 return (
-                    "explicitly set [asr].model in config.toml to one of the available audio-capable "
-                    "Codex CLI models, or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
+                    'explicitly set provider = "codex-cli" and model = "<audio-model>" under [asr] '
+                    "in config.toml (using one of the available audio-capable Codex CLI models), "
+                    "or configure a dedicated [asr] provider (e.g. openrouter / dashscope) with its API key"
                 )
             if (
                 "no audio" in low_detail

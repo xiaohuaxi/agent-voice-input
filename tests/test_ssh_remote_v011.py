@@ -712,7 +712,8 @@ aliases = ["gpu01", "prod-linux"]
             malicious_cwd = f"~/repo'; touch {pwn_marker}; $(touch {pwn_marker}); `touch {pwn_marker}`"
             malicious_title = f"claude · {malicious_cwd} [#12345678] [@gpu01]"
 
-            argv_posix = build_safe_ssh_argv("/usr/bin/ssh", h_gpu, runtime_dir=root / "rt")
+            with mock.patch("agent_voice_input.remote_ssh.ensure_secure_dir"):
+                argv_posix = build_safe_ssh_argv("/usr/bin/ssh", h_gpu, runtime_dir=root / "rt")
             self.assertEqual(argv_posix[-4:], ["--", "ubuntu@10.0.0.42", "python3", "-"])
             self.assertIn("BatchMode=yes", argv_posix)
             self.assertIn("PermitLocalCommand=no", argv_posix)
@@ -765,12 +766,14 @@ aliases = ["gpu01", "prod-linux"]
                     env={"PATH": "/usr/bin:/bin", "WSL_DISTRO_NAME": "Ubuntu"},
                 )
                 self.assertEqual(resolved_exe, str(fake_sys32_ssh))
-            argv_win = build_safe_ssh_argv(str(fake_sys32_ssh), h_gpu, runtime_dir=Path("/mnt/c/Users/dev/rt"))
-            self.assertTrue(all(not a.startswith("ControlMaster=") for a in argv_win))
-            argv_wsl_mnt = build_safe_ssh_argv("/usr/bin/ssh", h_gpu, runtime_dir=Path("/mnt/c/Users/dev/rt"))
+            with mock.patch("agent_voice_input.remote_ssh.ensure_secure_dir") as mock_ensure_dir:
+                argv_win = build_safe_ssh_argv(str(fake_sys32_ssh), h_gpu, runtime_dir=Path("/mnt/c/Users/dev/rt"))
+                self.assertTrue(all(not a.startswith("ControlMaster=") for a in argv_win))
+                argv_wsl_mnt = build_safe_ssh_argv("/usr/bin/ssh", h_gpu, runtime_dir=Path("/mnt/c/Users/dev/rt"))
             ctl_opts = [a for a in argv_wsl_mnt if a.startswith("ControlPath=")]
             self.assertEqual(len(ctl_opts), 1)
             self.assertFalse(ctl_opts[0].split("=", 1)[1].startswith("/mnt/"))
+            mock_ensure_dir.assert_called_once()
 
             argv_no_mux = build_safe_ssh_argv(
                 "/usr/bin/ssh",

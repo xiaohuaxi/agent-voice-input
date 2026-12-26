@@ -4,6 +4,7 @@ from __future__ import annotations
 import gzip
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import sys
@@ -417,15 +418,12 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
                 pre_abort.set()
                 with (
                     mock.patch.object(remote_ssh, "resolve_ssh_executable", return_value=sys.executable),
-                    mock.patch.object(
-                        remote_ssh,
-                        "ensure_secure_dir",
-                        side_effect=AssertionError("must not touch host /tmp when multiplexing disabled"),
-                    ),
+                    mock.patch.object(remote_ssh, "ensure_secure_dir") as mock_ensure,
                 ):
                     resp2, err2, _, aborted2 = mgr._run_ssh_probe_once(
                         hcfg, {"v": 1}, abort_evt=pre_abort
                     )
+                mock_ensure.assert_not_called()
                 self.assertIsNone(resp2)
                 self.assertEqual(err2, "aborted")
                 self.assertTrue(aborted2)
@@ -595,6 +593,195 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
             self.assertIsNone(
                 mgr.fetch_with_budget(hcfg, {"v": 1}, cache_key=("devbox", "k"), budget_ms=10)
             )
+
+    def test_terminate_and_reap_proc_residual_flag_controls_post_exit_tree_kill(self) -> None:
+        """When root already exited (poll!=None), only terminate_residual=True kills a surviving tree."""
+        fake_proc = mock.Mock()
+        fake_proc.pid = 5151
+        fake_proc.poll.return_value = 255
+        fake_proc.wait.return_value = 255
+        tree = mock.Mock(spec=_os_compat.ChildProcessTree)
+        tree.proc = fake_proc
+        tree.is_alive.return_value = True
+
+        # Default (terminate_residual=False): preserves ControlPersist background tree
+        remote_ssh._terminate_and_reap_proc(tree, terminate_residual=False, close_tree=False)
+        tree.terminate.assert_not_called()
+        tree.close.assert_not_called()
+
+        # Abnormal / stuck-I/O path (terminate_residual=True): kills residual tree while keeping close_tree controllable
+        remote_ssh._terminate_and_reap_proc(tree, terminate_residual=True, close_tree=True)
+        tree.terminate.assert_called_once_with(hard=True)
+        tree.close.assert_called_once()
+
+    @unittest.skipIf(os.name == "nt", "POSIX process group residual-descendant regression")
+    def test_posix_early_root_exit_reaps_descendant_holding_pipes_but_preserves_clean_control_persist(
+        self,
+    ) -> None:
+        """R2 P1-1: reap surviving POSIX process group on rc!=0 or stuck I/O, never on clean rc==0 exit."""
+        hcfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
+        rem_cfg = RemoteConfig(timeout_ms=1500, hosts=(hcfg,))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mgr = RemoteSshManager(
+                rem_cfg,
+                env={"PATH": "/usr/bin"},
+                runtime_dir=td_path,
+                hard_timeout_sec=2.0,
+                enable_multiplexing=False,
+            )
+            try:
+                # Case A: root exits with rc=255 while descendant in same PGID keeps stderr write end open
+                pid_file_a = td_path / "desc_a.pid"
+                script_a = (
+                    "import pathlib, subprocess, sys; "
+                    f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                    "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=sys.stderr); "
+                    f"pathlib.Path({str(pid_file_a)!r}).write_text(str(p.pid), encoding='utf-8'); "
+                    "sys.stderr.write('wrapper auth fail\\n'); sys.stderr.flush(); "
+                    "sys.exit(255)"
+                )
+                spawned_trees_a: list[_os_compat.ChildProcessTree] = []
+                opened_pipes_a: list[object] = []
+                io_threads_a: list[threading.Thread] = []
+                real_spawn = _os_compat.spawn_process_tree
+                real_read = remote_ssh._read_pipe_bounded
+
+                def _track_spawn(*args: object, **kwargs: object) -> _os_compat.ChildProcessTree:
+                    tree = real_spawn(*args, **kwargs)
+                    spawned_trees_a.append(tree)
+                    return tree
+
+                def _track_read(pipe: object, sink: bytearray, max_bytes: int) -> None:
+                    opened_pipes_a.append(pipe)
+                    io_threads_a.append(threading.current_thread())
+                    real_read(pipe, sink, max_bytes)
+
+                t0 = time.monotonic()
+                with (
+                    mock.patch.object(remote_ssh, "resolve_ssh_executable", return_value=sys.executable),
+                    mock.patch.object(
+                        remote_ssh,
+                        "build_safe_ssh_argv",
+                        return_value=[sys.executable, "-c", script_a],
+                    ),
+                    mock.patch.object(remote_ssh._os_compat, "spawn_process_tree", side_effect=_track_spawn),
+                    mock.patch.object(remote_ssh, "_read_pipe_bounded", side_effect=_track_read),
+                ):
+                    resp_a, err_a, _, aborted_a = mgr._run_ssh_probe_once(hcfg, {"v": 1}, timeout_sec=2.0)
+                elapsed_a = time.monotonic() - t0
+
+                self.assertIsNone(resp_a)
+                self.assertIn("wrapper auth fail", err_a)
+                self.assertFalse(aborted_a)
+                self.assertLess(elapsed_a, 5.0)
+                self.assertEqual(len(spawned_trees_a), 1)
+                self.assertEqual(len(mgr._active_procs), 0)
+                self.assertEqual(len(io_threads_a), 2)
+                for th in io_threads_a:
+                    self.assertFalse(th.is_alive())
+                for pipe in opened_pipes_a:
+                    self.assertTrue(getattr(pipe, "closed", False))
+                desc_pid_a = int(pid_file_a.read_text(encoding="utf-8").strip())
+                # Allow init/launchd a brief window to reap the SIGKILLed grandchild (sleeper is 30s)
+                reap_dl_a = time.monotonic() + 1.0
+                while spawned_trees_a[0].is_alive() and time.monotonic() < reap_dl_a:
+                    time.sleep(0.01)
+                self.assertFalse(spawned_trees_a[0].is_alive())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(desc_pid_a, 0)
+
+                # Case B: root exits with rc=0 while rogue descendant keeps stdout write end open (I/O join timeout)
+                pid_file_b = td_path / "desc_b.pid"
+                framed_ok = _remote_probe.pack_probe_stdout({"ok": True, "pong": True})
+                script_b = (
+                    "import pathlib, subprocess, sys; "
+                    f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                    "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL); "
+                    f"pathlib.Path({str(pid_file_b)!r}).write_text(str(p.pid), encoding='utf-8'); "
+                    f"sys.stdout.buffer.write({framed_ok!r}); sys.stdout.buffer.flush(); "
+                    "sys.exit(0)"
+                )
+                spawned_trees_b: list[_os_compat.ChildProcessTree] = []
+                opened_pipes_b: list[object] = []
+                io_threads_b: list[threading.Thread] = []
+
+                def _track_spawn_b(*args: object, **kwargs: object) -> _os_compat.ChildProcessTree:
+                    tree = real_spawn(*args, **kwargs)
+                    spawned_trees_b.append(tree)
+                    return tree
+
+                def _track_read_b(pipe: object, sink: bytearray, max_bytes: int) -> None:
+                    opened_pipes_b.append(pipe)
+                    io_threads_b.append(threading.current_thread())
+                    real_read(pipe, sink, max_bytes)
+
+                with (
+                    mock.patch.object(remote_ssh, "resolve_ssh_executable", return_value=sys.executable),
+                    mock.patch.object(
+                        remote_ssh,
+                        "build_safe_ssh_argv",
+                        return_value=[sys.executable, "-c", script_b],
+                    ),
+                    mock.patch.object(remote_ssh._os_compat, "spawn_process_tree", side_effect=_track_spawn_b),
+                    mock.patch.object(remote_ssh, "_read_pipe_bounded", side_effect=_track_read_b),
+                ):
+                    resp_b, err_b, _, aborted_b = mgr._run_ssh_probe_once(hcfg, {"v": 1}, timeout_sec=2.0)
+
+                self.assertIsNotNone(resp_b)
+                self.assertEqual(err_b, "")
+                self.assertFalse(aborted_b)
+                self.assertEqual(len(spawned_trees_b), 1)
+                for th in io_threads_b:
+                    self.assertFalse(th.is_alive())
+                for pipe in opened_pipes_b:
+                    self.assertTrue(getattr(pipe, "closed", False))
+                desc_pid_b = int(pid_file_b.read_text(encoding="utf-8").strip())
+                reap_dl_b = time.monotonic() + 1.0
+                while spawned_trees_b[0].is_alive() and time.monotonic() < reap_dl_b:
+                    time.sleep(0.01)
+                self.assertFalse(spawned_trees_b[0].is_alive())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(desc_pid_b, 0)
+
+                # Case C (Redline): clean rc==0 exit with stdio-closed ControlPersist helper in same PGID MUST survive
+                pid_file_c = td_path / "control_persist.pid"
+                script_c = (
+                    "import pathlib, subprocess, sys; "
+                    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], "
+                    "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                    f"pathlib.Path({str(pid_file_c)!r}).write_text(str(p.pid), encoding='utf-8'); "
+                    f"sys.stdout.buffer.write({framed_ok!r}); sys.stdout.buffer.flush(); "
+                    "sys.exit(0)"
+                )
+                helper_pid_c = 0
+                try:
+                    with (
+                        mock.patch.object(remote_ssh, "resolve_ssh_executable", return_value=sys.executable),
+                        mock.patch.object(
+                            remote_ssh,
+                            "build_safe_ssh_argv",
+                            return_value=[sys.executable, "-c", script_c],
+                        ),
+                    ):
+                        resp_c, err_c, _, aborted_c = mgr._run_ssh_probe_once(hcfg, {"v": 1}, timeout_sec=2.0)
+                    self.assertIsNotNone(resp_c)
+                    assert resp_c is not None
+                    self.assertTrue(resp_c["ok"])
+                    self.assertEqual(err_c, "")
+                    self.assertFalse(aborted_c)
+                    helper_pid_c = int(pid_file_c.read_text(encoding="utf-8").strip())
+                    # ControlPersist stand-in MUST still be alive!
+                    os.kill(helper_pid_c, 0)
+                finally:
+                    if helper_pid_c > 0:
+                        try:
+                            os.kill(helper_pid_c, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+            finally:
+                mgr.close()
 
 
 if __name__ == "__main__":

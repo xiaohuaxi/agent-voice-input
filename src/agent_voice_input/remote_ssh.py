@@ -516,6 +516,9 @@ def _close_pipe_quietly(pipe: Any) -> None:
 
 def _terminate_and_reap_proc(
     target: _os_compat.ChildProcessTree | subprocess.Popen[bytes],
+    *,
+    terminate_residual: bool = False,
+    close_tree: bool = True,
 ) -> None:
     """Terminate and reap a child process tree without closing stdio pipes (owned by I/O threads)."""
     if isinstance(target, _os_compat.ChildProcessTree):
@@ -525,7 +528,11 @@ def _terminate_and_reap_proc(
         tree = None
         proc = target
     try:
-        if proc.poll() is None:
+        needs_term = proc.poll() is None or (
+            terminate_residual
+            and (tree.is_alive() if tree is not None else _os_compat.is_process_tree_alive(proc))
+        )
+        if needs_term:
             if tree is not None:
                 tree.terminate(hard=True)
             else:
@@ -541,7 +548,7 @@ def _terminate_and_reap_proc(
             except Exception:
                 pass
     finally:
-        if tree is not None:
+        if close_tree and tree is not None:
             tree.close()
 
 
@@ -731,6 +738,7 @@ class RemoteSshManager:
         t_in: threading.Thread | None = None
         t_out: threading.Thread | None = None
         t_err: threading.Thread | None = None
+        clean_success = False
 
         try:
             assert stdin_pipe is not None and stdout_pipe is not None and stderr_pipe is not None
@@ -759,17 +767,9 @@ class RemoteSshManager:
             deadline = time.monotonic() + eff_timeout
             while proc.poll() is None:
                 if self._closed or (abort_evt is not None and abort_evt.is_set()):
-                    _terminate_and_reap_proc(tree)
-                    t_in.join(timeout=0.3)
-                    t_out.join(timeout=0.3)
-                    t_err.join(timeout=0.3)
                     return None, "aborted", False, True
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
-                    _terminate_and_reap_proc(tree)
-                    t_in.join(timeout=0.3)
-                    t_out.join(timeout=0.3)
-                    t_err.join(timeout=0.3)
                     return None, f"ssh probe timed out after {int(eff_timeout * 1000)}ms", False, False
                 if abort_evt is not None:
                     if abort_evt.wait(timeout=min(0.02, rem)):
@@ -786,6 +786,7 @@ class RemoteSshManager:
                 is_auth = _is_auth_or_hostkey_failure(stderr_txt)
                 return None, (stderr_txt or f"ssh exited with code {rc}"), is_auth, False
 
+            clean_success = not any(th.is_alive() for th in (t_in, t_out, t_err))
             try:
                 decoded = decode_probe_stdout(bytes(out_buf))
             except Exception as dec_exc:
@@ -796,10 +797,21 @@ class RemoteSshManager:
                 _close_pipe_quietly(unstarted_pipe)
             with self._lock:
                 self._active_procs.discard(tree)
-            _terminate_and_reap_proc(tree)
-            for io_thread in (t_in, t_out, t_err):
-                if io_thread is not None and io_thread.is_alive():
-                    io_thread.join(timeout=0.3)
+            io_threads = (t_in, t_out, t_err)
+            try:
+                io_alive = any(th is not None and th.is_alive() for th in io_threads)
+                # Preserve ControlPersist background masters on clean rc==0 exit where I/O threads drained;
+                # otherwise reap any surviving process group so blocked readers observe EOF and close pipes.
+                _terminate_and_reap_proc(
+                    tree,
+                    terminate_residual=(not clean_success or io_alive),
+                    close_tree=False,
+                )
+                for io_thread in io_threads:
+                    if io_thread is not None and io_thread.is_alive():
+                        io_thread.join(timeout=0.5)
+            finally:
+                tree.close()
 
     def spawn_async_task(self, fn: Callable[[], None], *, seq_id: int = 0) -> bool:
         """Run a short-lived preflight/routing task off the hotkey trigger lock."""
@@ -1105,7 +1117,7 @@ class RemoteSshManager:
             with self._lock:
                 procs = list(self._active_procs)
             for p in procs:
-                _terminate_and_reap_proc(p)
+                _terminate_and_reap_proc(p, terminate_residual=True, close_tree=False)
         else:
             for job in to_abort:
                 if job.thread is not None and job.thread.is_alive():
@@ -1149,7 +1161,7 @@ class RemoteSshManager:
             threads = [t for t in self._bg_threads if t.is_alive()]
             self._completed.clear()
         for p in procs:
-            _terminate_and_reap_proc(p)
+            _terminate_and_reap_proc(p, terminate_residual=True, close_tree=False)
         cur = threading.current_thread()
         deadline = time.monotonic() + 1.5
         for th in threads:
@@ -1162,4 +1174,4 @@ class RemoteSshManager:
         with self._lock:
             self._inflight.clear()
             self._bg_threads = {t for t in self._bg_threads if t.is_alive()}
-            self._active_procs = {t for t in self._active_procs if t.proc.poll() is None}
+            self._active_procs = {t for t in self._active_procs if t.is_alive()}

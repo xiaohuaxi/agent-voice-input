@@ -3905,9 +3905,84 @@ class TestCodexCliDoctorHints(unittest.TestCase):
         self.assertIn("[asr].model", hint_text_only)
         self.assertIn("unset [asr].model", hint_text_only)
         self.assertIn("audio-capable", hint_no_audio)
-        self.assertIn("explicitly set [asr].model", hint_ambiguous)
+        self.assertIn('provider = "codex-cli"', err_ambiguous)
+        self.assertIn('model = "<audio-model>"', err_ambiguous)
+        self.assertIn('provider = "codex-cli"', hint_ambiguous)
+        self.assertIn('model = "<audio-model>"', hint_ambiguous)
         self.assertNotIn("unset [asr].model", hint_ambiguous)
         self.assertIn("audio-capable", hint_rejected)
+
+    def test_zero_key_auto_asr_ambiguous_audio_model_guidance_preserves_codex_cli_routing(self) -> None:
+        """R2 P1-2: zero-key asr.provider=auto requires setting BOTH provider='codex-cli' and model."""
+        from agent_voice_input import _os_compat, cli_doctor, config as cfg_mod, refiner_codex_cli as codex_mod
+
+        codex_ready_status = {"state": "chatgpt", "bin": "/usr/local/bin/codex", "reason": "ok"}
+        oauth_none = {"has_file": False, "valid": False, "state": "missing"}
+        env = {"HOME": "/nonexistent-test-home"}
+        creds = resolve_credentials(Config(), env)
+
+        # 1. Zero-key asr.provider="auto" with empty model auto-selects codex-cli
+        cfg_auto = Config(asr=AsrConfig(provider="auto", model=""), refiner=RefinerConfig(provider="auto"))
+        self.assertEqual(
+            cfg_mod.select_asr_provider(
+                cfg_auto, creds, env=env, oauth_status=oauth_none, codex_cli_status=codex_ready_status
+            ),
+            "codex-cli",
+        )
+
+        # 2. Setting ONLY asr.model under provider="auto" falls back to dashscope (why both fields are required)
+        cfg_model_only = Config(
+            asr=AsrConfig(provider="auto", model="audio-alpha"), refiner=RefinerConfig(provider="auto")
+        )
+        self.assertEqual(
+            cfg_mod.select_asr_provider(
+                cfg_model_only, creds, env=env, oauth_status=oauth_none, codex_cli_status=codex_ready_status
+            ),
+            "dashscope",
+        )
+
+        # 3. Following the updated hint (provider="codex-cli" + model="audio-alpha") stays on codex-cli
+        cfg_explicit = Config(
+            asr=AsrConfig(provider="codex-cli", model="audio-alpha"), refiner=RefinerConfig(provider="auto")
+        )
+        self.assertEqual(
+            cfg_mod.select_asr_provider(
+                cfg_explicit, creds, env=env, oauth_status=oauth_none, codex_cli_status=codex_ready_status
+            ),
+            "codex-cli",
+        )
+
+        # 4. Both upstream error and doctor Fix hint spell out setting provider="codex-cli" and model
+        audio_a = codex_mod._CodexModelInfo(
+            model="audio-alpha",
+            id="audio-alpha",
+            default_effort="low",
+            supported_efforts=("low",),
+            input_modalities=("text", "audio"),
+        )
+        audio_b = codex_mod._CodexModelInfo(
+            model="audio-beta",
+            id="audio-beta",
+            default_effort="low",
+            supported_efforts=("low",),
+            input_modalities=("text", "audio"),
+        )
+        chosen, err_src, err_msg = codex_mod.select_audio_model_from_catalog(
+            (audio_a, audio_b), "", model_explicit=False, preferred_models=()
+        )
+        self.assertIsNone(chosen)
+        self.assertEqual(err_src, "config")
+        self.assertIn('[asr] provider = "codex-cli"', err_msg)
+        self.assertIn('model = "<audio-model>"', err_msg)
+        with mock.patch.object(_os_compat, "is_windows", return_value=False):
+            fix_hint = cli_doctor._ping_failure_fix_hint(
+                f"FAIL (50ms: {err_msg})", provider="codex-cli", env=env, cfg=cfg_auto, stage="asr"
+            )
+        self.assertIsNotNone(fix_hint)
+        assert fix_hint is not None
+        self.assertIn('provider = "codex-cli"', fix_hint)
+        self.assertIn('model = "<audio-model>"', fix_hint)
+        self.assertIn("[asr]", fix_hint)
 
     def test_doctor_ping_single_hop_asr_detail_and_fixes_never_leak_refiner_advice(self) -> None:
         """P1-4 regression: doctor --ping for asr.provider=codex-cli keeps text, JSON detail, and fixes stage-pure."""
@@ -4162,7 +4237,12 @@ class TestCodexCliDoctorHints(unittest.TestCase):
             self.assertIn("Microsoft Store ChatGPT/Codex desktop app", joined)
             self.assertIn("codex.exe", joined)
             self.assertIn("when CODEX_BIN is unset", joined)
-            self.assertTrue(any("Microsoft Store" in f and "Stage 1 ASR" in f for f in st.fixes))
+            self.assertTrue(
+                any(
+                    "Microsoft Store" in f and "switch [asr].provider" in f and "API key" in f
+                    for f in st.fixes
+                )
+            )
             self.assertTrue(any("Microsoft Store" in f and "refiner.provider" in f for f in st.fixes))
 
             # 2. Windows with broken CODEX_BIN -> prioritizes check/unset CODEX_BIN & explains Store skip
@@ -4184,7 +4264,10 @@ class TestCodexCliDoctorHints(unittest.TestCase):
             joined_env = "\n".join(st_env.lines_out)
             self.assertIn("auto-discovery is skipped while CODEX_BIN is set", joined_env)
             self.assertTrue(
-                any("check or unset CODEX_BIN" in f and "Stage 1 ASR" in f for f in st_env.fixes)
+                any(
+                    "check or unset CODEX_BIN" in f and "switch [asr].provider" in f and "API key" in f
+                    for f in st_env.fixes
+                )
             )
             self.assertTrue(
                 any("check or unset CODEX_BIN" in f and "refiner.provider" in f for f in st_env.fixes)
@@ -4209,6 +4292,31 @@ class TestCodexCliDoctorHints(unittest.TestCase):
             joined_posix = "\n".join(st_posix_env.lines_out)
             self.assertIn("CODEX_BIN not found and codex CLI not found in PATH", joined_posix)
             self.assertTrue(any("check or unset CODEX_BIN" in f for f in st_posix_env.fixes))
+
+            # 4. R2 P2-3: Explicit asr.provider="codex-cli" auth/probe failures instruct switching [asr].provider + API key
+            for state_name in ("not_logged_in", "other_auth", "error"):
+                pipe_state = _make_pipeline()
+                pipe_state["asr"]["codex_cli_state"] = state_name  # type: ignore[index]
+                st_auth = cli_doctor._DoctorState(
+                    cfg=cfg,
+                    env={"HOME": td},
+                    creds=creds,
+                    rt_dir=Path(td),
+                    as_json=True,
+                    all_secrets=(),
+                    platform_kind="linux",
+                    codex_cli_status={"state": state_name, "bin": "/usr/bin/codex", "reason": "probe err"},
+                    pipeline=pipe_state,
+                )
+                with mock.patch.object(_os_compat, "is_windows", return_value=False):
+                    cli_doctor._doctor_check_asr(st_auth)
+                self.assertTrue(
+                    any(
+                        "switch [asr].provider" in f and "openrouter / dashscope" in f and "API key" in f
+                        for f in st_auth.fixes
+                    ),
+                    f"state={state_name}, fixes={st_auth.fixes!r}",
+                )
 
 
 if __name__ == "__main__":
