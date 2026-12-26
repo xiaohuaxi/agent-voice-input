@@ -74,11 +74,21 @@ _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS: tuple[str, ...] = (
     "insufficient credit",
     "insufficient funds",
     "out of credits",
-    "credit balance",
+    "credit balance is too low",
+    "credit balance too low",
+    "credit balance is low",
+    "credit balance is zero",
+    "credit balance exhausted",
+    "credit balance has been exhausted",
+    "low credit balance",
+    "zero credit balance",
+    "no credit balance",
     "payment_required",
     "payment required",
-    "check your plan and billing",
     "arrearage",
+)
+_EXPLICIT_BILLING_ADVISORY_TOKENS: tuple[str, ...] = (
+    "check your plan and billing",
 )
 _EXPLICIT_RATE_LIMIT_CODES: frozenset[str] = frozenset(
     {
@@ -92,10 +102,28 @@ _EXPLICIT_RATE_LIMIT_CODES: frozenset[str] = frozenset(
 )
 
 
+def is_explicit_billing_exhaustion(
+    error_message: str = "",
+    *,
+    error_code: str = "",
+    error_type: str = "",
+) -> bool:
+    """Return True when structured fields or text unambiguously indicate exhausted balance/quota."""
+    code_low = str(error_code or "").strip().lower()
+    type_low = str(error_type or "").strip().lower()
+    msg_low = str(error_message or "").strip().lower()
+    combined = f"{code_low} {type_low} {msg_low}"
+    if any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_QUOTA_TOKENS) or any(
+        tok in combined for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS
+    ):
+        return True
+    if code_low in _EXPLICIT_RATE_LIMIT_CODES:
+        return False
+    return any(tok in combined for tok in _EXPLICIT_BILLING_ADVISORY_TOKENS)
+
+
 def _has_explicit_billing_exhaustion(text: str) -> bool:
-    return any(tok in text for tok in _EXPLICIT_INSUFFICIENT_QUOTA_TOKENS) or any(
-        tok in text for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS
-    )
+    return is_explicit_billing_exhaustion(text)
 
 
 def _is_transient_http_status(status: int) -> bool:
@@ -189,8 +217,7 @@ def classify_http_failure(
             api_msg or payload.get("message") or err_dict.get("message") or ""
         ).lower()
         code_low = code_str.lower()
-        ds_combined = f"{code_low} {msg_str}"
-        if _has_explicit_billing_exhaustion(ds_combined) or any(
+        if is_explicit_billing_exhaustion(msg_str, error_code=code_low) or any(
             perm in code_low or perm in msg_str
             for perm in ("arrearage", "allocationquota", "freetieronly", "invalidapikey")
         ):
@@ -229,7 +256,7 @@ def classify_http_failure(
             "FAILED_PRECONDITION",
         ):
             return "never", None, False
-        if "billing" in g_msg or "limit: 0" in g_msg or _has_explicit_billing_exhaustion(g_msg):
+        if "limit: 0" in g_msg or is_explicit_billing_exhaustion(g_msg, error_code=g_status):
             return "never", None, False
         if status == 429 or g_code == 429 or g_status == "RESOURCE_EXHAUSTED":
             return "rate_limit", retry_after, ("concurrent" in g_msg)
@@ -266,8 +293,7 @@ def classify_http_failure(
         "subscription_sharing_"
     ):
         return "never", None, False
-    err_combined = f"{err_code_low} {err_type} {err_msg}"
-    if _has_explicit_billing_exhaustion(err_combined):
+    if is_explicit_billing_exhaustion(err_msg, error_code=err_code_low, error_type=err_type):
         return "never", None, False
     if err_code in _NON_RETRYABLE_HTTP_STATUSES or err_type in (
         "invalid_request_error",
@@ -434,7 +460,11 @@ def classify_http_error_category(
         return "insufficient_quota"
     if status == 402 or any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS):
         return "insufficient_balance"
-    if code_low in _EXPLICIT_RATE_LIMIT_CODES or type_low in _EXPLICIT_RATE_LIMIT_CODES:
+    if code_low in _EXPLICIT_RATE_LIMIT_CODES:
+        return "rate_limited"
+    if any(tok in combined for tok in _EXPLICIT_BILLING_ADVISORY_TOKENS):
+        return "insufficient_balance"
+    if type_low in _EXPLICIT_RATE_LIMIT_CODES:
         return "rate_limited"
     if any(
         tok in combined

@@ -8864,6 +8864,98 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 notify_gate.set()
                 plat.close()
 
+    def test_r3_p2_1_linux_close_reused_id_for_unrevoked_alert_not_killed_by_stale_toast_close(
+        self,
+    ) -> None:
+        """R3 P2-1 regression: While close() is waiting for the HUD worker (_hud_stop=True,
+        _hud_closed_done=False), an in-flight unrevoked standalone alert returning a reused ID
+        previously owned by a toast MUST still run _reclaim_reused_hud_id_locked() so close()
+        does not kill the unrevoked alert via the stale toast ID / pending close.
+        A revoked alert returning during close() MUST still be closed.
+        """
+        for revoked_before_close in (False, True):
+            with self.subTest(revoked_before_close=revoked_before_close):
+                notify_entered = threading.Event()
+                notify_gate = threading.Event()
+                notify_gate.set()
+                notify_ev = threading.Event()
+                notify_returns: list[int] = [31, 31]
+                closed_ids: list[int] = []
+
+                def _fake_notify(
+                    *,
+                    replaces_id: int,
+                    summary: str,
+                    expire_ms: int,
+                    transient: bool = True,
+                    urgency: int = 1,
+                ) -> tuple[bool, int | None]:
+                    del replaces_id, summary, expire_ms, transient, urgency
+                    notify_entered.set()
+                    notify_gate.wait(timeout=3.0)
+                    nid = notify_returns.pop(0)
+                    notify_ev.set()
+                    return True, nid
+
+                def _fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+                    del timeout_sec
+                    closed_ids.append(notify_id)
+                    return True
+
+                plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+                with (
+                    mock.patch.object(plat, "_run_gdbus_notify", side_effect=_fake_notify),
+                    mock.patch.object(plat, "_run_gdbus_close", side_effect=_fake_close),
+                    mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+                ):
+                    try:
+                        # 1) Toast notification receives ID 31
+                        plat.hud("initial_silence", text="! No mic", layer="toast", clear_main=False)
+                        self.assertTrue(notify_ev.wait(timeout=3.0))
+                        with plat._hud_cv:
+                            self.assertTrue(
+                                plat._hud_cv.wait_for(lambda: plat._hud_toast_id == 31, timeout=3.0)
+                            )
+
+                        # 2) Standalone failure alert enters in-flight Notify (will receive reused ID 31)
+                        notify_gate.clear()
+                        notify_entered.clear()
+                        notify_ev.clear()
+                        plat.hud("error_retry", text="Retry me", clear_main=False, clear_toast=False)
+                        self.assertTrue(notify_entered.wait(timeout=3.0))
+
+                        if revoked_before_close:
+                            plat.hud("hide_toast", clear_toast=True)
+
+                        # 3) Concurrently call close() so _hud_stop=True while _hud_closed_done=False,
+                        # then release the in-flight alert Notify returning reused ID 31.
+                        close_done = threading.Event()
+
+                        def _do_close() -> None:
+                            plat.close()
+                            close_done.set()
+
+                        close_th = threading.Thread(target=_do_close, daemon=True)
+                        close_th.start()
+                        with plat._hud_cv:
+                            self.assertTrue(
+                                plat._hud_cv.wait_for(
+                                    lambda: plat._hud_stop and not plat._hud_closed_done,
+                                    timeout=3.0,
+                                )
+                            )
+                        notify_gate.set()
+                        self.assertTrue(close_done.wait(timeout=3.0))
+                        close_th.join(timeout=1.0)
+
+                        if revoked_before_close:
+                            self.assertIn(31, closed_ids)
+                        else:
+                            self.assertEqual(closed_ids, [])
+                    finally:
+                        notify_gate.set()
+                        plat.close()
+
     def test_hud_same_slot_reused_id_inflight_hide_resets_stale_retry_budget(self) -> None:
         """R2-01: same-slot hide during in-flight Notify reusing an ID with stale close retries runs immediately with fresh budget."""
         clock = [5500.0]

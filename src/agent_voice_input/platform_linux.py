@@ -3344,6 +3344,10 @@ class LinuxPlatform:
                     self._hud_alert_inflight = max(0, self._hud_alert_inflight - 1)
                     if new_id is not None and new_id > 0:
                         revoked = alert_gen < self._hud_alert_gen
+                        if not self._hud_closed_done:
+                            self._reclaim_reused_hud_id_locked(
+                                owner_slot="alert", owner_gen=alert_gen, notify_id=new_id
+                            )
                         if self._hud_stop or self._closed:
                             if revoked:
                                 if self._hud_closed_done:
@@ -3352,29 +3356,25 @@ class LinuxPlatform:
                                     self._enqueue_hud_close_locked(
                                         "alert", self._hud_alert_gen, new_id
                                     )
-                        else:
-                            self._reclaim_reused_hud_id_locked(
-                                owner_slot="alert", owner_gen=alert_gen, notify_id=new_id
+                        elif revoked:
+                            self._enqueue_hud_close_locked(
+                                "alert", self._hud_alert_gen, new_id
                             )
-                            if revoked:
-                                self._enqueue_hud_close_locked(
-                                    "alert", self._hud_alert_gen, new_id
-                                )
-                            else:
-                                now_a = time.monotonic()
-                                self._hud_alert_ids = {
-                                    k: v
-                                    for k, v in self._hud_alert_ids.items()
-                                    if v <= 0.0 or now_a < v
-                                }
-                                if len(self._hud_alert_ids) >= 16:
-                                    self._hud_alert_ids.pop(next(iter(self._hud_alert_ids)))
-                                exp_at = (
-                                    (now_a + alert_exp_ms / 1000.0)
-                                    if alert_exp_ms > 0
-                                    else 0.0
-                                )
-                                self._hud_alert_ids[new_id] = exp_at
+                        else:
+                            now_a = time.monotonic()
+                            self._hud_alert_ids = {
+                                k: v
+                                for k, v in self._hud_alert_ids.items()
+                                if v <= 0.0 or now_a < v
+                            }
+                            if len(self._hud_alert_ids) >= 16:
+                                self._hud_alert_ids.pop(next(iter(self._hud_alert_ids)))
+                            exp_at = (
+                                (now_a + alert_exp_ms / 1000.0)
+                                if alert_exp_ms > 0
+                                else 0.0
+                            )
+                            self._hud_alert_ids[new_id] = exp_at
                     self._hud_cv.notify_all()
                 if late_close_id > 0 and time.monotonic() >= self._hud_backoff_until:
                     self._run_gdbus_close(late_close_id, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))

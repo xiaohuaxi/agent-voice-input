@@ -1104,6 +1104,218 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         self.assertIsNotNone(hint_402_codex)
         self.assertIn("ChatGPT subscription", hint_402_codex or "")
 
+        # R3 P1-2: Explicit structured rate_limit_exceeded takes precedence over free-text
+        # 'credit balance' / 'check your plan and billing' advisory hints, while true balance
+        # exhaustion (including type=rate_limit_error + 'Insufficient credits') stays billing/never.
+        rl_credit_msg = (
+            "Requests per minute exceeded. Please try again in 20s. "
+            "Check your credit balance for higher limits."
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429, error_code="rate_limit_exceeded", error_message=rl_credit_msg
+            ),
+            "rate_limited",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_code="rate_limit_exceeded",
+                error_message="Requests per minute exceeded. Please check your plan and billing to upgrade tier.",
+            ),
+            "rate_limited",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429, error_type="rate_limit_error", error_message="Insufficient credits"
+            ),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_message="You exceeded your current quota, please check your plan and billing details.",
+            ),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            _classify_upstream_error(f"HTTP 429 rate_limited: {rl_credit_msg}"),
+            "quota",
+        )
+        self.assertEqual(
+            _classify_upstream_error(
+                "HTTP 429 rate_limited: RPM exceeded. Please check your plan and billing to upgrade."
+            ),
+            "quota",
+        )
+        self.assertEqual(
+            _classify_upstream_error("HTTP 429: Your credit balance is too low"),
+            "billing",
+        )
+        for prov_k in ("openrouter", "openai", "dashscope"):
+            rk_rl_cb, _, _ = classify_http_failure(
+                prov_k,
+                429,
+                {},
+                {"error": {"code": "rate_limit_exceeded", "message": rl_credit_msg}},
+            )
+            self.assertEqual(rk_rl_cb, "rate_limit", prov_k)
+            rk_rl_plan, _, _ = classify_http_failure(
+                prov_k,
+                429,
+                {},
+                {
+                    "error": {
+                        "code": "rate_limit_exceeded",
+                        "message": "RPM exceeded. Please check your plan and billing for higher tier.",
+                    }
+                },
+            )
+            self.assertEqual(rk_rl_plan, "rate_limit", prov_k)
+            rk_type_cred, _, _ = classify_http_failure(
+                prov_k,
+                429,
+                {},
+                {"error": {"type": "rate_limit_error", "message": "Insufficient credits"}},
+            )
+            self.assertEqual(rk_type_cred, "never", prov_k)
+
+        # R3 P1-2 Gemini branch: bare 'billing' upgrade advice on RESOURCE_EXHAUSTED MUST stay
+        # rate_limit (matching classify_http_error_category == 'rate_limited'), while 'limit: 0'
+        # and explicit insufficient_credits remain 'never'.
+        gem_upgrade_msg = (
+            "Quota exceeded for quota metric 'Generate Content API requests per minute'. "
+            "To increase your quota, enable billing or upgrade your plan."
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429, error_code="RESOURCE_EXHAUSTED", error_message=gem_upgrade_msg
+            ),
+            "rate_limited",
+        )
+        rk_gem_rl, _, _ = classify_http_failure(
+            "gemini",
+            429,
+            {},
+            {"error": {"status": "RESOURCE_EXHAUSTED", "message": gem_upgrade_msg}},
+        )
+        self.assertEqual(rk_gem_rl, "rate_limit")
+        rk_gem_zero, _, _ = classify_http_failure(
+            "gemini",
+            429,
+            {},
+            {"error": {"status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded, limit: 0"}},
+        )
+        self.assertEqual(rk_gem_zero, "never")
+
+        # End-to-end OpenRouter ASR with rate_limit_exceeded + 'credit balance' advisory retries
+        rl_asr_attempts = [0]
+
+        def _tx_429_rl_cb(_r):
+            rl_asr_attempts[0] += 1
+            if rl_asr_attempts[0] == 1:
+                return HttpResponse(
+                    429,
+                    {"content-type": "application/json", "retry-after": "0"},
+                    json.dumps(
+                        {"error": {"code": "rate_limit_exceeded", "message": rl_credit_msg}}
+                    ).encode("utf-8"),
+                )
+            return HttpResponse(
+                200,
+                {"content-type": "application/json"},
+                b'{"text":"recovered text"}',
+            )
+
+        cfg_rl_retry = Config()
+        cfg_rl_retry.asr.provider = "openrouter"
+        cfg_rl_retry.asr.max_retries = 1
+        rl_env = {"OPENROUTER_API_KEY": "sk-test-r3-rl-cb-key"}
+        asr_rl_p = OpenRouterASRProvider(
+            cfg_rl_retry,
+            resolve_credentials(cfg_rl_retry, rl_env),
+            env=rl_env,
+            transport=_tx_429_rl_cb,
+            sleep_fn=lambda _s: None,
+        )
+        rl_res = asr_rl_p.transcribe(wav)
+        self.assertEqual(rl_res.text, "recovered text")
+        self.assertEqual(rl_res.retries, 1)
+        self.assertEqual(rl_asr_attempts[0], 2)
+
+        rows_429_rl_cb = _run_startup_preflight_ping(
+            cfg=cfg_or,
+            creds=creds_or,
+            env=or_env,
+            pipe_info=pipe_or,
+            transport=lambda _r: HttpResponse(
+                429,
+                {"content-type": "application/json"},
+                json.dumps(
+                    {"error": {"code": "rate_limit_exceeded", "message": rl_credit_msg}}
+                ).encode("utf-8"),
+            ),
+            timeout_sec=2.0,
+        )
+        self.assertTrue(
+            any(lbl == "Fix:" and "quota/rate limits" in val for lbl, val in rows_429_rl_cb),
+            rows_429_rl_cb,
+        )
+
+        # R3 P1-4: Long HTTP 429 JSON where 'message' precedes 'code' past 140 chars MUST still
+        # classify full payload before truncating the displayed excerpt.
+        long_pad = "x" * 180
+        long_bal_body = json.dumps(
+            {
+                "error": {
+                    "message": f"Request rejected after detailed quota evaluation: {long_pad}",
+                    "code": "insufficient_balance",
+                }
+            }
+        ).encode("utf-8")
+        self.assertGreater(long_bal_body.index(b"insufficient_balance"), 160)
+        rows_long_429_bal = _run_startup_preflight_ping(
+            cfg=cfg_or,
+            creds=creds_or,
+            env=or_env,
+            pipe_info=pipe_or,
+            transport=lambda _r: HttpResponse(
+                429, {"content-type": "application/json"}, long_bal_body
+            ),
+            timeout_sec=2.0,
+        )
+        self.assertTrue(
+            any(lbl == "Fix:" and "balance/credits" in val for lbl, val in rows_long_429_bal),
+            rows_long_429_bal,
+        )
+        self.assertTrue(
+            any(lbl == "WARN" and "HTTP 429 insufficient_balance" in val for lbl, val in rows_long_429_bal),
+            rows_long_429_bal,
+        )
+
+        long_rl_body = json.dumps(
+            {
+                "error": {
+                    "message": f"Temporary burst throttle applied ({long_pad}); check your plan and billing for higher tier",
+                    "code": "rate_limit_exceeded",
+                }
+            }
+        ).encode("utf-8")
+        rows_long_429_rl = _run_startup_preflight_ping(
+            cfg=cfg_or,
+            creds=creds_or,
+            env=or_env,
+            pipe_info=pipe_or,
+            transport=lambda _r: HttpResponse(
+                429, {"content-type": "application/json"}, long_rl_body
+            ),
+            timeout_sec=2.0,
+        )
+        self.assertTrue(
+            any(lbl == "Fix:" and "quota/rate limits" in val for lbl, val in rows_long_429_rl),
+            rows_long_429_rl,
+        )
+
     def test_format_asr_error_hud_text_all_categories_bilingual_and_redacted(self) -> None:
         secret_url = "https://internal.secret.local/v1?token=sk-leak-99999"
         cases = [

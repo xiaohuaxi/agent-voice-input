@@ -400,6 +400,75 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             self.assertNotIn(leaked_phrase, diag_txt)
             self.assertIn("unknown", diag_txt)
 
+    def test_r3_p1_3_responses_stream_natural_language_billing_errors_never_retry(self) -> None:
+        """R3 P1-3 regression: Natural-language billing exhaustion in Responses SSE error frames
+        (even without machine code or under type='rate_limit_error') MUST stay retry_kind='never'
+        with zero retries, while explicit rate_limit_exceeded with advisory 'credit balance' text
+        still retries as rate_limit.
+        """
+        from agent_voice_input.hud import _classify_upstream_error
+
+        cfg = Config(
+            refiner=RefinerConfig(
+                provider="openai",
+                api="responses",
+                model="gpt-6-luna",
+                max_retries=2,
+            )
+        )
+        env = {"OPENAI_API_KEY": "sk-test-r3-p1-3"}
+
+        for err_payload in (
+            {"message": "Insufficient balance"},
+            {"type": "rate_limit_error", "message": "Insufficient credits"},
+            {"message": "Your credit balance is too low to access the API."},
+        ):
+            with self.subTest(err_payload=err_payload):
+                sse_body = (
+                    "event: response.failed\n"
+                    + "data: "
+                    + json.dumps({"type": "response.failed", "response": {"error": err_payload}})
+                    + "\n\n"
+                ).encode("utf-8")
+                attempts = [0]
+
+                def _tx(_req, body=sse_body, box=attempts):
+                    box[0] += 1
+                    return HttpResponse(200, {"content-type": "text/event-stream"}, body)
+
+                ref = OpenAIResponsesRefiner(
+                    cfg,
+                    resolve_credentials(cfg, env),
+                    env=env,
+                    transport=_tx,
+                    sleep_fn=lambda _s: None,
+                )
+                try:
+                    res = ref.refine("原始草稿")
+                finally:
+                    ref.close()
+                self.assertEqual(attempts[0], 1, err_payload)
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertEqual(_classify_upstream_error(res.warning), "billing", res.warning)
+
+        # Contrast: explicit rate_limit_exceeded with 'credit balance' advice stays retry_kind='rate_limit'
+        rl_err = _classify_stream_error_event(
+            "openai",
+            {
+                "type": "response.failed",
+                "response": {
+                    "error": {
+                        "code": "rate_limit_exceeded",
+                        "message": "Requests per minute exceeded. Check your credit balance for higher limits.",
+                    }
+                },
+            },
+            "response.failed",
+            {},
+        )
+        self.assertEqual(rl_err.retry_kind, "rate_limit")
+        self.assertIn("rate_limited", str(rl_err))
+
     def test_p0_3_missed_chunks_skip_archive_while_refiner_fallback_still_archives(self) -> None:
         wav = _voiced_wav(0.6)
         with tempfile.TemporaryDirectory() as td:

@@ -2547,31 +2547,33 @@ class VoiceInputDaemon:
             self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, True, 0)])
             return True
 
-    def _dismiss_active_alerts_on_unscoped_pipeline_cancel(self) -> None:
-        """Clear any active/pending centered or standalone alerts on unscoped (seq_id=None) pipeline cancel."""
-        with self._hud_lock:
-            now = self.clock_fn()
-            if self._active_center_toast_until > 0.0 and now >= self._active_center_toast_until:
-                self._active_center_toast_until = 0.0
-            if self._active_terminal_failure_until > 0.0 and now >= self._active_terminal_failure_until:
-                self._active_terminal_failure_until = 0.0
-            if self._active_standalone_alert_until > 0.0 and now >= self._active_standalone_alert_until:
-                self._active_standalone_alert_until = 0.0
-            had_active = (
-                self._initial_silence_toast_seq is not None
-                or self._max_dur_warn_toast_seq is not None
-                or self._active_center_toast_until > now
-                or self._active_terminal_failure_until > now
-                or self._active_standalone_alert_until > now
-                or self._platform_has_pending_or_active_alerts()
-            )
-            self._initial_silence_toast_seq = None
-            self._max_dur_warn_toast_seq = None
+    def _dismiss_active_alerts_on_unscoped_pipeline_cancel_unlocked(self) -> None:
+        """Clear any active/pending centered or standalone alerts on unscoped (seq_id=None) pipeline cancel.
+
+        Caller MUST hold ``self._hud_lock`` (and NOT ``self._lock``).
+        """
+        now = self.clock_fn()
+        if self._active_center_toast_until > 0.0 and now >= self._active_center_toast_until:
             self._active_center_toast_until = 0.0
+        if self._active_terminal_failure_until > 0.0 and now >= self._active_terminal_failure_until:
             self._active_terminal_failure_until = 0.0
+        if self._active_standalone_alert_until > 0.0 and now >= self._active_standalone_alert_until:
             self._active_standalone_alert_until = 0.0
-            if had_active:
-                self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, True, 0)])
+        had_active = (
+            self._initial_silence_toast_seq is not None
+            or self._max_dur_warn_toast_seq is not None
+            or self._active_center_toast_until > now
+            or self._active_terminal_failure_until > now
+            or self._active_standalone_alert_until > now
+            or self._platform_has_pending_or_active_alerts()
+        )
+        self._initial_silence_toast_seq = None
+        self._max_dur_warn_toast_seq = None
+        self._active_center_toast_until = 0.0
+        self._active_terminal_failure_until = 0.0
+        self._active_standalone_alert_until = 0.0
+        if had_active:
+            self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, True, 0)])
 
     def _emit_initial_silence_toast_unlocked(self, seq_id: int, state: str) -> None:
         now = self.clock_fn()
@@ -4409,98 +4411,109 @@ class VoiceInputDaemon:
         show_idle_tap_hint = False
         idle_resp: dict[str, Any] | None = None
         dp_logs: list[tuple[int, str]] = []
-        with self._commit_cv:
-            if self._stop_evt.is_set():
-                return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
-            if (
-                not self._recording_active
-                and yield_window is not None
-                and (yield_window.process or yield_window.bundle_id)
-                and (yield_reason := self._should_yield_hotkey(yield_window)) is not None
-            ):
-                return {
-                    "ok": False,
-                    "ignored": yield_reason,
-                    "cancelled_ids": [],
-                    "committed_ids": [],
-                    "state": self.state,
-                    "seq_id": self.seq_id,
-                }
-            if only_inflight and (
-                self._recording_active
-                or self._stopping_capture
-                or self._inflight_or_queued_count_locked() == 0
-            ):
-                return {
-                    "ok": False,
-                    "ignored": "not_inflight",
-                    "cancelled_ids": [],
-                    "committed_ids": [],
-                    "state": self.state,
-                    "seq_id": self.seq_id,
-                }
-            if self._recording_active and (
-                seq_id is None or seq_id == self._recording_seq_id
-            ):
-                cancel_rec_mode = True
-                (
-                    cancelled_rec_seq,
-                    _,
-                    started_rec_silent,
-                    eff_rec_silent,
-                    origin_tok_snap,
-                    resume_state,
-                ) = self._cancel_active_recording_locked(
-                    eff_arrival=eff_arrival,
-                    silent_hud=silent_hud,
-                )
-            else:
-                candidates = [
-                    t
-                    for t, _ in self._iter_pipeline_tasks_locked()
-                    if not t.cancel_token.is_cancelled()
-                    and (seq_id is None or t.seq_id == seq_id)
-                ]
-                if not candidates:
-                    idle_resp, show_idle_tap_hint = self._handle_idle_cancel_locked(
-                        seq_id=seq_id,
+        with self._hud_lock:
+            with self._commit_cv:
+                if self._stop_evt.is_set():
+                    return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
+                if (
+                    not self._recording_active
+                    and yield_window is not None
+                    and (yield_window.process or yield_window.bundle_id)
+                    and (yield_reason := self._should_yield_hotkey(yield_window)) is not None
+                ):
+                    return {
+                        "ok": False,
+                        "ignored": yield_reason,
+                        "cancelled_ids": [],
+                        "committed_ids": [],
+                        "state": self.state,
+                        "seq_id": self.seq_id,
+                    }
+                if only_inflight and (
+                    self._recording_active
+                    or self._stopping_capture
+                    or self._inflight_or_queued_count_locked() == 0
+                ):
+                    return {
+                        "ok": False,
+                        "ignored": "not_inflight",
+                        "cancelled_ids": [],
+                        "committed_ids": [],
+                        "state": self.state,
+                        "seq_id": self.seq_id,
+                    }
+                if self._recording_active and (
+                    seq_id is None or seq_id == self._recording_seq_id
+                ):
+                    cancel_rec_mode = True
+                    (
+                        cancelled_rec_seq,
+                        _,
+                        started_rec_silent,
+                        eff_rec_silent,
+                        origin_tok_snap,
+                        resume_state,
+                    ) = self._cancel_active_recording_locked(
+                        eff_arrival=eff_arrival,
                         silent_hud=silent_hud,
-                        yield_window=yield_window,
-                        from_hold_cancel=from_hold_cancel,
-                        dp_logs=dp_logs,
                     )
                 else:
-                    if seq_id is not None:
-                        self._deferred_paste.cancel_matching(seq_id, reason="cancel", disarmed_out=dp_logs)
-                    pre_cancel_last_seq = self._last_visible_result_seq
-                    for t in candidates:
-                        did_cancel, evs, hks = t.cancel_token.mark_cancelled("cancelled")
-                        if did_cancel:
-                            cancelled_tasks.append(t)
-                            cancel_events.extend(evs)
-                            cancel_hooks.extend(hks)
-                            if t.origin_cancel_token is not None:
-                                _, o_evs, o_hks = t.origin_cancel_token.mark_cancelled("cancelled")
-                                cancel_events.extend(o_evs)
-                                cancel_hooks.extend(o_hks)
-                        elif t.cancel_token.is_committed():
-                            committed_ids.append(t.seq_id)
-                    for t in cancelled_tasks:
-                        if not t.claimed:
-                            t.claimed = True
-                            t.commit_done = True
-                            self._pipeline_tasks.remove(t)
-                            immediate_finalize.append(t)
-                        elif t.stage == "refining":
-                            t.commit_done = True
-                            self._pipeline_tasks.remove(t)
-                            immediate_finalize.append(t)
-                        else:
-                            wait_finalize_tasks.append(t)
-                    resume_state = self._recompute_state_locked()
-                    cur_seq_now = self.seq_id
-                    if cancelled_tasks:
-                        self._commit_cv.notify_all()
+                    candidates = [
+                        t
+                        for t, _ in self._iter_pipeline_tasks_locked()
+                        if not t.cancel_token.is_cancelled()
+                        and (seq_id is None or t.seq_id == seq_id)
+                    ]
+                    if not candidates:
+                        idle_resp, show_idle_tap_hint = self._handle_idle_cancel_locked(
+                            seq_id=seq_id,
+                            silent_hud=silent_hud,
+                            yield_window=yield_window,
+                            from_hold_cancel=from_hold_cancel,
+                            dp_logs=dp_logs,
+                        )
+                    else:
+                        if seq_id is not None:
+                            self._deferred_paste.cancel_matching(seq_id, reason="cancel", disarmed_out=dp_logs)
+                        pre_cancel_last_seq = self._last_visible_result_seq
+                        for t in candidates:
+                            did_cancel, evs, hks = t.cancel_token.mark_cancelled("cancelled")
+                            if did_cancel:
+                                cancelled_tasks.append(t)
+                                cancel_events.extend(evs)
+                                cancel_hooks.extend(hks)
+                                if t.origin_cancel_token is not None:
+                                    _, o_evs, o_hks = t.origin_cancel_token.mark_cancelled("cancelled")
+                                    cancel_events.extend(o_evs)
+                                    cancel_hooks.extend(o_hks)
+                            elif t.cancel_token.is_committed():
+                                committed_ids.append(t.seq_id)
+                        for t in cancelled_tasks:
+                            if not t.claimed:
+                                t.claimed = True
+                                t.commit_done = True
+                                self._pipeline_tasks.remove(t)
+                                immediate_finalize.append(t)
+                            elif t.stage == "refining":
+                                t.commit_done = True
+                                self._pipeline_tasks.remove(t)
+                                immediate_finalize.append(t)
+                            else:
+                                wait_finalize_tasks.append(t)
+                        resume_state = self._recompute_state_locked()
+                        cur_seq_now = self.seq_id
+                        if cancelled_tasks:
+                            self._commit_cv.notify_all()
+            # Dismiss pre-existing failure alerts at cancel-acceptance time (still under _hud_lock,
+            # strictly before releasing _hud_lock or waiting up to 250ms for task teardown) so a
+            # newly published terminal failure from a concurrently committed utterance is preserved.
+            if (
+                seq_id is None
+                and idle_resp is None
+                and not cancel_rec_mode
+                and cancelled_tasks
+            ):
+                self._dismiss_active_alerts_on_unscoped_pipeline_cancel_unlocked()
 
         self._deferred_paste.emit_disarmed_logs(dp_logs)
         if idle_resp is not None:
@@ -4570,7 +4583,6 @@ class VoiceInputDaemon:
             silent_hud=silent_hud,
             resume_state=resume_state,
             cur_seq_now=cur_seq_now,
-            unscoped_cancel=(seq_id is None),
         )
 
     def _handle_idle_cancel_locked(
@@ -4639,7 +4651,6 @@ class VoiceInputDaemon:
         silent_hud: bool,
         resume_state: str,
         cur_seq_now: int,
-        unscoped_cancel: bool = False,
     ) -> dict[str, Any]:
         CancelToken.fire_cancel_callbacks(cancel_events, cancel_hooks)
         cancelled_ids = [t.seq_id for t in cancelled_tasks]
@@ -4676,9 +4687,6 @@ class VoiceInputDaemon:
                 )
             resume_state = self._recompute_state_locked()
             cur_seq_now = self.seq_id
-
-        if unscoped_cancel:
-            self._dismiss_active_alerts_on_unscoped_pipeline_cancel()
 
         if any_visible_cancelled:
             self._sync_hud(

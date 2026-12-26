@@ -1992,6 +1992,139 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 release_b.set()
                 daemon.close()
 
+    def test_r3_unscoped_pipeline_cancel_preserves_committed_failure_published_during_wait(
+        self,
+    ) -> None:
+        """R3 P1-1 regression: Unscoped pipeline cancel (seq_id=None) MUST dismiss pre-existing
+        stale failure alerts at cancel-acceptance time (before waiting for cancellable task
+        teardown), so a concurrently committed utterance A publishing paste_failed_retry during
+        that wait keeps its failure HUD and 15s protection intact.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rt = base / "rt"
+            home = base / "home"
+            empty_proc = base / "empty_proc"
+            rt.mkdir(mode=0o700)
+            home.mkdir(mode=0o700)
+            empty_proc.mkdir(mode=0o700)
+            now_box = [300.0]
+            voiced_wav = pack_pcm16_mono_wav(
+                [int(8000 * math.sin(2.0 * math.pi * 440.0 * i / 16000)) for i in range(9600)],
+                sample_rate=16000,
+            )
+            a_committed = threading.Event()
+            old_alert_cleared = threading.Event()
+            a_published_failure = threading.Event()
+            b_entered_asr = threading.Event()
+            release_all = threading.Event()
+            asr_call_no = [0]
+
+            class _TwoTaskAsr:
+                provider_name = "dashscope"
+
+                def transcribe(self, wav_bytes: bytes, *, context=None, cancel_token=None, **kwargs):
+                    del wav_bytes, context, kwargs
+                    asr_call_no[0] += 1
+                    idx = asr_call_no[0]
+                    if idx == 1:
+                        return AsrResult(text="task A", provider="dashscope", model="dummy", latency_ms=1)
+                    b_entered_asr.set()
+                    while not release_all.is_set():
+                        if cancel_token is not None and cancel_token.is_cancelled():
+                            # Hold B's teardown until A publishes its failure inside cancel's wait window
+                            a_published_failure.wait(timeout=3.0)
+                            cancel_token.raise_if_cancelled()
+                        release_all.wait(timeout=0.02)
+                    return AsrResult(text="task B", provider="dashscope", model="dummy", latency_ms=1)
+
+            class _SyncPlatform(_FakeDaemonPlatform):
+                def hud(self, state: str, **kwargs: object) -> None:
+                    super().hud(state, **kwargs)
+                    if state == "hide_toast" and kwargs.get("clear_toast") is True:
+                        old_alert_cleared.set()
+                    elif state == "paste_failed_retry":
+                        a_published_failure.set()
+
+                def deliver_text(
+                    self, text: str, seq_id: int, target_hwnd: int = 0, **kwargs: object
+                ) -> PasteOutcome:
+                    del text, seq_id, target_hwnd
+                    before_commit = kwargs.get("before_commit")
+                    if callable(before_commit):
+                        before_commit()
+                    a_committed.set()
+                    # Wait until cancel acceptance clears the pre-existing failure alert, then fail paste
+                    old_alert_cleared.wait(timeout=3.0)
+                    now_box[0] = 303.0
+                    return PasteOutcome(pasted=False, clipboard=False, reason="shim_paste_unconfirmed")
+
+            plat = _SyncPlatform(support_silence_cb=True, wav_bytes=voiced_wav)
+            env = {"HOME": str(home), "DASHSCOPE_API_KEY": "sk-test-key"}
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="off", include_git_status=False),
+                audio=AudioConfig(beep=False, tail_drain_sec=0.0),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="zh"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_TwoTaskAsr(),
+                tracker=SessionTracker(env=env, runtime_dir=rt, proc_root=empty_proc),
+                clock_fn=lambda: now_box[0],
+                paste_settle_sec=0.0,
+            )
+            try:
+                # 1) Start & stop utterance A -> passes ASR and commits before pausing in deliver_text
+                r_a1 = daemon.handle_trigger("toggle")
+                self.assertTrue(r_a1["ok"], r_a1)
+                seq_a = int(r_a1["seq_id"])
+                self.assertTrue(daemon.handle_trigger("toggle")["ok"])
+                self.assertTrue(a_committed.wait(timeout=5.0), "A did not reach committed delivery")
+
+                # 2) Start & stop utterance B -> blocks in Stage 1 ASR (cancellable)
+                r_b1 = daemon.handle_trigger("toggle")
+                self.assertTrue(r_b1["ok"], r_b1)
+                seq_b = int(r_b1["seq_id"])
+                self.assertTrue(daemon.handle_trigger("toggle")["ok"])
+                self.assertTrue(b_entered_asr.wait(timeout=5.0), "B did not reach Stage 1 ASR")
+
+                # 3) Pre-existing stale terminal failure alert is active before cancel
+                daemon._hud("error_retry", clear_main=False)
+                with daemon._hud_lock:
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, 315.0, places=3)
+
+                # 4) Unscoped cancel clears old alert immediately, then A publishes paste_failed_retry
+                # during B's cancel wait; A's new failure and 15s protection MUST survive.
+                now_box[0] = 302.0
+                plat.hud_calls.clear()
+                res = daemon.handle_cancel(seq_id=None, silent_hud=False)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["cancelled_ids"], [seq_b])
+                self.assertEqual(res["committed_ids"], [seq_a])
+                self.assertTrue(a_published_failure.is_set(), "A did not publish paste_failed_retry")
+
+                states = [c[0] for c in plat.hud_calls]
+                self.assertIn("hide_toast", states, plat.hud_calls)
+                self.assertIn("paste_failed_retry", states, plat.hud_calls)
+                first_hide_idx = states.index("hide_toast")
+                fail_idx = states.index("paste_failed_retry")
+                self.assertLess(first_hide_idx, fail_idx, plat.hud_calls)
+                self.assertNotIn("hide_toast", states[fail_idx + 1 :], plat.hud_calls)
+                self.assertNotIn("cancelled", states[fail_idx + 1 :], plat.hud_calls)
+                with daemon._hud_lock:
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, 318.0, places=3)
+                    self.assertAlmostEqual(daemon._active_center_toast_until, 318.0, places=3)
+            finally:
+                old_alert_cleared.set()
+                a_published_failure.set()
+                release_all.set()
+                daemon.close()
+
     def test_r2_countdown_and_max_duration_yield_to_active_terminal_failure(self) -> None:
         """R2 P1-2 regression: While an unexpired 15s terminal failure alert is active,
         _on_max_duration_warn_timeout() and max_duration auto-stop MUST NOT overwrite the

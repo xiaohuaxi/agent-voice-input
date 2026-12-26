@@ -37,6 +37,7 @@ from .http_retry import (
     classify_http_failure,
     compute_retry_delay,
     format_http_error_summary,
+    is_explicit_billing_exhaustion,
     make_rate_pacer_key,
 )
 from .http_transport import (
@@ -283,7 +284,9 @@ def _classify_stream_error_event(
     if sub_code:
         rkind, rafter, conc = "never", None, False
     elif rkind == "never":
-        if any(t in low for t in _RESPONSES_PERM_ERROR_TOKENS):
+        if is_explicit_billing_exhaustion(msg, error_code=code, error_type=etype) or any(
+            t in low for t in _RESPONSES_PERM_ERROR_TOKENS
+        ):
             rkind = "never"
         elif any(rl in low for rl in ("rate_limit", "ratelimit", "too_many_requests", "too many requests")):
             rkind = "rate_limit"

@@ -394,7 +394,15 @@ _EXPLICIT_BILLING_TOKENS: tuple[str, ...] = (
     "insufficient credit",
     "insufficient funds",
     "out of credits",
-    "credit balance",
+    "credit balance is too low",
+    "credit balance too low",
+    "credit balance is low",
+    "credit balance is zero",
+    "credit balance exhausted",
+    "credit balance has been exhausted",
+    "low credit balance",
+    "zero credit balance",
+    "no credit balance",
     "check your plan and billing",
     "arrearage",
 )
@@ -439,6 +447,16 @@ def _classify_upstream_error(text: str) -> str:
     if http_code == 402:
         return "billing"
     if http_code == 429:
+        if any(
+            tok in low
+            for tok in (
+                "http 429 (rate_limited)",
+                "http 429 rate_limited",
+                "http 429 (quota_exceeded)",
+                "http 429 quota_exceeded",
+            )
+        ):
+            return "quota"
         if any(tok in low for tok in _EXPLICIT_BILLING_TOKENS):
             return "billing"
         return "quota"

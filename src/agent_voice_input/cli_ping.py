@@ -269,6 +269,62 @@ def _is_quota_or_rate_limit_text(text: str) -> bool:
     )
 
 
+_PROBE_HTTP_CATEGORY_PREFIXES: frozenset[str] = frozenset(
+    {"insufficient_balance", "insufficient_quota", "rate_limited", "quota_exceeded"}
+)
+
+
+def _format_probe_http_failure_msg(
+    status: int,
+    raw_body: str,
+    ms: int,
+    *,
+    env: Mapping[str, str],
+    cfg: Config | None = None,
+    extra_secrets: tuple[str, ...] = (),
+    fallback_label: str = "unexpected status",
+) -> str:
+    """Classify full HTTP probe failure body before truncating excerpt to 140 chars."""
+    from .http_retry import classify_http_error_category
+    from .refiner_core import _sanitize_probe_excerpt
+
+    stripped = (raw_body or "").strip()
+    err_code = ""
+    err_type = ""
+    err_msg = stripped
+    non_json = not stripped
+    if stripped:
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, Mapping):
+                err_code = str(err_obj.get("code") or err_obj.get("status") or "").strip()
+                err_type = str(err_obj.get("type") or "").strip()
+                err_msg = str(err_obj.get("message") or "").strip()
+            else:
+                err_code = str(parsed.get("code") or parsed.get("status") or "").strip()
+                err_type = str(parsed.get("type") or "").strip()
+                err_msg = str(
+                    parsed.get("message")
+                    or parsed.get("detail")
+                    or (err_obj if isinstance(err_obj, str) else "")
+                    or stripped
+                ).strip()
+    cat = classify_http_error_category(
+        status,
+        non_json=non_json,
+        error_code=err_code,
+        error_type=err_type,
+        error_message=err_msg,
+    )
+    excerpt = _sanitize_probe_excerpt(stripped, env, cfg=cfg, extra_secrets=extra_secrets)
+    cat_sfx = f" {cat}" if cat in _PROBE_HTTP_CATEGORY_PREFIXES else ""
+    return f"FAIL (HTTP {status}{cat_sfx}, {ms}ms: {excerpt or fallback_label})"
+
+
 def _probe_stage_ping(
     *,
     stage: str,
@@ -533,8 +589,19 @@ def _probe_stage_ping(
                         profile=tok.profile or bound_profile,
                     )
                     return "FAIL", ms, f"FAIL (HTTP 401 unauthorized, {ms}ms; {hint})"
-                excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)
-                return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected HTTP status'})"
+                return (
+                    "FAIL",
+                    ms,
+                    _format_probe_http_failure_msg(
+                        resp.status,
+                        resp.text(),
+                        ms,
+                        env=env,
+                        cfg=cfg,
+                        extra_secrets=extra,
+                        fallback_label="unexpected HTTP status",
+                    ),
+                )
         except OAuthAuthRequiredError as exc:
             ms = max(0, int(round((time.monotonic() - t0) * 1000)))
             safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=tuple(s for s in (*creds.all_secret_values(), tok_secret) if s))[:220]
@@ -758,8 +825,19 @@ def _probe_stage_ping(
             auth_hint = _provider_auth_fix_hint(prov, stage=stage, cfg=cfg, env=env)
             out = ("FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms; {auth_hint})")
         else:
-            excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra_sec)
-            out = ("FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected status'})")
+            out = (
+                "FAIL",
+                ms,
+                _format_probe_http_failure_msg(
+                    resp.status,
+                    resp.text(),
+                    ms,
+                    env=env,
+                    cfg=cfg,
+                    extra_secrets=extra_sec,
+                    fallback_label="unexpected status",
+                ),
+            )
     except Exception as exc:
         ms = max(0, int(round((time.monotonic() - t0) * 1000)))
         safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=extra_sec)[:160]
