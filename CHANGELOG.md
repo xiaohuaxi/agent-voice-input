@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.6] - 2026-12-26
+
+### Fixed
+- **macOS explicit-title `ps` timeout fail-closed, token uniqueness consolidation, and remote probe runtime isolation (`session_ctx.py`, `session_discovery.py`, `session_registry.py`, `_remote_probe.py`, `tests/test_cold_start_fallback.py`, `tests/test_truncated_uuid_routing.py`, `tests/test_ssh_remote_v011.py`)**:
+  - Made Darwin TTY process inspection (`_list_tty_processes_detailed`) return a tri-state liveness result (`alive` / `dead` / `indeterminate`) and hardened `SessionTracker` explicit-title routing so `ps` timeouts fail closed instead of falling through `stale_hint_fallthrough` onto an unrelated foreground or background session.
+  - Consolidated short-tag / truncated-UUID unique-match checks across `_remote_probe.py`, `session_registry.py`, and `session_ctx.py` into a single shared `_token_requires_unique_match()` helper.
+  - Hardened `_remote_probe._candidate_runtime_dirs()` and SSH remote probe tests to isolate `/run/user/<uid>` fallback lookups when an explicit runtime directory is configured or host runtime environment variables are unset.
+- **Static AST redlines, anti-silent-skip CI gates, and 78-module native Windows CI matrix (`tests/test_arch_boundaries.py`, `scripts/run_windows_ci_tests.py`, `tests/test_title_contract_vectors.py`, `tests/test_check_package.py`, `tests/test_cli_pipeline_diagnose_v010.py`, `tests/test_runtime_v010_2.py`, `tests/test_ssh_remote_v011.py`)**:
+  - Added two AST architecture gates in `tests/test_arch_boundaries.py`: requiring explicit `encoding=` on `subprocess` text-mode calls and forbidding unguarded POSIX-only `os.killpg` / `os.getuid` / `os.geteuid` calls in cross-platform core modules.
+  - Expanded native Windows CI `WINDOWS_CI_TEST_MODULES` to 78/87 modules and added dual anti-silent-skip gates: per-module `MAX_SKIPPED_BY_MODULE` skip ceilings, `ran < discovered` non-silent-skip enforcement, and strict CI fail-fast checks on native shim / title-vector toolchains.
+
 ## [0.30.5] - 2026-12-26
 
 ### Fixed
