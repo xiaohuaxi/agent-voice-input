@@ -9448,6 +9448,14 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 paste_settle_sec=0.0,
             )
             try:
+                def _wait_pipeline_drained(msg: str) -> None:
+                    with daemon._commit_cv:
+                        drained = daemon._commit_cv.wait_for(
+                            lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
+                            timeout=5.0,
+                        )
+                    self.assertTrue(drained, msg)
+
                 # 1) idle + hold_cancel in tap_toggle -> no mic open, no failed/ stash, emits gentle rate-limited tap-mode hint
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "WindowsTerminal"})
                 self.assertEqual(daemon.state, "idle")
@@ -9487,6 +9495,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 self.assertEqual(daemon.state, "refining", "non-recording hold_cancel in mstsc should still yield")
 
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "WindowsTerminal", "title": "term"})
+                _wait_pipeline_drained("cancelled inflight utterance did not finish draining/stashing")
                 self.assertEqual(daemon.state, "idle")
                 self.assertEqual(plat.start_count, starts_before_hc, "hold_cancel must never trigger new recording")
                 self.assertEqual(plat.hud_events[-1]["state"], "cancelled")
@@ -9514,6 +9523,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
                 # Second hold_cancel cancels background refining #1, stashes its WAV in failed/, transitions to idle
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "WindowsTerminal"})
+                _wait_pipeline_drained("layered-cancel background utterance did not finish draining/stashing")
                 self.assertEqual(daemon.state, "idle")
                 self.assertEqual(plat.hud_events[-1]["state"], "cancelled")
                 self.assertIs(plat.hud_events[-1].get("clear_main"), True)
@@ -9532,9 +9542,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "WindowsTerminal"})
                 self.assertTrue(deliver_exited.wait(timeout=2.0))
                 self.assertLess((time.monotonic() - t_hc0) * 1000.0, 1000.0)
-                dl_idle = time.monotonic() + 2.0
-                while time.monotonic() < dl_idle and daemon.state != "idle":
-                    time.sleep(0.01)
+                _wait_pipeline_drained("intercepted pre-paste utterance did not finish draining/stashing")
                 self.assertEqual(daemon.state, "idle")
                 self.assertEqual(plat.pasted_texts, [], "intercepted utterance must never paste")
                 self.assertEqual(len(list_failed_audios(rt)), failed_before_paste + 1)

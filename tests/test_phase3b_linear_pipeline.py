@@ -1719,6 +1719,12 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 self.assertTrue(c_res["ok"], c_res)
                 self.assertEqual(c_res["cancelled_ids"], [int(u1["seq_id"]), int(u2["seq_id"])])
                 self.assertEqual(c_res["committed_ids"], [])
+                with daemon._commit_cv:
+                    drained = daemon._commit_cv.wait_for(
+                        lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
+                        timeout=5.0,
+                    )
+                self.assertTrue(drained, "cancelled pipeline workers did not finish draining/stashing")
                 self.assertEqual(plat.delivered, [], "K+1 must never slip past commit gate when K self-unwinds")
                 self.assertEqual(len(list_failed_audios(rt)), 2)
             finally:
