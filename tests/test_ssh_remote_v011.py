@@ -1975,10 +1975,20 @@ sys.exit(p.returncode)
         self.assertEqual(_normalize_cwd("/tmp/bad\x00path"), "")
         self.assertEqual(_normalize_cwd("file:///tmp/bad%00path"), "")
         self.assertEqual(_normalize_cwd("file://[broken/path"), "")
-        self.assertEqual(
-            _remote_probe.run_probe({"v": 1, "cwd_hint": "file://[broken/path"}, env={"HOME": "/tmp"})["ok"],
-            False,
-        )
+        with tempfile.TemporaryDirectory() as td_probe:
+            probe_home = Path(td_probe) / "home"
+            probe_home.mkdir()
+            probe_proc = Path(td_probe) / "proc"
+            probe_proc.mkdir()
+            self.assertEqual(
+                _remote_probe.run_probe(
+                    {"v": 1, "cwd_hint": "file://[broken/path"},
+                    env={"HOME": str(probe_home), "AVI_DISABLE_TMUX_PROBE": "1"},
+                    home_dir=probe_home,
+                    proc_root=probe_proc,
+                )["ok"],
+                False,
+            )
 
         # Exact max_bytes + 1 newline boundary parity in _read_bounded_line
         buf_exact = io.BytesIO(b"a" * 16 + b"\nnext_line\n")
@@ -3466,7 +3476,56 @@ sys.exit(p.returncode)
                 )
                 self.assertNotIn(host_run_dir, no_host_dirs)
 
+                # Inherited/explicit standard XDG_RUNTIME_DIR=/run/user/<uid> or matching AGENT_VOICE_INPUT_RUNTIME_DIR
+                # is also excluded when host runtime dirs are disabled, while isolated temp dirs are preserved.
+                xdg_disabled = _remote_probe._candidate_runtime_dirs(
+                    home,
+                    {
+                        "HOME": str(home),
+                        "XDG_RUNTIME_DIR": "/run/user/1000",
+                        "AVI_DISABLE_HOST_RUNTIME_DIRS": "1",
+                    },
+                )
+                self.assertNotIn(host_run_dir, xdg_disabled)
+
+                xdg_proc_root = _remote_probe._candidate_runtime_dirs(
+                    home,
+                    {
+                        "HOME": str(home),
+                        "XDG_RUNTIME_DIR": "/run/user/1000/",
+                        "AVI_REMOTE_PROC_ROOT": str(fake_proc),
+                    },
+                )
+                self.assertNotIn(host_run_dir, xdg_proc_root)
+
+                explicit_host_disabled = _remote_probe._candidate_runtime_dirs(
+                    home,
+                    {
+                        "HOME": str(home),
+                        "AGENT_VOICE_INPUT_RUNTIME_DIR": "/run/user/1000/agent-voice-input",
+                        "AVI_DISABLE_HOST_RUNTIME_DIRS": "1",
+                    },
+                )
+                self.assertNotIn(host_run_dir, explicit_host_disabled)
+
+                iso_xdg = Path(td) / "iso_xdg"
+                iso_rt = Path(td) / "iso_rt"
+                iso_preserved = _remote_probe._candidate_runtime_dirs(
+                    home,
+                    {
+                        "HOME": str(home),
+                        "XDG_RUNTIME_DIR": str(iso_xdg),
+                        "AGENT_VOICE_INPUT_RUNTIME_DIR": str(iso_rt),
+                        "AVI_DISABLE_HOST_RUNTIME_DIRS": "1",
+                    },
+                    allow_host_runtime_dir=False,
+                )
+                self.assertIn(iso_rt, iso_preserved)
+                self.assertIn(iso_xdg / "agent-voice-input", iso_preserved)
+                self.assertNotIn(host_run_dir, iso_preserved)
+
                 # run_probe(..., proc_root=<non-/proc>) automatically passes allow_host_runtime_dir=False
+                # and filters inherited XDG_RUNTIME_DIR=/run/user/<uid> from os.environ
                 captured_rt_dirs: list[list[Path]] = []
                 orig_cand_dirs = _remote_probe._candidate_runtime_dirs
 
@@ -3475,10 +3534,20 @@ sys.exit(p.returncode)
                     captured_rt_dirs.append(list(res))
                     return res
 
-                with mock.patch.object(_remote_probe, "_candidate_runtime_dirs", side_effect=_spy_cand_dirs):
+                with (
+                    mock.patch.object(_remote_probe, "_candidate_runtime_dirs", side_effect=_spy_cand_dirs),
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "XDG_RUNTIME_DIR": "/run/user/1000",
+                            "XDG_CACHE_HOME": str(home / ".cache"),
+                            "AVI_DISABLE_TMUX_PROBE": "1",
+                        },
+                        clear=False,
+                    ),
+                ):
                     _remote_probe.run_probe(
                         {"v": 2, "token": "deadbeef", "include_git": False},
-                        env={"HOME": str(home), "AVI_DISABLE_TMUX_PROBE": "1"},
                         home_dir=home,
                         proc_root=fake_proc,
                     )

@@ -2222,6 +2222,12 @@ def _candidate_runtime_dirs(
     allow_host_runtime_dir: bool = True,
 ) -> list[Path]:
     uid = _current_posix_uid()
+    host_run_dir = Path(f"/run/user/{uid}/agent-voice-input") if uid is not None else None
+    host_rt_allowed = (
+        allow_host_runtime_dir
+        and not (env.get("AVI_REMOTE_PROC_ROOT") or "").strip()
+        and (env.get("AVI_DISABLE_HOST_RUNTIME_DIRS") or "").strip() != "1"
+    )
     cands: list[Path] = []
     v = (env.get("AGENT_VOICE_INPUT_RUNTIME_DIR") or "").strip()
     if v:
@@ -2230,17 +2236,18 @@ def _candidate_runtime_dirs(
     if xdg:
         xp = Path(_expand_remote_path(xdg, home))
         cands.append(xp / "agent-voice-input")
-    if (
-        uid is not None
-        and allow_host_runtime_dir
-        and not (env.get("AVI_REMOTE_PROC_ROOT") or "").strip()
-        and (env.get("AVI_DISABLE_HOST_RUNTIME_DIRS") or "").strip() != "1"
-    ):
-        cands.append(Path(f"/run/user/{uid}/agent-voice-input"))
+    if host_run_dir is not None and host_rt_allowed:
+        cands.append(host_run_dir)
     cache_base = Path(_expand_remote_path(env.get("XDG_CACHE_HOME") or "", home) or (home / ".cache"))
     cands.append(cache_base / "agent-voice-input")
     out: list[Path] = []
     for c in cands:
+        if (
+            not host_rt_allowed
+            and host_run_dir is not None
+            and Path(os.path.normpath(str(c))) == host_run_dir
+        ):
+            continue
         if c not in out:
             out.append(c)
     return out

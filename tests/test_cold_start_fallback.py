@@ -7906,6 +7906,8 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
                 seen_scan_secs.append(float(kwargs.get("max_scan_sec", -1.0)))
                 return orig_discover(*args, **kwargs)
 
+            fake_proc = Path(td) / "proc"
+            fake_proc.mkdir()
             with patch.object(rp_mod, "discover_cli_prior_sessions", side_effect=_spy_discover):
                 resp = rp_mod.run_probe(
                     {
@@ -7914,7 +7916,9 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
                         "cli": "codex",
                         "cold_start_fallback": "auto",
                     },
+                    env={"HOME": str(home), "AVI_DISABLE_TMUX_PROBE": "1"},
                     home_dir=home,
+                    proc_root=fake_proc,
                 )
             self.assertTrue(resp.get("ok"))
             self.assertEqual(seen_scan_secs, [rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC])
@@ -13925,6 +13929,25 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                         self.assertIsNone(res_nt)
                         self.assertFalse(rctx_no_tty.stale_hint_fallthrough)
 
+                    # 2b) Top-level resolve_session on macOS with non-zero window_pid, empty window_tty,
+                    # explicit title hitting historical disk_hit, and _list_darwin_user_ps_rows timing out
+                    # (None -> darwin_win_tab_ttys stays empty): must still enter three-state check and fail-closed.
+                    with (
+                        patch.object(sc, "ps_proc_info", return_value=None),
+                        patch.object(tracker, "_list_darwin_user_ps_rows", return_value=None),
+                    ):
+                        for allow_unscoped in (False, True):
+                            resolved_no_tty_pid = tracker.resolve_session(
+                                window_title=f"codex | {sid_stale}",
+                                window_cwd=str(repo),
+                                window_tty="",
+                                window_pid=4242,
+                                window_process="iTerm2",
+                                bundle_id="com.googlecode.iterm2",
+                                allow_unscoped_fallback=allow_unscoped,
+                            )
+                            self.assertIsNone(resolved_no_tty_pid)
+
                     # 3) ps -t succeeds with empty process list (rc=1 or rc=0) -> dead & triggers stale_hint_fallthrough
                     for ok_rc in (1, 0):
                         with (
@@ -13998,17 +14021,34 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                         )
                         self.assertIs(resolved_rem, rem_match)
 
-                    # 5) Legacy mock without probe_status_out kwarg -> no TypeError, preserves compat "live"
-                    def _legacy_tty_mock(norm_tty: str, proc_root: Path | None = None, window_pid: int = 0):
-                        return set(), [], False, {}, {}, []
-
-                    with patch.object(sc, "_list_tty_processes_detailed", new=_legacy_tty_mock):
+                    # 5) Legacy return_value mock (does not populate probe_status_out) preserves compat "live";
+                    #    internal TypeError inside _list_tty_processes_detailed must NOT be swallowed.
+                    with patch.object(
+                        sc,
+                        "_list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ):
                         self.assertEqual(
                             tracker._darwin_check_unhooked_session_liveness(
                                 stale_cand, empty_tmux, norm_tty="/dev/ttys905"
                             ),
                             "live",
                         )
+
+                    def _buggy_tty_mock(
+                        norm_tty: str,
+                        proc_root: Path | None = None,
+                        *,
+                        window_pid: int = 0,
+                        probe_status_out: list[str] | None = None,
+                    ):
+                        raise TypeError("internal bug must propagate")
+
+                    with patch.object(sc, "_list_tty_processes_detailed", new=_buggy_tty_mock):
+                        with self.assertRaisesRegex(TypeError, "internal bug must propagate"):
+                            tracker._darwin_check_unhooked_session_liveness(
+                                stale_cand, empty_tmux, norm_tty="/dev/ttys905"
+                            )
             finally:
                 tracker.close()
 

@@ -1709,30 +1709,19 @@ class SessionTracker:
     ) -> Literal["live", "dead", "indeterminate"]:
         if norm_tty:
             probe_status: list[str] = []
-            try:
-                (
-                    live_pids,
-                    tty_agents,
-                    _,
-                    tty_starts,
-                    tty_argvs,
-                    _,
-                ) = _list_tty_processes_detailed(
-                    norm_tty,
-                    None,
-                    window_pid=window_pid,
-                    probe_status_out=probe_status,
-                )
-            except TypeError:
-                probe_status.clear()
-                (
-                    live_pids,
-                    tty_agents,
-                    _,
-                    tty_starts,
-                    tty_argvs,
-                    _,
-                ) = _list_tty_processes_detailed(norm_tty, None, window_pid=window_pid)
+            (
+                live_pids,
+                tty_agents,
+                _,
+                tty_starts,
+                tty_argvs,
+                _,
+            ) = _list_tty_processes_detailed(
+                norm_tty,
+                None,
+                window_pid=window_pid,
+                probe_status_out=probe_status,
+            )
             if live_pids:
                 if cand.cli not in {cli_k for _pid, cli_k in tty_agents}:
                     return "dead"
@@ -2671,6 +2660,7 @@ class SessionTracker:
                 rctx.active_target is not None
                 or bool(rctx.norm_tty)
                 or bool(rctx.darwin_win_tab_ttys)
+                or (rctx.darwin_ps_probed and rctx.darwin_ps_rows is None)
             )
         ):
             if not rctx.norm_tty:
