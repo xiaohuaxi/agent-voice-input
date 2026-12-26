@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.10] - 2026-12-27
+
+### Changed
+- **15-second centered terminal failure alerts, instant idle/pipeline dismiss, and bidirectional alert protection (`hud.py`, `daemon.py`, `platform_linux.py`, `mac_shim/HudLayout.swift`, `win_shim/HudPill.cs`, `mac_shim/SelfCheck.swift`, `win_shim/SelfCheck.cs`)**:
+  - Promoted all 10 high-cost terminal failure states into the 23-state centered alert surface and extended their display duration uniformly to `15s` across macOS, Windows/WSL2, and Linux so failures remain readable after long dictations.
+  - Enabled untargeted cancel (`cancel`) in both idle and pipeline states to dismiss an active terminal failure HUD immediately.
+  - Added bidirectional protection so lightweight feedback (initial silence hints, countdown ticks, and inline hotword feedback) cannot overwrite or swallow a high-cost terminal failure alert, and decoupled Linux's dedicated `alert` notification slot from normal silence/idle dismissal.
+- **Dedicated HTTP `billing` classification with zero retries on clear balance exhaustion (`http_retry.py`, `asr_base.py`, `asr_providers.py`, `refiner.py`, `refiner_responses.py`, `hud.py`, `cli_doctor.py`, `cli_ping.py`, `cli.py`, `cli_common.py`)**:
+  - Split HTTP `402` and explicit balance/credit-exhaustion `429` responses into a dedicated `billing` failure category separate from transient `429` rate limits, skipping wasteful retries on confirmed balance exhaustion and surfacing clear copy (`语音余额不足，已存录音可重试` / `ASR balance low, audio saved for retry`).
+- **Sanitized whitelist diagnostic logging for terminal failures (`daemon.py`)**:
+  - Added a strict whitelist-only sanitized diagnostic log line in `daemon.log` for terminal failures (never logging free-form error text, speech audio, transcript text, context, or hotwords).
+
 ## [0.30.9] - 2026-12-26
 
 > Note: `0.30.8` was not published to PyPI or GitHub Releases because Windows CI uncovered a pre-existing async `failed/` stash test race after `handle_cancel`; `0.30.9` carries forward all routing and diagnostics hardening from `0.30.8` alongside the test synchronization fix below.
