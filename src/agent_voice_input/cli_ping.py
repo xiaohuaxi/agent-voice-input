@@ -105,6 +105,8 @@ def _provider_auth_fix_hint(
             )
         return f"run '{login_cmd}'"
     if prov == "codex-cli":
+        if stage == "asr":
+            return "run 'codex login' (with a ChatGPT subscription)"
         return "run 'codex login' (with a ChatGPT subscription) or 'agent-voice-input auth login'"
     cred_key = "doubao_key" if prov == "doubao" else prov
     envs = CREDENTIAL_ENV_ORDER.get(cred_key)

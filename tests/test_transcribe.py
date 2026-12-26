@@ -2731,29 +2731,56 @@ class TestTranscribeLifecycleAndPipeCancel(unittest.TestCase):
         with self.assertRaises(OperationCancelled):
             transcribe._read_stdin_interruptible(io.BytesIO(b"abc"), 64, -1, lambda: True)
 
-        # 2. Blocking real os.pipe() wakes immediately when sig_r_fd becomes readable
+        # 2. Blocking real os.pipe() wakes immediately when sig_r_fd becomes readable (bounded worker thread)
         in_r, in_w = os.pipe()
         sig_r, sig_w = os.pipe()
         in_f = os.fdopen(in_r, "rb", buffering=0)
+        entered_wait = threading.Event()
+        sig_check_calls = 0
+        outcome: list[tuple[str, object]] = []
+
+        def _check_sig_and_notify() -> bool:
+            nonlocal sig_check_calls
+            sig_check_calls += 1
+            # Call 1: pre-loop check; Call 2: before first select (reads partial);
+            # Call 3+: right before blocking select waiting for more bytes or sig_r_fd.
+            if sig_check_calls >= 3:
+                entered_wait.set()
+            return False
+
+        def _run_cancel_read() -> None:
+            try:
+                data = transcribe._read_stdin_interruptible(
+                    in_f, 1024, sig_r, _check_sig_and_notify
+                )
+                outcome.append(("data", data))
+            except BaseException as exc:
+                outcome.append(("exc", exc))
+
+        th: threading.Thread | None = None
         try:
             os.set_blocking(sig_r, False)
             os.write(in_w, b'{"partial":')
-
-            def _trigger_sig() -> None:
-                time.sleep(0.03)
-                os.write(sig_w, b"\x01")
-
-            th = threading.Thread(target=_trigger_sig, daemon=True)
+            th = threading.Thread(target=_run_cancel_read, daemon=True)
             th.start()
+            self.assertTrue(entered_wait.wait(timeout=2.0), "reader never entered blocking wait")
             t0 = time.monotonic()
-            with self.assertRaises(OperationCancelled):
-                transcribe._read_stdin_interruptible(in_f, 1024, sig_r, lambda: False)
-            elapsed = time.monotonic() - t0
+            os.write(sig_w, b"\x01")
             th.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(th.is_alive(), "_read_stdin_interruptible hung instead of waking on sig_r_fd")
             self.assertLess(elapsed, 2.0)
+            self.assertEqual(len(outcome), 1)
+            self.assertEqual(outcome[0][0], "exc")
+            self.assertIsInstance(outcome[0][1], OperationCancelled)
         finally:
+            if in_w >= 0:
+                os.close(in_w)
+                in_w = -1
+            if th is not None and th.is_alive():
+                th.join(timeout=2.0)
             in_f.close()
-            for fd in (in_w, sig_r, sig_w):
+            for fd in (sig_r, sig_w):
                 os.close(fd)
 
         # 3. Real os.pipe() normal read to EOF returns complete payload
@@ -2773,17 +2800,36 @@ class TestTranscribeLifecycleAndPipeCancel(unittest.TestCase):
                 if fd >= 0:
                     os.close(fd)
 
-        # 4. Real os.pipe() stops at max_bytes + 1 without blocking for EOF
+        # 4. Real os.pipe() stops at max_bytes + 1 without blocking for EOF (bounded worker thread)
         in_r3, in_w3 = os.pipe()
         sig_r3, sig_w3 = os.pipe()
         in_f3 = os.fdopen(in_r3, "rb", buffering=0)
+        limit_outcome: list[tuple[str, object]] = []
+
+        def _run_limit_read() -> None:
+            try:
+                limit_outcome.append(
+                    ("data", transcribe._read_stdin_interruptible(in_f3, 4, sig_r3, lambda: False))
+                )
+            except BaseException as exc:
+                limit_outcome.append(("exc", exc))
+
+        th3: threading.Thread | None = None
         try:
             os.write(in_w3, b"0123456789")
-            got3 = transcribe._read_stdin_interruptible(in_f3, 4, sig_r3, lambda: False)
-            self.assertEqual(got3, b"01234")
+            th3 = threading.Thread(target=_run_limit_read, daemon=True)
+            th3.start()
+            th3.join(timeout=2.0)
+            self.assertFalse(th3.is_alive(), "_read_stdin_interruptible hung instead of stopping at max_bytes+1")
+            self.assertEqual(limit_outcome, [("data", b"01234")])
         finally:
+            if in_w3 >= 0:
+                os.close(in_w3)
+                in_w3 = -1
+            if th3 is not None and th3.is_alive():
+                th3.join(timeout=2.0)
             in_f3.close()
-            for fd in (in_w3, sig_r3, sig_w3):
+            for fd in (sig_r3, sig_w3):
                 os.close(fd)
 
         # 5. Regular file takes direct read fast path

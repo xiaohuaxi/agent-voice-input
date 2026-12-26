@@ -506,9 +506,18 @@ def _is_auth_or_hostkey_failure(stderr_text: str) -> bool:
     )
 
 
+def _close_pipe_quietly(pipe: Any) -> None:
+    if pipe is not None:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
 def _terminate_and_reap_proc(
     target: _os_compat.ChildProcessTree | subprocess.Popen[bytes],
 ) -> None:
+    """Terminate and reap a child process tree without closing stdio pipes (owned by I/O threads)."""
     if isinstance(target, _os_compat.ChildProcessTree):
         tree: _os_compat.ChildProcessTree | None = target
         proc = target.proc
@@ -534,12 +543,6 @@ def _terminate_and_reap_proc(
     finally:
         if tree is not None:
             tree.close()
-        for pipe in (proc.stdin, proc.stdout, proc.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except Exception:
-                    pass
 
 
 def _write_pipe_and_close(pipe: Any, data: bytes) -> None:
@@ -549,10 +552,7 @@ def _write_pipe_and_close(pipe: Any, data: bytes) -> None:
     except (BrokenPipeError, OSError, ValueError):
         pass
     finally:
-        try:
-            pipe.close()
-        except Exception:
-            pass
+        _close_pipe_quietly(pipe)
 
 
 def _read_pipe_bounded(pipe: Any, sink: bytearray, max_bytes: int) -> None:
@@ -567,6 +567,8 @@ def _read_pipe_bounded(pipe: Any, sink: bytearray, max_bytes: int) -> None:
                 sink.extend(chunk[:rem])
     except (OSError, ValueError):
         pass
+    finally:
+        _close_pipe_quietly(pipe)
 
 
 # ---------------------------------------------------------------------------
@@ -701,6 +703,9 @@ class RemoteSshManager:
         child_env = dict(self.env)
         child_env.setdefault("LC_ALL", "C.UTF-8")
 
+        stdin_pipe = None
+        stdout_pipe = None
+        stderr_pipe = None
         with self._lock:
             if self._closed or (abort_evt is not None and abort_evt.is_set()):
                 return None, "aborted", False, True
@@ -716,18 +721,19 @@ class RemoteSshManager:
             except OSError as exc:
                 return None, f"failed to spawn ssh: {exc}", False, False
             proc = tree.proc
+            stdin_pipe, proc.stdin = proc.stdin, None
+            stdout_pipe, proc.stdout = proc.stdout, None
+            stderr_pipe, proc.stderr = proc.stderr, None
             self._active_procs.add(tree)
 
         out_buf = bytearray()
         err_buf = bytearray()
-        stdin_pipe = None
         t_in: threading.Thread | None = None
         t_out: threading.Thread | None = None
         t_err: threading.Thread | None = None
 
         try:
-            stdin_pipe, proc.stdin = proc.stdin, None
-            assert stdin_pipe is not None and proc.stdout is not None and proc.stderr is not None
+            assert stdin_pipe is not None and stdout_pipe is not None and stderr_pipe is not None
             t_in = threading.Thread(
                 target=_write_pipe_and_close,
                 args=(stdin_pipe, stdin_bytes),
@@ -735,18 +741,20 @@ class RemoteSshManager:
             )
             t_out = threading.Thread(
                 target=_read_pipe_bounded,
-                args=(proc.stdout, out_buf, MAX_COMPRESSED_STDOUT_BYTES),
+                args=(stdout_pipe, out_buf, MAX_COMPRESSED_STDOUT_BYTES),
                 daemon=True,
             )
             t_err = threading.Thread(
                 target=_read_pipe_bounded,
-                args=(proc.stderr, err_buf, MAX_STDERR_BYTES),
+                args=(stderr_pipe, err_buf, MAX_STDERR_BYTES),
                 daemon=True,
             )
             t_in.start()
             stdin_pipe = None
             t_out.start()
+            stdout_pipe = None
             t_err.start()
+            stderr_pipe = None
 
             deadline = time.monotonic() + eff_timeout
             while proc.poll() is None:
@@ -784,14 +792,14 @@ class RemoteSshManager:
                 return None, f"invalid remote probe payload: {dec_exc}", False, False
             return decoded, "", False, False
         finally:
-            if stdin_pipe is not None:
-                try:
-                    stdin_pipe.close()
-                except Exception:
-                    pass
+            for unstarted_pipe in (stdin_pipe, stdout_pipe, stderr_pipe):
+                _close_pipe_quietly(unstarted_pipe)
             with self._lock:
                 self._active_procs.discard(tree)
             _terminate_and_reap_proc(tree)
+            for io_thread in (t_in, t_out, t_err):
+                if io_thread is not None and io_thread.is_alive():
+                    io_thread.join(timeout=0.3)
 
     def spawn_async_task(self, fn: Callable[[], None], *, seq_id: int = 0) -> bool:
         """Run a short-lived preflight/routing task off the hotkey trigger lock."""

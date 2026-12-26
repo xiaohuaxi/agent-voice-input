@@ -748,7 +748,11 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             (f"missing openai API key ({secret_url})", "未配语音 Key", "missing ASR key"),
             (f"HTTP 401 unauthorized ({secret_url})", "语音鉴权失败", "ASR auth failed"),
             (f"HTTP 429 rate limit exceeded ({secret_url})", "语音额度/限流", "ASR quota/rate limit"),
-            (f"unknown codex-cli model gpt-9 ({secret_url})", "语音模型不可用", "ASR model unavailable"),
+            (f"unknown codex-cli audio model 'gpt-9' ({secret_url})", "语音模型不可用", "ASR model unavailable"),
+            (f"codex-cli model 'gpt-6.1-terra' does not support audio input ({secret_url})", "语音模型不可用", "ASR model unavailable"),
+            (f"codex-cli model/list returned no audio-capable models ({secret_url})", "语音模型不可用", "ASR model unavailable"),
+            (f"codex-cli found multiple audio-capable models without a unique default ({secret_url})", "语音模型不可用", "ASR model unavailable"),
+            (f"codex-cli rejected audio input ({secret_url})", "语音模型不可用", "ASR model unavailable"),
             (f"connection timed out after 403ms ({secret_url})", "语音网络超时", "ASR network timeout"),
             (f"HTTP 502 bad gateway ({secret_url})", "识别失败", "Transcription failed"),
         ]

@@ -1304,15 +1304,9 @@ def _doctor_check_asr(st: _DoctorState) -> None:
                     "unset CODEX_BIN, or switch asr.provider"
                 )
             elif c_state == "missing_cli":
-                if st.platform_kind == "windows":
-                    detail = "codex CLI not found in PATH or Microsoft Store ChatGPT/Codex desktop app"
-                    fix = (
-                        "install Codex CLI ('codex') or Microsoft Store ChatGPT/Codex desktop app "
-                        "(bundled codex.exe is auto-detected), set CODEX_BIN, or configure a Stage 1 ASR API key"
-                    )
-                else:
-                    detail = "codex CLI not found in PATH"
-                    fix = "install Codex CLI ('codex'), set CODEX_BIN, or configure a Stage 1 ASR API key"
+                detail, fix = _format_missing_codex_cli_detail_and_fix(
+                    platform_kind=st.platform_kind, env=st.env, stage="asr"
+                )
             elif c_state == "not_logged_in":
                 detail = "Codex CLI is not logged in"
                 fix = "run 'codex login' (with a ChatGPT subscription) or configure a Stage 1 ASR API key"
@@ -1891,19 +1885,9 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
                     "unset CODEX_BIN, or switch refiner.provider"
                 )
             elif c_state == "missing_cli":
-                if st.platform_kind == "windows":
-                    detail = "codex CLI not found in PATH or Microsoft Store ChatGPT/Codex desktop app"
-                    fix = (
-                        "install Codex CLI ('codex') or Microsoft Store ChatGPT/Codex desktop app "
-                        "(bundled codex.exe is auto-detected), set CODEX_BIN, run 'agent-voice-input auth login', "
-                        "or switch refiner.provider"
-                    )
-                else:
-                    detail = "codex CLI not found in PATH"
-                    fix = (
-                        "install Codex CLI ('codex'), set CODEX_BIN, run 'agent-voice-input auth login', "
-                        "or switch refiner.provider"
-                    )
+                detail, fix = _format_missing_codex_cli_detail_and_fix(
+                    platform_kind=st.platform_kind, env=st.env, stage="refiner"
+                )
             elif c_state == "not_logged_in":
                 detail = "Codex CLI is not logged in"
                 fix = (
@@ -2013,6 +1997,48 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
     _emit_doctor_pipeline(st)
 
 
+def _format_missing_codex_cli_detail_and_fix(
+    *,
+    platform_kind: str,
+    env: Mapping[str, str],
+    stage: str,
+) -> tuple[str, str]:
+    """Return ``(detail, fix)`` for missing ``codex`` CLI, honoring ``CODEX_BIN`` precedence."""
+    explicit_codex_bin = bool((_os_compat.env_lookup_ci(env, "CODEX_BIN") or "").strip())
+    is_win = platform_kind == "windows"
+    fallback = (
+        "or configure a Stage 1 ASR API key"
+        if stage == "asr"
+        else "run 'agent-voice-input auth login', or switch refiner.provider"
+    )
+    if explicit_codex_bin:
+        if is_win:
+            detail = (
+                "CODEX_BIN not found (Microsoft Store ChatGPT/Codex desktop app "
+                "auto-discovery is skipped while CODEX_BIN is set)"
+            )
+            fix = (
+                "check or unset CODEX_BIN (auto-discovery of Microsoft Store ChatGPT/Codex "
+                f"desktop app bundled codex.exe requires CODEX_BIN to be unset), {fallback}"
+            )
+        else:
+            detail = "CODEX_BIN not found and codex CLI not found in PATH"
+            fix = f"check or unset CODEX_BIN, install Codex CLI ('codex'), {fallback}"
+        return detail, fix
+    if is_win:
+        detail = "codex CLI not found in PATH or Microsoft Store ChatGPT/Codex desktop app"
+        fix = (
+            "install Codex CLI ('codex') or Microsoft Store ChatGPT/Codex desktop app "
+            "(bundled codex.exe is auto-detected when CODEX_BIN is unset), set CODEX_BIN, "
+            f"{fallback}"
+        )
+        return detail, fix
+    return (
+        "codex CLI not found in PATH",
+        f"install Codex CLI ('codex'), set CODEX_BIN, {fallback}",
+    )
+
+
 def _ping_failure_fix_hint(
     detail: str,
     *,
@@ -2041,7 +2067,16 @@ def _ping_failure_fix_hint(
                     "clear openai_base_url in ~/.codex/config.toml, or configure a dedicated "
                     "[asr] provider (e.g. openrouter / dashscope)"
                 )
-            if "no audio" in low_detail or "does not support audio" in low_detail or "no_audio_model" in low_detail:
+            if "multiple audio-capable models" in low_detail or "explicitly set asr.model" in low_detail:
+                return (
+                    "explicitly set [asr].model in config.toml to one of the available audio-capable "
+                    "Codex CLI models, or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
+                )
+            if (
+                "no audio" in low_detail
+                or "no_audio_model" in low_detail
+                or "rejected audio input" in low_detail
+            ):
                 return (
                     "upgrade Codex CLI / verify an audio-capable model is available, "
                     "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
@@ -2054,16 +2089,29 @@ def _ping_failure_fix_hint(
                 )
             if kind == "model":
                 return (
-                    "verify your configured [asr].model is audio-capable in Codex CLI "
+                    "update [asr].model in config.toml to an audio-capable Codex CLI model "
                     "(or unset [asr].model to auto-select), or configure a dedicated "
                     "[asr] provider (e.g. openrouter / dashscope)"
                 )
             if kind == "missing_cli":
-                if _os_compat.host_platform_tag(env) == "windows":
+                explicit_codex_bin = bool((_os_compat.env_lookup_ci(env, "CODEX_BIN") or "").strip())
+                is_win = _os_compat.host_platform_tag(env) == "windows"
+                if explicit_codex_bin:
+                    if is_win:
+                        return (
+                            "check or unset CODEX_BIN (auto-discovery of Microsoft Store ChatGPT/Codex "
+                            "desktop app bundled codex.exe requires CODEX_BIN to be unset), or configure "
+                            "a dedicated [asr] provider (e.g. openrouter / dashscope)"
+                        )
+                    return (
+                        "check or unset CODEX_BIN, install Codex CLI ('codex'), or configure a dedicated "
+                        "[asr] provider (e.g. openrouter / dashscope)"
+                    )
+                if is_win:
                     return (
                         "install Codex CLI ('codex') or Microsoft Store ChatGPT/Codex desktop app "
-                        "(bundled codex.exe is auto-detected), set CODEX_BIN, or configure a dedicated "
-                        "[asr] provider (e.g. openrouter / dashscope)"
+                        "(bundled codex.exe is auto-detected when CODEX_BIN is unset), set CODEX_BIN, "
+                        "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
                     )
                 return (
                     "install Codex CLI ('codex'), set CODEX_BIN, or configure a dedicated "

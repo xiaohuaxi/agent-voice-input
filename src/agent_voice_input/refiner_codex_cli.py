@@ -693,6 +693,8 @@ def resolve_codex_cli_status(
 
 def _codex_validate_config_and_collect_mcp(
     config_res: Mapping[str, Any],
+    *,
+    require_audio: bool = False,
 ) -> dict[str, dict[str, bool]]:
     """Validate effective ``config/read`` billing boundaries and build ``{name: {"enabled": False}}`` MCP map."""
     cfg_obj = config_res.get("config")
@@ -714,11 +716,17 @@ def _codex_validate_config_and_collect_mcp(
 
     raw_base_url = cfg_map.get("openai_base_url")
     if isinstance(raw_base_url, str) and raw_base_url.strip():
-        raise _CodexCliRpcError(
-            "codex-cli refused non-empty openai_base_url in Codex config "
-            "(clear openai_base_url in ~/.codex/config.toml or use refiner.provider='openai')",
-            source="config",
-        )
+        if require_audio:
+            base_url_msg = (
+                "codex-cli refused non-empty openai_base_url in Codex config "
+                "(clear openai_base_url in ~/.codex/config.toml or configure a dedicated [asr] provider)"
+            )
+        else:
+            base_url_msg = (
+                "codex-cli refused non-empty openai_base_url in Codex config "
+                "(clear openai_base_url in ~/.codex/config.toml or use refiner.provider='openai')"
+            )
+        raise _CodexCliRpcError(base_url_msg, source="config")
 
     mcp_names: set[str] = set()
 
@@ -926,21 +934,36 @@ def _codex_convert_last_usage(raw_last: Any) -> tuple[_TokenUsageTuple, int | No
     return (in_tok, cached_in, out_tok, reas_tok), in_tok
 
 
-def _codex_parse_account(acct_res: Mapping[str, Any]) -> tuple[str, str]:
+def _codex_parse_account(
+    acct_res: Mapping[str, Any],
+    *,
+    require_audio: bool = False,
+) -> tuple[str, str]:
     """Validate ``account/read`` ChatGPT subscription and return ``(plan_type, user_id_hash)``."""
     acct = acct_res.get("account")
     acct_type = str(acct.get("type") or "").strip() if isinstance(acct, Mapping) else ""
     if acct_type != "chatgpt":
         if acct is None or not acct_type:
+            not_logged_msg = (
+                "codex CLI is not logged in (run 'codex login' with a ChatGPT subscription)"
+                if require_audio
+                else "codex CLI is not logged in (run 'codex login' or 'agent-voice-input auth login')"
+            )
             raise _CodexCliRpcError(
-                "codex CLI is not logged in (run 'codex login' or 'agent-voice-input auth login')",
+                not_logged_msg,
                 source="auth",
                 cli_state="not_logged_in",
             )
         if acct_type == "apiKey":
-            raise _CodexCliRpcError(
+            api_key_msg = (
                 "codex CLI is logged in with an API key rather than ChatGPT subscription "
-                "(run 'codex login' with ChatGPT or use refiner.provider='openai')",
+                "(run 'codex login' with a ChatGPT subscription)"
+                if require_audio
+                else "codex CLI is logged in with an API key rather than ChatGPT subscription "
+                "(run 'codex login' with ChatGPT or use refiner.provider='openai')"
+            )
+            raise _CodexCliRpcError(
+                api_key_msg,
                 source="auth",
                 cli_state="other_auth",
             )
@@ -1434,6 +1457,11 @@ def _codex_error_from_turn_failed(
     if http_status is None:
         http_status = _codex_extract_http_status_code(err_map)
     suffix = f" ({info_type})" if info_type else ""
+    auth_err_msg = (
+        "codex-cli authentication failed (run 'codex login' with a ChatGPT subscription)"
+        if require_audio
+        else "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')"
+    )
 
     # 1. Explicit structured usage_limit takes precedence (even if paired with HTTP 429).
     if info_low and any(tok in info_low for tok in _CODEX_USAGE_LIMIT_INFO_TOKENS):
@@ -1451,7 +1479,7 @@ def _codex_error_from_turn_failed(
             else "error"
         )
         return _CodexCliRpcError(
-            "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')",
+            auth_err_msg,
             source="auth",
             cli_state=cli_state,
         )
@@ -1491,7 +1519,7 @@ def _codex_error_from_turn_failed(
             else "error"
         )
         return _CodexCliRpcError(
-            "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')",
+            auth_err_msg,
             source="auth",
             cli_state=cli_state,
         )
@@ -1517,7 +1545,7 @@ def _codex_error_from_turn_failed(
             else "error"
         )
         return _CodexCliRpcError(
-            "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')",
+            auth_err_msg,
             source="auth",
             cli_state=cli_state,
         )
@@ -1544,7 +1572,7 @@ def _codex_error_from_turn_failed(
             else "error"
         )
         return _CodexCliRpcError(
-            "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')",
+            auth_err_msg,
             source="auth",
             cli_state=cli_state,
         )
@@ -3002,7 +3030,9 @@ class CodexCliRefiner(BaseRefiner):
                 ),
                 "config/read",
             )
-            disabled_mcp = _codex_validate_config_and_collect_mcp(cfg_res)
+            disabled_mcp = _codex_validate_config_and_collect_mcp(
+                cfg_res, require_audio=require_audio
+            )
             assert worker is not None
             worker.disabled_mcp = disabled_mcp
             return disabled_mcp
@@ -3050,7 +3080,9 @@ class CodexCliRefiner(BaseRefiner):
                 ),
                 "account/read",
             )
-            worker.plan_type, worker.user_id_hash = _codex_parse_account(acct_res)
+            worker.plan_type, worker.user_id_hash = _codex_parse_account(
+                acct_res, require_audio=require_audio
+            )
             if use_reusable:
                 self._record_account_hash(worker.user_id_hash)
 

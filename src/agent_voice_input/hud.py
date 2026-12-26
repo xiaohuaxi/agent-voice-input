@@ -413,7 +413,14 @@ def _classify_upstream_error(text: str) -> str:
         return "auth"
     if _HTTP_QUOTA_CODE_RE.search(low):
         return "quota"
-    if low.startswith(("unknown agy model ", "unknown codex-cli model ")):
+    if any(
+        tok in low
+        for tok in (
+            "unknown agy model ",
+            "unknown codex-cli model ",
+            "unknown codex-cli audio model ",
+        )
+    ):
         return "model"
     if any(
         tok in low
@@ -489,7 +496,13 @@ def _classify_upstream_error(text: str) -> str:
             "unknown model",
             "unknown agy model",
             "unknown codex-cli model",
+            "unknown codex-cli audio model",
             "codex-cli default models",
+            "does not support audio input",
+            "no audio-capable models",
+            "no_audio_model",
+            "multiple audio-capable models without a unique default",
+            "codex-cli rejected audio input",
         )
     ):
         return "model"

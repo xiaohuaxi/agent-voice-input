@@ -3806,7 +3806,220 @@ class TestCodexCliAudioStage2Integration(unittest.TestCase):
 
 
 class TestCodexCliDoctorHints(unittest.TestCase):
-    """Verify stage-aware doctor --ping hints and Windows Store codex.exe guidance."""
+    """Verify stage-aware doctor --ping hints, real audio model error alignment, and Windows Store guidance."""
+
+    def test_real_audio_model_selector_errors_align_hud_and_doctor(self) -> None:
+        from agent_voice_input import _os_compat, cli_doctor, hud, refiner_codex_cli as codex_mod
+
+        cfg = Config(asr=AsrConfig(provider="codex-cli"), refiner=RefinerConfig(provider="off"))
+        env = {"HOME": "/nonexistent-test-home"}
+        text_only = codex_mod._CodexModelInfo(
+            model="gpt-6.1-terra",
+            id="gpt-6.1-terra",
+            default_effort="low",
+            supported_efforts=("low",),
+            input_modalities=("text",),
+        )
+        audio_a = codex_mod._CodexModelInfo(
+            model="audio-alpha",
+            id="audio-alpha",
+            default_effort="low",
+            supported_efforts=("low",),
+            input_modalities=("text", "audio"),
+        )
+        audio_b = codex_mod._CodexModelInfo(
+            model="audio-beta",
+            id="audio-beta",
+            default_effort="low",
+            supported_efforts=("low",),
+            input_modalities=("text", "audio"),
+        )
+
+        # Generate all 4 real errors from select_audio_model_from_catalog + runtime rejected audio input
+        _, _, err_unknown = codex_mod.select_audio_model_from_catalog(
+            (text_only, audio_a), "expired-audio-99", model_explicit=True
+        )
+        _, _, err_text_only = codex_mod.select_audio_model_from_catalog(
+            (text_only, audio_a), "gpt-6.1-terra", model_explicit=True
+        )
+        _, _, err_no_audio = codex_mod.select_audio_model_from_catalog(
+            (text_only,), "", model_explicit=False
+        )
+        _, _, err_ambiguous = codex_mod.select_audio_model_from_catalog(
+            (audio_a, audio_b), "", model_explicit=False, preferred_models=()
+        )
+        rejected_rpc = codex_mod._codex_classify_oversized_or_audio_unsupported(
+            "this model does not support audio modality",
+            label=" (invalid_request)",
+            allow_audio_unsupported=True,
+        )
+        assert rejected_rpc is not None
+        err_rejected = str(rejected_rpc)
+
+        # 1. All 5 real audio model errors classify as 'model' in HUD (both raw and wrapped in FAIL(...))
+        for raw_err in (err_unknown, err_text_only, err_no_audio, err_ambiguous, err_rejected):
+            for sample in (raw_err, f"FAIL (120ms: {raw_err})"):
+                with self.subTest(hud_sample=sample):
+                    self.assertEqual(hud._classify_upstream_error(sample), "model")
+                    self.assertEqual(
+                        hud.format_asr_error_hud_text(sample, lang="zh"), "✕ 语音模型不可用"
+                    )
+                    self.assertEqual(
+                        hud.format_asr_error_hud_text(sample, lang="en"), "✕ ASR model unavailable"
+                    )
+
+        # 2. doctor _ping_failure_fix_hint gives accurate [asr].model guidance for each real error
+        with mock.patch.object(_os_compat, "is_windows", return_value=False):
+            hint_unknown = cli_doctor._ping_failure_fix_hint(
+                f"FAIL (80ms: {err_unknown})", provider="codex-cli", env=env, cfg=cfg, stage="asr"
+            )
+            hint_text_only = cli_doctor._ping_failure_fix_hint(
+                f"FAIL (80ms: {err_text_only})", provider="codex-cli", env=env, cfg=cfg, stage="asr"
+            )
+            hint_no_audio = cli_doctor._ping_failure_fix_hint(
+                f"FAIL (80ms: {err_no_audio})", provider="codex-cli", env=env, cfg=cfg, stage="asr"
+            )
+            hint_ambiguous = cli_doctor._ping_failure_fix_hint(
+                f"FAIL (80ms: {err_ambiguous})", provider="codex-cli", env=env, cfg=cfg, stage="asr"
+            )
+            hint_rejected = cli_doctor._ping_failure_fix_hint(
+                f"FAIL (80ms: {err_rejected})", provider="codex-cli", env=env, cfg=cfg, stage="asr"
+            )
+
+        for label, hint in (
+            ("unknown", hint_unknown),
+            ("text_only", hint_text_only),
+            ("no_audio", hint_no_audio),
+            ("ambiguous", hint_ambiguous),
+            ("rejected", hint_rejected),
+        ):
+            self.assertIsNotNone(hint, label)
+            assert hint is not None
+            self.assertIn("[asr]", hint, label)
+            self.assertNotIn("agent-voice-input auth login", hint, label)
+            self.assertNotIn("refiner.provider", hint, label)
+
+        assert hint_unknown and hint_text_only and hint_no_audio and hint_ambiguous and hint_rejected
+        self.assertIn("[asr].model", hint_unknown)
+        self.assertIn("unset [asr].model", hint_unknown)
+        self.assertIn("[asr].model", hint_text_only)
+        self.assertIn("unset [asr].model", hint_text_only)
+        self.assertIn("audio-capable", hint_no_audio)
+        self.assertIn("explicitly set [asr].model", hint_ambiguous)
+        self.assertNotIn("unset [asr].model", hint_ambiguous)
+        self.assertIn("audio-capable", hint_rejected)
+
+    def test_doctor_ping_single_hop_asr_detail_and_fixes_never_leak_refiner_advice(self) -> None:
+        """P1-4 regression: doctor --ping for asr.provider=codex-cli keeps text, JSON detail, and fixes stage-pure."""
+        from contextlib import redirect_stdout
+        from agent_voice_input import (
+            _os_compat,
+            cli_doctor,
+            cli_ping,
+            refiner_codex_cli as codex_mod,
+        )
+
+        cfg = Config(asr=AsrConfig(provider="codex-cli"), refiner=RefinerConfig(provider="off"))
+        creds = resolve_credentials(cfg, {})
+
+        # Real audio-stage handshake errors vs refiner-stage handshake errors
+        with self.assertRaises(codex_mod._CodexCliRpcError) as cm_base_asr:
+            codex_mod._codex_validate_config_and_collect_mcp(
+                {"config": {"openai_base_url": "https://proxy.example/v1"}},
+                require_audio=True,
+            )
+        with self.assertRaises(codex_mod._CodexCliRpcError) as cm_base_ref:
+            codex_mod._codex_validate_config_and_collect_mcp(
+                {"config": {"openai_base_url": "https://proxy.example/v1"}},
+                require_audio=False,
+            )
+        self.assertIn("refiner.provider='openai'", str(cm_base_ref.exception))
+        self.assertNotIn("refiner.provider", str(cm_base_asr.exception))
+
+        with self.assertRaises(codex_mod._CodexCliRpcError) as cm_nologin_asr:
+            codex_mod._codex_parse_account({"account": None}, require_audio=True)
+        with self.assertRaises(codex_mod._CodexCliRpcError) as cm_nologin_ref:
+            codex_mod._codex_parse_account({"account": None}, require_audio=False)
+        self.assertIn("agent-voice-input auth login", str(cm_nologin_ref.exception))
+        self.assertNotIn("agent-voice-input auth login", str(cm_nologin_asr.exception))
+
+        with self.assertRaises(codex_mod._CodexCliRpcError) as cm_apikey_asr:
+            codex_mod._codex_parse_account({"account": {"type": "apiKey"}}, require_audio=True)
+        with self.assertRaises(codex_mod._CodexCliRpcError) as cm_apikey_ref:
+            codex_mod._codex_parse_account({"account": {"type": "apiKey"}}, require_audio=False)
+        self.assertIn("refiner.provider='openai'", str(cm_apikey_ref.exception))
+        self.assertNotIn("refiner.provider", str(cm_apikey_asr.exception))
+
+        # Turn auth error helper also respects require_audio=True vs False
+        turn_asr_auth = codex_mod._codex_error_from_turn_failed(
+            {"error": {"message": "HTTP 401 unauthorized"}}, require_audio=True
+        )
+        turn_ref_auth = codex_mod._codex_error_from_turn_failed(
+            {"error": {"message": "HTTP 401 unauthorized"}}, require_audio=False
+        )
+        self.assertNotIn("agent-voice-input auth login", str(turn_asr_auth))
+        self.assertIn("agent-voice-input auth login", str(turn_ref_auth))
+
+        # cli_ping._provider_auth_fix_hint is also stage-pure for codex-cli
+        self.assertNotIn(
+            "agent-voice-input auth login",
+            cli_ping._provider_auth_fix_hint("codex-cli", stage="asr", cfg=cfg, env={}),
+        )
+        self.assertIn(
+            "agent-voice-input auth login",
+            cli_ping._provider_auth_fix_hint("codex-cli", stage="refiner", cfg=cfg, env={}),
+        )
+
+        # Drive _doctor_run_pings end-to-end with real audio handshake errors -> check text, JSON detail, and fixes
+        for case_name, exc_obj, expected_fix_sub in (
+            ("openai_base_url", cm_base_asr.exception, "openai_base_url"),
+            ("not_logged_in", cm_nologin_asr.exception, "codex login"),
+            ("api_key_auth", cm_apikey_asr.exception, "codex login"),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                env = {"HOME": td}
+                st = cli_doctor._DoctorState(
+                    cfg=cfg,
+                    env=env,
+                    creds=creds,
+                    rt_dir=Path(td),
+                    as_json=True,
+                    all_secrets=(),
+                    platform_kind="linux",
+                    asr_ready=True,
+                    eff_asr="codex-cli",
+                    eff_asr_model="gpt-6.3-astra",
+                    ref_ping_needed=False,
+                )
+                fail_detail = f"FAIL (42ms: {exc_obj})"
+                with (
+                    mock.patch.object(_os_compat, "is_windows", return_value=False),
+                    mock.patch.object(
+                        cli_ping, "_probe_stage_ping", return_value=("FAIL", 42, fail_detail)
+                    ),
+                ):
+                    cli_doctor._doctor_run_pings(st, ping=True, remote_ping=False, transport=None)
+                    json_buf = io.StringIO()
+                    with redirect_stdout(json_buf):
+                        cli_doctor._doctor_emit_json_report(st, include_ping=True)
+
+                report = json.loads(json_buf.getvalue())
+                rendered_text = "\n".join(st.lines_out)
+                json_detail = report["ping"]["asr"]["detail"]
+                joined_fixes = "\n".join(report["fixes"])
+
+                self.assertEqual(report["ping"]["asr"]["status"], "FAIL")
+                self.assertIn("[ping]      asr(codex-cli): FAIL", rendered_text)
+                self.assertIn(expected_fix_sub, joined_fixes)
+                for surface_name, surface_txt in (
+                    ("terminal_text", rendered_text),
+                    ("json_detail", json_detail),
+                    ("fixes", joined_fixes),
+                ):
+                    self.assertNotIn("refiner.provider", surface_txt, f"{case_name}:{surface_name}")
+                    self.assertNotIn(
+                        "agent-voice-input auth login", surface_txt, f"{case_name}:{surface_name}"
+                    )
 
     def test_ping_failure_fix_hint_stage_asr_vs_refiner_for_codex_cli(self) -> None:
         from agent_voice_input import _os_compat, cli_doctor
@@ -3816,9 +4029,9 @@ class TestCodexCliDoctorHints(unittest.TestCase):
 
         asr_cases = (
             ("openai_base_url is set in config.toml", "openai_base_url"),
-            ("no audio-capable model found (no_audio_model)", "audio-capable"),
+            ("codex-cli model/list returned no audio-capable models", "audio-capable"),
             ("HTTP 429 usage_limit_exceeded", "chatgpt.com/settings/usage"),
-            ("unknown codex-cli model gpt-9", "[asr].model"),
+            ("unknown codex-cli audio model 'gpt-9' (available audio: gpt-realtime)", "[asr].model"),
             ("codex CLI not found in PATH", "CODEX_BIN"),
             ("HTTP 401 not logged in", "codex login"),
             ("unexpected app-server error", "codex login status"),
@@ -3837,16 +4050,38 @@ class TestCodexCliDoctorHints(unittest.TestCase):
                 self.assertNotIn("agent-voice-input auth login", hint)
                 self.assertNotIn("refiner.provider", hint)
 
-        # Windows missing_cli ASR ping hint mentions Microsoft Store ChatGPT/Codex desktop app
+        # Windows missing_cli ASR ping hint: unset CODEX_BIN mentions auto-discovery prerequisite;
+        # explicit broken CODEX_BIN prioritizes checking/unsetting CODEX_BIN.
         with mock.patch.object(_os_compat, "is_windows", return_value=True):
             win_asr_hint = cli_doctor._ping_failure_fix_hint(
                 "codex CLI not found", provider="codex-cli", env=env, cfg=cfg, stage="asr"
             )
+            win_asr_hint_env = cli_doctor._ping_failure_fix_hint(
+                "codex CLI not found",
+                provider="codex-cli",
+                env={**env, "CODEX_BIN": r"C:\missing\codex.exe"},
+                cfg=cfg,
+                stage="asr",
+            )
+        with mock.patch.object(_os_compat, "is_windows", return_value=False):
+            posix_asr_hint_env = cli_doctor._ping_failure_fix_hint(
+                "codex CLI not found",
+                provider="codex-cli",
+                env={**env, "CODEX_BIN": "/missing/codex"},
+                cfg=cfg,
+                stage="asr",
+            )
         self.assertIsNotNone(win_asr_hint)
-        assert win_asr_hint is not None
+        self.assertIsNotNone(win_asr_hint_env)
+        self.assertIsNotNone(posix_asr_hint_env)
+        assert win_asr_hint and win_asr_hint_env and posix_asr_hint_env
         self.assertIn("Microsoft Store", win_asr_hint)
         self.assertIn("codex.exe", win_asr_hint)
+        self.assertIn("when CODEX_BIN is unset", win_asr_hint)
         self.assertNotIn("agent-voice-input auth login", win_asr_hint)
+        self.assertIn("check or unset CODEX_BIN", win_asr_hint_env)
+        self.assertIn("requires CODEX_BIN to be unset", win_asr_hint_env)
+        self.assertIn("check or unset CODEX_BIN", posix_asr_hint_env)
 
         # Refiner stage continues to suggest auth login / [refiner].provider
         ref_auth = cli_doctor._ping_failure_fix_hint(
@@ -3876,34 +4111,38 @@ class TestCodexCliDoctorHints(unittest.TestCase):
         cfg = Config(asr=AsrConfig(provider="codex-cli"), refiner=RefinerConfig(provider="codex-cli"))
         creds = resolve_credentials(cfg, {})
         missing_status = {"state": "missing_cli", "bin": "", "reason": "codex CLI not found"}
-        pipeline = {
-            "asr": {
-                "configured_provider": "codex-cli",
-                "provider": "codex-cli",
-                "model": "gpt-6.3-astra",
-                "api": "codex-app-server",
-                "effort": "low",
-                "ready": False,
-                "single_hop": True,
-                "reason": "codex CLI not found",
-                "alternatives": [],
-                "codex_cli_state": "missing_cli",
-            },
-            "refiner": {
-                "configured_provider": "codex-cli",
-                "provider": "codex-cli",
-                "model": "gpt-6.3-astra",
-                "api": "codex-app-server",
-                "effort": "low",
-                "ready": False,
-                "bypassed": False,
-                "reason": "codex CLI not found",
-                "alternatives": [],
-                "codex_cli_state": "missing_cli",
-            },
-            "summary": "",
-        }
+
+        def _make_pipeline() -> dict[str, object]:
+            return {
+                "asr": {
+                    "configured_provider": "codex-cli",
+                    "provider": "codex-cli",
+                    "model": "gpt-6.3-astra",
+                    "api": "codex-app-server",
+                    "effort": "low",
+                    "ready": False,
+                    "single_hop": True,
+                    "reason": "codex CLI not found",
+                    "alternatives": [],
+                    "codex_cli_state": "missing_cli",
+                },
+                "refiner": {
+                    "configured_provider": "codex-cli",
+                    "provider": "codex-cli",
+                    "model": "gpt-6.3-astra",
+                    "api": "codex-app-server",
+                    "effort": "low",
+                    "ready": False,
+                    "bypassed": False,
+                    "reason": "codex CLI not found",
+                    "alternatives": [],
+                    "codex_cli_state": "missing_cli",
+                },
+                "summary": "",
+            }
+
         with tempfile.TemporaryDirectory() as td:
+            # 1. Windows without CODEX_BIN -> Store auto-discovery explicitly notes "when CODEX_BIN is unset"
             st = cli_doctor._DoctorState(
                 cfg=cfg,
                 env={"HOME": td},
@@ -3913,7 +4152,7 @@ class TestCodexCliDoctorHints(unittest.TestCase):
                 all_secrets=(),
                 platform_kind="windows",
                 codex_cli_status=missing_status,
-                pipeline=pipeline,
+                pipeline=_make_pipeline(),
             )
             with mock.patch.object(_os_compat, "is_windows", return_value=True):
                 cli_doctor._doctor_check_asr(st)
@@ -3922,8 +4161,54 @@ class TestCodexCliDoctorHints(unittest.TestCase):
             joined = "\n".join(st.lines_out)
             self.assertIn("Microsoft Store ChatGPT/Codex desktop app", joined)
             self.assertIn("codex.exe", joined)
+            self.assertIn("when CODEX_BIN is unset", joined)
             self.assertTrue(any("Microsoft Store" in f and "Stage 1 ASR" in f for f in st.fixes))
             self.assertTrue(any("Microsoft Store" in f and "refiner.provider" in f for f in st.fixes))
+
+            # 2. Windows with broken CODEX_BIN -> prioritizes check/unset CODEX_BIN & explains Store skip
+            st_env = cli_doctor._DoctorState(
+                cfg=cfg,
+                env={"HOME": td, "CODEX_BIN": r"C:\missing\codex.exe"},
+                creds=creds,
+                rt_dir=Path(td),
+                as_json=True,
+                all_secrets=(),
+                platform_kind="windows",
+                codex_cli_status=missing_status,
+                pipeline=_make_pipeline(),
+            )
+            with mock.patch.object(_os_compat, "is_windows", return_value=True):
+                cli_doctor._doctor_check_asr(st_env)
+                cli_doctor._doctor_check_refiner(st_env)
+
+            joined_env = "\n".join(st_env.lines_out)
+            self.assertIn("auto-discovery is skipped while CODEX_BIN is set", joined_env)
+            self.assertTrue(
+                any("check or unset CODEX_BIN" in f and "Stage 1 ASR" in f for f in st_env.fixes)
+            )
+            self.assertTrue(
+                any("check or unset CODEX_BIN" in f and "refiner.provider" in f for f in st_env.fixes)
+            )
+
+            # 3. POSIX with broken CODEX_BIN -> prioritizes check/unset CODEX_BIN
+            st_posix_env = cli_doctor._DoctorState(
+                cfg=cfg,
+                env={"HOME": td, "CODEX_BIN": "/missing/codex"},
+                creds=creds,
+                rt_dir=Path(td),
+                as_json=True,
+                all_secrets=(),
+                platform_kind="linux",
+                codex_cli_status=missing_status,
+                pipeline=_make_pipeline(),
+            )
+            with mock.patch.object(_os_compat, "is_windows", return_value=False):
+                cli_doctor._doctor_check_asr(st_posix_env)
+                cli_doctor._doctor_check_refiner(st_posix_env)
+
+            joined_posix = "\n".join(st_posix_env.lines_out)
+            self.assertIn("CODEX_BIN not found and codex CLI not found in PATH", joined_posix)
+            self.assertTrue(any("check or unset CODEX_BIN" in f for f in st_posix_env.fixes))
 
 
 if __name__ == "__main__":
