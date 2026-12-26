@@ -14013,10 +14013,20 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                     # Partial single-PID fallback hitting a same-CLI process (e.g. `codex resume B`)
                     # when lsof fails / FDs are unobservable (rollouts_ok=False) and stale mtime is
                     # recent MUST return "indeterminate" and resolve_session() MUST return None.
+                    sid_recent_stale = "019c3333-3333-7333-8333-333333333333"
+                    recent_stale_path = _write_codex_jsonl(
+                        home,
+                        str(repo),
+                        sid_recent_stale,
+                        [("user", "recent stale codex turn")],
+                        date_path="2026/12/01",
+                        mtime=now - 1,
+                        source="cli",
+                    )
                     recent_stale_cand = sc.SessionMatch(
                         cli="codex",
-                        session_id=sid_stale,
-                        jsonl_path=str(stale_path),
+                        session_id=sid_recent_stale,
+                        jsonl_path=str(recent_stale_path),
                         cwd=str(repo),
                         matched_by="title_uuid",
                         jsonl_mtime=now - 1,
@@ -14040,7 +14050,7 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                         ps_t_calls[0] = 0
                         self.assertIsNone(
                             tracker.resolve_session(
-                                window_title=f"codex | {sid_stale}",
+                                window_title=f"codex | {sid_recent_stale}",
                                 window_cwd=str(repo),
                                 window_tty="/dev/ttys905",
                                 window_pid=5556,

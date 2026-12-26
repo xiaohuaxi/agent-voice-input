@@ -29,6 +29,7 @@ from agent_voice_input import _remote_probe  # noqa: E402
 from agent_voice_input import cli as cli_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input import platform_macos as pmac  # noqa: E402
+from agent_voice_input import session_ctx as sctx_mod  # noqa: E402
 from agent_voice_input import session_title as VST  # noqa: E402
 from agent_voice_input._tmux import TmuxClientInfo, TmuxPaneInfo, TmuxServerSnapshot  # noqa: E402
 from agent_voice_input.app_scope import (  # noqa: E402
@@ -3662,9 +3663,8 @@ sys.exit(p.returncode)
                 self.assertEqual(snap_b.clean_turns, (("user", "TURN_B_FRESH_CONTEXT"),))
                 self.assertEqual(len(calls), 2)
 
-                # 2. Even without cancel, completed untagged Turn C (seq_id=12) MUST NOT be
-                #    consumed by Turn D (seq_id=13) or unsequenced sync_session; same-turn
-                #    prefetch + sync (seq_id=14) still hits cache in 0ms!
+                # 2a. Even without cancel, completed untagged Turn C (seq_id=12) MUST NOT be
+                #     consumed by adjacent Turn D (seq_id=13).
                 resps.append(
                     {
                         "ok": True,
@@ -3678,24 +3678,7 @@ sys.exit(p.returncode)
                 self.assertTrue(tracker.prefetch_remote_session(untagged_title, seq_id=12))
                 _wait_idle()
                 self.assertEqual(len(calls), 3)
-
-                resps.append(
-                    {
-                        "ok": True,
-                        "cli": "claude",
-                        "session_id": sid_b,
-                        "cwd": "/srv/repo_b",
-                        "etag": "etag-b-anon",
-                        "turns": [["user", "TURN_ANON_CONTEXT"]],
-                    }
-                )
-                # Unsequenced (anonymous key) sync_session must NOT consume Turn C (seq_id=12)
-                snap_anon = tracker.sync_session(window_title=untagged_title)
-                self.assertIsNotNone(snap_anon)
-                assert snap_anon is not None
-                self.assertEqual(snap_anon.match.session_id, sid_b)
-                self.assertEqual(snap_anon.clean_turns, (("user", "TURN_ANON_CONTEXT"),))
-                self.assertEqual(len(calls), 4)
+                self.assertIn("devbox", mgr._completed)
 
                 resps.append(
                     {
@@ -3711,27 +3694,62 @@ sys.exit(p.returncode)
                 self.assertIsNotNone(snap_d)
                 assert snap_d is not None
                 self.assertEqual(snap_d.match.session_id, sid_b)
-                self.assertEqual(len(calls), 5)
+                self.assertEqual(snap_d.clean_turns, (("user", "TURN_D_CONTEXT"),))
+                self.assertEqual(len(calls), 4)
 
-                # Same-turn untagged prefetch + sync (seq_id=14) consumes in 0ms
+                # 2b. Independently verify unsequenced (anonymous key) sync_session MUST NOT
+                #     consume a fresh completed untagged prefetch (seq_id=14).
+                resps.append(
+                    {
+                        "ok": True,
+                        "cli": "claude",
+                        "session_id": sid_a,
+                        "cwd": "/srv/repo_a",
+                        "etag": "etag-a14",
+                        "turns": [["user", "TURN_PRE_ANON_CONTEXT"]],
+                    }
+                )
+                self.assertTrue(tracker.prefetch_remote_session(untagged_title, seq_id=14))
+                _wait_idle()
+                self.assertEqual(len(calls), 5)
+                self.assertIn("devbox", mgr._completed)
+
                 resps.append(
                     {
                         "ok": True,
                         "cli": "claude",
                         "session_id": sid_b,
                         "cwd": "/srv/repo_b",
-                        "etag": "etag-b14",
+                        "etag": "etag-b-anon",
+                        "turns": [["user", "TURN_ANON_CONTEXT"]],
+                    }
+                )
+                snap_anon = tracker.sync_session(window_title=untagged_title)
+                self.assertIsNotNone(snap_anon)
+                assert snap_anon is not None
+                self.assertEqual(snap_anon.match.session_id, sid_b)
+                self.assertEqual(snap_anon.clean_turns, (("user", "TURN_ANON_CONTEXT"),))
+                self.assertEqual(len(calls), 6)
+
+                # 2c. Same-turn untagged prefetch + sync (seq_id=15) still hits cache in 0ms.
+                resps.append(
+                    {
+                        "ok": True,
+                        "cli": "claude",
+                        "session_id": sid_b,
+                        "cwd": "/srv/repo_b",
+                        "etag": "etag-b15",
                         "turns": [["user", "TURN_E_SAME_TURN"]],
                     }
                 )
-                self.assertTrue(tracker.prefetch_remote_session(untagged_title, seq_id=14))
+                self.assertTrue(tracker.prefetch_remote_session(untagged_title, seq_id=15))
                 _wait_idle()
-                self.assertEqual(len(calls), 6)
-                snap_e = tracker.sync_session(window_title=untagged_title, seq_id=14)
+                self.assertEqual(len(calls), 7)
+                snap_e = tracker.sync_session(window_title=untagged_title, seq_id=15)
                 self.assertIsNotNone(snap_e)
                 assert snap_e is not None
                 self.assertEqual(snap_e.clean_turns, (("user", "TURN_E_SAME_TURN"),))
-                self.assertEqual(len(calls), 6)
+                self.assertEqual(len(calls), 7)
 
                 # 3. Explicit 8-char session tag retains cross-turn ETag reuse!
                 tagged_title = f"claude [#{sid_a[:8]}] [@devbox]"
@@ -3747,7 +3765,7 @@ sys.exit(p.returncode)
                 )
                 snap_t1 = tracker.sync_session(window_title=tagged_title, seq_id=20)
                 self.assertIsNotNone(snap_t1)
-                self.assertEqual(len(calls), 7)
+                self.assertEqual(len(calls), 8)
 
                 resps.append(
                     {
@@ -3761,7 +3779,7 @@ sys.exit(p.returncode)
                 )
                 snap_t2 = tracker.sync_session(window_title=tagged_title, seq_id=21)
                 self.assertIsNotNone(snap_t2)
-                self.assertEqual(len(calls), 8)
+                self.assertEqual(len(calls), 9)
                 self.assertEqual(calls[-1]["etag"], "etag-explicit-1")
             finally:
                 release.set()
@@ -3953,7 +3971,10 @@ sys.exit(p.returncode)
                 self.fail("prefetch thread did not settle in time")
 
             try:
-                with mock.patch.object(tracker, "_find_tty_ssh_target", return_value="devbox"):
+                with (
+                    mock.patch.object(sctx_mod._os_compat, "is_wsl_or_posix_host", return_value=True),
+                    mock.patch.object(tracker, "_find_tty_ssh_target", return_value="devbox"),
+                ):
                     # Turn 10: single session A prefetched via empty title + TTY SSH, then cancelled.
                     self.assertTrue(
                         tracker.prefetch_remote_session("", window_tty="/dev/ttys001", seq_id=10)
