@@ -44,8 +44,8 @@
 ### 1.2 自动化验证分级：最大化自动闭环 + 薄人工真机卡点
 
 1. **第一级：自动闭环门禁（主力签收基线）**
-   - **离线单测与分层纯分支覆盖率门禁**：`python3 scripts/check_coverage.py --require-branch`（含 `ResourceWarning` 检查、架构边界与 SQLite 零干扰门禁）；原生 Windows CI 运行 `scripts/run_windows_ci_tests.py`（当前 `75/87` 模块，配 `WINDOWS_CI_TEST_MODULES` / `POSIX_ONLY_TEST_MODULES` 精确互补门禁与逐模块零静默跳过硬门禁）。
-   - **原生 Shim 与跨端标题契约离线自检**：macOS `mac_shim --self-check`、Windows `win_shim.ps1 -Mode self-check` 与跨四端 58 条共享终端标题契约向量，在无声卡、无全局钩子权限的 CI 环境中验证编译、状态机、粘贴路由与标题解析一致性。
+   - **离线单测与分层纯分支覆盖率门禁**：`python3 scripts/check_coverage.py --require-branch`（含 `ResourceWarning` 检查、SQLite 零干扰门禁及 `tests/test_arch_boundaries.py` 架构与 AST 红线——含 `subprocess` 文本模式显式 `encoding=` 与跨平台核心禁裸调 `os.killpg`/`os.getuid`/`os.geteuid`）；原生 Windows CI 运行 `scripts/run_windows_ci_tests.py`（当前 `78/87` 模块，配 `WINDOWS_CI_TEST_MODULES` / `POSIX_ONLY_TEST_MODULES` 精确互补门禁、逐模块 `MAX_SKIPPED_BY_MODULE` 跳过上限与 `ran < discovered` 防静默跳过硬门禁）。
+   - **原生 Shim 与跨端标题契约离线自检**：macOS `mac_shim --self-check`、Windows `win_shim.ps1 -Mode self-check` 与跨四端 58 条共享终端标题契约向量（CI 环境下对缺失 `powershell.exe` / `swiftc` / `osascript` 强制 fail-fast 禁静默跳过），在无声卡、无全局钩子权限的 CI 环境中验证编译、状态机、粘贴路由与标题解析一致性。
    - **隔离全链路自检与时间点回放基准**：经 `.agents/skills/voice-eval/` 在独立运行目录与隔离 `AGENT_VOICE_INPUT_HOME` 下验证真 ASR、前缀缓存、并发保序落字与 `0600` 隐私脱敏契约；回放产物严格限定在仓外缓存目录，严禁入库。
 2. **第二级：薄人工真机卡点**：仅在改动触及操作系统硬件链路、窗口焦点权限或跨机终端透传体感时，在自动门禁全绿后执行定向真机确认。
 
@@ -108,8 +108,8 @@
 - **会话路由、桥接与本地 CLI 局部收敛热点**：
   - **启发式终端/SSH 路由不强行重构为统一引擎**：仅在新增第 4 类 CLI/宿主复制整套裁决、多组负面证据跨阶段丢失或改动 0→1 句交接契约时重启局部收敛；`_remote_probe.py`（受 SSH 单文件压缩注入约束）与 `session_ctx.py` 仅在扩展先验源或改 SSH 冷却时局部收拢；
   - **路由与投递细节边界（下次触及对应路径时顺手收口）**：① Windows Codex 项目目录恰好同名 `agy`/`claude` 时 `Action Required` 前缀切态边界；② `_remote_probe.py` / `session_registry.py` / `session_ctx.py` 重复的短标签/截断 UUID 唯一性判定收拢；③ `session_ctx.py` Darwin/Linux 显式标题 `ps` 超时与 `stale_hint_fallthrough` 边界；④ `v0.29.6` 确认的 3 处既有基线行为（Ghostty 无 token 标题放行、同 `tmux` pane 切会话直接终止投递、SSH 远端结构化 CLI 标题解析细节不对称）；
-  - **平台桥接与本地 CLI 条件重构**：`MacOSPlatform` 显式单会话状态机与模块拆分仅在扩展 macOS 音频采集能力前实施；跨模块通用可取消子进程组运行器（统一 `_run_cancellable_osascript`、`platform_linux.py`、`remote_ssh.py` 与 `_os_compat.ChildProcessTree`）仅在下次修改任一进程组回收路径时按需抽离；`win_shim.ps1` 多处 tab 前缀字面正则去重及 `title_contract_vectors.json` 覆盖面扩展（含目标原生 CI 强制执行防局部跳过）在下次调整标题契约时顺手收敛；焦点回归自动粘贴扩至 WSL2 或 `Cmd+V` 按需；`daemon.py` 精修器预热锁仅在实机出现持锁阻塞精修时拆离；本地 CLI JSON-RPC 公共 `_LocalCliWorkerBase` 仅在启动第 3 条本地 CLI 渠道前抽取；`CodexCliRefiner._run_app_server_session` 仅在下次改协议时顺手收拢可选拒绝分类与读取循环；Antigravity 2.0 桌面端侧边栏镜像 CLI 实时同步与 Claude Cowork 反向先验借用均按条件触发；
-  - **Windows CI 与测试归档纪律**：剩余 12 个 `POSIX_ONLY_TEST_MODULES` 中含可拆分跨平台逻辑的存量文件（如 `test_daemon_multiprocess_e2e`、`test_remote_ssh_loopback_e2e`、`test_cli_pipeline_diagnose_v010`）可渐进以 `skipIf(os.name == "nt")` 扩纳，后续可按需在 `scripts/run_windows_ci_tests.py` 为逐模块补记跳过数基线防局部退化；**严禁为迁就 Windows CI 向不会在原生 Windows 执行的生产代码追加兼容分支**；新测试按领域模块命名归档，不再新增 `test_v0XX_batchN_*` / `test_mN_*` 批次碎片文件；`AGENTS.md` 持续守住 `24,000 B` 加载预算。
+  - **平台桥接与本地 CLI 条件重构**：`MacOSPlatform` 显式单会话状态机与模块拆分仅在扩展 macOS 音频采集能力前实施；跨模块通用可取消子进程组运行器（统一 `_run_cancellable_osascript`、`platform_linux.py`、`remote_ssh.py` 与 `_os_compat.ChildProcessTree`）仅在下次修改任一进程组回收路径时按需抽离；`title_contract_vectors.json` 覆盖面扩展在下次调整标题契约时顺手收敛（`win_shim.ps1` 正则去重与目标原生 CI fail-fast 已收口）；焦点回归自动粘贴扩至 WSL2 或 `Cmd+V` 按需；`daemon.py` 精修器预热锁仅在实机出现持锁阻塞精修时拆离；本地 CLI JSON-RPC 公共 `_LocalCliWorkerBase` 仅在启动第 3 条本地 CLI 渠道前抽取；`CodexCliRefiner._run_app_server_session` 仅在下次改协议时顺手收拢可选拒绝分类与读取循环；Antigravity 2.0 桌面端侧边栏镜像 CLI 实时同步与 Claude Cowork 反向先验借用均按条件触发；
+  - **Windows CI 与测试归档纪律**：剩余 9 个 `POSIX_ONLY_TEST_MODULES` 中含可拆分跨平台逻辑的存量文件（如 `test_daemon_multiprocess_e2e`、`test_remote_ssh_loopback_e2e`）可按需渐进以 `skipIf(os.name == "nt")` 扩纳（`scripts/run_windows_ci_tests.py` 已覆盖 `78/87` 模块并启用逐模块 `MAX_SKIPPED_BY_MODULE` 跳过上限与 `ran < discovered` 防静默跳过门禁）；**严禁为迁就 Windows CI 向不会在原生 Windows 执行的生产代码追加兼容分支**；新测试按领域模块命名归档，不再新增 `test_v0XX_batchN_*` / `test_mN_*` 批次碎片文件；`AGENTS.md` 持续守住 `24,000 B` 加载预算。
 
 ### 2.5 已裁剪与明确否决方案锁定表（防重复评估返工）
 
