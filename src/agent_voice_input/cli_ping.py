@@ -285,34 +285,19 @@ def _format_probe_http_failure_msg(
     fallback_label: str = "unexpected status",
 ) -> str:
     """Classify full HTTP probe failure body before truncating excerpt to 140 chars."""
-    from .http_retry import classify_http_error_category
+    from .http_retry import classify_http_error_category, extract_http_error_fields
     from .refiner_core import _sanitize_probe_excerpt
 
     stripped = (raw_body or "").strip()
-    err_code = ""
-    err_type = ""
-    err_msg = stripped
-    non_json = not stripped
+    parsed: Any = None
     if stripped:
         try:
             parsed = json.loads(stripped)
         except ValueError:
             parsed = None
-        if isinstance(parsed, Mapping):
-            err_obj = parsed.get("error")
-            if isinstance(err_obj, Mapping):
-                err_code = str(err_obj.get("code") or err_obj.get("status") or "").strip()
-                err_type = str(err_obj.get("type") or "").strip()
-                err_msg = str(err_obj.get("message") or "").strip()
-            else:
-                err_code = str(parsed.get("code") or parsed.get("status") or "").strip()
-                err_type = str(parsed.get("type") or "").strip()
-                err_msg = str(
-                    parsed.get("message")
-                    or parsed.get("detail")
-                    or (err_obj if isinstance(err_obj, str) else "")
-                    or stripped
-                ).strip()
+    data = parsed if isinstance(parsed, Mapping) else None
+    non_json = data is None
+    err_code, err_type, err_msg = extract_http_error_fields(stripped, data)
     cat = classify_http_error_category(
         status,
         non_json=non_json,

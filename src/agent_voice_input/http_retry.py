@@ -87,8 +87,15 @@ _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS: tuple[str, ...] = (
     "payment required",
     "arrearage",
 )
-_EXPLICIT_BILLING_ADVISORY_TOKENS: tuple[str, ...] = (
-    "check your plan and billing",
+_EXPLICIT_QUOTA_EXHAUSTED_PROSE_TOKENS: tuple[str, ...] = (
+    "exceeded your current quota",
+)
+_EXPLICIT_ZERO_LIMIT_RE = re.compile(r"\blimit\s*:\s*0(?![0-9.])")
+_RECOVERABLE_RATE_LIMIT_HINT_RE = re.compile(
+    r"\b(?:rate[\s_-]?limit|requests?\s+per\s+(?:min(?:ute)?|sec(?:ond)?|hour|day)"
+    r"|tokens?\s+per\s+(?:min(?:ute)?|sec(?:ond)?|hour|day)"
+    r"|too\s+many\s+requests|please\s+retry\s+in|retry[\s_-]?after|retry\s+in\s+\d)\b"
+    r"|\blimit\s*:\s*[1-9]\d*\b"
 )
 _EXPLICIT_RATE_LIMIT_CODES: frozenset[str] = frozenset(
     {
@@ -102,6 +109,93 @@ _EXPLICIT_RATE_LIMIT_CODES: frozenset[str] = frozenset(
 )
 
 
+def _pick_error_code(code_val: Any, status_val: Any) -> str:
+    code_s = "" if code_val is None or isinstance(code_val, bool) else str(code_val).strip()
+    status_s = "" if status_val is None or isinstance(status_val, bool) else str(status_val).strip()
+    if code_s and not code_s.isdigit():
+        return code_s
+    if status_s and not status_s.isdigit():
+        return status_s
+    return code_s or status_s
+
+
+def extract_http_error_fields(
+    raw_text: str = "",
+    data: Mapping[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """Extract ``(error_code, error_type, error_message)`` from a JSON mapping or plain-text body."""
+    if isinstance(data, Mapping) and data:
+        raw_err = data.get("error")
+        if not raw_err:
+            choices = data.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+                raw_err = choices[0].get("error")
+        if isinstance(raw_err, Mapping):
+            err_code = _pick_error_code(
+                raw_err.get("code") if raw_err.get("code") is not None else data.get("code"),
+                raw_err.get("status") if raw_err.get("status") is not None else data.get("status"),
+            )
+            err_type = str(raw_err.get("type") or data.get("type") or "").strip()
+            err_msg = str(
+                raw_err.get("message")
+                or raw_err.get("detail")
+                or data.get("message")
+                or ""
+            ).strip()
+            return err_code, err_type, err_msg
+        err_code = _pick_error_code(data.get("code"), data.get("status"))
+        err_type = str(data.get("type") or "").strip()
+        if isinstance(raw_err, str) and raw_err.strip():
+            err_msg = raw_err.strip()
+        else:
+            detail = data.get("detail")
+            if isinstance(detail, Mapping):
+                err_msg = str(detail.get("message") or detail.get("detail") or "").strip()
+            elif isinstance(detail, str) and detail.strip():
+                err_msg = detail.strip()
+            else:
+                raw_data = data.get("_data")
+                err_msg = str(
+                    data.get("message")
+                    or (raw_data if isinstance(raw_data, str) else "")
+                    or ""
+                ).strip()
+        if not err_msg and raw_err is not None and not isinstance(raw_err, bool):
+            err_msg = str(raw_err).strip()
+        return err_code, err_type, err_msg
+    return "", "", str(raw_text or "").strip()
+
+
+def _explicit_billing_exhaustion_category(
+    error_message: str = "",
+    *,
+    error_code: str = "",
+    error_type: str = "",
+) -> str:
+    """Return ``'insufficient_quota'`` / ``'insufficient_balance'`` for unambiguous exhaustion, else ``''``."""
+    code_low = str(error_code or "").strip().lower()
+    type_low = str(error_type or "").strip().lower()
+    msg_low = str(error_message or "").strip().lower()
+    combined = f"{code_low} {type_low} {msg_low}"
+    if any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_QUOTA_TOKENS) or (
+        _EXPLICIT_ZERO_LIMIT_RE.search(combined) is not None
+    ):
+        return "insufficient_quota"
+    if any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS):
+        return "insufficient_balance"
+    if (
+        code_low in _EXPLICIT_RATE_LIMIT_CODES
+        or type_low in _EXPLICIT_RATE_LIMIT_CODES
+        or code_low == "resource_exhausted"
+        or type_low == "resource_exhausted"
+    ):
+        return ""
+    if any(tok in combined for tok in _EXPLICIT_QUOTA_EXHAUSTED_PROSE_TOKENS):
+        if _RECOVERABLE_RATE_LIMIT_HINT_RE.search(combined) is None:
+            return "insufficient_quota"
+    return ""
+
+
 def is_explicit_billing_exhaustion(
     error_message: str = "",
     *,
@@ -109,17 +203,13 @@ def is_explicit_billing_exhaustion(
     error_type: str = "",
 ) -> bool:
     """Return True when structured fields or text unambiguously indicate exhausted balance/quota."""
-    code_low = str(error_code or "").strip().lower()
-    type_low = str(error_type or "").strip().lower()
-    msg_low = str(error_message or "").strip().lower()
-    combined = f"{code_low} {type_low} {msg_low}"
-    if any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_QUOTA_TOKENS) or any(
-        tok in combined for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS
-    ):
-        return True
-    if code_low in _EXPLICIT_RATE_LIMIT_CODES:
-        return False
-    return any(tok in combined for tok in _EXPLICIT_BILLING_ADVISORY_TOKENS)
+    return bool(
+        _explicit_billing_exhaustion_category(
+            error_message,
+            error_code=error_code,
+            error_type=error_type,
+        )
+    )
 
 
 def _has_explicit_billing_exhaustion(text: str) -> bool:
@@ -185,6 +275,8 @@ def classify_http_failure(
     retry_after = parse_retry_after(headers)
 
     if non_json:
+        if is_explicit_billing_exhaustion(api_msg, error_code=api_code):
+            return "never", None, False
         if status == 429:
             return "rate_limit", retry_after, False
         if status in _NON_RETRYABLE_HTTP_STATUSES:
@@ -208,17 +300,14 @@ def classify_http_failure(
         return "never", None, False
 
     if prov == "dashscope":
-        raw_err = payload.get("error")
-        err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-        code_str = str(
-            api_code or payload.get("code") or err_dict.get("code") or err_dict.get("type") or ""
-        ).strip()
-        msg_str = str(
-            api_msg or payload.get("message") or err_dict.get("message") or ""
-        ).lower()
-        code_low = code_str.lower()
-        if is_explicit_billing_exhaustion(msg_str, error_code=code_low) or any(
-            perm in code_low or perm in msg_str
+        if status == 402:
+            return "never", None, False
+        ext_code, ext_type, ext_msg = extract_http_error_fields(api_msg, payload)
+        code_low = (api_code or ext_code).strip().lower()
+        type_low = ext_type.strip().lower()
+        msg_str = (api_msg or ext_msg).strip().lower()
+        if is_explicit_billing_exhaustion(msg_str, error_code=code_low, error_type=type_low) or any(
+            perm in code_low or perm in type_low or perm in msg_str
             for perm in ("arrearage", "allocationquota", "freetieronly", "invalidapikey")
         ):
             return "never", None, False
@@ -228,6 +317,9 @@ def classify_http_failure(
             or code_low.startswith("throttling")
             or "rate_limit" in code_low
             or "ratelimit" in code_low
+            or "rate_limit" in type_low
+            or "ratelimit" in type_low
+            or "throttl" in type_low
             or "requests rate limit" in msg_str
         ):
             return "rate_limit", retry_after, is_conc
@@ -245,9 +337,12 @@ def classify_http_failure(
             return "never", None, False
         raw_err = payload.get("error")
         err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-        g_status = str(err_dict.get("status") or "").strip().upper()
         g_code = err_dict.get("code")
-        g_msg = str(err_dict.get("message") or "").lower()
+        ext_code, ext_type, ext_msg = extract_http_error_fields(api_msg, payload)
+        g_status = (str(err_dict.get("status") or "").strip() or ext_code).upper()
+        g_msg = (ext_msg or api_msg).lower()
+        if status == 402 or g_code == 402:
+            return "never", None, False
         if g_status in (
             "INVALID_ARGUMENT",
             "PERMISSION_DENIED",
@@ -256,7 +351,7 @@ def classify_http_failure(
             "FAILED_PRECONDITION",
         ):
             return "never", None, False
-        if "limit: 0" in g_msg or is_explicit_billing_exhaustion(g_msg, error_code=g_status):
+        if is_explicit_billing_exhaustion(g_msg, error_code=g_status, error_type=ext_type):
             return "never", None, False
         if status == 429 or g_code == 429 or g_status == "RESOURCE_EXHAUSTED":
             return "rate_limit", retry_after, ("concurrent" in g_msg)
@@ -280,9 +375,10 @@ def classify_http_failure(
         raw_err = choice0.get("error")
     err_dict = raw_err if isinstance(raw_err, Mapping) else {}
     err_code = err_dict.get("code")
-    err_code_low = str(err_code or "").strip().lower()
-    err_type = str(err_dict.get("type") or "").strip().lower()
-    err_msg = str(err_dict.get("message") or raw_err or "").lower()
+    ext_code, ext_type, ext_msg = extract_http_error_fields(api_msg, payload)
+    err_code_low = (api_code or ext_code).strip().lower()
+    err_type = ext_type.strip().lower()
+    err_msg = (ext_msg or api_msg).lower()
     meta = err_dict.get("metadata")
     meta_type = str(meta.get("error_type") or "").strip().lower() if isinstance(meta, Mapping) else ""
     finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
@@ -359,9 +455,11 @@ def classify_http_response_rate_limit(
     data: Mapping[str, Any] = {}
     non_json = False
     stripped = body.strip()
+    decoded = ""
     if stripped:
+        decoded = stripped.decode("utf-8", errors="replace")
         try:
-            parsed = json.loads(stripped.decode("utf-8", errors="replace"))
+            parsed = json.loads(decoded)
             if isinstance(parsed, Mapping):
                 data = parsed
             else:
@@ -382,6 +480,8 @@ def classify_http_response_rate_limit(
             if not api_msg and stripped:
                 api_msg = stripped[:512].decode("utf-8", errors="replace").strip()
         non_json = non_json and not api_code
+    elif non_json and decoded and not api_msg:
+        api_msg = decoded.strip()
 
     rkind, rafter, is_conc = classify_http_failure(
         prov,
@@ -435,6 +535,10 @@ def classify_http_error_category(
             return "not_found"
         if status == 413:
             return "payload_too_large"
+        if billing_cat := _explicit_billing_exhaustion_category(
+            error_message, error_code=error_code, error_type=error_type
+        ):
+            return billing_cat
         if status == 429:
             return "rate_limited"
         if status in (408, 504):
@@ -456,15 +560,13 @@ def classify_http_error_category(
         return "unauthorized"
     if "subscription_sharing_usage_limit_exceeded" in combined:
         return "quota_exceeded"
-    if any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_QUOTA_TOKENS):
-        return "insufficient_quota"
-    if status == 402 or any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS):
+    if billing_cat := _explicit_billing_exhaustion_category(
+        msg_low, error_code=code_low, error_type=type_low
+    ):
+        return billing_cat
+    if status == 402:
         return "insufficient_balance"
-    if code_low in _EXPLICIT_RATE_LIMIT_CODES:
-        return "rate_limited"
-    if any(tok in combined for tok in _EXPLICIT_BILLING_ADVISORY_TOKENS):
-        return "insufficient_balance"
-    if type_low in _EXPLICIT_RATE_LIMIT_CODES:
+    if code_low in _EXPLICIT_RATE_LIMIT_CODES or type_low in _EXPLICIT_RATE_LIMIT_CODES:
         return "rate_limited"
     if any(
         tok in combined

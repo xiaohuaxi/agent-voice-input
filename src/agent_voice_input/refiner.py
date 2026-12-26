@@ -30,6 +30,7 @@ from .config import (
 from .http_retry import (
     classify_http_error_category,
     classify_http_failure,
+    extract_http_error_fields,
     format_http_error_summary,
 )
 from .http_transport import (
@@ -168,15 +169,22 @@ class GeminiRefiner(_HttpTransportRefiner):
             except ValueError:
                 data, non_json = {}, True
             if non_json or resp.status != 200 or (data.get("error") and not data.get("candidates")):
-                raw_err = data.get("error") if isinstance(data, Mapping) else None
-                err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-                err_code = str(err_dict.get("status") or err_dict.get("code") or "").strip()
-                err_msg = str(err_dict.get("message") or "").strip()
-                rkind, rafter, is_conc = classify_http_failure("gemini", resp.status, resp.headers, data, non_json=non_json)
+                raw_txt = resp.text().strip() if non_json else ""
+                err_code, err_type, err_msg = extract_http_error_fields(raw_txt, data)
+                rkind, rafter, is_conc = classify_http_failure(
+                    "gemini",
+                    resp.status,
+                    resp.headers,
+                    data,
+                    non_json=non_json,
+                    api_code=err_code,
+                    api_msg=err_msg,
+                )
                 cat = classify_http_error_category(
                     resp.status,
                     non_json=non_json,
                     error_code=err_code,
+                    error_type=err_type,
                     error_message=err_msg,
                     retry_kind=rkind,
                 )
@@ -358,13 +366,18 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
                 data, non_json = {}, True
             compat_err = None if non_json else extract_openai_compat_error(data)
             if non_json or resp.status != 200 or compat_err is not None:
-                raw_err = compat_err[0] if compat_err is not None else (data.get("error") if isinstance(data, Mapping) else None)
-                err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-                err_code = str(err_dict.get("code") or "").strip()
-                err_type = str(err_dict.get("type") or "").strip()
-                raw_msg = compat_err[1] if compat_err is not None else (str(err_dict.get("message") or "") if err_dict else resp.text())
+                raw_txt = resp.text().strip() if non_json else ""
+                err_code, err_type, raw_msg = extract_http_error_fields(raw_txt, data)
+                if not raw_msg and compat_err is not None:
+                    raw_msg = compat_err[1]
                 rkind, rafter, is_conc = classify_http_failure(
-                    self.provider_name, resp.status, resp.headers, data, non_json=non_json
+                    self.provider_name,
+                    resp.status,
+                    resp.headers,
+                    data,
+                    non_json=non_json,
+                    api_code=err_code,
+                    api_msg=raw_msg,
                 )
                 cat = classify_http_error_category(
                     resp.status,

@@ -77,6 +77,7 @@ from .hotwords_budget import (
 )
 from .http_retry import (
     classify_http_error_category,
+    extract_http_error_fields,
     format_http_error_summary,
     make_rate_pacer_key,
 )
@@ -406,32 +407,21 @@ class DashScopeAsrProvider(BaseAsrProvider):
         try:
             data = resp.json()
         except ValueError:
-            cat = classify_http_error_category(resp.status, non_json=True)
+            raw_txt = resp.text().strip()
+            cat = classify_http_error_category(resp.status, non_json=True, error_message=raw_txt)
             raise self._fail_http(
                 format_http_error_summary(resp.status, cat, prefix="DashScope compatible-mode"),
                 resp,
                 extra_secrets=(secret,),
                 non_json=True,
+                api_msg=raw_txt,
             ) from None
 
         compat_err = extract_openai_compat_error(data)
         if resp.status != 200 or compat_err is not None:
-            raw_err = compat_err[0] if compat_err is not None else data.get("error")
-            err_msg = (
-                compat_err[1]
-                if compat_err is not None
-                else (
-                    str(raw_err.get("message") or data)
-                    if isinstance(raw_err, dict)
-                    else str(raw_err or data)
-                )
-            )
-            err_code = (
-                str(raw_err.get("code") or "")
-                if isinstance(raw_err, Mapping)
-                else str(data.get("code") or "")
-            )
-            err_type = str(raw_err.get("type") or "") if isinstance(raw_err, Mapping) else ""
+            err_code, err_type, err_msg = extract_http_error_fields("", data)
+            if not err_msg and compat_err is not None:
+                err_msg = compat_err[1]
             if err_code == "ASR_RESPONSE_HAVE_NO_WORDS" or "ASR_RESPONSE_HAVE_NO_WORDS" in err_msg:
                 return ""
             cat = classify_http_error_category(
@@ -498,12 +488,14 @@ class DashScopeAsrProvider(BaseAsrProvider):
         try:
             data = resp.json()
         except ValueError:
-            cat = classify_http_error_category(resp.status, non_json=True)
+            raw_txt = resp.text().strip()
+            cat = classify_http_error_category(resp.status, non_json=True, error_message=raw_txt)
             raise self._fail_http(
                 format_http_error_summary(resp.status, cat, prefix="DashScope multimodal-generation"),
                 resp,
                 extra_secrets=(secret,),
                 non_json=True,
+                api_msg=raw_txt,
             ) from None
 
         code = str(data.get("code") or "")
@@ -512,18 +504,20 @@ class DashScopeAsrProvider(BaseAsrProvider):
             return ""
 
         if resp.status != 200 or (code and not data.get("output")):
+            err_code, err_type, err_msg = extract_http_error_fields("", data)
             cat = classify_http_error_category(
                 resp.status,
-                error_code=code,
-                error_message=message,
+                error_code=err_code or code,
+                error_type=err_type,
+                error_message=err_msg or message,
             )
             raise self._fail_http(
                 format_http_error_summary(resp.status, cat, prefix="DashScope multimodal-generation"),
                 resp,
                 data,
                 extra_secrets=(secret,),
-                api_code=code,
-                api_msg=message,
+                api_code=err_code or code,
+                api_msg=err_msg or message,
             )
 
         output = data.get("output")
@@ -736,22 +730,22 @@ class GeminiAudioProvider(BaseAsrProvider):
             try:
                 data = resp.json()
             except ValueError:
-                cat = classify_http_error_category(resp.status, non_json=True)
+                raw_txt = resp.text().strip()
+                cat = classify_http_error_category(resp.status, non_json=True, error_message=raw_txt)
                 raise self._fail_http(
                     format_http_error_summary(resp.status, cat, prefix="Gemini generateContent"),
                     resp,
                     extra_secrets=(cred.value,),
                     non_json=True,
+                    api_msg=raw_txt,
                 ) from None
 
             if resp.status != 200 or (data.get("error") and not data.get("candidates")):
-                raw_err = data.get("error")
-                err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-                err_code = str(err_dict.get("status") or err_dict.get("code") or "").strip()
-                err_msg = str(err_dict.get("message") or "").strip()
+                err_code, err_type, err_msg = extract_http_error_fields("", data)
                 cat = classify_http_error_category(
                     resp.status,
                     error_code=err_code,
+                    error_type=err_type,
                     error_message=err_msg,
                 )
                 raise self._fail_http(
@@ -759,6 +753,8 @@ class GeminiAudioProvider(BaseAsrProvider):
                     resp,
                     data,
                     extra_secrets=(cred.value,),
+                    api_code=err_code,
+                    api_msg=err_msg,
                 )
 
             usage_box[0] = _extract_gemini_usage(data)
@@ -1112,11 +1108,8 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
                 except ValueError:
                     err_data = {}
                     non_json = True
-                raw_err = err_data.get("error") if isinstance(err_data, Mapping) else None
-                err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-                err_code = str(err_dict.get("code") or "").strip()
-                err_type = str(err_dict.get("type") or "").strip()
-                err_msg = str(err_dict.get("message") or "").strip()
+                raw_txt = resp.text().strip() if non_json else ""
+                err_code, err_type, err_msg = extract_http_error_fields(raw_txt, err_data)
                 cat = classify_http_error_category(
                     resp.status,
                     non_json=non_json,
@@ -1132,12 +1125,15 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
                     err_data,
                     extra_secrets=secrets,
                     non_json=non_json,
+                    api_code=err_code,
+                    api_msg=err_msg,
                 )
 
             try:
                 data = resp.json()
             except ValueError:
-                cat = classify_http_error_category(resp.status, non_json=True)
+                raw_txt = resp.text().strip()
+                cat = classify_http_error_category(resp.status, non_json=True, error_message=raw_txt)
                 raise self._fail_http(
                     format_http_error_summary(
                         resp.status, cat, prefix=f"{self.provider_name} audio/transcriptions"
@@ -1145,14 +1141,11 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
                     resp,
                     extra_secrets=secrets,
                     non_json=True,
+                    api_msg=raw_txt,
                 ) from None
 
             if data.get("error"):
-                raw_err = data.get("error")
-                err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-                err_code = str(err_dict.get("code") or "").strip()
-                err_type = str(err_dict.get("type") or "").strip()
-                err_msg = str(err_dict.get("message") or raw_err or "").strip()
+                err_code, err_type, err_msg = extract_http_error_fields("", data)
                 cat = classify_http_error_category(
                     resp.status,
                     error_code=err_code,
@@ -1166,6 +1159,8 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
                     resp,
                     data,
                     extra_secrets=secrets,
+                    api_code=err_code,
+                    api_msg=err_msg,
                 )
 
             raw_text = data.get("text")
@@ -1333,16 +1328,11 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
                 except ValueError:
                     err_data = {}
                     non_json = True
+                raw_txt = resp.text().strip() if non_json else ""
                 compat_err = extract_openai_compat_error(err_data) if err_data else None
-                raw_err = compat_err[0] if compat_err is not None else (err_data.get("error") if isinstance(err_data, Mapping) else None)
-                err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-                err_code = str(err_dict.get("code") or err_data.get("code") or "").strip() if isinstance(err_data, Mapping) else ""
-                err_type = str(err_dict.get("type") or "").strip()
-                raw_err_msg = (
-                    compat_err[1]
-                    if compat_err is not None
-                    else str(err_data.get("message") or "")
-                )
+                err_code, err_type, raw_err_msg = extract_http_error_fields(raw_txt, err_data)
+                if not raw_err_msg and compat_err is not None:
+                    raw_err_msg = compat_err[1]
                 cat = classify_http_error_category(
                     resp.status,
                     non_json=non_json,
@@ -1356,6 +1346,8 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
                     err_data,
                     extra_secrets=secrets,
                     non_json=non_json,
+                    api_code=err_code,
+                    api_msg=raw_err_msg,
                 )
 
             try:
@@ -1377,11 +1369,7 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
             data: dict[str, Any] = raw_json
 
             if data.get("error"):
-                raw_err = data.get("error")
-                err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-                err_code = str(err_dict.get("code") or "").strip()
-                err_type = str(err_dict.get("type") or "").strip()
-                raw_msg = str(err_dict.get("message") or (raw_err if isinstance(raw_err, str) else "")).strip()
+                err_code, err_type, raw_msg = extract_http_error_fields("", data)
                 cat = classify_http_error_category(
                     resp.status,
                     error_code=err_code,
@@ -1393,6 +1381,8 @@ class DeepSeekAsrProvider(_BearerProviderMixin):
                     resp,
                     data,
                     extra_secrets=secrets,
+                    api_code=err_code,
+                    api_msg=raw_msg,
                 )
 
             if "text" not in data or not isinstance(data["text"], str):
@@ -1589,7 +1579,8 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             try:
                 data = resp.json()
             except ValueError:
-                cat = classify_http_error_category(resp.status, non_json=True)
+                raw_txt = resp.text().strip()
+                cat = classify_http_error_category(resp.status, non_json=True, error_message=raw_txt)
                 raise self._fail_http(
                     format_http_error_summary(
                         resp.status, cat, prefix=f"{self.provider_name} chat/completions"
@@ -1597,22 +1588,14 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
                     resp,
                     extra_secrets=secrets,
                     non_json=True,
+                    api_msg=raw_txt,
                 ) from None
 
             compat_err = extract_openai_compat_error(data)
             if resp.status != 200 or compat_err is not None:
-                raw_err = compat_err[0] if compat_err is not None else data.get("error")
-                err_msg = (
-                    compat_err[1]
-                    if compat_err is not None
-                    else str(data.get("error") or data)
-                )
-                err_code = (
-                    str(raw_err.get("code") or "")
-                    if isinstance(raw_err, Mapping)
-                    else str(data.get("code") or "")
-                )
-                err_type = str(raw_err.get("type") or "") if isinstance(raw_err, Mapping) else ""
+                err_code, err_type, err_msg = extract_http_error_fields("", data)
+                if not err_msg and compat_err is not None:
+                    err_msg = compat_err[1]
                 cat = classify_http_error_category(
                     resp.status,
                     error_code=err_code,

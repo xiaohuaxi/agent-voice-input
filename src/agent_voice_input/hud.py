@@ -403,7 +403,6 @@ _EXPLICIT_BILLING_TOKENS: tuple[str, ...] = (
     "low credit balance",
     "zero credit balance",
     "no credit balance",
-    "check your plan and billing",
     "arrearage",
 )
 

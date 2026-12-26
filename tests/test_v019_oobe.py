@@ -1136,7 +1136,7 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
                 429,
                 error_message="You exceeded your current quota, please check your plan and billing details.",
             ),
-            "insufficient_balance",
+            "insufficient_quota",
         )
         self.assertEqual(
             _classify_upstream_error(f"HTTP 429 rate_limited: {rl_credit_msg}"),
@@ -1315,6 +1315,602 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             any(lbl == "Fix:" and "quota/rate limits" in val for lbl, val in rows_long_429_rl),
             rows_long_429_rl,
         )
+
+    def test_r4_p1_1_rate_limit_type_and_gemini_recoverable_429_never_misclassified_as_billing(
+        self,
+    ) -> None:
+        """R4 P1-1 regression:
+        Path A: HTTP 429 with only error.type='rate_limit_error' / 'rate_limit_exceeded' plus
+        'check your plan and billing' advisory MUST consistently classify as recoverable rate_limit
+        across cli_ping, DashScope ASR, DashScope Refiner, OpenAI Responses SSE, and HUD.
+        Path B: Gemini HTTP 429 with RESOURCE_EXHAUSTED + limit: 15 + RetryInfo + 'please check
+        your plan and billing details' MUST consistently classify as recoverable rate_limit across
+        Gemini ASR, Gemini Refiner, cli_ping, and HUD; limit: 0 stays permanent billing exhaustion.
+        """
+        from agent_voice_input.asr_providers import DashScopeAsrProvider, GeminiAudioProvider
+        from agent_voice_input.audio_proc import pack_pcm16_mono_wav
+        from agent_voice_input.cli_ping import _run_startup_preflight_ping
+        from agent_voice_input.config import Config, resolve_credentials
+        from agent_voice_input.http_retry import (
+            classify_http_error_category,
+            classify_http_failure,
+            is_explicit_billing_exhaustion,
+            reset_rate_limit_pacers,
+        )
+        from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner
+        from agent_voice_input.refiner_responses import (
+            OpenAIResponsesRefiner,
+            _classify_stream_error_event,
+        )
+
+        reset_rate_limit_pacers()
+        wav = pack_pcm16_mono_wav([2500, -2500] * 4000)
+
+        # --- Path A: error.type="rate_limit_error" and "rate_limit_exceeded" + billing advisory ---
+        for rl_type in ("rate_limit_error", "rate_limit_exceeded"):
+            body_obj = {
+                "error": {
+                    "type": rl_type,
+                    "message": (
+                        "Requests per minute exceeded. "
+                        "Please check your plan and billing for a higher tier. Please retry in 12s."
+                    ),
+                }
+            }
+            body_bytes = json.dumps(body_obj).encode("utf-8")
+
+            self.assertFalse(
+                is_explicit_billing_exhaustion(
+                    body_obj["error"]["message"], error_type=rl_type
+                ),
+                rl_type,
+            )
+            self.assertEqual(
+                classify_http_error_category(
+                    429, error_type=rl_type, error_message=body_obj["error"]["message"]
+                ),
+                "rate_limited",
+                rl_type,
+            )
+            for prov_k in ("dashscope", "openai", "openrouter"):
+                rk, _, _ = classify_http_failure(prov_k, 429, {}, body_obj)
+                self.assertEqual(rk, "rate_limit", (prov_k, rl_type))
+
+            # 1) DashScope startup preflight ping -> quota/rate limits (NOT balance/credits)
+            ds_env = {"DASHSCOPE_API_KEY": f"sk-r4-p1-1-ds-{rl_type}"}
+            cfg_ds = Config()
+            cfg_ds.asr.provider = "dashscope"
+            cfg_ds.asr.model = "qwen3-asr-flash"
+            cfg_ds.asr.max_retries = 1
+            cfg_ds.refiner.provider = "dashscope"
+            cfg_ds.refiner.model = "qwen-plus"
+            cfg_ds.refiner.max_retries = 1
+            creds_ds = resolve_credentials(cfg_ds, ds_env)
+            pipe_ds = {
+                "asr": {"provider": "dashscope", "model": "qwen3-asr-flash", "ready": True},
+                "refiner": {"provider": "off", "model": "", "ready": False, "bypassed": True},
+            }
+            rows_ds = _run_startup_preflight_ping(
+                cfg=cfg_ds,
+                creds=creds_ds,
+                env=ds_env,
+                pipe_info=pipe_ds,
+                transport=lambda _r, b=body_bytes: HttpResponse(
+                    429, {"content-type": "application/json"}, b
+                ),
+                timeout_sec=2.0,
+            )
+            self.assertTrue(
+                any(lbl == "Fix:" and "quota/rate limits" in val for lbl, val in rows_ds),
+                (rl_type, rows_ds),
+            )
+            self.assertFalse(
+                any("balance/credits" in val or "insufficient_balance" in val for _l, val in rows_ds),
+                (rl_type, rows_ds),
+            )
+
+            # 2) DashScope ASR (compatible-mode) -> retries & recovers on 2nd attempt
+            ds_asr_hits = [0]
+
+            def _tx_ds_asr(_req, b=body_bytes, hits=ds_asr_hits):
+                hits[0] += 1
+                if hits[0] == 1:
+                    return HttpResponse(429, {"content-type": "application/json", "retry-after": "0"}, b)
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    b'{"choices":[{"message":{"content":"recovered asr"}}]}',
+                )
+
+            reset_rate_limit_pacers()
+            cfg_ds_compat = Config()
+            cfg_ds_compat.asr.provider = "dashscope"
+            cfg_ds_compat.asr.model = "qwen3-omni-flash"
+            cfg_ds_compat.asr.max_retries = 1
+            ds_asr = DashScopeAsrProvider(
+                cfg_ds_compat,
+                creds_ds,
+                env=ds_env,
+                transport=_tx_ds_asr,
+                sleep_fn=lambda _s: None,
+            )
+            asr_res = ds_asr.transcribe(wav)
+            self.assertEqual(asr_res.text, "recovered asr")
+            self.assertEqual(ds_asr_hits[0], 2)
+
+            # 3) DashScope Refiner -> retries; when exhausted, warning & HUD are quota (NOT billing)
+            reset_rate_limit_pacers()
+            ds_ref_hits = [0]
+
+            def _tx_ds_ref(_req, b=body_bytes, hits=ds_ref_hits):
+                hits[0] += 1
+                return HttpResponse(429, {"content-type": "application/json", "retry-after": "0"}, b)
+
+            ds_ref = OpenAICompatibleRefiner(
+                cfg_ds,
+                creds_ds,
+                provider_name="dashscope",
+                env=ds_env,
+                transport=_tx_ds_ref,
+                sleep_fn=lambda _s: None,
+            )
+            ref_res = ds_ref.refine("原始草稿")
+            self.assertEqual(ds_ref_hits[0], 2)
+            self.assertEqual(ref_res.used_fallback, "asr_draft")
+            self.assertIn("rate_limited", ref_res.warning)
+            self.assertEqual(_classify_upstream_error(ref_res.warning), "quota")
+            self.assertIn("精修额度/限流", format_refiner_fallback_hud_text(ref_res.warning, lang="zh"))
+
+            # 4) OpenAI Responses SSE -> retry_kind='rate_limit', retries and recovers
+            ev_err = _classify_stream_error_event(
+                "openai",
+                {"type": "response.failed", "response": body_obj},
+                "response.failed",
+                {},
+            )
+            self.assertEqual(ev_err.retry_kind, "rate_limit", rl_type)
+            self.assertIn("rate_limited", str(ev_err), rl_type)
+
+            reset_rate_limit_pacers()
+            sse_fail = (
+                "event: response.failed\n"
+                + "data: "
+                + json.dumps({"type": "response.failed", "response": body_obj})
+                + "\n\n"
+            ).encode("utf-8")
+            sse_ok = (
+                "event: response.completed\n"
+                + 'data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"精修成功"}]}]}}\n\n'
+            ).encode("utf-8")
+            sse_hits = [0]
+
+            def _tx_sse(_req, fail_b=sse_fail, ok_b=sse_ok, hits=sse_hits):
+                hits[0] += 1
+                return HttpResponse(
+                    200,
+                    {"content-type": "text/event-stream", "retry-after": "0"},
+                    fail_b if hits[0] == 1 else ok_b,
+                )
+
+            cfg_oai = Config(
+                refiner=RefinerConfig(
+                    provider="openai", api="responses", model="gpt-6-luna", max_retries=1
+                )
+            )
+            oai_env = {"OPENAI_API_KEY": f"sk-r4-p1-1-oai-{rl_type}"}
+            oai_ref = OpenAIResponsesRefiner(
+                cfg_oai,
+                resolve_credentials(cfg_oai, oai_env),
+                env=oai_env,
+                transport=_tx_sse,
+                sleep_fn=lambda _s: None,
+            )
+            try:
+                oai_res = oai_ref.refine("原始草稿")
+            finally:
+                oai_ref.close()
+            self.assertEqual(sse_hits[0], 2, rl_type)
+            self.assertEqual(oai_res.text, "精修成功", rl_type)
+
+        # --- Path B: Gemini 429 RESOURCE_EXHAUSTED + limit: 15 + RetryInfo + billing advisory ---
+        for gem_msg in (
+            (
+                "Quota exceeded for quota metric 'Generate Content API requests per minute', "
+                "limit: 15. Please retry in 12s. Please check your plan and billing details."
+            ),
+            (
+                "You exceeded your current quota, please check your plan and billing details. "
+                "For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits.\n"
+                "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, "
+                "limit: 15\nPlease retry in 12s."
+            ),
+        ):
+            gem_payload = {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": gem_msg,
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "12s",
+                        }
+                    ],
+                }
+            }
+            gem_bytes = json.dumps(gem_payload).encode("utf-8")
+            rk_gem, _, _ = classify_http_failure("gemini", 429, {}, gem_payload)
+            self.assertEqual(rk_gem, "rate_limit", gem_msg)
+            self.assertEqual(
+                classify_http_error_category(
+                    429, error_code="RESOURCE_EXHAUSTED", error_message=gem_msg
+                ),
+                "rate_limited",
+                gem_msg,
+            )
+
+            gem_env = {"GEMINI_API_KEY": "sk-r4-p1-1-gemini-test"}
+            cfg_gem = Config()
+            cfg_gem.asr.provider = "gemini"
+            cfg_gem.asr.max_retries = 1
+            cfg_gem.refiner.provider = "gemini"
+            cfg_gem.refiner.max_retries = 1
+            creds_gem = resolve_credentials(cfg_gem, gem_env)
+
+            # Gemini startup preflight ping -> quota/rate limits (NOT balance/credits)
+            pipe_gem = {
+                "asr": {"provider": "gemini", "model": cfg_gem.asr.effective_model("gemini"), "ready": True},
+                "refiner": {"provider": "off", "model": "", "ready": False, "bypassed": True},
+            }
+            rows_gem = _run_startup_preflight_ping(
+                cfg=cfg_gem,
+                creds=creds_gem,
+                env=gem_env,
+                pipe_info=pipe_gem,
+                transport=lambda _r, b=gem_bytes: HttpResponse(
+                    429, {"content-type": "application/json"}, b
+                ),
+                timeout_sec=2.0,
+            )
+            self.assertTrue(
+                any(lbl == "Fix:" and "quota/rate limits" in val for lbl, val in rows_gem),
+                rows_gem,
+            )
+            self.assertFalse(
+                any("balance/credits" in val or "insufficient_" in val for _l, val in rows_gem),
+                rows_gem,
+            )
+
+            # Gemini ASR -> retries & recovers
+            reset_rate_limit_pacers()
+            gem_asr_hits = [0]
+
+            def _tx_gem_asr(_req, b=gem_bytes, hits=gem_asr_hits):
+                hits[0] += 1
+                if hits[0] == 1:
+                    return HttpResponse(429, {"content-type": "application/json", "retry-after": "0"}, b)
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    b'{"candidates":[{"content":{"parts":[{"text":"gemini ok"}]}}]}',
+                )
+
+            gem_asr = GeminiAudioProvider(
+                cfg_gem, creds_gem, env=gem_env, transport=_tx_gem_asr, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(gem_asr.transcribe(wav).text, "gemini ok")
+            self.assertEqual(gem_asr_hits[0], 2)
+
+            # Gemini Refiner -> retries & recovers
+            reset_rate_limit_pacers()
+            gem_ref_hits = [0]
+
+            def _tx_gem_ref(_req, b=gem_bytes, hits=gem_ref_hits):
+                hits[0] += 1
+                if hits[0] == 1:
+                    return HttpResponse(429, {"content-type": "application/json", "retry-after": "0"}, b)
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    b'{"candidates":[{"content":{"parts":[{"text":"gemini refined"}]}}]}',
+                )
+
+            gem_ref = GeminiRefiner(
+                cfg_gem, creds_gem, env=gem_env, transport=_tx_gem_ref, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(gem_ref.refine("raw draft").text, "gemini refined")
+            self.assertEqual(gem_ref_hits[0], 2)
+
+        # Contrast: Gemini RESOURCE_EXHAUSTED with limit: 0 stays permanent exhaustion (1 attempt, billing)
+        gem_zero_payload = {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "You exceeded your current quota, please check your plan and billing details. Quota metric limit: 0",
+            }
+        }
+        gem_zero_bytes = json.dumps(gem_zero_payload).encode("utf-8")
+        self.assertEqual(classify_http_failure("gemini", 429, {}, gem_zero_payload)[0], "never")
+        self.assertEqual(
+            classify_http_error_category(
+                429, error_code="RESOURCE_EXHAUSTED", error_message=gem_zero_payload["error"]["message"]
+            ),
+            "insufficient_quota",
+        )
+        gem_env0 = {"GEMINI_API_KEY": "sk-r4-p1-1-gemini-zero"}
+        cfg_gem0 = Config()
+        cfg_gem0.asr.provider = "gemini"
+        cfg_gem0.asr.max_retries = 2
+        cfg_gem0.refiner.provider = "gemini"
+        cfg_gem0.refiner.max_retries = 2
+        creds_gem0 = resolve_credentials(cfg_gem0, gem_env0)
+
+        reset_rate_limit_pacers()
+        zero_asr_hits = [0]
+        gem_asr0 = GeminiAudioProvider(
+            cfg_gem0,
+            creds_gem0,
+            env=gem_env0,
+            transport=lambda _r: (
+                zero_asr_hits.__setitem__(0, zero_asr_hits[0] + 1)
+                or HttpResponse(429, {"content-type": "application/json"}, gem_zero_bytes)
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(AsrError) as cm_gem0:
+            gem_asr0.transcribe(wav)
+        self.assertEqual(zero_asr_hits[0], 1)
+        self.assertEqual(_classify_upstream_error(str(cm_gem0.exception)), "billing")
+
+        reset_rate_limit_pacers()
+        zero_ref_hits = [0]
+        gem_ref0 = GeminiRefiner(
+            cfg_gem0,
+            creds_gem0,
+            env=gem_env0,
+            transport=lambda _r: (
+                zero_ref_hits.__setitem__(0, zero_ref_hits[0] + 1)
+                or HttpResponse(429, {"content-type": "application/json"}, gem_zero_bytes)
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        res_gem0 = gem_ref0.refine("raw draft")
+        self.assertEqual(zero_ref_hits[0], 1)
+        self.assertEqual(_classify_upstream_error(res_gem0.warning), "billing")
+
+        rows_gem0 = _run_startup_preflight_ping(
+            cfg=cfg_gem0,
+            creds=creds_gem0,
+            env=gem_env0,
+            pipe_info={
+                "asr": {"provider": "gemini", "model": cfg_gem0.asr.effective_model("gemini"), "ready": True},
+                "refiner": {"provider": "off", "model": "", "ready": False, "bypassed": True},
+            },
+            transport=lambda _r: HttpResponse(429, {"content-type": "application/json"}, gem_zero_bytes),
+            timeout_sec=2.0,
+        )
+        self.assertTrue(
+            any(lbl == "Fix:" and "balance/credits" in val for lbl, val in rows_gem0),
+            rows_gem0,
+        )
+        reset_rate_limit_pacers()
+
+    def test_r4_p1_2_plaintext_and_string_error_429_billing_fail_fast_and_align_hud(
+        self,
+    ) -> None:
+        """R4 P1-2 regression: HTTP 429 plain-text 'Insufficient balance' and string-valued JSON
+        '{"error": "Insufficient balance"}' MUST classify as retry_kind='never' (1 attempt only,
+        no rate-limit pacer activation) and consistent 'insufficient_balance' / 'billing' across
+        ASR, Refiner, Responses API, cli_ping, and HUD.
+        """
+        from agent_voice_input.asr_providers import (
+            DashScopeAsrProvider,
+            GeminiAudioProvider,
+            OpenRouterASRProvider,
+        )
+        from agent_voice_input.audio_proc import pack_pcm16_mono_wav
+        from agent_voice_input.cli_ping import _run_startup_preflight_ping
+        from agent_voice_input.config import Config, resolve_credentials
+        from agent_voice_input.http_retry import (
+            classify_http_error_category,
+            classify_http_failure,
+            classify_http_response_rate_limit,
+            reset_rate_limit_pacers,
+        )
+        from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner
+        from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
+
+        reset_rate_limit_pacers()
+        wav = pack_pcm16_mono_wav([2500, -2500] * 4000)
+
+        # Direct unit checks on http_retry single entry
+        self.assertEqual(
+            classify_http_failure("openrouter", 429, {}, non_json=True, api_msg="Insufficient balance")[0],
+            "never",
+        )
+        self.assertEqual(
+            classify_http_error_category(429, non_json=True, error_message="Insufficient balance"),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit("openrouter", 429, {}, b"Insufficient balance"),
+            (False, None, False),
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit(
+                "openrouter", 429, {}, b'{"error":"Insufficient balance"}'
+            ),
+            (False, None, False),
+        )
+        self.assertTrue(
+            classify_http_response_rate_limit("openrouter", 429, {}, b"Too Many Requests")[0]
+        )
+
+        or_env = {"OPENROUTER_API_KEY": "sk-r4-p1-2-or"}
+        cfg_or = Config()
+        cfg_or.asr.provider = "openrouter"
+        cfg_or.asr.max_retries = 1
+        cfg_or.refiner.provider = "openrouter"
+        cfg_or.refiner.max_retries = 1
+        creds_or = resolve_credentials(cfg_or, or_env)
+        pipe_or = {
+            "asr": {"provider": "openrouter", "model": "openai/gpt-audio-mini", "ready": True},
+            "refiner": {"provider": "off", "model": "", "ready": False, "bypassed": True},
+        }
+
+        for label, ctype, body_b in (
+            ("plain_text", "text/plain", b"Insufficient balance"),
+            ("json_string_error", "application/json", b'{"error":"Insufficient balance"}'),
+            ("json_bare_string", "application/json", b'"Insufficient balance"'),
+        ):
+            with self.subTest(case=label):
+                reset_rate_limit_pacers()
+                # 1) OpenRouter ASR: MUST make exactly 1 request (not 6!), summary & HUD = billing
+                asr_hits = [0]
+
+                def _tx_asr(_r, ct=ctype, b=body_b, box=asr_hits):
+                    box[0] += 1
+                    return HttpResponse(429, {"content-type": ct}, b)
+
+                asr_p = OpenRouterASRProvider(
+                    cfg_or, creds_or, env=or_env, transport=_tx_asr, sleep_fn=lambda _s: None
+                )
+                with self.assertRaises(AsrError) as cm_asr:
+                    asr_p.transcribe(wav)
+                self.assertEqual(asr_hits[0], 1, label)
+                self.assertIn("insufficient_balance", str(cm_asr.exception), label)
+                self.assertEqual(_classify_upstream_error(str(cm_asr.exception)), "billing", label)
+                self.assertIn("语音余额不足", format_asr_error_hud_text(str(cm_asr.exception), lang="zh"))
+
+                # 2) OpenAI-compatible Refiner: MUST make exactly 1 request (not 2!), warning & HUD = billing
+                reset_rate_limit_pacers()
+                ref_hits = [0]
+
+                def _tx_ref(_r, ct=ctype, b=body_b, box=ref_hits):
+                    box[0] += 1
+                    return HttpResponse(429, {"content-type": ct}, b)
+
+                ref_p = OpenAICompatibleRefiner(
+                    cfg_or,
+                    creds_or,
+                    provider_name="openrouter",
+                    env=or_env,
+                    transport=_tx_ref,
+                    sleep_fn=lambda _s: None,
+                )
+                ref_res = ref_p.refine("hello world")
+                self.assertEqual(ref_hits[0], 1, label)
+                self.assertEqual(ref_res.used_fallback, "asr_draft")
+                self.assertIn("insufficient_balance", ref_res.warning, label)
+                self.assertEqual(_classify_upstream_error(ref_res.warning), "billing", label)
+                self.assertIn("精修余额不足", format_refiner_fallback_hud_text(ref_res.warning, lang="zh"))
+
+                # 3) cli_ping startup preflight: MUST classify as billing (balance/credits)
+                rows = _run_startup_preflight_ping(
+                    cfg=cfg_or,
+                    creds=creds_or,
+                    env=or_env,
+                    pipe_info=pipe_or,
+                    transport=lambda _r, ct=ctype, b=body_b: HttpResponse(
+                        429, {"content-type": ct}, b
+                    ),
+                    timeout_sec=2.0,
+                )
+                self.assertTrue(
+                    any(lbl == "WARN" and "HTTP 429 insufficient_balance" in val for lbl, val in rows),
+                    (label, rows),
+                )
+                self.assertTrue(
+                    any(lbl == "Fix:" and "balance/credits" in val for lbl, val in rows),
+                    (label, rows),
+                )
+
+        # Also verify Gemini ASR/Refiner, DashScope ASR, and Responses API non-200 on plain-text 429
+        reset_rate_limit_pacers()
+        gem_env = {"GEMINI_API_KEY": "sk-r4-p1-2-gem"}
+        cfg_gem = Config()
+        cfg_gem.asr.provider = "gemini"
+        cfg_gem.asr.max_retries = 1
+        cfg_gem.refiner.provider = "gemini"
+        cfg_gem.refiner.max_retries = 1
+        creds_gem = resolve_credentials(cfg_gem, gem_env)
+        g_asr_hits = [0]
+        g_asr = GeminiAudioProvider(
+            cfg_gem,
+            creds_gem,
+            env=gem_env,
+            transport=lambda _r: (
+                g_asr_hits.__setitem__(0, g_asr_hits[0] + 1)
+                or HttpResponse(429, {"content-type": "text/plain"}, b"Insufficient balance")
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(AsrError) as cm_g:
+            g_asr.transcribe(wav)
+        self.assertEqual(g_asr_hits[0], 1)
+        self.assertEqual(_classify_upstream_error(str(cm_g.exception)), "billing")
+
+        g_ref_hits = [0]
+        g_ref = GeminiRefiner(
+            cfg_gem,
+            creds_gem,
+            env=gem_env,
+            transport=lambda _r: (
+                g_ref_hits.__setitem__(0, g_ref_hits[0] + 1)
+                or HttpResponse(429, {"content-type": "text/plain"}, b"Insufficient balance")
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        g_res = g_ref.refine("hello")
+        self.assertEqual(g_ref_hits[0], 1)
+        self.assertEqual(_classify_upstream_error(g_res.warning), "billing")
+
+        ds_env = {"DASHSCOPE_API_KEY": "sk-r4-p1-2-ds"}
+        cfg_ds = Config()
+        cfg_ds.asr.provider = "dashscope"
+        cfg_ds.asr.model = "qwen3-asr-flash"
+        cfg_ds.asr.max_retries = 1
+        ds_hits = [0]
+        ds_asr = DashScopeAsrProvider(
+            cfg_ds,
+            resolve_credentials(cfg_ds, ds_env),
+            env=ds_env,
+            transport=lambda _r: (
+                ds_hits.__setitem__(0, ds_hits[0] + 1)
+                or HttpResponse(429, {"content-type": "text/plain"}, b"Insufficient balance")
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(AsrError) as cm_ds:
+            ds_asr.transcribe(wav)
+        self.assertEqual(ds_hits[0], 1)
+        self.assertEqual(_classify_upstream_error(str(cm_ds.exception)), "billing")
+
+        oai_env = {"OPENAI_API_KEY": "sk-r4-p1-2-oai"}
+        cfg_oai = Config(
+            refiner=RefinerConfig(
+                provider="openai", api="responses", model="gpt-6-luna", max_retries=1
+            )
+        )
+        oai_hits = [0]
+        oai_ref = OpenAIResponsesRefiner(
+            cfg_oai,
+            resolve_credentials(cfg_oai, oai_env),
+            env=oai_env,
+            transport=lambda _r: (
+                oai_hits.__setitem__(0, oai_hits[0] + 1)
+                or HttpResponse(429, {"content-type": "text/plain"}, b"Insufficient balance")
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        try:
+            oai_res = oai_ref.refine("hello")
+        finally:
+            oai_ref.close()
+        self.assertEqual(oai_hits[0], 1)
+        self.assertIn("insufficient_balance", oai_res.warning)
+        self.assertEqual(_classify_upstream_error(oai_res.warning), "billing")
+        reset_rate_limit_pacers()
 
     def test_format_asr_error_hud_text_all_categories_bilingual_and_redacted(self) -> None:
         secret_url = "https://internal.secret.local/v1?token=sk-leak-99999"

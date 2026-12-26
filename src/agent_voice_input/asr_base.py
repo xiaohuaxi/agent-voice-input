@@ -877,6 +877,9 @@ class BaseAsrProvider:
         api_code: str = "",
         api_msg: str = "",
     ) -> AsrError:
+        eff_api_msg = api_msg
+        if non_json and not eff_api_msg and resp.body:
+            eff_api_msg = resp.text().strip()
         rkind, rafter, is_conc = classify_http_failure(
             provider or self.provider_name,
             resp.status,
@@ -884,7 +887,7 @@ class BaseAsrProvider:
             data,
             non_json=non_json,
             api_code=api_code,
-            api_msg=api_msg,
+            api_msg=eff_api_msg,
         )
         secrets = [*self.creds.all_secret_values(), *extra_secrets]
         rreason = _classify_http_retry_reason(

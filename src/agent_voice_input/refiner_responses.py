@@ -1315,7 +1315,13 @@ class OpenAIResponsesRefiner(BaseRefiner):
 
         _ = secrets
         rkind, rafter, is_conc = classify_http_failure(
-            self.provider_name, status, headers, classify_data, non_json=non_json
+            self.provider_name,
+            status,
+            headers,
+            classify_data,
+            non_json=non_json,
+            api_code=err_code,
+            api_msg=err_msg,
         )
         cat = classify_http_error_category(
             status,
