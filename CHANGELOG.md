@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.5] - 2026-12-26
+
+### Fixed
+- **Native Windows remote SSH hardening & process-group reaping (`remote_ssh.py`, `scripts/run_windows_ci_tests.py`, `tests/test_remote_ssh_windows.py`)**:
+  - Added native Windows OpenSSH candidate discovery (`System32\OpenSSH\ssh.exe` and `Program Files\OpenSSH\ssh.exe`) with case-insensitive `PATH`/`SystemRoot`/`ProgramFiles` lookup, guarded POSIX UID and WSL-only hints on Windows, and disabled POSIX `ControlMaster`/`ControlPath` multiplexing on native Windows hosts.
+  - Switched SSH probe subprocesses to `_os_compat.spawn_process_tree()` with dedicated I/O thread pipe ownership and clean process-group reaping that preserves `ControlPersist` background masters on clean exit and external cancel/close while still reaping hung/timed-out process groups so readers observe EOF.
+  - Added `tests/test_remote_ssh_windows.py` and expanded native Windows CI `WINDOWS_CI_TEST_MODULES` to 75/87 modules.
+- **Stateless `transcribe_audio()` ASR provider lifecycle cleanup (`transcribe.py`, `tests/test_transcribe.py`)**:
+  - Ensured `asr_provider.close()` runs in a `finally` block across all return, cancellation, timeout, single-hop rejection, and error paths so provider resources are not leaked.
+- **`codex-cli` ASR `doctor`, `doctor --ping`, and HUD error hints (`cli_doctor.py`, `cli_ping.py`, `hud.py`, `refiner_codex_cli.py`, `tests/test_codex_cli_audio.py`, `tests/test_v019_oobe.py`)**:
+  - Made missing-`codex` diagnostics platform- and `CODEX_BIN`-aware (noting native Windows Microsoft Store ChatGPT/Codex desktop app auto-discovery precedence), routed Stage 1 `asr` ping failure hints separately from Stage 2 `refiner` hints (covering `openai_base_url`, audio-model selection/availability, quota, auth, and missing CLI), aligned `refiner_codex_cli.py` audio-mode auth/config guidance, and added `missing_cli` / `model` ASR HUD error classification and copy.
+- **Cross-platform terminal title parsing parity (`_remote_probe.py`, `session_model.py`, `win_shim.ps1`, `tests/fixtures/title_contract_vectors.json`, `tests/test_title_contract_vectors.py`)**:
+  - Unified structured CLI prefix parsing (`_infer_structured_cli_prefix()` / `_strip_title_prefixes()`) across remote SSH probes and local `session_model.py`, deduplicated Windows PowerShell title prefix/shell checks (`Remove-TitleLeadPrefixes` / `Test-ExplicitWindowsShellTitle`) in `win_shim.ps1`, and expanded shared cross-platform title contract vectors to 58.
+
 ## [0.30.4] - 2026-12-26
 
 ### Fixed
