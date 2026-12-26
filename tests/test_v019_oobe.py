@@ -1912,6 +1912,207 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         self.assertEqual(_classify_upstream_error(oai_res.warning), "billing")
         reset_rate_limit_pacers()
 
+    def test_r5_p1_regex_boundaries_zero_limit_period_and_multidigit_retry_in(
+        self,
+    ) -> None:
+        """R5 P1-1 & P1-2 regression:
+        - 'limit: 0.' (trailing sentence period) MUST stay permanent billing exhaustion (1 request,
+          HUD 'billing'), while 'limit: 0.5' and 'limit: 01' remain non-zero limits.
+        - Multi-digit / decimal / attached-unit 'Retry in 12 seconds.' & 'Retry in 12s.' with
+          'You exceeded your current quota.' MUST classify as recoverable rate_limit (and retry),
+          while explicit zero-limit ('limit: 0.') and explicit billing codes retain priority.
+        """
+        from agent_voice_input.asr_providers import GeminiAudioProvider
+        from agent_voice_input.audio_proc import pack_pcm16_mono_wav
+        from agent_voice_input.config import Config, resolve_credentials
+        from agent_voice_input.http_retry import (
+            classify_http_error_category,
+            classify_http_failure,
+            classify_http_response_rate_limit,
+            is_explicit_billing_exhaustion,
+            reset_rate_limit_pacers,
+        )
+        from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner
+
+        reset_rate_limit_pacers()
+        wav = pack_pcm16_mono_wav([2500, -2500] * 4000)
+
+        # --- P1-1: 'limit: 0.' is permanent billing exhaustion; 'limit: 0.5' & 'limit: 01' are not ---
+        zero_dot_payload = {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota metric limit: 0.",
+            }
+        }
+        zero_dot_bytes = json.dumps(zero_dot_payload).encode("utf-8")
+        self.assertTrue(
+            is_explicit_billing_exhaustion(
+                zero_dot_payload["error"]["message"], error_code="RESOURCE_EXHAUSTED"
+            )
+        )
+        self.assertEqual(classify_http_failure("gemini", 429, {}, zero_dot_payload)[0], "never")
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_code="RESOURCE_EXHAUSTED",
+                error_message=zero_dot_payload["error"]["message"],
+            ),
+            "insufficient_quota",
+        )
+        self.assertEqual(
+            classify_http_response_rate_limit("gemini", 429, {}, zero_dot_bytes),
+            (False, None, False),
+        )
+
+        # Non-zero limits ('limit: 0.5', 'limit: 01') MUST NOT match zero-limit exhaustion
+        for non_zero_msg in ("Quota metric limit: 0.5", "Quota metric limit: 01"):
+            self.assertFalse(
+                is_explicit_billing_exhaustion(non_zero_msg, error_code="RESOURCE_EXHAUSTED"),
+                non_zero_msg,
+            )
+            nz_payload = {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": non_zero_msg,
+                }
+            }
+            self.assertEqual(
+                classify_http_failure("gemini", 429, {}, nz_payload)[0],
+                "rate_limit",
+                non_zero_msg,
+            )
+            self.assertEqual(
+                classify_http_error_category(
+                    429, error_code="RESOURCE_EXHAUSTED", error_message=non_zero_msg
+                ),
+                "rate_limited",
+                non_zero_msg,
+            )
+
+        # Real Gemini ASR + Refiner on 'limit: 0.': strictly 1 request, HUD = billing
+        gem_env = {"GEMINI_API_KEY": "sk-r5-p1-1-gemini-zero-dot"}
+        cfg_gem = Config()
+        cfg_gem.asr.provider = "gemini"
+        cfg_gem.asr.max_retries = 2
+        cfg_gem.refiner.provider = "gemini"
+        cfg_gem.refiner.max_retries = 2
+        creds_gem = resolve_credentials(cfg_gem, gem_env)
+
+        asr_hits = [0]
+        gem_asr = GeminiAudioProvider(
+            cfg_gem,
+            creds_gem,
+            env=gem_env,
+            transport=lambda _r: (
+                asr_hits.__setitem__(0, asr_hits[0] + 1)
+                or HttpResponse(429, {"content-type": "application/json"}, zero_dot_bytes)
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(AsrError) as cm_dot:
+            gem_asr.transcribe(wav)
+        self.assertEqual(asr_hits[0], 1)
+        self.assertEqual(_classify_upstream_error(str(cm_dot.exception)), "billing")
+
+        ref_hits = [0]
+        gem_ref = GeminiRefiner(
+            cfg_gem,
+            creds_gem,
+            env=gem_env,
+            transport=lambda _r: (
+                ref_hits.__setitem__(0, ref_hits[0] + 1)
+                or HttpResponse(429, {"content-type": "application/json"}, zero_dot_bytes)
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        ref_dot_res = gem_ref.refine("raw draft")
+        self.assertEqual(ref_hits[0], 1)
+        self.assertEqual(_classify_upstream_error(ref_dot_res.warning), "billing")
+
+        # --- P1-2: Multi-digit / decimal / attached-unit 'Retry in ...' is recoverable rate_limit ---
+        recoverable_msgs = (
+            "You exceeded your current quota. Retry in 12 seconds.",
+            "You exceeded your current quota. Retry in 12s.",
+            "You exceeded your current quota. Retry in 1.5s.",
+            "You exceeded your current quota. Retry in 500ms.",
+        )
+        for msg in recoverable_msgs:
+            payload = {"error": {"message": msg}}
+            payload_b = json.dumps(payload).encode("utf-8")
+            self.assertFalse(is_explicit_billing_exhaustion(msg), msg)
+            self.assertEqual(classify_http_failure("openai", 429, {}, payload)[0], "rate_limit", msg)
+            self.assertEqual(classify_http_error_category(429, error_message=msg), "rate_limited", msg)
+            self.assertTrue(
+                classify_http_response_rate_limit("openai", 429, {}, payload_b)[0],
+                msg,
+            )
+
+        # Real OpenAI-compatible Refiner retries on 'Retry in 12 seconds.' and 'Retry in 12s.'
+        or_env = {"OPENROUTER_API_KEY": "sk-r5-p1-2-or"}
+        cfg_or = Config()
+        cfg_or.refiner.provider = "openrouter"
+        cfg_or.refiner.max_retries = 1
+        creds_or = resolve_credentials(cfg_or, or_env)
+        for retry_msg in (
+            "You exceeded your current quota. Retry in 12 seconds.",
+            "You exceeded your current quota. Retry in 12s.",
+        ):
+            reset_rate_limit_pacers()
+            err_b = json.dumps({"error": {"message": retry_msg}}).encode("utf-8")
+            ok_b = json.dumps({"choices": [{"message": {"content": "recovered text"}}]}).encode("utf-8")
+            hits = [0]
+
+            def _transport(_r: Any, _eb: bytes = err_b, _ob: bytes = ok_b, _h: list[int] = hits) -> HttpResponse:
+                _h[0] += 1
+                if _h[0] == 1:
+                    return HttpResponse(429, {"content-type": "application/json"}, _eb)
+                return HttpResponse(200, {"content-type": "application/json"}, _ob)
+
+            ref_or = OpenAICompatibleRefiner(
+                cfg_or, creds_or, env=or_env, transport=_transport, sleep_fn=lambda _s: None
+            )
+            res_or = ref_or.refine("raw draft")
+            self.assertEqual(hits[0], 2, retry_msg)
+            self.assertEqual(res_or.text, "recovered text", retry_msg)
+
+        # Priority invariant: 'limit: 0.' and explicit billing codes still override 'Retry in 12 seconds.'
+        zero_with_retry = {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota metric limit: 0. Retry in 12 seconds.",
+            }
+        }
+        self.assertEqual(classify_http_failure("gemini", 429, {}, zero_with_retry)[0], "never")
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_code="RESOURCE_EXHAUSTED",
+                error_message=zero_with_retry["error"]["message"],
+            ),
+            "insufficient_quota",
+        )
+        explicit_code_with_retry = {
+            "error": {
+                "code": "insufficient_quota",
+                "message": "You exceeded your current quota. Retry in 12 seconds.",
+            }
+        }
+        self.assertEqual(
+            classify_http_failure("openai", 429, {}, explicit_code_with_retry)[0], "never"
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429,
+                error_code="insufficient_quota",
+                error_message=explicit_code_with_retry["error"]["message"],
+            ),
+            "insufficient_quota",
+        )
+        reset_rate_limit_pacers()
+
     def test_format_asr_error_hud_text_all_categories_bilingual_and_redacted(self) -> None:
         secret_url = "https://internal.secret.local/v1?token=sk-leak-99999"
         cases = [

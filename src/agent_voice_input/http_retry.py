@@ -90,11 +90,12 @@ _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS: tuple[str, ...] = (
 _EXPLICIT_QUOTA_EXHAUSTED_PROSE_TOKENS: tuple[str, ...] = (
     "exceeded your current quota",
 )
-_EXPLICIT_ZERO_LIMIT_RE = re.compile(r"\blimit\s*:\s*0(?![0-9.])")
+_EXPLICIT_ZERO_LIMIT_RE = re.compile(r"\blimit\s*:\s*0(?!\d|\.\d)")
 _RECOVERABLE_RATE_LIMIT_HINT_RE = re.compile(
     r"\b(?:rate[\s_-]?limit|requests?\s+per\s+(?:min(?:ute)?|sec(?:ond)?|hour|day)"
     r"|tokens?\s+per\s+(?:min(?:ute)?|sec(?:ond)?|hour|day)"
-    r"|too\s+many\s+requests|please\s+retry\s+in|retry[\s_-]?after|retry\s+in\s+\d)\b"
+    r"|too\s+many\s+requests|please\s+retry\s+in|retry[\s_-]?after"
+    r"|retry\s+in\s+\d+(?:\.\d+)?(?:\s*(?:ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes))?)\b"
     r"|\blimit\s*:\s*[1-9]\d*\b"
 )
 _EXPLICIT_RATE_LIMIT_CODES: frozenset[str] = frozenset(
