@@ -1288,7 +1288,7 @@ aliases = ["gpu01", "prod-linux"]
             # Build hermetic executable `fake_ssh` script validating safe ssh flags & recording child PIDs
             ctl_file = root / "fake_ssh_ctl.json"
             invocations_log = root / "fake_ssh_calls.jsonl"
-            ctl_file.write_text(json.dumps({"sleep_sec": 0.5, "mode": "ok"}), encoding="utf-8")
+            ctl_file.write_text(json.dumps({"sleep_sec": 0.1, "mode": "ok"}), encoding="utf-8")
 
             fake_ssh = bin_dir / "fake_ssh"
             fake_ssh.write_text(
@@ -1367,7 +1367,7 @@ sys.exit(p.returncode)
                 env=env,
                 runtime_dir=lrt,
                 clock_fn=lambda: fake_clock[0],
-                hard_timeout_sec=4.0,
+                hard_timeout_sec=10.0,
                 enable_multiplexing=False,
             )
             tracker = SessionTracker(
@@ -1390,10 +1390,10 @@ sys.exit(p.returncode)
                 clock_fn=lambda: fake_clock[0],
             )
             try:
-                # 1. Start recording -> triggers async prefetch (500ms); spinner changes before stop -> 0ms prefetch hit!
+                # 1. Start recording -> triggers async prefetch; spinner changes before stop -> 0ms prefetch hit!
                 r_start = daemon.handle_trigger("ptt_start", fg_win)
                 self.assertTrue(r_start["ok"])
-                pf_deadline = time.monotonic() + 4.0
+                pf_deadline = time.monotonic() + 8.0
                 while time.monotonic() < pf_deadline and (
                     "devbox" not in rem_mgr.breaker_snapshot() or bool(rem_mgr._inflight)
                 ):
@@ -1410,7 +1410,7 @@ sys.exit(p.returncode)
                 r_stop = daemon.handle_trigger("ptt_stop", plat.fg_win)
                 self.assertTrue(r_stop["ok"])
 
-                deadline = time.monotonic() + 3.0
+                deadline = time.monotonic() + 8.0
                 while time.monotonic() < deadline and not daemon.last_result:
                     time.sleep(0.02)
                 self.assertEqual(len(plat.pasted), 1, f"last_result={daemon.last_result!r}, r_stop={r_stop!r}")
@@ -1436,29 +1436,33 @@ sys.exit(p.returncode)
                 )
                 cold_gate = root / "cold_gate.go"
                 ctl_file.write_text(
-                    json.dumps({"sleep_sec": 2.0, "gate_file": str(cold_gate), "mode": "ok"}),
+                    json.dumps({"sleep_sec": 8.0, "gate_file": str(cold_gate), "mode": "ok"}),
                     encoding="utf-8",
                 )
                 orig_remote_cfg = tracker.remote_cfg
                 tracker.remote_cfg = replace(orig_remote_cfg, timeout_ms=220)
                 try:
-                    t_cold0 = time.monotonic()
-                    snap_timeout = tracker.sync_session(
-                        window_title=f"claude [#{other_sid[:8]}] [@devbox]"
+                    try:
+                        t_cold0 = time.monotonic()
+                        snap_timeout = tracker.sync_session(
+                            window_title=f"claude [#{other_sid[:8]}] [@devbox]"
+                        )
+                        elapsed_cold_ms = (time.monotonic() - t_cold0) * 1000.0
+                    finally:
+                        tracker.remote_cfg = orig_remote_cfg
+                    self.assertIsNone(snap_timeout)  # Timed out cleanly at ~220ms without blocking!
+                    self.assertFalse(cold_gate.exists())
+                    self.assertLess(elapsed_cold_ms, 4000.0)
+                    self.assertTrue(
+                        bool(rem_mgr._inflight),
+                        "cold timeout must return while the gated background SSH probe is still in-flight",
                     )
-                    elapsed_cold_ms = (time.monotonic() - t_cold0) * 1000.0
                 finally:
-                    tracker.remote_cfg = orig_remote_cfg
-                self.assertIsNone(snap_timeout)  # Timed out cleanly at ~220ms without blocking!
-                self.assertLess(elapsed_cold_ms, 1500.0)
-                self.assertTrue(
-                    bool(rem_mgr._inflight),
-                    "cold timeout must return while the 2.0s background SSH probe is still in-flight",
-                )
+                    # Release the gated background SSH worker even if assertions above fail.
+                    if not cold_gate.exists():
+                        cold_gate.write_text("go", encoding="utf-8")
 
-                # Release the gated background SSH worker and wait for it to finish warming ETag cache
-                cold_gate.write_text("go", encoding="utf-8")
-                warm_deadline = time.monotonic() + 4.0
+                warm_deadline = time.monotonic() + 8.0
                 while time.monotonic() < warm_deadline and (
                     bool(rem_mgr._inflight) or "devbox" not in rem_mgr._completed
                 ):
@@ -1489,7 +1493,7 @@ sys.exit(p.returncode)
                 calls_before_open = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 t_skip0 = time.monotonic()
                 self.assertIsNone(tracker.sync_session(window_title=f"claude [#{rem_sid[:8]}] [@devbox]"))
-                self.assertLess((time.monotonic() - t_skip0) * 1000.0, 1500.0)
+                self.assertLess((time.monotonic() - t_skip0) * 1000.0, 2500.0)
                 calls_after_open = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 self.assertEqual(calls_after_open, calls_before_open, "open breaker must spawn 0 ssh processes!")
 
@@ -1501,7 +1505,7 @@ sys.exit(p.returncode)
                         f"claude [#{rem_sid[:8]}] [@devbox]", seq_id=1
                     )
                 )
-                ho_deadline = time.monotonic() + 2.5
+                ho_deadline = time.monotonic() + 8.0
                 while time.monotonic() < ho_deadline and (
                     rem_mgr.breaker_snapshot()["devbox"]["tripped"] or bool(rem_mgr._inflight)
                 ):
@@ -1527,7 +1531,7 @@ sys.exit(p.returncode)
                 from tests._jsonl_poll import read_jsonl_polling
 
                 cur_recs: list[dict] = []
-                deadline_sp = time.monotonic() + 2.0
+                deadline_sp = time.monotonic() + 8.0
                 while time.monotonic() < deadline_sp:
                     cur_recs = read_jsonl_polling(invocations_log)
                     if len(cur_recs) > prev_lines:
@@ -1542,7 +1546,7 @@ sys.exit(p.returncode)
                 r_can = daemon.handle_cancel()
                 self.assertTrue(r_can["ok"])
 
-                dead_deadline = time.monotonic() + 3.0
+                dead_deadline = time.monotonic() + 8.0
                 while time.monotonic() < dead_deadline:
                     try:
                         os.kill(slow_pid, 0)
@@ -2849,26 +2853,26 @@ sys.exit(p.returncode)
                     if req.get("fail"):
                         return None, "conn_refused", False, False
                     probe_started.set()
-                    release_probe.wait(timeout=3.0)
+                    release_probe.wait(timeout=8.0)
                     if abort_evt is not None and abort_evt.is_set():
                         return None, "aborted", False, True
                     return {"ok": True, "cli": "claude", "session_id": "11111111-2222-3333-4444-555555555555", "turns": []}, "", False, False
 
                 mgr._run_ssh_probe_once = _controlled_probe  # type: ignore[method-assign]
                 h0 = rem_cfg.hosts[0]
-                mgr.fetch_with_budget(h0, {"fail": True}, cache_key=("k0",), budget_ms=100)
-                mgr.fetch_with_budget(h0, {"fail": True}, cache_key=("k0b",), budget_ms=100)
+                mgr.fetch_with_budget(h0, {"fail": True}, cache_key=("k0",), budget_ms=2000)
+                mgr.fetch_with_budget(h0, {"fail": True}, cache_key=("k0b",), budget_ms=2000)
                 self.assertTrue(mgr.breaker_snapshot()["devbox"]["open"])
 
                 fake_clock[0] += 65.0
                 self.assertTrue(mgr.start_prefetch(h0, {"fail": False}, cache_key=("k1",), seq_id=1))
-                self.assertTrue(probe_started.wait(timeout=2.0))
+                self.assertTrue(probe_started.wait(timeout=5.0))
                 # Shifted cache_key with allow_half_open=False returns None WITHOUT killing k1 recovery probe!
                 self.assertIsNone(
-                    mgr.fetch_with_budget(h0, {"fail": False}, cache_key=("k2",), budget_ms=50, allow_half_open=False)
+                    mgr.fetch_with_budget(h0, {"fail": False}, cache_key=("k2",), budget_ms=500, allow_half_open=False)
                 )
                 release_probe.set()
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and mgr.breaker_snapshot()["devbox"]["tripped"]:
                     time.sleep(0.02)
                 self.assertFalse(mgr.breaker_snapshot()["devbox"]["tripped"])

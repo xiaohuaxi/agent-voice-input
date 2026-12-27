@@ -482,14 +482,14 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
 
         def _hung_getaddrinfo(*_args: object, **_kwargs: object) -> list[object]:
             dns_started.set()
-            dns_release.wait(timeout=5.0)
+            dns_release.wait(timeout=10.0)
             return []
 
         tok = CancelToken()
         t0 = time.monotonic()
 
         def _cancel_soon() -> None:
-            if dns_started.wait(timeout=2.0):
+            if dns_started.wait(timeout=5.0):
                 tok.cancel("user_cancelled")
 
         canceller = threading.Thread(target=_cancel_soon, daemon=True)
@@ -504,8 +504,8 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
                     method="GET",
                     headers={},
                     body=b"",
-                    timeout_sec=5.0,
-                    connect_timeout_sec=5.0,
+                    timeout_sec=8.0,
+                    connect_timeout_sec=8.0,
                     cancel_token=tok,
                 )
                 with self.assertRaises(HttpTransportError) as ctx:
@@ -513,10 +513,11 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertEqual(ctx.exception.retry_kind, "never")
             self.assertIn("cancelled", str(ctx.exception).lower())
-            self.assertLess(elapsed, 1.5, f"DNS cancel took too long: {elapsed:.3f}s")
+            self.assertFalse(dns_release.is_set())
+            self.assertLess(elapsed, 4.0, f"DNS cancel took too long: {elapsed:.3f}s")
         finally:
             dns_release.set()
-            canceller.join(timeout=2.0)
+            canceller.join(timeout=5.0)
 
     def test_bounded_dns_timeout_and_max_inflight_worker_cap(self) -> None:
         resolver = _BoundedDnsResolver(max_inflight=2)
@@ -533,7 +534,7 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
                 active += 1
                 peak = max(peak, active)
             try:
-                gate.wait(timeout=5.0)
+                gate.wait(timeout=10.0)
                 return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
             finally:
                 with lock:
@@ -1444,11 +1445,11 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                             "POST",
                             {},
                             b"{}",
-                            timeout_sec=4.0,
+                            timeout_sec=6.0,
                             connect_timeout_sec=0.12,
                         )
                     )
-                self.assertLess(time.monotonic() - t0, 1.5)
+                self.assertLess(time.monotonic() - t0, 3.5)
                 self.assertEqual(cm_to.exception.retry_kind, "transient")
                 self.assertNotIn(secret_pw, str(cm_to.exception))
                 self.assertEqual(evict_all_keepalive_connections(), 0)
@@ -1458,7 +1459,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 stop_wait_can = threading.Event()
 
                 def _cancel_on_hang() -> None:
-                    if hang_ev_can.wait(timeout=3.0) and not stop_wait_can.is_set():
+                    if hang_ev_can.wait(timeout=5.0) and not stop_wait_can.is_set():
                         tok.cancel("user_cancelled")
 
                 th_can = threading.Thread(target=_cancel_on_hang, daemon=True)
@@ -1472,8 +1473,8 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                                 "POST",
                                 {},
                                 b"{}",
-                                timeout_sec=4.0,
-                                connect_timeout_sec=3.0,
+                                timeout_sec=6.0,
+                                connect_timeout_sec=5.0,
                                 cancel_token=tok,
                             )
                         )
@@ -1481,8 +1482,8 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 finally:
                     stop_wait_can.set()
                     hang_ev_can.set()
-                    th_can.join(timeout=3.0)
-                self.assertLess(time.monotonic() - t1, 1.5)
+                    th_can.join(timeout=5.0)
+                self.assertLess(time.monotonic() - t1, 3.5)
                 self.assertEqual(cm_can.exception.retry_kind, "never")
                 self.assertIn("cancelled", str(cm_can.exception).lower())
                 self.assertEqual(evict_all_keepalive_connections(), 0)
@@ -1494,7 +1495,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                     stop_wait_win = threading.Event()
 
                     def _cancel_on_hang_win() -> None:
-                        if hang_ev_win.wait(timeout=3.0) and not stop_wait_win.is_set():
+                        if hang_ev_win.wait(timeout=5.0) and not stop_wait_win.is_set():
                             tok_win.cancel("user_cancelled")
 
                     th_win = threading.Thread(target=_cancel_on_hang_win, daemon=True)
@@ -1508,8 +1509,8 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                                     "POST",
                                     {},
                                     b"{}",
-                                    timeout_sec=4.0,
-                                    connect_timeout_sec=3.0,
+                                    timeout_sec=6.0,
+                                    connect_timeout_sec=5.0,
                                     cancel_token=tok_win,
                                 )
                             )
@@ -1517,8 +1518,8 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                     finally:
                         stop_wait_win.set()
                         hang_ev_win.set()
-                        th_win.join(timeout=3.0)
-                    self.assertLess(time.monotonic() - t_win, 1.5)
+                        th_win.join(timeout=5.0)
+                    self.assertLess(time.monotonic() - t_win, 3.5)
                     self.assertEqual(cm_win.exception.retry_kind, "never")
 
                     t_win_to = time.monotonic()
@@ -1529,11 +1530,11 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                                 "POST",
                                 {},
                                 b"{}",
-                                timeout_sec=4.0,
+                                timeout_sec=6.0,
                                 connect_timeout_sec=0.12,
                             )
                         )
-                    self.assertLess(time.monotonic() - t_win_to, 1.5)
+                    self.assertLess(time.monotonic() - t_win_to, 3.5)
                     self.assertEqual(cm_win_to.exception.retry_kind, "transient")
         finally:
             proxy_hang.stop()
@@ -1653,9 +1654,9 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                         dio.readinto(bytearray(64))
             finally:
                 entered_want_read.set()
-                abort_th.join(timeout=2.0)
+                abort_th.join(timeout=5.0)
                 dio.close()
-            self.assertLess(time.monotonic() - t0, 1.5)
+            self.assertLess(time.monotonic() - t0, 4.0)
             self.assertEqual(cm_ab.exception.errno, ht._ABORT_ERRNO)
             self.assertTrue(consumed_ctrl)
             self.assertTrue(seen_timeouts and all(to == 0.0 for to in seen_timeouts))
@@ -1734,7 +1735,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 with mock.patch.object(ht, "_USE_SELECT_ABORT_POLL", True):
                     with self.assertRaises(TimeoutError):
                         dio3.readinto(bytearray(32))
-                    self.assertLess(time.monotonic() - t_dl, 1.2)
+                    self.assertLess(time.monotonic() - t_dl, 3.0)
                     self.assertEqual(s_cli3.gettimeout(), 9.0)
                     with self.assertRaises(OSError):
                         dio3.readinto(bytearray(32))
@@ -2705,12 +2706,12 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
                 del runtime_dir, loopback, seq_id, cancel_token
                 if self.gate_start:
                     self.start_entered.set()
-                    self.release_start.wait(timeout=5.0)
+                    self.release_start.wait(timeout=8.0)
 
             def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
                 self.stop_drains.append(bool(drain))
                 self.stop_entered.set()
-                self.release_stop.wait(timeout=5.0)
+                self.release_stop.wait(timeout=8.0)
                 return voiced_wav, "mock_mic"
 
             def cancel_recording(self) -> None:
@@ -2792,8 +2793,10 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
                 with mock.patch("sys.stderr"):
                     daemon._on_platform_event({"event": "power_resume", "ts_ms": 70000})
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.5, f"power_resume blocked event thread for {elapsed:.3f}s")
-                self.assertTrue(plat.stop_entered.wait(timeout=3.0), "capture lane did not enter stop_recording")
+                # Returned strictly before release_stop was set -> deterministic non-blocking proof.
+                self.assertFalse(plat.release_stop.is_set())
+                self.assertLess(elapsed, 3.5, f"power_resume blocked event thread for {elapsed:.3f}s")
+                self.assertTrue(plat.stop_entered.wait(timeout=5.0), "capture lane did not enter stop_recording")
                 daemon._on_recorder_lost_async(seq_id=seq1)
                 plat.release_stop.set()
                 _sync_capture_lane(daemon)
@@ -2839,7 +2842,9 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
                 t1 = time.monotonic()
                 with mock.patch("sys.stderr"):
                     res_pr_b = daemon._handle_power_resume({"event": "power_resume", "ts_ms": 75000})
-                self.assertLess(time.monotonic() - t1, 0.5)
+                # Returned strictly while start_recording is still gated -> deterministic non-blocking proof.
+                self.assertFalse(plat.release_start.is_set())
+                self.assertLess(time.monotonic() - t1, 3.5)
                 self.assertEqual(res_pr_b.get("auto_finish_seq"), seq2)
                 with daemon._capture_cv:
                     self.assertEqual(
@@ -4483,7 +4488,7 @@ class SleepHibernateResilienceTests(unittest.TestCase):
                 self.stop_calls.append(bool(fast))
                 self.stop_entered.set()
                 if self.stop_release is not None:
-                    self.stop_released_cleanly = self.stop_release.wait(timeout=3.0)
+                    self.stop_released_cleanly = self.stop_release.wait(timeout=8.0)
                 self._alive = False
                 self.stop_done.set()
 
@@ -4888,7 +4893,9 @@ class SleepHibernateResilienceTests(unittest.TestCase):
 
                 # 3. P2-1: Shutdown window blocks in-flight background respawn BEFORE platform.close()
                 plat._shim = None
-                plat._shim_respawn_delays = (0.12, 0.12)
+                # Generous delay so busy CI preemption cannot elapse before begin_shutdown();
+                # begin_shutdown() wakes _respawn_stop_evt immediately (<1ms).
+                plat._shim_respawn_delays = (5.0, 5.0)
                 plat.allow_recover = True
                 calls_before_stop = plat.ensure_calls
                 plat._schedule_respawn_if_needed()

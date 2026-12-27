@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.1] - 2026-12-27
+
+> Note: `0.32.0` was tagged only and not published to PyPI or GitHub Releases because the release workflow uncovered pre-existing wall-clock timing races in tests on `macos-15`; `0.32.1` carries forward all inline hotword Phase 2 bilingual toast, amber warning routing, and discoverability changes from `0.32.0` alongside the deterministic test synchronization fixes below.
+
+### Fixed
+- **Deterministic event-gated synchronization in reliability, resilience, and SSH tests (`tests/test_batch_a_reliability.py`, `tests/test_long_running_resilience.py`, `tests/test_ssh_remote_v011.py`)**:
+  - Replaced tight wall-clock `time.sleep` timing assumptions and narrow polling/RPC budgets in `test_batch_a_reliability.py`, `test_long_running_resilience.py`, and `test_ssh_remote_v011.py` with deterministic file/event gates and CI-safe timeout margins, eliminating timing-sensitive test flakiness on busy `macos-15` runners.
+
 ## [0.32.0] - 2026-12-27
+
+> Note: Tagged only; not published to PyPI or GitHub Releases (superseded by `0.32.1` after `macos-15` release CI exposed pre-existing wall-clock test races).
 
 ### Added
 - **Bilingual inline hotword toasts & fine-grained feedback (`inline_hotwords.py`, `daemon.py`, `daemon_pipeline.py`, `tests/test_inline_hotwords.py`, `tests/test_inline_hotwords_pipeline.py`)**:

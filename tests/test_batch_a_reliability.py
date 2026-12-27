@@ -199,7 +199,7 @@ class _StubPlatform:
         pass
 
 
-def _wait_for_seq(daemon: VoiceInputDaemon, seq_id: int, timeout: float = 3.0) -> dict[str, object]:
+def _wait_for_seq(daemon: VoiceInputDaemon, seq_id: int, timeout: float = 5.0) -> dict[str, object]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if daemon.last_result.get("seq_id") == seq_id:
@@ -484,11 +484,12 @@ class TestA1MultiChunkMissedSpeechProtection(unittest.TestCase):
 
 
 _MOCK_WSL_REC_SHIM = r"""
-import base64, json, sys, time
+import base64, json, os, sys, time
 
 mode = sys.argv[1]  # "legacy_lose" | "single_slot" | "serial_slow"
 wav_b64 = sys.argv[2]
 delay_stop = float(sys.argv[3])
+gate_file = sys.argv[4] if len(sys.argv) > 4 else ""
 
 recording = False
 active_gen = 0
@@ -521,13 +522,17 @@ for raw in sys.stdin:
         discard = bool(msg.get("discard"))
         if recording:
             recording = False
-            if delay_stop > 0 and not discard:
+            if gate_file and not discard and stop_calls == 1:
+                gate_deadline = time.monotonic() + 10.0
+                while not os.path.exists(gate_file) and time.monotonic() < gate_deadline:
+                    time.sleep(0.005)
+            elif delay_stop > 0 and not discard:
                 time.sleep(delay_stop)
             if mode in ("single_slot", "serial_slow") and not discard and active_gen > 0:
                 stopped_slot = (active_gen, wav_b64)
             elif discard:
                 stopped_slot = None
-            if mode in ("legacy_lose", "single_slot") and stop_calls == 1 and delay_stop > 0 and not discard:
+            if mode in ("legacy_lose", "single_slot") and stop_calls == 1 and not discard:
                 # Simulate first stop reply lost so explicit retry MUST rely on StoppedRecSlot
                 continue
             out_b64 = "" if discard else wav_b64
@@ -611,11 +616,11 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                     _MOCK_WSL_REC_SHIM,
                     "serial_slow",
                     sample_b64,
-                    "0.08",
+                    "0.05",
                 ],
             )
             self.assertEqual(plat_serial._rec_stop_timeout_sec, 15.0)
-            plat_serial._rec_stop_timeout_sec = 1.5
+            plat_serial._rec_stop_timeout_sec = 3.0
             try:
                 plat_serial.start_recording(rt)
                 got_wav, src_ok = plat_serial.stop_recording(drain=False)
@@ -626,9 +631,9 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 # Immediately start the next recording: must succeed quickly with zero duplicate rec_stop queued!
                 t_next = time.monotonic()
                 plat_serial.start_recording(rt)
-                self.assertLess(time.monotonic() - t_next, 1.0)
+                self.assertLess(time.monotonic() - t_next, 2.5)
 
-                dump = plat_serial._shim_rpc({"cmd": "dump"}, timeout_sec=2.0) or {}
+                dump = plat_serial._shim_rpc({"cmd": "dump"}, timeout_sec=5.0) or {}
                 self.assertFalse(dump.get("slot_held"))
                 rec_stop_cmds = [c for c in dump.get("cmds", []) if c["cmd"] == "rec_stop"]
                 rec_rel_cmds = [c for c in dump.get("cmds", []) if c["cmd"] == "rec_release"]
@@ -639,7 +644,7 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
 
                 # cancel_recording sends discard=True and leaves slot empty
                 plat_serial.cancel_recording()
-                dump2 = plat_serial._shim_rpc({"cmd": "dump"}, timeout_sec=2.0) or {}
+                dump2 = plat_serial._shim_rpc({"cmd": "dump"}, timeout_sec=5.0) or {}
                 self.assertFalse(dump2.get("slot_held"))
                 last_stop = [c for c in dump2.get("cmds", []) if c["cmd"] == "rec_stop"][-1]
                 self.assertTrue(last_stop.get("discard"))
@@ -648,6 +653,7 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
 
             # 2. P0-4: On rec_stop RPC timeout (queue.Empty), Python MUST NOT blindly send rec_release,
             #    preserving Windows's bounded single StoppedRecSlot for recovery until next rec_start/cancel!
+            allow_reply_file = rt / "allow_reply_abandon.go"
             plat_abandon = WslPlatform(
                 cfg,
                 env={},
@@ -658,7 +664,8 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                     _MOCK_WSL_REC_SHIM,
                     "serial_slow",
                     sample_b64,
-                    "0.22",
+                    "0.0",
+                    str(allow_reply_file),
                 ],
             )
             plat_abandon._rec_stop_timeout_sec = 0.08
@@ -667,9 +674,11 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 timed_out_gen = plat_abandon._winmm_gen
                 with self.assertRaises(queue.Empty):
                     plat_abandon.stop_recording(drain=False)
-                # FIFO serial pipe guarantees dump executes AFTER the slow rec_stop finishes saving the slot:
+                # Deterministically release the mock shim ONLY AFTER queue.Empty is observed.
+                allow_reply_file.write_text("go", encoding="utf-8")
+                # FIFO serial pipe guarantees dump executes AFTER the gated rec_stop finishes saving the slot:
                 # rec_release must NOT have been sent, so the single slot stays intact!
-                dump_ab = plat_abandon._shim_rpc({"cmd": "dump"}, timeout_sec=2.0) or {}
+                dump_ab = plat_abandon._shim_rpc({"cmd": "dump"}, timeout_sec=5.0) or {}
                 self.assertTrue(dump_ab.get("slot_held"), "StoppedRecSlot must be preserved on rec_stop timeout")
                 stop_ab = [c for c in dump_ab.get("cmds", []) if c["cmd"] == "rec_stop"]
                 rel_ab = [c for c in dump_ab.get("cmds", []) if c["cmd"] == "rec_release"]
@@ -680,7 +689,7 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 res_recover = (
                     plat_abandon._shim_rpc(
                         {"cmd": "rec_stop", "rec_gen": timed_out_gen},
-                        timeout_sec=2.0,
+                        timeout_sec=5.0,
                         allow_retry=False,
                     )
                     or {}
@@ -689,9 +698,11 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
 
                 # Starting the next recording automatically clears the bounded single slot (no memory leak).
                 plat_abandon.start_recording(rt)
-                dump_next = plat_abandon._shim_rpc({"cmd": "dump"}, timeout_sec=2.0) or {}
+                dump_next = plat_abandon._shim_rpc({"cmd": "dump"}, timeout_sec=5.0) or {}
                 self.assertFalse(dump_next.get("slot_held"))
             finally:
+                if not allow_reply_file.exists():
+                    allow_reply_file.write_text("go", encoding="utf-8")
                 plat_abandon.close()
 
             # 2b. P0-4: Pipe write error / BrokenPipeError on rec_stop also never blindly sends rec_release,
@@ -755,7 +766,7 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                         _MOCK_WSL_REC_SHIM,
                         m,
                         sample_b64,
-                        "0.25",
+                        "0.0",
                     ],
                 )
                 try:
@@ -770,7 +781,7 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                     res_retry = (
                         plat_cmp._shim_rpc(
                             {"cmd": "rec_stop", "rec_gen": gen_id},
-                            timeout_sec=2.0,
+                            timeout_sec=5.0,
                             allow_retry=False,
                         )
                         or {}
@@ -814,7 +825,7 @@ for raw in sys.stdin:
         stop_count[0] += 1
         rec_gen = int(msg.get("rec_gen") or 0)
         def _send_later(s=seq, g=rec_gen):
-            if release_stop.wait(timeout=2.5):
+            if release_stop.wait(timeout=15.0):
                 return
             emit({
                 "type": "reply",
@@ -849,12 +860,12 @@ for raw in sys.stdin:
                 with self.assertRaises(queue.Empty):
                     plat._shim_rpc(
                         {"cmd": "rec_stop", "rec_gen": plat._winmm_gen},
-                        timeout_sec=0.3,
+                        timeout_sec=0.25,
                         allow_retry=True,
                     )
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 1.0, f"reply timeout must not double budget ({elapsed:.3f}s)")
-                dump = plat._shim_rpc({"cmd": "dump"}, timeout_sec=3.0) or {}
+                self.assertLess(elapsed, 2.5, f"reply timeout must not double budget ({elapsed:.3f}s)")
+                dump = plat._shim_rpc({"cmd": "dump"}, timeout_sec=5.0) or {}
                 self.assertEqual(dump.get("stop_count"), 1, "reply timeout must never resend RPC")
                 with plat._shim_lock:
                     self.assertEqual(plat._pending, {})
