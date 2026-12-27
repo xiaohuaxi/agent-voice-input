@@ -91,6 +91,39 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
+def _make_ogg_page(
+    *,
+    serial: int = 1,
+    seq: int = 0,
+    header_type: int = 0x06,
+    segments: tuple[int, ...] = (),
+    payload: bytes | None = None,
+    version: int = 0,
+    granule: int = 0,
+    crc: int = 0,
+    magic: bytes = b"OggS",
+) -> bytes:
+    """Build a synthetic RFC 3533 Ogg page (CRC is not checked by Python pre-validation)."""
+    seg_bytes = bytes(segments)
+    body = (b"\x00" * sum(segments)) if payload is None else payload
+    header = magic + struct.pack("<BBqIIIB", version, header_type, granule, serial, seq, crc, len(seg_bytes))
+    return header + seg_bytes + body
+
+
+def _split_ogg_pages(raw: bytes) -> list[bytes]:
+    """Split a valid Ogg bitstream into individual physical page byte slices."""
+    pages: list[bytes] = []
+    pos = 0
+    while pos < len(raw):
+        assert raw[pos : pos + 4] == b"OggS"
+        nseg = raw[pos + 26]
+        seg_end = pos + 27 + nseg
+        page_end = seg_end + sum(raw[pos + 27 : seg_end])
+        pages.append(raw[pos:page_end])
+        pos = page_end
+    return pages
+
+
 def _make_isolated_env(home_dir: Path, **extra: str) -> dict[str, str]:
     env = {
         "AGENT_VOICE_INPUT_HOME": str(home_dir),
@@ -546,12 +579,18 @@ class TestBoundedAudioDecode(unittest.TestCase):
             "HTTP_PROXY": "http://127.0.0.1:8080",
             "LD_PRELOAD": "/tmp/evil.so",
         }
+        minimal_ogg = _make_ogg_page(header_type=0x06, segments=(0,))
+        self.assertEqual(len(minimal_ogg), 28)
         with (
             mock.patch.object(audio_proc, "resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
             mock.patch.object(audio_proc._os_compat, "spawn_process_tree", side_effect=_spawn_ok),
         ):
-            for fmt, demuxer in (("webm_opus", "webm"), ("ogg_opus", "ogg"), ("mp3", "mp3")):
-                out = audio_proc.decode_audio_bytes_to_wav(b"dummy-audio", fmt, env=secret_env)
+            for fmt, demuxer, sample in (
+                ("webm_opus", "webm", b"dummy-audio"),
+                ("ogg_opus", "ogg", minimal_ogg),
+                ("mp3", "mp3", b"dummy-audio"),
+            ):
+                out = audio_proc.decode_audio_bytes_to_wav(sample, fmt, env=secret_env)
                 self.assertTrue(out.startswith(b"RIFF"))
                 cmd = seen_cmds[-1]
                 self.assertIn("-protocol_whitelist", cmd)
@@ -908,6 +947,189 @@ class TestBoundedAudioDecode(unittest.TestCase):
                 audio_proc.decode_audio_bytes_to_wav(bad_riff, "wav")
             self.assertEqual(cm.exception.code, "audio_decode_failed")
 
+    def test_ogg_page_integrity_validation_and_zero_ffmpeg_rejection(self) -> None:
+        """Pure offline RFC 3533 §4 & §6 Ogg page integrity tests (zero ffmpeg dependency)."""
+        valid_single_27 = _make_ogg_page(serial=1, seq=0, header_type=0x06, segments=())
+        valid_single_28 = _make_ogg_page(serial=1, seq=0, header_type=0x06, segments=(0,))
+        valid_single_payload = _make_ogg_page(serial=1, seq=0, header_type=0x06, segments=(4,), payload=b"Opus")
+
+        valid_multipage = (
+            _make_ogg_page(serial=7, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=7, seq=1, header_type=0x00, segments=(8, 3))
+            + _make_ogg_page(serial=7, seq=2, header_type=0x04, segments=(2,))
+        )
+        valid_255_spanning = (
+            _make_ogg_page(serial=9, seq=0, header_type=0x02, segments=(255, 255))
+            + _make_ogg_page(serial=9, seq=1, header_type=0x01, segments=(255,))
+            + _make_ogg_page(serial=9, seq=2, header_type=0x05, segments=(12,))
+        )
+        valid_255_exact_zero_term = (
+            _make_ogg_page(serial=10, seq=0, header_type=0x02, segments=(255,))
+            + _make_ogg_page(serial=10, seq=1, header_type=0x05, segments=(0,))
+        )
+        valid_empty_eos_page = (
+            _make_ogg_page(serial=11, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=11, seq=1, header_type=0x00, segments=(6,))
+            + _make_ogg_page(serial=11, seq=2, header_type=0x04, segments=())
+        )
+        valid_chaining = (
+            _make_ogg_page(serial=101, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=101, seq=1, header_type=0x04, segments=(4,))
+            + _make_ogg_page(serial=202, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=202, seq=1, header_type=0x04, segments=(4,))
+        )
+        valid_multiplexed = (
+            _make_ogg_page(serial=1, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=2, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=1, seq=1, header_type=0x00, segments=(4,))
+            + _make_ogg_page(serial=2, seq=1, header_type=0x00, segments=(4,))
+            + _make_ogg_page(serial=1, seq=2, header_type=0x04, segments=(4,))
+            + _make_ogg_page(serial=2, seq=2, header_type=0x04, segments=(4,))
+        )
+        valid_multiplexed_single_page_bos_eos = (
+            _make_ogg_page(serial=1, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=2, seq=0, header_type=0x06, segments=(4,))
+            + _make_ogg_page(serial=3, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=1, seq=1, header_type=0x04, segments=(4,))
+            + _make_ogg_page(serial=3, seq=1, header_type=0x04, segments=(4,))
+        )
+        valid_multiplexed_then_chained = (
+            valid_multiplexed
+            + _make_ogg_page(serial=3, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=4, seq=0, header_type=0x02, segments=(4,))
+            + _make_ogg_page(serial=3, seq=1, header_type=0x04, segments=(4,))
+            + _make_ogg_page(serial=4, seq=1, header_type=0x04, segments=(4,))
+        )
+
+        for label, payload in (
+            ("single_27", valid_single_27),
+            ("single_28", valid_single_28),
+            ("single_payload", valid_single_payload),
+            ("multipage", valid_multipage),
+            ("255_spanning", valid_255_spanning),
+            ("255_exact_zero_term", valid_255_exact_zero_term),
+            ("empty_eos_page", valid_empty_eos_page),
+            ("chaining", valid_chaining),
+            ("multiplexed", valid_multiplexed),
+            ("multiplexed_single_page_bos_eos", valid_multiplexed_single_page_bos_eos),
+            ("multiplexed_then_chained", valid_multiplexed_then_chained),
+        ):
+            with self.subTest(valid=label):
+                self.assertTrue(audio_proc._validate_ogg_page_integrity(payload))
+
+        # Truncated segment_table: declares nseg=3, only 1 segment byte present
+        trunc_segtbl = b"OggS" + struct.pack("<BBqIIIB", 0, 0x06, 0, 1, 0, 0, 3) + b"\x01"
+
+        invalid_cases: tuple[tuple[str, bytes], ...] = (
+            ("empty", b""),
+            ("non_oggs_magic", _make_ogg_page(magic=b"OggX", header_type=0x06)),
+            ("dummy_bytes", b"dummy-audio"),
+            ("nonzero_version", _make_ogg_page(version=1, header_type=0x06)),
+            ("reserved_header_bit_0x08", _make_ogg_page(header_type=0x0E)),
+            ("reserved_header_bit_0x80", _make_ogg_page(header_type=0x86)),
+            ("truncated_header_26b", valid_single_27[:26]),
+            ("truncated_header_10b", valid_single_27[:10]),
+            ("truncated_segment_table", trunc_segtbl),
+            ("payload_truncated_1b", valid_single_payload[:-1]),
+            ("non_bos_opening_0x00", _make_ogg_page(serial=1, seq=0, header_type=0x00, segments=(4,))),
+            ("non_bos_opening_eos", _make_ogg_page(serial=1, seq=0, header_type=0x04, segments=(4,))),
+            (
+                "duplicate_bos_while_open",
+                _make_ogg_page(serial=1, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=1, seq=0, header_type=0x06, segments=(4,)),
+            ),
+            (
+                "chaining_reused_serial",
+                _make_ogg_page(serial=303, seq=0, header_type=0x06, segments=(4,))
+                + _make_ogg_page(serial=303, seq=0, header_type=0x06, segments=(4,)),
+            ),
+            (
+                "chaining_reused_serial_multipage",
+                _make_ogg_page(serial=304, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=304, seq=1, header_type=0x04, segments=(4,))
+                + _make_ogg_page(serial=304, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=304, seq=1, header_type=0x04, segments=(4,)),
+            ),
+            (
+                "late_bos_after_data_page",
+                _make_ogg_page(serial=1, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=1, seq=1, header_type=0x00, segments=(4,))
+                + _make_ogg_page(serial=2, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=1, seq=2, header_type=0x04, segments=(4,))
+                + _make_ogg_page(serial=2, seq=1, header_type=0x04, segments=(4,)),
+            ),
+            (
+                "late_bos_while_sibling_still_open",
+                _make_ogg_page(serial=1, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=2, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=1, seq=1, header_type=0x04, segments=(4,))
+                + _make_ogg_page(serial=3, seq=0, header_type=0x06, segments=(4,))
+                + _make_ogg_page(serial=2, seq=1, header_type=0x04, segments=(4,)),
+            ),
+            ("bos_with_continued", _make_ogg_page(serial=1, seq=0, header_type=0x07, segments=(4,))),
+            ("bos_with_nonzero_seq", _make_ogg_page(serial=1, seq=1, header_type=0x06, segments=(4,))),
+            (
+                "middle_seq_gap",
+                _make_ogg_page(serial=7, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=7, seq=2, header_type=0x04, segments=(4,)),
+            ),
+            (
+                "middle_seq_duplicate",
+                _make_ogg_page(serial=7, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=7, seq=1, header_type=0x00, segments=(4,))
+                + _make_ogg_page(serial=7, seq=1, header_type=0x04, segments=(4,)),
+            ),
+            (
+                "unknown_serial_non_bos",
+                _make_ogg_page(serial=7, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=8, seq=1, header_type=0x04, segments=(4,))
+                + _make_ogg_page(serial=7, seq=1, header_type=0x04, segments=(4,)),
+            ),
+            (
+                "missing_continued_flag_after_255",
+                _make_ogg_page(serial=9, seq=0, header_type=0x02, segments=(255,))
+                + _make_ogg_page(serial=9, seq=1, header_type=0x04, segments=(10,)),
+            ),
+            (
+                "unexpected_continued_flag_after_short_seg",
+                _make_ogg_page(serial=9, seq=0, header_type=0x02, segments=(10,))
+                + _make_ogg_page(serial=9, seq=1, header_type=0x05, segments=(10,)),
+            ),
+            (
+                "zero_seg_continuation_page",
+                _make_ogg_page(serial=9, seq=0, header_type=0x02, segments=(255,))
+                + _make_ogg_page(serial=9, seq=1, header_type=0x05, segments=()),
+            ),
+            ("eos_hanging_255_single", _make_ogg_page(serial=9, seq=0, header_type=0x06, segments=(255,))),
+            (
+                "eos_hanging_255_multipage",
+                _make_ogg_page(serial=9, seq=0, header_type=0x02, segments=(10,))
+                + _make_ogg_page(serial=9, seq=1, header_type=0x04, segments=(255,)),
+            ),
+            ("missing_eos_bos_only", _make_ogg_page(serial=7, seq=0, header_type=0x02, segments=(4,))),
+            (
+                "missing_eos_multipage",
+                _make_ogg_page(serial=7, seq=0, header_type=0x02, segments=(4,))
+                + _make_ogg_page(serial=7, seq=1, header_type=0x00, segments=(4,)),
+            ),
+            ("trailing_1b_garbage", valid_single_28 + b"\x00"),
+            ("trailing_partial_oggs", valid_single_28 + b"Ogg"),
+            ("trailing_oggs_truncated_hdr", valid_single_28 + b"OggS\x00\x02"),
+            (
+                "chaining_second_stream_missing_eos",
+                valid_single_28 + _make_ogg_page(serial=2, seq=0, header_type=0x02, segments=(4,)),
+            ),
+        )
+        with mock.patch.object(
+            audio_proc, "resolve_ffmpeg_bin", side_effect=AssertionError("must not call ffmpeg on invalid ogg")
+        ):
+            for label, bad_payload in invalid_cases:
+                with self.subTest(invalid=label):
+                    self.assertFalse(audio_proc._validate_ogg_page_integrity(bad_payload))
+                    with self.assertRaises(audio_proc.AudioError) as cm:
+                        audio_proc.decode_audio_bytes_to_wav(bad_payload, "ogg_opus")
+                    self.assertEqual(cm.exception.code, "audio_decode_failed")
+
     def test_real_ffmpeg_five_formats_including_non_faststart_mp4_and_duration_cap(self) -> None:
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg not installed on host")
@@ -1015,6 +1237,66 @@ class TestBoundedAudioDecode(unittest.TestCase):
                     with self.assertRaises(audio_proc.AudioError) as cm:
                         audio_proc.decode_audio_bytes_to_wav(c_bytes, c_fmt)
                     self.assertEqual(cm.exception.code, "audio_decode_failed")
+
+            # Real FFmpeg Ogg/Opus RFC 3533 §4 & §6 page-integrity regression matrix:
+            # 4.8s multi-page stream passes intact; 1-byte tail truncation, missing EOS final page,
+            # dropped middle page (seq gap), trailing garbage after EOS, same-serial chaining, and
+            # late BOS inserted after stream A's first audio data page are all rejected before
+            # spawning ffmpeg (instead of ffmpeg silently returning rc=0 with dropped audio);
+            # valid two-segment chained Ogg/Opus (distinct serials) decodes cleanly.
+            wav_48 = _make_speech_wav(4.8)
+            ogg_48 = subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-f", "wav", "-i", "pipe:0", "-fflags", "+bitexact",
+                    "-c:a", "libopus", "-serial_offset", "10", "-f", "ogg", "pipe:1",
+                ],
+                input=wav_48, capture_output=True, check=True,
+            ).stdout
+            ogg_pages = _split_ogg_pages(ogg_48)
+            self.assertGreaterEqual(len(ogg_pages), 5)
+
+            decoded_ogg_48 = audio_proc.decode_audio_bytes_to_wav(ogg_48, "ogg_opus")
+            self.assertTrue(decoded_ogg_48.startswith(b"RIFF"))
+            gate_ogg_48 = audio_proc.process_wav(decoded_ogg_48, reject_steady_noise=True)
+            self.assertTrue(gate_ogg_48.passed)
+            self.assertGreaterEqual(gate_ogg_48.duration_sec, 4.5)
+
+            ogg_chain_1 = _encode(["-fflags", "+bitexact", "-c:a", "libopus", "-serial_offset", "1", "-f", "ogg"])
+            ogg_chain_2 = _encode(["-fflags", "+bitexact", "-c:a", "libopus", "-serial_offset", "2", "-f", "ogg"])
+            s1 = struct.unpack_from("<I", ogg_chain_1, 14)[0]
+            s2 = struct.unpack_from("<I", ogg_chain_2, 14)[0]
+            s48 = struct.unpack_from("<I", ogg_48, 14)[0]
+            self.assertEqual(len({s1, s2, s48}), 3)
+
+            ogg_b_pages = _split_ogg_pages(ogg_chain_2)
+            self.assertGreaterEqual(len(ogg_b_pages), 3)
+            # Stream A pages [0=OpusHead BOS, 1=OpusTags, 2=first audio data page], followed by stream B BOS.
+            late_bos_real_ogg = b"".join(ogg_pages[:3] + [ogg_b_pages[0]] + ogg_pages[3:] + ogg_b_pages[1:])
+
+            ogg_reject_cases = (
+                ("truncate_last_1b", ogg_48[:-1]),
+                ("drop_final_eos_page", b"".join(ogg_pages[:-1])),
+                ("drop_middle_page_seq_gap", b"".join(ogg_pages[:3] + ogg_pages[4:])),
+                ("trailing_garbage_1b", ogg_48 + b"\x00"),
+                ("trailing_partial_oggs", ogg_48 + b"OggS\x00"),
+                ("reused_serial_chaining", ogg_chain_1 + ogg_chain_1),
+                ("late_bos_after_first_audio_page", late_bos_real_ogg),
+            )
+            with mock.patch.object(
+                audio_proc, "resolve_ffmpeg_bin", side_effect=AssertionError("must reject corrupt ogg before ffmpeg")
+            ):
+                for ogg_label, bad_ogg in ogg_reject_cases:
+                    with self.subTest(ogg_integrity=ogg_label):
+                        with self.assertRaises(audio_proc.AudioError) as cm:
+                            audio_proc.decode_audio_bytes_to_wav(bad_ogg, "ogg_opus")
+                        self.assertEqual(cm.exception.code, "audio_decode_failed")
+
+            decoded_chained_ogg = audio_proc.decode_audio_bytes_to_wav(ogg_chain_1 + ogg_chain_2, "ogg_opus")
+            self.assertTrue(decoded_chained_ogg.startswith(b"RIFF"))
+            gate_chained = audio_proc.process_wav(decoded_chained_ogg, reject_steady_noise=True)
+            self.assertTrue(gate_chained.passed)
+            self.assertGreaterEqual(gate_chained.duration_sec, 1.1)
 
             # R1-1 + R1-4: Real FFmpeg in-memory checks for truncated float WAV, multi-data WAV,
             # concatenated WAVs (all rejected with 0 ASR calls) and pipe:1 streaming WAVs (s16le & f32le).

@@ -2188,6 +2188,71 @@ def _decode_mp4_via_seekable_temp(
     return pcm_out
 
 
+def _validate_ogg_page_integrity(raw: bytes) -> bool:
+    """Validate RFC 3533 sections 4 & 6 Ogg page boundaries, grouping, sequence continuity, and EOS closure.
+
+    FFmpeg's Ogg demuxer strictly checks per-page CRC32 and header version (emitting
+    stderr errors caught by ``check_stderr=True``), but silently returns rc=0 with dropped
+    audio on truncated final pages, missing EOS pages, dropped middle pages (sequence
+    gaps), trailing garbage / partial ``OggS`` bytes after EOS, reused bitstream serials
+    across chained streams, or late BOS pages inserted after data pages.
+    """
+    n = len(raw)
+    pos = 0
+    pages = 0
+    open_streams: dict[int, tuple[int, bool]] = {}
+    # RFC 3533 §4: bitstream serial numbers must be unique within a physical bitstream, and
+    # all BOS pages of a multiplexed group must precede any non-BOS page; a new group may
+    # start only after every open logical stream has closed with EOS.
+    seen_serials: set[int] = set()
+    accepting_bos = True
+    while pos < n:
+        if pos + 27 > n or raw[pos : pos + 4] != b"OggS":
+            return False
+        ver, htype, _gran, serial, seq, _crc, nseg = struct.unpack_from("<BBqIIIB", raw, pos + 4)
+        if ver != 0 or (htype & ~0x07) != 0:
+            return False
+        seg_start = pos + 27
+        seg_end = seg_start + nseg
+        if seg_end > n:
+            return False
+        seg_table = raw[seg_start:seg_end]
+        page_end = seg_end + sum(seg_table)
+        if page_end > n:
+            return False
+        continued = bool(htype & 0x01)
+        bos = bool(htype & 0x02)
+        eos = bool(htype & 0x04)
+        if bos:
+            # ``accepting_bos`` and ``seen_serials`` enforce RFC 3533 §4 (BOS grouping and
+            # physical-stream serial uniqueness). ``seq == 0`` is a deliberate complete-file
+            # boundary constraint beyond RFC 3533 §6 to reject mid-stream slices whose
+            # leading pages were dropped.
+            if not accepting_bos or serial in seen_serials or seq != 0 or continued:
+                return False
+            seen_serials.add(serial)
+        else:
+            accepting_bos = False
+            state = open_streams.get(serial)
+            if state is None:
+                return False
+            expected_seq, expect_continued = state
+            if seq != expected_seq or continued != expect_continued or (continued and nseg == 0):
+                return False
+        next_continued = bool(nseg > 0 and seg_table[-1] == 255)
+        if eos:
+            if next_continued:
+                return False
+            open_streams.pop(serial, None)
+            if not open_streams:
+                accepting_bos = True
+        else:
+            open_streams[serial] = ((seq + 1) & 0xFFFFFFFF, next_continued)
+        pages += 1
+        pos = page_end
+    return pages > 0 and not open_streams
+
+
 def decode_audio_bytes_to_wav(
     audio_bytes: bytes | bytearray | memoryview,
     audio_format: str,
@@ -2233,6 +2298,8 @@ def decode_audio_bytes_to_wav(
             if deadline is not None and clock_fn() >= deadline:
                 raise AudioError("audio decode timed out", code="timeout")
             return fast_wav
+    elif fmt == "ogg_opus" and not _validate_ogg_page_integrity(raw):
+        raise AudioError(f"failed to decode {fmt} audio payload", code="audio_decode_failed")
 
     try:
         exe = resolve_ffmpeg_bin(ffmpeg_bin, env=env)

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-27
+
+### Fixed
+- **Ogg/Opus RFC 3533 §4/§6 page integrity pre-validation before bounded decode (`audio_proc.py`, `tests/test_transcribe.py`)**:
+  - Added pure-stdlib `_validate_ogg_page_integrity()` pre-validation for `ogg_opus` payloads in `decode_audio_bytes_to_wav()` before spawning FFmpeg, rejecting truncated final pages, missing EOS pages, dropped middle pages (sequence gaps), reused bitstream serials across chained streams, late BOS pages inserted after data pages, and trailing garbage or partial `OggS` bytes after EOS so FFmpeg cannot silently return exit code `0` with dropped audio.
+  - Added offline RFC 3533 §4/§6 regression tests and host-`ffmpeg` validation covering valid single/multiplexed/chained Ogg/Opus streams and pre-FFmpeg rejection of malformed payloads.
+
 ## [0.31.0] - 2026-12-27
 
 ### Added
