@@ -1858,30 +1858,6 @@ class SessionTracker:
             )
         return "live"
 
-    def _darwin_is_unhooked_session_live(
-        self,
-        cand: SessionMatch,
-        tmux_snap: TmuxServerSnapshot,
-        *,
-        norm_tty: str = "",
-        window_pid: int = 0,
-        allowed_pids: Collection[int] | None = None,
-        rows: Sequence[tuple[int, int, str, str, list[str]]] | None = None,
-        rows_probed: bool = False,
-    ) -> bool:
-        return (
-            self._darwin_check_unhooked_session_liveness(
-                cand,
-                tmux_snap,
-                norm_tty=norm_tty,
-                window_pid=window_pid,
-                allowed_pids=allowed_pids,
-                rows=rows,
-                rows_probed=rows_probed,
-            )
-            == "live"
-        )
-
     def _darwin_claude_pids_corroborate_cand(
         self,
         cand: SessionMatch,

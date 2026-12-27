@@ -239,7 +239,8 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
         self.assertEqual(sink, bytearray())
         self.assertEqual(p_rd.close_calls, 1)
 
-        # Windows ChildProcessTree termination uses Job Object terminate/close and NEVER closes stdio pipes
+        # Windows ChildProcessTree termination uses Job Object terminate, NEVER closes stdio pipes,
+        # and leaves Job Object handle close ownership to the caller.
         fake_job = mock.Mock()
         fake_job.closed = False
         fake_job.terminate.return_value = True
@@ -255,21 +256,13 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
         with mock.patch.object(_os_compat, "is_windows", return_value=True):
             remote_ssh._terminate_and_reap_proc(tree)
         self.assertGreaterEqual(fake_job.terminate.call_count, 1)
-        fake_job.close.assert_called_once()
+        fake_job.close.assert_not_called()
         fake_proc.kill.assert_called_once()
         self.assertEqual(fake_proc.stdin.close_calls, 0)
         self.assertEqual(fake_proc.stdout.close_calls, 0)
         self.assertEqual(fake_proc.stderr.close_calls, 0)
-
-        # Bare Popen fallback on Windows also works without AttributeError
-        bare_proc = mock.Mock()
-        bare_proc.pid = 4243
-        bare_proc.poll.return_value = None
-        bare_proc.wait.return_value = 0
-        bare_proc.stdin = bare_proc.stdout = bare_proc.stderr = None
-        with mock.patch.object(_os_compat, "is_windows", return_value=True):
-            remote_ssh._terminate_and_reap_proc(bare_proc)
-        bare_proc.kill.assert_called_once()
+        tree.close()
+        fake_job.close.assert_called_once()
 
     def test_terminate_and_reap_proc_does_not_close_active_reader_pipe_or_race_fd_reuse(self) -> None:
         """P1-1 regression: external termination must never close an active reader fd (prevents fd reuse cross-read)."""
@@ -635,15 +628,15 @@ class TestRemoteSshWindowsAndBranchHardening(unittest.TestCase):
         tree.proc = fake_proc
         tree.is_alive.return_value = True
 
-        # Default (terminate_residual=False): preserves ControlPersist background tree
-        remote_ssh._terminate_and_reap_proc(tree, terminate_residual=False, close_tree=False)
+        # Default (terminate_residual=False): preserves ControlPersist/ProxyCommand background tree
+        remote_ssh._terminate_and_reap_proc(tree, terminate_residual=False)
         tree.terminate.assert_not_called()
         tree.close.assert_not_called()
 
-        # Abnormal / stuck-I/O path (terminate_residual=True): kills residual tree while keeping close_tree controllable
-        remote_ssh._terminate_and_reap_proc(tree, terminate_residual=True, close_tree=True)
+        # Abnormal / stuck-I/O path (terminate_residual=True): kills residual tree while leaving close ownership to caller
+        remote_ssh._terminate_and_reap_proc(tree, terminate_residual=True)
         tree.terminate.assert_called_once_with(hard=True)
-        tree.close.assert_called_once()
+        tree.close.assert_not_called()
 
     @unittest.skipIf(os.name == "nt", "POSIX process group residual-descendant regression")
     def test_posix_early_root_exit_reaps_descendant_holding_pipes_but_preserves_clean_control_persist(

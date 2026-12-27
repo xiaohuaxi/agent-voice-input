@@ -3358,7 +3358,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
             assert hit_fresh is not None
             self.assertEqual(hit_fresh.session_id, "fresh-cx-sid")
 
-            # 3) _darwin_is_unhooked_session_live rejects stale Codex when lsof observed without rollout
+            # 3) _darwin_check_unhooked_session_liveness rejects stale Codex when lsof observed without rollout
             tr = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
             try:
                 old_cand = SessionMatch(
@@ -3380,12 +3380,13 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     patch.object(sc, "_list_tty_processes_detailed", return_value=fake_tty_res),
                     patch.object(sc, "_query_pids_codex_rollout_paths_status", return_value=([], True)),
                 ):
-                    self.assertFalse(
-                        tr._darwin_is_unhooked_session_live(
+                    self.assertEqual(
+                        tr._darwin_check_unhooked_session_liveness(
                             old_cand, sc.TmuxServerSnapshot(), norm_tty="/dev/ttys905"
-                        )
+                        ),
+                        "dead",
                     )
-                # When rollout IS open, it returns True
+                # When rollout IS open, it returns "live"
                 with (
                     patch.object(sc, "_list_tty_processes_detailed", return_value=fake_tty_res),
                     patch.object(
@@ -3401,10 +3402,11 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         cwd=str(repo),
                         jsonl_mtime=new_ts,
                     )
-                    self.assertTrue(
-                        tr._darwin_is_unhooked_session_live(
+                    self.assertEqual(
+                        tr._darwin_check_unhooked_session_liveness(
                             fresh_cand, sc.TmuxServerSnapshot(), norm_tty="/dev/ttys905"
-                        )
+                        ),
+                        "live",
                     )
             finally:
                 tr.close()
@@ -3457,7 +3459,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
             cands_resumed = sc.scan_proc_root_sessions(home, proc_root, allowed_pids={702})
             self.assertEqual([c.session_id for c in cands_resumed], [old_sid])
 
-            # 3) Local _scan_nonproc_fallback_sessions & _darwin_is_unhooked_session_live honor proc_start_ts - 2s
+            # 3) Local _scan_nonproc_fallback_sessions & _darwin_check_unhooked_session_liveness honor proc_start_ts - 2s
             fb_filtered = sc._scan_nonproc_fallback_sessions(
                 home, (), window_cwd=str(repo), check_pid_alive=False,
                 min_mtime_by_cli={"claude": proc_start_ts},
@@ -3474,12 +3476,13 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                 with patch.object(
                     sc, "_query_pids_open_files_and_cwds", return_value=({}, {801: str(repo)})
                 ):
-                    self.assertFalse(
-                        tr._darwin_is_unhooked_session_live(
+                    self.assertEqual(
+                        tr._darwin_check_unhooked_session_liveness(
                             old_cl_cand,
                             sc.TmuxServerSnapshot(),
                             rows=[(801, 1, "S+", "/dev/ttys909", ["claude"])],
-                        )
+                        ),
+                        "dead",
                     )
             finally:
                 tr.close()
@@ -6842,8 +6845,9 @@ class TestR4ColdReviewFixes(unittest.TestCase):
             with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_ret), patch.object(
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: []}, {301: str(repo)})
             ):
-                self.assertFalse(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, norm_tty="/dev/ttys905"),
+                    "dead",
                 )
 
             # 2) Non-tty rows branch: `claude --resume name-A` with NO open FD -> MUST ALSO reject stale title B!
@@ -6852,19 +6856,26 @@ class TestR4ColdReviewFixes(unittest.TestCase):
             with patch.object(
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: []}, {301: str(repo)})
             ):
-                self.assertFalse(mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, rows=rows))
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, rows=rows),
+                    "dead",
+                )
 
             # 3) When PID 301 holds UNIQUE open FD to path_b -> accepted on BOTH branches!
             with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_ret), patch.object(
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: [str(path_b)]}, {301: str(repo)})
             ):
-                self.assertTrue(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, norm_tty="/dev/ttys905"),
+                    "live",
                 )
             with patch.object(
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: [str(path_b)]}, {301: str(repo)})
             ):
-                self.assertTrue(mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, rows=rows))
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, rows=rows),
+                    "live",
+                )
 
             # 4) When PID 301 holds TWO distinct open FDs (path_a + path_b) -> ambiguous -> rejected!
             with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_ret), patch.object(
@@ -6872,8 +6883,9 @@ class TestR4ColdReviewFixes(unittest.TestCase):
                 "_query_pids_open_files_and_cwds",
                 return_value=({301: [str(path_a), str(path_b)]}, {301: str(repo)}),
             ):
-                self.assertFalse(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, norm_tty="/dev/ttys905"),
+                    "dead",
                 )
 
     def test_r4_03_macos_darwin_scan_passes_files_by_pid_for_claude_unique_fd(self) -> None:
@@ -7315,12 +7327,13 @@ class TestR5ColdReviewFixes(unittest.TestCase):
             empty_tmux = sc.TmuxServerSnapshot(clients=(), panes=())
 
             # Process is explicitly pinned to UUID A while B is updated at mtime=102 > proc_start=100:
-            # MUST return False on BOTH norm_tty and non-tty rows branches!
+            # MUST return "dead" on BOTH norm_tty and non-tty rows branches!
             argv_a = ["claude", "--resume", sid_a]
             tty_a = ({301}, [(301, "claude")], False, {301: proc_start}, {301: argv_a}, [(301, 1, "claude", proc_start, argv_a)])
             with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_a):
-                self.assertFalse(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, norm_tty="/dev/ttys905"),
+                    "dead",
                 )
 
             rows_a = [(301, 1, "S+", "ttys005", argv_a)]
@@ -7328,20 +7341,27 @@ class TestR5ColdReviewFixes(unittest.TestCase):
             with patch.object(
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: []}, {301: str(repo)})
             ):
-                self.assertFalse(mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, rows=rows_a))
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, rows=rows_a),
+                    "dead",
+                )
 
-            # Control: explicitly pinned to UUID B -> True on BOTH branches!
+            # Control: explicitly pinned to UUID B -> "live" on BOTH branches!
             argv_b = ["claude", "--resume", sid_b]
             tty_b = ({301}, [(301, "claude")], False, {301: proc_start}, {301: argv_b}, [(301, 1, "claude", proc_start, argv_b)])
             with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_b):
-                self.assertTrue(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, norm_tty="/dev/ttys905"),
+                    "live",
                 )
             rows_b = [(301, 1, "S+", "ttys005", argv_b)]
             with patch.object(
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: []}, {301: str(repo)})
             ):
-                self.assertTrue(mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, rows=rows_b))
+                self.assertEqual(
+                    mgr._darwin_check_unhooked_session_liveness(cand_b, empty_tmux, rows=rows_b),
+                    "live",
+                )
 
     def test_r5_04_agy_slow_deep_read_never_starves_cold_claude_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -13908,11 +13928,6 @@ class TestA1PriorScanEarlyExitAndRetryBackoff(unittest.TestCase):
                                     stale_cand, empty_tmux, norm_tty="/dev/ttys905"
                                 ),
                                 "indeterminate",
-                            )
-                            self.assertFalse(
-                                tracker._darwin_is_unhooked_session_live(
-                                    stale_cand, empty_tmux, norm_tty="/dev/ttys905"
-                                )
                             )
                             resolved = tracker.resolve_session(
                                 window_title=f"codex | {sid_stale}",

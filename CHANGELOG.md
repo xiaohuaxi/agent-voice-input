@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-27
+
+### Changed
+- **Dead compat wrapper removal & SSH probe helper narrowing (`session_ctx.py`, `remote_ssh.py`, `_remote_probe.py`, `tests/test_cold_start_fallback.py`, `tests/test_remote_ssh_windows.py`, `tests/test_ssh_remote_v011.py`)**:
+  - Removed the unused macOS boolean compatibility wrapper `SessionTracker._darwin_is_unhooked_session_live` and migrated its tests directly onto the canonical tri-state `_darwin_check_unhooked_session_liveness` helper.
+  - Narrowed `remote_ssh._terminate_and_reap_proc` to accept `ChildProcessTree` exclusively (dropping dead raw-`Popen` and `close_tree` branches; callers retain ownership of `tree.close()`).
+  - Simplified redundant `allow_host_runtime_dir` plumbing in `_remote_probe.run_probe` / `_resolve_remote_session` while preserving `proc_root == Path("/proc")` gating and the `AVI_DISABLE_HOST_RUNTIME_DIRS=1` isolation contract. Strictly behavior-preserving.
+
 ## [0.32.1] - 2026-12-27
 
 > Note: `0.32.0` was tagged only and not published to PyPI or GitHub Releases because the release workflow uncovered pre-existing wall-clock timing races in tests on `macos-15`; `0.32.1` carries forward all inline hotword Phase 2 bilingual toast, amber warning routing, and discoverability changes from `0.32.0` alongside the deterministic test synchronization fixes below.

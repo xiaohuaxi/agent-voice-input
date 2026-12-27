@@ -515,41 +515,24 @@ def _close_pipe_quietly(pipe: Any) -> None:
 
 
 def _terminate_and_reap_proc(
-    target: _os_compat.ChildProcessTree | subprocess.Popen[bytes],
+    tree: _os_compat.ChildProcessTree,
     *,
     terminate_residual: bool = False,
-    close_tree: bool = True,
 ) -> None:
-    """Terminate and reap a child process tree without closing stdio pipes (owned by I/O threads)."""
-    if isinstance(target, _os_compat.ChildProcessTree):
-        tree: _os_compat.ChildProcessTree | None = target
-        proc = target.proc
-    else:
-        tree = None
-        proc = target
+    """Terminate and reap a child process tree without closing its handle or stdio pipes."""
+    proc = tree.proc
+    needs_term = proc.poll() is None or (terminate_residual and tree.is_alive())
+    if needs_term:
+        tree.terminate(hard=True)
     try:
-        needs_term = proc.poll() is None or (
-            terminate_residual
-            and (tree.is_alive() if tree is not None else _os_compat.is_process_tree_alive(proc))
-        )
-        if needs_term:
-            if tree is not None:
-                tree.terminate(hard=True)
-            else:
-                _os_compat.ChildProcessTree(proc).terminate(hard=True)
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        tree.terminate(hard=True)
         try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            if tree is not None:
-                tree.terminate(hard=True)
-            try:
-                proc.kill()
-                proc.wait(timeout=0.5)
-            except Exception:
-                pass
-    finally:
-        if close_tree and tree is not None:
-            tree.close()
+            proc.kill()
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
 
 
 def _write_pipe_and_close(pipe: Any, data: bytes) -> None:
@@ -805,7 +788,6 @@ class RemoteSshManager:
                 _terminate_and_reap_proc(
                     tree,
                     terminate_residual=(not clean_success or io_alive),
-                    close_tree=False,
                 )
                 for io_thread in io_threads:
                     if io_thread is not None and io_thread.is_alive():
@@ -1160,7 +1142,7 @@ class RemoteSshManager:
             with self._lock:
                 procs = list(self._active_procs)
             for p in procs:
-                _terminate_and_reap_proc(p, terminate_residual=False, close_tree=False)
+                _terminate_and_reap_proc(p, terminate_residual=False)
         else:
             for job in to_abort:
                 if job.thread is not None and job.thread.is_alive():
@@ -1204,7 +1186,7 @@ class RemoteSshManager:
             threads = [t for t in self._bg_threads if t.is_alive()]
             self._completed.clear()
         for p in procs:
-            _terminate_and_reap_proc(p, terminate_residual=False, close_tree=False)
+            _terminate_and_reap_proc(p, terminate_residual=False)
         cur = threading.current_thread()
         deadline = time.monotonic() + 1.5
         for th in threads:

@@ -3534,7 +3534,7 @@ sys.exit(p.returncode)
                 self.assertIn(iso_xdg / "agent-voice-input", iso_preserved)
                 self.assertNotIn(host_run_dir, iso_preserved)
 
-                # run_probe(..., proc_root=<non-/proc>) automatically passes allow_host_runtime_dir=False
+                # run_probe(..., proc_root=<non-/proc>) automatically disables host runtime dir
                 # and filters inherited XDG_RUNTIME_DIR=/run/user/<uid> from os.environ
                 captured_rt_dirs: list[list[Path]] = []
                 orig_cand_dirs = _remote_probe._candidate_runtime_dirs
@@ -4267,7 +4267,6 @@ sys.exit(p.returncode)
                         home,
                         empty_proc,
                         {"HOME": str(home), "AVI_DISABLE_TMUX_PROBE": "1"},
-                        allow_host_runtime_dir=False,
                     )
                 self.assertEqual(err_res, "")
                 self.assertIsNotNone(resolved)

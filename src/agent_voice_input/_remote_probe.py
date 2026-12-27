@@ -4955,7 +4955,6 @@ def _resolve_remote_session(
     env: Mapping[str, str],
     *,
     deadline: float | None = None,
-    allow_host_runtime_dir: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
     raw_tok = str(req.get("token") or "").strip().lower()
     raw_cli = str(req.get("cli") or "").strip().lower()
@@ -4972,8 +4971,7 @@ def _resolve_remote_session(
             raw_cli = raw_cli or (t_cli or "")
             explicit_cli = explicit_cli or t_exp
 
-    eff_allow_host_rt = allow_host_runtime_dir and proc_root == Path("/proc")
-    rt_dirs = _candidate_runtime_dirs(home, env, allow_host_runtime_dir=eff_allow_host_rt)
+    rt_dirs = _candidate_runtime_dirs(home, env, allow_host_runtime_dir=(proc_root == Path("/proc")))
     codex_names = _load_codex_thread_names(home)
 
     if raw_tok and not _TOKEN_RE.match(raw_tok):
@@ -6287,14 +6285,12 @@ def run_probe(
         probe_budget = min(REMOTE_PROBE_TOTAL_BUDGET_SEC, float(raw_probe_budget))
     probe_deadline = time.monotonic() + probe_budget
 
-    explicit_non_proc = proc_root is not None and Path(proc_root) != Path("/proc")
     hit, err_reason = _resolve_remote_session(
         req,
         home,
         eff_proc,
         eff_env,
         deadline=probe_deadline,
-        allow_host_runtime_dir=not explicit_non_proc,
     )
     if hit is None:
         return {"ok": False, "reason": err_reason or "not_found"}
