@@ -5173,15 +5173,7 @@ class VoiceInputDaemon:
         with self._hud_lock:
             hud_calls: list[HudCall] = []
             apply_res = st.inline_hotwords_apply
-            emit_inline_toast = (
-                not task.silent_hud
-                and not self._stop_evt.is_set()
-                and _should_emit_inline_hotwords_toast(
-                    apply_res,
-                    hud_st=hud_st,
-                    asr_missed_chunks=st.asr_missed_chunks,
-                )
-            )
+            emit_inline_toast = False
             with self._commit_cv:
                 task.outcome_claimed = True
                 task.commit_done = True
@@ -5200,6 +5192,18 @@ class VoiceInputDaemon:
                         event_text=copied_hud_text,
                         event_duration_ms=hud_dur_ms,
                         event_silent=task.silent_hud,
+                    )
+                    delivery_owns_toast = hud_st == "copied" and any(
+                        c[0] == "copied" and c[3] == "toast" for c in hud_calls
+                    )
+                    emit_inline_toast = (
+                        not task.silent_hud
+                        and _should_emit_inline_hotwords_toast(
+                            apply_res,
+                            hud_st=hud_st,
+                            asr_missed_chunks=st.asr_missed_chunks,
+                            delivery_owns_toast=delivery_owns_toast,
+                        )
                     )
                     if not task.silent_hud and (hud_st or emit_inline_toast):
                         self._last_visible_result_seq = max(
@@ -5499,6 +5503,9 @@ class VoiceInputDaemon:
                 can_record_recent_fn=lambda: (
                     task.cancel_token.is_committed()
                     and self._is_active_recent_utterances(utt_recent, expected_gen=utt_hist_gen)
+                ),
+                ui_lang=_resolve_effective_ui_language(
+                    self.cfg, env=self.env, platform=self.platform
                 ),
             )
             if outcome is None:

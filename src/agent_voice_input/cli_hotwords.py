@@ -392,6 +392,31 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
             print(
                 "Tip: ask your coding agent to bootstrap, pin (!), add aliases (<-), or tidy your hotwords (see README -> Hotwords)."
             )
+        ref_prov = str(refiner_info.get("provider", "off") or "off").strip().lower()
+        ref_ready = bool(refiner_info.get("ready", False))
+        s2_route_enabled = (
+            ref_prov != "off"
+            and not bool(refiner_info.get("bypassed", False))
+            and report["stage2_status"] != "off"
+            and (report["stage2_status"] != "single_hop" or bool(cfg.refiner.force_on_single_hop))
+        )
+        if not cfg.hotwords.inline_commands:
+            print(
+                "Voice tip: inline voice hotword commands are off (set [hotwords] inline_commands = true in config.toml to enable)."
+            )
+        elif not s2_route_enabled:
+            why = "single-hop ASR" if report["stage2_status"] == "single_hop" else "refiner.provider = off"
+            print(
+                f"Voice tip: inline voice hotword commands require Stage 2 text refinement (inactive under {why})."
+            )
+        elif not ref_ready:
+            print(
+                f"Voice tip: inline voice hotword commands require a ready Stage 2 refiner (current refiner {ref_prov!r} is not ready; run 'agent-voice-input doctor')."
+            )
+        else:
+            print(
+                'Voice tip: manage by voice anytime (e.g. "add KestrelDB to hotwords", "change FooBar to lowercase in hotwords").'
+            )
         return 0
 
     if action == "check":

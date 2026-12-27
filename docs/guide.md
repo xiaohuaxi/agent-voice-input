@@ -97,6 +97,31 @@ Run `agent-voice-input hotwords list --json`, prune low-frequency or stale entri
 
 For periodic AI-driven incremental review from real transcripts and sessions (with `suppress.txt` and `# keep` protection), see [architecture/hotwords.md](architecture/hotwords.md).
 
+### Managing Hotwords by Voice (Inline Voice Commands)
+
+When `[hotwords] inline_commands = true` (enabled by default) and Stage 2 text refinement is active, you can update `~/.agent-voice-input/hotwords/personal.txt` directly by voice in **any language**—without switching windows or editing files by hand:
+
+- **Five supported voice operations**:
+  | Operation | What it does | Example voice command (EN / ZH) |
+  | :--- | :--- | :--- |
+  | `add_term` | Adds a new canonical term (preserves existing casing if already listed) | *"add KestrelDB to hotwords"* / *"把 KestrelDB 加进个人词库"* |
+  | `add_alias` | Maps a recurring ASR mishearing (`Term <- alias`) | *"map 'koffka' to Kafka in hotwords"* / *"把卡夫卡识别成 Kafka 记进词库"* |
+  | `set_case` | Updates capitalization in place while preserving `!`, `<-` aliases, and `# keep` (upserts if absent) | *"change FooBar to lowercase in hotwords"* / *"把词库里的 FooBar 改成全小写"* |
+  | `remove_term` | Deletes an unprotected entry | *"remove OldTool from hotwords"* / *"从词库里删掉 OldTool"* |
+  | `remove_alias` | Deletes a specific mishearing alias (allowed even on `!` / `# keep` entries) | *"remove alias 'koffka' from Kafka in hotwords"* / *"把热词库里 Kafka 的卡夫卡别名删掉"* |
+- **Natural dictionary phrasing**: Supports natural English phrasing (*hotwords*, *personal dictionary*, *glossary*) and five common Chinese colloquial references (*词库*, *个人词库*, *默认词库*, *热词库*, *术语库*).
+- **Three usage patterns**:
+  - **Standalone command**: A valid standalone command (`>= 1` surviving op) updates `personal.txt`, never pastes or touches the clipboard, and shows a HUD toast. If every op in a batch is rejected by guardrails (e.g. `conflict`, `ungrounded`, or `short_ascii_alias`), the utterance safely falls back to normal dictation delivery so speech is never swallowed and shows a non-intrusive amber notice.
+  - **Mixed utterance**: Strips only the dictionary-update clause and pastes your clean prose intact (e.g., *"check the config, and by the way add KestrelDB to hotwords"*).
+  - **Cross-turn correction** *(180s / last 2 turns in the same scope, in-memory only)*: Immediately fix a mishearing from the previous turn (e.g., *"the last one wasn't X, it's Y — add it to hotwords"*).
+- **What triggers vs. what stays normal dictation**:
+  - **Triggers**: Explicit dictionary intent—*"change FooBar to lowercase in hotwords"*, *"把默认词库里的 FooBar 改成全小写"*.
+  - **Does NOT trigger** *(pasted intact as ordinary text)*: Bare casing remarks without dictionary intent (*"FooBar should be lowercase"* / *"FooBar 应该是小写"*), recipient-facing typo clarifications (*"sorry, I meant FooBar"* / *"刚才打错了，我说的是 FooBar"*), or code/config discussions mentioning built-in dictionaries.
+- **Protection, feedback & scope**:
+  - `!`-pinned and `# keep` entries are protected from voice `remove_term` (`remove_alias` and `set_case` remain allowed without stripping protection); `suppress.txt` blocks voice additions and is never written by voice.
+  - Toast feedback follows `[ui].language` (`zh` / `en`): batches with any successful mutation (including partial-success mixed batches) show the green `"done"` state, pure non-fatal guardrails/skips with no applied mutation (`protected`, `suppressed`, `not_found`, `conflict`, `ungrounded`, `short_ascii_alias`, `lock_busy`, `secret_blocked`) use the non-centered amber warning state, and error alerts are reserved strictly for genuine write failures.
+  - **Active scope**: Works only during **Stage 2 text refinement** (both `agent` and `general` modes). Inactive under default single-hop multimodal ASR (unless `refiner.force_on_single_hop = true` is explicitly set on a non-`codex-cli` channel) or `refiner.provider = "off"`. Set `[hotwords] inline_commands = false` to disable.
+
 ---
 
 ## Advanced Configuration, Archiving & CLI Flags

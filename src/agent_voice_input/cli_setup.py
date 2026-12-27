@@ -1009,6 +1009,12 @@ def _cmd_init(
                     f"{state_hw} {hotwords_path} (0600, starter developer terms — edit or delete freely)",
                 )
             )
+        print(
+            _kv_line(
+                "Voice",
+                'say "add <term> to hotwords" or "change <term> to lowercase in hotwords" during Stage 2 dictation to update personal.txt by voice',
+            )
+        )
         cred_target_label = str(env_path)
     else:
         toml_st = _lstat_or_none(toml_path)

@@ -1177,7 +1177,9 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
             self.assertFalse(noop_res.changed)
             self.assertEqual(st_before.st_mtime_ns, st_after.st_mtime_ns)
             self.assertEqual(st_before.st_ino, st_after.st_ino)
-            self.assertIn("词库已是最新：", noop_res.toast_text)
+            self.assertEqual(noop_res.duplicate_items, ("Qdrant", "headless <- 黑盒"))
+            self.assertEqual(noop_res.not_found_items, ())
+            self.assertIn("已在词库中：", noop_res.toast_text)
 
     def test_create_new_file_and_append_when_no_lower_tier(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1230,7 +1232,7 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
             )
             self.assertFalse(r_prot.applied)
             self.assertFalse(r_prot.changed)
-            self.assertEqual(r_prot.toast_text, "已保护未删除：PinnedCore、KeepCore")
+            self.assertEqual(r_prot.toast_text, "受保护未删(!/#keep)：PinnedCore、KeepCore")
             self.assertIn("protected:PinnedCore", r_prot.skipped_reasons)
             self.assertIn("protected:KeepCore", r_prot.skipped_reasons)
 
@@ -1246,8 +1248,9 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
             )
             self.assertTrue(r_del.applied)
             self.assertEqual(r_del.removed_terms, ("LegacyTool", "NormalComment"))
-            self.assertEqual(r_del.noop_items, ("NotPresent",))
-            self.assertEqual(r_del.toast_text, "已删除热词：LegacyTool、NormalComment")
+            self.assertEqual(r_del.not_found_items, ("NotPresent",))
+            self.assertEqual(r_del.noop_items, ())
+            self.assertEqual(r_del.toast_text, "已删除热词：LegacyTool、NormalComment；词库未找到：NotPresent")
 
             # remove_alias IS allowed on ! pinned and # keep terms, preserving pin, # keep & other aliases!
             r_rm_al = apply_inline_hotword_ops(
@@ -1264,7 +1267,8 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
                 r_rm_al.removed_aliases,
                 (("PinnedCore", "误拼甲"), ("KeepCore", "误拼丙")),
             )
-            self.assertEqual(r_rm_al.noop_items, ("KeepCore <- 不存在别名",))
+            self.assertEqual(r_rm_al.not_found_items, ("KeepCore <- 不存在别名",))
+            self.assertEqual(r_rm_al.noop_items, ())
             content = personal.read_text(encoding="utf-8")
             self.assertIn("!PinnedCore <- 误拼乙\n", content)
             self.assertIn("KeepCore  # keep important\n", content)
@@ -1393,7 +1397,8 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
                 self.assertFalse(res.applied)
                 self.assertFalse(res.changed)
                 self.assertEqual(res.skipped_reasons, (SECRET_REJECTED_REASON,))
-                self.assertEqual(res.toast_text, SECRET_REJECTED_TOAST)
+                expected_toast = f"[预览] {SECRET_REJECTED_TOAST}" if is_dry else SECRET_REJECTED_TOAST
+                self.assertEqual(res.toast_text, expected_toast)
                 self.assertNotIn(syn_sk, res.toast_text)
                 self.assertFalse((app_dir / "hotwords" / "personal.txt").exists())
 
@@ -1430,7 +1435,9 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
             self.assertFalse(res.changed)
             self.assertEqual(len(res.skipped_reasons), 10)
             self.assertTrue(len(res.toast_text) <= 60)
-            self.assertTrue(res.toast_text.endswith("…"))
+            self.assertIn("别名/词条冲突未改：", res.toast_text)
+            self.assertIn("别名已达上限(5)：Alpha", res.toast_text)
+            self.assertIn("+", res.toast_text)
 
             # Entry limit hit on both add_term and add_alias
             with mock.patch.object(hw, "HOTWORDS_MAX_ENTRIES", 2):
@@ -2147,8 +2154,9 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
             self.assertFalse(res_idem.applied)
             self.assertEqual(res_idem.updated_cases, ())
             self.assertEqual(res_idem.noop_items, ("qidianchat",))
+            self.assertEqual(res_idem.case_unchanged_items, ("qidianchat",))
             self.assertEqual(res_idem.reason_codes, ("duplicate",))
-            self.assertEqual(res_idem.toast_text, "词库已是最新：qidianchat")
+            self.assertEqual(res_idem.toast_text, "大小写未变：qidianchat")
             self.assertEqual(personal.read_bytes(), before_bytes)
             self.assertEqual(after_st.st_mtime_ns, before_st.st_mtime_ns)
             self.assertEqual(after_st.st_ino, before_st.st_ino)
@@ -2351,6 +2359,491 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         ):
             self.assertIn(anchor, add)
         self.assertNotIn("<avi_hotword_ops", prompts_mod._TASK_REMINDER_INLINE_TAIL)
+
+    def test_bilingual_toasts_split_duplicate_not_found_truncation_and_preview(self) -> None:
+        from agent_voice_input.inline_hotwords import (
+            InlineHotwordApplyResult,
+            format_inline_hotwords_system_toast,
+            format_inline_hotwords_toast,
+        )
+
+        # 1. System toasts across zh/en + dry_run preview coverage + BCP-47 tags
+        self.assertEqual(
+            format_inline_hotwords_system_toast("secret_blocked", lang="zh"),
+            SECRET_REJECTED_TOAST,
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("secret_blocked", lang="en-US"),
+            "Sensitive content — hotwords update skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("secret_blocked", lang="en", dry_run=True),
+            "[Preview] Sensitive content — hotwords update skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("lock_busy", lang="en"),
+            "Hotwords busy — please retry",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("write_error", lang="en"),
+            "Hotwords update failed",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("not_applied", lang="en", dry_run=True),
+            "[Preview] Hotwords command not applied",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("conflict_rejected", lang="zh"),
+            "热词指令冲突，已跳过",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("conflict_rejected", lang="en"),
+            "Conflicting hotword command — skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("ungrounded_rejected", lang="zh"),
+            "未在口述中匹配到词条，已跳过",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("ungrounded_rejected", lang="en"),
+            "Hotword not found in speech — skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("short_ascii_alias_rejected", lang="zh"),
+            "英文别名过短（需至少 3 字符），已跳过",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("short_ascii_alias_rejected", lang="en"),
+            "ASCII alias too short (min 3 chars) — skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_system_toast("unknown_kind", lang="en"),
+            "Hotwords command not applied",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td) / ".agent-voice-input"
+            env = {"HOME": td, "AGENT_VOICE_INPUT_HOME": str(app_dir)}
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, mode=0o700)
+            personal = hw_dir / "personal.txt"
+            suppress = hw_dir / "suppress.txt"
+            personal.write_text(
+                "!PinnedOne <- 误一, 误二, 误三, 误四, 误五\n"
+                "FooBar <- 误听甲, 误听乙\n",
+                encoding="utf-8",
+            )
+            suppress.write_text("BlockedWord\n", encoding="utf-8")
+
+            # 2. Removing a missing term MUST report not_found (NEVER "词库已是最新") in zh & en + preview
+            r_miss_zh = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("remove_term", "GhostTerm")], env=env, lang="zh"
+            )
+            self.assertEqual(r_miss_zh.not_found_items, ("GhostTerm",))
+            self.assertEqual(r_miss_zh.duplicate_items, ())
+            self.assertEqual(r_miss_zh.noop_items, ())
+            self.assertEqual(r_miss_zh.toast_text, "词库未找到：GhostTerm")
+            self.assertNotIn("已是最新", r_miss_zh.toast_text)
+            self.assertEqual(format_inline_hotwords_toast(r_miss_zh, lang="en"), "Not in hotwords: GhostTerm")
+
+            r_miss_dry_en = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("remove_term", "GhostTerm")],
+                dry_run=True,
+                env=env,
+                lang="en",
+            )
+            self.assertEqual(r_miss_dry_en.toast_text, "[Preview] Not in hotwords: GhostTerm")
+
+            # 3. add_term case mismatch vs exact duplicate vs set_case unchanged
+            r_cm = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("add_term", "foobar")], env=env, lang="zh"
+            )
+            self.assertEqual(r_cm.case_mismatch_items, ("FooBar",))
+            self.assertEqual(r_cm.toast_text, "已在词库中(大小写未改)：FooBar")
+            self.assertEqual(
+                format_inline_hotwords_toast(r_cm, lang="en"),
+                "Already in hotwords (case kept): FooBar",
+            )
+
+            r_dup_en = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("add_term", "FooBar")], env=env, lang="en"
+            )
+            self.assertEqual(r_dup_en.duplicate_items, ("FooBar",))
+            self.assertEqual(r_dup_en.toast_text, "Already in hotwords: FooBar")
+
+            r_cu_en = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("set_case", "FooBar")], env=env, lang="en", dry_run=True
+            )
+            self.assertEqual(r_cu_en.case_unchanged_items, ("FooBar",))
+            self.assertEqual(r_cu_en.toast_text, "[Preview] Case unchanged: FooBar")
+
+            # 4. Fine-grained English & Chinese guardrails: protected, suppressed, short_ascii_alias, max_aliases, entry_limit, conflict
+            r_prot_en = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("remove_term", "PinnedOne")], env=env, lang="en"
+            )
+            self.assertEqual(r_prot_en.toast_text, "Protected (!/#keep): PinnedOne")
+
+            r_sup_en = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("add_term", "BlockedWord")], env=env, lang="en"
+            )
+            self.assertEqual(r_sup_en.toast_text, "Blocked by suppress.txt: BlockedWord")
+
+            r_short = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("add_alias", "FooBar", "ai")], env=env, lang="zh"
+            )
+            self.assertEqual(r_short.other_skipped_items, ("FooBar <- ai",))
+            self.assertEqual(r_short.reason_codes, ("short_ascii_alias",))
+            self.assertEqual(r_short.toast_text, "已跳过：FooBar <- ai")
+            self.assertEqual(
+                format_inline_hotwords_toast(r_short, lang="en"),
+                "Skipped: FooBar <- ai",
+            )
+
+            r_max = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("add_alias", "PinnedOne", "误六")], env=env, lang="en"
+            )
+            self.assertEqual(r_max.max_aliases_items, ("PinnedOne",))
+            self.assertEqual(r_max.toast_text, "Max aliases (5) reached: PinnedOne")
+
+            with mock.patch.object(hw, "HOTWORDS_MAX_ENTRIES", 2):
+                r_lim_zh = apply_inline_hotword_ops(
+                    app_dir, [InlineHotwordOp("add_term", "NewEntry")], env=env, lang="zh"
+                )
+                self.assertEqual(r_lim_zh.entry_limit_items, ("NewEntry",))
+                self.assertEqual(r_lim_zh.toast_text, "词库已达上限：NewEntry")
+                self.assertEqual(
+                    format_inline_hotwords_toast(r_lim_zh, lang="en"),
+                    "Hotwords limit reached: NewEntry",
+                )
+
+            # 5. Mutations in English: add, set_case, remove_alias (singular vs plural), remove_term
+            r_add_en = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("add_term", "KestrelDB")], env=env, lang="en"
+            )
+            self.assertEqual(r_add_en.toast_text, "Added to hotwords: KestrelDB")
+
+            r_sc_en = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("set_case", "foobar")], env=env, lang="en"
+            )
+            self.assertEqual(r_sc_en.toast_text, "Updated case: FooBar→foobar")
+
+            r_rma1 = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("remove_alias", "foobar", "误听甲")], env=env, lang="en"
+            )
+            self.assertEqual(r_rma1.toast_text, "Removed alias: foobar <- 误听甲")
+
+            r_rma2 = apply_inline_hotword_ops(
+                app_dir,
+                [
+                    InlineHotwordOp("remove_alias", "PinnedOne", "误一"),
+                    InlineHotwordOp("remove_alias", "PinnedOne", "误二"),
+                ],
+                dry_run=True,
+                env=env,
+                lang="en",
+            )
+            self.assertEqual(
+                r_rma2.toast_text,
+                "[Preview] Will remove aliases: PinnedOne <- 误一, PinnedOne <- 误二",
+            )
+
+            r_rmt_en = apply_inline_hotword_ops(
+                app_dir, [InlineHotwordOp("remove_term", "KestrelDB")], env=env, lang="en"
+            )
+            self.assertEqual(r_rmt_en.toast_text, "Removed from hotwords: KestrelDB")
+
+        # 6. set_case truncation preserves target new spelling (→new) up to max 48-char term in both zh & en
+        long_old = "SuperLongCanonicalProductIdentifierName123456789"  # 48 chars
+        long_new = long_old.lower()
+        res_long_case = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=True,
+            updated_cases=((long_old, long_new),),
+        )
+        t_case_zh = format_inline_hotwords_toast(res_long_case, lang="zh")
+        self.assertLessEqual(len(t_case_zh), 60)
+        self.assertIn(f"→{long_new}", t_case_zh)
+        self.assertTrue(t_case_zh.startswith("[预览] 将改大小写："))
+        t_case_en = format_inline_hotwords_toast(res_long_case, lang="en")
+        self.assertLessEqual(len(t_case_en), 90)
+        self.assertIn(f"→{long_new}", t_case_en)
+        self.assertTrue(t_case_en.startswith("[Preview] Will update case: "))
+
+        # 7. English 90-char budget with item-level +N folding and bilingual punctuation rstrip on hard chop
+        res_many_en = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=False,
+            added_terms=(
+                "AlphaLongTermOne",
+                "BetaLongTermTwo",
+                "GammaLongTermThree",
+                "DeltaLongTermFour",
+                "EpsilonLongTermFive",
+            ),
+        )
+        t_many_en = format_inline_hotwords_toast(res_many_en, lang="en")
+        self.assertGreater(len(t_many_en), 60)
+        self.assertLessEqual(len(t_many_en), 90)
+        self.assertRegex(t_many_en, r" \+\d+$")
+
+        # Multi-segment overflow: drop trailing lower-priority segments whole rather than mid-label
+        res_multi_skip_en = InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=False,
+            protected_items=("VeryLongProtectedEntryNameAlphaBetaGamma",),
+            suppressed_items=("VeryLongSuppressedEntryNameDeltaEpsilon",),
+            conflict_items=("VeryLongConflictEntryNameZetaEtaTheta",),
+        )
+        t_multi_skip_en = format_inline_hotwords_toast(res_multi_skip_en, lang="en")
+        self.assertLessEqual(len(t_multi_skip_en), 90)
+        self.assertEqual(
+            t_multi_skip_en,
+            "Protected (!/#keep): VeryLongProtectedEntryNameAlphaBetaGamma",
+        )
+
+        # Mixed add + set_case overflow (ZH & EN preview): preserves →new and never chops mid-label (e.g. "; Will up…")
+        long_add = "A" * 48
+        res_add_and_case = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=True,
+            added_terms=(long_add,),
+            updated_cases=(("FOOBAR", "foobar"),),
+            not_found_items=("GhostTerm",),
+        )
+        t_ac_zh = format_inline_hotwords_toast(res_add_and_case, lang="zh")
+        self.assertLessEqual(len(t_ac_zh), 60)
+        self.assertIn("将改大小写：→foobar", t_ac_zh)
+        self.assertNotIn("GhostTerm", t_ac_zh)
+        t_ac_en = format_inline_hotwords_toast(res_add_and_case, lang="en")
+        self.assertLessEqual(len(t_ac_en), 90)
+        self.assertIn("Will update case: →foobar", t_ac_en)
+        self.assertNotIn("; Will up…", t_ac_en)
+        self.assertNotIn("GhostTerm", t_ac_en)
+
+        # When →new itself fills budget alongside an oversized add, keep full →new cleanly
+        res_add_and_long_case = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=True,
+            added_terms=(long_add,),
+            updated_cases=((long_old, long_new),),
+        )
+        t_alc_zh = format_inline_hotwords_toast(res_add_and_long_case, lang="zh")
+        self.assertLessEqual(len(t_alc_zh), 60)
+        self.assertEqual(t_alc_zh, f"[预览] 将改大小写：→{long_new}")
+
+        # Even an artificially oversized set_case + add still chops safely within budget
+        res_oversized_case = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=True,
+            added_terms=(long_add,),
+            updated_cases=(("OLD", "x" * 70),),
+        )
+        t_oc_zh = format_inline_hotwords_toast(res_oversized_case, lang="zh")
+        self.assertLessEqual(len(t_oc_zh), 60)
+        self.assertTrue(t_oc_zh.endswith("…"))
+
+        # P2-2a: Dropping an executed mutation segment (removed_terms / removed_aliases) on
+        # overflow MUST retain a trailing ellipsis so deletions are never silently hidden,
+        # while dropping non-mutation segments (not_found) stays clean without ellipsis.
+        res_add_and_rm = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=False,
+            added_terms=("A" * 45,),
+            removed_terms=("OldTerm",),
+        )
+        t_ar_zh = format_inline_hotwords_toast(res_add_and_rm, lang="zh")
+        self.assertLessEqual(len(t_ar_zh), 60)
+        self.assertEqual(t_ar_zh, f"已加入热词：{'A' * 45}…")
+
+        res_exact_add_and_rm_alias = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=False,
+            added_aliases=(("A" * 48, "bc"),),
+            removed_aliases=(("FooBar", "误听"),),
+        )
+        t_ara_zh = format_inline_hotwords_toast(res_exact_add_and_rm_alias, lang="zh")
+        self.assertLessEqual(len(t_ara_zh), 60)
+        self.assertTrue(t_ara_zh.endswith("…"))
+
+        res_add_case_rm = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=True,
+            added_terms=(long_add,),
+            updated_cases=(("FOOBAR", "foobar"),),
+            removed_terms=("OldTerm",),
+        )
+        t_acr_zh = format_inline_hotwords_toast(res_add_case_rm, lang="zh")
+        self.assertLessEqual(len(t_acr_zh), 60)
+        self.assertIn("将改大小写：→foobar", t_acr_zh)
+        self.assertTrue(t_acr_zh.endswith("…"))
+
+        res_add_and_not_found = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=False,
+            added_terms=("A" * 45,),
+            not_found_items=("GhostTerm",),
+        )
+        t_anf_zh = format_inline_hotwords_toast(res_add_and_not_found, lang="zh")
+        self.assertEqual(t_anf_zh, f"已加入热词：{'A' * 45}")
+
+        # P2-2b: Multi-target set_case drops ' +1' before hard-chopping the first 48-char target spelling
+        res_multi_case_48 = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=True,
+            updated_cases=((long_old, long_new), ("FOO", "foo")),
+        )
+        t_mc48_zh = format_inline_hotwords_toast(res_multi_case_48, lang="zh")
+        self.assertLessEqual(len(t_mc48_zh), 60)
+        self.assertEqual(t_mc48_zh, f"[预览] 将改大小写：→{long_new}")
+
+        res_add_and_multi_case_48 = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=True,
+            added_terms=(long_add,),
+            updated_cases=((long_old, long_new), ("FOO", "foo")),
+        )
+        t_amc48_zh = format_inline_hotwords_toast(res_add_and_multi_case_48, lang="zh")
+        self.assertLessEqual(len(t_amc48_zh), 60)
+        self.assertEqual(t_amc48_zh, f"[预览] 将改大小写：→{long_new}")
+
+        res_multi_case_oversized = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=True,
+            updated_cases=(("OLD", "x" * 70), ("FOO", "foo")),
+        )
+        t_mco_zh = format_inline_hotwords_toast(res_multi_case_oversized, lang="zh")
+        self.assertLessEqual(len(t_mco_zh), 60)
+        self.assertTrue(t_mco_zh.endswith("…"))
+
+        # Alias connector boundary: 46..51 char canonical term + alias MUST NOT leave dangling " <…" or " <-…"
+        for canon_len in range(44, 54):
+            res_al_chop = InlineHotwordApplyResult(
+                applied=True,
+                changed=True,
+                dry_run=False,
+                added_aliases=(("K" * canon_len, "VeryLongMisheardAlias"),),
+            )
+            t_al_zh = format_inline_hotwords_toast(res_al_chop, lang="zh")
+            self.assertLessEqual(len(t_al_zh), 60)
+            self.assertFalse(t_al_zh.endswith(" <…"), t_al_zh)
+            self.assertFalse(t_al_zh.endswith(" <-…"), t_al_zh)
+            self.assertFalse(t_al_zh.endswith("<…"), t_al_zh)
+
+        # Punctuation rstrip directly on boundary char (e.g. ending on ',' or '-' right before chop)
+        res_punct = InlineHotwordApplyResult(
+            applied=True,
+            changed=True,
+            dry_run=False,
+            added_terms=("A" * 67 + "-tail-more-chars",),
+        )
+        t_punct = format_inline_hotwords_toast(res_punct, lang="en")
+        self.assertLessEqual(len(t_punct), 90)
+        self.assertTrue(t_punct.endswith("…"))
+        self.assertFalse(t_punct.endswith("-…"))
+
+        # 8. format_inline_hotwords_toast handles system-level reason codes, legacy noop_items, error, and empty
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=False, reason_codes=("secret_blocked",)
+                ),
+                lang="en",
+            ),
+            "Sensitive content — hotwords update skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=False, reason_codes=("lock_busy",)
+                ),
+                lang="en",
+            ),
+            "Hotwords busy — please retry",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=False, reason_codes=("write_error",)
+                ),
+                lang="en",
+            ),
+            "Hotwords update failed",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=False, reason_codes=("conflict",)
+                ),
+                lang="en",
+            ),
+            "Conflicting hotword command — skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=False, reason_codes=("ungrounded",)
+                ),
+                lang="en",
+            ),
+            "Hotword not found in speech — skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=False, reason_codes=("short_ascii_alias",)
+                ),
+                lang="en",
+            ),
+            "ASCII alias too short (min 3 chars) — skipped",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=True, reason_codes=("short_ascii_alias",)
+                ),
+                lang="zh",
+            ),
+            "[预览] 英文别名过短（需至少 3 字符），已跳过",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=False, noop_items=("LegacyTerm",)
+                ),
+                lang="en",
+            ),
+            "Already in hotwords: LegacyTerm",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False, changed=False, dry_run=False, error="io fail"
+                ),
+                lang="en",
+            ),
+            "Hotwords update failed",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(applied=False, changed=False, dry_run=False),
+                lang="en",
+            ),
+            "",
+        )
 
 
 if __name__ == "__main__":

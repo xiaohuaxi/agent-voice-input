@@ -2454,6 +2454,27 @@ class TestWinShimPlatformBaseContract(unittest.TestCase):
         finally:
             base.close()
 
+    def test_inline_hotwords_and_hud_zero_cross_import(self) -> None:
+        ih_tree = ast.parse((PKG_DIR / "inline_hotwords.py").read_text(encoding="utf-8"))
+        hud_tree = ast.parse((PKG_DIR / "hud.py").read_text(encoding="utf-8"))
+        self.assertEqual(_find_module_imports(ih_tree, "hud"), [])
+        self.assertEqual(_find_module_imports(ih_tree, "agent_voice_input.hud"), [])
+        self.assertEqual(_find_module_imports(hud_tree, "inline_hotwords"), [])
+        self.assertEqual(_find_module_imports(hud_tree, "agent_voice_input.inline_hotwords"), [])
+        # Also catch relative `from . import hud` / `from . import inline_hotwords`
+        for mod_name, forbidden, tree in (
+            ("inline_hotwords.py", "hud", ih_tree),
+            ("hud.py", "inline_hotwords", hud_tree),
+        ):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and (node.module or "") in ("", "agent_voice_input"):
+                    for al in node.names:
+                        self.assertNotEqual(
+                            al.name,
+                            forbidden,
+                            f"{mod_name} must never import {forbidden}",
+                        )
+
     def test_wsl_platform_uses_capture_lightweight_origin_protocol(self) -> None:
         plat = WslPlatform(
             Config(),

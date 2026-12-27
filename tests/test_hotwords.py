@@ -1796,6 +1796,134 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
             nbsp_line,
         )
 
+    def test_hotwords_list_voice_tip_status_aware_and_json_unchanged(self) -> None:
+        import argparse
+        import contextlib
+        import io
+        import json
+
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.cli_hotwords import _cmd_hotwords
+        from agent_voice_input.cli_setup import _cmd_init
+        from agent_voice_input.config import AsrConfig, Config, HotwordsConfig, RefinerConfig
+        from agent_voice_input.hotwords import DEFAULT_PERSONAL_HOTWORDS_TEMPLATE
+
+        # 1. Starter template carries concise voice tip comment & still parses cleanly
+        self.assertIn("Voice tip:", DEFAULT_PERSONAL_HOTWORDS_TEMPLATE)
+        tpl_table = parse_hotwords_text(DEFAULT_PERSONAL_HOTWORDS_TEMPLATE)
+        self.assertEqual(tpl_table.warnings_count, 0)
+
+        # 2. `hotwords --help` includes voice management description
+        help_buf = io.StringIO()
+        parser = cli_mod._build_parser()
+        with contextlib.redirect_stdout(help_buf):
+            try:
+                parser.parse_args(["hotwords", "--help"])
+            except SystemExit:
+                pass
+        self.assertIn("by voice", " ".join(help_buf.getvalue().split()))
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            app_dir = home / ".agent-voice-input"
+            env = {
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "LOCALAPPDATA": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_dir),
+                "OPENAI_API_KEY": "sk-dummy",
+                "GEMINI_API_KEY": "gm-dummy",
+            }
+
+            # 3. `init` prints voice hotwords tip line
+            init_out = io.StringIO()
+            with contextlib.redirect_stdout(init_out):
+                rc_init = _cmd_init(env=env, home_dir=home, setup_hotkey=False)
+            self.assertEqual(rc_init, 0)
+            self.assertIn("update personal.txt by voice", init_out.getvalue())
+
+            def _run_list(cfg_obj: Config, *, as_json: bool) -> str:
+                buf = io.StringIO()
+                ns = argparse.Namespace(hotwords_action="list", as_json=as_json)
+                with contextlib.redirect_stdout(buf):
+                    rc = _cmd_hotwords(ns, cfg_obj, dict(env))
+                self.assertEqual(rc, 0)
+                return buf.getvalue()
+
+            # 4a. Active Stage 2 refiner + inline_commands=True
+            cfg_active = Config(
+                asr=AsrConfig(provider="openai"),
+                refiner=RefinerConfig(provider="openai"),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            txt_active = _run_list(cfg_active, as_json=False)
+            self.assertIn("Voice tip: manage by voice anytime", txt_active)
+
+            # 4b. --json output schema strictly unchanged (zero extra voice_tip key)
+            raw_json = _run_list(cfg_active, as_json=True)
+            data = json.loads(raw_json)
+            self.assertEqual(
+                set(data.keys()),
+                {
+                    "path",
+                    "realpath",
+                    "exists",
+                    "dir_is_symlink",
+                    "dir_realpath",
+                    "active_asr",
+                    "counts",
+                    "terms",
+                    "stage1_terms",
+                    "entries",
+                    "stage1_budgets",
+                    "stage2_budget",
+                    "diagnostics",
+                },
+            )
+
+            # 4c. inline_commands=False
+            cfg_off_ic = Config(
+                asr=AsrConfig(provider="openai"),
+                refiner=RefinerConfig(provider="openai"),
+                hotwords=HotwordsConfig(inline_commands=False),
+            )
+            self.assertIn(
+                "Voice tip: inline voice hotword commands are off",
+                _run_list(cfg_off_ic, as_json=False),
+            )
+
+            # 4d. refiner.provider=off
+            cfg_ref_off = Config(
+                asr=AsrConfig(provider="openai"),
+                refiner=RefinerConfig(provider="off"),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            self.assertIn(
+                "inactive under refiner.provider = off",
+                _run_list(cfg_ref_off, as_json=False),
+            )
+
+            # 4e. single-hop ASR (gemini)
+            cfg_single_hop = Config(
+                asr=AsrConfig(provider="gemini"),
+                refiner=RefinerConfig(provider="openai"),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            self.assertIn(
+                "inactive under single-hop ASR",
+                _run_list(cfg_single_hop, as_json=False),
+            )
+
+            # 4f. configured Stage 2 refiner missing credentials (ready=False) MUST NOT claim "manage by voice anytime"
+            cfg_ref_unready = Config(
+                asr=AsrConfig(provider="openai"),
+                refiner=RefinerConfig(provider="deepseek"),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            txt_unready = _run_list(cfg_ref_unready, as_json=False)
+            self.assertIn("not ready", txt_unready)
+            self.assertNotIn("manage by voice anytime", txt_unready)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -525,7 +525,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "Manage flat personal hotwords (default: ~/.agent-voice-input/hotwords/personal.txt; "
             "override via AGENT_VOICE_INPUT_HOME) with optional "
             "'!' pinning and 'CanonicalTerm <- mishearing1, mishearing2' aliases (add/remove --pin --alias), "
-            "strict validation & lookup (check), and Stage 1/2 budget inspection."
+            "strict validation & lookup (check), and Stage 1/2 budget inspection. "
+            "During Stage 2 text refinement, you can also add/remove terms & aliases or update casing by voice "
+            "(e.g. 'add KestrelDB to hotwords', 'change FooBar to lowercase in hotwords')."
         ),
     )
     _add_common_flags(p_hw, is_sub=True)

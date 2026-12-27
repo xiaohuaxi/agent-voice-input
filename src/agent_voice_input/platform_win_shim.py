@@ -552,6 +552,9 @@ class WinShimPlatformBase(JsonlShimMixin):
             return ForegroundWindow(origin_drifted=True)
         if not isinstance(d, dict) or d.get("ok") is False or "error" in d:
             return ForegroundWindow(origin_drifted=True)
+        ui_cult = str(d.get("ui_culture") or "").strip()
+        if ui_cult:
+            self._win_ui_culture = ui_cult
         hwnd = int(d.get("hwnd") or 0)
         proc = str(d.get("process") or "")
         title = str(d.get("title") or "")

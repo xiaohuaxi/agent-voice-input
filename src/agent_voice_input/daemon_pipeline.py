@@ -84,13 +84,18 @@ from .hud import (
 from .inline_hotwords import (
     InlineHotwordApplyResult,
     InlineHotwordParseResult,
+    LOCK_BUSY_SKIPPED_REASON,
     RecentUtterance,
     RecentUtteranceBuffer,
     SECRET_REJECTED_REASON,
-    SECRET_REJECTED_TOAST,
+    _MAX_TOAST_CHARS_EN,
+    _MAX_TOAST_CHARS_ZH,
+    _chop_toast_text,
     _contains_secret,
+    _is_en_lang,
     apply_inline_hotword_ops,
     cap_inline_hotword_reasons,
+    format_inline_hotwords_system_toast,
 )
 from .llm_common import AsrResult
 from .platform_common import (
@@ -2653,7 +2658,20 @@ def _inline_after_delivery(
     """Return parse result eligible for post-delivery inline hotword handling, else None."""
     if missed_chunks != 0 or inline_hw is None:
         return None
-    if inline_hw.kind == "mixed" or SECRET_REJECTED_REASON in inline_hw.rejected_reasons:
+    if (
+        inline_hw.kind == "mixed"
+        or SECRET_REJECTED_REASON in inline_hw.rejected_reasons
+        or (
+            inline_hw.kind == "normal"
+            and inline_hw.had_sentinel
+            and inline_hw.parse_error is None
+            and not inline_hw.ops
+            and any(
+                c in ("conflict", "ungrounded", "short_ascii_alias")
+                for c in inline_hw.reason_codes
+            )
+        )
+    ):
         return inline_hw
     return None
 
@@ -2687,6 +2705,48 @@ def _is_recent_candidate(res: PipelineResult) -> bool:
     )
 
 
+_PARSE_REJECT_TOAST_KINDS: tuple[tuple[str, str], ...] = (
+    ("conflict", "conflict_rejected"),
+    ("ungrounded", "ungrounded_rejected"),
+    ("short_ascii_alias", "short_ascii_alias_rejected"),
+)
+_PARSE_REJECT_REASON_CODES: frozenset[str] = frozenset(
+    code for code, _ in _PARSE_REJECT_TOAST_KINDS
+)
+
+
+def _match_parse_reject_toast_kind(parse_res: InlineHotwordParseResult) -> str:
+    if parse_res.parse_error is not None:
+        return ""
+    for code, toast_kind in _PARSE_REJECT_TOAST_KINDS:
+        if code in parse_res.reason_codes:
+            return toast_kind
+    return ""
+
+
+def _append_parse_reject_toast_hint(
+    base_toast: str,
+    toast_kind: str,
+    *,
+    lang: str,
+    dry_run: bool,
+    has_mutation: bool,
+) -> str:
+    if not base_toast:
+        return format_inline_hotwords_system_toast(toast_kind, lang=lang, dry_run=dry_run)
+    en = _is_en_lang(lang)
+    seg_sep = "; " if en else "；"
+    budget = _MAX_TOAST_CHARS_EN if en else _MAX_TOAST_CHARS_ZH
+    hint = format_inline_hotwords_system_toast(toast_kind, lang=lang, dry_run=False)
+    combined = f"{base_toast}{seg_sep}{hint}"
+    if len(combined) <= budget:
+        return combined
+    if has_mutation:
+        return base_toast
+    rem = budget - len(seg_sep) - len(hint)
+    return f"{_chop_toast_text(base_toast, rem)}{seg_sep}{hint}"
+
+
 def _apply_inline_hotwords_outcome(
     parse_res: InlineHotwordParseResult | None,
     *,
@@ -2694,6 +2754,7 @@ def _apply_inline_hotwords_outcome(
     dry_run: bool,
     draft: str = "",
     redact_fn: Callable[[str], str] | None = None,
+    lang: str = "zh",
 ) -> InlineHotwordApplyResult | None:
     """Synchronously apply validated inline hotword ops under single-lock CAS (never raises)."""
     if parse_res is None:
@@ -2707,11 +2768,26 @@ def _apply_inline_hotwords_outcome(
             changed=False,
             dry_run=dry_run,
             skipped_reasons=(SECRET_REJECTED_REASON,),
-            toast_text=SECRET_REJECTED_TOAST,
+            toast_text=format_inline_hotwords_system_toast(
+                "secret_blocked", lang=lang, dry_run=dry_run
+            ),
             error=None,
             reason_codes=("secret_blocked",),
         )
     if parse_res.kind not in ("pure_command", "mixed"):
+        if parse_res.had_sentinel and not parse_res.ops:
+            reject_kind = _match_parse_reject_toast_kind(parse_res)
+            if reject_kind:
+                return InlineHotwordApplyResult(
+                    applied=False,
+                    changed=False,
+                    dry_run=dry_run,
+                    toast_text=format_inline_hotwords_system_toast(
+                        reject_kind, lang=lang, dry_run=dry_run
+                    ),
+                    error=None,
+                    reason_codes=cap_inline_hotword_reasons(parse_res.reason_codes),
+                )
         return None
     if not parse_res.ops:
         if parse_res.kind == "pure_command":
@@ -2720,7 +2796,9 @@ def _apply_inline_hotwords_outcome(
                 applied=False,
                 changed=False,
                 dry_run=dry_run,
-                toast_text="热词指令未生效",
+                toast_text=format_inline_hotwords_system_toast(
+                    "not_applied", lang=lang, dry_run=dry_run
+                ),
                 error=err_msg,
                 reason_codes=cap_inline_hotword_reasons(parse_res.reason_codes),
             )
@@ -2732,7 +2810,9 @@ def _apply_inline_hotwords_outcome(
                 applied=False,
                 changed=False,
                 dry_run=dry_run,
-                toast_text="热词更新失败",
+                toast_text=format_inline_hotwords_system_toast(
+                    "write_error", lang=lang, dry_run=dry_run
+                ),
                 error="cannot resolve app home directory",
                 reason_codes=("write_error",),
             )
@@ -2742,18 +2822,58 @@ def _apply_inline_hotwords_outcome(
             dry_run=dry_run,
             env=env,
             redact_fn=eff_redact,
+            lang=lang,
         )
     except Exception as exc:
         return InlineHotwordApplyResult(
             applied=False,
             changed=False,
             dry_run=dry_run,
-            toast_text="热词更新失败",
+            toast_text=format_inline_hotwords_system_toast(
+                "write_error", lang=lang, dry_run=dry_run
+            ),
             error=str(exc),
             reason_codes=("write_error",),
         )
+    reject_kind = _match_parse_reject_toast_kind(parse_res)
+    if (
+        reject_kind
+        and apply_res.error is None
+        and not any(
+            c in apply_res.reason_codes
+            for c in ("secret_blocked", "lock_busy", "write_error")
+        )
+    ):
+        has_mutation = bool(
+            apply_res.added_terms
+            or apply_res.added_aliases
+            or apply_res.updated_cases
+            or apply_res.removed_terms
+            or apply_res.removed_aliases
+        )
+        parse_reject_codes = tuple(
+            c for c in parse_res.reason_codes if c in _PARSE_REJECT_REASON_CODES
+        )
+        apply_res = replace(
+            apply_res,
+            toast_text=_append_parse_reject_toast_hint(
+                apply_res.toast_text,
+                reject_kind,
+                lang=lang,
+                dry_run=dry_run,
+                has_mutation=has_mutation,
+            ),
+            reason_codes=cap_inline_hotword_reasons(
+                (*apply_res.reason_codes, *parse_reject_codes)
+            ),
+        )
     if parse_res.kind == "pure_command" and not apply_res.toast_text:
-        return replace(apply_res, toast_text="热词指令未生效")
+        return replace(
+            apply_res,
+            toast_text=format_inline_hotwords_system_toast(
+                "not_applied", lang=lang, dry_run=dry_run
+            ),
+        )
     return apply_res
 
 
@@ -2768,24 +2888,41 @@ _HIGH_PRIORITY_DELIVERY_HUD_STATES: frozenset[str] = frozenset(
     }
 )
 
+# Existing cross-platform non-centered amber warning HUD state (outside CENTER_HUD_STATES;
+# renders amber '!' warning capsule on macOS/Windows and normal urgency=1 on Linux).
+_INLINE_HOTWORDS_WARNING_HUD_STATE: str = "refiner_fallback"
+
 
 def _should_emit_inline_hotwords_toast(
     apply_res: InlineHotwordApplyResult | None,
     *,
     hud_st: str,
     asr_missed_chunks: int = 0,
+    delivery_owns_toast: bool = False,
 ) -> bool:
-    """Suppress secondary hotword toast when a delivery failure or partial-ASR warning owns the toast slot."""
+    """Suppress secondary hotword toast when a delivery failure, partial-ASR warning, or copied notice owns the toast slot."""
     if apply_res is None or not apply_res.toast_text:
         return False
     if asr_missed_chunks > 0 or hud_st in _HIGH_PRIORITY_DELIVERY_HUD_STATES:
+        return False
+    if delivery_owns_toast:
         return False
     return True
 
 
 def _inline_hotwords_toast_hud_state(apply_res: InlineHotwordApplyResult) -> str:
-    """Choose existing cross-platform HUD toast visual state ('done' vs 'error') for hotword feedback."""
-    if apply_res.error:
+    """Choose existing cross-platform HUD toast visual state for hotword feedback.
+
+    Only genuine write errors map to ``"error"``; non-fatal guardrails, skips, lock contention,
+    secret blocks, and unmatched removals map to the non-centered amber warning state.
+    """
+    if "write_error" in apply_res.reason_codes:
+        return "error"
+    if (
+        apply_res.error
+        and not apply_res.reason_codes
+        and LOCK_BUSY_SKIPPED_REASON not in apply_res.skipped_reasons
+    ):
         return "error"
     if (
         apply_res.added_terms
@@ -2793,10 +2930,28 @@ def _inline_hotwords_toast_hud_state(apply_res: InlineHotwordApplyResult) -> str
         or apply_res.updated_cases
         or apply_res.removed_terms
         or apply_res.removed_aliases
+    ):
+        return "done"
+    has_warn = bool(
+        apply_res.not_found_items
+        or apply_res.protected_items
+        or apply_res.suppressed_items
+        or apply_res.suppress_error_items
+        or apply_res.conflict_items
+        or apply_res.max_aliases_items
+        or apply_res.entry_limit_items
+        or apply_res.other_skipped_items
+        or apply_res.skipped_reasons
+        or any(code in _PARSE_REJECT_REASON_CODES for code in apply_res.reason_codes)
+    )
+    if not has_warn and (
+        apply_res.duplicate_items
+        or apply_res.case_unchanged_items
+        or apply_res.case_mismatch_items
         or apply_res.noop_items
     ):
         return "done"
-    return "error"
+    return _INLINE_HOTWORDS_WARNING_HUD_STATE
 
 
 def _build_refine_kwargs(
@@ -3171,6 +3326,7 @@ def run_pipeline_once(
             eff_redact_str = lambda s: redact_secrets(
                 s, eff_env, cfg=cfg, extra_secrets=eff_creds.all_secret_values()
             )
+            eff_ui_lang = _resolve_effective_ui_language(cfg, env=eff_env, platform=platform)
             inline_hw = ref_res.inline_hotwords if ref_res is not None else None
             if _is_pure_inline_hotword_command(ref_res):
                 if cancel_token is not None and not cancel_token.try_commit():
@@ -3192,6 +3348,7 @@ def run_pipeline_once(
                     dry_run=inline_hw_dry_run,
                     draft=st.asr_res.text,
                     redact_fn=eff_redact_str,
+                    lang=eff_ui_lang,
                 )
                 st.inline_hotwords_apply = apply_res
                 if (
@@ -3289,6 +3446,7 @@ def run_pipeline_once(
                 dry_run=inline_hw_dry_run,
                 draft=st.asr_res.text,
                 redact_fn=eff_redact_str,
+                lang=eff_ui_lang,
             )
             st.inline_hotwords_apply = apply_res
             if (
@@ -3944,6 +4102,7 @@ def finalize_commit_slot_outcome(
     inline_commands_enabled: bool = False,
     recent_utterances_gen: int = 0,
     can_record_recent_fn: Callable[[], bool] | None = None,
+    ui_lang: str = "zh",
 ) -> tuple[dict[str, Any], str, int, str] | None:
     """Finalize one completed commit slot into ``(summary, hud_state, hud_duration_ms, beep_kind)``."""
     hud_st, hud_dur_ms, beep_k = "", 0, ""
@@ -4055,6 +4214,7 @@ def finalize_commit_slot_outcome(
             dry_run=bool(task.no_paste or task.audio_source in ("selftest_wav", "probe_route")),
             draft=st.asr_res.text,
             redact_fn=eff_redact_text,
+            lang=ui_lang,
         )
         st.inline_hotwords_apply = apply_res
         if (
@@ -4128,6 +4288,7 @@ def finalize_commit_slot_outcome(
         dry_run=bool(task.no_paste or task.audio_source in ("selftest_wav", "probe_route")),
         draft=st.asr_res.text,
         redact_fn=eff_redact_text,
+        lang=ui_lang,
     )
     st.inline_hotwords_apply = apply_res
     if (

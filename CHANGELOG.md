@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-27
+
+### Added
+- **Bilingual inline hotword toasts & fine-grained feedback (`inline_hotwords.py`, `daemon.py`, `daemon_pipeline.py`, `tests/test_inline_hotwords.py`, `tests/test_inline_hotwords_pipeline.py`)**:
+  - Added full Chinese/English (`zh` / `en`) inline hotword toast formatting following `[ui] language` and host locale, splitting `duplicate` and `not_found` from generic skips and surfacing explicit guardrail feedback across all skip reasons (including `protected`, `suppressed`, `conflict`, `invalid_term`, `max_ops`, `no_change`, and `ambiguous`), with a 90-character English display budget and `set_case` truncation that preserves the target casing.
+  - Kept `prompts.py` and the `v: 1` inline hotword protocol strictly unchanged (0 bytes / 0 prompt tokens added).
+- **Inline voice command discoverability (`cli.py`, `cli_hotwords.py`, `cli_setup.py`, `hotwords.py`, `config.example.toml`, `docs/guide.md`, `docs/guide.zh-CN.md`, `README.md`, `README.zh-CN.md`, `docs/architecture/hotwords.md`)**:
+  - Added inline voice hotword command examples and tips to `hotwords list`, `init`, the initial `personal.txt` template, `config.example.toml`, bilingual user guides, and READMEs.
+
+### Fixed
+- **Non-fatal inline hotword warning routing & concurrent `copied` protection (`daemon.py`, `daemon_pipeline.py`, `inline_hotwords.py`, `tests/test_inline_hotwords_pipeline.py`, `tests/test_arch_boundaries.py`)**:
+  - Routed non-fatal inline hotword skips and guardrail warnings away from the 15-second centered red terminal alert surface to the existing non-centered amber `"refiner_fallback"` HUD warning state (zero new native shim states), preserving 15-second terminal alert anti-overwrite guarantees and protecting concurrent `copied` notifications from being overwritten.
+- **Windows / WSL2 standalone CLI `ui_culture` propagation (`platform_win_shim.py`, `tests/test_windows_m1b_runtime.py`)**:
+  - Propagated host `ui_culture` on standalone Windows / WSL2 CLI paths so bilingual toast language resolution stays consistent with the running host environment.
+
 ## [0.31.1] - 2026-12-27
 
 ### Fixed

@@ -112,7 +112,41 @@ DEFAULT_RECENT_UTTERANCE_MAXLEN: int = 2
 DEFAULT_RECENT_UTTERANCE_TTL_SEC: float = 180.0
 MAX_RECENT_UTTERANCE_FIELD_CHARS: int = 180
 _MAX_RECENT_BUCKETS: int = 32
-_MAX_TOAST_CHARS: int = 60
+_MAX_TOAST_CHARS_ZH: int = 60
+_MAX_TOAST_CHARS_EN: int = 90
+_MAX_TOAST_CHARS: int = _MAX_TOAST_CHARS_ZH
+_TOAST_TRUNC_RSTRIP_CHARS: str = "、；：,;:- "
+
+_SYSTEM_TOAST_COPY: dict[str, tuple[str, str]] = {
+    "secret_blocked": (
+        SECRET_REJECTED_TOAST,
+        "Sensitive content — hotwords update skipped",
+    ),
+    "lock_busy": (
+        LOCK_BUSY_TOAST,
+        "Hotwords busy — please retry",
+    ),
+    "write_error": (
+        "热词更新失败",
+        "Hotwords update failed",
+    ),
+    "not_applied": (
+        "热词指令未生效",
+        "Hotwords command not applied",
+    ),
+    "conflict_rejected": (
+        "热词指令冲突，已跳过",
+        "Conflicting hotword command — skipped",
+    ),
+    "ungrounded_rejected": (
+        "未在口述中匹配到词条，已跳过",
+        "Hotword not found in speech — skipped",
+    ),
+    "short_ascii_alias_rejected": (
+        "英文别名过短（需至少 3 字符），已跳过",
+        "ASCII alias too short (min 3 chars) — skipped",
+    ),
+}
 
 _HOTWORD_OPS_OPEN_MARKER_RE = re.compile(r"<avi_hotword_ops", re.IGNORECASE)
 _HOTWORD_OPS_CLOSE_MARKER_RE = re.compile(r"</avi_hotword_ops", re.IGNORECASE)
@@ -1030,8 +1064,29 @@ def strip_and_parse_inline_hotwords(
 
 
 # ---------------------------------------------------------------------------
-# Synchronous single-lock atomic CAS application & Chinese HUD toast formatting
+# Synchronous single-lock atomic CAS application & bilingual HUD toast formatting
 # ---------------------------------------------------------------------------
+
+
+def _is_en_lang(lang: str | None) -> bool:
+    raw = (lang or "").strip().lower()
+    return raw == "en" or raw.startswith(("en-", "en_"))
+
+
+def format_inline_hotwords_system_toast(
+    kind: str,
+    *,
+    lang: str = "zh",
+    dry_run: bool = False,
+) -> str:
+    """Format fixed bilingual zero-term system toast copy for inline hotwords."""
+    en = _is_en_lang(lang)
+    key = (kind or "").strip().lower()
+    zh_msg, en_msg = _SYSTEM_TOAST_COPY.get(key, _SYSTEM_TOAST_COPY["not_applied"])
+    body = en_msg if en else zh_msg
+    if dry_run:
+        return ("[Preview] " if en else "[预览] ") + body
+    return body
 
 
 @dataclass(frozen=True)
@@ -1045,6 +1100,17 @@ class InlineHotwordApplyResult:
     removed_terms: tuple[str, ...] = ()
     removed_aliases: tuple[tuple[str, str], ...] = ()
     noop_items: tuple[str, ...] = ()
+    duplicate_items: tuple[str, ...] = ()
+    case_unchanged_items: tuple[str, ...] = ()
+    case_mismatch_items: tuple[str, ...] = ()
+    not_found_items: tuple[str, ...] = ()
+    protected_items: tuple[str, ...] = ()
+    suppressed_items: tuple[str, ...] = ()
+    suppress_error_items: tuple[str, ...] = ()
+    conflict_items: tuple[str, ...] = ()
+    max_aliases_items: tuple[str, ...] = ()
+    entry_limit_items: tuple[str, ...] = ()
+    other_skipped_items: tuple[str, ...] = ()
     skipped_reasons: tuple[str, ...] = ()
     toast_text: str = ""
     error: str | None = None
@@ -1163,6 +1229,13 @@ class _OpsApplyOutcome:
     other_skipped_items: tuple[str, ...]
     reason_codes: tuple[str, ...] = ()
     updated_cases: tuple[tuple[str, str], ...] = ()
+    duplicate_items: tuple[str, ...] = ()
+    case_unchanged_items: tuple[str, ...] = ()
+    case_mismatch_items: tuple[str, ...] = ()
+    not_found_items: tuple[str, ...] = ()
+    conflict_items: tuple[str, ...] = ()
+    max_aliases_items: tuple[str, ...] = ()
+    entry_limit_items: tuple[str, ...] = ()
 
     @property
     def has_mutation(self) -> bool:
@@ -1173,6 +1246,40 @@ class _OpsApplyOutcome:
             or self.removed_terms
             or self.removed_aliases
         )
+
+
+def _dedupe_toast_items(items: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _render_toast_segment(
+    label: str,
+    items: Sequence[str],
+    *,
+    colon: str,
+    item_sep: str,
+    shown: int,
+) -> str:
+    n = len(items)
+    head = item_sep.join(items[:shown])
+    if shown < n:
+        return f"{label}{colon}{head} +{n - shown}"
+    return f"{label}{colon}{head}"
+
+
+def _chop_toast_text(text: str, budget: int) -> str:
+    cut = text[: budget - 1]
+    for conn in (" <- ", " <-", " <", " +", "→"):
+        if cut.endswith(conn):
+            cut = cut[: -len(conn)]
+            break
+    return cut.rstrip(_TOAST_TRUNC_RSTRIP_CHARS + "<→") + "…"
 
 
 def _format_apply_toast(
@@ -1188,40 +1295,263 @@ def _format_apply_toast(
     other_skipped_items: Sequence[str],
     suppress_error_items: Sequence[str] = (),
     updated_cases: Sequence[tuple[str, str]] = (),
+    duplicate_items: Sequence[str] = (),
+    case_unchanged_items: Sequence[str] = (),
+    case_mismatch_items: Sequence[str] = (),
+    not_found_items: Sequence[str] = (),
+    conflict_items: Sequence[str] = (),
+    max_aliases_items: Sequence[str] = (),
+    entry_limit_items: Sequence[str] = (),
+    lang: str = "zh",
 ) -> str:
-    verb = "将" if dry_run else "已"
-    segments: list[str] = []
+    en = _is_en_lang(lang)
+    colon = ": " if en else "："
+    item_sep = ", " if en else "、"
+    seg_sep = "; " if en else "；"
+    prefix = ("[Preview] " if en else "[预览] ") if dry_run else ""
+    budget = _MAX_TOAST_CHARS_EN if en else _MAX_TOAST_CHARS_ZH
+
+    # Each segment is (label, display_items, compact_items_or_none, is_mutation)
+    segments: list[tuple[str, list[str], list[str] | None, bool]] = []
+
+    def _add_seg(
+        label: str,
+        raw_items: Sequence[str],
+        *,
+        compact: Sequence[str] | None = None,
+        is_mutation: bool = False,
+    ) -> None:
+        deduped = _dedupe_toast_items(raw_items)
+        if not deduped:
+            return
+        if compact is not None:
+            compact_list = _dedupe_toast_items(compact)
+            segments.append((label, deduped, compact_list, is_mutation))
+        else:
+            segments.append((label, deduped, None, is_mutation))
 
     added_labels = [*added_terms, *(f"{t} <- {a}" for t, a in added_aliases)]
-    if added_labels:
-        segments.append(f"{verb}加入热词：{'、'.join(added_labels)}")
+    _add_seg(
+        ("Will add to hotwords" if dry_run else "Added to hotwords")
+        if en
+        else ("将加入热词" if dry_run else "已加入热词"),
+        added_labels,
+        is_mutation=True,
+    )
     if updated_cases:
         case_labels = [f"{old}→{new}" for old, new in updated_cases]
-        segments.append(f"{verb}改大小写：{'、'.join(case_labels)}")
-    if removed_terms:
-        segments.append(f"{verb}删除热词：{'、'.join(removed_terms)}")
+        case_compact = [f"→{new}" for _, new in updated_cases]
+        _add_seg(
+            ("Will update case" if dry_run else "Updated case")
+            if en
+            else ("将改大小写" if dry_run else "已改大小写"),
+            case_labels,
+            compact=case_compact,
+            is_mutation=True,
+        )
+    _add_seg(
+        ("Will remove from hotwords" if dry_run else "Removed from hotwords")
+        if en
+        else ("将删除热词" if dry_run else "已删除热词"),
+        removed_terms,
+        is_mutation=True,
+    )
     if removed_aliases:
         al_labels = [f"{t} <- {a}" for t, a in removed_aliases]
-        segments.append(f"{verb}移除别名：{'、'.join(al_labels)}")
-    if protected_items:
-        segments.append(f"已保护未删除：{'、'.join(protected_items)}")
-    if suppressed_items:
-        segments.append(f"已屏蔽未加入：{'、'.join(suppressed_items)}")
-    if suppress_error_items:
-        segments.append(f"屏蔽表异常未加入：{'、'.join(suppress_error_items)}")
-    if other_skipped_items:
-        segments.append(f"已跳过：{'、'.join(other_skipped_items)}")
-    if not segments and noop_items:
-        segments.append(f"词库已是最新：{'、'.join(noop_items)}")
+        if en:
+            al_noun = "alias" if len(al_labels) == 1 else "aliases"
+            al_lbl = f"Will remove {al_noun}" if dry_run else f"Removed {al_noun}"
+        else:
+            al_lbl = "将移除别名" if dry_run else "已移除别名"
+        _add_seg(al_lbl, al_labels, is_mutation=True)
+
+    _add_seg("Protected (!/#keep)" if en else "受保护未删(!/#keep)", protected_items)
+    _add_seg("Blocked by suppress.txt" if en else "已屏蔽未加入", suppressed_items)
+    _add_seg("Suppress file error, skipped" if en else "屏蔽表异常未加入", suppress_error_items)
+    _add_seg("Conflict, skipped" if en else "别名/词条冲突未改", conflict_items)
+    _add_seg("Max aliases (5) reached" if en else "别名已达上限(5)", max_aliases_items)
+    _add_seg("Hotwords limit reached" if en else "词库已达上限", entry_limit_items)
+    _add_seg("Skipped" if en else "已跳过", other_skipped_items)
+    _add_seg("Not in hotwords" if en else "词库未找到", not_found_items)
+
+    if not segments:
+        _add_seg("Case unchanged" if en else "大小写未变", case_unchanged_items)
+        _add_seg(
+            "Already in hotwords (case kept)" if en else "已在词库中(大小写未改)",
+            case_mismatch_items,
+        )
+        eff_dups = (
+            duplicate_items
+            if (duplicate_items or case_unchanged_items or case_mismatch_items or not_found_items)
+            else noop_items
+        )
+        _add_seg("Already in hotwords" if en else "已在词库中", eff_dups)
 
     if not segments:
         return ""
 
-    prefix = "[预览] " if dry_run else ""
-    text = prefix + "；".join(segments)
-    if len(text) > _MAX_TOAST_CHARS:
-        return text[: _MAX_TOAST_CHARS - 1].rstrip("、；： ") + "…"
-    return text
+    cur_items = [list(s[1]) for s in segments]
+    counts = [len(it) for it in cur_items]
+
+    def _render_all() -> str:
+        return prefix + seg_sep.join(
+            _render_toast_segment(
+                segments[i][0],
+                cur_items[i],
+                colon=colon,
+                item_sep=item_sep,
+                shown=counts[i],
+            )
+            for i in range(len(segments))
+        )
+
+    text = _render_all()
+    if len(text) <= budget:
+        return text
+
+    # Prefer preserving target new spelling on set_case (→new) before trimming items or chars.
+    compacted_case = False
+    for i, seg in enumerate(segments):
+        if seg[2] is not None:
+            cur_items[i] = list(seg[2])
+            counts[i] = len(cur_items[i])
+            compacted_case = True
+    if compacted_case:
+        text = _render_all()
+        if len(text) <= budget:
+            return text
+
+    # Item-level folding (+N) on multi-item segments before hard character truncation.
+    while len(text) > budget:
+        shrinkable = [i for i, c in enumerate(counts) if c > 1]
+        if not shrinkable:
+            break
+        bulkiest = max(
+            shrinkable,
+            key=lambda i: len(
+                _render_toast_segment(
+                    segments[i][0],
+                    cur_items[i],
+                    colon=colon,
+                    item_sep=item_sep,
+                    shown=counts[i],
+                )
+            ),
+        )
+        counts[bulkiest] -= 1
+        text = _render_all()
+        if len(text) <= budget:
+            return text
+
+    dropped_mutation = False
+
+    def _with_dropped_ellipsis(s: str) -> str:
+        if not dropped_mutation:
+            return s
+        if len(s) < budget:
+            return s + "…"
+        return _chop_toast_text(s, budget)
+
+    # Drop trailing lower-priority segments whole rather than chopping mid-separator/mid-label,
+    # keeping updated_cases (→new) protected when paired with an oversized leading add segment.
+    # Retain a trailing ellipsis whenever an executed mutation segment (e.g. removals) was dropped.
+    while len(segments) > 1 and len(text) > budget:
+        if len(segments) == 2 and segments[1][2] is not None:
+            case_seg = _render_toast_segment(
+                segments[1][0], cur_items[1], colon=colon, item_sep=item_sep, shown=counts[1]
+            )
+            tail = "…" if dropped_mutation else ""
+            rem = budget - len(prefix) - len(seg_sep) - len(case_seg) - len(tail)
+            if rem >= len(segments[0][0]) + len(colon) + 4:
+                first_seg = _render_toast_segment(
+                    segments[0][0], cur_items[0], colon=colon, item_sep=item_sep, shown=counts[0]
+                )
+                return f"{prefix}{_chop_toast_text(first_seg, rem)}{seg_sep}{case_seg}{tail}"
+            segments = [segments[1]]
+            cur_items = [cur_items[1]]
+            counts = [counts[1]]
+            text = _render_all()
+            if len(text) <= budget:
+                return _with_dropped_ellipsis(text)
+            break
+        popped = segments.pop()
+        if popped[3]:
+            dropped_mutation = True
+        cur_items.pop()
+        counts.pop()
+        text = _render_all()
+        if len(text) <= budget:
+            return _with_dropped_ellipsis(text)
+
+    if (
+        len(segments) == 1
+        and segments[0][2] is not None
+        and counts[0] < len(cur_items[0])
+    ):
+        no_more = f"{prefix}{segments[0][0]}{colon}{cur_items[0][0]}"
+        if len(no_more) <= budget:
+            return _with_dropped_ellipsis(no_more)
+
+    return _chop_toast_text(text, budget)
+
+
+def format_inline_hotwords_toast(
+    res: InlineHotwordApplyResult,
+    lang: str = "zh",
+) -> str:
+    """Pure bilingual HUD/stderr toast renderer for a structured ``InlineHotwordApplyResult``."""
+    if "secret_blocked" in res.reason_codes or SECRET_REJECTED_REASON in res.skipped_reasons:
+        return format_inline_hotwords_system_toast(
+            "secret_blocked", lang=lang, dry_run=res.dry_run
+        )
+    if "lock_busy" in res.reason_codes or LOCK_BUSY_SKIPPED_REASON in res.skipped_reasons:
+        return format_inline_hotwords_system_toast(
+            "lock_busy", lang=lang, dry_run=res.dry_run
+        )
+    if "write_error" in res.reason_codes:
+        return format_inline_hotwords_system_toast(
+            "write_error", lang=lang, dry_run=res.dry_run
+        )
+    rendered = _format_apply_toast(
+        dry_run=res.dry_run,
+        added_terms=res.added_terms,
+        added_aliases=res.added_aliases,
+        updated_cases=res.updated_cases,
+        removed_terms=res.removed_terms,
+        removed_aliases=res.removed_aliases,
+        noop_items=res.noop_items,
+        protected_items=res.protected_items,
+        suppressed_items=res.suppressed_items,
+        suppress_error_items=res.suppress_error_items,
+        conflict_items=res.conflict_items,
+        max_aliases_items=res.max_aliases_items,
+        entry_limit_items=res.entry_limit_items,
+        other_skipped_items=res.other_skipped_items,
+        not_found_items=res.not_found_items,
+        duplicate_items=res.duplicate_items,
+        case_unchanged_items=res.case_unchanged_items,
+        case_mismatch_items=res.case_mismatch_items,
+        lang=lang,
+    )
+    if rendered:
+        return rendered
+    if "conflict" in res.reason_codes:
+        return format_inline_hotwords_system_toast(
+            "conflict_rejected", lang=lang, dry_run=res.dry_run
+        )
+    if "ungrounded" in res.reason_codes:
+        return format_inline_hotwords_system_toast(
+            "ungrounded_rejected", lang=lang, dry_run=res.dry_run
+        )
+    if "short_ascii_alias" in res.reason_codes:
+        return format_inline_hotwords_system_toast(
+            "short_ascii_alias_rejected", lang=lang, dry_run=res.dry_run
+        )
+    if res.error:
+        return format_inline_hotwords_system_toast(
+            "write_error", lang=lang, dry_run=res.dry_run
+        )
+    return ""
 
 
 def _apply_ops_in_memory(
@@ -1243,12 +1573,18 @@ def _apply_ops_in_memory(
     updated_cases: list[tuple[str, str]] = []
     removed_terms: list[str] = []
     removed_aliases: list[tuple[str, str]] = []
-    noop_items: list[str] = []
+    duplicate_items: list[str] = []
+    case_unchanged_items: list[str] = []
+    case_mismatch_items: list[str] = []
+    not_found_items: list[str] = []
     skipped_reasons: list[str] = []
     reason_codes: list[str] = []
     protected_items: list[str] = []
     suppressed_items: list[str] = []
     suppress_error_items: list[str] = []
+    conflict_items: list[str] = []
+    max_aliases_items: list[str] = []
+    entry_limit_items: list[str] = []
     other_skipped_items: list[str] = []
 
     def _refresh_state() -> None:
@@ -1298,7 +1634,7 @@ def _apply_ops_in_memory(
                     else:
                         out_lines.append(raw_line)
                 if not any_line_changed:
-                    noop_items.append(existing.term)
+                    case_unchanged_items.append(existing.term)
                     reason_codes.append("duplicate")
                     continue
                 lines = out_lines
@@ -1321,12 +1657,12 @@ def _apply_ops_in_memory(
             if owners and any(o.lower() != term_low for o in owners):
                 skipped_reasons.append(f"conflict_with_alias:{term}")
                 reason_codes.append("conflict")
-                other_skipped_items.append(term)
+                conflict_items.append(term)
                 continue
             if len(existing_entries) + 1 > hw.HOTWORDS_MAX_ENTRIES:
                 skipped_reasons.append(f"entry_limit:{term}")
                 reason_codes.append("entry_limit")
-                other_skipped_items.append(term)
+                entry_limit_items.append(term)
                 continue
             _insert_line_at_tier_top(
                 lines,
@@ -1354,17 +1690,20 @@ def _apply_ops_in_memory(
             if owners and any(o.lower() != term_low for o in owners):
                 skipped_reasons.append(f"conflict_with_alias:{term}")
                 reason_codes.append("conflict")
-                other_skipped_items.append(term)
+                conflict_items.append(term)
                 continue
             existing = existing_entries.get(term_low)
             if existing is not None:
-                noop_items.append(existing.term)
+                if existing.term != term:
+                    case_mismatch_items.append(existing.term)
+                else:
+                    duplicate_items.append(existing.term)
                 reason_codes.append("duplicate")
                 continue
             if len(existing_entries) + 1 > hw.HOTWORDS_MAX_ENTRIES:
                 skipped_reasons.append(f"entry_limit:{term}")
                 reason_codes.append("entry_limit")
-                other_skipped_items.append(term)
+                entry_limit_items.append(term)
                 continue
             _insert_line_at_tier_top(
                 lines,
@@ -1415,31 +1754,31 @@ def _apply_ops_in_memory(
             if term_owners and any(o.lower() != term_low for o in term_owners):
                 skipped_reasons.append(f"conflict_with_alias:{term}")
                 reason_codes.append("conflict")
-                other_skipped_items.append(term)
+                conflict_items.append(term)
                 continue
             if al_low in existing_entries and al_low != term_low:
                 skipped_reasons.append(f"conflict_with_canonical:{alias}")
                 reason_codes.append("conflict")
-                other_skipped_items.append(f"{term} <- {alias}")
+                conflict_items.append(f"{term} <- {alias}")
                 continue
             al_owners = cur_alias_owners.get(al_low)
             if al_owners and any(o.lower() != term_low for o in al_owners):
                 skipped_reasons.append(f"conflict_with_other_alias:{alias}")
                 reason_codes.append("conflict")
-                other_skipped_items.append(f"{term} <- {alias}")
+                conflict_items.append(f"{term} <- {alias}")
                 continue
 
             existing = existing_entries.get(term_low)
             if existing is not None:
                 existing_raw_al_lows = hwe._collect_raw_aliases_for_term(lines, term_low)
                 if al_low in existing_raw_al_lows:
-                    noop_items.append(f"{existing.term} <- {alias}")
+                    duplicate_items.append(f"{existing.term} <- {alias}")
                     reason_codes.append("duplicate")
                     continue
                 if len(existing_raw_al_lows) + 1 > hw.MAX_HOTWORD_ALIASES:
                     skipped_reasons.append(f"max_aliases:{existing.term}")
                     reason_codes.append("max_aliases")
-                    other_skipped_items.append(existing.term)
+                    max_aliases_items.append(existing.term)
                     continue
                 lines = hwe._update_entry_lines_flat(
                     lines, alias_append_by_low={term_low: ((alias,), False)}
@@ -1451,7 +1790,7 @@ def _apply_ops_in_memory(
             if len(existing_entries) + 1 > hw.HOTWORDS_MAX_ENTRIES:
                 skipped_reasons.append(f"entry_limit:{term}")
                 reason_codes.append("entry_limit")
-                other_skipped_items.append(term)
+                entry_limit_items.append(term)
                 continue
             _insert_line_at_tier_top(
                 lines,
@@ -1467,7 +1806,7 @@ def _apply_ops_in_memory(
         if op_name == "remove_term":
             existing = existing_entries.get(term_low)
             if existing is None:
-                noop_items.append(term)
+                not_found_items.append(term)
                 reason_codes.append("not_found")
                 continue
             if _is_term_protected(lines, term_low, existing):
@@ -1525,9 +1864,10 @@ def _apply_ops_in_memory(
             removed_aliases.append((found_canon or term, removed_display))
             _refresh_state()
         else:
-            noop_items.append(f"{found_canon or term} <- {alias}")
+            not_found_items.append(f"{found_canon or term} <- {alias}")
             reason_codes.append("not_found")
 
+    noop_items = [*duplicate_items, *case_unchanged_items, *case_mismatch_items]
     return _OpsApplyOutcome(
         lines=lines,
         added_terms=tuple(added_terms),
@@ -1542,6 +1882,13 @@ def _apply_ops_in_memory(
         other_skipped_items=tuple(other_skipped_items),
         reason_codes=cap_inline_hotword_reasons(reason_codes),
         updated_cases=tuple(updated_cases),
+        duplicate_items=tuple(duplicate_items),
+        case_unchanged_items=tuple(case_unchanged_items),
+        case_mismatch_items=tuple(case_mismatch_items),
+        not_found_items=tuple(not_found_items),
+        conflict_items=tuple(conflict_items),
+        max_aliases_items=tuple(max_aliases_items),
+        entry_limit_items=tuple(entry_limit_items),
     )
 
 
@@ -1576,6 +1923,7 @@ def apply_inline_hotword_ops(
     env: Mapping[str, str] | None = None,
     redact_fn: Callable[[str], str] | None = None,
     lock_timeout_sec: float | None = INLINE_HOTWORDS_LOCK_TIMEOUT_SEC,
+    lang: str = "zh",
 ) -> InlineHotwordApplyResult:
     """Apply validated inline hotword ops to ``<app_dir>/hotwords/personal.txt`` atomically.
 
@@ -1607,7 +1955,9 @@ def apply_inline_hotword_ops(
                 changed=False,
                 dry_run=dry_run,
                 skipped_reasons=(SECRET_REJECTED_REASON,),
-                toast_text=SECRET_REJECTED_TOAST,
+                toast_text=format_inline_hotwords_system_toast(
+                    "secret_blocked", lang=lang, dry_run=dry_run
+                ),
                 error=None,
                 reason_codes=("secret_blocked",),
             )
@@ -1651,7 +2001,15 @@ def apply_inline_hotword_ops(
             protected_items=outcome.protected_items,
             suppressed_items=outcome.suppressed_items,
             suppress_error_items=outcome.suppress_error_items,
+            conflict_items=outcome.conflict_items,
+            max_aliases_items=outcome.max_aliases_items,
+            entry_limit_items=outcome.entry_limit_items,
             other_skipped_items=outcome.other_skipped_items,
+            not_found_items=outcome.not_found_items,
+            duplicate_items=outcome.duplicate_items,
+            case_unchanged_items=outcome.case_unchanged_items,
+            case_mismatch_items=outcome.case_mismatch_items,
+            lang=lang,
         )
         return InlineHotwordApplyResult(
             applied=written,
@@ -1663,6 +2021,17 @@ def apply_inline_hotword_ops(
             removed_terms=outcome.removed_terms,
             removed_aliases=outcome.removed_aliases,
             noop_items=outcome.noop_items,
+            duplicate_items=outcome.duplicate_items,
+            case_unchanged_items=outcome.case_unchanged_items,
+            case_mismatch_items=outcome.case_mismatch_items,
+            not_found_items=outcome.not_found_items,
+            protected_items=outcome.protected_items,
+            suppressed_items=outcome.suppressed_items,
+            suppress_error_items=outcome.suppress_error_items,
+            conflict_items=outcome.conflict_items,
+            max_aliases_items=outcome.max_aliases_items,
+            entry_limit_items=outcome.entry_limit_items,
+            other_skipped_items=outcome.other_skipped_items,
             skipped_reasons=outcome.skipped_reasons,
             toast_text=toast,
             error=None,
@@ -1674,7 +2043,9 @@ def apply_inline_hotword_ops(
             changed=False,
             dry_run=dry_run,
             skipped_reasons=(LOCK_BUSY_SKIPPED_REASON,),
-            toast_text=LOCK_BUSY_TOAST,
+            toast_text=format_inline_hotwords_system_toast(
+                "lock_busy", lang=lang, dry_run=dry_run
+            ),
             error="hotwords edit lock busy",
             reason_codes=("lock_busy",),
         )
@@ -1683,7 +2054,9 @@ def apply_inline_hotword_ops(
             applied=False,
             changed=False,
             dry_run=dry_run,
-            toast_text="热词更新失败",
+            toast_text=format_inline_hotwords_system_toast(
+                "write_error", lang=lang, dry_run=dry_run
+            ),
             error=str(exc),
             reason_codes=("write_error",),
         )

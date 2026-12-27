@@ -3291,6 +3291,38 @@ class TestWindowsM1HealthFixes(unittest.TestCase):
                 self.assertIn("-CacheDir", seen_cmds[-1])
                 self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("-CacheDir") + 1], str(cache_dir))
 
+                # Standalone probe persists ui_culture so ui.language="auto" resolves zh/en in once/retry without shim
+                from agent_voice_input.config import UiConfig
+                from agent_voice_input.daemon_pipeline import _resolve_effective_ui_language
+
+                for ui_cult, exp_lang in (("zh-CN", "zh"), ("en-US", "en")):
+                    cult_plat = platform_windows.WindowsPlatform(cfg, env=env)
+
+                    def _fake_cult_run(cmd, *_a, _c=ui_cult, **_kw):
+                        pl = json.dumps(
+                            {
+                                "ok": True,
+                                "hwnd": 77,
+                                "process": "WindowsTerminal",
+                                "title": "PowerShell",
+                                "ui_culture": _c,
+                            }
+                        )
+                        return subprocess.CompletedProcess(cmd, 0, pl + "\n", "")
+
+                    with mock.patch.object(cult_plat, "_standalone_subprocess_run", return_value=_fake_cult_run):
+                        fg_c = cult_plat.probe_standalone_foreground_window(timeout_sec=5.0)
+                    self.assertEqual(fg_c.process, "WindowsTerminal")
+                    self.assertEqual(cult_plat._host_ui_culture(), ui_cult)
+                    self.assertEqual(
+                        _resolve_effective_ui_language(
+                            Config(ui=UiConfig(language="auto")),
+                            env={},
+                            platform=cult_plat,
+                        ),
+                        exp_lang,
+                    )
+
             kt_cmds: list[list[str]] = []
             with (
                 mock.patch.object(platform_windows, "resolve_windows_powershell_exe", return_value=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),

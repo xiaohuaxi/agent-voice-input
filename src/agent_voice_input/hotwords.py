@@ -52,6 +52,7 @@ DEFAULT_PERSONAL_HOTWORDS_TEMPLATE: str = (
     "# Priority: !pinned terms first, then terms with aliases (Term <- mishearing1, mishearing2),\n"
     "# then remaining terms in top-to-bottom file order.\n"
     "# Add your own project names, people, and jargon above this block so they take higher priority.\n"
+    '# Voice tip: during Stage 2 dictation, say "add <term> to hotwords" or "change <term> to lowercase in hotwords" to update this file directly.\n'
     "#\n"
     "# Starter AI / Agent / developer terms (visible & optional — edit or delete freely):\n"
     + "\n".join(DEFAULT_PERSONAL_HOTWORDS_TERMS)

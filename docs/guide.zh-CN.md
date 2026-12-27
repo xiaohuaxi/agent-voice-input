@@ -97,6 +97,31 @@
 
 如需基于真实转录与历史会话做定期 AI 驱动增量复盘（配合 `suppress.txt` 与 `# keep` 保护），详见 [architecture/hotwords.md](architecture/hotwords.md)。
 
+### 语音维护词库（内联语音指令）
+
+默认开启 `[hotwords] inline_commands = true` 且处于二阶段文本 AI 精修链路时，你可以直接用**任意语言**口述显式词库指令，自动更新 `~/.agent-voice-input/hotwords/personal.txt`，无需切窗手改文件：
+
+- **支持的 5 类语音指令**：
+  | 指令类型 | 作用 | 示例口令（中 / 英） |
+  | :--- | :--- | :--- |
+  | `add_term` | 新增规范词（词库已有时保持原大小写不变） | “把 KestrelDB 加进个人词库” / *“add KestrelDB to hotwords”* |
+  | `add_alias` | 添加误听别名映射（`规范词 <- 误听`） | “把卡夫卡识别成 Kafka 记进词库” / *“map 'koffka' to Kafka in hotwords”* |
+  | `set_case` | 原位修改大小写（保留 `!` 置顶、`<-` 别名与 `# keep` 注释；不存在时按新词写入） | “把词库里的 FooBar 改成全小写” / *“change FooBar to lowercase in hotwords”* |
+  | `remove_term` | 删除未受保护的整条热词 | “从词库里删掉 OldTool” / *“remove OldTool from hotwords”* |
+  | `remove_alias` | 删除指定误听别名（允许用于 `!` / `# keep` 词条） | “把热词库里 Kafka 的卡夫卡别名删掉” / *“remove alias 'koffka' from Kafka in hotwords”* |
+- **支持的 5 种中文口语称谓**：直接说「**词库**」「**个人词库**」「**默认词库**」「**热词库**」「**术语库**」均可自然触发（英文支持 *hotwords* / *personal dictionary* / *glossary* 等）。
+- **三种常见用法**：
+  - **纯指令**：至少包含 1 条有效操作时，仅更新 `personal.txt` 并弹 HUD 提示，绝不粘贴正文、不碰剪贴板；若整批操作均被护栏拒绝（如冲突、未在口述中匹配到词条或英文别名过短），会安全回退为普通口述照常落字（绝不误吞），并补发柔和琥珀提示；
+  - **混合句**：正文照常落字，仅剥离顺带提到的词库指令从句（如“帮我看下配置，顺便把 KestrelDB 加进词库”）；
+  - **跨轮纠错** *（仅内存保存同作用域最近 180 秒 / 2 轮，不落盘）*：针对上一句误听即时补录（如“刚才那个听错了，不是黑盒，是 headless，记进词库”）。
+- **触发与不触发对照**：
+  - **会触发**：带有明确改词库意图——“把默认词库里的 FooBar 改成全小写” / *“change FooBar to lowercase in hotwords”*；
+  - **不会触发** *（作为正常口述原文落字，绝不误吞）*：未提词库的普通大小写评论（“FooBar 应该是小写” / *“FooBar should be lowercase”*）、面向对话对象的错字澄清（“刚才打错了，我说的是 FooBar” / *“sorry, I meant FooBar”*），以及代码/配置中讨论内置词库的普通口述。
+- **保护护栏、双语反馈与生效范围**：
+  - `!` 置顶词与 `# keep` 词条受保护，语音 `remove_term` 会自动跳过（`remove_alias` 与 `set_case` 允许执行且保留原有保护）；`suppress.txt` 拦截语音新增，且绝不会经语音自动写入 `suppress.txt`。
+  - Toast 提示跟随 `[ui].language` 自动切换中英文：包含任意成功变更的批次（含部分成功的混合批）使用绿色完成态；无成功变更的纯非致命护栏/跳过（受保护跳过、已屏蔽、词库未找到、冲突、未匹配、英文别名过短、词库忙、含敏感信息等）映射至非居中琥珀色警告态，仅真正的写盘失败才会触发错误告警。
+  - **生效范围**：仅在**二阶段文本 AI 精修**（`agent` 与 `general` 双模式）下生效；默认在单跳多模态音频（非 `codex-cli` 渠道显式设置 `refiner.force_on_single_hop = true` 启用二阶段时除外）或 `refiner.provider = "off"` 下不触发。可在 `config.toml` 设 `[hotwords] inline_commands = false` 关闭。
+
 ---
 
 ## 进阶配置、本地归档与 CLI 参数

@@ -37,6 +37,7 @@ from agent_voice_input.config import (  # noqa: E402
     GeneralHistoryConfig,
     HotwordsConfig,
     RefinerConfig,
+    UiConfig,
     resolve_credentials,
 )
 from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa: E402
@@ -169,6 +170,8 @@ class _ScriptedPlatform:
     def deliver_text(self, text: str, **kw: Any) -> PasteOutcome:
         self.deliver_calls.append({"text": text, **kw})
         self.clipboard_touched += 1
+        if kw.get("clipboard_only"):
+            return PasteOutcome(False, True, "clipboard_only", self.win.process, False)
         return PasteOutcome(True, True, "ok", self.win.process, True)
 
     def hud(self, state: str, **kw: Any) -> None:
@@ -1476,6 +1479,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 ),
                 hotwords=HotwordsConfig(inline_commands=True),
                 archive=ArchiveConfig(save_transcripts=True, save_audio=True),
+                ui=UiConfig(language="zh"),
             )
             win = ForegroundWindow(hwnd=1, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
             plat = _ScriptedPlatform(win)
@@ -1571,18 +1575,17 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 toasts_2 = [c for c in plat.hud_calls if c.get("layer") == "toast"]
                 self.assertEqual(len(toasts_2), 1)
 
-                # Turn 3: pure command remove pinned term -> protected skip, still never pastes
+                # Turn 3: pure command remove pinned term -> protected skip (non-centered amber warning, never pastes)
                 _run_daemon_turn(daemon, wav, seq_id=3, win=win)
                 self.assertEqual(len(plat.deliver_calls), 1)
                 self.assertIn("PinnedSecretTerm", personal.read_text(encoding="utf-8"))
                 toasts_3 = [c for c in plat.hud_calls if c.get("layer") == "toast"]
                 self.assertEqual(len(toasts_3), 2)
+                self.assertEqual(toasts_3[-1]["state"], "refiner_fallback")
                 self.assertEqual(toasts_3[-1].get("duration_ms"), 6000)
-                self.assertIn("已保护", toasts_3[-1]["text"])
+                self.assertIn("受保护未删(!/#keep)：PinnedSecretTerm", toasts_3[-1]["text"])
 
                 # Turn 4: mixed utterance -> pastes clean body ONLY, writes general_history & personal.txt, emits toast
-                # Advance past Turn 3's 6s centered 'error' toast protection window since _run_daemon_turn skips 'recording'.
-                now_box[0] += 7.0
                 _run_daemon_turn(daemon, wav, seq_id=4, win=win)
                 self.assertEqual(len(plat.deliver_calls), 2)
                 self.assertEqual(plat.deliver_calls[1]["text"], "帮我发个消息说明天开会。")
@@ -1653,7 +1656,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                     "WriteFailTerm",
                     "帮我发个消息",
                     "已加入热词",
-                    "已保护未删除",
+                    "受保护未删",
                     "热词更新失败",
                     "disk full",
                 ):
@@ -1845,6 +1848,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             cfg = Config(
                 refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
                 hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="zh"),
             )
             ref = self._make_responses_refiner(
                 cfg,
@@ -2345,6 +2349,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             cfg = Config(
                 refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
                 hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="zh"),
             )
             drafts = [
                 f"把 {syn_sk} 加进热词库",
@@ -3586,6 +3591,7 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             cfg = Config(
                 refiner=RefinerConfig(provider="openai", api="responses", max_retries=2),
                 hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="zh"),
             )
             win = ForegroundWindow(hwnd=7, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
             plat = _ScriptedPlatform(win)
@@ -3668,13 +3674,18 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             self.assertEqual((daemon.last_result or {}).get("inline_hotword_reasons"), ["folded_remove_add"])
             _assert_zero_leak_status_and_last_result()
 
-            # Turn 3: conflict remove_term + set_case -> never deletes line, backfills draft
+            # Turn 3: conflict remove_term + set_case -> never deletes line, backfills draft,
+            # emits calm non-preempting zero-term amber toast (never centered 'error')
             now_box[0] += 7.0
             _run_daemon_turn(daemon, wav, seq_id=3, win=win)
             self.assertEqual(len(plat.deliver_calls), 1)
             self.assertEqual(plat.deliver_calls[0]["text"], drafts[2])
             self.assertIn("!QidianChat <- 起点下载 # keep", personal.read_text(encoding="utf-8"))
             self.assertEqual((daemon.last_result or {}).get("inline_hotword_reasons"), ["conflict"])
+            toasts = [c for c in plat.hud_calls if c.get("layer") == "toast"]
+            self.assertEqual(len(toasts), 3)
+            self.assertEqual(toasts[-1]["state"], "refiner_fallback")
+            self.assertEqual(toasts[-1]["text"], "热词指令冲突，已跳过")
             _assert_zero_leak_status_and_last_result()
 
             # Zero plaintext leak in diag.jsonl and folded_remove_add never triggers INLINE_HW_REJECT
@@ -3689,8 +3700,727 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             self.assertIn("INLINE_HW_REJECT(conflict)", diagnose_record_flags(diag_recs[2], is_first_for_session=False))
             self.assertIn("folded_remove_add", diag_text)
             self.assertIn("conflict", diag_text)
-            for forbidden in forbidden_plaintexts:
+            for forbidden in (*forbidden_plaintexts, "热词指令冲突"):
                 self.assertNotIn(forbidden, diag_text)
+
+    def test_inline_hotwords_hud_severity_amber_non_centered_and_15s_terminal_protection(self) -> None:
+        from agent_voice_input.daemon_pipeline import (
+            _INLINE_HOTWORDS_WARNING_HUD_STATE,
+            _inline_hotwords_toast_hud_state,
+        )
+        from agent_voice_input.hud import (
+            CENTER_HUD_STATES,
+            TERMINAL_FAILURE_HUD_STATES,
+            hud_layer_for_state,
+        )
+        from agent_voice_input.inline_hotwords import InlineHotwordApplyResult
+
+        # Chosen warning state MUST be non-centered toast and outside TERMINAL_FAILURE_HUD_STATES
+        self.assertEqual(_INLINE_HOTWORDS_WARNING_HUD_STATE, "refiner_fallback")
+        self.assertNotIn(_INLINE_HOTWORDS_WARNING_HUD_STATE, CENTER_HUD_STATES)
+        self.assertNotIn(_INLINE_HOTWORDS_WARNING_HUD_STATE, TERMINAL_FAILURE_HUD_STATES)
+        self.assertEqual(hud_layer_for_state(_INLINE_HOTWORDS_WARNING_HUD_STATE), "toast")
+
+        # Only genuine write_error maps to "error"
+        self.assertEqual(
+            _inline_hotwords_toast_hud_state(
+                InlineHotwordApplyResult(
+                    applied=False,
+                    changed=False,
+                    dry_run=False,
+                    error="disk full",
+                    reason_codes=("write_error",),
+                    toast_text="Hotwords update failed",
+                )
+            ),
+            "error",
+        )
+        self.assertEqual(
+            _inline_hotwords_toast_hud_state(
+                InlineHotwordApplyResult(
+                    applied=False,
+                    changed=False,
+                    dry_run=False,
+                    error="disk full",
+                    toast_text="Hotwords update failed",
+                )
+            ),
+            "error",
+        )
+
+        # Clean mutations & duplicates map to "done"
+        for ok_res in (
+            InlineHotwordApplyResult(applied=True, changed=True, dry_run=False, added_terms=("Foo",)),
+            InlineHotwordApplyResult(
+                applied=True,
+                changed=True,
+                dry_run=False,
+                added_terms=("Beta",),
+                protected_items=("Pinned",),
+                reason_codes=("protected",),
+            ),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, duplicate_items=("Foo",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, case_unchanged_items=("foo",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, case_mismatch_items=("Foo",)),
+        ):
+            self.assertEqual(_inline_hotwords_toast_hud_state(ok_res), "done")
+
+        # All pure non-fatal guardrails / skips / lock_busy / secret_blocked / not_found / rejected map to amber warning
+        non_fatal_cases = (
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, protected_items=("Pin",), reason_codes=("protected",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, suppressed_items=("Blk",), reason_codes=("suppressed",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, suppress_error_items=("Bad",), reason_codes=("suppress_unreadable",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, conflict_items=("Dup",), reason_codes=("conflict",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, max_aliases_items=("Full",), reason_codes=("max_aliases",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, entry_limit_items=("Cap",), reason_codes=("entry_limit",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, reason_codes=("short_ascii_alias",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, not_found_items=("Missing",), reason_codes=("not_found",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, skipped_reasons=("lock_busy",), error="hotwords edit lock busy", reason_codes=("lock_busy",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, skipped_reasons=(SECRET_REJECTED_REASON,), reason_codes=("secret_blocked",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, reason_codes=("conflict",)),
+            InlineHotwordApplyResult(applied=False, changed=False, dry_run=False, reason_codes=("ungrounded",)),
+        )
+        for case in non_fatal_cases:
+            st = _inline_hotwords_toast_hud_state(case)
+            self.assertEqual(st, "refiner_fallback", f"expected amber warning for {case}")
+            self.assertNotIn(st, CENTER_HUD_STATES)
+
+        # Active 15s centered terminal failure alert MUST NOT be preempted by non-preempting hotword amber or error toast
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            app_dir.mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            now_box = [1000.0]
+            plat = _ScriptedPlatform()
+            cfg = Config(
+                refiner=RefinerConfig(provider="off"),
+                hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="en"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=_SeqAsr(["x"]),
+                runtime_dir=rt_dir,
+                clock_fn=lambda: now_box[0],
+            )
+            try:
+                daemon._hud("error_retry", clear_main=False)
+                exp_until = now_box[0] + 15.0
+                plat.hud_calls.clear()
+                with daemon._hud_lock:
+                    daemon._emit_hud_calls_unlocked(
+                        [("refiner_fallback", "Not in hotwords: Missing", 6000, "toast", False, None, 0)],
+                        non_preempting=True,
+                    )
+                    daemon._emit_hud_calls_unlocked(
+                        [("error", "Hotwords update failed", 6000, "toast", False, None, 0)],
+                        non_preempting=True,
+                    )
+                    self.assertAlmostEqual(daemon._active_center_toast_until, exp_until, places=3)
+                    self.assertAlmostEqual(daemon._active_terminal_failure_until, exp_until, places=3)
+                self.assertEqual(plat.hud_calls, [])
+            finally:
+                daemon.stop()
+
+    def test_bilingual_daemon_wsl_culture_cli_once_retry_and_ungrounded_amber_toast(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            personal = hw_dir / "personal.txt"
+            personal.write_text("!PinnedTerm\n", encoding="utf-8")
+            wav_bytes = _make_voiced_wav()
+            wav_path = home / "sample.wav"
+            wav_path.write_bytes(wav_bytes)
+
+            # 1. WSL _host_ui_culture controls ui.language="auto" in daemon (en-US -> English, zh-CN -> Chinese)
+            class _WslCulturePlatform(_ScriptedPlatform):
+                def __init__(self, culture: str) -> None:
+                    super().__init__()
+                    self._culture = culture
+
+                def _host_ui_culture(self) -> str:
+                    return self._culture
+
+            cfg_auto = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="auto"),
+            )
+            win = ForegroundWindow(hwnd=9, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+
+            # English WSL culture: not_found + ungrounded + short_ascii_alias all-rejected amber hints + pure write_error
+            drafts_en = [
+                "remove GhostWord from hotwords",
+                "please review the login patch",
+                "map ai to OpenAI in hotwords",
+                "add BrokenWrite to hotwords",
+            ]
+            idx_en = {"n": 0}
+
+            def _resp_en(_b: dict[str, Any]) -> str:
+                i = idx_en["n"]
+                idx_en["n"] += 1
+                if i == 0:
+                    return _ops_tag({"op": "remove_term", "term": "GhostWord"})
+                if i == 1:
+                    # Ungrounded remove_term -> all rejected -> kind="normal" -> anti-swallow backfills draft + amber toast
+                    return _ops_tag({"op": "remove_term", "term": "HallucinatedWord"})
+                if i == 2:
+                    # 2-char ASCII add_alias -> rejected at parse -> kind="normal" -> anti-swallow backfills draft + amber toast
+                    return _ops_tag({"op": "add_alias", "term": "OpenAI", "alias": "ai"})
+                return _ops_tag({"op": "add_term", "term": "BrokenWrite"})
+
+            plat_en = _WslCulturePlatform("en-US")
+            ref_en = self._make_responses_refiner(cfg_auto, env, _resp_en)
+            now_box = [3000.0]
+            daemon_en = VoiceInputDaemon(
+                cfg_auto,
+                env=env,
+                platform=plat_en,
+                asr_provider=_SeqAsr(drafts_en),
+                refiner=ref_en,
+                runtime_dir=rt_dir,
+                clock_fn=lambda: now_box[0],
+            )
+            try:
+                _run_daemon_turn(daemon_en, wav_bytes, seq_id=1, win=win)
+                toasts = [c for c in plat_en.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 1)
+                self.assertEqual(toasts[-1]["state"], "refiner_fallback")
+                self.assertEqual(toasts[-1]["text"], "Not in hotwords: GhostWord")
+
+                _run_daemon_turn(daemon_en, wav_bytes, seq_id=2, win=win)
+                # Anti-swallow backfilled draft pasted intact AND calm zero-term amber toast emitted
+                self.assertEqual(len(plat_en.deliver_calls), 1)
+                self.assertEqual(plat_en.deliver_calls[0]["text"], drafts_en[1])
+                toasts = [c for c in plat_en.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 2)
+                self.assertEqual(toasts[-1]["state"], "refiner_fallback")
+                self.assertEqual(toasts[-1]["text"], "Hotword not found in speech — skipped")
+
+                _run_daemon_turn(daemon_en, wav_bytes, seq_id=3, win=win)
+                # All-rejected short_ascii_alias: draft pasted intact + calm zero-term amber toast
+                self.assertEqual(len(plat_en.deliver_calls), 2)
+                self.assertEqual(plat_en.deliver_calls[1]["text"], drafts_en[2])
+                toasts = [c for c in plat_en.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 3)
+                self.assertEqual(toasts[-1]["state"], "refiner_fallback")
+                self.assertEqual(toasts[-1]["text"], "ASCII alias too short (min 3 chars) — skipped")
+
+                with patch(
+                    "agent_voice_input.daemon_pipeline.apply_inline_hotword_ops",
+                    side_effect=OSError("disk full"),
+                ):
+                    _run_daemon_turn(daemon_en, wav_bytes, seq_id=4, win=win)
+                toasts = [c for c in plat_en.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 4)
+                self.assertEqual(toasts[-1]["state"], "error")
+                self.assertEqual(toasts[-1]["text"], "Hotwords update failed")
+
+                # Privacy audit: zero term or toast leakage in diag.jsonl / status / last_result
+                diag_raw = (rt_dir / "diag.jsonl").read_text(encoding="utf-8")
+                combined = "\n".join(
+                    [
+                        diag_raw,
+                        json.dumps(daemon_en.handle_control({"cmd": "status"}), ensure_ascii=False),
+                        json.dumps(daemon_en.last_result or {}, ensure_ascii=False),
+                    ]
+                )
+                for secret_lbl in (
+                    "GhostWord",
+                    "HallucinatedWord",
+                    "OpenAI",
+                    "BrokenWrite",
+                    "Not in hotwords",
+                    "Hotword not found in speech",
+                    "ASCII alias too short",
+                    "Hotwords update failed",
+                ):
+                    self.assertNotIn(secret_lbl, combined)
+            finally:
+                daemon_en.stop()
+                ref_en.close()
+
+            # Chinese WSL culture: resolves "zh" even without POSIX LANG (protected + short_ascii_alias)
+            zh_idx = {"n": 0}
+
+            def _resp_zh(_b: dict[str, Any]) -> str:
+                i = zh_idx["n"]
+                zh_idx["n"] += 1
+                if i == 0:
+                    return _ops_tag({"op": "remove_term", "term": "PinnedTerm"})
+                return _ops_tag({"op": "add_alias", "term": "OpenAI", "alias": "ai"})
+
+            plat_zh = _WslCulturePlatform("zh-CN")
+            ref_zh = self._make_responses_refiner(cfg_auto, env, _resp_zh)
+            daemon_zh = VoiceInputDaemon(
+                cfg_auto,
+                env=env,
+                platform=plat_zh,
+                asr_provider=_SeqAsr(["从词库删掉 PinnedTerm", "把 ai 映射到 OpenAI 加进词库"]),
+                refiner=ref_zh,
+                runtime_dir=rt_dir,
+            )
+            try:
+                _run_daemon_turn(daemon_zh, wav_bytes, seq_id=1, win=win)
+                toasts_zh = [c for c in plat_zh.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts_zh), 1)
+                self.assertEqual(toasts_zh[-1]["state"], "refiner_fallback")
+                self.assertEqual(toasts_zh[-1]["text"], "受保护未删(!/#keep)：PinnedTerm")
+
+                _run_daemon_turn(daemon_zh, wav_bytes, seq_id=2, win=win)
+                toasts_zh = [c for c in plat_zh.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts_zh), 2)
+                self.assertEqual(toasts_zh[-1]["state"], "refiner_fallback")
+                self.assertEqual(toasts_zh[-1]["text"], "英文别名过短（需至少 3 字符），已跳过")
+            finally:
+                daemon_zh.stop()
+                ref_zh.close()
+
+            # 2. cli_run once & retry emit bilingual [hotwords] on stderr with unchanged stdout & exit code
+            #    Include DISPLAY=":99" in isolated env so native Linux CI never short-circuits as headless.
+            cli_env = {**env, "DISPLAY": ":99"}
+            for lang_code, exp_preview_prefix, exp_live_text in (
+                ("en", "[hotwords] [Preview] Will add to hotwords: CliBiTerm", "[hotwords] Added to hotwords: CliBiTerm"),
+                ("zh", "[hotwords] [预览] 将加入热词：CliBiTerm", "[hotwords] 已加入热词：CliBiTerm"),
+            ):
+                personal.write_text("!PinnedTerm\n", encoding="utf-8")
+                cfg_cli = Config(
+                    refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                    hotwords=HotwordsConfig(inline_commands=True),
+                    ui=UiConfig(language=lang_code),
+                )
+                ref_cli = self._make_responses_refiner(
+                    cfg_cli,
+                    cli_env,
+                    lambda _b: _ops_tag({"op": "add_term", "term": "CliBiTerm"}),
+                )
+                try:
+                    # once --dry-run (preview)
+                    res_once = run_pipeline_once(
+                        wav_bytes,
+                        cfg=cfg_cli,
+                        tracker=SessionTracker(home_dir=home, runtime_dir=rt_dir, proc_root=home / "no_proc"),
+                        platform=plat_en,
+                        asr_provider=_SeqAsr(["add CliBiTerm to hotwords"]),
+                        refiner=ref_cli,
+                        dry_run=True,
+                        env=cli_env,
+                        mode="general",
+                    )
+                    out_b, err_b = io.StringIO(), io.StringIO()
+                    with (
+                        patch("agent_voice_input.daemon_pipeline.run_pipeline_once", return_value=res_once),
+                        patch("agent_voice_input.daemon.create_platform", return_value=plat_en),
+                        contextlib.redirect_stdout(out_b),
+                        contextlib.redirect_stderr(err_b),
+                    ):
+                        rc = cli_run._run_wav_or_live(
+                            wav_file=wav_path,
+                            audio_source="file",
+                            duration=2.0,
+                            dry_run=True,
+                            title=None,
+                            cfg=cfg_cli,
+                            env=cli_env,
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(out_b.getvalue(), "")
+                    self.assertIn(exp_preview_prefix, err_b.getvalue())
+
+                    # retry clipboard_only=True: body printed to stdout, bilingual [hotwords] & copy notice on stderr
+                    personal.write_text("!PinnedTerm\n", encoding="utf-8")
+                    ref_mix = self._make_responses_refiner(
+                        cfg_cli,
+                        cli_env,
+                        lambda _b: "Deploy the patch.\n" + _ops_tag({"op": "add_term", "term": "CliBiTerm"}),
+                    )
+                    try:
+                        res_retry = run_pipeline_once(
+                            wav_bytes,
+                            cfg=cfg_cli,
+                            tracker=SessionTracker(home_dir=home, runtime_dir=rt_dir, proc_root=home / "no_proc"),
+                            platform=plat_en,
+                            asr_provider=_SeqAsr(["Deploy the patch, add CliBiTerm to hotwords"]),
+                            refiner=ref_mix,
+                            dry_run=False,
+                            clipboard_only=True,
+                            audio_source="retry",
+                            env=cli_env,
+                            mode="general",
+                        )
+                    finally:
+                        ref_mix.close()
+                    self.assertIsNotNone(res_retry.paste)
+                    self.assertFalse(res_retry.paste.pasted)
+                    self.assertTrue(res_retry.paste.clipboard)
+                    out_r, err_r = io.StringIO(), io.StringIO()
+                    with (
+                        patch("agent_voice_input.daemon_pipeline.run_pipeline_once", return_value=res_retry),
+                        patch("agent_voice_input.daemon.create_platform", return_value=plat_en),
+                        contextlib.redirect_stdout(out_r),
+                        contextlib.redirect_stderr(err_r),
+                    ):
+                        rc_r = cli_run._run_wav_or_live(
+                            wav_file=wav_path,
+                            audio_source="retry",
+                            duration=0.0,
+                            dry_run=False,
+                            title=None,
+                            cfg=cfg_cli,
+                            env=cli_env,
+                            suppress_stdout_on_paste=True,
+                            clipboard_only=True,
+                        )
+                    self.assertEqual(rc_r, 0)
+                    self.assertEqual(out_r.getvalue().strip(), "Deploy the patch.")
+                    self.assertIn(exp_live_text, err_r.getvalue())
+                    self.assertIn("copied to clipboard", err_r.getvalue())
+
+                    # retry --paste (clipboard_only=False, pasted=True): stdout suppressed, [hotwords] on stderr
+                    personal.write_text("!PinnedTerm\n", encoding="utf-8")
+                    ref_paste = self._make_responses_refiner(
+                        cfg_cli,
+                        cli_env,
+                        lambda _b: "Deploy the patch.\n" + _ops_tag({"op": "add_term", "term": "CliBiTerm"}),
+                    )
+                    try:
+                        res_paste = run_pipeline_once(
+                            wav_bytes,
+                            cfg=cfg_cli,
+                            tracker=SessionTracker(home_dir=home, runtime_dir=rt_dir, proc_root=home / "no_proc"),
+                            platform=plat_en,
+                            asr_provider=_SeqAsr(["Deploy the patch, add CliBiTerm to hotwords"]),
+                            refiner=ref_paste,
+                            dry_run=False,
+                            clipboard_only=False,
+                            audio_source="retry",
+                            env=cli_env,
+                            mode="general",
+                        )
+                    finally:
+                        ref_paste.close()
+                    self.assertIsNotNone(res_paste.paste)
+                    self.assertTrue(res_paste.paste.pasted)
+                    out_p, err_p = io.StringIO(), io.StringIO()
+                    with (
+                        patch("agent_voice_input.daemon_pipeline.run_pipeline_once", return_value=res_paste),
+                        patch("agent_voice_input.daemon.create_platform", return_value=plat_en),
+                        contextlib.redirect_stdout(out_p),
+                        contextlib.redirect_stderr(err_p),
+                    ):
+                        rc_p = cli_run._run_wav_or_live(
+                            wav_file=wav_path,
+                            audio_source="retry",
+                            duration=0.0,
+                            dry_run=False,
+                            title=None,
+                            cfg=cfg_cli,
+                            env=cli_env,
+                            suppress_stdout_on_paste=True,
+                            clipboard_only=False,
+                        )
+                    self.assertEqual(rc_p, 0)
+                    self.assertEqual(out_p.getvalue(), "")
+                    self.assertIn(exp_live_text, err_p.getvalue())
+                    self.assertIn("pasted (", err_p.getvalue())
+                finally:
+                    ref_cli.close()
+
+    def test_copied_toast_not_overwritten_by_rejected_hotword_toast_under_concurrent_recording(self) -> None:
+        from agent_voice_input.daemon_pipeline import _should_emit_inline_hotwords_toast
+        from agent_voice_input.inline_hotwords import InlineHotwordApplyResult
+
+        # Direct helper gate: copied owning toast slot suppresses secondary hotword toast
+        sample_apply = InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=False,
+            toast_text="Hotword not found in speech — skipped",
+            reason_codes=("ungrounded",),
+        )
+        self.assertTrue(_should_emit_inline_hotwords_toast(sample_apply, hud_st="copied", delivery_owns_toast=False))
+        self.assertFalse(_should_emit_inline_hotwords_toast(sample_apply, hud_st="copied", delivery_owns_toast=True))
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            (app_dir / "hotwords").mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            wav_bytes = _make_voiced_wav()
+            win = ForegroundWindow(hwnd=11, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+
+            class _FocusSwitchedPlatform(_ScriptedPlatform):
+                def deliver_text(self, text: str, **kw: Any) -> PasteOutcome:
+                    self.deliver_calls.append({"text": text, **kw})
+                    self.clipboard_touched += 1
+                    return PasteOutcome(False, True, "focus_changed", "Safari", False)
+
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="en"),
+            )
+            plat = _FocusSwitchedPlatform(win)
+            ref = self._make_responses_refiner(
+                cfg,
+                env,
+                lambda _b: _ops_tag({"op": "remove_term", "term": "HallucinatedWord"}),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=_SeqAsr(["please check the build status"]),
+                refiner=ref,
+                runtime_dir=rt_dir,
+            )
+            try:
+                # Case 1: Concurrent recording active -> copied lands on Toast layer -> hotword toast suppressed
+                with daemon._commit_cv:
+                    daemon._recording_active = True
+                _run_daemon_turn(daemon, wav_bytes, seq_id=1, win=win)
+                toasts_conc = [c for c in plat.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts_conc), 1)
+                self.assertEqual(toasts_conc[0]["state"], "copied")
+
+                # Case 2: Main HUD idle (no concurrent recording) -> copied stays on main HUD -> hotword toast allowed
+                plat.hud_calls.clear()
+                with daemon._commit_cv:
+                    daemon._recording_active = False
+                _run_daemon_turn(daemon, wav_bytes, seq_id=2, win=win)
+                toasts_idle = [c for c in plat.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts_idle), 1)
+                self.assertEqual(toasts_idle[0]["state"], "refiner_fallback")
+                self.assertEqual(toasts_idle[0]["text"], "Hotword not found in speech — skipped")
+                main_copied = [c for c in plat.hud_calls if c.get("state") == "copied" and c.get("layer") != "toast"]
+                self.assertEqual(len(main_copied), 1)
+            finally:
+                daemon.stop()
+                ref.close()
+
+    def test_mixed_batch_parse_reject_with_duplicate_emits_amber_hint_and_preserves_done_on_mutation(self) -> None:
+        from agent_voice_input.daemon_pipeline import (
+            _append_parse_reject_toast_hint,
+            _inline_hotwords_toast_hud_state,
+        )
+        from agent_voice_input.inline_hotwords import InlineHotwordApplyResult
+
+        # Direct HUD state & empty-base helper checks
+        self.assertEqual(
+            _inline_hotwords_toast_hud_state(
+                InlineHotwordApplyResult(
+                    applied=False,
+                    changed=False,
+                    dry_run=False,
+                    duplicate_items=("FooBar",),
+                    reason_codes=("duplicate", "short_ascii_alias"),
+                )
+            ),
+            "refiner_fallback",
+        )
+        self.assertEqual(
+            _inline_hotwords_toast_hud_state(
+                InlineHotwordApplyResult(
+                    applied=True,
+                    changed=True,
+                    dry_run=False,
+                    added_terms=("BrandNewTerm",),
+                    reason_codes=("short_ascii_alias",),
+                )
+            ),
+            "done",
+        )
+        self.assertEqual(
+            _append_parse_reject_toast_hint(
+                "",
+                "short_ascii_alias_rejected",
+                lang="zh",
+                dry_run=True,
+                has_mutation=False,
+            ),
+            "[预览] 英文别名过短（需至少 3 字符），已跳过",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            long_existing = "LongExistingCanonicalTermIdentifierName123456789"  # 48 chars
+            personal = hw_dir / "personal.txt"
+            personal.write_text(f"FooBar\n{long_existing}\n", encoding="utf-8")
+            wav_bytes = _make_voiced_wav()
+            win = ForegroundWindow(hwnd=12, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+
+            drafts_zh = [
+                "把 ai 映射到 Alpha 并把 FooBar 加进热词库",
+                f"把 ai 映射到 Alpha 并把 {long_existing} 加进热词库",
+                "把 ai 映射到 Alpha 并把 BrandNewTerm 加进热词库",
+                f"把 ai 映射到 Alpha 并把 {'B' * 48} 加进热词库",
+            ]
+            idx_zh = {"n": 0}
+
+            def _resp_zh(_b: dict[str, Any]) -> str:
+                i = idx_zh["n"]
+                idx_zh["n"] += 1
+                if i == 0:
+                    return _ops_tag(
+                        {"op": "add_alias", "term": "Alpha", "alias": "ai"},
+                        {"op": "add_term", "term": "FooBar"},
+                    )
+                if i == 1:
+                    return _ops_tag(
+                        {"op": "add_alias", "term": "Alpha", "alias": "ai"},
+                        {"op": "add_term", "term": long_existing},
+                    )
+                if i == 2:
+                    return _ops_tag(
+                        {"op": "add_alias", "term": "Alpha", "alias": "ai"},
+                        {"op": "add_term", "term": "BrandNewTerm"},
+                    )
+                return _ops_tag(
+                    {"op": "add_alias", "term": "Alpha", "alias": "ai"},
+                    {"op": "add_term", "term": "B" * 48},
+                )
+
+            cfg_zh = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="zh"),
+            )
+            plat_zh = _ScriptedPlatform(win)
+            ref_zh = self._make_responses_refiner(cfg_zh, env, _resp_zh)
+            now_box = [4000.0]
+            daemon_zh = VoiceInputDaemon(
+                cfg_zh,
+                env=env,
+                platform=plat_zh,
+                asr_provider=_SeqAsr(drafts_zh),
+                refiner=ref_zh,
+                runtime_dir=rt_dir,
+                clock_fn=lambda: now_box[0],
+            )
+            try:
+                # Turn 1: Alpha <- ai (parse-rejected) + existing FooBar (duplicate) -> amber toast + zero-term hint
+                _run_daemon_turn(daemon_zh, wav_bytes, seq_id=1, win=win)
+                self.assertEqual(len(plat_zh.deliver_calls), 0)
+                toasts = [c for c in plat_zh.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 1)
+                self.assertEqual(toasts[-1]["state"], "refiner_fallback")
+                self.assertEqual(
+                    toasts[-1]["text"],
+                    "已在词库中：FooBar；英文别名过短（需至少 3 字符），已跳过",
+                )
+                self.assertLessEqual(len(toasts[-1]["text"]), 60)
+                self.assertEqual(
+                    (daemon_zh.last_result or {}).get("inline_hotword_reasons"),
+                    ["short_ascii_alias", "duplicate"],
+                )
+
+                # Turn 2: oversized existing duplicate + short_ascii_alias -> stays <= 60 and keeps full hint
+                now_box[0] += 7.0
+                _run_daemon_turn(daemon_zh, wav_bytes, seq_id=2, win=win)
+                toasts = [c for c in plat_zh.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 2)
+                self.assertEqual(toasts[-1]["state"], "refiner_fallback")
+                self.assertLessEqual(len(toasts[-1]["text"]), 60)
+                self.assertTrue(
+                    toasts[-1]["text"].endswith("；英文别名过短（需至少 3 字符），已跳过")
+                )
+
+                # Turn 3: successful mutation + short_ascii_alias -> stays green "done" and appends hint within budget
+                now_box[0] += 7.0
+                _run_daemon_turn(daemon_zh, wav_bytes, seq_id=3, win=win)
+                self.assertIn("BrandNewTerm", personal.read_text(encoding="utf-8"))
+                toasts = [c for c in plat_zh.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 3)
+                self.assertEqual(toasts[-1]["state"], "done")
+                self.assertEqual(
+                    toasts[-1]["text"],
+                    "已加入热词：BrandNewTerm；英文别名过短（需至少 3 字符），已跳过",
+                )
+
+                # Turn 4: oversized mutation + short_ascii_alias -> keeps mutation intact without chopping
+                now_box[0] += 7.0
+                _run_daemon_turn(daemon_zh, wav_bytes, seq_id=4, win=win)
+                toasts = [c for c in plat_zh.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 4)
+                self.assertEqual(toasts[-1]["state"], "done")
+                self.assertEqual(toasts[-1]["text"], f"已加入热词：{'B' * 48}")
+
+                # Privacy audit: zero term or toast text leakage in diag.jsonl / status / last_result
+                combined = "\n".join(
+                    [
+                        (rt_dir / "diag.jsonl").read_text(encoding="utf-8"),
+                        json.dumps(daemon_zh.handle_control({"cmd": "status"}), ensure_ascii=False),
+                        json.dumps(daemon_zh.last_result or {}, ensure_ascii=False),
+                    ]
+                )
+                for secret_lbl in (
+                    "FooBar",
+                    "Alpha",
+                    "BrandNewTerm",
+                    long_existing,
+                    "英文别名过短",
+                    "已在词库中",
+                ):
+                    self.assertNotIn(secret_lbl, combined)
+            finally:
+                daemon_zh.stop()
+                ref_zh.close()
+
+            # English variant: Alpha <- ai + existing FooBar -> amber toast within 90-char budget
+            cfg_en = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="en"),
+            )
+            plat_en = _ScriptedPlatform(win)
+            ref_en = self._make_responses_refiner(
+                cfg_en,
+                env,
+                lambda _b: _ops_tag(
+                    {"op": "add_alias", "term": "Alpha", "alias": "ai"},
+                    {"op": "add_term", "term": "FooBar"},
+                ),
+            )
+            daemon_en = VoiceInputDaemon(
+                cfg_en,
+                env=env,
+                platform=plat_en,
+                asr_provider=_SeqAsr(["map ai to Alpha and add FooBar to hotwords"]),
+                refiner=ref_en,
+                runtime_dir=rt_dir,
+            )
+            try:
+                _run_daemon_turn(daemon_en, wav_bytes, seq_id=1, win=win)
+                toasts_en = [c for c in plat_en.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts_en), 1)
+                self.assertEqual(toasts_en[-1]["state"], "refiner_fallback")
+                self.assertEqual(
+                    toasts_en[-1]["text"],
+                    "Already in hotwords: FooBar; ASCII alias too short (min 3 chars) — skipped",
+                )
+                self.assertLessEqual(len(toasts_en[-1]["text"]), 90)
+            finally:
+                daemon_en.stop()
+                ref_en.close()
 
 
 if __name__ == "__main__":
