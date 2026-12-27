@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.3] - 2026-12-27
+
+### Fixed
+- **Unified NFC hotword identity keys & `remove_term + add_alias` anti-deletion guard (`hotwords.py`, `hotwords_budget.py`, `hotwords_edit.py`, `inline_hotwords.py`, `cli_hotwords.py`, `workspace_ctx.py`, `docs/architecture/hotwords.md`)**:
+  - Standardized identity normalization across the full hotword pipeline on `normalize_hotword_key` (Unicode NFC + `casefold`) so decomposed/composed variants stay consistent across parsing, budgeting, editing, inline commands, CLI management, and workspace recall.
+  - Added conflict guardrails blocking contradictory `remove_term + add_alias` op combinations on the same canonical term to prevent accidental deletion.
+- **Deterministic send-budget gating in reliability tests (`tests/test_batch_a_reliability.py`)**:
+  - Synchronized writer-thread send-budget checks via `_SendGate.sent_at` to eliminate wall-clock timing races between the sender thread and test assertions.
+
+### Changed
+- **Single inline-hotword toast renderer & pure-subtraction deduplication (`inline_hotwords.py`, `daemon_pipeline.py`)**:
+  - Converged inline hotword toast rendering onto a single public `format_inline_hotwords_toast` entry point and `parse_reject_reason_codes` helper, eliminating cross-module private symbol imports and two-stage re-render drift.
+  - Simplified inline toast truncation to a one-way four-step shrink pass and deduplicated mutation/insertion logic via `has_mutation` and `_insert_term_with_guardrails` (`prompts.py` untouched).
+
 ## [0.32.2] - 2026-12-27
 
 ### Changed

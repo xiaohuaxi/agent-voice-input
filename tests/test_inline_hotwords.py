@@ -34,14 +34,15 @@ from agent_voice_input.inline_hotwords import (
     MAX_RECENT_UTTERANCE_FIELD_CHARS,
     SECRET_REJECTED_REASON,
     SECRET_REJECTED_TOAST,
+    InlineHotwordApplyResult,
     InlineHotwordOp,
     RecentUtterance,
     RecentUtteranceBuffer,
-    _format_apply_toast,
     _is_punct_equivalent,
     _truncate_recent_field,
     apply_inline_hotword_ops,
     build_inline_hotwords_turn_suffix,
+    format_inline_hotwords_toast,
     strip_and_parse_inline_hotwords,
 )
 from agent_voice_input.refiner_core import _clean_model_out
@@ -1453,18 +1454,10 @@ class TestApplyInlineHotwordOps(unittest.TestCase):
                 self.assertIn("entry_limit:OverLimit1", r_lim.skipped_reasons)
                 self.assertIn("entry_limit:OverLimit2", r_lim.skipped_reasons)
 
-            # Direct _format_apply_toast empty edge
+            # Direct empty apply result formats to empty toast
             self.assertEqual(
-                _format_apply_toast(
-                    dry_run=False,
-                    added_terms=(),
-                    added_aliases=(),
-                    removed_terms=(),
-                    removed_aliases=(),
-                    noop_items=(),
-                    protected_items=(),
-                    suppressed_items=(),
-                    other_skipped_items=(),
+                format_inline_hotwords_toast(
+                    InlineHotwordApplyResult(applied=False, changed=False, dry_run=False)
                 ),
                 "",
             )
@@ -2022,6 +2015,118 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
             self.assertEqual(parsed_esc.kind, "normal")
             self.assertEqual(parsed_esc.ops, ())
             self.assertEqual(parsed_esc.reason_codes, ("invalid_term",))
+
+        #    (i) P1-1: remove_term + add_alias (both orders, valid or rejected short/invalid/self/ungrounded
+        #        alias, or invalid term) MUST trigger "conflict" and block deletion while keeping other terms
+        for ops_json in (
+            '[{"op":"remove_term","term":"FooBar"},{"op":"add_alias","term":"foobar","alias":"富吧"}]',
+            '[{"op":"add_alias","term":"foobar","alias":"富吧"},{"op":"remove_term","term":"FooBar"}]',
+        ):
+            p_rm_al = strip_and_parse_inline_hotwords(
+                f'<avi_hotword_ops>{{"v":1,"ops":{ops_json}}}</avi_hotword_ops>',
+                draft="把词库里的 FooBar 和 富吧 改一下",
+            )
+            self.assertEqual(p_rm_al.kind, "normal")
+            self.assertEqual(p_rm_al.ops, ())
+            self.assertEqual(p_rm_al.reason_codes, ("conflict",))
+
+        for ops_json, exp_reason in (
+            (
+                '[{"op":"remove_term","term":"FooBar"},{"op":"add_alias","term":"foobar","alias":"fb"},{"op":"add_term","term":"KestrelDB"}]',
+                "short_ascii_alias",
+            ),
+            (
+                '[{"op":"add_alias","term":"foobar","alias":"fb"},{"op":"remove_term","term":"FooBar"},{"op":"add_term","term":"KestrelDB"}]',
+                "short_ascii_alias",
+            ),
+            (
+                '[{"op":"remove_term","term":"FooBar"},{"op":"add_alias","term":"foobar","alias":""},{"op":"add_term","term":"KestrelDB"}]',
+                "invalid_alias",
+            ),
+            (
+                '[{"op":"remove_term","term":"FooBar"},{"op":"add_alias","term":"foobar","alias":"a\\nb"},{"op":"add_term","term":"KestrelDB"}]',
+                "invalid_alias",
+            ),
+            (
+                '[{"op":"remove_term","term":"FooBar"},{"op":"add_alias","term":"foobar","alias":"FooBar"},{"op":"add_term","term":"KestrelDB"}]',
+                "self_alias",
+            ),
+            (
+                '[{"op":"remove_term","term":"FooBar"},{"op":"add_alias","term":"foobar","alias":"未提及"},{"op":"add_term","term":"KestrelDB"}]',
+                "ungrounded",
+            ),
+            (
+                '[{"op":"remove_term","term":"FooBar"},{"op":"add_alias","term":"foobar\\n","alias":"富吧"},{"op":"add_term","term":"KestrelDB"}]',
+                "invalid_term",
+            ),
+        ):
+            p_rej_al = strip_and_parse_inline_hotwords(
+                f'<avi_hotword_ops>{{"v":1,"ops":{ops_json}}}</avi_hotword_ops>',
+                draft="把词库里的 FooBar fb 富吧 改一下并加 KestrelDB",
+            )
+            self.assertEqual(p_rej_al.kind, "pure_command")
+            self.assertEqual(p_rej_al.ops, (InlineHotwordOp("add_term", "KestrelDB"),))
+            self.assertIn(exp_reason, p_rej_al.reason_codes)
+            self.assertIn("conflict", p_rej_al.reason_codes)
+
+        # End-to-end file-bytes invariance check: remove_term + add_alias never drops aliases or comments
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td)
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, exist_ok=True)
+            personal = hw_dir / "personal.txt"
+            orig_bytes = "FooBar <- 旧名 # notes\n".encode("utf-8")
+            personal.write_bytes(orig_bytes)
+            p_keep = strip_and_parse_inline_hotwords(
+                '<avi_hotword_ops>{"v":1,"ops":['
+                '{"op":"remove_term","term":"FooBar"},'
+                '{"op":"add_alias","term":"foobar","alias":"富吧"}'
+                ']}</avi_hotword_ops>',
+                draft="词库里的 FooBar 和 富吧",
+            )
+            self.assertEqual(p_keep.ops, ())
+            self.assertEqual(p_keep.reason_codes, ("conflict",))
+            res_noop = apply_inline_hotword_ops(app_dir, p_keep.ops, env={"HOME": td})
+            self.assertFalse(res_noop.changed)
+            self.assertEqual(personal.read_bytes(), orig_bytes)
+
+        #    (j) P1-1: NFC vs NFD Unicode equivalence (Café vs cafe\u0301) blocks cross-form bypass
+        nfd_lower = "cafe\u0301"
+        nfd_title = "Cafe\u0301"
+        for ops_list in (
+            [{"op": "remove_term", "term": "Café"}, {"op": "set_case", "term": nfd_lower}],
+            [{"op": "set_case", "term": nfd_lower}, {"op": "remove_term", "term": "Café"}],
+            [{"op": "remove_term", "term": "Café"}, {"op": "add_term", "term": nfd_lower}],
+            [{"op": "remove_term", "term": "Café"}, {"op": "add_term", "term": nfd_title}],
+            [
+                {"op": "remove_term", "term": "Café"},
+                {"op": "add_alias", "term": nfd_lower, "alias": "咖啡"},
+            ],
+            [
+                {"op": "add_alias", "term": nfd_lower, "alias": "咖啡"},
+                {"op": "remove_term", "term": "Café"},
+            ],
+        ):
+            import json as _json
+
+            p_nfc = strip_and_parse_inline_hotwords(
+                f"<avi_hotword_ops>{_json.dumps({'v': 1, 'ops': ops_list}, ensure_ascii=False)}</avi_hotword_ops>",
+                draft="词库里的 Café 和 咖啡",
+            )
+            self.assertEqual(p_nfc.kind, "normal", ops_list)
+            self.assertEqual(p_nfc.ops, (), ops_list)
+            self.assertEqual(p_nfc.reason_codes, ("conflict",), ops_list)
+
+        # Same-form NFC Café -> café forward fold still safely produces set_case
+        p_nfc_fold = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"Café"},'
+            '{"op":"add_term","term":"café"}'
+            ']}</avi_hotword_ops>',
+            draft="把词库里的 Café 改成小写",
+        )
+        self.assertEqual(p_nfc_fold.ops, (InlineHotwordOp("set_case", "café"),))
+        self.assertEqual(p_nfc_fold.reason_codes, ("folded_remove_add",))
 
         # 7. add_term + set_case drops redundant add_term; multiple set_case keeps last
         parsed_dedupe = strip_and_parse_inline_hotwords(
@@ -2625,17 +2730,22 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         self.assertNotIn("; Will up…", t_ac_en)
         self.assertNotIn("GhostTerm", t_ac_en)
 
-        # When →new itself fills budget alongside an oversized add, keep full →new cleanly
-        res_add_and_long_case = InlineHotwordApplyResult(
-            applied=True,
-            changed=True,
-            dry_run=True,
-            added_terms=(long_add,),
-            updated_cases=((long_old, long_new),),
-        )
-        t_alc_zh = format_inline_hotwords_toast(res_add_and_long_case, lang="zh")
-        self.assertLessEqual(len(t_alc_zh), 60)
-        self.assertEqual(t_alc_zh, f"[预览] 将改大小写：→{long_new}")
+        # When →new fills 43..48 chars alongside an added term, dropping the add segment MUST
+        # accurately mark dropped_mutation and retain a trailing ellipsis (never silently hide adds).
+        for new_len in (43, 45, 48):
+            new_sp = "x" * new_len
+            res_add_and_long_case = InlineHotwordApplyResult(
+                applied=True,
+                changed=True,
+                dry_run=True,
+                added_terms=(long_add,),
+                updated_cases=((new_sp.upper(), new_sp),),
+            )
+            t_alc_zh = format_inline_hotwords_toast(res_add_and_long_case, lang="zh")
+            self.assertLessEqual(len(t_alc_zh), 60)
+            self.assertTrue(t_alc_zh.endswith("…"), (new_len, t_alc_zh))
+            if new_len < 48:
+                self.assertEqual(t_alc_zh, f"[预览] 将改大小写：→{new_sp}…")
 
         # Even an artificially oversized set_case + add still chops safely within budget
         res_oversized_case = InlineHotwordApplyResult(
@@ -2649,8 +2759,8 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         self.assertLessEqual(len(t_oc_zh), 60)
         self.assertTrue(t_oc_zh.endswith("…"))
 
-        # P2-2a: Dropping an executed mutation segment (removed_terms / removed_aliases) on
-        # overflow MUST retain a trailing ellipsis so deletions are never silently hidden,
+        # Dropping an executed mutation segment (removed_terms / removed_aliases / added_terms) on
+        # overflow MUST retain a trailing ellipsis so mutations are never silently hidden,
         # while dropping non-mutation segments (not_found) stays clean without ellipsis.
         res_add_and_rm = InlineHotwordApplyResult(
             applied=True,
@@ -2697,7 +2807,8 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         t_anf_zh = format_inline_hotwords_toast(res_add_and_not_found, lang="zh")
         self.assertEqual(t_anf_zh, f"已加入热词：{'A' * 45}")
 
-        # P2-2b: Multi-target set_case drops ' +1' before hard-chopping the first 48-char target spelling
+        # Multi-target 48-char set_case stays in unidirectional flow (chops with ellipsis instead of
+        # silently stripping '+1' and hiding the second modified term).
         res_multi_case_48 = InlineHotwordApplyResult(
             applied=True,
             changed=True,
@@ -2706,7 +2817,7 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         )
         t_mc48_zh = format_inline_hotwords_toast(res_multi_case_48, lang="zh")
         self.assertLessEqual(len(t_mc48_zh), 60)
-        self.assertEqual(t_mc48_zh, f"[预览] 将改大小写：→{long_new}")
+        self.assertTrue(t_mc48_zh.endswith("…"))
 
         res_add_and_multi_case_48 = InlineHotwordApplyResult(
             applied=True,
@@ -2717,7 +2828,7 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         )
         t_amc48_zh = format_inline_hotwords_toast(res_add_and_multi_case_48, lang="zh")
         self.assertLessEqual(len(t_amc48_zh), 60)
-        self.assertEqual(t_amc48_zh, f"[预览] 将改大小写：→{long_new}")
+        self.assertTrue(t_amc48_zh.endswith("…"))
 
         res_multi_case_oversized = InlineHotwordApplyResult(
             applied=True,
@@ -2786,7 +2897,11 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         self.assertEqual(
             format_inline_hotwords_toast(
                 InlineHotwordApplyResult(
-                    applied=False, changed=False, dry_run=False, reason_codes=("conflict",)
+                    applied=False,
+                    changed=False,
+                    dry_run=False,
+                    reason_codes=("conflict",),
+                    parse_reject_reason_codes=("conflict",),
                 ),
                 lang="en",
             ),
@@ -2795,7 +2910,11 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         self.assertEqual(
             format_inline_hotwords_toast(
                 InlineHotwordApplyResult(
-                    applied=False, changed=False, dry_run=False, reason_codes=("ungrounded",)
+                    applied=False,
+                    changed=False,
+                    dry_run=False,
+                    reason_codes=("ungrounded",),
+                    parse_reject_reason_codes=("ungrounded",),
                 ),
                 lang="en",
             ),
@@ -2804,7 +2923,11 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         self.assertEqual(
             format_inline_hotwords_toast(
                 InlineHotwordApplyResult(
-                    applied=False, changed=False, dry_run=False, reason_codes=("short_ascii_alias",)
+                    applied=False,
+                    changed=False,
+                    dry_run=False,
+                    reason_codes=("short_ascii_alias",),
+                    parse_reject_reason_codes=("short_ascii_alias",),
                 ),
                 lang="en",
             ),
@@ -2813,7 +2936,11 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         self.assertEqual(
             format_inline_hotwords_toast(
                 InlineHotwordApplyResult(
-                    applied=False, changed=False, dry_run=True, reason_codes=("short_ascii_alias",)
+                    applied=False,
+                    changed=False,
+                    dry_run=True,
+                    reason_codes=("short_ascii_alias",),
+                    parse_reject_reason_codes=("short_ascii_alias",),
                 ),
                 lang="zh",
             ),
@@ -2844,6 +2971,205 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
             ),
             "",
         )
+
+        # 9. Single public toast renderer consumes res.parse_reject_reason_codes directly without guessing
+        res_dup_plus_short = InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=False,
+            duplicate_items=("FooBar",),
+            reason_codes=("duplicate", "short_ascii_alias"),
+            parse_reject_reason_codes=("short_ascii_alias",),
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(res_dup_plus_short, lang="zh"),
+            "已在词库中：FooBar；英文别名过短（需至少 3 字符），已跳过",
+        )
+        # Apply-stage conflict_items alone (empty parse_reject_reason_codes) does NOT append parse-reject hint
+        res_apply_conflict = InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=False,
+            conflict_items=("FooBar",),
+            reason_codes=("conflict",),
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(res_apply_conflict, lang="zh"),
+            "别名/词条冲突未改：FooBar",
+        )
+        # Dual-stage conflict (both apply conflict_items and parse_reject_reason_codes=("conflict",)) renders stably
+        res_dual_conflict = InlineHotwordApplyResult(
+            applied=False,
+            changed=False,
+            dry_run=False,
+            conflict_items=("Baz",),
+            reason_codes=("conflict",),
+            parse_reject_reason_codes=("conflict",),
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(res_dual_conflict, lang="zh"),
+            "别名/词条冲突未改：Baz；热词指令冲突，已跳过",
+        )
+        self.assertEqual(
+            format_inline_hotwords_toast(res_dual_conflict, lang="en"),
+            "Conflict, skipped: Baz; Conflicting hotword command — skipped",
+        )
+        # Non-matching parse_reject_reason_codes falls through cleanly
+        self.assertEqual(
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=True,
+                    changed=True,
+                    dry_run=False,
+                    added_terms=("Qdrant",),
+                    parse_reject_reason_codes=("folded_remove_add",),
+                ),
+                lang="en",
+            ),
+            "Added to hotwords: Qdrant",
+        )
+        # has_mutation property reflects all 5 mutation fields
+        self.assertFalse(res_dup_plus_short.has_mutation)
+        self.assertTrue(res_add_and_rm.has_mutation)
+
+    def test_apply_inline_hotwords_nfc_nfd_equivalence_end_to_end(self) -> None:
+        """Execution layer shares NFC+lower identity key across hotwords/hotwords_edit/inline_hotwords."""
+        import json
+
+        nfc_title = "Caf\u00e9"
+        nfd_lower = "cafe\u0301"
+        nfc_alias = "\u00e9clair"
+        nfd_alias = "e\u0301clair"
+
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td) / "app"
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True)
+            personal = hw_dir / "personal.txt"
+            suppress = hw_dir / "suppress.txt"
+            env = {"HOME": td}
+
+            # 1. set_case with NFD updates existing NFC entry in place (preserves comment & alias, no duplicate)
+            personal.write_text(f"{nfc_title} <- 咖啡  # note\n", encoding="utf-8")
+            r_case = apply_inline_hotword_ops(
+                app_dir,
+                (InlineHotwordOp("set_case", nfd_lower),),
+                env=env,
+            )
+            self.assertTrue(r_case.changed)
+            self.assertEqual(r_case.updated_cases, ((nfc_title, nfd_lower),))
+            self.assertEqual(personal.read_text(encoding="utf-8"), f"{nfd_lower} <- 咖啡  # note\n")
+
+            # 2. add_alias with NFD attaches to existing NFC entry (and NFD duplicate alias is detected)
+            personal.write_text(f"{nfc_title} <- {nfc_alias}\n", encoding="utf-8")
+            r_add_al = apply_inline_hotword_ops(
+                app_dir,
+                (InlineHotwordOp("add_alias", nfd_lower, "咖啡"),),
+                env=env,
+            )
+            self.assertTrue(r_add_al.changed)
+            self.assertEqual(r_add_al.added_aliases, ((nfc_title, "咖啡"),))
+            lines_after = personal.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines_after), 1)
+            self.assertEqual(lines_after[0], f"{nfc_title} <- {nfc_alias}, 咖啡")
+
+            r_dup_al = apply_inline_hotword_ops(
+                app_dir,
+                (InlineHotwordOp("add_alias", nfd_lower, nfd_alias),),
+                env=env,
+            )
+            self.assertFalse(r_dup_al.changed)
+            self.assertEqual(r_dup_al.duplicate_items, (f"{nfc_title} <- {nfd_alias}",))
+            self.assertEqual(r_dup_al.reason_codes, ("duplicate",))
+
+            # 3. remove_alias with NFD term and NFD alias removes existing NFC alias on NFC term
+            r_rm_al = apply_inline_hotword_ops(
+                app_dir,
+                (InlineHotwordOp("remove_alias", nfd_lower, nfd_alias),),
+                env=env,
+            )
+            self.assertTrue(r_rm_al.changed)
+            self.assertEqual(r_rm_al.removed_aliases, ((nfc_title, nfc_alias),))
+            self.assertEqual(personal.read_text(encoding="utf-8"), f"{nfc_title} <- 咖啡\n")
+
+            # 4. remove_term with NFD removes existing NFC entry (and respects ! / # keep protection)
+            personal.write_text(f"{nfc_title}  # keep\n", encoding="utf-8")
+            r_prot = apply_inline_hotword_ops(
+                app_dir,
+                (InlineHotwordOp("remove_term", nfd_lower),),
+                env=env,
+            )
+            self.assertFalse(r_prot.changed)
+            self.assertEqual(r_prot.protected_items, (nfc_title,))
+            self.assertEqual(r_prot.reason_codes, ("protected",))
+
+            personal.write_text(f"{nfc_title}\nOtherTerm\n", encoding="utf-8")
+            r_rm = apply_inline_hotword_ops(
+                app_dir,
+                (InlineHotwordOp("remove_term", nfd_lower),),
+                env=env,
+            )
+            self.assertTrue(r_rm.changed)
+            self.assertEqual(r_rm.removed_terms, (nfc_title,))
+            self.assertEqual(personal.read_text(encoding="utf-8"), "OtherTerm\n")
+
+            # 5. suppress.txt containing NFC Café blocks NFD add_term(cafe\u0301) and alias suppression
+            personal.write_text("OtherTerm\n", encoding="utf-8")
+            suppress.write_text(f"{nfc_title}\n", encoding="utf-8")
+            r_sup = apply_inline_hotword_ops(
+                app_dir,
+                (InlineHotwordOp("add_term", nfd_lower),),
+                env=env,
+            )
+            self.assertFalse(r_sup.changed)
+            self.assertEqual(r_sup.suppressed_items, (nfd_lower,))
+            self.assertEqual(r_sup.reason_codes, ("suppressed",))
+            self.assertEqual(personal.read_text(encoding="utf-8"), "OtherTerm\n")
+
+            suppress.write_text(f"{nfc_title} <- {nfc_alias}\n", encoding="utf-8")
+            r_sup_al = apply_inline_hotword_ops(
+                app_dir,
+                (InlineHotwordOp("add_alias", nfd_lower, nfd_alias),),
+                env=env,
+            )
+            self.assertFalse(r_sup_al.changed)
+            self.assertEqual(r_sup_al.suppressed_items, (f"{nfd_lower} <- {nfd_alias}",))
+            self.assertEqual(r_sup_al.reason_codes, ("suppressed",))
+            suppress.unlink()
+
+            # 6. Equivalent NFC/NFD remove_term pairs produce identical results in both forward & reverse orders
+            outcomes = []
+            for pair in (
+                [{"op": "remove_term", "term": nfc_title}, {"op": "remove_term", "term": nfd_lower}],
+                [{"op": "remove_term", "term": nfd_lower}, {"op": "remove_term", "term": nfc_title}],
+            ):
+                personal.write_text(f"{nfc_title}\nKeepMe\n", encoding="utf-8")
+                raw_out = (
+                    "<avi_hotword_ops>"
+                    + json.dumps({"v": 1, "ops": pair}, ensure_ascii=False)
+                    + "</avi_hotword_ops>"
+                )
+                parsed = strip_and_parse_inline_hotwords(
+                    raw_out,
+                    draft=f"从热词库删除 {nfc_title}",
+                )
+                self.assertEqual(parsed.kind, "pure_command")
+                self.assertEqual(len(parsed.ops), 1)
+                applied = apply_inline_hotword_ops(app_dir, parsed.ops, env=env)
+                outcomes.append(
+                    (
+                        applied.changed,
+                        applied.removed_terms,
+                        applied.not_found_items,
+                        applied.reason_codes,
+                        applied.toast_text,
+                        personal.read_text(encoding="utf-8"),
+                    )
+                )
+            self.assertEqual(outcomes[0], outcomes[1])
+            self.assertEqual(outcomes[0][0], True)
+            self.assertEqual(outcomes[0][1], (nfc_title,))
+            self.assertEqual(outcomes[0][5], "KeepMe\n")
 
 
 if __name__ == "__main__":

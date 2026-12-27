@@ -9,6 +9,7 @@ import stat
 import sys
 import threading
 from typing import Any, Mapping, Sequence
+import unicodedata
 
 from . import _os_compat
 from .config import (
@@ -73,6 +74,11 @@ _HOTWORDS_CACHE_LOCK = threading.Lock()
 _HOTWORDS_CACHE: dict[str, tuple[tuple[int, int, int, int, int], HotwordsTable]] = {}
 _HOTWORDS_BAD_ENCODING_WARNED: dict[str, tuple[int, int, int, int, int]] = {}
 _HOTWORDS_CACHE_MAX = 32
+
+
+def normalize_hotword_key(text: str) -> str:
+    """Return canonical NFC-normalized, trimmed, lowercased matching key for hotword terms/aliases."""
+    return unicodedata.normalize("NFC", text).strip().lower()
 
 
 def _format_entry_term(term: str, *, pinned: bool = False) -> str:
@@ -239,21 +245,21 @@ class SuppressTable:
 
     @property
     def whole_term_lows(self) -> frozenset[str]:
-        return frozenset(t.lower() for t in self.whole_terms)
+        return frozenset(normalize_hotword_key(t) for t in self.whole_terms)
 
     def is_whole_suppressed(self, term: str) -> bool:
-        low = term.strip().lower()
+        low = normalize_hotword_key(term)
         return bool(low and low in self.whole_term_lows)
 
     def suppressed_aliases_for(self, term: str) -> tuple[str, ...]:
-        low = term.strip().lower()
+        low = normalize_hotword_key(term)
         return self.suppressed_aliases.get(low, ()) if low else ()
 
     def is_alias_suppressed(self, term: str, alias: str) -> bool:
-        al_low = alias.strip().lower()
+        al_low = normalize_hotword_key(alias)
         if not al_low:
             return False
-        return any(a.lower() == al_low for a in self.suppressed_aliases_for(term))
+        return any(normalize_hotword_key(a) == al_low for a in self.suppressed_aliases_for(term))
 
     @property
     def has_read_error(self) -> bool:
@@ -331,7 +337,7 @@ def dedupe_hotwords_ci(words: Sequence[str]) -> list[str]:
     seen_low: set[str] = set()
     for raw in words:
         w = raw.strip()
-        if w and (low := w.lower()) not in seen_low:
+        if w and (low := normalize_hotword_key(w)) not in seen_low:
             seen_low.add(low)
             out.append(w)
     return out
@@ -445,7 +451,7 @@ def validate_hotword_aliases(
     Emits a non-blocking warning for 2-character pure-ASCII aliases.
     """
     term_clean = term.strip()
-    term_low = term_clean.lower()
+    term_low = normalize_hotword_key(term_clean)
     clean: list[str] = []
     seen_low: set[str] = set()
     warnings: list[str] = []
@@ -457,7 +463,7 @@ def validate_hotword_aliases(
             raise ValueError(f"mishearing alias contains newline or control characters: {raw_item!r}")
         for piece in _ALIAS_SPLIT_RE.split(raw_item):
             alias = validate_hotword_alias(piece)
-            al_low = alias.lower()
+            al_low = normalize_hotword_key(alias)
             if al_low == term_low:
                 raise ValueError(f"mishearing alias {alias!r} cannot match its own canonical term {term_clean!r}")
             if al_low in existing_canonical_lows:
@@ -528,7 +534,7 @@ def _parse_entry_cleaned_line(cleaned: str) -> tuple[str, tuple[str, ...], bool]
         left = left[1:]
 
     term = validate_hotword_term(left)
-    term_low = term.lower()
+    term_low = normalize_hotword_key(term)
 
     aliases: list[str] = []
     if right_raw is not None:
@@ -536,7 +542,7 @@ def _parse_entry_cleaned_line(cleaned: str) -> tuple[str, tuple[str, ...], bool]
             if not piece.strip(" "):
                 continue
             al = validate_hotword_alias(piece)
-            if al.lower() == term_low:
+            if normalize_hotword_key(al) == term_low:
                 continue
             aliases.append(al)
 
@@ -600,7 +606,7 @@ def _parse_hotwords_core(
         # 3. Legacy [section] header: skip with warning, merge following entries flat
         sec = _parse_section_header(cleaned)
         if sec is not None:
-            sec_low = sec.lower()
+            sec_low = normalize_hotword_key(sec)
             if sec_low not in legacy_seen:
                 legacy_seen.add(sec_low)
                 legacy_sections.append(sec)
@@ -613,7 +619,7 @@ def _parse_hotwords_core(
             invalid_lines.append(HotwordsLineIssue(line_no=line_no, reason=str(exc)))
             continue
 
-        low = term.lower()
+        low = normalize_hotword_key(term)
         rec = records.get(low)
         if rec is None:
             if len(collected_order) >= HOTWORDS_MAX_ENTRIES:
@@ -628,7 +634,7 @@ def _parse_hotwords_core(
         else:
             rec.unpinned_spellings.append(term)
         for al in line_aliases:
-            rec.raw_aliases_by_low.setdefault(al.lower(), []).append(al)
+            rec.raw_aliases_by_low.setdefault(normalize_hotword_key(al), []).append(al)
 
     # Pass A global indices (NO premature 5-alias truncation, NO premature collision filtering)
     all_canonical_keys: set[str] = set(collected_order)
@@ -649,7 +655,10 @@ def _parse_hotwords_core(
     # Full raw alias ownership map for edit-side bidirectional checks (includes ambiguous & >5 aliases)
     raw_alias_owners: dict[str, tuple[str, ...]] = {
         al_low: tuple(
-            sorted((winning_terms[owner_low] for owner_low in owner_lows), key=lambda t: (t.lower(), t))
+            sorted(
+                (winning_terms[owner_low] for owner_low in owner_lows),
+                key=lambda t: (normalize_hotword_key(t), t),
+            )
         )
         for al_low, owner_lows in alias_to_canonicals.items()
     }
@@ -664,7 +673,7 @@ def _parse_hotwords_core(
             ambiguous_keys.add(al_low)
             rep_alias = min(alias_spellings_global[al_low])
             ambiguous_list.append(AmbiguousAlias(alias=rep_alias, terms=raw_alias_owners[al_low]))
-    ambiguous_list.sort(key=lambda a: (a.alias.lower(), a.alias))
+    ambiguous_list.sort(key=lambda a: (normalize_hotword_key(a.alias), a.alias))
 
     entries: list[HotwordEntry] = []
     alias_warnings: list[str] = []
@@ -682,7 +691,7 @@ def _parse_hotwords_core(
             if al_low in ambiguous_keys:
                 continue
             eff_aliases.append(rep_al)
-        eff_aliases.sort(key=lambda a: (a.lower(), a))
+        eff_aliases.sort(key=lambda a: (normalize_hotword_key(a), a))
         entries.append(
             HotwordEntry(
                 term=term,
@@ -1118,7 +1127,7 @@ def parse_suppress_text(
             invalid_lines.append(HotwordsLineIssue(line_no=line_no, reason=str(exc)))
             continue
 
-        low = term.lower()
+        low = normalize_hotword_key(term)
         if not has_arrow:
             if low in whole_terms_map:
                 continue
@@ -1150,7 +1159,7 @@ def parse_suppress_text(
             invalid_lines.append(HotwordsLineIssue(line_no=line_no, reason=line_err))
             continue
 
-        valid_aliases = [al for al in parsed_aliases if al.lower() != low]
+        valid_aliases = [al for al in parsed_aliases if normalize_hotword_key(al) != low]
         if not valid_aliases:
             invalid_lines.append(
                 HotwordsLineIssue(
@@ -1162,7 +1171,7 @@ def parse_suppress_text(
 
         seen_als = alias_seen_by_low.setdefault(low, set())
         for al in valid_aliases:
-            al_low = al.lower()
+            al_low = normalize_hotword_key(al)
             if al_low in seen_als:
                 continue
             if rule_count >= SUPPRESS_MAX_RULES:
@@ -1310,11 +1319,11 @@ def find_suppress_conflicts(
     raw_aliases_by_term: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[SuppressConflict, ...]:
     """Return whole-term and targeted-alias conflicts between ``personal.txt`` and ``suppress.txt``."""
-    whole_by_low = {t.lower(): t for t in suppress.whole_terms}
-    sup_term_by_low = {e.term.lower(): e.term for e in suppress.entries}
+    whole_by_low = {normalize_hotword_key(t): t for t in suppress.whole_terms}
+    sup_term_by_low = {normalize_hotword_key(e.term): e.term for e in suppress.entries}
     conflicts: list[SuppressConflict] = []
     for entry in table.entries:
-        low = entry.term.lower()
+        low = normalize_hotword_key(entry.term)
         if low in whole_by_low:
             conflicts.append(
                 SuppressConflict(
@@ -1327,14 +1336,14 @@ def find_suppress_conflicts(
         sup_als = suppress.suppressed_aliases.get(low)
         if not sup_als:
             continue
-        sup_al_by_low = {a.lower(): a for a in sup_als}
+        sup_al_by_low = {normalize_hotword_key(a): a for a in sup_als}
         sup_term = sup_term_by_low.get(low, entry.term)
         seen_al_lows: set[str] = set()
         candidate_aliases: list[str] = list(entry.aliases)
         if raw_aliases_by_term is not None:
             candidate_aliases.extend(raw_aliases_by_term.get(low, ()))
         for al in candidate_aliases:
-            al_low = al.lower()
+            al_low = normalize_hotword_key(al)
             if al_low in seen_al_lows:
                 continue
             seen_al_lows.add(al_low)
@@ -1461,7 +1470,7 @@ def _scan_hotwords_raw_text(
         except ValueError:
             continue
 
-        term_low = term.lower()
+        term_low = normalize_hotword_key(term)
         canonical_display.setdefault(term_low, term)
         term_lines_mut.setdefault(term_low, []).append(line_no)
         raw_aliases_by_term.setdefault(term_low, [])
@@ -1476,7 +1485,7 @@ def _scan_hotwords_raw_text(
                     write_errors.append(msg)
                     term_errors_mut.setdefault(term_low, []).append(msg)
                     continue
-                al_low = al.lower()
+                al_low = normalize_hotword_key(al)
                 if al_low == term_low:
                     msg = (
                         f"line {line_no} ({term!r}): mishearing alias {al!r} "
@@ -1493,7 +1502,7 @@ def _scan_hotwords_raw_text(
 
     all_canonical_lows = set(canonical_display)
     if table is not None:
-        all_canonical_lows |= {e.term.lower() for e in table.entries}
+        all_canonical_lows |= {normalize_hotword_key(e.term) for e in table.entries}
 
     for term_low, aliases in raw_aliases_by_term.items():
         if not aliases:
@@ -1512,7 +1521,7 @@ def _scan_hotwords_raw_text(
             write_errors.append(msg)
             term_errors_mut.setdefault(term_low, []).append(msg)
             for al in aliases:
-                if al.lower() in other_canonicals and "conflicts with an existing canonical" not in str(exc):
+                if normalize_hotword_key(al) in other_canonicals and "conflicts with an existing canonical" not in str(exc):
                     c_msg = f"{term!r}: mishearing alias {al!r} conflicts with an existing canonical hotword"
                     write_errors.append(c_msg)
                     term_errors_mut.setdefault(term_low, []).append(c_msg)

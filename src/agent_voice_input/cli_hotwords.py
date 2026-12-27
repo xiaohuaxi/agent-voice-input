@@ -25,6 +25,7 @@ def _hotword_selection_report(
     """Compute Stage 1 (general 100% + agent 70%/30% sim) & Stage 2 selection shared by list/add/check."""
     from .hotwords import (
         dedupe_hotwords_ci,
+        normalize_hotword_key,
         order_stage2_entries,
     )
     from .hotwords_budget import (
@@ -90,15 +91,15 @@ def _hotword_selection_report(
     canonical_by_low: dict[str, str] = {}
     if spec.collapse_file_ext:
         for w in dedupe_hotwords_ci(stage1_terms):
-            canonical_by_low.setdefault(w.lower(), w)
+            canonical_by_low.setdefault(normalize_hotword_key(w), w)
 
-    entry_rank_by_low = {e.term.lower(): (idx, e) for idx, e in enumerate(ordered_entries, start=1)}
-    s1_gen_rank = {w.lower(): idx for idx, w in enumerate(active_general.kept, start=1)}
-    s1_ag_rank = {w.lower(): idx for idx, w in enumerate(active_agent_sim.kept, start=1)}
-    s2_rank_map = {e.term.lower(): idx for idx, e in enumerate(stage2_kept, start=1)}
+    entry_rank_by_low = {normalize_hotword_key(e.term): (idx, e) for idx, e in enumerate(ordered_entries, start=1)}
+    s1_gen_rank = {normalize_hotword_key(w): idx for idx, w in enumerate(active_general.kept, start=1)}
+    s1_ag_rank = {normalize_hotword_key(w): idx for idx, w in enumerate(active_agent_sim.kept, start=1)}
+    s2_rank_map = {normalize_hotword_key(e.term): idx for idx, e in enumerate(stage2_kept, start=1)}
 
     def describe_term(term: str) -> dict[str, Any] | None:
-        low = term.strip().lower()
+        low = normalize_hotword_key(term)
         found = entry_rank_by_low.get(low)
         if found is None:
             return None
@@ -114,7 +115,7 @@ def _hotword_selection_report(
             both_dropped = s2_r is None
         else:
             norm_s1 = _normalize_stage1_candidate(entry.term, spec, canonical_by_low)
-            norm_key = norm_s1.lower() if norm_s1 else low
+            norm_key = normalize_hotword_key(norm_s1) if norm_s1 else low
             s1_supported = spec.max_terms > 0
             gen_rank = s1_gen_rank.get(norm_key) if s1_supported else None
             ag_rank = s1_ag_rank.get(norm_key) if s1_supported else None
@@ -226,6 +227,7 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
         MAX_HOTWORD_ALIASES,
         check_hotwords_file,
         load_hotwords_table,
+        normalize_hotword_key,
         resolve_personal_hotwords_path,
     )
     from .hotwords_budget import (
@@ -511,8 +513,8 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
             print(f"Stage 2 budget: {format_stage2_budget_line(stage2_summary)}{s2_suffix}")
             return 0 if chk.ok else 1
 
-        entries_by_low = {e.term.lower(): e for e in table.entries}
-        amb_by_low = {a.alias.lower(): a.terms for a in table.ambiguous_aliases}
+        entries_by_low = {normalize_hotword_key(e.term): e for e in table.entries}
+        amb_by_low = {normalize_hotword_key(a.alias): a.terms for a in table.ambiguous_aliases}
         invalid_lines_by_no = {issue.line_no: issue.reason for issue in table.invalid_lines}
         queries_out: list[dict[str, Any]] = []
 
@@ -522,7 +524,7 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
 
         for raw_q in query_terms:
             q_clean = str(raw_q).strip()
-            q_low = q_clean.lower()
+            q_low = normalize_hotword_key(q_clean)
             canon_entry = entries_by_low.get(q_low)
             canon_lines = list(chk.term_lines.get(q_low, ()))
             has_canon_hit = (canon_entry is not None) or bool(canon_lines)
@@ -532,7 +534,10 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                 else chk.canonical_display.get(q_low, q_clean)
             )
             alias_hits = chk.alias_lines.get(q_low, ())
-            owners = sorted({owner for owner, _ in alias_hits}, key=lambda s: (s.lower(), s))
+            owners = sorted(
+                {owner for owner, _ in alias_hits},
+                key=lambda s: (normalize_hotword_key(s), s),
+            )
             conflicts: list[str] = []
 
             if has_canon_hit and alias_hits:
@@ -563,7 +568,7 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                         f"entry declares {len(raw_als)} aliases (exceeds max {MAX_HOTWORD_ALIASES}; trailing aliases hidden)",
                     )
                 for al in raw_als:
-                    al_low = al.lower()
+                    al_low = normalize_hotword_key(al)
                     if al_low in amb_by_low:
                         _add_conflict(
                             conflicts,
@@ -581,10 +586,12 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                 )
             alias_matches: list[dict[str, Any]] = []
             for owner in owners:
-                o_low = owner.lower()
-                o_lines = [ln for o, ln in alias_hits if o.lower() == o_low]
+                o_low = normalize_hotword_key(owner)
+                o_lines = [ln for o, ln in alias_hits if normalize_hotword_key(o) == o_low]
                 o_entry = entries_by_low.get(o_low)
-                is_eff = bool(o_entry is not None and any(a.lower() == q_low for a in o_entry.aliases))
+                is_eff = bool(
+                    o_entry is not None and any(normalize_hotword_key(a) == q_low for a in o_entry.aliases)
+                )
                 if not is_eff and len(owners) < 2 and not has_canon_hit:
                     line_errs = [
                         f"line {ln} skipped by parser: {invalid_lines_by_no[ln]}"
@@ -778,7 +785,7 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
             ("skipped", edit_res.skipped),
         ):
             for term in group:
-                t_low = term.lower()
+                t_low = normalize_hotword_key(term)
                 if t_low in seen_sel_low:
                     continue
                 seen_sel_low.add(t_low)

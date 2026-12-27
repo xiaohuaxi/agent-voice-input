@@ -4213,10 +4213,12 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
 
     def test_mixed_batch_parse_reject_with_duplicate_emits_amber_hint_and_preserves_done_on_mutation(self) -> None:
         from agent_voice_input.daemon_pipeline import (
-            _append_parse_reject_toast_hint,
             _inline_hotwords_toast_hud_state,
         )
-        from agent_voice_input.inline_hotwords import InlineHotwordApplyResult
+        from agent_voice_input.inline_hotwords import (
+            InlineHotwordApplyResult,
+            format_inline_hotwords_toast,
+        )
 
         # Direct HUD state & empty-base helper checks
         self.assertEqual(
@@ -4244,12 +4246,14 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             "done",
         )
         self.assertEqual(
-            _append_parse_reject_toast_hint(
-                "",
-                "short_ascii_alias_rejected",
+            format_inline_hotwords_toast(
+                InlineHotwordApplyResult(
+                    applied=False,
+                    changed=False,
+                    dry_run=True,
+                    parse_reject_reason_codes=("short_ascii_alias",),
+                ),
                 lang="zh",
-                dry_run=True,
-                has_mutation=False,
             ),
             "[预览] 英文别名过短（需至少 3 字符），已跳过",
         )
@@ -4326,6 +4330,20 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 self.assertEqual(
                     toasts[-1]["text"],
                     "已在词库中：FooBar；英文别名过短（需至少 3 字符），已跳过",
+                )
+                self.assertEqual(
+                    format_inline_hotwords_toast(
+                        InlineHotwordApplyResult(
+                            applied=False,
+                            changed=False,
+                            dry_run=False,
+                            duplicate_items=("FooBar",),
+                            reason_codes=("duplicate", "short_ascii_alias"),
+                            parse_reject_reason_codes=("short_ascii_alias",),
+                        ),
+                        lang="zh",
+                    ),
+                    toasts[-1]["text"],
                 )
                 self.assertLessEqual(len(toasts[-1]["text"]), 60)
                 self.assertEqual(
@@ -4421,6 +4439,99 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
             finally:
                 daemon_en.stop()
                 ref_en.close()
+
+    def test_dual_stage_conflict_toast_rerender_consistency(self) -> None:
+        """Parse-stage conflict + apply-stage conflict preserve identical toast on re-render."""
+        from agent_voice_input.daemon_pipeline import _apply_inline_hotwords_outcome
+        from agent_voice_input.inline_hotwords import (
+            format_inline_hotwords_toast,
+            strip_and_parse_inline_hotwords,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            personal = hw_dir / "personal.txt"
+            personal.write_text("Other <- Baz\nFooBar\n", encoding="utf-8")
+
+            raw_output = _ops_tag(
+                {"op": "remove_term", "term": "FooBar"},
+                {"op": "add_alias", "term": "FooBar", "alias": "富吧"},
+                {"op": "add_term", "term": "Baz"},
+            )
+            draft = "把 FooBar 删除同时加别名 富吧，再把 Baz 加进热词库"
+            parsed = strip_and_parse_inline_hotwords(raw_output, draft=draft)
+            self.assertEqual(parsed.kind, "pure_command")
+            self.assertEqual(parsed.reason_codes, ("conflict",))
+
+            # Direct pipeline helper verification in both zh and en
+            for lang, expected_toast in (
+                ("zh", "别名/词条冲突未改：Baz；热词指令冲突，已跳过"),
+                ("en", "Conflict, skipped: Baz; Conflicting hotword command — skipped"),
+            ):
+                res = _apply_inline_hotwords_outcome(
+                    parsed,
+                    env=env,
+                    dry_run=False,
+                    draft=draft,
+                    lang=lang,
+                )
+                assert res is not None
+                self.assertFalse(res.changed)
+                self.assertEqual(res.conflict_items, ("Baz",))
+                self.assertEqual(res.parse_reject_reason_codes, ("conflict",))
+                self.assertEqual(res.reason_codes, ("conflict",))
+                self.assertEqual(res.toast_text, expected_toast)
+                self.assertEqual(res.toast_text, format_inline_hotwords_toast(res, lang=lang))
+
+            # End-to-end daemon turn verification + privacy audit
+            wav_bytes = _make_voiced_wav()
+            win = ForegroundWindow(hwnd=13, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+                ui=UiConfig(language="zh"),
+            )
+            plat = _ScriptedPlatform(win)
+            ref = self._make_responses_refiner(cfg, env, lambda _b: raw_output)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=_SeqAsr([draft]),
+                refiner=ref,
+                runtime_dir=rt_dir,
+            )
+            try:
+                _run_daemon_turn(daemon, wav_bytes, seq_id=1, win=win)
+                toasts = [c for c in plat.hud_calls if c.get("layer") == "toast"]
+                self.assertEqual(len(toasts), 1)
+                self.assertEqual(toasts[0]["state"], "refiner_fallback")
+                self.assertEqual(
+                    toasts[0]["text"],
+                    "别名/词条冲突未改：Baz；热词指令冲突，已跳过",
+                )
+                self.assertEqual(
+                    (daemon.last_result or {}).get("inline_hotword_reasons"),
+                    ["conflict"],
+                )
+                combined = "\n".join(
+                    [
+                        (rt_dir / "diag.jsonl").read_text(encoding="utf-8"),
+                        json.dumps(daemon.handle_control({"cmd": "status"}), ensure_ascii=False),
+                        json.dumps(daemon.last_result or {}, ensure_ascii=False),
+                    ]
+                )
+                for secret_lbl in ("FooBar", "富吧", "Baz", "Other", "热词指令冲突", "别名/词条冲突未改"):
+                    self.assertNotIn(secret_lbl, combined)
+            finally:
+                daemon.stop()
+                ref.close()
 
 
 if __name__ == "__main__":

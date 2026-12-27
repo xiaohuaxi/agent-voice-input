@@ -6,6 +6,7 @@ import html
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
+import unicodedata
 
 from .config import (
     ASR_PROVIDER_ALIASES,
@@ -25,6 +26,7 @@ from .hotwords import (
     _XML_BRACKET_RE,
     dedupe_hotwords_ci,
     load_hotwords_table,
+    normalize_hotword_key,
     order_stage2_entries,
 )
 
@@ -346,8 +348,8 @@ def _normalize_stage1_candidate(
             return None
     if spec.collapse_file_ext and "." in w:
         stem, ext = w.rsplit(".", 1)
-        if len(stem) >= 3 and ext.isalnum() and stem.lower() in canonical_by_low:
-            w = canonical_by_low[stem.lower()]
+        if len(stem) >= 3 and ext.isalnum() and (stem_low := normalize_hotword_key(stem)) in canonical_by_low:
+            w = canonical_by_low[stem_low]
     return w
 
 
@@ -370,7 +372,7 @@ def budget_hotwords_for_provider(
     canonical_by_low: dict[str, str] = {}
     if spec.collapse_file_ext:
         for w in cleaned_words:
-            canonical_by_low.setdefault(w.lower(), w)
+            canonical_by_low.setdefault(normalize_hotword_key(w), w)
 
     kept: list[str] = []
     dropped: list[str] = []
@@ -383,7 +385,7 @@ def budget_hotwords_for_provider(
         if w is None:
             dropped.append(raw_w)
             continue
-        w_low = w.lower()
+        w_low = normalize_hotword_key(w)
         if w_low in seen_out_low:
             continue
         seen_out_low.add(w_low)
@@ -491,7 +493,7 @@ def project_stage1_hotwords(
     canonical_by_low: dict[str, str] = {}
     if spec.collapse_file_ext:
         for w in (*p_clean, *d_clean, *b_clean):
-            canonical_by_low.setdefault(w.lower(), w)
+            canonical_by_low.setdefault(normalize_hotword_key(w), w)
 
     dyn_reserve = 0 if eff_max_terms < 3 else (eff_max_terms * 3 + 9) // 10
     p_term_cap = max(0, eff_max_terms - dyn_reserve)
@@ -523,7 +525,7 @@ def project_stage1_hotwords(
             dropped.append(raw_w)
             personal_dropped += 1
             continue
-        w_low = w.lower()
+        w_low = normalize_hotword_key(w)
         if w_low in seen_out_low or w_low in p_overflow_by_low:
             continue
         if _hard_reject(w):
@@ -551,7 +553,7 @@ def project_stage1_hotwords(
         if w is None:
             dropped.append(raw_w)
             continue
-        w_low = w.lower()
+        w_low = normalize_hotword_key(w)
         if w_low in seen_out_low or w_low in d_overflow_low:
             continue
         if w_low in p_overflow_by_low:
@@ -587,7 +589,7 @@ def project_stage1_hotwords(
                 if w is None:
                     dropped.append(raw_w)
                     continue
-            w_low = w.lower()
+            w_low = normalize_hotword_key(w)
             if w_low in seen_out_low:
                 continue
             seen_out_low.add(w_low)
@@ -657,7 +659,7 @@ def _merge_entry_sequences(entry_groups: Sequence[Sequence[HotwordEntry]]) -> li
             term = entry.term.strip()
             if not term:
                 continue
-            low = term.lower()
+            low = normalize_hotword_key(term)
             if low not in terms_by_low:
                 order.append(low)
                 terms_by_low[low] = term
@@ -672,7 +674,7 @@ def _merge_entry_sequences(entry_groups: Sequence[Sequence[HotwordEntry]]) -> li
                 alias = raw_alias.strip()
                 if len(alias) < MIN_HOTWORD_ALIAS_CHARS:
                     continue
-                al_low = alias.lower()
+                al_low = normalize_hotword_key(alias)
                 if al_low == low or al_low in al_seen:
                     continue
                 if len(al_list) >= MAX_HOTWORD_ALIASES:
@@ -684,7 +686,7 @@ def _merge_entry_sequences(entry_groups: Sequence[Sequence[HotwordEntry]]) -> li
     merged: list[HotwordEntry] = []
     for low in order:
         clean_aliases = tuple(
-            a for a in aliases_by_low[low] if a.lower() not in all_canonical_lows
+            a for a in aliases_by_low[low] if normalize_hotword_key(a) not in all_canonical_lows
         )
         merged.append(
             HotwordEntry(
@@ -727,14 +729,14 @@ def format_stage2_entry_line(entry: HotwordEntry | str) -> str:
         raw_aliases = ()
     if not term:
         return ""
-    term_low = term.lower()
+    term_low = normalize_hotword_key(term)
     clean_aliases: list[str] = []
     seen_low: set[str] = set()
     for raw_al in raw_aliases:
         al = _sanitize_xml_hint_text(raw_al)
         if len(al) < MIN_HOTWORD_ALIAS_CHARS:
             continue
-        al_low = al.lower()
+        al_low = normalize_hotword_key(al)
         if al_low == term_low or al_low in seen_low:
             continue
         seen_low.add(al_low)
@@ -786,7 +788,7 @@ _HORIZONTAL_WS_RE = re.compile(r"[ \t]+")
 
 
 def _normalize_recall_text(text: str) -> str:
-    return _HORIZONTAL_WS_RE.sub(" ", text).strip().lower()
+    return _HORIZONTAL_WS_RE.sub(" ", unicodedata.normalize("NFC", text)).strip().lower()
 
 
 def _filter_overflow_conflicting_aliases(
@@ -931,14 +933,14 @@ def recall_stage2_overflow_vocabulary_hints(
     """
     eff_max_items = max(0, int(max_items))
     eff_max_chars = max(0, int(max_chars))
-    draft_raw = _HORIZONTAL_WS_RE.sub(" ", draft) if draft else ""
+    draft_raw = _HORIZONTAL_WS_RE.sub(" ", unicodedata.normalize("NFC", draft)) if draft else ""
     if not draft_raw.strip() or not overflow_entries or eff_max_items <= 0 or eff_max_chars <= 0:
         return ""
     draft_norm, lower_to_raw = _build_lower_index_map(draft_raw)
 
     candidates: list[tuple[int, int, int, int, str, HotwordEntry, tuple[str, ...]]] = []
     for orig_idx, entry in enumerate(overflow_entries):
-        term_raw = _HORIZONTAL_WS_RE.sub(" ", entry.term).strip()
+        term_raw = _HORIZONTAL_WS_RE.sub(" ", unicodedata.normalize("NFC", entry.term)).strip()
         term_norm = term_raw.lower()
         if not term_norm:
             continue
@@ -1037,7 +1039,7 @@ def extract_vocab_block_stats(blocks: Sequence[str]) -> tuple[set[str], int, int
             used_chars += len(ln) + (1 if entry_lines else 0)
             entry_lines += 1
             head = ln.split(" (ASR has misheard as:", 1)[0].strip()
-            lows.add(html.unescape(head).lower())
+            lows.add(normalize_hotword_key(html.unescape(head)))
             used_items += 1
     return lows, used_items, used_chars
 
@@ -1079,9 +1081,9 @@ def format_dynamic_tail_vocabulary(
 
     covered_lows = (
         blk_lows
-        | {e.term.lower() for e in manual_entries}
-        | {a.lower() for e in manual_entries for a in e.aliases}
-        | {w.strip().lower() for w in personal_hotwords if w.strip()}
+        | {normalize_hotword_key(e.term) for e in manual_entries}
+        | {normalize_hotword_key(a) for e in manual_entries for a in e.aliases}
+        | {normalize_hotword_key(w) for w in personal_hotwords if w.strip()}
     )
 
     kept: list[str] = []
@@ -1089,7 +1091,7 @@ def format_dynamic_tail_vocabulary(
     for raw in dedupe_hotwords_ci(dynamic_terms):
         if not _is_safe_dynamic_tail_term(raw):
             continue
-        if raw.lower() in covered_lows:
+        if normalize_hotword_key(raw) in covered_lows:
             continue
         esc = " ".join(raw.replace("&", "&amp;").split())
         add = len(esc) + (2 if kept else 0)

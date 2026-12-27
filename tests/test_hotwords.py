@@ -1924,6 +1924,153 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
             self.assertIn("not ready", txt_unready)
             self.assertNotIn("manage by voice anytime", txt_unready)
 
+    def test_nfc_nfd_hotwords_check_stage1_and_stage2_alignment(self) -> None:
+        import argparse
+        import contextlib
+        import io
+        import json
+
+        from agent_voice_input.cli_hotwords import _cmd_hotwords
+        from agent_voice_input.config import AsrConfig, Config, RefinerConfig
+        from agent_voice_input.hotwords import HotwordEntry
+        from agent_voice_input.hotwords_budget import (
+            budget_hotwords_for_provider,
+            budget_stage2_hotwords,
+            format_dynamic_tail_vocabulary,
+            format_stage2_entry_line,
+            format_stage2_vocabulary_hints,
+            project_stage1_hotwords,
+        )
+        from agent_voice_input.llm_common import AsrContext
+        from agent_voice_input.workspace_ctx import _dedupe_hotwords_ci
+
+        cafe_nfc = "Caf\u00e9"
+        cafe_nfd = "Cafe\u0301"
+        resume_nfc = "r\u00e9sume"
+        resume_nfd = "re\u0301sume"
+
+        # 1. workspace_ctx._dedupe_hotwords_ci aligns with NFC/NFD canonical identity
+        self.assertEqual(_dedupe_hotwords_ci([cafe_nfc, cafe_nfd]), [cafe_nfc])
+        self.assertEqual(_dedupe_hotwords_ci([cafe_nfd, cafe_nfc]), [cafe_nfd])
+
+        # 2. Stage 1 provider budgeting (Doubao stem collapse + CI dedupe across NFC/NFD)
+        s1_doubao = budget_hotwords_for_provider([cafe_nfc, f"{cafe_nfd}.py"], "doubao")
+        self.assertEqual(s1_doubao.kept, (cafe_nfc,))
+
+        # 3. Stage 1 three-bucket projection: primary dedupe + overflow personal spelling priority
+        ctx_primary = AsrContext(
+            mode="agent",
+            personal_hotwords=(cafe_nfc,),
+            dynamic_hotwords=(cafe_nfd, "UniqueDyn"),
+            builtin_hotwords=(cafe_nfd,),
+            hotwords_bucketed=True,
+        )
+        proj_primary = project_stage1_hotwords(ctx_primary, "openai", model="gpt-transcribe", max_terms=5)
+        self.assertEqual(proj_primary.kept, (cafe_nfc, "UniqueDyn"))
+
+        # Personal overflow (index 3 when max_terms=5 -> dyn_reserve=2, p_term_cap=3) overrides dynamic spelling
+        ctx_overflow = AsrContext(
+            mode="agent",
+            personal_hotwords=("P1", "P2", "P3", cafe_nfc),
+            dynamic_hotwords=(cafe_nfd, "Dyn2"),
+            builtin_hotwords=(cafe_nfd,),
+            hotwords_bucketed=True,
+        )
+        proj_overflow = project_stage1_hotwords(ctx_overflow, "openai", model="gpt-transcribe", max_terms=5)
+        self.assertEqual(proj_overflow.kept, ("P1", "P2", "P3", cafe_nfc, "Dyn2"))
+        self.assertEqual(proj_overflow.dropped, ())
+
+        # 4. Stage 2 static merge, entry line formatting & dynamic tail dedupe across NFC/NFD
+        merged_kept, _, _ = budget_stage2_hotwords(
+            [
+                HotwordEntry(cafe_nfc, (resume_nfc, cafe_nfd)),
+                HotwordEntry(cafe_nfd, (resume_nfd, "kafei"), pinned=True),
+            ]
+        )
+        self.assertEqual(len(merged_kept), 1)
+        self.assertEqual(merged_kept[0].term, cafe_nfc)
+        self.assertTrue(merged_kept[0].pinned)
+        self.assertEqual(merged_kept[0].aliases, (resume_nfc, "kafei"))
+
+        self.assertEqual(
+            format_stage2_entry_line(HotwordEntry(cafe_nfc, (cafe_nfd, resume_nfc, resume_nfd))),
+            f"{cafe_nfc} (ASR has misheard as: {resume_nfc})",
+        )
+
+        vocab_blk_nfd = format_stage2_vocabulary_hints([HotwordEntry(cafe_nfd, (resume_nfd,))])
+        tail_from_block = format_dynamic_tail_vocabulary(
+            [cafe_nfc, "KeepMe"],
+            mode="agent",
+            vocabulary_block=vocab_blk_nfd,
+        )
+        self.assertEqual(tail_from_block, "Additional context terms (read-only): KeepMe")
+
+        tail_from_manual = format_dynamic_tail_vocabulary(
+            [cafe_nfc, resume_nfc, "KeepMe"],
+            mode="agent",
+            manual_entries=[HotwordEntry(cafe_nfd, (resume_nfd,))],
+            personal_hotwords=[cafe_nfd],
+        )
+        self.assertEqual(tail_from_manual, "Additional context terms (read-only): KeepMe")
+
+        # 5. CLI `hotwords check` cross-NFC/NFD lookup, reverse alias lookup, and conflict reporting
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            app_dir = home / ".agent-voice-input"
+            hw_path = app_dir / "hotwords" / "personal.txt"
+            hw_path.parent.mkdir(parents=True, exist_ok=True)
+            hw_path.write_text(f"{cafe_nfd} <- {resume_nfd}\n", encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "LOCALAPPDATA": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_dir),
+                "OPENAI_API_KEY": "sk-dummy",
+            }
+            cfg = Config(
+                asr=AsrConfig(provider="openai"),
+                refiner=RefinerConfig(provider="openai"),
+            )
+
+            def _run_check(terms: list[str]) -> dict:
+                buf = io.StringIO()
+                ns = argparse.Namespace(hotwords_action="check", terms=terms, as_json=True)
+                with contextlib.redirect_stdout(buf):
+                    rc = _cmd_hotwords(ns, cfg, dict(env))
+                self.assertEqual(rc, 0)
+                return json.loads(buf.getvalue())
+
+            res_clean = _run_check([cafe_nfc, resume_nfc])
+            q_canon, q_alias = res_clean["queries"]
+            self.assertTrue(q_canon["found"])
+            self.assertEqual(q_canon["match_type"], "canonical")
+            self.assertTrue(q_canon["canonical"]["active"])
+            self.assertEqual(q_canon["canonical"]["term"], cafe_nfd)
+            self.assertIsNotNone(q_canon["canonical"]["selection"])
+            self.assertTrue(q_canon["canonical"]["selection"]["stage1_general_selected"])
+            self.assertTrue(q_canon["canonical"]["selection"]["stage2_selected"])
+            self.assertFalse(q_canon["has_conflict"])
+
+            self.assertTrue(q_alias["found"])
+            self.assertEqual(q_alias["match_type"], "alias")
+            self.assertEqual(len(q_alias["alias_matches"]), 1)
+            self.assertEqual(q_alias["alias_matches"][0]["owner"], cafe_nfd)
+            self.assertTrue(q_alias["alias_matches"][0]["effective"])
+            self.assertIsNotNone(q_alias["alias_matches"][0]["selection"])
+            self.assertFalse(q_alias["has_conflict"])
+
+            # Cross-NFC/NFD alias-vs-canonical conflict is detected accurately
+            hw_path.write_text(
+                f"{cafe_nfd} <- {resume_nfd}\nOtherTerm <- {cafe_nfc}\n",
+                encoding="utf-8",
+            )
+            res_conflict = _run_check([cafe_nfc, "OtherTerm"])
+            qc_cafe, qc_other = res_conflict["queries"]
+            self.assertEqual(qc_cafe["match_type"], "canonical+alias")
+            self.assertTrue(qc_cafe["has_conflict"])
+            self.assertTrue(qc_other["has_conflict"])
+            self.assertTrue(any("conflicts with canonical term" in m for m in qc_other["conflicts"]))
+
 
 if __name__ == "__main__":
     unittest.main()

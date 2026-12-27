@@ -36,6 +36,7 @@ from .hotwords import (
     _split_physical_lines,
     _strip_line_comment,
     dedupe_hotwords_ci,
+    normalize_hotword_key,
     validate_hotword_aliases,
     validate_hotword_term,
 )
@@ -460,13 +461,13 @@ def _parse_valid_edit_line(raw_line: str) -> tuple[str, tuple[str, ...], bool] |
 
 
 def _collect_raw_aliases_for_term(raw_lines: Sequence[str], term_low: str) -> set[str]:
-    """Collect all lowercase raw aliases declared across valid lines for ``term_low`` (incl. hidden/ambiguous/>5)."""
+    """Collect all normalized raw aliases declared across valid lines for ``term_low`` (incl. hidden/ambiguous/>5)."""
     found: set[str] = set()
     for raw_line in raw_lines:
         parsed = _parse_valid_edit_line(raw_line)
-        if parsed is not None and parsed[0].lower() == term_low:
+        if parsed is not None and normalize_hotword_key(parsed[0]) == term_low:
             for al in parsed[1]:
-                found.add(al.lower())
+                found.add(normalize_hotword_key(al))
     return found
 
 
@@ -485,13 +486,13 @@ def _update_entry_lines_flat(
             parsed = _parse_valid_edit_line(raw_line)
             if parsed is not None:
                 canon_term, line_raw_aliases, line_pinned = parsed
-                low = canon_term.lower()
+                low = normalize_hotword_key(canon_term)
                 if low in rem_alias:
                     new_aliases, add_pin = rem_alias.pop(low)
                     merged_aliases: list[str] = []
                     seen_al: set[str] = set()
                     for al in (*line_raw_aliases, *new_aliases):
-                        al_low = al.lower()
+                        al_low = normalize_hotword_key(al)
                         if al_low not in seen_al:
                             seen_al.add(al_low)
                             merged_aliases.append(al)
@@ -525,7 +526,7 @@ def _find_tier_insert_index(
         if parsed is None:
             continue
         canon_term, line_raw_aliases, line_pinned = parsed
-        low = canon_term.lower()
+        low = normalize_hotword_key(canon_term)
         existing = existing_entries.get(low)
         eff_pinned = line_pinned or (low in pin_only_lows) or (existing.pinned if existing is not None else False)
         eff_aliased = bool(existing.aliases) if existing is not None else bool(line_raw_aliases)
@@ -574,14 +575,15 @@ def add_hotwords(
             table = HotwordsTable(path=target, exists=False)
             raw_alias_owners = {}
 
-        existing_entries = {e.term.lower(): e for e in table.entries}
+        existing_entries = {normalize_hotword_key(e.term): e for e in table.entries}
         all_canonical_lows = set(existing_entries)
 
         # Bidirectional check 1: new canonical term must not collide with any existing alias (incl. hidden ambiguous)
         for term in clean_terms:
-            owners = raw_alias_owners.get(term.lower())
+            t_low = normalize_hotword_key(term)
+            owners = raw_alias_owners.get(t_low)
             if owners:
-                other_owners = [o for o in owners if o.lower() != term.lower()]
+                other_owners = [o for o in owners if normalize_hotword_key(o) != t_low]
                 if other_owners:
                     raise ValueError(
                         f"hotword {term!r} conflicts with existing mishearing alias of {other_owners[0]!r}"
@@ -592,7 +594,7 @@ def add_hotwords(
 
         if has_aliases:
             term = clean_terms[0]
-            term_low = term.lower()
+            term_low = normalize_hotword_key(term)
             other_canonical_lows = all_canonical_lows - {term_low}
             clean_aliases, warnings = validate_hotword_aliases(
                 term,
@@ -601,9 +603,9 @@ def add_hotwords(
             )
             # Bidirectional check 2: new aliases must not collide with any other entry's aliases (incl. hidden)
             for al in clean_aliases:
-                owners = raw_alias_owners.get(al.lower())
+                owners = raw_alias_owners.get(normalize_hotword_key(al))
                 if owners:
-                    other_owners = [o for o in owners if o.lower() != term_low]
+                    other_owners = [o for o in owners if normalize_hotword_key(o) != term_low]
                     if other_owners:
                         raise ValueError(
                             f"mishearing alias {al!r} conflicts with existing mishearing alias of {other_owners[0]!r}"
@@ -612,7 +614,9 @@ def add_hotwords(
             existing_entry = existing_entries.get(term_low)
             if existing_entry is not None:
                 existing_raw_al_lows = _collect_raw_aliases_for_term(raw_lines, term_low)
-                new_aliases = tuple(a for a in clean_aliases if a.lower() not in existing_raw_al_lows)
+                new_aliases = tuple(
+                    a for a in clean_aliases if normalize_hotword_key(a) not in existing_raw_al_lows
+                )
                 pin_upgrade = bool(pin and not existing_entry.pinned)
                 if not new_aliases and not pin_upgrade:
                     return HotwordsEditResult(
@@ -664,7 +668,7 @@ def add_hotwords(
             skipped = []
             pinned_terms = []
             for term in clean_terms:
-                term_low = term.lower()
+                term_low = normalize_hotword_key(term)
                 existing_entry = existing_entries.get(term_low)
                 if existing_entry is not None:
                     if pin and not existing_entry.pinned:
@@ -751,7 +755,7 @@ def _parse_remove_aliases(aliases: Sequence[str]) -> tuple[str, ...]:
         if not item_tokens:
             raise ValueError("mishearing alias to remove must not be empty")
         for token in item_tokens:
-            low = token.lower()
+            low = normalize_hotword_key(token)
             if low not in seen_low:
                 seen_low.add(low)
                 clean.append(token)
@@ -786,7 +790,7 @@ def remove_hotwords(
         )
 
     partial_edit = bool(pin or has_aliases)
-    target_alias_lows = {a.lower() for a in clean_remove_aliases}
+    target_alias_lows = {normalize_hotword_key(a) for a in clean_remove_aliases}
 
     with _hotwords_edit_lock(target, env=env):
         st = _inspect_writable_target(target)
@@ -798,7 +802,7 @@ def remove_hotwords(
                 changed=False,
             )
         existing_text, has_bom, _, _, _ = _read_full_for_edit(target)
-        target_lows = {t.lower() for t in clean_terms}
+        target_lows = {normalize_hotword_key(t) for t in clean_terms}
         raw_lines = _split_physical_lines(existing_text, keepends=True)
 
         if not partial_edit:
@@ -810,14 +814,18 @@ def remove_hotwords(
                 parsed = _parse_valid_edit_line(raw_line)
                 if parsed is not None:
                     canon_term = parsed[0]
-                    if (low := canon_term.lower()) in target_lows:
+                    if (low := normalize_hotword_key(canon_term)) in target_lows:
                         removed_map.setdefault(low, canon_term)
                         changed = True
                         continue
                 kept_raw_lines.append(raw_line)
 
-            removed = tuple(removed_map[t.lower()] for t in clean_terms if t.lower() in removed_map)
-            not_found = tuple(t for t in clean_terms if t.lower() not in removed_map)
+            removed = tuple(
+                removed_map[k]
+                for t in clean_terms
+                if (k := normalize_hotword_key(t)) in removed_map
+            )
+            not_found = tuple(t for t in clean_terms if normalize_hotword_key(t) not in removed_map)
 
             if changed:
                 payload = (b"\xef\xbb\xbf" if has_bom else b"") + "".join(kept_raw_lines).encode("utf-8")
@@ -842,7 +850,7 @@ def remove_hotwords(
             parsed = _parse_edit_line_raw_parts(raw_line)
             if parsed is not None:
                 canon_term, line_raw_aliases, line_pinned = parsed
-                low = canon_term.lower()
+                low = normalize_hotword_key(canon_term)
                 if low in target_lows:
                     found_map.setdefault(low, canon_term)
                     did_unpin = bool(pin and line_pinned)
@@ -851,7 +859,7 @@ def remove_hotwords(
                         kept_aliases: list[str] = []
                         removed_on_line: list[str] = []
                         for al in line_raw_aliases:
-                            if al.strip().lower() in target_alias_lows:
+                            if normalize_hotword_key(al) in target_alias_lows:
                                 removed_on_line.append(al.strip())
                             else:
                                 kept_aliases.append(al)
@@ -877,21 +885,25 @@ def remove_hotwords(
                         if did_unpin:
                             unpinned_map.setdefault(low, canon_term)
                         for al in removed_on_line:
-                            al_low = al.lower()
+                            al_low = normalize_hotword_key(al)
                             if al_low not in aliases_removed_seen:
                                 aliases_removed_seen.add(al_low)
                                 aliases_removed_list.append(al)
                         continue
             out_raw_lines.append(raw_line)
 
-        updated = tuple(updated_map[t.lower()] for t in clean_terms if t.lower() in updated_map)
-        unpinned = tuple(unpinned_map[t.lower()] for t in clean_terms if t.lower() in unpinned_map)
-        skipped = tuple(
-            found_map[t.lower()]
-            for t in clean_terms
-            if t.lower() in found_map and t.lower() not in updated_map
+        updated = tuple(
+            updated_map[k] for t in clean_terms if (k := normalize_hotword_key(t)) in updated_map
         )
-        not_found = tuple(t for t in clean_terms if t.lower() not in found_map)
+        unpinned = tuple(
+            unpinned_map[k] for t in clean_terms if (k := normalize_hotword_key(t)) in unpinned_map
+        )
+        skipped = tuple(
+            found_map[k]
+            for t in clean_terms
+            if (k := normalize_hotword_key(t)) in found_map and k not in updated_map
+        )
+        not_found = tuple(t for t in clean_terms if normalize_hotword_key(t) not in found_map)
 
         if changed:
             payload = (b"\xef\xbb\xbf" if has_bom else b"") + "".join(out_raw_lines).encode("utf-8")

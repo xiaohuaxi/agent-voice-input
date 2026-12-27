@@ -399,6 +399,62 @@ class TestHotwordsOverflowRecallUnit(unittest.TestCase):
         # Low-millisecond scan for a 1,000-entry overflow pool on typical drafts (1.5s ceiling covers 4-worker + coverage tracing)
         self.assertLess(elapsed_ms, 1500.0)
 
+    def test_cross_nfc_nfd_overflow_recall_and_conflict_filter(self) -> None:
+        cafe_nfc = "Caf\u00e9"
+        cafe_nfd = "Cafe\u0301"
+        resume_nfc = "r\u00e9sume"
+        resume_nfd = "re\u0301sume"
+
+        # 1. NFD overflow canonical matched by NFC lowercase draft -> recalled with original NFD display spelling
+        self.assertEqual(
+            recall_stage2_overflow_vocabulary_hints(
+                "去 caf\u00e9 写代码",
+                [HotwordEntry(cafe_nfd, ())],
+            ),
+            cafe_nfd,
+        )
+        # NFC exact-casing match for NFD canonical -> already equivalent, not needlessly recalled
+        self.assertEqual(
+            recall_stage2_overflow_vocabulary_hints(
+                f"去 {cafe_nfc} 写代码",
+                [HotwordEntry(cafe_nfd, ())],
+            ),
+            "",
+        )
+        # 2. NFC overflow canonical matched by NFD lowercase draft -> recalled
+        self.assertEqual(
+            recall_stage2_overflow_vocabulary_hints(
+                "去 cafe\u0301 写代码",
+                [HotwordEntry(cafe_nfc, ())],
+            ),
+            cafe_nfc,
+        )
+        # 3. Cross-NFC/NFD alias matching in both directions
+        self.assertEqual(
+            recall_stage2_overflow_vocabulary_hints(
+                f"检查 {resume_nfc} 模板",
+                [HotwordEntry("MyResume", (resume_nfd,))],
+            ),
+            f"MyResume (ASR has misheard as: {resume_nfd})",
+        )
+        self.assertEqual(
+            recall_stage2_overflow_vocabulary_hints(
+                f"检查 {resume_nfd} 模板",
+                [HotwordEntry("MyResume", (resume_nfc,))],
+            ),
+            f"MyResume (ASR has misheard as: {resume_nfc})",
+        )
+        # 4. Overflow conflict filtering catches NFC canonical vs NFD alias & cross-NFC/NFD ambiguous alias
+        entries = [
+            HotwordEntry(cafe_nfc, ()),
+            HotwordEntry("OverflowOne", (cafe_nfd, resume_nfc)),
+            HotwordEntry("OverflowTwo", (resume_nfd,)),
+        ]
+        _, overflow = format_stage2_vocabulary_hints_with_overflow(entries, max_items=1)
+        by_term = {e.term: e for e in overflow}
+        self.assertEqual(by_term["OverflowOne"].aliases, ())
+        self.assertEqual(by_term["OverflowTwo"].aliases, ())
+
     def test_unicode_length_changing_lower_preserves_exact_slice_coords(self) -> None:
         # U+0130 ('İ') expands to 2 codepoints ('i\u0307') under str.lower()
         entries = [HotwordEntry("FastAPI", ("法斯特",)), HotwordEntry("İstanbul", ())]

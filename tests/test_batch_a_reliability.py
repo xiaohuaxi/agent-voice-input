@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -593,6 +594,45 @@ for raw in sys.stdin:
 """
 
 
+@contextlib.contextmanager
+def _gated_post_send_reply_timeout(
+    plat: WslPlatform,
+    *,
+    reply_timeout_sec: float = 0.05,
+):
+    """Give the real writer thread a generous send budget, then cap reply wait only after send completes."""
+    from agent_voice_input import platform_common as pc
+
+    class _SendGate(threading.Event):
+        sent_at: float | None = None
+
+    sent_evt = _SendGate()
+    writer = plat._shim_writer
+    assert writer is not None, "shim writer must be active before gating reply timeout"
+    orig_write_sync = writer.write_sync
+    orig_queue_cls = pc.queue.Queue
+
+    def _wrapped_write_sync(line: str, deadline: float, **kw: object) -> tuple[str, str]:
+        status, reason = orig_write_sync(line, deadline, **kw)
+        if status == "sent":
+            sent_evt.sent_at = time.monotonic()
+            sent_evt.set()
+        return status, reason
+
+    class _PostSendCappedQueue(orig_queue_cls):  # type: ignore[misc,valid-type]
+        def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[override]
+            eff_timeout = timeout
+            if sent_evt.is_set() and timeout is not None:
+                eff_timeout = min(timeout, reply_timeout_sec)
+            return super().get(block=block, timeout=eff_timeout)
+
+    with (
+        mock.patch.object(writer, "write_sync", side_effect=_wrapped_write_sync),
+        mock.patch.object(pc.queue, "Queue", _PostSendCappedQueue),
+    ):
+        yield sent_evt
+
+
 class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX-only: WslPlatform shim RPC serialization")
     def test_a2_slow_serial_rec_stop_single_wait_does_not_block_next_rec_start_and_releases_on_timeout(self) -> None:
@@ -668,12 +708,16 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                     str(allow_reply_file),
                 ],
             )
-            plat_abandon._rec_stop_timeout_sec = 0.08
+            plat_abandon._rec_stop_timeout_sec = 5.0
             try:
                 plat_abandon.start_recording(rt)
                 timed_out_gen = plat_abandon._winmm_gen
-                with self.assertRaises(queue.Empty):
+                with (
+                    _gated_post_send_reply_timeout(plat_abandon, reply_timeout_sec=0.05) as sent_evt,
+                    self.assertRaises(queue.Empty),
+                ):
                     plat_abandon.stop_recording(drain=False)
+                self.assertTrue(sent_evt.is_set(), "rec_stop must finish sending before reply wait times out")
                 # Deterministically release the mock shim ONLY AFTER queue.Empty is observed.
                 allow_reply_file.write_text("go", encoding="utf-8")
                 # FIFO serial pipe guarantees dump executes AFTER the gated rec_stop finishes saving the slot:
@@ -772,12 +816,16 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 try:
                     plat_cmp.start_recording(rt)
                     gen_id = plat_cmp._winmm_gen
-                    with self.assertRaises(queue.Empty):
+                    with (
+                        _gated_post_send_reply_timeout(plat_cmp, reply_timeout_sec=0.05) as sent_evt,
+                        self.assertRaises(queue.Empty),
+                    ):
                         plat_cmp._shim_rpc(
                             {"cmd": "rec_stop", "rec_gen": gen_id},
-                            timeout_sec=0.10,
+                            timeout_sec=5.0,
                             allow_retry=True,
                         )
+                    self.assertTrue(sent_evt.is_set(), "rec_stop must finish sending before reply wait times out")
                     res_retry = (
                         plat_cmp._shim_rpc(
                             {"cmd": "rec_stop", "rec_gen": gen_id},
@@ -856,15 +904,24 @@ for raw in sys.stdin:
             )
             try:
                 plat.start_recording(rt)
-                t0 = time.monotonic()
-                with self.assertRaises(queue.Empty):
+                with (
+                    _gated_post_send_reply_timeout(plat, reply_timeout_sec=0.05) as sent_evt,
+                    self.assertRaises(queue.Empty),
+                ):
                     plat._shim_rpc(
                         {"cmd": "rec_stop", "rec_gen": plat._winmm_gen},
-                        timeout_sec=0.25,
+                        timeout_sec=5.0,
                         allow_retry=True,
                     )
-                elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 2.5, f"reply timeout must not double budget ({elapsed:.3f}s)")
+                self.assertTrue(sent_evt.is_set(), "rec_stop must finish sending before reply wait times out")
+                self.assertIsNotNone(sent_evt.sent_at)
+                assert sent_evt.sent_at is not None
+                reply_elapsed = time.monotonic() - sent_evt.sent_at
+                self.assertLess(
+                    reply_elapsed,
+                    2.5,
+                    f"reply timeout must not double budget ({reply_elapsed:.3f}s)",
+                )
                 dump = plat._shim_rpc({"cmd": "dump"}, timeout_sec=5.0) or {}
                 self.assertEqual(dump.get("stop_count"), 1, "reply timeout must never resend RPC")
                 with plat._shim_lock:

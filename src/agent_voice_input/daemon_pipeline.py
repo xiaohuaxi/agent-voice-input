@@ -85,17 +85,15 @@ from .inline_hotwords import (
     InlineHotwordApplyResult,
     InlineHotwordParseResult,
     LOCK_BUSY_SKIPPED_REASON,
+    PARSE_REJECT_REASON_CODES,
     RecentUtterance,
     RecentUtteranceBuffer,
     SECRET_REJECTED_REASON,
-    _MAX_TOAST_CHARS_EN,
-    _MAX_TOAST_CHARS_ZH,
-    _chop_toast_text,
     _contains_secret,
-    _is_en_lang,
     apply_inline_hotword_ops,
     cap_inline_hotword_reasons,
     format_inline_hotwords_system_toast,
+    format_inline_hotwords_toast,
 )
 from .llm_common import AsrResult
 from .platform_common import (
@@ -2666,10 +2664,7 @@ def _inline_after_delivery(
             and inline_hw.had_sentinel
             and inline_hw.parse_error is None
             and not inline_hw.ops
-            and any(
-                c in ("conflict", "ungrounded", "short_ascii_alias")
-                for c in inline_hw.reason_codes
-            )
+            and any(c in PARSE_REJECT_REASON_CODES for c in inline_hw.reason_codes)
         )
     ):
         return inline_hw
@@ -2705,46 +2700,12 @@ def _is_recent_candidate(res: PipelineResult) -> bool:
     )
 
 
-_PARSE_REJECT_TOAST_KINDS: tuple[tuple[str, str], ...] = (
-    ("conflict", "conflict_rejected"),
-    ("ungrounded", "ungrounded_rejected"),
-    ("short_ascii_alias", "short_ascii_alias_rejected"),
-)
-_PARSE_REJECT_REASON_CODES: frozenset[str] = frozenset(
-    code for code, _ in _PARSE_REJECT_TOAST_KINDS
-)
-
-
-def _match_parse_reject_toast_kind(parse_res: InlineHotwordParseResult) -> str:
+def _extract_parse_reject_reason_codes(
+    parse_res: InlineHotwordParseResult,
+) -> tuple[str, ...]:
     if parse_res.parse_error is not None:
-        return ""
-    for code, toast_kind in _PARSE_REJECT_TOAST_KINDS:
-        if code in parse_res.reason_codes:
-            return toast_kind
-    return ""
-
-
-def _append_parse_reject_toast_hint(
-    base_toast: str,
-    toast_kind: str,
-    *,
-    lang: str,
-    dry_run: bool,
-    has_mutation: bool,
-) -> str:
-    if not base_toast:
-        return format_inline_hotwords_system_toast(toast_kind, lang=lang, dry_run=dry_run)
-    en = _is_en_lang(lang)
-    seg_sep = "; " if en else "；"
-    budget = _MAX_TOAST_CHARS_EN if en else _MAX_TOAST_CHARS_ZH
-    hint = format_inline_hotwords_system_toast(toast_kind, lang=lang, dry_run=False)
-    combined = f"{base_toast}{seg_sep}{hint}"
-    if len(combined) <= budget:
-        return combined
-    if has_mutation:
-        return base_toast
-    rem = budget - len(seg_sep) - len(hint)
-    return f"{_chop_toast_text(base_toast, rem)}{seg_sep}{hint}"
+        return ()
+    return tuple(c for c in parse_res.reason_codes if c in PARSE_REJECT_REASON_CODES)
 
 
 def _apply_inline_hotwords_outcome(
@@ -2774,20 +2735,21 @@ def _apply_inline_hotwords_outcome(
             error=None,
             reason_codes=("secret_blocked",),
         )
+    parse_reject_codes = _extract_parse_reject_reason_codes(parse_res)
     if parse_res.kind not in ("pure_command", "mixed"):
-        if parse_res.had_sentinel and not parse_res.ops:
-            reject_kind = _match_parse_reject_toast_kind(parse_res)
-            if reject_kind:
-                return InlineHotwordApplyResult(
-                    applied=False,
-                    changed=False,
-                    dry_run=dry_run,
-                    toast_text=format_inline_hotwords_system_toast(
-                        reject_kind, lang=lang, dry_run=dry_run
-                    ),
-                    error=None,
-                    reason_codes=cap_inline_hotword_reasons(parse_res.reason_codes),
-                )
+        if parse_res.had_sentinel and not parse_res.ops and parse_reject_codes:
+            reject_res = InlineHotwordApplyResult(
+                applied=False,
+                changed=False,
+                dry_run=dry_run,
+                error=None,
+                reason_codes=cap_inline_hotword_reasons(parse_res.reason_codes),
+                parse_reject_reason_codes=parse_reject_codes,
+            )
+            return replace(
+                reject_res,
+                toast_text=format_inline_hotwords_toast(reject_res, lang=lang),
+            )
         return None
     if not parse_res.ops:
         if parse_res.kind == "pure_command":
@@ -2835,37 +2797,24 @@ def _apply_inline_hotwords_outcome(
             error=str(exc),
             reason_codes=("write_error",),
         )
-    reject_kind = _match_parse_reject_toast_kind(parse_res)
     if (
-        reject_kind
+        parse_reject_codes
         and apply_res.error is None
         and not any(
             c in apply_res.reason_codes
             for c in ("secret_blocked", "lock_busy", "write_error")
         )
     ):
-        has_mutation = bool(
-            apply_res.added_terms
-            or apply_res.added_aliases
-            or apply_res.updated_cases
-            or apply_res.removed_terms
-            or apply_res.removed_aliases
-        )
-        parse_reject_codes = tuple(
-            c for c in parse_res.reason_codes if c in _PARSE_REJECT_REASON_CODES
-        )
-        apply_res = replace(
+        merged_res = replace(
             apply_res,
-            toast_text=_append_parse_reject_toast_hint(
-                apply_res.toast_text,
-                reject_kind,
-                lang=lang,
-                dry_run=dry_run,
-                has_mutation=has_mutation,
-            ),
             reason_codes=cap_inline_hotword_reasons(
                 (*apply_res.reason_codes, *parse_reject_codes)
             ),
+            parse_reject_reason_codes=parse_reject_codes,
+        )
+        apply_res = replace(
+            merged_res,
+            toast_text=format_inline_hotwords_toast(merged_res, lang=lang),
         )
     if parse_res.kind == "pure_command" and not apply_res.toast_text:
         return replace(
@@ -2924,13 +2873,7 @@ def _inline_hotwords_toast_hud_state(apply_res: InlineHotwordApplyResult) -> str
         and LOCK_BUSY_SKIPPED_REASON not in apply_res.skipped_reasons
     ):
         return "error"
-    if (
-        apply_res.added_terms
-        or apply_res.added_aliases
-        or apply_res.updated_cases
-        or apply_res.removed_terms
-        or apply_res.removed_aliases
-    ):
+    if apply_res.has_mutation:
         return "done"
     has_warn = bool(
         apply_res.not_found_items
@@ -2942,7 +2885,10 @@ def _inline_hotwords_toast_hud_state(apply_res: InlineHotwordApplyResult) -> str
         or apply_res.entry_limit_items
         or apply_res.other_skipped_items
         or apply_res.skipped_reasons
-        or any(code in _PARSE_REJECT_REASON_CODES for code in apply_res.reason_codes)
+        or any(
+            code in PARSE_REJECT_REASON_CODES
+            for code in (*apply_res.reason_codes, *apply_res.parse_reject_reason_codes)
+        )
     )
     if not has_warn and (
         apply_res.duplicate_items

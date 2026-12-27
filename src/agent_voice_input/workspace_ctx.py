@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from typing import Any, Iterable, Iterator, Mapping, Sequence
+import unicodedata
 import urllib.parse
 
 from . import _os_compat
@@ -178,11 +179,13 @@ REPO_FILES_CACHE_TTL_SEC: float = 300.0
 
 
 def _dedupe_hotwords_ci(words: Sequence[str]) -> list[str]:
+    # Intentional local mirror of hotwords.normalize_hotword_key: workspace_ctx is imported
+    # on the lightweight session-hook fast path, which must not load agent_voice_input.hotwords.
     out: list[str] = []
     seen_low: set[str] = set()
     for raw in words:
         w = raw.strip()
-        if w and (low := w.lower()) not in seen_low:
+        if w and (low := unicodedata.normalize("NFC", w).strip().lower()) not in seen_low:
             seen_low.add(low)
             out.append(w)
     return out
