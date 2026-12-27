@@ -29,6 +29,7 @@ import wave
 from .asr_base import (
     OPENAI_STT_MP3_MIN_WAV_BYTES,
     AsrError,
+    AsrRechunkRequiredError,
     BaseAsrProvider,
     _coerce_context,
     _compose_context_text_with_kept,
@@ -44,8 +45,9 @@ from .asr_base import (
     _resolve_single_hop_snapshot,
     effective_single_hop_timeout_sec,
 )
+from . import audio_proc
 from .asr_doubao import DoubaoAsrProvider
-from .audio_proc import SINGLE_HOP_MP3_MIN_WAV_BYTES
+from .audio_proc import AudioError, SINGLE_HOP_MAX_CHUNK_SEC, SINGLE_HOP_MP3_MIN_WAV_BYTES
 from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
 from .config import (
     DASHSCOPE_COMPAT_BASE_URL,
@@ -1681,6 +1683,8 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
 # 6. Local Codex CLI Native Audio Single-Hop Provider (codex-cli)
 # ---------------------------------------------------------------------------
 
+# Safe chunk ceiling for uncompressed PCM WAV fallback when ffmpeg is absent
+# (prevents oversized base64 WAV turns from triggering codex internal contextCompaction).
 CODEX_CLI_ASR_MAX_CHUNK_SEC: float = 180.0
 CODEX_CLI_AUDIO_MP3_BITRATE_KBPS: int = 32
 
@@ -1692,8 +1696,16 @@ class CodexCliAudioProvider(BaseAsrProvider):
     single_hop = True
     supports_general_history = True
     supports_deadline = True
-    max_chunk_sec = CODEX_CLI_ASR_MAX_CHUNK_SEC
     max_chunk_concurrency = 1
+
+    @property
+    def max_chunk_sec(self) -> float:
+        """Return 610s when ffmpeg is available for 32 kbps MP3 compression, else 180s WAV fallback."""
+        try:
+            exe = audio_proc.resolve_ffmpeg_bin(env=self.env)
+        except (AudioError, OSError):
+            return CODEX_CLI_ASR_MAX_CHUNK_SEC
+        return SINGLE_HOP_MAX_CHUNK_SEC if exe else CODEX_CLI_ASR_MAX_CHUNK_SEC
 
     def __init__(
         self,
@@ -1794,8 +1806,19 @@ class CodexCliAudioProvider(BaseAsrProvider):
         )
         if eff_cancelled is not None and eff_cancelled():
             return _empty(max(0, int(round((self.clock_fn() - t0) * 1000))), ctx_chars, ctx_chunks)
-        audio_data_url = f"data:audio/{audio_fmt};base64,{base64.b64encode(audio_bytes).decode('ascii')}"
 
+        if audio_fmt == "wav":
+            wav_dur = _try_read_wav_duration_sec(wav_bytes)
+            if wav_dur is None:
+                wav_dur = max(0.0, (len(wav_bytes) - 44) / 32000.0)
+            if wav_dur > CODEX_CLI_ASR_MAX_CHUNK_SEC:
+                raise AsrRechunkRequiredError(
+                    CODEX_CLI_ASR_MAX_CHUNK_SEC,
+                    f"codex-cli uncompressed WAV fallback ({wav_dur:.1f}s) exceeds "
+                    f"{CODEX_CLI_ASR_MAX_CHUNK_SEC:.0f}s limit; re-chunking required",
+                )
+
+        audio_data_url = f"data:audio/{audio_fmt};base64,{base64.b64encode(audio_bytes).decode('ascii')}"
         try:
             return self._engine.transcribe_audio(
                 audio_data_url,

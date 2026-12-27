@@ -36,6 +36,7 @@ from agent_voice_input.asr_providers import (  # noqa: E402
     transcribe,
 )
 from agent_voice_input.audio_proc import (  # noqa: E402
+    AudioError,
     SINGLE_HOP_MP3_MIN_WAV_BYTES,
     encode_wav_to_mp3_bytes,
 )
@@ -220,7 +221,17 @@ FAKE_AUDIO_CODEX_SCRIPT = textwrap.dedent(
             _save_state(st)
             tid = params.get("threadId", "")
             turn_id = f"turn-{{turn_idx}}"
-            _log({{"event": "turn/start", "turn_idx": turn_idx, "threadId": tid, "params": params}})
+            log_params = params
+            if cfg.get("compact_log"):
+                compact_inputs = []
+                for item in params.get("input") or []:
+                    if isinstance(item, dict) and item.get("type") == "audio":
+                        u = str(item.get("url") or "")
+                        compact_inputs.append({{"type": "audio", "url_prefix": u[:32], "url_len": len(u)}})
+                    else:
+                        compact_inputs.append(item)
+                log_params = {{**params, "input": compact_inputs}}
+            _log({{"event": "turn/start", "turn_idx": turn_idx, "threadId": tid, "params": log_params}})
 
             if cfg.get("emit_tool_before_turn_start_response") == turn_idx:
                 _send(
@@ -757,7 +768,16 @@ class TestCodexCliAudioProviderEndToEnd(unittest.TestCase):
             prov = create_asr_provider(cfg, env=env, runtime_dir=rt_dir)
             self.assertIsInstance(prov, CodexCliAudioProvider)
             self.assertTrue(prov.single_hop)
-            self.assertEqual(prov.max_chunk_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
+            with mock.patch(
+                "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                return_value="/usr/bin/ffmpeg",
+            ):
+                self.assertEqual(prov.max_chunk_sec, 610.0)
+            with mock.patch(
+                "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                side_effect=AudioError("ffmpeg binary not found"),
+            ):
+                self.assertEqual(prov.max_chunk_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
             self.assertEqual(prov.max_chunk_concurrency, 1)
 
             try:
@@ -4434,6 +4454,912 @@ class TestCodexCliDoctorHints(unittest.TestCase):
                     ),
                     f"state={state_name}, fixes={st_auth.fixes!r}",
                 )
+
+    def test_codex_cli_max_chunk_sec_ffmpeg_available_vs_wav_fallback_400s_chunking(self) -> None:
+        from agent_voice_input.audio_proc import SINGLE_HOP_MAX_CHUNK_SEC, pack_pcm16_mono_wav
+        from agent_voice_input.daemon_pipeline import _transcribe_wav_chunks
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            _, _, env, rt_dir = _setup_fake_codex(td_path, {"replies": ["ok"]})
+            cfg = Config(asr=AsrConfig(provider="codex-cli", max_retries=0))
+            prov = create_asr_provider(cfg, env=env, runtime_dir=rt_dir)
+            self.assertIsInstance(prov, CodexCliAudioProvider)
+            try:
+                # 1. Dynamic property checks against audio_proc.resolve_ffmpeg_bin
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/opt/homebrew/bin/ffmpeg",
+                ):
+                    self.assertEqual(prov.max_chunk_sec, SINGLE_HOP_MAX_CHUNK_SEC)
+                    self.assertEqual(prov.max_chunk_sec, 610.0)
+                for err in (AudioError("no ffmpeg"), FileNotFoundError("no ffmpeg")):
+                    with mock.patch(
+                        "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                        side_effect=err,
+                    ):
+                        self.assertEqual(prov.max_chunk_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
+                        self.assertEqual(prov.max_chunk_sec, 180.0)
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="",
+                ):
+                    self.assertEqual(prov.max_chunk_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
+
+                # 2. 400s WAV (3 voiced segments separated by 1s silent pauses):
+                #    - with ffmpeg -> 1 chunk (<= 610s)
+                #    - without ffmpeg -> splits into >= 3 chunks (each <= 180s)
+                voiced_130s = struct.pack("<h", 1400) * (130 * 16000)
+                voiced_138s = struct.pack("<h", 1400) * (138 * 16000)
+                pause_1s = b"\x00\x00" * 16000
+                wav_400s = pack_pcm16_mono_wav(
+                    voiced_130s + pause_1s + voiced_130s + pause_1s + voiced_138s
+                )
+
+                seen_lens: list[int] = []
+
+                def _fake_transcribe(chunk_wav: bytes, **_kw: object) -> AsrResult:
+                    seen_lens.append(len(chunk_wav))
+                    return AsrResult(
+                        text=f"seg{len(seen_lens)}",
+                        provider="codex-cli",
+                        model="gpt-6.3-astra",
+                        latency_ms=5,
+                        is_single_hop_refined=True,
+                    )
+
+                with mock.patch.object(prov, "transcribe", side_effect=_fake_transcribe):
+                    with mock.patch(
+                        "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                        return_value="/usr/bin/ffmpeg",
+                    ):
+                        res_ff, n_ff, secs_ff = _transcribe_wav_chunks(
+                            wav_400s,
+                            eff_asr=prov,
+                            asr_ctx=None,
+                            floor_dbfs=-50.0,
+                            max_chunk_sec=None,
+                        )
+                    self.assertEqual(n_ff, 1)
+                    self.assertEqual(secs_ff, ())
+                    self.assertEqual(len(seen_lens), 1)
+                    self.assertEqual(len(res_ff.chunk_ms), 1)
+
+                    seen_lens.clear()
+                    with mock.patch(
+                        "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                        side_effect=AudioError("ffmpeg binary not found"),
+                    ):
+                        res_wav, n_wav, secs_wav = _transcribe_wav_chunks(
+                            wav_400s,
+                            eff_asr=prov,
+                            asr_ctx=None,
+                            floor_dbfs=-50.0,
+                            max_chunk_sec=None,
+                        )
+                    self.assertGreaterEqual(n_wav, 3)
+                    self.assertEqual(len(seen_lens), n_wav)
+                    self.assertEqual(len(secs_wav), n_wav)
+                    self.assertEqual(len(res_wav.chunk_ms), n_wav)
+                    self.assertTrue(
+                        all(s <= CODEX_CLI_ASR_MAX_CHUNK_SEC + 0.5 for s in secs_wav),
+                        secs_wav,
+                    )
+            finally:
+                prov.close()
+
+    def test_codex_cli_wav_fallback_resplits_over_180s_and_preserves_contract(self) -> None:
+        import base64
+
+        from agent_voice_input.asr_base import (
+            AsrRechunkRequiredError,
+            effective_single_hop_timeout_sec,
+        )
+        from agent_voice_input.asr_providers import _try_read_wav_duration_sec
+        from agent_voice_input.audio_proc import pack_pcm16_mono_wav
+        from agent_voice_input.cancel import OperationCancelled
+        from agent_voice_input.daemon_pipeline import _Stage1State, _transcribe_wav_chunks
+
+        voiced_130s = struct.pack("<h", 1400) * (130 * 16000)
+        voiced_138s = struct.pack("<h", 1400) * (138 * 16000)
+        pause_1s = b"\x00\x00" * 16000
+        wav_400s = pack_pcm16_mono_wav(
+            voiced_130s + pause_1s + voiced_130s + pause_1s + voiced_138s
+        )
+        ctx = AsrContext(
+            hotwords=["KestrelDB"],
+            personal_hotwords=("KestrelDB",),
+            manual_hotwords_loaded=True,
+            hotwords_bucketed=True,
+            session_key="claude:sess-400s",
+            context_blocks=(
+                "<vocabulary_hints>\nKestrelDB\n</vocabulary_hints>",
+                "<session_reference_log>\nhi\n</session_reference_log>",
+            ),
+            git_block="<workspace_git_status>\nbranch main\n</workspace_git_status>",
+            single_hop_prepared=True,
+        )
+
+        # 1. Direct CodexCliAudioProvider.transcribe() on >180s WAV when MP3 fails -> raises
+        #    AsrRechunkRequiredError(180.0) (subclass of AsrError) before sending any request.
+        with tempfile.TemporaryDirectory() as td:
+            _, _, env, rt_dir = _setup_fake_codex(Path(td), {"replies": ["ok"]})
+            cfg = Config(asr=AsrConfig(provider="codex-cli", timeout_sec=60.0, max_retries=0))
+            prov = create_asr_provider(cfg, env=env, runtime_dir=rt_dir)
+            self.assertIsInstance(prov, CodexCliAudioProvider)
+            try:
+                with mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    return_value=None,
+                ), mock.patch.object(prov._engine, "transcribe_audio") as mock_eng:
+                    with self.assertRaises(AsrRechunkRequiredError) as cm_direct:
+                        prov.transcribe(wav_400s, context=ctx)
+                    self.assertIsInstance(cm_direct.exception, AsrError)
+                    self.assertEqual(cm_direct.exception.max_chunk_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
+                    self.assertEqual(cm_direct.exception.retry_kind, "never")
+                    self.assertFalse(cm_direct.exception.request_sent)
+                    self.assertEqual(mock_eng.call_count, 0)
+
+                    # Non-WAV byte-length fallback duration estimate also fails closed cleanly
+                    fake_long_bytes = b"NOTWAV" + b"\x00" * (185 * 32000)
+                    with self.assertRaises(AsrRechunkRequiredError) as cm_nonwav:
+                        prov.transcribe(fake_long_bytes, context=ctx)
+                    self.assertEqual(cm_nonwav.exception.max_chunk_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
+                    self.assertFalse(cm_nonwav.exception.request_sent)
+                    self.assertEqual(mock_eng.call_count, 0)
+
+                # 2. E2E through _transcribe_wav_chunks() + real CodexCliAudioProvider.transcribe():
+                #    ffmpeg exists (max_chunk_sec=610s -> initial 1 chunk), MP3 encoding returns None ->
+                #    outer _transcribe_wav_chunks catches AsrRechunkRequiredError and re-splits at 180s
+                #    into 3 serial chunks with full usage/text/timing/budget fidelity.
+                recorded_calls: list[dict[str, object]] = []
+                seg_texts = ["第一段内容", "second part", "tail piece"]
+
+                def _fake_engine_transcribe(audio_data_url: str, **kw: object) -> AsrResult:
+                    idx = len(recorded_calls)
+                    recorded_calls.append({"audio_data_url": audio_data_url, **kw})
+                    return AsrResult(
+                        text=seg_texts[idx],
+                        provider="codex-cli",
+                        model="gpt-6.3-astra",
+                        latency_ms=10 + idx,
+                        is_single_hop_refined=True,
+                        retries=1 if idx == 0 else 0,
+                        input_tokens=100 + idx * 10,
+                        cached_input_tokens=80 if idx > 0 else 0,
+                        output_tokens=20 + idx,
+                        reasoning_tokens=5,
+                        context_chars=int(kw.get("context_chars", 0)),
+                        context_chunks=int(kw.get("context_chunks", 0)),
+                        audio_tokens=50 + idx,
+                        request_id=f"req-{idx}",
+                        duration_ms=1000,
+                        retry_reasons=("retry_transient",) if idx == 0 else (),
+                        init_ms=15 if idx == 0 else 0,
+                        lock_wait_ms=2,
+                        used_prior_session=(idx == 0),
+                        thought_chunks=1,
+                        thought_chars=12,
+                    )
+
+                st_rechunk = _Stage1State(t_total0=0.0)
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    return_value=None,
+                ), mock.patch.object(
+                    prov._engine, "transcribe_audio", side_effect=_fake_engine_transcribe
+                ):
+                    res, chunk_cnt, chunk_secs = _transcribe_wav_chunks(
+                        wav_400s,
+                        eff_asr=prov,
+                        asr_ctx=ctx,
+                        floor_dbfs=-50.0,
+                        max_chunk_sec=None,
+                        state_out=st_rechunk,
+                    )
+
+                self.assertEqual(chunk_cnt, 3)
+                self.assertEqual(len(chunk_secs), 3)
+                self.assertTrue(all(s <= CODEX_CLI_ASR_MAX_CHUNK_SEC for s in chunk_secs), chunk_secs)
+                self.assertEqual(len(res.chunk_ms), 3)
+                self.assertEqual(st_rechunk.asr_chunks, 3)
+                self.assertEqual(st_rechunk.asr_chunk_secs, chunk_secs)
+                self.assertEqual(st_rechunk.asr_chunk_ms, res.chunk_ms)
+                self.assertEqual(len(recorded_calls), 3)
+                for call in recorded_calls:
+                    url = str(call["audio_data_url"])
+                    self.assertTrue(url.startswith("data:audio/wav;base64,"), url[:40])
+                    raw_sub = base64.b64decode(url.split(",", 1)[1])
+                    sub_dur = _try_read_wav_duration_sec(raw_sub)
+                    self.assertIsNotNone(sub_dur)
+                    self.assertLessEqual(float(sub_dur), CODEX_CLI_ASR_MAX_CHUNK_SEC)
+                    self.assertEqual(
+                        call["timeout_sec"],
+                        effective_single_hop_timeout_sec(cfg.asr.timeout_sec, raw_sub),
+                    )
+                    self.assertEqual(call["session_key"], "claude:sess-400s")
+                    self.assertEqual(call["context_blocks"], list(ctx.context_blocks))
+                    self.assertIn("branch main", str(call["dynamic_tail"]))
+
+                self.assertEqual(res.text, "第一段内容，second part tail piece")
+                self.assertEqual(res.missed_chunks, 0)
+                self.assertEqual(res.input_tokens, 330)
+                self.assertEqual(res.cached_input_tokens, 160)
+                self.assertEqual(res.output_tokens, 63)
+                self.assertEqual(res.reasoning_tokens, 15)
+                self.assertEqual(res.audio_tokens, 153)
+                self.assertEqual(res.retries, 1)
+                self.assertEqual(res.retry_reasons, ("retry_transient",))
+                self.assertEqual(res.init_ms, 15)
+                self.assertEqual(res.lock_wait_ms, 6)
+                self.assertTrue(res.used_prior_session)
+                self.assertEqual(res.thought_chunks, 3)
+                self.assertEqual(res.thought_chars, 36)
+                self.assertEqual(res.request_id, "req-0,req-1,req-2")
+                self.assertEqual(res.duration_ms, 3000)
+
+                # 3. P1 regression: voiced empty sub-chunk increments missed_chunks (>=1),
+                #    whereas a pure-silence sub-chunk returning "" does NOT false-positive.
+                voiced_empty_replies = iter(["第一段", "", "第三段"])
+
+                def _voiced_empty_engine(audio_data_url: str, **_kw: object) -> AsrResult:
+                    del audio_data_url
+                    return AsrResult(
+                        text=next(voiced_empty_replies),
+                        provider="codex-cli",
+                        model="gpt-6.3-astra",
+                        latency_ms=5,
+                        is_single_hop_refined=True,
+                    )
+
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    return_value=None,
+                ), mock.patch.object(
+                    prov._engine, "transcribe_audio", side_effect=_voiced_empty_engine
+                ):
+                    res_missed, n_missed, _ = _transcribe_wav_chunks(
+                        wav_400s,
+                        eff_asr=prov,
+                        asr_ctx=ctx,
+                        floor_dbfs=-50.0,
+                        max_chunk_sec=None,
+                    )
+                self.assertEqual(n_missed, 3)
+                self.assertEqual(res_missed.missed_chunks, 1)
+                self.assertEqual(res_missed.text, "第一段，第三段")
+
+                # Pure-silence middle chunk (170s voiced + 190s silence + 40s voiced -> middle chunk
+                # falls strictly inside the silent span) returning "" -> missed_chunks == 0
+                voiced_170s = struct.pack("<h", 1400) * (170 * 16000)
+                silent_190s = b"\x00\x00" * (190 * 16000)
+                voiced_40s = struct.pack("<h", 1400) * (40 * 16000)
+                wav_400s_silent_mid = pack_pcm16_mono_wav(
+                    voiced_170s + silent_190s + voiced_40s
+                )
+                silent_empty_replies = iter(["第一段", "", "第三段"])
+
+                def _silent_empty_engine(audio_data_url: str, **_kw: object) -> AsrResult:
+                    del audio_data_url
+                    return AsrResult(
+                        text=next(silent_empty_replies),
+                        provider="codex-cli",
+                        model="gpt-6.3-astra",
+                        latency_ms=5,
+                        is_single_hop_refined=True,
+                    )
+
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    return_value=None,
+                ), mock.patch.object(
+                    prov._engine, "transcribe_audio", side_effect=_silent_empty_engine
+                ):
+                    res_sil, n_sil, _ = _transcribe_wav_chunks(
+                        wav_400s_silent_mid,
+                        eff_asr=prov,
+                        asr_ctx=ctx,
+                        floor_dbfs=-50.0,
+                        max_chunk_sec=None,
+                    )
+                self.assertEqual(n_sil, 3)
+                self.assertEqual(res_sil.missed_chunks, 0)
+                self.assertEqual(res_sil.text, "第一段，第三段")
+            finally:
+                prov.close()
+
+        # 4. P0 regression (real CodexCliRefiner + fake codex app-server):
+        #    400s WAV with ffmpeg present + MP3 encoding failure -> outer re-split into 3 chunks;
+        #    chunks 1 + 2 form a cross-chunk secret -> thr-1 is IMMEDIATELY evicted & unsubscribed
+        #    before chunk 3 runs, and also when chunk 3 is cancelled or fails!
+        sec_ctx = AsrContext(mode="agent", session_key="codex:rechunk-p0-sec")
+
+        # 4a. Normal 3-chunk completion -> turns run on [thr-1, thr-1, thr-2]
+        with tempfile.TemporaryDirectory() as td:
+            _, log_a, env_a, rt_a = _setup_fake_codex(
+                Path(td),
+                {
+                    "compact_log": True,
+                    "replies": [
+                        "token Bearer",
+                        "eyJhbGciOiJIUzI1NiJ9.payloadvalue1234567890",
+                        "clean third chunk",
+                    ],
+                },
+            )
+            cfg_a = Config(asr=AsrConfig(provider="codex-cli", max_retries=0))
+            prov_a = CodexCliAudioProvider(cfg_a, resolve_credentials(cfg_a, env_a), env=env_a, runtime_dir=rt_a)
+            try:
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    return_value=None,
+                ):
+                    res_a, n_a, _ = _transcribe_wav_chunks(
+                        wav_400s,
+                        eff_asr=prov_a,
+                        asr_ctx=sec_ctx,
+                        floor_dbfs=-50.0,
+                        max_chunk_sec=None,
+                    )
+                self.assertEqual(n_a, 3)
+                self.assertEqual(len(res_a.chunk_ms), 3)
+                self.assertIn("clean third chunk", res_a.text)
+                evs_a = _read_log(log_a)
+                turns_a = [e for e in evs_a if e["event"] == "turn/start"]
+                self.assertEqual([t["threadId"] for t in turns_a], ["thr-1", "thr-1", "thr-2"])
+                self.assertTrue(
+                    any(e["event"] == "thread/unsubscribe" and e["threadId"] == "thr-1" for e in evs_a)
+                )
+            finally:
+                prov_a.close()
+
+        # 4b. Cancel right before chunk 3 after chunks 1 + 2 formed secret -> thr-1 already evicted
+        with tempfile.TemporaryDirectory() as td:
+            _, log_b, env_b, rt_b = _setup_fake_codex(
+                Path(td),
+                {
+                    "compact_log": True,
+                    "replies": [
+                        "token Bearer",
+                        "eyJhbGciOiJIUzI1NiJ9.payloadvalue1234567890",
+                        "after cancel clean",
+                    ],
+                },
+            )
+            cfg_b = Config(asr=AsrConfig(provider="codex-cli", max_retries=0))
+            prov_b = CodexCliAudioProvider(cfg_b, resolve_credentials(cfg_b, env_b), env=env_b, runtime_dir=rt_b)
+            try:
+                tok_b = CancelToken()
+                # Call 1: 400s WAV (falls back to WAV -> triggers AsrRechunkRequiredError)
+                # Calls 2 & 3: chunk 0 & chunk 1 (fall back to WAV and succeed -> secret evicted)
+                # Call 4: chunk 2 -> cancel before request
+                mp3_calls = [0]
+
+                def _mp3_fail_then_cancel(*_a: object, **_kw: object) -> None:
+                    mp3_calls[0] += 1
+                    if mp3_calls[0] == 4:
+                        tok_b.cancel("user_cancel")
+                    return None
+
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    side_effect=_mp3_fail_then_cancel,
+                ):
+                    with self.assertRaises(OperationCancelled):
+                        _transcribe_wav_chunks(
+                            wav_400s,
+                            eff_asr=prov_b,
+                            asr_ctx=sec_ctx,
+                            floor_dbfs=-50.0,
+                            max_chunk_sec=None,
+                            cancel_token=tok_b,
+                        )
+                self.assertEqual(len(prov_b._engine._threads), 0)
+                evs_b = _read_log(log_b)
+                self.assertTrue(
+                    any(e["event"] == "thread/unsubscribe" and e["threadId"] == "thr-1" for e in evs_b)
+                )
+                r_after = prov_b.transcribe(_make_wav_bytes(0.15), context=sec_ctx)
+                self.assertEqual(r_after.text, "after cancel clean")
+                turns_b = [e for e in _read_log(log_b) if e["event"] == "turn/start"]
+                self.assertEqual([t["threadId"] for t in turns_b], ["thr-1", "thr-1", "thr-2"])
+            finally:
+                prov_b.close()
+
+        # 4c. Error on chunk 3 after chunks 1 + 2 formed secret -> thr-1 already evicted
+        with tempfile.TemporaryDirectory() as td:
+            _, log_c, env_c, rt_c = _setup_fake_codex(
+                Path(td),
+                {
+                    "compact_log": True,
+                    "replies": [
+                        "token Bearer",
+                        "eyJhbGciOiJIUzI1NiJ9.payloadvalue1234567890",
+                        "unused",
+                    ],
+                    "turn_start_rpc_errors": [
+                        None,
+                        None,
+                        {"code": 400, "message": "audio payload too large"},
+                    ],
+                },
+            )
+            cfg_c = Config(asr=AsrConfig(provider="codex-cli", max_retries=0))
+            prov_c = CodexCliAudioProvider(cfg_c, resolve_credentials(cfg_c, env_c), env=env_c, runtime_dir=rt_c)
+            try:
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    return_value=None,
+                ):
+                    with self.assertRaises(AsrError):
+                        _transcribe_wav_chunks(
+                            wav_400s,
+                            eff_asr=prov_c,
+                            asr_ctx=sec_ctx,
+                            floor_dbfs=-50.0,
+                            max_chunk_sec=None,
+                        )
+                self.assertTrue(all(not s.thread_id for s in prov_c._engine._threads.values()))
+                evs_c = _read_log(log_c)
+                self.assertTrue(
+                    any(e["event"] == "thread/unsubscribe" and e["threadId"] == "thr-1" for e in evs_c)
+                )
+                turns_c = [e for e in evs_c if e["event"] == "turn/start"]
+                self.assertEqual([t["threadId"] for t in turns_c], ["thr-1", "thr-1", "thr-2"])
+            finally:
+                prov_c.close()
+
+        # 5. Infinite recursion guard: a provider that always raises AsrRechunkRequiredError
+        #    even after re-chunking recurses at most once and surfaces clean AsrError.
+        class _AlwaysRechunkStub:
+            provider_name = "codex-cli"
+            single_hop = True
+            max_chunk_sec = 610.0
+            max_chunk_concurrency = 1
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def transcribe(self, _wav: bytes, **_kw: object) -> AsrResult:
+                self.calls += 1
+                raise AsrRechunkRequiredError(180.0)
+
+        short_wav = _make_wav_bytes(1.0)
+        stub_loop = _AlwaysRechunkStub()
+        st_loop = _Stage1State(t_total0=0.0)
+        with self.assertRaises(AsrRechunkRequiredError) as cm_loop:
+            _transcribe_wav_chunks(
+                short_wav,
+                eff_asr=stub_loop,  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=None,
+                state_out=st_loop,
+            )
+        self.assertEqual(stub_loop.calls, 2, "must attempt re-chunking at most once")
+        self.assertIsInstance(cm_loop.exception, AsrError)
+        self.assertEqual(st_loop.asr_chunks, 1)
+        self.assertEqual(len(st_loop.asr_chunk_ms), 1)
+
+        # Non-shrinking max_chunk_sec (exc.max_chunk_sec >= eff_max_chunk_sec) never recurses
+        stub_noop = _AlwaysRechunkStub()
+        with self.assertRaises(AsrRechunkRequiredError):
+            _transcribe_wav_chunks(
+                short_wav,
+                eff_asr=stub_noop,  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=180.0,
+            )
+        self.assertEqual(stub_noop.calls, 1)
+
+    def test_codex_cli_multichunk_serial_in_place_rechunk_620s_and_900s(self) -> None:
+        import base64
+
+        from agent_voice_input.asr_base import AsrRechunkRequiredError
+        from agent_voice_input.asr_providers import _try_read_wav_duration_sec
+        from agent_voice_input.audio_proc import inspect_wav_chunks, pack_pcm16_mono_wav
+        from agent_voice_input.daemon_pipeline import _Stage1State, _transcribe_wav_chunks
+
+        pause_1s = b"\x00\x00" * 16000
+        voiced_150s = struct.pack("<h", 1400) * (150 * 16000)
+        voiced_120s = struct.pack("<h", 1400) * (120 * 16000)
+        voiced_47s = struct.pack("<h", 1400) * (47 * 16000)
+        # 620s: 150 + 1 + 150 + 1 + 150 + 1 + 120 + 1 + 46 -> at 610s splits into 2 chunks:
+        # chunk 0 (~573s > 180s) and chunk 1 (~47s <= 180s)
+        wav_620s = pack_pcm16_mono_wav(
+            voiced_150s
+            + pause_1s
+            + voiced_150s
+            + pause_1s
+            + voiced_150s
+            + pause_1s
+            + voiced_120s
+            + pause_1s
+            + voiced_47s
+        )
+        init_620 = inspect_wav_chunks(wav_620s, max_chunk_sec=610.0, floor_dbfs=-50.0)
+        self.assertEqual(len(init_620), 2)
+        self.assertGreater(init_620[0].duration_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
+
+        # 900s: 590s + 1s + 150s + 1s + 158s -> at 610s splits into 2 chunks:
+        # chunk 0 (~590s) and chunk 1 (~310s > 180s)
+        voiced_590s = struct.pack("<h", 1400) * (590 * 16000)
+        voiced_158s = struct.pack("<h", 1400) * (158 * 16000)
+        wav_900s = pack_pcm16_mono_wav(
+            voiced_590s + pause_1s + voiced_150s + pause_1s + voiced_158s
+        )
+        init_900 = inspect_wav_chunks(wav_900s, max_chunk_sec=610.0, floor_dbfs=-50.0)
+        self.assertEqual(len(init_900), 2)
+        self.assertGreater(init_900[0].duration_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
+        self.assertGreater(init_900[1].duration_sec, CODEX_CLI_ASR_MAX_CHUNK_SEC)
+
+        ctx = AsrContext(mode="agent", session_key="codex:rechunk-multi")
+
+        with tempfile.TemporaryDirectory() as td:
+            _, _, env, rt_dir = _setup_fake_codex(Path(td), {"replies": ["ok"]})
+            cfg = Config(asr=AsrConfig(provider="codex-cli", timeout_sec=60.0, max_retries=0))
+            prov = create_asr_provider(cfg, env=env, runtime_dir=rt_dir)
+            self.assertIsInstance(prov, CodexCliAudioProvider)
+            try:
+                # 1. 620s: chunk 0 MP3 encode fails -> re-splits in place into <=180s WAV sub-chunks;
+                #    chunk 1 runs normally right after them.
+                calls_620: list[tuple[str, float | None]] = []
+
+                def _enc_620(chunk_wav: bytes, **_kw: object) -> bytes | None:
+                    dur = _try_read_wav_duration_sec(chunk_wav) or 0.0
+                    # Fail MP3 encoding for chunk 0 (>180s) and its WAV sub-chunks, succeed on short tail
+                    return b"FAKE_MP3" if dur < 60.0 else None
+
+                def _eng_620(audio_data_url: str, **_kw: object) -> AsrResult:
+                    idx = len(calls_620)
+                    fmt = "mp3" if audio_data_url.startswith("data:audio/mp3;") else "wav"
+                    raw = base64.b64decode(audio_data_url.split(",", 1)[1])
+                    dur = _try_read_wav_duration_sec(raw) if fmt == "wav" else None
+                    calls_620.append((fmt, dur))
+                    return AsrResult(
+                        text=f"p{idx}",
+                        provider="codex-cli",
+                        model="gpt-6.3-astra",
+                        latency_ms=10,
+                        is_single_hop_refined=True,
+                        input_tokens=100,
+                        output_tokens=10,
+                    )
+
+                st_620 = _Stage1State(t_total0=0.0)
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    side_effect=_enc_620,
+                ), mock.patch.object(
+                    prov._engine, "transcribe_audio", side_effect=_eng_620
+                ):
+                    res_620, n_620, secs_620 = _transcribe_wav_chunks(
+                        wav_620s,
+                        eff_asr=prov,
+                        asr_ctx=ctx,
+                        floor_dbfs=-50.0,
+                        max_chunk_sec=None,
+                        state_out=st_620,
+                    )
+
+                expected_sub0 = inspect_wav_chunks(
+                    init_620[0].wav_bytes,
+                    max_chunk_sec=CODEX_CLI_ASR_MAX_CHUNK_SEC,
+                    floor_dbfs=-50.0,
+                )
+                expected_n_620 = len(expected_sub0) + 1
+                self.assertEqual(n_620, expected_n_620)
+                self.assertEqual(len(secs_620), expected_n_620)
+                self.assertEqual(len(res_620.chunk_ms), expected_n_620)
+                self.assertEqual(st_620.asr_chunks, expected_n_620)
+                self.assertEqual(st_620.asr_chunk_secs, secs_620)
+                self.assertEqual(st_620.asr_chunk_ms, res_620.chunk_ms)
+                self.assertEqual(len(calls_620), expected_n_620)
+                for fmt, dur in calls_620[:-1]:
+                    self.assertEqual(fmt, "wav")
+                    self.assertIsNotNone(dur)
+                    self.assertLessEqual(float(dur), CODEX_CLI_ASR_MAX_CHUNK_SEC)
+                self.assertEqual(calls_620[-1][0], "mp3")
+                self.assertEqual(
+                    res_620.text,
+                    " ".join(f"p{i}" for i in range(expected_n_620)),
+                )
+                self.assertEqual(res_620.input_tokens, 100 * expected_n_620)
+
+                # 2. 900s: chunk 0 (~590s) MP3 succeeds, chunk 1 (~310s) MP3 fails ->
+                #    chunk 0 is preserved (never re-sent), chunk 1 re-splits in place into 2 sub-chunks;
+                #    cross-chunk secret across chunk 0 + sub-chunk 1a evicts thread BEFORE sub-chunk 1b;
+                #    voiced empty sub-chunk 1b increments missed_chunks == 1; chunk_count/chunk_secs/
+                #    chunk_ms/retries/usage stay exact; clock accounts for chunk 1 failed MP3 wait!
+                clk_now = [100.0]
+
+                def _clk_900() -> float:
+                    return clk_now[0]
+
+                enc_calls_900 = [0]
+
+                def _enc_900(chunk_wav: bytes, **_kw: object) -> bytes | None:
+                    enc_calls_900[0] += 1
+                    dur = _try_read_wav_duration_sec(chunk_wav) or 0.0
+                    if enc_calls_900[0] == 1:
+                        # Chunk 0 (~590s) MP3 succeeds
+                        return b"FAKE_MP3_CHUNK0"
+                    if dur > CODEX_CLI_ASR_MAX_CHUNK_SEC:
+                        # Chunk 1 (~310s) MP3 fails after 15s wait
+                        clk_now[0] += 15.0
+                        return None
+                    return None
+
+                drop_events: list[int] = []
+                orig_drop = prov.drop_audio_thread
+
+                def _spy_drop(drop_ctx: object) -> None:
+                    drop_events.append(len(calls_900))
+                    orig_drop(drop_ctx)  # type: ignore[arg-type]
+
+                calls_900: list[tuple[str, float | None]] = []
+                # chunk 0 + sub-chunk 1a form a cross-chunk Bearer JWT secret; sub-chunk 1b is voiced empty
+                replies_900 = [
+                    ("token Bearer", 10.0, 1, ("retry_transient",), 200, 30),
+                    ("eyJhbGciOiJIUzI1NiJ9.payloadvalue1234567890", 12.0, 0, (), 150, 20),
+                    ("", 12.0, 0, (), 120, 0),
+                ]
+
+                def _eng_900(audio_data_url: str, **_kw: object) -> AsrResult:
+                    idx = len(calls_900)
+                    fmt = "mp3" if audio_data_url.startswith("data:audio/mp3;") else "wav"
+                    raw = base64.b64decode(audio_data_url.split(",", 1)[1])
+                    dur = _try_read_wav_duration_sec(raw) if fmt == "wav" else None
+                    calls_900.append((fmt, dur))
+                    txt, sec, r_cnt, r_tags, in_tok, out_tok = replies_900[idx]
+                    clk_now[0] += sec
+                    return AsrResult(
+                        text=txt,
+                        provider="codex-cli",
+                        model="gpt-6.3-astra",
+                        latency_ms=int(sec * 1000),
+                        is_single_hop_refined=True,
+                        retries=r_cnt,
+                        retry_reasons=r_tags,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                    )
+
+                st_900 = _Stage1State(t_total0=clk_now[0])
+                prov.clock_fn = _clk_900
+                with mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    side_effect=_enc_900,
+                ), mock.patch.object(
+                    prov, "drop_audio_thread", side_effect=_spy_drop
+                ), mock.patch.object(
+                    prov._engine, "transcribe_audio", side_effect=_eng_900
+                ):
+                    res_900, n_900, secs_900 = _transcribe_wav_chunks(
+                        wav_900s,
+                        eff_asr=prov,
+                        asr_ctx=ctx,
+                        floor_dbfs=-50.0,
+                        max_chunk_sec=None,
+                        state_out=st_900,
+                        clock_fn=_clk_900,
+                    )
+
+                self.assertEqual(n_900, 3)
+                self.assertEqual(len(secs_900), 3)
+                self.assertGreater(secs_900[0], 500.0)
+                self.assertLessEqual(secs_900[1], CODEX_CLI_ASR_MAX_CHUNK_SEC)
+                self.assertLessEqual(secs_900[2], CODEX_CLI_ASR_MAX_CHUNK_SEC)
+                self.assertEqual(len(calls_900), 3)
+                self.assertEqual(calls_900[0][0], "mp3")
+                self.assertEqual(calls_900[1][0], "wav")
+                self.assertEqual(calls_900[2][0], "wav")
+                # Cumulative secret evicted right after sub-chunk 1a (before sub-chunk 1b ran)
+                self.assertEqual(drop_events, [2])
+                # Voiced empty sub-chunk 1b detected as missed_chunks == 1
+                self.assertEqual(res_900.missed_chunks, 1)
+                self.assertEqual(res_900.retries, 1)
+                self.assertEqual(res_900.retry_reasons, ("retry_transient",))
+                self.assertEqual(res_900.input_tokens, 470)
+                self.assertEqual(res_900.output_tokens, 50)
+                # Total latency includes 10s (chunk 0) + 15s (chunk 1 failed MP3) + 12s + 12s = 49s
+                self.assertEqual(res_900.latency_ms, 49000)
+                self.assertEqual(res_900.chunk_ms, (10000, 12000, 12000))
+                self.assertEqual(st_900.asr_chunks, 3)
+                self.assertEqual(st_900.asr_chunk_secs, secs_900)
+                self.assertEqual(st_900.asr_chunk_ms, (10000, 12000, 12000))
+            finally:
+                prov.close()
+
+        # 3. Infinite-loop & parallel-path fail-closed guards on multi-chunk rechunk:
+        #    - Serial chunk that was already rechunked raising AsrRechunkRequiredError -> fails as AsrError
+        #    - Parallel (max_chunk_concurrency=2) chunk raising AsrRechunkRequiredError -> fails as AsrError
+        class _MultiAlwaysRechunkStub:
+            provider_name = "codex-cli"
+            single_hop = True
+            max_chunk_sec = 610.0
+
+            def __init__(self, concurrency: int) -> None:
+                self.max_chunk_concurrency = concurrency
+                self.calls = 0
+
+            def transcribe(self, _wav: bytes, **_kw: object) -> AsrResult:
+                self.calls += 1
+                raise AsrRechunkRequiredError(180.0)
+
+        stub_ser_loop = _MultiAlwaysRechunkStub(concurrency=1)
+        with self.assertRaises(AsrRechunkRequiredError) as cm_ser_loop:
+            _transcribe_wav_chunks(
+                wav_900s,
+                eff_asr=stub_ser_loop,  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=None,
+            )
+        self.assertIsInstance(cm_ser_loop.exception, AsrError)
+        # Call 1: chunk 0 (~590s) re-splits into sub-chunks marked rechunked=True;
+        # Call 2: first sub-chunk raises again -> immediately fails without looping.
+        self.assertEqual(stub_ser_loop.calls, 2)
+
+        stub_par = _MultiAlwaysRechunkStub(concurrency=2)
+        with self.assertRaises(AsrRechunkRequiredError) as cm_par:
+            _transcribe_wav_chunks(
+                wav_900s,
+                eff_asr=stub_par,  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=None,
+            )
+        self.assertIsInstance(cm_par.exception, AsrError)
+        self.assertLessEqual(stub_par.calls, 2)
+
+    def test_codex_cli_rechunk_latency_ms_includes_initial_failed_mp3_encode(self) -> None:
+        from agent_voice_input.audio_proc import (
+            AudioGateResult,
+            inspect_wav_chunks as real_inspect_wav_chunks,
+            pack_pcm16_mono_wav,
+        )
+        from agent_voice_input.daemon_pipeline import (
+            PipelineResult,
+            _Stage1State,
+            _transcribe_wav_chunks,
+            build_pipeline_summary,
+        )
+        from agent_voice_input.diagnose import diagnose_record_flags
+        from agent_voice_input.platform_common import PasteOutcome
+
+        voiced_130s = struct.pack("<h", 1400) * (130 * 16000)
+        voiced_138s = struct.pack("<h", 1400) * (138 * 16000)
+        pause_1s = b"\x00\x00" * 16000
+        wav_400s = pack_pcm16_mono_wav(
+            voiced_130s + pause_1s + voiced_130s + pause_1s + voiced_138s
+        )
+
+        now = [500.0]
+
+        def _fake_clock() -> float:
+            return now[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            _, _, env, rt_dir = _setup_fake_codex(Path(td), {"replies": ["ok"]})
+            cfg = Config(asr=AsrConfig(provider="codex-cli", timeout_sec=60.0, max_retries=0))
+            prov = create_asr_provider(cfg, env=env, runtime_dir=rt_dir)
+            self.assertIsInstance(prov, CodexCliAudioProvider)
+            prov.clock_fn = _fake_clock
+            try:
+                inspect_calls = [0]
+
+                def _timed_inspect_wav_chunks(*args: object, **kwargs: object):
+                    inspect_calls[0] += 1
+                    if inspect_calls[0] == 1:
+                        # Simulate initial inspect_wav_chunks() scan taking 2s before the failed MP3 attempt
+                        now[0] += 2.0
+                    return real_inspect_wav_chunks(*args, **kwargs)
+
+                enc_calls = [0]
+
+                def _slow_fail_mp3(_wav: bytes, **_kw: object) -> None:
+                    enc_calls[0] += 1
+                    if enc_calls[0] == 1:
+                        # Initial 400s MP3 encode attempt stalls 15s then fails
+                        now[0] += 15.0
+                    return None
+
+                sub_idx = [0]
+
+                def _slow_sub_engine(_audio_data_url: str, **_kw: object) -> AsrResult:
+                    sub_idx[0] += 1
+                    now[0] += 12.0
+                    return AsrResult(
+                        text=f"part{sub_idx[0]}",
+                        provider="codex-cli",
+                        model="gpt-6.3-astra",
+                        latency_ms=12000,
+                        is_single_hop_refined=True,
+                    )
+
+                st = _Stage1State(t_total0=now[0])
+                with mock.patch(
+                    "agent_voice_input.daemon_pipeline.inspect_wav_chunks",
+                    side_effect=_timed_inspect_wav_chunks,
+                ), mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ), mock.patch(
+                    "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                    side_effect=_slow_fail_mp3,
+                ), mock.patch.object(
+                    prov._engine, "transcribe_audio", side_effect=_slow_sub_engine
+                ):
+                    res, n_chunks, _ = _transcribe_wav_chunks(
+                        wav_400s,
+                        eff_asr=prov,
+                        asr_ctx=AsrContext(mode="agent", session_key="codex:lat-400s"),
+                        floor_dbfs=-50.0,
+                        max_chunk_sec=None,
+                        state_out=st,
+                        clock_fn=_fake_clock,
+                    )
+
+                self.assertEqual(inspect_calls[0], 2)
+                self.assertEqual(n_chunks, 3)
+                # 2s initial inspect + 15s failed MP3 encode + 3 * 12s sub-chunks = 53s overall, while chunk_ms stays 12s each
+                self.assertEqual(res.latency_ms, 53000)
+                self.assertEqual(res.chunk_ms, (12000, 12000, 12000))
+                self.assertEqual(st.asr_chunk_ms, (12000, 12000, 12000))
+
+                # Verify diagnose flags ASR_SLOW (400s single-hop threshold is 48000ms; 36000ms would miss!)
+                summ = build_pipeline_summary(
+                    1,
+                    PipelineResult(
+                        ok=True,
+                        seq_id=1,
+                        final_text=res.text,
+                        gate=AudioGateResult(
+                            passed=True,
+                            reason="ok",
+                            wav_bytes=b"",
+                            duration_sec=400.0,
+                            voiced_sec=398.0,
+                            rms_dbfs=-20.0,
+                            gain_db=0.0,
+                        ),
+                        asr=res,
+                        paste=PasteOutcome(pasted=True, clipboard=False, reason="pasted"),
+                        asr_chunks=n_chunks,
+                        asr_chunk_ms=st.asr_chunk_ms,
+                    ),
+                )
+                self.assertEqual(summ["asr_ms"], 53000)
+                self.assertEqual(summ["asr_chunk_ms"], [12000, 12000, 12000])
+                self.assertIn("ASR_SLOW", diagnose_record_flags(summ, is_first_for_session=False))
+            finally:
+                prov.close()
 
 
 if __name__ == "__main__":

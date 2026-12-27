@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.4] - 2026-12-28
+
+### Changed
+- **Single-hop HUD refinement pill (`hud.py`, `daemon.py`)**:
+  - Added `format_single_hop_hud_text()` (`"◈ 识别精修…"` / `"◈ Refining audio…"`) and optional `single_hop_hud_text` in `derive_main_hud()`, reusing the purple `"refining"` capsule and hold-to-cancel preview for pure single-hop ASR providers (when `refiner.force_on_single_hop = false`) without changing internal `task.stage`, `self.state` (`"recognizing"`), cancel semantics, or native shims.
+- **`codex-cli` 610s MP3 single-chunk cap & single-hop timeout scaling (`asr_providers.py`, `asr_base.py`, `daemon_pipeline.py`)**:
+  - Updated `CodexCliAudioProvider.max_chunk_sec` to return `SINGLE_HOP_MAX_CHUNK_SEC` (`610.0s`) when `ffmpeg` is available for `32 kbps` MP3 compression while retaining `CODEX_CLI_ASR_MAX_CHUNK_SEC` (`180.0s`) when `ffmpeg` is absent; if `ffmpeg` exists at split time but MP3 pre-compression fails and falls back to WAV on any `> 180s` chunk (both single-chunk and serial multi-chunk paths), `CodexCliAudioProvider.transcribe()` raises `AsrRechunkRequiredError(180.0)` and `_transcribe_wav_chunks()` re-splits that chunk in place at `180s` serially while preserving completed earlier chunks, overall `AsrResult.latency_ms` (including the failed MP3 encoding wait), immediate per-chunk cross-chunk secret thread eviction, voiced empty-chunk `missed_chunks`, independent per-chunk budgets, and per-executed-chunk `asr_chunk_ms`.
+  - Raised `effective_single_hop_timeout_sec()` scaling for `> 60s` clips from `max(base, 30.0 + audio_sec * 0.1)` to `max(base, 60.0 + audio_sec * 0.25)` while preserving the explicit short-timeout guardrail (`base < 10.0`).
+- **Per-chunk ASR timing in `diag.jsonl` (`llm_common.py`, `daemon_pipeline.py`, `cli_run.py`, `diagnose.py`)**:
+  - Recorded per-dispatched-chunk integer millisecond latencies in original chunk order as `asr_chunk_ms` across single-chunk, serial, and 2-way concurrent `_transcribe_wav_chunks()` executions (dispatched chunks still unwinding past the `250ms` abort grace window record elapsed wait-so-far at snapshot time and share a single snapshot between failure/cancel exception `_asr_chunk_ms` and `_Stage1State`; undispatched chunks are omitted; propagated to `AsrResult.chunk_ms`, `PipelineResult.asr_chunk_ms`, `diag.jsonl`, and `diagnose --json` allowlist).
+
 ## [0.32.3] - 2026-12-27
 
 ### Fixed

@@ -26,7 +26,12 @@ from .app_scope import (
     is_terminal_window,
     normalize_app_token,
 )
-from .asr_base import AsrError, BaseAsrProvider, cap_asr_retry_reasons
+from .asr_base import (
+    AsrError,
+    AsrRechunkRequiredError,
+    BaseAsrProvider,
+    cap_asr_retry_reasons,
+)
 from .asr_providers import (
     ChatAudioAsrProvider,
     GeminiAudioProvider,
@@ -196,6 +201,7 @@ class PipelineResult:
     error: str = ""
     asr_chunks: int = 1
     asr_chunk_secs: tuple[float, ...] = ()
+    asr_chunk_ms: tuple[int, ...] = ()
     asr_missed_chunks: int = 0
     asr_retries: int = 0
     asr_retry_reasons: tuple[str, ...] = ()
@@ -422,6 +428,9 @@ def build_pipeline_summary(
         summary["asr_chunks"] = res.asr_chunks
         if res.asr_chunk_secs:
             summary["asr_chunk_secs"] = list(res.asr_chunk_secs)
+    eff_asr_chunk_ms = res.asr_chunk_ms or (res.asr.chunk_ms if res.asr else ())
+    if eff_asr_chunk_ms:
+        summary["asr_chunk_ms"] = [max(0, int(x)) for x in eff_asr_chunk_ms]
     if res.asr_missed_chunks > 0:
         summary["asr_missed_chunks"] = res.asr_missed_chunks
     if res.gate and res.gate.trimmed_sec > 0.0:
@@ -758,6 +767,10 @@ def _transcribe_wav_chunks(
     is_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
     state_out: _Stage1State | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    _override_max_chunk_sec: float | None = None,
+    _rechunked: bool = False,
+    _overall_start_mono: float | None = None,
 ) -> tuple[AsrResult, int, tuple[float, ...]]:
     cancel_check = _make_cancel_check(seq_id, is_current_seq, is_cancelled, cancel_token)
     prov_chunk_sec = getattr(eff_asr, "max_chunk_sec", None)
@@ -766,7 +779,9 @@ def _transcribe_wav_chunks(
         if prov_chunk_sec is not None and float(prov_chunk_sec) > 0
         else None
     )
-    if max_chunk_sec is None:
+    if _override_max_chunk_sec is not None:
+        eff_max_chunk_sec = float(_override_max_chunk_sec)
+    elif max_chunk_sec is None:
         if prov_cap is not None:
             eff_max_chunk_sec = prov_cap
         else:
@@ -781,51 +796,111 @@ def _transcribe_wav_chunks(
             min(explicit_cap, prov_cap) if prov_cap is not None else explicit_cap
         )
     norm_floor_dbfs = _normalized_chunk_floor_dbfs(floor_dbfs, gain_db)
+    t_overall = _overall_start_mono if _overall_start_mono is not None else clock_fn()
     infos = inspect_wav_chunks(wav_bytes, max_chunk_sec=eff_max_chunk_sec, floor_dbfs=norm_floor_dbfs)
     if len(infos) <= 1:
         _raise_if_cancelled(cancel_token, cancel_check=cancel_check)
+        t_single0 = clock_fn()
         try:
             single_res = eff_asr.transcribe(
                 wav_bytes, context=asr_ctx, is_cancelled=cancel_check, cancel_token=cancel_token
             )
         except OperationCancelled as single_cancel:
+            single_chunk_ms = (max(0, int(round((clock_fn() - t_single0) * 1000))),)
             single_retries = max(0, int(getattr(single_cancel, "retries_used", 0) or 0))
             single_reasons = cap_asr_retry_reasons(getattr(single_cancel, "retry_reasons", ()))
             if state_out is not None:
+                state_out.asr_chunk_ms = single_chunk_ms
                 if single_retries > 0:
                     state_out.asr_retries = max(int(state_out.asr_retries or 0), single_retries)
                 if single_reasons:
                     state_out.asr_retry_reasons = single_reasons
+            if not getattr(single_cancel, "_asr_chunk_ms", ()):
+                setattr(single_cancel, "_asr_chunk_ms", single_chunk_ms)
             raise
         except Exception as single_exc:
+            if (
+                isinstance(single_exc, AsrRechunkRequiredError)
+                and not _rechunked
+                and 0.0 < single_exc.max_chunk_sec < eff_max_chunk_sec
+            ):
+                return _transcribe_wav_chunks(
+                    wav_bytes,
+                    eff_asr=eff_asr,
+                    asr_ctx=asr_ctx,
+                    floor_dbfs=floor_dbfs,
+                    audio_cfg=audio_cfg,
+                    gain_db=gain_db,
+                    max_chunk_sec=max_chunk_sec,
+                    seq_id=seq_id,
+                    is_current_seq=is_current_seq,
+                    is_cancelled=is_cancelled,
+                    cancel_token=cancel_token,
+                    state_out=state_out,
+                    clock_fn=clock_fn,
+                    _override_max_chunk_sec=single_exc.max_chunk_sec,
+                    _rechunked=True,
+                    _overall_start_mono=t_overall,
+                )
+            single_chunk_ms = (max(0, int(round((clock_fn() - t_single0) * 1000))),)
             single_retries = max(0, int(getattr(single_exc, "retries_used", 0) or 0))
             single_reasons = cap_asr_retry_reasons(getattr(single_exc, "retry_reasons", ()))
             if state_out is not None:
                 state_out.asr_chunks = 1
                 state_out.asr_chunk_secs = ()
+                state_out.asr_chunk_ms = single_chunk_ms
                 state_out.asr_retries = single_retries
                 state_out.asr_retry_reasons = single_reasons
             try:
                 setattr(single_exc, "_asr_chunks", 1)
                 setattr(single_exc, "_asr_chunk_secs", ())
+                setattr(single_exc, "_asr_chunk_ms", single_chunk_ms)
                 setattr(single_exc, "_asr_retries", single_retries)
                 if single_reasons:
                     setattr(single_exc, "_asr_retry_reasons", single_reasons)
             except Exception:
                 pass
             raise
+        now_single = clock_fn()
+        single_chunk_ms = (max(0, int(round((now_single - t_single0) * 1000))),)
+        if state_out is not None:
+            state_out.asr_chunk_ms = single_chunk_ms
+        if isinstance(single_res, AsrResult):
+            if _overall_start_mono is not None:
+                single_res = replace(
+                    single_res,
+                    latency_ms=max(0, int(round((now_single - _overall_start_mono) * 1000))),
+                    chunk_ms=single_chunk_ms,
+                )
+            else:
+                single_res = replace(single_res, chunk_ms=single_chunk_ms)
         return single_res, 1, ()
 
-    chunk_secs = tuple(round(c.duration_sec, 2) for c in infos)
+    active_infos: list[Any] = list(infos)
+    chunk_rechunked: list[bool] = [_rechunked] * len(active_infos)
+    chunk_secs = tuple(round(c.duration_sec, 2) for c in active_infos)
     if state_out is not None:
-        state_out.asr_chunks = len(infos)
+        state_out.asr_chunks = len(active_infos)
         state_out.asr_chunk_secs = chunk_secs
-    t0 = time.monotonic()
-    results: list[AsrResult | None] = [None] * len(infos)
-    chunk_retries: list[int] = [0] * len(infos)
-    chunk_retry_reasons: list[tuple[str, ...]] = [()] * len(infos)
+    t0 = t_overall
+    results: list[AsrResult | None] = [None] * len(active_infos)
+    chunk_ms: list[int | None] = [None] * len(active_infos)
+    chunk_started_at: list[float | None] = [None] * len(active_infos)
+    chunk_retries: list[int] = [0] * len(active_infos)
+    chunk_retry_reasons: list[tuple[str, ...]] = [()] * len(active_infos)
     first_exc_lock = threading.Lock()
     first_exc: list[BaseException] = []
+
+    def _snapshot_chunk_ms() -> tuple[int, ...]:
+        now = clock_fn()
+        with first_exc_lock:
+            out_ms: list[int] = []
+            for ms, started in zip(chunk_ms, chunk_started_at):
+                if ms is not None:
+                    out_ms.append(ms)
+                elif started is not None:
+                    out_ms.append(max(0, int(round((now - started) * 1000))))
+            return tuple(out_ms)
     drop_fn = getattr(eff_asr, "drop_audio_thread", None)
     has_drop_fn = callable(drop_fn)
     asr_env = getattr(eff_asr, "env", None) if has_drop_fn else None
@@ -879,16 +954,50 @@ def _transcribe_wav_chunks(
         def _chunk_cancelled() -> bool:
             return batch_tok.is_cancelled() or _outer_cancelled()
 
-        def _work(idx: int, chunk_wav: bytes) -> AsrResult | None:
+        def _can_rechunk_chunk(idx: int, exc: BaseException) -> bool:
+            return (
+                isinstance(exc, AsrRechunkRequiredError)
+                and not chunk_rechunked[idx]
+                and 0.0 < exc.max_chunk_sec < min(eff_max_chunk_sec, active_infos[idx].duration_sec)
+            )
+
+        def _abort_outer_pending(
+            pending_futs: set[concurrent.futures.Future[AsrResult | None]],
+        ) -> set[concurrent.futures.Future[AsrResult | None]]:
+            outer_reason = (
+                cancel_token.reason
+                if (cancel_token is not None and cancel_token.is_cancelled())
+                else "cancelled"
+            )
+            batch_tok.cancel(outer_reason)
+            for f in pending_futs:
+                f.cancel()
+            if pending_futs:
+                _, pending_futs = concurrent.futures.wait(
+                    pending_futs,
+                    timeout=ASR_CHUNK_ABORT_GRACE_SEC,
+                    return_when=concurrent.futures.ALL_COMPLETED,
+                )
+            return pending_futs
+
+        def _work(idx: int, chunk_wav: bytes, allow_rechunk: bool = False) -> AsrResult | None:
             if _chunk_cancelled():
                 return None
+            t_chunk0 = clock_fn()
+            with first_exc_lock:
+                chunk_started_at[idx] = t_chunk0
             try:
-                res = eff_asr.transcribe(
-                    chunk_wav,
-                    context=asr_ctx,
-                    is_cancelled=_chunk_cancelled,
-                    cancel_token=batch_tok,
-                )
+                try:
+                    res = eff_asr.transcribe(
+                        chunk_wav,
+                        context=asr_ctx,
+                        is_cancelled=_chunk_cancelled,
+                        cancel_token=batch_tok,
+                    )
+                finally:
+                    elapsed = max(0, int(round((clock_fn() - t_chunk0) * 1000)))
+                    with first_exc_lock:
+                        chunk_ms[idx] = elapsed
                 r_used = max(0, int(getattr(res, "retries", 0) or 0))
                 r_reasons = cap_asr_retry_reasons(getattr(res, "retry_reasons", ()))
                 if r_used > 0 or r_reasons:
@@ -912,6 +1021,8 @@ def _transcribe_wav_chunks(
                             chunk_retry_reasons[idx] = r_reasons
                 return None
             except Exception as exc:
+                if allow_rechunk and _can_rechunk_chunk(idx, exc):
+                    raise
                 r_used = max(0, int(getattr(exc, "retries_used", 0) or 0))
                 r_reasons = cap_asr_retry_reasons(getattr(exc, "retry_reasons", ()))
                 is_cancel_asr_err = isinstance(exc, AsrError) and "cancelled" in str(exc).lower()
@@ -942,47 +1053,98 @@ def _transcribe_wav_chunks(
             if isinstance(prov_conc, int) and not isinstance(prov_conc, bool) and prov_conc > 0
             else MAX_ASR_CHUNK_CONCURRENCY
         )
-        pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(eff_concurrency, len(infos))
-        )
+        max_workers = min(eff_concurrency, len(active_infos))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
         all_done = False
         outer_aborted = False
+        final_chunk_ms: tuple[int, ...] | None = None
         try:
-            futs = [pool.submit(_work, idx, c.wav_bytes) for idx, c in enumerate(infos)]
-            pending: set[concurrent.futures.Future[AsrResult | None]] = set(futs)
+            futs: list[concurrent.futures.Future[AsrResult | None]] = []
+            pending: set[concurrent.futures.Future[AsrResult | None]] = set()
             failed_exc: BaseException | None = None
-            while pending:
-                done, pending = concurrent.futures.wait(
-                    pending,
-                    timeout=0.05 if cancel_check is not None else None,
-                    return_when=concurrent.futures.FIRST_EXCEPTION,
-                )
-                for fut in done:
-                    if fut.cancelled():
-                        continue
-                    exc = fut.exception()
-                    if exc is not None:
-                        failed_exc = exc
+            if max_workers == 1:
+                idx = 0
+                while idx < len(active_infos):
+                    if _outer_cancelled():
+                        outer_aborted = True
+                        pending = _abort_outer_pending(pending)
                         break
-                if failed_exc is not None:
-                    break
-                if _outer_cancelled():
-                    outer_aborted = True
-                    outer_reason = (
-                        cancel_token.reason
-                        if (cancel_token is not None and cancel_token.is_cancelled())
-                        else "cancelled"
-                    )
-                    batch_tok.cancel(outer_reason)
-                    for f in pending:
-                        f.cancel()
-                    if pending:
-                        _, pending = concurrent.futures.wait(
+                    fut = pool.submit(_work, idx, active_infos[idx].wav_bytes, True)
+                    pending = {fut}
+                    rechunk_exc: AsrRechunkRequiredError | None = None
+                    while pending:
+                        done, pending = concurrent.futures.wait(
                             pending,
-                            timeout=ASR_CHUNK_ABORT_GRACE_SEC,
-                            return_when=concurrent.futures.ALL_COMPLETED,
+                            timeout=0.05 if cancel_check is not None else None,
+                            return_when=concurrent.futures.FIRST_EXCEPTION,
                         )
-                    break
+                        if done:
+                            exc = fut.exception()
+                            if exc is not None:
+                                if _can_rechunk_chunk(idx, exc):
+                                    assert isinstance(exc, AsrRechunkRequiredError)
+                                    rechunk_exc = exc
+                                else:
+                                    failed_exc = exc
+                            break
+                        if _outer_cancelled():
+                            outer_aborted = True
+                            pending = _abort_outer_pending(pending)
+                            break
+                    if outer_aborted:
+                        break
+                    if rechunk_exc is not None:
+                        if _outer_cancelled():
+                            outer_aborted = True
+                            pending = _abort_outer_pending(pending)
+                            break
+                        sub_infos = inspect_wav_chunks(
+                            active_infos[idx].wav_bytes,
+                            max_chunk_sec=rechunk_exc.max_chunk_sec,
+                            floor_dbfs=norm_floor_dbfs,
+                        )
+                        if len(sub_infos) > 1:
+                            n_sub = len(sub_infos)
+                            active_infos[idx : idx + 1] = sub_infos
+                            chunk_rechunked[idx : idx + 1] = [True] * n_sub
+                            chunk_secs = tuple(round(c.duration_sec, 2) for c in active_infos)
+                            with first_exc_lock:
+                                results[idx : idx + 1] = [None] * n_sub
+                                chunk_ms[idx : idx + 1] = [None] * n_sub
+                                chunk_started_at[idx : idx + 1] = [None] * n_sub
+                                chunk_retries[idx : idx + 1] = [0] * n_sub
+                                chunk_retry_reasons[idx : idx + 1] = [()] * n_sub
+                            if state_out is not None:
+                                state_out.asr_chunks = len(active_infos)
+                                state_out.asr_chunk_secs = chunk_secs
+                            continue
+                        failed_exc = rechunk_exc
+                    if failed_exc is not None:
+                        break
+                    results[idx] = fut.result()
+                    idx += 1
+            else:
+                futs = [pool.submit(_work, idx, c.wav_bytes) for idx, c in enumerate(active_infos)]
+                pending = set(futs)
+                while pending:
+                    done, pending = concurrent.futures.wait(
+                        pending,
+                        timeout=0.05 if cancel_check is not None else None,
+                        return_when=concurrent.futures.FIRST_EXCEPTION,
+                    )
+                    for fut in done:
+                        if fut.cancelled():
+                            continue
+                        exc = fut.exception()
+                        if exc is not None:
+                            failed_exc = exc
+                            break
+                    if failed_exc is not None:
+                        break
+                    if _outer_cancelled():
+                        outer_aborted = True
+                        pending = _abort_outer_pending(pending)
+                        break
 
             if failed_exc is not None:
                 with first_exc_lock:
@@ -1002,9 +1164,12 @@ def _transcribe_wav_chunks(
                     merged_fail_reasons = cap_asr_retry_reasons(
                         [tag for group in chunk_retry_reasons for tag in group]
                     )
+                final_chunk_ms = _snapshot_chunk_ms()
                 try:
-                    setattr(err, "_asr_chunks", len(infos))
+                    setattr(err, "_asr_chunks", len(active_infos))
                     setattr(err, "_asr_chunk_secs", chunk_secs)
+                    if final_chunk_ms:
+                        setattr(err, "_asr_chunk_ms", final_chunk_ms)
                     setattr(err, "_asr_retries", total_fail_retries)
                     if merged_fail_reasons:
                         setattr(err, "_asr_retry_reasons", merged_fail_reasons)
@@ -1013,7 +1178,7 @@ def _transcribe_wav_chunks(
                 raise err
 
             all_done = not pending
-            if not outer_aborted:
+            if not outer_aborted and max_workers > 1:
                 for idx, fut in enumerate(futs):
                     if fut.done() and not fut.cancelled() and fut.exception() is None:
                         results[idx] = fut.result()
@@ -1023,9 +1188,12 @@ def _transcribe_wav_chunks(
                 merged_chunk_reasons = cap_asr_retry_reasons(
                     [tag for group in chunk_retry_reasons for tag in group]
                 )
+            if final_chunk_ms is None:
+                final_chunk_ms = _snapshot_chunk_ms()
             if state_out is not None:
-                state_out.asr_chunks = len(infos)
+                state_out.asr_chunks = len(active_infos)
                 state_out.asr_chunk_secs = chunk_secs
+                state_out.asr_chunk_ms = final_chunk_ms
                 state_out.asr_retries = max(int(state_out.asr_retries or 0), total_chunk_retries)
                 if merged_chunk_reasons:
                     state_out.asr_retry_reasons = merged_chunk_reasons
@@ -1047,6 +1215,8 @@ def _transcribe_wav_chunks(
             )
         if merged_cancel_reasons:
             cancel_exc.retry_reasons = merged_cancel_reasons
+        if final_chunk_ms and not getattr(cancel_exc, "_asr_chunk_ms", ()):
+            setattr(cancel_exc, "_asr_chunk_ms", final_chunk_ms)
         raise
 
     def _sum_opt(vals: Sequence[int | None]) -> int | None:
@@ -1063,7 +1233,7 @@ def _transcribe_wav_chunks(
             continue
         try:
             if process_wav(
-                infos[idx].wav_bytes,
+                active_infos[idx].wav_bytes,
                 eff_audio_cfg,
                 floor_dbfs=norm_floor_dbfs,
                 min_duration_sec=chunk_min_dur,
@@ -1072,7 +1242,7 @@ def _transcribe_wav_chunks(
                 missed_chunks += 1
         except Exception:
             pass
-    elapsed_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+    elapsed_ms = max(0, int(round((clock_fn() - t0) * 1000)))
     first = non_null[0] if non_null else None
     prov = first.provider if first else getattr(eff_asr, "provider_name", "")
     model = first.model if first else ""
@@ -1106,8 +1276,9 @@ def _transcribe_wav_chunks(
             used_prior_session=any(bool(r.used_prior_session) for r in non_null),
             thought_chunks=sum(max(0, int(r.thought_chunks)) for r in non_null),
             thought_chars=sum(max(0, int(r.thought_chars)) for r in non_null),
+            chunk_ms=final_chunk_ms,
         ),
-        len(infos),
+        len(active_infos),
         chunk_secs,
     )
 
@@ -1244,6 +1415,7 @@ class _Stage1State:
     asr_res: AsrResult | None = None
     asr_chunks: int = 1
     asr_chunk_secs: tuple[float, ...] = ()
+    asr_chunk_ms: tuple[int, ...] = ()
     asr_missed_chunks: int = 0
     asr_retries: int = 0
     asr_retry_reasons: tuple[str, ...] = ()
@@ -1471,6 +1643,7 @@ def _make_pipeline_result(
         error=error,
         asr_chunks=st.asr_chunks,
         asr_chunk_secs=st.asr_chunk_secs,
+        asr_chunk_ms=st.asr_chunk_ms,
         asr_missed_chunks=st.asr_missed_chunks,
         asr_retries=max(
             int(st.asr_retries or 0),
@@ -2526,6 +2699,8 @@ def _execute_stage1(
     st.asr_res = asr_res
     st.asr_chunks = chunk_count
     st.asr_chunk_secs = chunk_secs
+    if res_chunk_ms := tuple(getattr(asr_res, "chunk_ms", ()) or ()):
+        st.asr_chunk_ms = res_chunk_ms
     st.asr_missed_chunks = max(0, int(getattr(asr_res, "missed_chunks", 0) or 0))
     st.asr_retries = max(0, int(getattr(asr_res, "retries", 0) or 0))
     st.asr_retry_reasons = cap_asr_retry_reasons(getattr(asr_res, "retry_reasons", ()))
@@ -3486,6 +3661,8 @@ def run_pipeline_once(
                     setattr(exc, "_asr_chunks", st.asr_chunks)
                     if st.asr_chunk_secs:
                         setattr(exc, "_asr_chunk_secs", st.asr_chunk_secs)
+                if st.asr_chunk_ms:
+                    setattr(exc, "_asr_chunk_ms", st.asr_chunk_ms)
                 eff_retries_err = max(
                     int(st.asr_retries or 0),
                     int(st.asr_res.retries) if st.asr_res else 0,

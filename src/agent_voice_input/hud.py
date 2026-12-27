@@ -155,6 +155,10 @@ STARTING_MIC_HUD_COPY: tuple[str, str] = (
     "◐ 正在启动麦克风…",
     "◐ Starting microphone…",
 )
+SINGLE_HOP_HUD_COPY: tuple[str, str] = (
+    "◈ 识别精修…",
+    "◈ Refining audio…",
+)
 
 RETRYABLE_FAILURE_HUD_STATES: frozenset[str] = frozenset(
     {
@@ -696,6 +700,11 @@ def format_starting_mic_hud_text(lang: str = "en") -> str:
     )
 
 
+def format_single_hop_hud_text(lang: str = "en") -> str:
+    """Format bilingual HUD copy for single-hop audio refinement (reuses the 'refining' pill)."""
+    return SINGLE_HOP_HUD_COPY[0] if is_zh_locale(lang) else SINGLE_HOP_HUD_COPY[1]
+
+
 def format_initial_silence_hud_text(reason: str = "low_level", lang: str = "en") -> str:
     """Format bilingual toast copy for initial recording silence alerts ('all_zero' | 'low_level')."""
     zh = (lang or "en").strip().lower() == "zh"
@@ -791,6 +800,7 @@ def derive_main_hud(
     startup_text: str = "",
     visible_bg_stage: str = "",
     visible_bg_count: int = 0,
+    single_hop_hud_text: str = "",
 ) -> MainHudState:
     """Purely derive the desired main-layer HUD from a locked daemon state snapshot."""
     phase = (capture_phase or "idle").strip().lower()
@@ -802,8 +812,13 @@ def derive_main_hud(
         if phase == "starting" and startup_hud_shown:
             return MainHudState(state="processing", text=startup_text, layer="main")
         if phase == "stopping":
-            return MainHudState(state=(bg_stage or "recognizing"))
+            eff_stage = bg_stage or "recognizing"
+            if single_hop_hud_text and eff_stage == "recognizing":
+                return MainHudState(state="refining", text=single_hop_hud_text)
+            return MainHudState(state=eff_stage)
     if bg_stage:
+        if single_hop_hud_text and bg_stage == "recognizing":
+            return MainHudState(state="refining", text=single_hop_hud_text)
         return MainHudState(state=bg_stage)
     return MainHudState()
 
@@ -897,6 +912,7 @@ __all__ = [
     "MainHudState",
     "POSIX_LOCALE_VARS",
     "RETRYABLE_FAILURE_HUD_STATES",
+    "SINGLE_HOP_HUD_COPY",
     "STARTING_MIC_HUD_COPY",
     "TAP_MODE_HINT_COPY",
     "TERMINAL_FAILURE_HUD_STATES",
@@ -920,6 +936,7 @@ __all__ = [
     "format_missing_asr_key_hud_text",
     "format_recording_duration",
     "format_refiner_fallback_hud_text",
+    "format_single_hop_hud_text",
     "format_starting_mic_hud_text",
     "format_tap_mode_hint_hud_text",
     "format_too_short_hud_text",

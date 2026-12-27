@@ -7585,6 +7585,37 @@ class SessionCtxTests(unittest.TestCase):
         reset_rate_limit_pacers()
         reset_doubao_slot_cache()
 
+    def test_effective_single_hop_timeout_sec_scaling_and_short_guardrail(self) -> None:
+        from agent_voice_input.asr_base import effective_single_hop_timeout_sec
+
+        def _fake_wav(sec: float) -> bytes:
+            return b"0" * (44 + int(round(sec * 32000)))
+
+        # <= 60s returns configured base unchanged
+        for sec in (0.0, 30.0, 60.0):
+            self.assertAlmostEqual(effective_single_hop_timeout_sec(60.0, _fake_wav(sec)), 60.0)
+
+        # > 60s scales via max(base, 60.0 + audio_sec * 0.25)
+        for sec, expected in (
+            (180.0, 105.0),
+            (373.0, 153.25),
+            (491.0, 182.75),
+            (600.0, 210.0),
+        ):
+            self.assertAlmostEqual(
+                effective_single_hop_timeout_sec(60.0, _fake_wav(sec)),
+                expected,
+                places=3,
+            )
+
+        # Larger explicit configured_sec is never shrunk
+        self.assertAlmostEqual(effective_single_hop_timeout_sec(250.0, _fake_wav(600.0)), 250.0)
+
+        # Explicit short timeout guardrail (base < 10.0) is strictly preserved even for 600s audio
+        self.assertAlmostEqual(effective_single_hop_timeout_sec(3.0, _fake_wav(600.0)), 3.0)
+        self.assertAlmostEqual(effective_single_hop_timeout_sec(9.9, _fake_wav(600.0)), 9.9)
+        self.assertAlmostEqual(effective_single_hop_timeout_sec(0.0, _fake_wav(600.0)), 0.005)
+
 
 if __name__ == "__main__":
     unittest.main()

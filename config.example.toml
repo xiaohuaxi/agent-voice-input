@@ -124,7 +124,7 @@ provider = "auto"
 # - deepseek          -> "deepseek-asr" (official /v1/tools/asr; <=8 MiB / <=120s per chunk)
 # - openai            -> "gpt-transcribe" (STT; or single-hop "gpt-audio-1.5" / "gpt-audio-mini")
 # - gemini            -> "gemini-3.7-flash" (native :generateContent single-hop; skips Stage 2 by default)
-# - codex-cli         -> "gpt-6.3-astra" (native single-hop via local `codex app-server` ChatGPT subscription; 32 kbps MP3, 180s serial chunks, skips Stage 2)
+# - codex-cli         -> "gpt-6.3-astra" (native single-hop via local `codex app-server` ChatGPT subscription; 32 kbps MP3 up to 610s with ffmpeg, 180s serial WAV fallback, skips Stage 2)
 # - groq              -> "whisper-large-v3-turbo"
 # - openrouter        -> "microsoft/mai-transcribe-2.5" (STT with 32kbps MP3 pre-compression & native keyterms up to 1,000 terms, ~$0.10/hr)
 # - siliconflow       -> "FunAudioLLM/SenseVoiceSmall"

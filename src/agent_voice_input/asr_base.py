@@ -212,6 +212,20 @@ class AsrError(RuntimeError):
         self.__suppress_context__ = True
 
 
+class AsrRechunkRequiredError(AsrError):
+    """Signal that uncompressed WAV fallback audio exceeds the provider's safe chunk ceiling."""
+
+    def __init__(self, max_chunk_sec: float, message: str = "", **kwargs: Any) -> None:
+        self.max_chunk_sec = float(max_chunk_sec)
+        msg = (
+            message
+            or f"audio exceeds uncompressed WAV fallback limit ({self.max_chunk_sec:.0f}s); re-chunking required"
+        )
+        kwargs.setdefault("retry_kind", "never")
+        kwargs.setdefault("request_sent", False)
+        super().__init__(msg, **kwargs)
+
+
 
 def _load_personal_hotwords_snapshot(
     env: Mapping[str, str] | None = None,
@@ -662,7 +676,7 @@ def effective_single_hop_timeout_sec(configured_sec: float, wav_bytes: bytes) ->
     audio_sec = max(0.0, (len(wav_bytes) - 44) / 32000.0)
     if base < 10.0 or audio_sec <= 60.0:
         return base
-    return max(base, 30.0 + audio_sec * 0.1)
+    return max(base, 60.0 + audio_sec * 0.25)
 
 
 

@@ -35,9 +35,11 @@ from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
 from agent_voice_input.daemon_pipeline import PIPELINE_MAX_CONCURRENCY  # noqa: E402
 from agent_voice_input.http_retry import make_rate_pacer_key  # noqa: E402
 from agent_voice_input.hud import (  # noqa: E402
+    SINGLE_HOP_HUD_COPY,
     STARTING_MIC_HUD_COPY,
     MainHudState,
     derive_main_hud,
+    format_single_hop_hud_text,
     plan_main_hud_transition,
 )
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
@@ -1820,6 +1822,188 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
             finally:
                 u1_unblock.set()
                 daemon.close()
+
+    def test_single_hop_hud_copy_derive_and_daemon_modes(self) -> None:
+        from agent_voice_input.refiner_core import NoopRefiner
+
+        # 1. Pure bilingual helper & derive_main_hud branches
+        self.assertEqual(format_single_hop_hud_text("zh"), "◈ 识别精修…")
+        self.assertEqual(format_single_hop_hud_text("zh-CN"), "◈ 识别精修…")
+        self.assertEqual(format_single_hop_hud_text("en"), "◈ Refining audio…")
+        self.assertEqual(format_single_hop_hud_text("en-US"), "◈ Refining audio…")
+        self.assertEqual(format_single_hop_hud_text(""), SINGLE_HOP_HUD_COPY[1])
+
+        sh_zh = format_single_hop_hud_text("zh")
+        # stopping (bg_stage="") and idle (bg_stage="recognizing") both map to identical MainHudState -> zero flicker!
+        st_stop = derive_main_hud(
+            capture_phase="stopping", visible_bg_stage="", single_hop_hud_text=sh_zh
+        )
+        st_bg = derive_main_hud(
+            capture_phase="idle", visible_bg_stage="recognizing", single_hop_hud_text=sh_zh
+        )
+        self.assertEqual(st_stop, MainHudState(state="refining", text=sh_zh))
+        self.assertEqual(st_bg, MainHudState(state="refining", text=sh_zh))
+        dup_calls, _ = plan_main_hud_transition(st_stop, st_bg)
+        self.assertEqual(dup_calls, [])
+
+        # Stage 2 refining keeps default text; live recording (+N) keeps recording state unaffected
+        self.assertEqual(
+            derive_main_hud(
+                capture_phase="stopping", visible_bg_stage="refining", single_hop_hud_text=sh_zh
+            ),
+            MainHudState(state="refining"),
+        )
+        self.assertEqual(
+            derive_main_hud(
+                capture_phase="idle", visible_bg_stage="refining", single_hop_hud_text=sh_zh
+            ),
+            MainHudState(state="refining"),
+        )
+        self.assertEqual(
+            derive_main_hud(
+                capture_phase="live", visible_bg_count=2, single_hop_hud_text=sh_zh
+            ),
+            MainHudState(state="recording", bg_count=2),
+        )
+
+        # 2. Daemon _derive_main_hud_locked matrix & live end-to-end single-hop HUD transition
+        class _SingleHopStubAsr:
+            provider_name = "codex-cli"
+            single_hop = True
+
+            def __init__(self, gate_evt: threading.Event, entered_evt: threading.Event) -> None:
+                self._gate = gate_evt
+                self._entered = entered_evt
+
+            def transcribe(self, _wav: bytes, **_kw: object) -> AsrResult:
+                self._entered.set()
+                self._gate.wait(timeout=3.0)
+                return AsrResult(
+                    text="单跳精修完成",
+                    provider=self.provider_name,
+                    model="gpt-6.3-astra",
+                    latency_ms=10,
+                    is_single_hop_refined=True,
+                )
+
+            def close(self) -> None:
+                pass
+
+        class _SttStubAsr:
+            provider_name = "dashscope"
+            single_hop = False
+
+            def transcribe(self, _wav: bytes, **_kw: object) -> AsrResult:
+                return AsrResult(
+                    text="纯识别草稿",
+                    provider="dashscope",
+                    model="qwen3-asr-flash",
+                    latency_ms=10,
+                    is_single_hop_refined=False,
+                )
+
+            def close(self) -> None:
+                pass
+
+        for lang_cfg, expected_txt in (("zh", "◈ 识别精修…"), ("en", "◈ Refining audio…")):
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                rt.mkdir()
+                entered = threading.Event()
+                release = threading.Event()
+                plat = _DeterministicPlatform(_make_voiced_wav())
+                cfg = Config(
+                    hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                    ui=UiConfig(language=lang_cfg),
+                    refiner=RefinerConfig(provider="off", force_on_single_hop=False),
+                )
+                asr = _SingleHopStubAsr(release, entered)
+                daemon = VoiceInputDaemon(
+                    cfg,
+                    env={"HOME": tmp, "AGENT_VOICE_INPUT_HOME": tmp},
+                    platform=plat,
+                    runtime_dir=rt,
+                    asr_provider=asr,  # type: ignore[arg-type]
+                    refiner=NoopRefiner(),
+                    tracker=_make_isolated_tracker(Path(tmp)),
+                    paste_settle_sec=0.0,
+                )
+                try:
+                    win = ForegroundWindow(hwnd=1, process="Terminal", title="term")
+                    daemon.handle_trigger("toggle", win)
+                    daemon.handle_trigger("toggle", win)
+                    self.assertTrue(entered.wait(timeout=2.0))
+
+                    # Internal state & task.stage MUST remain "recognizing" (red line)
+                    with daemon._lock:
+                        self.assertEqual(daemon.state, "recognizing")
+                        self.assertEqual(len(daemon._pipeline_tasks), 1)
+                        self.assertEqual(daemon._pipeline_tasks[0].stage, "recognizing")
+
+                    # Starting a second recording while single-hop is in-flight shows recording (+1)
+                    daemon.handle_trigger("toggle", win)
+                    with daemon._lock:
+                        self.assertEqual(
+                            daemon._derive_main_hud_locked(),
+                            MainHudState(state="recording", bg_count=1),
+                        )
+                    # Cancel 2nd recording cleanly so 1st completes
+                    daemon.handle_cancel()
+                    release.set()
+                    self.assertTrue(plat.delivered_evt.wait(timeout=3.0))
+                    with daemon._commit_cv:
+                        self.assertTrue(
+                            daemon._commit_cv.wait_for(
+                                lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
+                                timeout=3.0,
+                            )
+                        )
+
+                    # Verify HUD sequence: recording -> single-hop refining (deduped) -> recording(+1) -> refining -> done
+                    refining_calls = [
+                        (st, txt) for st, txt, _ in plat.hud_calls if st == "refining"
+                    ]
+                    self.assertTrue(refining_calls, plat.hud_calls)
+                    self.assertTrue(
+                        all(txt == expected_txt for _, txt in refining_calls),
+                        refining_calls,
+                    )
+                    self.assertFalse(
+                        any(st == "recognizing" for st, _, _ in plat.hud_calls),
+                        plat.hud_calls,
+                    )
+                    self.assertIn("done", [st for st, _, _ in plat.hud_calls])
+
+                    # Provider/config matrix on _derive_main_hud_locked:
+                    # a) Gemini single-hop (force_on_single_hop=False) -> refining + expected_txt
+                    asr.provider_name = "gemini"
+                    with daemon._lock:
+                        daemon._capture_phase = "stopping"
+                        self.assertEqual(
+                            daemon._derive_main_hud_locked(),
+                            MainHudState(state="refining", text=expected_txt),
+                        )
+                        # b) force_on_single_hop=True -> falls back to blue "recognizing"
+                        daemon.cfg.refiner.force_on_single_hop = True
+                        self.assertEqual(
+                            daemon._derive_main_hud_locked(),
+                            MainHudState(state="recognizing"),
+                        )
+                        # c) Non-single-hop STT (both two-stage and pure STT) -> blue "recognizing"
+                        daemon.cfg.refiner.force_on_single_hop = False
+                        daemon.asr_provider = _SttStubAsr()  # type: ignore[assignment]
+                        self.assertEqual(
+                            daemon._derive_main_hud_locked(),
+                            MainHudState(state="recognizing"),
+                        )
+                        daemon.cfg.refiner.provider = "deepseek"
+                        self.assertEqual(
+                            daemon._derive_main_hud_locked(),
+                            MainHudState(state="recognizing"),
+                        )
+                finally:
+                    release.set()
+                    daemon.close()
 
 
 if __name__ == "__main__":

@@ -1396,6 +1396,351 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
             self.assertNotIn("json_error_meet_alice_at_noon", buf.getvalue())
             self.assertNotIn("legacy_free_text_leak", buf.getvalue())
 
+    def test_asr_chunk_ms_single_concurrent_serial_failure_and_diagnose_allowlist(self) -> None:
+        import agent_voice_input.daemon_pipeline as dp_mod
+        from agent_voice_input.audio_proc import inspect_wav_chunks
+
+        # 1. Single-chunk recording -> deterministic 1-element asr_chunk_ms via injected fake clock
+        single_clock = _FakeClock(10.0)
+
+        class _SingleStub:
+            provider_name = "openrouter"
+            max_chunk_sec = None
+
+            def transcribe(self, _wav: bytes, **_kw: object) -> AsrResult:
+                single_clock.advance(0.015)
+                return AsrResult(text="single", provider="openrouter", model="stt", latency_ms=15)
+
+        st_single = _Stage1State(t_total0=single_clock())
+        res_single, cnt_single, secs_single = _transcribe_wav_chunks(
+            _make_speech_wav(1.0),
+            eff_asr=_SingleStub(),  # type: ignore[arg-type]
+            asr_ctx=None,
+            floor_dbfs=-50.0,
+            max_chunk_sec=None,
+            state_out=st_single,
+            clock_fn=single_clock,
+        )
+        self.assertEqual(cnt_single, 1)
+        self.assertEqual(secs_single, ())
+        self.assertEqual(res_single.chunk_ms, (15,))
+        self.assertEqual(st_single.asr_chunk_ms, (15,))
+
+        # 1b. Single-chunk OperationCancelled attaches _asr_chunk_ms consistently on exception & state
+        cancel_single_clock = _FakeClock(20.0)
+
+        class _SingleCancelStub:
+            provider_name = "openrouter"
+            max_chunk_sec = None
+
+            def transcribe(self, _wav: bytes, **_kw: object) -> AsrResult:
+                cancel_single_clock.advance(0.017)
+                raise OperationCancelled("cancelled")
+
+        st_single_cancel = _Stage1State(t_total0=cancel_single_clock())
+        with self.assertRaises(OperationCancelled) as cm_single_cancel:
+            _transcribe_wav_chunks(
+                _make_speech_wav(1.0),
+                eff_asr=_SingleCancelStub(),  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=None,
+                state_out=st_single_cancel,
+                clock_fn=cancel_single_clock,
+            )
+        self.assertEqual(st_single_cancel.asr_chunk_ms, (17,))
+        self.assertEqual(getattr(cm_single_cancel.exception, "_asr_chunk_ms", ()), (17,))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "rt"
+            rt.mkdir()
+            summ_single = build_pipeline_summary(
+                1,
+                PipelineResult(
+                    ok=True,
+                    seq_id=1,
+                    asr=res_single,
+                    asr_chunks=1,
+                    asr_chunk_ms=st_single.asr_chunk_ms,
+                    final_text="single",
+                ),
+            )
+            self.assertEqual(summ_single["asr_chunk_ms"], [15])
+            append_diag_record(rt, summ_single)
+
+            # 2. Multi-chunk 2-way concurrent: identify chunks by WAV byte length, synchronize
+            #    via Barrier + post-return clock hook (zero sleeps, zero wall-clock margin) so
+            #    chunk 1 finishes & records 15ms BEFORE chunk 0 finishes & records 85ms, yet
+            #    asr_chunk_ms preserves chunk index order (85, 15).
+            two_wav = _make_two_chunk_wav()
+            two_infos = inspect_wav_chunks(two_wav, max_chunk_sec=2.0, floor_dbfs=-50.0)
+            self.assertEqual(len(two_infos), 2)
+            chunk0_len = len(two_infos[0].wav_bytes)
+            chunk1_len = len(two_infos[1].wav_bytes)
+            self.assertNotEqual(chunk0_len, chunk1_len)
+
+            conc_clock = _FakeClock(100.0)
+            both_entered = threading.Barrier(2, timeout=2.0)
+            chunk1_returning = threading.Event()
+            chunk1_timed = threading.Event()
+            chunk1_tid_box: list[int] = []
+            seen_conc_lens: list[int] = []
+            seen_conc_lock = threading.Lock()
+
+            def _conc_clock_fn() -> float:
+                val = conc_clock()
+                if (
+                    chunk1_returning.is_set()
+                    and chunk1_tid_box
+                    and threading.get_ident() == chunk1_tid_box[0]
+                ):
+                    chunk1_timed.set()
+                return val
+
+            class _OutOfOrderConcurrentStub:
+                provider_name = "openrouter"
+                max_chunk_sec = None
+
+                def transcribe(self, wav: bytes, **_kw: object) -> AsrResult:
+                    with seen_conc_lock:
+                        seen_conc_lens.append(len(wav))
+                    both_entered.wait()
+                    if len(wav) == chunk0_len:
+                        if not chunk1_timed.wait(timeout=2.0):
+                            raise AssertionError("chunk 1 did not finish recording elapsed ms")
+                        conc_clock.advance(0.070)
+                        return AsrResult(text="first", provider="openrouter", model="stt", latency_ms=85)
+                    if len(wav) != chunk1_len:
+                        raise AssertionError(f"unexpected chunk len {len(wav)} != {chunk1_len}")
+                    chunk1_tid_box.append(threading.get_ident())
+                    conc_clock.advance(0.015)
+                    chunk1_returning.set()
+                    return AsrResult(text="second", provider="openrouter", model="stt", latency_ms=15)
+
+            st_conc = _Stage1State(t_total0=conc_clock())
+            res_conc, cnt_conc, _ = _transcribe_wav_chunks(
+                two_wav,
+                eff_asr=_OutOfOrderConcurrentStub(),  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=2.0,
+                state_out=st_conc,
+                clock_fn=_conc_clock_fn,
+            )
+            self.assertEqual(set(seen_conc_lens), {chunk0_len, chunk1_len})
+            self.assertEqual(cnt_conc, 2)
+            self.assertEqual(res_conc.chunk_ms, (85, 15))
+            self.assertEqual(st_conc.asr_chunk_ms, (85, 15))
+
+            summ_conc = build_pipeline_summary(
+                2,
+                PipelineResult(
+                    ok=True,
+                    seq_id=2,
+                    asr=res_conc,
+                    asr_chunks=2,
+                    asr_chunk_secs=(1.5, 2.0),
+                    asr_chunk_ms=st_conc.asr_chunk_ms,
+                    final_text="first second",
+                ),
+            )
+            self.assertEqual(summ_conc["asr_chunk_ms"], [85, 15])
+            append_diag_record(rt, summ_conc)
+
+            # 3. Serial multi-chunk (max_chunk_concurrency=1) preserves exact index order
+            ser_clock = _FakeClock(200.0)
+
+            class _SerialStub:
+                provider_name = "codex-cli"
+                max_chunk_sec = None
+                max_chunk_concurrency = 1
+
+                def transcribe(self, wav: bytes, **_kw: object) -> AsrResult:
+                    if len(wav) == chunk0_len:
+                        ser_clock.advance(0.012)
+                        return AsrResult(text="s0", provider="codex-cli", model="gpt-6.3-astra", latency_ms=12)
+                    if len(wav) != chunk1_len:
+                        raise AssertionError(f"unexpected chunk len {len(wav)} != {chunk1_len}")
+                    ser_clock.advance(0.045)
+                    return AsrResult(text="s1", provider="codex-cli", model="gpt-6.3-astra", latency_ms=45)
+
+            res_ser, cnt_ser, _ = _transcribe_wav_chunks(
+                two_wav,
+                eff_asr=_SerialStub(),  # type: ignore[arg-type]
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=2.0,
+                clock_fn=ser_clock,
+            )
+            self.assertEqual(cnt_ser, 2)
+            self.assertEqual(res_ser.chunk_ms, (12, 45))
+
+            # 4. Serial failure on chunk 0 records only the 1 dispatched chunk (not skipped chunk 1)
+            fail_clock = _FakeClock(300.0)
+
+            class _FailFirstSerialStub:
+                provider_name = "codex-cli"
+                max_chunk_sec = None
+                max_chunk_concurrency = 1
+
+                def transcribe(self, _wav: bytes, **_kw: object) -> AsrResult:
+                    fail_clock.advance(0.025)
+                    raise AsrError("boom", retry_kind="never")
+
+            st_fail = _Stage1State(t_total0=fail_clock())
+            with self.assertRaises(AsrError) as cm_fail:
+                _transcribe_wav_chunks(
+                    two_wav,
+                    eff_asr=_FailFirstSerialStub(),  # type: ignore[arg-type]
+                    asr_ctx=None,
+                    floor_dbfs=-50.0,
+                    max_chunk_sec=2.0,
+                    state_out=st_fail,
+                    clock_fn=fail_clock,
+                )
+            self.assertEqual(st_fail.asr_chunk_ms, (25,))
+            self.assertEqual(getattr(cm_fail.exception, "_asr_chunk_ms", ()), (25,))
+
+            # 4b. 2-way concurrent failure where chunk 1 fails fast and chunk 0 exceeds the abort
+            #     grace window -> asr_chunk_ms preserves [chunk0_wait_ms, chunk1_ms] in chunk order
+            #     without dropping chunk 0, and exception + _Stage1State share the exact snapshot.
+            main_tid = threading.get_ident()
+            grace_fail_clock = _FakeClock(400.0)
+            fail_barrier = threading.Barrier(2, timeout=2.0)
+            fail1_raising = threading.Event()
+            fail1_timed = threading.Event()
+            fail1_tid_box: list[int] = []
+            release_slow0 = threading.Event()
+            slow0_exited = threading.Event()
+
+            def _grace_fail_clock_fn() -> float:
+                tid = threading.get_ident()
+                if tid == main_tid and fail1_timed.is_set():
+                    with grace_fail_clock._lock:
+                        grace_fail_clock.now = 400.260
+                    return 400.260
+                val = grace_fail_clock()
+                if fail1_raising.is_set() and fail1_tid_box and tid == fail1_tid_box[0]:
+                    fail1_timed.set()
+                return val
+
+            class _Slow0Fail1ConcurrentStub:
+                provider_name = "openrouter"
+                max_chunk_sec = None
+
+                def transcribe(self, wav: bytes, **_kw: object) -> AsrResult:
+                    fail_barrier.wait()
+                    if len(wav) == chunk0_len:
+                        try:
+                            release_slow0.wait(timeout=10.0)
+                        finally:
+                            slow0_exited.set()
+                        return AsrResult(text="late", provider="openrouter", model="stt", latency_ms=300)
+                    fail1_tid_box.append(threading.get_ident())
+                    grace_fail_clock.advance(0.010)
+                    fail1_raising.set()
+                    raise AsrError("chunk1 fast boom", retry_kind="never")
+
+            st_grace_fail = _Stage1State(t_total0=grace_fail_clock())
+            try:
+                with mock.patch.object(dp_mod, "ASR_CHUNK_ABORT_GRACE_SEC", 0.02):
+                    with self.assertRaises(AsrError) as cm_grace_fail:
+                        _transcribe_wav_chunks(
+                            two_wav,
+                            eff_asr=_Slow0Fail1ConcurrentStub(),  # type: ignore[arg-type]
+                            asr_ctx=None,
+                            floor_dbfs=-50.0,
+                            max_chunk_sec=2.0,
+                            state_out=st_grace_fail,
+                            clock_fn=_grace_fail_clock_fn,
+                        )
+                self.assertEqual(st_grace_fail.asr_chunk_ms, (260, 10))
+                self.assertEqual(getattr(cm_grace_fail.exception, "_asr_chunk_ms", ()), (260, 10))
+            finally:
+                release_slow0.set()
+                self.assertTrue(slow0_exited.wait(timeout=2.0))
+
+            # 4c. 2-way concurrent outer cancel where chunk 1 exits immediately and chunk 0 exceeds
+            #     the abort grace window -> asr_chunk_ms preserves [chunk0_wait_ms, chunk1_ms] on
+            #     BOTH _Stage1State and OperationCancelled._asr_chunk_ms.
+            grace_cancel_clock = _FakeClock(500.0)
+            cancel_barrier = threading.Barrier(2, timeout=2.0)
+            cancel1_raising = threading.Event()
+            cancel1_timed = threading.Event()
+            cancel1_tid_box: list[int] = []
+            release_cancel0 = threading.Event()
+            cancel0_exited = threading.Event()
+            outer_cancel_tok = CancelToken()
+
+            def _grace_cancel_clock_fn() -> float:
+                tid = threading.get_ident()
+                if tid == main_tid and cancel1_timed.is_set():
+                    with grace_cancel_clock._lock:
+                        grace_cancel_clock.now = 500.260
+                    return 500.260
+                val = grace_cancel_clock()
+                if cancel1_raising.is_set() and cancel1_tid_box and tid == cancel1_tid_box[0]:
+                    cancel1_timed.set()
+                return val
+
+            class _Slow0CancelConcurrentStub:
+                provider_name = "openrouter"
+                max_chunk_sec = None
+
+                def transcribe(self, wav: bytes, **_kw: object) -> AsrResult:
+                    cancel_barrier.wait()
+                    if len(wav) == chunk0_len:
+                        try:
+                            release_cancel0.wait(timeout=10.0)
+                        finally:
+                            cancel0_exited.set()
+                        return AsrResult(text="late", provider="openrouter", model="stt", latency_ms=300)
+                    cancel1_tid_box.append(threading.get_ident())
+                    grace_cancel_clock.advance(0.008)
+                    cancel1_raising.set()
+                    outer_cancel_tok.cancel("cancelled")
+                    raise OperationCancelled("cancelled")
+
+            st_grace_cancel = _Stage1State(t_total0=grace_cancel_clock())
+            try:
+                with mock.patch.object(dp_mod, "ASR_CHUNK_ABORT_GRACE_SEC", 0.02):
+                    with self.assertRaises(OperationCancelled) as cm_grace_cancel:
+                        _transcribe_wav_chunks(
+                            two_wav,
+                            eff_asr=_Slow0CancelConcurrentStub(),  # type: ignore[arg-type]
+                            asr_ctx=None,
+                            floor_dbfs=-50.0,
+                            max_chunk_sec=2.0,
+                            cancel_token=outer_cancel_tok,
+                            state_out=st_grace_cancel,
+                            clock_fn=_grace_cancel_clock_fn,
+                        )
+                self.assertEqual(st_grace_cancel.asr_chunk_ms, (260, 8))
+                self.assertEqual(getattr(cm_grace_cancel.exception, "_asr_chunk_ms", ()), (260, 8))
+            finally:
+                release_cancel0.set()
+                self.assertTrue(cancel0_exited.wait(timeout=2.0))
+
+            # 5. Empty chunk_ms omitted from build_pipeline_summary; diag.jsonl round-trip intact
+            summ_empty = build_pipeline_summary(
+                3, PipelineResult(ok=False, seq_id=3, skipped_reason="too_short")
+            )
+            self.assertNotIn("asr_chunk_ms", summ_empty)
+
+            rows = read_diag_history(rt, limit=5)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["asr_chunk_ms"], [15])
+            self.assertEqual(rows[1]["asr_chunk_ms"], [85, 15])
+
+            # 6. diagnose._sanitize_diag_record allowlist keeps non-negative ints and drops invalid entries
+            san = _sanitize_diag_record(
+                {"asr_chunk_ms": [120, True, False, -5, "bad", 3.5, 450]},
+                lambda s: s,
+            )
+            self.assertEqual(san["asr_chunk_ms"], [120, 0, 450])
+            san_empty = _sanitize_diag_record({"asr_chunk_ms": [True, "x"]}, lambda s: s)
+            self.assertNotIn("asr_chunk_ms", san_empty)
+
 
 if __name__ == "__main__":
     unittest.main()

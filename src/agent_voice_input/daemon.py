@@ -163,6 +163,7 @@ from .hud import (
     format_max_duration_warn_hud_text,
     format_missing_asr_key_hud_text,
     format_refiner_fallback_hud_text,
+    format_single_hop_hud_text,
     format_starting_mic_hud_text,
     format_tap_mode_hint_hud_text,
     format_too_short_hud_text,
@@ -2064,6 +2065,17 @@ class VoiceInputDaemon:
     def _redact(self, exc: Exception) -> str:
         return self._redact_str(str(exc))
 
+    def _single_hop_hud_text_locked(self) -> str:
+        if (
+            _is_single_hop_asr_provider(self.asr_provider)
+            and not self.cfg.refiner.force_on_single_hop
+        ):
+            lang = _resolve_effective_ui_language(
+                self.cfg, env=self.env, platform=self.platform
+            )
+            return format_single_hop_hud_text(lang)
+        return ""
+
     def _derive_main_hud_locked(self) -> MainHudState:
         capture_silent = (
             self._stopping_silent_hud
@@ -2077,6 +2089,7 @@ class VoiceInputDaemon:
             startup_text=self._startup_hud_text,
             visible_bg_stage=self._derive_bg_stage_locked(visible_only=True),
             visible_bg_count=self._visible_inflight_count_locked(),
+            single_hop_hud_text=self._single_hop_hud_text_locked(),
         )
 
     def _sync_hud(

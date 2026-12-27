@@ -483,6 +483,14 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
         clean["asr_chunk_secs"] = [
             float(x) for x in rec["asr_chunk_secs"] if isinstance(x, (int, float)) and not isinstance(x, bool)
         ]
+    if "asr_chunk_ms" in rec and isinstance(rec["asr_chunk_ms"], list):
+        clean_chunk_ms = [
+            max(0, int(x))
+            for x in rec["asr_chunk_ms"]
+            if isinstance(x, int) and not isinstance(x, bool)
+        ]
+        if clean_chunk_ms:
+            clean["asr_chunk_ms"] = clean_chunk_ms
     if "asr_retry_reasons" in rec and isinstance(rec["asr_retry_reasons"], (list, tuple)):
         clean_reasons: list[str] = []
         for raw_reason in rec["asr_retry_reasons"]:

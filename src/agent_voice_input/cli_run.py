@@ -284,6 +284,9 @@ def _run_wav_or_live(
                 asr_chunk_secs_err = getattr(exc, "_asr_chunk_secs", ())
                 if asr_chunk_secs_err:
                     err_rec["asr_chunk_secs"] = list(asr_chunk_secs_err)
+            asr_chunk_ms_err = getattr(exc, "_asr_chunk_ms", ())
+            if asr_chunk_ms_err:
+                err_rec["asr_chunk_ms"] = [max(0, int(x)) for x in asr_chunk_ms_err]
             asr_retries_err = max(
                 int(getattr(exc, "_asr_retries", 0) or 0),
                 int(getattr(exc, "retries_used", 0) or 0),

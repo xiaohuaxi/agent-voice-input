@@ -556,7 +556,7 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
 
         proj = data["project"]
         self.assertEqual(proj["name"], "agent-voice-input")
-        self.assertEqual(proj["version"], "0.32.3")
+        self.assertEqual(proj["version"], "0.32.4")
         self.assertEqual(proj["requires-python"], ">=3.10")
         self.assertEqual(proj["license"], "Apache-2.0")
         self.assertEqual(
@@ -2014,7 +2014,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         with mock.patch("sys.stdout", ver_buf), self.assertRaises(SystemExit) as ver_exit:
             parser.parse_args(["--version"])
         self.assertEqual(ver_exit.exception.code, 0)
-        self.assertEqual(ver_buf.getvalue().strip(), "agent-voice-input 0.32.3")
+        self.assertEqual(ver_buf.getvalue().strip(), "agent-voice-input 0.32.4")
 
         # Offline _cmd_doctor verification: displays resolved provider/model/api/effort and NEVER leaks raw secrets
         with tempfile.TemporaryDirectory() as td:
@@ -2505,9 +2505,11 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             finally:
                 daemon.close()
 
-        # 2. Single-hop ASR (e.g. OpenRouter ChatAudioAsrProvider / Gemini without force_on_single_hop) skips 'refining' HUD cleanly
+        # 2. Single-hop ASR (e.g. OpenRouter ChatAudioAsrProvider / Gemini without force_on_single_hop)
+        #    reuses the purple 'refining' HUD capsule while keeping internal daemon.state == 'recognizing'
+        #    and skipping Stage 2 refinement cleanly.
         in_asr.clear()
-        release_asr.set()
+        release_asr.clear()
         with tempfile.TemporaryDirectory() as td_sh:
             plat_sh = _FakePlatform()
             cfg_sh = Config(refiner=RefinerConfig(provider="chatgpt", force_on_single_hop=False))
@@ -2524,13 +2526,19 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             try:
                 daemon_sh.handle_trigger("toggle")
                 daemon_sh._last_trigger_ts = -1e9
-                daemon_sh.handle_trigger("toggle")
+                r_stop_sh = daemon_sh.handle_trigger("toggle")
+                self.assertEqual(r_stop_sh["state"], "recognizing")
+                self.assertTrue(in_asr.wait(timeout=2.0))
+                self.assertEqual(daemon_sh.handle_control({"cmd": "status"})["state"], "recognizing")
+                self.assertEqual(plat_sh.huds, ["recording", "refining"])
+                release_asr.set()
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and daemon_sh.state != "idle":
                     time.sleep(0.02)
-                self.assertEqual(plat_sh.huds, ["recording", "recognizing", "done"])
-                self.assertNotIn("refining", plat_sh.huds)
+                self.assertEqual(plat_sh.huds, ["recording", "refining", "done"])
+                self.assertNotIn("recognizing", plat_sh.huds)
             finally:
+                release_asr.set()
                 daemon_sh.close()
 
         # 2b. Summary telemetry records asr_retries, refiner_retries & redacted refiner_warning;
@@ -14836,6 +14844,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         self.assertEqual(len(parent_tok._hooks), 0, "child token hook must unlink from parent on exit")
 
         # 2. Bounded convergence even when a stubborn sibling ignores cancellation (no wait=True hang).
+        from agent_voice_input.daemon_pipeline import _Stage1State
+
         stuck_barrier = threading.Barrier(2, timeout=2.0)
         release_stuck = threading.Event()
         stuck_exited = threading.Event()
@@ -14868,6 +14878,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 stuck_barrier.wait()
                 raise AsrError("HTTP 500 boom")
 
+        st_stubborn = _Stage1State(t_total0=time.monotonic())
         try:
             t1 = time.monotonic()
             with self.assertRaises(AsrError) as cm_stubborn:
@@ -14878,10 +14889,13 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     floor_dbfs=-50.0,
                     max_chunk_sec=2.1,
                     cancel_token=parent_tok,
+                    state_out=st_stubborn,
                 )
             self.assertLess(time.monotonic() - t1, 2.0)
             self.assertIn("HTTP 500 boom", str(cm_stubborn.exception))
             self.assertFalse(parent_tok.is_cancelled())
+            self.assertEqual(len(st_stubborn.asr_chunk_ms), 2)
+            self.assertEqual(getattr(cm_stubborn.exception, "_asr_chunk_ms", ()), st_stubborn.asr_chunk_ms)
         finally:
             release_stuck.set()
             self.assertTrue(stuck_exited.wait(timeout=2.0))

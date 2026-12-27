@@ -24,7 +24,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
        -> RMS normalize (-20 dBFS, <=40 dB gain, 0.99 peak limit)
   2. Stage 1 (`daemon_pipeline.py`, serialized by `_stage1_lock`):
        origin probe -> `SessionTracker` context + hotwords
-       -> split >180s (300s OpenRouter / 115s DeepSeek / 610s other single-hop; 180s serial for codex-cli) WAV -> parallel ASR (<=2 chunks; serial 1 for codex-cli)
+       -> split >180s (300s OpenRouter / 115s DeepSeek / 610s single-hop incl. codex-cli 32 kbps MP3; 180s serial WAV fallback on codex-cli if ffmpeg is absent or MP3 encoding fails) WAV -> parallel ASR (<=2 chunks; serial 1 for codex-cli)
   3. Stage 2 (`refiner*.py`, concurrent outside `_stage1_lock`):
        skip if `refiner.provider=off` or single-hop (unless `force_on_single_hop`)
        -> prefix-cached LLM refinement (raw Stage 1 fallback on error)
