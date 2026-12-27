@@ -5269,13 +5269,27 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 from agent_voice_input.daemon import _QueuedUtterance
                 from agent_voice_input.http_transport import CancelToken
 
-                t_a = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="winmm", origin_win=origin, cancel_token=CancelToken())
+                t_a = _QueuedUtterance(
+                    seq_id=1,
+                    raw_wav=b"",
+                    audio_source="winmm",
+                    origin_win=origin,
+                    enqueued_ts=daemon_ab.clock_fn(),
+                    cancel_token=CancelToken(),
+                )
                 out_a = daemon_ab._deliver_for_utterance(t_a, "第一句A", origin)
                 self.assertTrue(out_a.pasted and out_a.used_clipboard_paste)
                 # Advance only 30ms (< 1200ms WSL restore settle window) then deliver drifted utterance B
                 now_t[0] += 0.03
                 drifted_b = ForegroundWindow(hwnd=321, process="WindowsTerminal", title="codex", origin_drifted=True)
-                t_b = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="winmm", origin_win=drifted_b, cancel_token=CancelToken())
+                t_b = _QueuedUtterance(
+                    seq_id=2,
+                    raw_wav=b"",
+                    audio_source="winmm",
+                    origin_win=drifted_b,
+                    enqueued_ts=daemon_ab.clock_fn(),
+                    cancel_token=CancelToken(),
+                )
                 out_b = daemon_ab._deliver_for_utterance(t_b, "切窗句B", drifted_b)
                 self.assertFalse(out_b.pasted)
                 self.assertTrue(out_b.clipboard)
@@ -10076,6 +10090,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     raw_wav=voiced,
                     audio_source="mock",
                     origin_win=ForegroundWindow(1, "WindowsTerminal.exe", "term"),
+                    enqueued_ts=daemon.clock_fn(),
                     no_paste=False,
                     silent_hud=True,
                     stage="refining",
@@ -10087,6 +10102,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     raw_wav=voiced,
                     audio_source="mock",
                     origin_win=ForegroundWindow(1, "WindowsTerminal.exe", "term"),
+                    enqueued_ts=daemon.clock_fn(),
                     no_paste=False,
                     silent_hud=False,
                 )
@@ -10095,6 +10111,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     raw_wav=voiced,
                     audio_source="mock",
                     origin_win=ForegroundWindow(1, "WindowsTerminal.exe", "term"),
+                    enqueued_ts=daemon.clock_fn(),
                     no_paste=False,
                     silent_hud=False,
                 )

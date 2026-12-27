@@ -204,6 +204,7 @@ def _run_daemon_turn(
         raw_wav=wav_bytes,
         audio_source="fake",
         origin_win=win,
+        enqueued_ts=daemon.clock_fn(),
         cancel_token=CancelToken(),
         no_paste=no_paste,
         silent_hud=silent_hud,

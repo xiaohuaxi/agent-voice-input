@@ -1555,7 +1555,11 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 err_buf = io.StringIO()
                 with mock.patch("sys.stderr", err_buf):
                     task_402 = _QueuedUtterance(
-                        seq_id=11, raw_wav=b"", audio_source="test", origin_win=ForegroundWindow()
+                        seq_id=11,
+                        raw_wav=b"",
+                        audio_source="test",
+                        origin_win=ForegroundWindow(),
+                        enqueued_ts=daemon.clock_fn(),
                     )
                     st_402 = _Stage1State(
                         t_total0=0.0,
@@ -1579,7 +1583,11 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                     daemon._publish_utterance_outcome(task_402, st_402, (summary_402, "error_retry", 0, ""))
 
                     task_partial = _QueuedUtterance(
-                        seq_id=12, raw_wav=b"", audio_source="test", origin_win=ForegroundWindow()
+                        seq_id=12,
+                        raw_wav=b"",
+                        audio_source="test",
+                        origin_win=ForegroundWindow(),
+                        enqueued_ts=daemon.clock_fn(),
                     )
                     st_partial = _Stage1State(t_total0=0.0, win=ForegroundWindow())
                     summary_partial = {
@@ -1595,7 +1603,11 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                     )
 
                     task_ok = _QueuedUtterance(
-                        seq_id=13, raw_wav=b"", audio_source="test", origin_win=ForegroundWindow()
+                        seq_id=13,
+                        raw_wav=b"",
+                        audio_source="test",
+                        origin_win=ForegroundWindow(),
+                        enqueued_ts=daemon.clock_fn(),
                     )
                     st_ok = _Stage1State(t_total0=0.0, win=ForegroundWindow())
                     daemon._publish_utterance_outcome(
@@ -1628,7 +1640,11 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 #    abort _publish_utterance_outcome or drop the failure HUD (P2-3).
                 plat.hud_calls.clear()
                 task_rot = _QueuedUtterance(
-                    seq_id=14, raw_wav=b"", audio_source="test", origin_win=ForegroundWindow()
+                    seq_id=14,
+                    raw_wav=b"",
+                    audio_source="test",
+                    origin_win=ForegroundWindow(),
+                    enqueued_ts=daemon.clock_fn(),
                 )
                 st_rot = _Stage1State(t_total0=0.0, win=ForegroundWindow())
                 with mock.patch.object(
