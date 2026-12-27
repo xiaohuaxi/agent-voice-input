@@ -154,7 +154,7 @@ MAX_SKIPPED_BY_MODULE: dict[str, int] = {
     "tests.test_asr_and_session": 4,  # 3 POSIX /proc/flock/Ghostty + 1 optional git.exe test
     "tests.test_refiner_and_daemon": 1,  # POSIX AF_UNIX SHUT_WR vs close() test
     "tests.test_remote_ssh_windows": 2,  # POSIX process-group / ControlPersist regressions
-    "tests.test_transcribe": 3,  # 2 POSIX SIGTERM/os.pipe() + 1 optional host ffmpeg test
+    "tests.test_transcribe": 4,  # 2 POSIX SIGTERM/os.pipe() + 2 optional host ffmpeg tests
     "tests.test_integrate": 2,  # POSIX sh -c hook / dotfiles symlink tests
     "tests.test_cli_pipeline_diagnose_v010": 3,  # POSIX fcntl/AF_UNIX, remote-title-hook.sh/pty, LC_ALL=C surrogate
     "tests.test_runtime_v010_2": 2,  # POSIX daemon.lock fcntl/AF_UNIX/symlink + session registry /proc/fcntl prune

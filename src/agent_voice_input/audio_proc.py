@@ -2034,6 +2034,7 @@ def _run_bounded_ffmpeg_decode(
     *,
     whitelist: str,
     input_args: Sequence[str],
+    filter_args: tuple[str, ...] = (),
     max_pcm_bytes: int,
     step_deadline: float,
     safe_env: Mapping[str, str],
@@ -2052,6 +2053,7 @@ def _run_bounded_ffmpeg_decode(
         exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-err_detect", "explode",
         "-protocol_whitelist", whitelist, *input_args,
         "-map", "0:a:0", "-vn", "-sn", "-dn",
+        *filter_args,
         "-ac", str(TARGET_CHANNELS), "-ar", str(TARGET_SAMPLE_RATE),
         "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
     ]
@@ -2247,8 +2249,14 @@ def decode_audio_bytes_to_wav(
         if fmt == "webm_opus"
         else ("-f", demuxer, "-i", "pipe:0")
     )
+    # Scope asetpts=N/SR/TB strictly to webm_opus: browser MediaRecorder WebM/Opus SimpleBlocks
+    # can carry duplicate or slightly backwards relative timestamps, and single-track Opus
+    # decodes at a fixed 48 kHz so the filtergraph never reconfigures. Formats such as MP3 can
+    # change sample rate or channel layout mid-stream, which reinitializes the filtergraph and
+    # resets N to 0 in asetpts, causing non-monotonic DTS errors on valid streams.
+    filter_args: tuple[str, ...] = ("-af", "asetpts=N/SR/TB") if fmt == "webm_opus" else ()
     pcm = _run_bounded_ffmpeg_decode(
-        exe, whitelist="pipe", input_args=input_args,
+        exe, whitelist="pipe", input_args=input_args, filter_args=filter_args,
         max_pcm_bytes=max_pcm_bytes, step_deadline=step_deadline, safe_env=safe_env,
         stdin_bytes=raw, eff_cancelled=eff_cancelled, cancel_token=cancel_token,
         clock_fn=clock_fn,

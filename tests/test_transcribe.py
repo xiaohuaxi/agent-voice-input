@@ -560,8 +560,11 @@ class TestBoundedAudioDecode(unittest.TestCase):
                 if fmt == "webm_opus":
                     self.assertIn("-fflags", cmd)
                     self.assertEqual(cmd[cmd.index("-fflags") + 1], "+noparse")
+                    self.assertIn("-af", cmd)
+                    self.assertEqual(cmd[cmd.index("-af") + 1], "asetpts=N/SR/TB")
                 else:
                     self.assertNotIn("-fflags", cmd)
+                    self.assertNotIn("-af", cmd)
                 self.assertIn("-map", cmd)
                 self.assertIn("-vn", cmd)
                 self.assertIn("-sn", cmd)
@@ -584,6 +587,7 @@ class TestBoundedAudioDecode(unittest.TestCase):
             out = audio_proc.decode_audio_bytes_to_wav(wav_44k, "wav", env=secret_env)
             self.assertTrue(out.startswith(b"RIFF"))
             self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("-f") + 1], "wav")
+            self.assertNotIn("-af", seen_cmds[-1])
 
         # mp4_aac: pipe:0 returns empty -> POSIX fallback to unlinked TemporaryFile + fd:
         mp4_cmds: list[list[str]] = []
@@ -606,6 +610,8 @@ class TestBoundedAudioDecode(unittest.TestCase):
             self.assertEqual(len(mp4_cmds), 2)
             self.assertEqual(mp4_cmds[0][mp4_cmds[0].index("-protocol_whitelist") + 1], "pipe")
             self.assertEqual(mp4_cmds[1][mp4_cmds[1].index("-protocol_whitelist") + 1], "pipe,fd")
+            self.assertNotIn("-af", mp4_cmds[0])
+            self.assertNotIn("-af", mp4_cmds[1])
             self.assertIn("-fd", mp4_cmds[1])
             self.assertEqual(len(mp4_fds[1]), 1)
 
@@ -638,6 +644,9 @@ class TestBoundedAudioDecode(unittest.TestCase):
         ):
             out = audio_proc.decode_audio_bytes_to_wav(b"ftypmp4...", "mp4_aac", env=secret_env)
             self.assertTrue(out.startswith(b"RIFF"))
+            self.assertEqual(len(win_cmds), 2)
+            self.assertNotIn("-af", win_cmds[0])
+            self.assertNotIn("-af", win_cmds[1])
             self.assertEqual(len(created_tmp), 1)
             self.assertFalse(os.path.exists(created_tmp[0]))
             self.assertFalse(os.path.exists(os.path.dirname(created_tmp[0])))
@@ -1069,6 +1078,127 @@ class TestBoundedAudioDecode(unittest.TestCase):
                     self.assertTrue(decoded_stream.startswith(b"RIFF"))
                     gate_s = audio_proc.process_wav(decoded_stream, reject_steady_noise=True)
                     self.assertTrue(gate_s.passed)
+
+    def test_real_ffmpeg_webm_opus_non_monotonic_dts_regression(self) -> None:
+        try:
+            ffmpeg_exe = audio_proc.resolve_ffmpeg_bin()
+        except audio_proc.AudioError:
+            self.skipTest("ffmpeg not installed on host")
+
+        def _read_ebml_vint(buf: bytes | bytearray, pos: int) -> tuple[int, int]:
+            b0 = buf[pos]
+            width = 1
+            mask = 0x80
+            while width <= 8 and not (b0 & mask):
+                width += 1
+                mask >>= 1
+            val = b0 & (mask - 1)
+            for k in range(1, width):
+                val = (val << 8) | buf[pos + k]
+            return val, pos + width
+
+        def _read_ebml_id(buf: bytes | bytearray, pos: int) -> tuple[int, int]:
+            b0 = buf[pos]
+            width = 1
+            mask = 0x80
+            while width <= 4 and not (b0 & mask):
+                width += 1
+                mask >>= 1
+            val = b0
+            for k in range(1, width):
+                val = (val << 8) | buf[pos + k]
+            return val, pos + width
+
+        wav = _make_speech_wav(1.0)
+        enc_webm = subprocess.run(
+            [
+                ffmpeg_exe, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "wav", "-i", "pipe:0", "-c:a", "libopus", "-f", "webm", "pipe:1",
+            ],
+            input=wav, capture_output=True, check=True,
+        ).stdout
+        baseline_wav = audio_proc.decode_audio_bytes_to_wav(enc_webm, "webm_opus", ffmpeg_bin=ffmpeg_exe)
+
+        # Mutate Matroska SimpleBlock (0xA3) relative timestamps inside the first Cluster
+        # to emulate browser MediaRecorder timestamp jitter (both duplicate and backwards steps).
+        mutated = bytearray(enc_webm)
+        cl_pos = mutated.find(b"\x1f\x43\xb6\x75")
+        self.assertGreaterEqual(cl_pos, 0)
+        cl_size, pos = _read_ebml_vint(mutated, cl_pos + 4)
+        unknown_sizes = {
+            0x7F, 0x3FFF, 0x1FFFFF, 0x0FFFFFFF,
+            0x07FFFFFFFF, 0x03FFFFFFFFFF, 0x01FFFFFFFFFFFF, 0x00FFFFFFFFFFFFFF,
+        }
+        cl_end = len(mutated) if cl_size in unknown_sizes else min(len(mutated), pos + cl_size)
+        ts_offsets: list[tuple[int, int]] = []
+        while pos < cl_end:
+            elem_id, after_id = _read_ebml_id(mutated, pos)
+            if elem_id == 0x1F43B675:
+                break
+            elem_size, data_start = _read_ebml_vint(mutated, after_id)
+            if elem_id == 0xA3:
+                _, tc_pos = _read_ebml_vint(mutated, data_start)
+                tc = struct.unpack_from(">h", mutated, tc_pos)[0]
+                ts_offsets.append((tc_pos, tc))
+            pos = data_start + elem_size
+        self.assertGreaterEqual(len(ts_offsets), 12)
+
+        # Duplicate timestamp across blocks 4..6 and slight backward step at block 10 < block 9.
+        struct.pack_into(">h", mutated, ts_offsets[5][0], ts_offsets[4][1])
+        struct.pack_into(">h", mutated, ts_offsets[6][0], ts_offsets[4][1])
+        struct.pack_into(">h", mutated, ts_offsets[10][0], max(0, ts_offsets[9][1] - 1))
+        jittered_webm = bytes(mutated)
+
+        # Prove the fixture emits stderr without -af asetpts=N/SR/TB (tripping check_stderr=True).
+        raw_no_af = subprocess.run(
+            [
+                ffmpeg_exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-err_detect", "explode",
+                "-protocol_whitelist", "pipe", "-fflags", "+noparse", "-f", "webm", "-i", "pipe:0",
+                "-map", "0:a:0", "-vn", "-sn", "-dn",
+                "-ac", str(audio_proc.TARGET_CHANNELS), "-ar", str(audio_proc.TARGET_SAMPLE_RATE),
+                "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
+            ],
+            input=jittered_webm, capture_output=True,
+        )
+        self.assertTrue(bool(raw_no_af.stderr.strip()))
+
+        # With -af asetpts=N/SR/TB in decode_audio_bytes_to_wav, decoding succeeds cleanly
+        # and preserves exact PCM length and audio bytes from the unmodified stream.
+        decoded_wav = audio_proc.decode_audio_bytes_to_wav(jittered_webm, "webm_opus", ffmpeg_bin=ffmpeg_exe)
+        self.assertTrue(decoded_wav.startswith(b"RIFF"))
+        self.assertEqual(len(decoded_wav), len(baseline_wav))
+        self.assertEqual(decoded_wav, baseline_wav)
+        gate = audio_proc.process_wav(decoded_wav, reject_steady_noise=True)
+        self.assertTrue(gate.passed)
+
+        # Mid-stream parameter-change MP3 regressions: concatenated raw MPEG frames changing
+        # channel layout (44.1 kHz stereo -> 44.1 kHz mono) or sample rate (44.1 kHz stereo ->
+        # 48 kHz stereo) must decode cleanly without triggering filtergraph asetpts resets.
+        def _encode_raw_mp3(sample_rate: int, channels: int) -> bytes:
+            seg_wav = _make_speech_wav(0.6, sample_rate=sample_rate, channels=channels)
+            return subprocess.run(
+                [
+                    ffmpeg_exe, "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-f", "wav", "-i", "pipe:0",
+                    "-c:a", "libmp3lame", "-b:a", "128k",
+                    "-write_xing", "0", "-id3v2_version", "0",
+                    "-f", "mp3", "pipe:1",
+                ],
+                input=seg_wav, capture_output=True, check=True,
+            ).stdout
+
+        mp3_44k_stereo = _encode_raw_mp3(44100, 2)
+        mp3_44k_mono = _encode_raw_mp3(44100, 1)
+        mp3_48k_stereo = _encode_raw_mp3(48000, 2)
+        for label, concat_mp3 in (
+            ("mp3_44k_stereo_to_44k_mono", mp3_44k_stereo + mp3_44k_mono),
+            ("mp3_44k_stereo_to_48k_stereo", mp3_44k_stereo + mp3_48k_stereo),
+        ):
+            with self.subTest(case=label):
+                decoded_mp3_wav = audio_proc.decode_audio_bytes_to_wav(concat_mp3, "mp3", ffmpeg_bin=ffmpeg_exe)
+                self.assertTrue(decoded_mp3_wav.startswith(b"RIFF"))
+                gate_mp3 = audio_proc.process_wav(decoded_mp3_wav, reject_steady_noise=True)
+                self.assertTrue(gate_mp3.passed)
 
     def test_encode_wav_to_mp3_bytes_filters_child_env_credentials(self) -> None:
         """M8 + R1-8: encode_wav_to_mp3_bytes must pass explicit non-empty filtered env preserving PATH."""

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.11] - 2026-12-27
+
+### Fixed
+- **Monotonic PTS regeneration for WebM/Opus bounded decode (`audio_proc.py`, `tests/test_transcribe.py`, `scripts/run_windows_ci_tests.py`)**:
+  - Applied `-af asetpts=N/SR/TB` exclusively to `webm_opus` in `decode_audio_bytes_to_wav()` (via `_run_bounded_ffmpeg_decode(..., filter_args=...)`), preventing browser `MediaRecorder` WebM/Opus duplicate or slightly backwards relative SimpleBlock timestamps from triggering false-positive `s16le` muxer non-monotonic DTS stderr failures, while leaving other formats such as MP3 untouched so mid-stream sample-rate or channel-layout changes do not reinitialize the filtergraph and reset `N`.
+  - Added host-`ffmpeg` regression tests covering synthesized Matroska SimpleBlock duplicate/backwards timestamp jitter (verifying exact PCM byte parity with the unmodified stream) and concatenated mid-stream parameter-change MP3 streams, and aligned `MAX_SKIPPED_BY_MODULE["tests.test_transcribe"]` in `scripts/run_windows_ci_tests.py` (`3 -> 4`).
+
 ## [0.30.10] - 2026-12-27
 
 ### Changed
