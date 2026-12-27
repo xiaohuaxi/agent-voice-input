@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-27
+
+### Added
+- **Inline hotword `set_case` in-place casing update (`inline_hotwords.py`, `hotwords_edit.py`, `hotwords.py`, `daemon_pipeline.py`, `diagnose.py`, `docs/architecture/hotwords.md`)**:
+  - Added the `set_case` inline hotword operation to update the canonical letter casing of an existing `personal.txt` entry in place (`_replace_term_case_in_place`) while preserving `!` pins, `<-` mishearing aliases, inline comments, and line endings, and surfacing `old→new` feedback in HUD toasts.
+  - Added anti-deletion folding and conflict guardrails: safe same-term `remove_term + add_term` pairs fold into `set_case` without stripping entry metadata (recording informational `folded_remove_add`, excluded from `INLINE_HW_REJECT` diagnostic flags in `diagnose.py`); contradictory op combinations or alias collisions fail closed with `conflict`; and `validate_hotword_term()` rejects terms starting with the reserved `\!` file escape prefix.
+
+### Changed
+- **Inline hotword prompt wording & anti-code-discussion guardrails (`prompts.py`)**:
+  - Unified colloquial dictionary references (`词库/个人词库/默认词库/热词库/术语库`, hotwords/personal/default dictionary) to map to personal hotwords while explicitly blocking code/config/built-in/prompt discussions and bare casing remarks from falsely triggering `set_case` or other dictionary mutations.
+
+### Fixed
+- **Stage 1 Pass 2 personal overflow casing precedence (`hotwords_budget.py`, `docs/architecture/hotwords.md`)**:
+  - When a Stage 1 `agent`-mode dynamic reserve candidate collides case-insensitively with an overflowed `personal.txt` entry, Pass 2 now promotes it using the personal dictionary's preferred casing while preserving dynamic reserve slot accounting.
+
 ## [0.30.11] - 2026-12-27
 
 ### Fixed

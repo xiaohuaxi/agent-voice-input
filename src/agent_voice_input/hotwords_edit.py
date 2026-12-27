@@ -349,6 +349,71 @@ def _unpin_raw_line_in_place(raw_line: str) -> str:
     return f"{leading_ws}{rest}{line_eol}"
 
 
+def _replace_term_case_in_place(raw_line: str, new_term: str) -> str:
+    """Replace only the canonical term token on a valid line, preserving pin/escape, raw aliases, comments, and EOL.
+
+    Falls back to ``_rewrite_raw_line_with_entry`` if unusual escaping or whitespace prevents exact in-place slicing.
+    """
+    parsed = _parse_valid_edit_line(raw_line)
+    if parsed is None:
+        return raw_line
+    canon_term, parsed_aliases, parsed_pinned = parsed
+    if canon_term == new_term:
+        return raw_line
+
+    body, line_eol = _split_line_body_and_eol(raw_line)
+    leading_len = len(body) - len(body.lstrip(" "))
+    leading_ws = body[:leading_len]
+    content = body[leading_len:]
+
+    m_comment = _INLINE_COMMENT_RE.search(content)
+    if m_comment is not None:
+        entry_part = content[: m_comment.start()]
+        comment_suffix = content[m_comment.start() :]
+    else:
+        entry_part = content
+        comment_suffix = ""
+
+    if _ALIAS_SEPARATOR in entry_part:
+        left_part, alias_body = entry_part.split(_ALIAS_SEPARATOR, 1)
+        alias_suffix = f"{_ALIAS_SEPARATOR}{alias_body}"
+    else:
+        left_part = entry_part
+        alias_suffix = ""
+
+    pos = 0
+    if left_part.startswith("!"):
+        pos = 1
+        while pos < len(left_part) and left_part[pos] == " ":
+            pos += 1
+    if left_part[pos:].startswith(r"\!"):
+        pos += 1
+
+    prefix = left_part[:pos]
+    remainder = left_part[pos:]
+    term_slice = remainder.rstrip(" ")
+    trailing_ws = remainder[len(term_slice) :]
+
+    if term_slice == canon_term:
+        candidate = f"{leading_ws}{prefix}{new_term}{trailing_ws}{alias_suffix}{comment_suffix}{line_eol}"
+        reparsed = _parse_valid_edit_line(candidate)
+        if reparsed is not None and reparsed == (new_term, parsed_aliases, parsed_pinned):
+            return candidate
+
+    fallback = _rewrite_raw_line_with_entry(
+        raw_line,
+        HotwordEntry(term=new_term, aliases=parsed_aliases, pinned=parsed_pinned),
+    )
+    reparsed_fallback = _parse_valid_edit_line(fallback)
+    if reparsed_fallback is not None and reparsed_fallback == (
+        new_term,
+        parsed_aliases,
+        parsed_pinned,
+    ):
+        return fallback
+    return raw_line
+
+
 def _parse_edit_line_raw_parts(raw_line: str) -> tuple[str, tuple[str, ...], bool] | None:
     """Parse a physical line into ``(canon_term, raw_alias_tokens, pinned)`` without dropping self-aliases."""
     body, _ = _split_line_body_and_eol(raw_line)

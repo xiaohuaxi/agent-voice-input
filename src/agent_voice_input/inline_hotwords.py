@@ -36,7 +36,7 @@ HOTWORD_OPS_OPEN: str = "<avi_hotword_ops>"
 HOTWORD_OPS_CLOSE: str = "</avi_hotword_ops>"
 MAX_INLINE_HOTWORD_OPS: int = 5
 VALID_INLINE_HOTWORD_OPS: frozenset[str] = frozenset(
-    {"add_term", "add_alias", "remove_term", "remove_alias"}
+    {"add_term", "add_alias", "set_case", "remove_term", "remove_alias"}
 )
 SECRET_REJECTED_REASON: str = "secret_detected"
 SECRET_REJECTED_TOAST: str = "含敏感信息，已跳过词库写入"
@@ -65,6 +65,7 @@ INLINE_HOTWORD_REASON_CODES: frozenset[str] = frozenset(
         "short_ascii_alias",
         "self_alias",
         "ungrounded",
+        "folded_remove_add",
         "suppress_unreadable",
         "suppressed",
         "conflict",
@@ -642,13 +643,14 @@ def _validate_and_fold_ops(
     validated: list[InlineHotwordOp] = []
     rejected: list[str] = []
     reason_codes: list[str] = []
+    rejected_paired_lows: set[str] = set()
 
-    # Deliberate design exception: ``add_term.term`` and ``add_alias.term`` are intentionally
-    # NOT required to appear verbatim in ``asr_draft`` because Stage 1 ASR frequently garbles
-    # the canonical spelling (e.g. "PyZerokit", "headless", "KestrelDB") that the Stage 2 model
-    # restores from speech/context. By contrast, ``add_alias.alias``, ``remove_term.term``,
-    # ``remove_alias.term``, and ``remove_alias.alias`` MUST be strictly grounded in
-    # ``asr_draft + recent_utterances`` (ASCII word-bounded + CJK substring).
+    # Deliberate design exception: ``add_term.term``, ``add_alias.term``, and ``set_case.term``
+    # are intentionally NOT required to appear verbatim in ``asr_draft`` because Stage 1 ASR
+    # frequently garbles the canonical spelling (e.g. "PyZerokit", "headless", "KestrelDB") that
+    # the Stage 2 model restores from speech/context. By contrast, ``add_alias.alias``,
+    # ``remove_term.term``, ``remove_alias.term``, and ``remove_alias.alias`` MUST be strictly
+    # grounded in ``asr_draft + recent_utterances`` (ASCII word-bounded + CJK substring).
     for idx, item in enumerate(raw_ops):
         if not isinstance(item, Mapping):
             rejected.append(f"op[{idx}]: expected object")
@@ -668,6 +670,11 @@ def _validate_and_fold_ops(
         try:
             term = hw.validate_hotword_term(raw_term)
         except ValueError as exc:
+            if op in ("add_term", "set_case"):
+                raw_low = raw_term.strip().lower()
+                rejected_paired_lows.add(raw_low)
+                if raw_low.startswith(r"\!"):
+                    rejected_paired_lows.add(raw_low[1:])
             rejected.append(f"op[{idx}]: invalid term ({exc})")
             reason_codes.append("invalid_term")
             continue
@@ -707,6 +714,13 @@ def _validate_and_fold_ops(
                 continue
             validated.append(InlineHotwordOp(op=op, term=term, alias=alias))
         else:
+            if op == "set_case":
+                raw_alias = item.get("alias")
+                if raw_alias is not None and (not isinstance(raw_alias, str) or raw_alias.strip()):
+                    rejected_paired_lows.add(term.lower())
+                    rejected.append(f"op[{idx}]: set_case does not accept alias")
+                    reason_codes.append("invalid_alias")
+                    continue
             if op == "remove_term" and not _is_text_grounded(
                 term, draft=draft, recent_utterances=recent_utterances
             ):
@@ -715,17 +729,95 @@ def _validate_and_fold_ops(
                 continue
             validated.append(InlineHotwordOp(op=op, term=term))
 
-    # Idempotent folding: drop redundant add_term when add_alias targets the same term (CI).
-    alias_add_terms = {o.term.lower() for o in validated if o.op == "add_alias"}
+    # Step A (before add_term + add_alias folding):
+    # - Forward remove_term(X) + add_term(x) with X.lower() == x.lower(), no same-case overlap
+    #   between remove_term and add_term sets, and no rejected set_case/add_term for that term_low
+    #   folds safely into set_case(x) without deleting metadata, recording "folded_remove_add".
+    # - Any contradictory pair (remove_term + set_case, remove_term + rejected set_case/add_term,
+    #   same-case remove_term + add_term, or reverse/interleaved order) rejects ALL ops for that
+    #   term_low (including add_alias/remove_alias) with "conflict" while keeping other terms' ops.
+    by_low_indices: dict[str, dict[str, list[int]]] = {}
+    all_indices_by_low: dict[str, list[int]] = {}
+    for i, op_obj in enumerate(validated):
+        low = op_obj.term.lower()
+        all_indices_by_low.setdefault(low, []).append(i)
+        if op_obj.op in ("remove_term", "add_term", "set_case"):
+            by_low_indices.setdefault(low, {}).setdefault(op_obj.op, []).append(i)
+
+    drop_indices: set[int] = set()
+    replace_with_set_case: dict[int, InlineHotwordOp] = {}
+    for low, kind_map in by_low_indices.items():
+        rm_idxs = kind_map.get("remove_term", ())
+        if not rm_idxs:
+            continue
+        add_idxs = kind_map.get("add_term", ())
+        sc_idxs = kind_map.get("set_case", ())
+        if sc_idxs or low in rejected_paired_lows:
+            drop_indices.update(all_indices_by_low[low])
+            rejected.append(f"conflict: remove_term + set_case/add_term for {low!r}")
+            reason_codes.append("conflict")
+            continue
+        if add_idxs:
+            if max(rm_idxs) < min(add_idxs):
+                rm_terms = {validated[i].term for i in rm_idxs}
+                add_terms = {validated[i].term for i in add_idxs}
+                if rm_terms.isdisjoint(add_terms):
+                    target_term = validated[add_idxs[-1]].term
+                    drop_indices.update(rm_idxs)
+                    drop_indices.update(add_idxs[:-1])
+                    replace_with_set_case[add_idxs[-1]] = InlineHotwordOp(
+                        op="set_case", term=target_term
+                    )
+                    reason_codes.append("folded_remove_add")
+                    continue
+            drop_indices.update(all_indices_by_low[low])
+            rejected.append(f"conflict: remove_term + add_term for {low!r}")
+            reason_codes.append("conflict")
+
+    resolved: list[InlineHotwordOp] = []
+    for i, op_obj in enumerate(validated):
+        if i in drop_indices:
+            continue
+        resolved.append(replace_with_set_case.get(i, op_obj))
+
+    # Step B (idempotent folding & deterministic ordering):
+    # - Keep only the last set_case per term_low.
+    # - Drop redundant add_term when set_case or add_alias targets the same term_low.
+    # - Never fold set_case into add_alias; order set_case before add_alias for the same term_low.
+    last_set_case_idx: dict[str, int] = {}
+    alias_add_terms: set[str] = set()
+    for i, op_obj in enumerate(resolved):
+        low = op_obj.term.lower()
+        if op_obj.op == "set_case":
+            last_set_case_idx[low] = i
+        elif op_obj.op == "add_alias":
+            alias_add_terms.add(low)
+
     deduped: list[InlineHotwordOp] = []
     seen: set[tuple[str, str, str]] = set()
-    for op_obj in validated:
-        if op_obj.op == "add_term" and op_obj.term.lower() in alias_add_terms:
+    for i, op_obj in enumerate(resolved):
+        low = op_obj.term.lower()
+        if op_obj.op == "set_case" and i != last_set_case_idx[low]:
             continue
-        key = (op_obj.op, op_obj.term.lower(), op_obj.alias.lower())
+        if op_obj.op == "add_term" and (low in last_set_case_idx or low in alias_add_terms):
+            continue
+        key = (op_obj.op, low, op_obj.alias.lower())
         if key not in seen:
             seen.add(key)
             deduped.append(op_obj)
+
+    for low in last_set_case_idx:
+        if low not in alias_add_terms:
+            continue
+        sc_pos = next(
+            idx for idx, o in enumerate(deduped) if o.op == "set_case" and o.term.lower() == low
+        )
+        first_alias_pos = next(
+            idx for idx, o in enumerate(deduped) if o.op == "add_alias" and o.term.lower() == low
+        )
+        if sc_pos > first_alias_pos:
+            sc_op = deduped.pop(sc_pos)
+            deduped.insert(first_alias_pos, sc_op)
 
     return tuple(deduped), tuple(rejected), cap_inline_hotword_reasons(reason_codes)
 
@@ -949,6 +1041,7 @@ class InlineHotwordApplyResult:
     dry_run: bool
     added_terms: tuple[str, ...] = ()
     added_aliases: tuple[tuple[str, str], ...] = ()
+    updated_cases: tuple[tuple[str, str], ...] = ()
     removed_terms: tuple[str, ...] = ()
     removed_aliases: tuple[tuple[str, str], ...] = ()
     noop_items: tuple[str, ...] = ()
@@ -1069,12 +1162,14 @@ class _OpsApplyOutcome:
     suppress_error_items: tuple[str, ...]
     other_skipped_items: tuple[str, ...]
     reason_codes: tuple[str, ...] = ()
+    updated_cases: tuple[tuple[str, str], ...] = ()
 
     @property
     def has_mutation(self) -> bool:
         return bool(
             self.added_terms
             or self.added_aliases
+            or self.updated_cases
             or self.removed_terms
             or self.removed_aliases
         )
@@ -1092,6 +1187,7 @@ def _format_apply_toast(
     suppressed_items: Sequence[str],
     other_skipped_items: Sequence[str],
     suppress_error_items: Sequence[str] = (),
+    updated_cases: Sequence[tuple[str, str]] = (),
 ) -> str:
     verb = "将" if dry_run else "已"
     segments: list[str] = []
@@ -1099,6 +1195,9 @@ def _format_apply_toast(
     added_labels = [*added_terms, *(f"{t} <- {a}" for t, a in added_aliases)]
     if added_labels:
         segments.append(f"{verb}加入热词：{'、'.join(added_labels)}")
+    if updated_cases:
+        case_labels = [f"{old}→{new}" for old, new in updated_cases]
+        segments.append(f"{verb}改大小写：{'、'.join(case_labels)}")
     if removed_terms:
         segments.append(f"{verb}删除热词：{'、'.join(removed_terms)}")
     if removed_aliases:
@@ -1141,6 +1240,7 @@ def _apply_ops_in_memory(
 
     added_terms: list[str] = []
     added_aliases: list[tuple[str, str]] = []
+    updated_cases: list[tuple[str, str]] = []
     removed_terms: list[str] = []
     removed_aliases: list[tuple[str, str]] = []
     noop_items: list[str] = []
@@ -1173,6 +1273,71 @@ def _apply_ops_in_memory(
             continue
         term_low = term.lower()
         existing_entries = {e.term.lower(): e for e in cur_table.entries}
+
+        if op_name == "set_case":
+            if (op_item.alias or "").strip():
+                skipped_reasons.append(f"invalid_alias:{op_item.alias}")
+                reason_codes.append("invalid_alias")
+                other_skipped_items.append(term)
+                continue
+            existing = existing_entries.get(term_low)
+            if existing is not None:
+                old_term = existing.term
+                first_changed_old = ""
+                out_lines: list[str] = []
+                any_line_changed = False
+                for raw_line in lines:
+                    parsed = hwe._parse_valid_edit_line(raw_line)
+                    if parsed is not None and parsed[0].lower() == term_low and parsed[0] != term:
+                        rewritten = hwe._replace_term_case_in_place(raw_line, term)
+                        if rewritten != raw_line:
+                            any_line_changed = True
+                            if not first_changed_old:
+                                first_changed_old = parsed[0]
+                        out_lines.append(rewritten)
+                    else:
+                        out_lines.append(raw_line)
+                if not any_line_changed:
+                    noop_items.append(existing.term)
+                    reason_codes.append("duplicate")
+                    continue
+                lines = out_lines
+                display_old = old_term if old_term != term else first_changed_old
+                updated_cases.append((display_old, term))
+                _refresh_state()
+                continue
+
+            if suppress_unreliable:
+                skipped_reasons.append(f"suppress_unreadable:{term}")
+                reason_codes.append("suppress_unreadable")
+                suppress_error_items.append(term)
+                continue
+            if suppress_table.is_whole_suppressed(term):
+                skipped_reasons.append(f"suppressed_term:{term}")
+                reason_codes.append("suppressed")
+                suppressed_items.append(term)
+                continue
+            owners = cur_alias_owners.get(term_low)
+            if owners and any(o.lower() != term_low for o in owners):
+                skipped_reasons.append(f"conflict_with_alias:{term}")
+                reason_codes.append("conflict")
+                other_skipped_items.append(term)
+                continue
+            if len(existing_entries) + 1 > hw.HOTWORDS_MAX_ENTRIES:
+                skipped_reasons.append(f"entry_limit:{term}")
+                reason_codes.append("entry_limit")
+                other_skipped_items.append(term)
+                continue
+            _insert_line_at_tier_top(
+                lines,
+                hw.HotwordEntry(term=term, pinned=False).format_line(),
+                eol=eol,
+                target_tier=2,
+                existing_entries=existing_entries,
+            )
+            added_terms.append(term)
+            _refresh_state()
+            continue
 
         if op_name == "add_term":
             if suppress_unreliable:
@@ -1376,6 +1541,7 @@ def _apply_ops_in_memory(
         suppress_error_items=tuple(suppress_error_items),
         other_skipped_items=tuple(other_skipped_items),
         reason_codes=cap_inline_hotword_reasons(reason_codes),
+        updated_cases=tuple(updated_cases),
     )
 
 
@@ -1478,6 +1644,7 @@ def apply_inline_hotword_ops(
             dry_run=dry_run,
             added_terms=outcome.added_terms,
             added_aliases=outcome.added_aliases,
+            updated_cases=outcome.updated_cases,
             removed_terms=outcome.removed_terms,
             removed_aliases=outcome.removed_aliases,
             noop_items=outcome.noop_items,
@@ -1492,6 +1659,7 @@ def apply_inline_hotword_ops(
             dry_run=dry_run,
             added_terms=outcome.added_terms,
             added_aliases=outcome.added_aliases,
+            updated_cases=outcome.updated_cases,
             removed_terms=outcome.removed_terms,
             removed_aliases=outcome.removed_aliases,
             noop_items=outcome.noop_items,

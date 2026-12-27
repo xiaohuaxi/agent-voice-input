@@ -383,6 +383,10 @@ def validate_hotword_term(raw: str) -> str:
         raise ValueError(f"hotword {term!r} conflicts with section header syntax '[section]'")
     if term.startswith("#"):
         raise ValueError(f"hotword {term!r} cannot start with '#' (comment line prefix)")
+    if term.startswith(r"\!"):
+        raise ValueError(
+            f"hotword {term!r} cannot start with '\\!' (reserved file escape prefix for literal '!')"
+        )
     if _INLINE_COMMENT_RE.search(term):
         raise ValueError(f"hotword {term!r} cannot contain whitespace followed by '#' (inline comment syntax)")
     if _ALIAS_SEPARATOR in term:

@@ -205,6 +205,9 @@ def _format_inline_hotwords_info(rec: Mapping[str, Any]) -> str:
     return f"[{' '.join(bits)}]"
 
 
+_INLINE_HW_NON_REJECT_REASONS: frozenset[str] = frozenset({"folded_remove_add"})
+
+
 def _append_common_diag_flags(flags: list[str], rec: Mapping[str, Any]) -> None:
     """Append diagnostic clues that apply to both delivered-ok and failed/cancelled records."""
     if rec.get("recitation_rescued") is True:
@@ -228,11 +231,14 @@ def _append_common_diag_flags(flags: list[str], rec: Mapping[str, Any]) -> None:
         flags.append(f"QUEUE_WAIT({queue_wait_ms}ms)")
     hw_error = rec.get("inline_hotwords_error") is True
     hw_reasons = _extract_inline_hotword_reasons(rec)
+    excluded = (
+        _INLINE_HW_NON_REJECT_REASONS | {"write_error"}
+        if hw_error
+        else _INLINE_HW_NON_REJECT_REASONS
+    )
     if hw_error:
         flags.append("INLINE_HW_ERROR")
-        hw_reject_reasons = tuple(r for r in hw_reasons if r != "write_error")
-    else:
-        hw_reject_reasons = hw_reasons
+    hw_reject_reasons = tuple(r for r in hw_reasons if r not in excluded)
     if hw_reject_reasons:
         flags.append(f"INLINE_HW_REJECT({','.join(hw_reject_reasons)})")
 

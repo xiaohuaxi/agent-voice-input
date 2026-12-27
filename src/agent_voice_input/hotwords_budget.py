@@ -516,7 +516,7 @@ def project_stage1_hotwords(
 
     # Pass 1: personal primary quota (<= eff_max_terms - dyn_reserve, <= 70% chars)
     personal_overflow: list[str] = []
-    p_overflow_low: set[str] = set()
+    p_overflow_by_low: dict[str, str] = {}
     for raw_w in p_clean:
         w = _normalize_stage1_candidate(raw_w, spec, canonical_by_low)
         if w is None:
@@ -524,7 +524,7 @@ def project_stage1_hotwords(
             personal_dropped += 1
             continue
         w_low = w.lower()
-        if w_low in seen_out_low or w_low in p_overflow_low:
+        if w_low in seen_out_low or w_low in p_overflow_by_low:
             continue
         if _hard_reject(w):
             seen_out_low.add(w_low)
@@ -540,7 +540,7 @@ def project_stage1_hotwords(
             seen_out_low.add(w_low)
             personal_kept += 1
         else:
-            p_overflow_low.add(w_low)
+            p_overflow_by_low[w_low] = w
             personal_overflow.append(w)
 
     # Pass 2: dynamic reserve (<= dyn_reserve terms, bounded by ALL remaining chars)
@@ -554,6 +554,8 @@ def project_stage1_hotwords(
         w_low = w.lower()
         if w_low in seen_out_low or w_low in d_overflow_low:
             continue
+        if w_low in p_overflow_by_low:
+            w = p_overflow_by_low[w_low]
         if _hard_reject(w):
             seen_out_low.add(w_low)
             dropped.append(w)

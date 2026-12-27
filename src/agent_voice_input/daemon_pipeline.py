@@ -2790,6 +2790,7 @@ def _inline_hotwords_toast_hud_state(apply_res: InlineHotwordApplyResult) -> str
     if (
         apply_res.added_terms
         or apply_res.added_aliases
+        or apply_res.updated_cases
         or apply_res.removed_terms
         or apply_res.removed_aliases
         or apply_res.noop_items

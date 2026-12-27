@@ -3553,6 +3553,144 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
         for secret_text in ("SecretCanon", "LeakAlias", "把 SecretCanon"):
             self.assertNotIn(secret_text, serialized)
 
+    def test_set_case_hud_state_daemon_e2e_folded_remove_add_and_zero_diag_leak(self) -> None:
+        from agent_voice_input.daemon_pipeline import _inline_hotwords_toast_hud_state
+        from agent_voice_input.inline_hotwords import InlineHotwordApplyResult
+
+        # Direct HUD state helper check for updated_cases
+        self.assertEqual(
+            _inline_hotwords_toast_hud_state(
+                InlineHotwordApplyResult(
+                    applied=True,
+                    changed=True,
+                    dry_run=False,
+                    updated_cases=(("QidianChat", "qidianchat"),),
+                    toast_text="已改大小写：QidianChat→qidianchat",
+                )
+            ),
+            "done",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            personal = hw_dir / "personal.txt"
+            personal.write_text("!QidianChat <- 起点下载 # keep\nKeepOther\n", encoding="utf-8")
+
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=2),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            win = ForegroundWindow(hwnd=7, process="WeChat", bundle_id="com.tencent.xinWeChat", title="Chat")
+            plat = _ScriptedPlatform(win)
+
+            drafts = [
+                # Turn 1: direct set_case pure command on pinned + # keep term
+                "把默认词库里的起点下载改成全小写",
+                # Turn 2: folded remove_term + add_term (grounded) -> safe in-place set_case + folded_remove_add
+                "把默认词库里的 qidianchat 改成 QidianChat",
+                # Turn 3: contradictory remove_term + set_case -> rejected conflict, anti-swallow backfills draft, no delete
+                "删掉并且改大小写 QidianChat",
+            ]
+            asr = _SeqAsr(drafts)
+            turn_idx = {"n": 0}
+
+            def _responder(body: dict[str, Any]) -> str:
+                _ = body
+                i = turn_idx["n"]
+                turn_idx["n"] += 1
+                if i == 0:
+                    return _ops_tag({"op": "set_case", "term": "qidianchat"})
+                if i == 1:
+                    return _ops_tag(
+                        {"op": "remove_term", "term": "qidianchat"},
+                        {"op": "add_term", "term": "QidianChat"},
+                    )
+                return _ops_tag(
+                    {"op": "remove_term", "term": "QidianChat"},
+                    {"op": "set_case", "term": "qidianchat"},
+                )
+
+            now_box = [2000.0]
+            ref = OpenAIResponsesRefiner(
+                cfg,
+                env=env,
+                transport=lambda req: _sse_resp(_responder(json.loads(req.body.decode("utf-8")))),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=asr,
+                refiner=ref,
+                runtime_dir=rt_dir,
+                clock_fn=lambda: now_box[0],
+            )
+            wav = _make_voiced_wav()
+
+            forbidden_plaintexts = ("QidianChat", "qidianchat", "起点下载", "已改大小写")
+
+            def _assert_zero_leak_status_and_last_result() -> None:
+                last_json = json.dumps(daemon.last_result or {}, ensure_ascii=False)
+                status_json = json.dumps(daemon.handle_control({"cmd": "status"}), ensure_ascii=False)
+                for forbidden in forbidden_plaintexts:
+                    self.assertNotIn(forbidden, last_json)
+                    self.assertNotIn(forbidden, status_json)
+
+            # Turn 1: pure command set_case -> zero paste, HUD "done", toast shows casing change
+            _run_daemon_turn(daemon, wav, seq_id=1, win=win)
+            self.assertEqual(len(plat.deliver_calls), 0)
+            self.assertEqual(plat.clipboard_touched, 0)
+            self.assertEqual(personal.read_text(encoding="utf-8"), "!qidianchat <- 起点下载 # keep\nKeepOther\n")
+            toasts = [c for c in plat.hud_calls if c.get("layer") == "toast"]
+            self.assertEqual(len(toasts), 1)
+            self.assertEqual(toasts[-1]["state"], "done")
+            self.assertEqual(toasts[-1]["text"], "已改大小写：QidianChat→qidianchat")
+            self.assertEqual((daemon.last_result or {}).get("inline_hotwords_kind"), "pure_command")
+            self.assertTrue((daemon.last_result or {}).get("inline_hotwords_changed"))
+            _assert_zero_leak_status_and_last_result()
+
+            # Turn 2: folded_remove_add -> preserves !, alias, # keep; records whitelisted reason code
+            now_box[0] += 7.0
+            _run_daemon_turn(daemon, wav, seq_id=2, win=win)
+            self.assertEqual(len(plat.deliver_calls), 0)
+            self.assertEqual(personal.read_text(encoding="utf-8"), "!QidianChat <- 起点下载 # keep\nKeepOther\n")
+            toasts = [c for c in plat.hud_calls if c.get("layer") == "toast"]
+            self.assertEqual(len(toasts), 2)
+            self.assertEqual(toasts[-1]["state"], "done")
+            self.assertEqual(toasts[-1]["text"], "已改大小写：qidianchat→QidianChat")
+            self.assertEqual((daemon.last_result or {}).get("inline_hotword_reasons"), ["folded_remove_add"])
+            _assert_zero_leak_status_and_last_result()
+
+            # Turn 3: conflict remove_term + set_case -> never deletes line, backfills draft
+            now_box[0] += 7.0
+            _run_daemon_turn(daemon, wav, seq_id=3, win=win)
+            self.assertEqual(len(plat.deliver_calls), 1)
+            self.assertEqual(plat.deliver_calls[0]["text"], drafts[2])
+            self.assertIn("!QidianChat <- 起点下载 # keep", personal.read_text(encoding="utf-8"))
+            self.assertEqual((daemon.last_result or {}).get("inline_hotword_reasons"), ["conflict"])
+            _assert_zero_leak_status_and_last_result()
+
+            # Zero plaintext leak in diag.jsonl and folded_remove_add never triggers INLINE_HW_REJECT
+            from agent_voice_input.diagnose import diagnose_record_flags
+
+            diag_path = rt_dir / "diag.jsonl"
+            diag_text = diag_path.read_text(encoding="utf-8")
+            diag_recs = [json.loads(line) for line in diag_text.splitlines() if line.strip()]
+            self.assertEqual(len(diag_recs), 3)
+            self.assertEqual(diagnose_record_flags(diag_recs[0], is_first_for_session=True), [])
+            self.assertEqual(diagnose_record_flags(diag_recs[1], is_first_for_session=False), [])
+            self.assertIn("INLINE_HW_REJECT(conflict)", diagnose_record_flags(diag_recs[2], is_first_for_session=False))
+            self.assertIn("folded_remove_add", diag_text)
+            self.assertIn("conflict", diag_text)
+            for forbidden in forbidden_plaintexts:
+                self.assertNotIn(forbidden, diag_text)
+
 
 if __name__ == "__main__":
     unittest.main()

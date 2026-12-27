@@ -110,6 +110,7 @@ class PersonalHotwordsPathAndParserTests(unittest.TestCase):
             "panic!",
             "Yahoo!",
             "!important",
+            r"\\!escaped",
             "AT&T",
             "$PATH",
             "CI/CD",
@@ -145,6 +146,8 @@ class PersonalHotwordsPathAndParserTests(unittest.TestCase):
             "分号；",
             "[coding]",
             "#comment",
+            r"\!escaped",
+            r"  \!escaped  ",
             "foo # bar",
             "Harness <- 哈尼斯",
         ):
@@ -1696,6 +1699,102 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
                     self.assertNotIn(expected_key, hw_mod._HOTWORDS_CACHE)
                 t_sym_after = load_hotwords_table(via_dotdot, env=env, use_cache=True)
                 self.assertEqual(t_sym_after.terms, ("Beta",))
+
+    def test_project_stage1_pass2_personal_overflow_overrides_dynamic_casing(self) -> None:
+        # Doubao (50 terms): dyn_reserve=15, personal pass1 cap=35.
+        # Put 'qidianchat' at personal index 40 (overflows Pass 1) while dynamic carries 'QidianChat'.
+        # Pass 2 MUST promote using the personal spelling 'qidianchat' while keeping dynamic reserve accounting.
+        personal = tuple(f"p{i:02d}" for i in range(40)) + ("qidianchat", "tailterm")
+        dynamic = ("DynFirst", "QidianChat", "DynThird")
+        ctx = AsrContext(
+            mode="agent",
+            personal_hotwords=personal,
+            dynamic_hotwords=dynamic,
+            builtin_hotwords=("Git",),
+            hotwords_bucketed=True,
+        )
+        res = project_stage1_hotwords(ctx, "doubao")
+        self.assertIn("qidianchat", res.kept)
+        self.assertNotIn("QidianChat", res.kept)
+        self.assertEqual(res.kept.count("qidianchat"), 1)
+        self.assertEqual(res.dynamic_kept, 3)
+        self.assertEqual(res.personal_dropped, 0)
+
+        # Narrow max_terms=4 (dyn_reserve=2, p_term_cap=2): personal overflows 'qidianchat' & 'p_other';
+        # dynamic has 'DynA', 'DynB', 'QidianChat' -> 'QidianChat' overflows Pass 2, then Pass 3 personal_overflow
+        # handles 'qidianchat' with personal spelling without duplicating.
+        small_ctx = AsrContext(
+            mode="agent",
+            personal_hotwords=("p0", "p1", "qidianchat"),
+            dynamic_hotwords=("DynA", "DynB", "QidianChat"),
+            builtin_hotwords=(),
+            hotwords_bucketed=True,
+        )
+        res_small = project_stage1_hotwords(small_ctx, "doubao", max_terms=4)
+        self.assertEqual(res_small.kept, ("p0", "p1", "DynA", "DynB"))
+        self.assertIn("qidianchat", res_small.dropped)
+        self.assertNotIn("QidianChat", res_small.dropped)
+        self.assertEqual(res_small.personal_dropped, 1)
+
+        # Narrow max_terms=4 where 'QidianChat' IS inside Pass 2 reserve slots (2nd dynamic term):
+        small_ctx_hit = AsrContext(
+            mode="agent",
+            personal_hotwords=("p0", "p1", "qidianchat"),
+            dynamic_hotwords=("DynA", "QidianChat"),
+            builtin_hotwords=(),
+            hotwords_bucketed=True,
+        )
+        res_hit = project_stage1_hotwords(small_ctx_hit, "doubao", max_terms=4)
+        self.assertEqual(res_hit.kept, ("p0", "p1", "DynA", "qidianchat"))
+        self.assertEqual(res_hit.dynamic_kept, 2)
+        self.assertEqual(res_hit.personal_kept, 2)
+        self.assertEqual(res_hit.personal_dropped, 0)
+
+    def test_replace_term_case_in_place_preserves_formatting_and_falls_back_safely(self) -> None:
+        from agent_voice_input.hotwords_edit import _replace_term_case_in_place
+
+        # Plain, CRLF, no trailing EOL
+        self.assertEqual(_replace_term_case_in_place("QidianChat\n", "qidianchat"), "qidianchat\n")
+        self.assertEqual(_replace_term_case_in_place("QidianChat\r\n", "qidianchat"), "qidianchat\r\n")
+        self.assertEqual(_replace_term_case_in_place("QidianChat", "qidianchat"), "qidianchat")
+
+        # Indentation, pin + spaces, raw aliases with full-width commas & spacing, inline # keep with '<-'
+        raw_complex = "  !  QidianChat  <- 起点聊， 起点下   # keep <- arrow\r\n"
+        self.assertEqual(
+            _replace_term_case_in_place(raw_complex, "qidianchat"),
+            "  !  qidianchat  <- 起点聊， 起点下   # keep <- arrow\r\n",
+        )
+
+        # Escaped literal leading '!' (unpinned and pinned)
+        self.assertEqual(
+            _replace_term_case_in_place(r"\!BangTerm <- 邦词，帮词 # keep" + "\n", "!bangterm"),
+            r"\!bangterm <- 邦词，帮词 # keep" + "\n",
+        )
+        self.assertEqual(
+            _replace_term_case_in_place(r"!\!BangTerm <- 邦词" + "\n", "!bangterm"),
+            r"!\!bangterm <- 邦词" + "\n",
+        )
+
+        # Already matching casing or non-entry/comment line returns raw_line verbatim
+        self.assertEqual(_replace_term_case_in_place("qidianchat <- 起点聊\n", "qidianchat"), "qidianchat <- 起点聊\n")
+        self.assertEqual(_replace_term_case_in_place("# QidianChat\n", "qidianchat"), "# QidianChat\n")
+        self.assertEqual(_replace_term_case_in_place("   \n", "qidianchat"), "   \n")
+
+        # Unusual non-ASCII whitespace preventing exact slice falls back safely to _rewrite_raw_line_with_entry
+        nbsp_line = "\u00a0QidianChat <- 起点聊，起点下 # keep\n"
+        self.assertEqual(
+            _replace_term_case_in_place(nbsp_line, "qidianchat"),
+            "qidianchat <- 起点聊, 起点下 # keep\n",
+        )
+        # Non-ASCII whitespace before '\!' is rejected at parse time (never creates a phantom '\!FooBar' entry)
+        nbsp_escaped_table = parse_hotwords_text("\u00a0\\!FooBar\n")
+        self.assertEqual(nbsp_escaped_table.entries, ())
+        self.assertEqual(len(nbsp_escaped_table.invalid_lines), 1)
+        # Fallback rewrite refuses to emit a line whose re-parsed canonical identity does not round-trip
+        self.assertEqual(
+            _replace_term_case_in_place(nbsp_line, r"\!qidianchat"),
+            nbsp_line,
+        )
 
 
 if __name__ == "__main__":

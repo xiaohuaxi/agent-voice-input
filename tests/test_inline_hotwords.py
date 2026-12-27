@@ -1781,6 +1781,576 @@ class TestTwoCharAliasContractAndConfig(unittest.TestCase):
         )
         for code in ihw.INLINE_HOTWORD_REASON_CODES:
             self.assertRegex(code, ihw.INLINE_HOTWORD_REASON_RE)
+        self.assertIn("folded_remove_add", ihw.INLINE_HOTWORD_REASON_CODES)
+        self.assertIn("set_case", ihw.VALID_INLINE_HOTWORD_OPS)
+
+    def test_set_case_protocol_validation_folding_and_conflict_rules(self) -> None:
+        # 1. set_case restores garbled canonical spelling without literal grounding
+        parsed_restore = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":[{"op":"set_case","term":"qidianchat"}]}</avi_hotword_ops>',
+            draft="把默认词库里的起点下载改成全小写",
+        )
+        self.assertEqual(parsed_restore.kind, "pure_command")
+        self.assertEqual(parsed_restore.ops, (InlineHotwordOp("set_case", "qidianchat"),))
+        self.assertEqual(parsed_restore.reason_codes, ())
+
+        # 2. Bare JSON leak detector catches set_case without sentinel tags
+        self.assertTrue(
+            ihw.has_bare_inline_hotword_ops_payload(
+                '{"v":1,"ops":[{"op":"set_case","term":"qidianchat"}]}',
+                draft="把默认词库里的起点下载改成全小写",
+            )
+        )
+
+        # 3. set_case rejects alias field (non-empty string or non-string) & bad term & secrets
+        parsed_bad_alias = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":[{"op":"set_case","term":"qidianchat","alias":"起点下载"}]}</avi_hotword_ops>',
+            draft="把默认词库里的 QidianChat 改成小写",
+        )
+        self.assertEqual(parsed_bad_alias.ops, ())
+        self.assertEqual(parsed_bad_alias.kind, "normal")
+        self.assertIn("invalid_alias", parsed_bad_alias.reason_codes)
+
+        parsed_bad_alias_type = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":[{"op":"set_case","term":"qidianchat","alias":123}]}</avi_hotword_ops>',
+            draft="把默认词库里的 QidianChat 改成小写",
+        )
+        self.assertEqual(parsed_bad_alias_type.ops, ())
+        self.assertIn("invalid_alias", parsed_bad_alias_type.reason_codes)
+
+        # 4. Forward grounded remove_term(X) + add_term(x) with X != x folds to set_case(x) + folded_remove_add
+        parsed_fold = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"qidianchat"}'
+            ']}</avi_hotword_ops>',
+            draft="把词库里的 QidianChat 改成全小写",
+        )
+        self.assertEqual(parsed_fold.kind, "pure_command")
+        self.assertEqual(parsed_fold.ops, (InlineHotwordOp("set_case", "qidianchat"),))
+        self.assertEqual(parsed_fold.rejected_reasons, ())
+        self.assertEqual(parsed_fold.reason_codes, ("folded_remove_add",))
+
+        # 5. Ungrounded remove_term + add_term: remove_term stays ungrounded, add_term stays conservative add_term
+        parsed_ungrounded_rm = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"qidianchat"}'
+            ']}</avi_hotword_ops>',
+            draft="把词库里的起点下载改成全小写",
+        )
+        self.assertEqual(parsed_ungrounded_rm.kind, "pure_command")
+        self.assertEqual(parsed_ungrounded_rm.ops, (InlineHotwordOp("add_term", "qidianchat"),))
+        self.assertEqual(parsed_ungrounded_rm.reason_codes, ("ungrounded",))
+
+        # 6. Contradictory pairs -> rejected as "conflict", never deleting line:
+        #    (a) same-case remove_term + add_term
+        parsed_same_case = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"QidianChat"}'
+            ']}</avi_hotword_ops>',
+            draft="词库里的 QidianChat",
+        )
+        self.assertEqual(parsed_same_case.kind, "normal")
+        self.assertEqual(parsed_same_case.ops, ())
+        self.assertEqual(parsed_same_case.reason_codes, ("conflict",))
+
+        #    (b) reverse order add_term + remove_term
+        parsed_reverse = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_term","term":"qidianchat"},'
+            '{"op":"remove_term","term":"QidianChat"}'
+            ']}</avi_hotword_ops>',
+            draft="词库里的 QidianChat",
+        )
+        self.assertEqual(parsed_reverse.kind, "normal")
+        self.assertEqual(parsed_reverse.ops, ())
+        self.assertEqual(parsed_reverse.reason_codes, ("conflict",))
+
+        #    (c) interleaved remove_term + add_term + remove_term
+        parsed_interleaved = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"qidianchat"},'
+            '{"op":"remove_term","term":"QidianChat"}'
+            ']}</avi_hotword_ops>',
+            draft="词库里的 QidianChat",
+        )
+        self.assertEqual(parsed_interleaved.ops, ())
+        self.assertEqual(parsed_interleaved.reason_codes, ("conflict",))
+
+        #    (d) remove_term + set_case (BOTH orders) rejects ALL ops for that term_low (incl. add_alias/remove_alias)
+        #        while preserving other independent valid ops in the batch
+        parsed_rm_sc = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"set_case","term":"qidianchat"},'
+            '{"op":"add_alias","term":"QidianChat","alias":"起点下载"},'
+            '{"op":"add_term","term":"KestrelDB"}'
+            ']}</avi_hotword_ops>',
+            draft="词库里的 QidianChat 起点下载 和 KestrelDB",
+        )
+        self.assertEqual(parsed_rm_sc.kind, "pure_command")
+        self.assertEqual(parsed_rm_sc.ops, (InlineHotwordOp("add_term", "KestrelDB"),))
+        self.assertEqual(parsed_rm_sc.reason_codes, ("conflict",))
+
+        parsed_sc_rm = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"set_case","term":"qidianchat"},'
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"remove_alias","term":"QidianChat","alias":"起点下载"},'
+            '{"op":"add_term","term":"KestrelDB"}'
+            ']}</avi_hotword_ops>',
+            draft="词库里的 QidianChat 起点下载 和 KestrelDB",
+        )
+        self.assertEqual(parsed_sc_rm.kind, "pure_command")
+        self.assertEqual(parsed_sc_rm.ops, (InlineHotwordOp("add_term", "KestrelDB"),))
+        self.assertEqual(parsed_sc_rm.reason_codes, ("conflict",))
+
+        #    (e) P0-1: invalid set_case (e.g. non-empty alias) or invalid add_term paired with remove_term
+        #        MUST NEVER degrade into standalone remove_term deletion (both orders + mixed batch)
+        for bad_ops_json in (
+            '[{"op":"remove_term","term":"QidianChat"},{"op":"set_case","term":"qidianchat","alias":"起点下载"}]',
+            '[{"op":"set_case","term":"qidianchat","alias":"起点下载"},{"op":"remove_term","term":"QidianChat"}]',
+        ):
+            parsed_bad_pair = strip_and_parse_inline_hotwords(
+                f'<avi_hotword_ops>{{"v":1,"ops":{bad_ops_json}}}</avi_hotword_ops>',
+                draft="把 QidianChat 改成小写",
+            )
+            self.assertEqual(parsed_bad_pair.kind, "normal")
+            self.assertEqual(parsed_bad_pair.ops, ())
+            self.assertIn("invalid_alias", parsed_bad_pair.reason_codes)
+            self.assertIn("conflict", parsed_bad_pair.reason_codes)
+
+        parsed_bad_pair_mixed = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"set_case","term":"qidianchat","alias":"起点下载"},'
+            '{"op":"add_alias","term":"QidianChat","alias":"起点下载"},'
+            '{"op":"add_term","term":"KestrelDB"}'
+            ']}</avi_hotword_ops>',
+            draft="把 QidianChat 起点下载 改成小写并加 KestrelDB",
+        )
+        self.assertEqual(parsed_bad_pair_mixed.kind, "pure_command")
+        self.assertEqual(parsed_bad_pair_mixed.ops, (InlineHotwordOp("add_term", "KestrelDB"),))
+        self.assertIn("invalid_alias", parsed_bad_pair_mixed.reason_codes)
+        self.assertIn("conflict", parsed_bad_pair_mixed.reason_codes)
+
+        parsed_bad_add_term_pair = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"qidianchat\\n"}'
+            ']}</avi_hotword_ops>',
+            draft="把 QidianChat 改成小写",
+        )
+        self.assertEqual(parsed_bad_add_term_pair.kind, "normal")
+        self.assertEqual(parsed_bad_add_term_pair.ops, ())
+        self.assertIn("invalid_term", parsed_bad_add_term_pair.reason_codes)
+        self.assertIn("conflict", parsed_bad_add_term_pair.reason_codes)
+
+        #    (f) P1-1: reverse add_term + remove_term conflict also blocks same-term add_alias,
+        #        while valid folded remove_term + add_term + add_alias still folds & succeeds
+        parsed_rev_with_alias = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_term","term":"qidianchat"},'
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_alias","term":"QidianChat","alias":"起点下载"}'
+            ']}</avi_hotword_ops>',
+            draft="词库里的 QidianChat 起点下载",
+        )
+        self.assertEqual(parsed_rev_with_alias.kind, "normal")
+        self.assertEqual(parsed_rev_with_alias.ops, ())
+        self.assertEqual(parsed_rev_with_alias.reason_codes, ("conflict",))
+
+        parsed_fold_with_alias = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_alias","term":"QidianChat","alias":"起点下载"},'
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"qidianchat"}'
+            ']}</avi_hotword_ops>',
+            draft="把 QidianChat 改成小写并把起点下载映射过去",
+        )
+        self.assertEqual(parsed_fold_with_alias.kind, "pure_command")
+        self.assertEqual(
+            parsed_fold_with_alias.ops,
+            (
+                InlineHotwordOp("set_case", "qidianchat"),
+                InlineHotwordOp("add_alias", "QidianChat", "起点下载"),
+            ),
+        )
+        self.assertEqual(parsed_fold_with_alias.reason_codes, ("folded_remove_add",))
+
+        #    (g) P2-1: remove_term(X) + add_term(X) + add_term(x) triggers conflict (never masks same-case contradiction),
+        #        while remove_term(X) + add_term(X2) + add_term(x) (disjoint from X) folds to last target x
+        parsed_masked_conflict = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"qidianchat"}'
+            ']}</avi_hotword_ops>',
+            draft="词库里的 QidianChat",
+        )
+        self.assertEqual(parsed_masked_conflict.kind, "normal")
+        self.assertEqual(parsed_masked_conflict.ops, ())
+        self.assertEqual(parsed_masked_conflict.reason_codes, ("conflict",))
+
+        parsed_multi_add_disjoint = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"remove_term","term":"QidianChat"},'
+            '{"op":"add_term","term":"QIDIANCHAT"},'
+            '{"op":"add_term","term":"qidianchat"}'
+            ']}</avi_hotword_ops>',
+            draft="词库里的 QidianChat",
+        )
+        self.assertEqual(parsed_multi_add_disjoint.ops, (InlineHotwordOp("set_case", "qidianchat"),))
+        self.assertEqual(parsed_multi_add_disjoint.reason_codes, ("folded_remove_add",))
+
+        #    (h) P1-2: protocol-level '\!' escaped prefix inputs are rejected as invalid_term
+        for op_name in ("add_term", "set_case"):
+            parsed_esc = strip_and_parse_inline_hotwords(
+                f'<avi_hotword_ops>{{"v":1,"ops":[{{"op":"{op_name}","term":"\\\\!foobar"}}]}}</avi_hotword_ops>',
+                draft="把 !foobar 加进词库",
+            )
+            self.assertEqual(parsed_esc.kind, "normal")
+            self.assertEqual(parsed_esc.ops, ())
+            self.assertEqual(parsed_esc.reason_codes, ("invalid_term",))
+
+        # 7. add_term + set_case drops redundant add_term; multiple set_case keeps last
+        parsed_dedupe = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_term","term":"QidianChat"},'
+            '{"op":"set_case","term":"QIDIANCHAT"},'
+            '{"op":"set_case","term":"qidianchat"}'
+            ']}</avi_hotword_ops>',
+            draft="把 QidianChat 改成大写，不对，改成全小写",
+        )
+        self.assertEqual(parsed_dedupe.ops, (InlineHotwordOp("set_case", "qidianchat"),))
+
+        # 8. set_case is NEVER folded by add_alias and ALWAYS ordered before add_alias for the same term_low
+        parsed_order = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"add_term","term":"OtherTerm"},'
+            '{"op":"add_alias","term":"QidianChat","alias":"起点下载"},'
+            '{"op":"set_case","term":"qidianchat"}'
+            ']}</avi_hotword_ops>',
+            draft="顺便加 OtherTerm，把 QidianChat 改成全小写并把起点下载映射过去",
+        )
+        self.assertEqual(
+            parsed_order.ops,
+            (
+                InlineHotwordOp("add_term", "OtherTerm"),
+                InlineHotwordOp("set_case", "qidianchat"),
+                InlineHotwordOp("add_alias", "QidianChat", "起点下载"),
+            ),
+        )
+
+        # Already ordered set_case before add_alias stays in order
+        parsed_already_ordered = strip_and_parse_inline_hotwords(
+            '<avi_hotword_ops>{"v":1,"ops":['
+            '{"op":"set_case","term":"qidianchat"},'
+            '{"op":"add_alias","term":"qidianchat","alias":"起点下载"}'
+            ']}</avi_hotword_ops>',
+            draft="把 QidianChat 改成全小写并把起点下载映射过去",
+        )
+        self.assertEqual(
+            parsed_already_ordered.ops,
+            (
+                InlineHotwordOp("set_case", "qidianchat"),
+                InlineHotwordOp("add_alias", "qidianchat", "起点下载"),
+            ),
+        )
+
+    def test_set_case_apply_existing_duplicates_protected_idempotent_upsert_and_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td)
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, exist_ok=True)
+            personal = hw_dir / "personal.txt"
+            suppress = hw_dir / "suppress.txt"
+            env = {"AGENT_VOICE_INPUT_HOME": str(app_dir)}
+
+            # Seed personal.txt with:
+            # - pinned + raw aliases + # keep + CRLF
+            # - duplicate physical lines (lowercase + uppercase)
+            # - another plain term
+            initial = (
+                "  !PyZerokit  <- 派零套件， 派零   # keep pinned\r\n"
+                "qidianchat\r\n"
+                "QidianChat <- 起点下载，起点聊   # keep dup\r\n"
+                "KeepMe <- 旧别名\r\n"
+            )
+            personal.write_bytes(initial.encode("utf-8"))
+            # Suppress PyZerokit & BlockedNew; existing PyZerokit MUST be exempt from suppress.txt!
+            suppress.write_text("PyZerokit\nBlockedNew\n", encoding="utf-8")
+
+            # 1. Conservative add_term on existing QidianChat does NOT alter casing
+            res_add = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("add_term", "qidianchat")],
+                env=env,
+            )
+            self.assertFalse(res_add.changed)
+            self.assertEqual(res_add.noop_items, ("QidianChat",))
+            self.assertEqual(res_add.reason_codes, ("duplicate",))
+
+            # 2. set_case on pinned + # keep + suppressed existing term preserves exact raw formatting & CRLF
+            res_pin_dry = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "pyzerokit")],
+                dry_run=True,
+                env=env,
+            )
+            self.assertFalse(res_pin_dry.changed)
+            self.assertEqual(res_pin_dry.updated_cases, (("PyZerokit", "pyzerokit"),))
+            self.assertEqual(res_pin_dry.toast_text, "[预览] 将改大小写：PyZerokit→pyzerokit")
+            self.assertEqual(personal.read_bytes(), initial.encode("utf-8"))
+
+            res_pin = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "pyzerokit")],
+                env=env,
+            )
+            self.assertTrue(res_pin.changed)
+            self.assertEqual(res_pin.updated_cases, (("PyZerokit", "pyzerokit"),))
+            self.assertEqual(res_pin.toast_text, "已改大小写：PyZerokit→pyzerokit")
+            after_pin = personal.read_bytes().decode("utf-8")
+            self.assertIn("  !pyzerokit  <- 派零套件， 派零   # keep pinned\r\n", after_pin)
+
+            # 3. set_case on duplicate physical lines rewrites ALL matching lines without merging/deleting
+            res_dup = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "qidianchat")],
+                env=env,
+            )
+            self.assertTrue(res_dup.changed)
+            self.assertEqual(res_dup.updated_cases, (("QidianChat", "qidianchat"),))
+            self.assertEqual(res_dup.toast_text, "已改大小写：QidianChat→qidianchat")
+            after_dup = personal.read_bytes().decode("utf-8")
+            self.assertIn("qidianchat\r\n", after_dup)
+            self.assertIn("qidianchat <- 起点下载，起点聊   # keep dup\r\n", after_dup)
+            self.assertNotIn("QidianChat", after_dup)
+            table_after = hw.load_hotwords_table(personal, env=env, use_cache=False)
+            self.assertIn("qidianchat", table_after.terms)
+            self.assertNotIn("QidianChat", table_after.terms)
+
+            # 4. Idempotent repeat set_case -> zero disk write (bytes, st_mtime_ns & st_ino unchanged), duplicate noop
+            before_bytes = personal.read_bytes()
+            before_st = personal.stat()
+            res_idem = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "qidianchat")],
+                env=env,
+            )
+            after_st = personal.stat()
+            self.assertFalse(res_idem.changed)
+            self.assertFalse(res_idem.applied)
+            self.assertEqual(res_idem.updated_cases, ())
+            self.assertEqual(res_idem.noop_items, ("qidianchat",))
+            self.assertEqual(res_idem.reason_codes, ("duplicate",))
+            self.assertEqual(res_idem.toast_text, "词库已是最新：qidianchat")
+            self.assertEqual(personal.read_bytes(), before_bytes)
+            self.assertEqual(after_st.st_mtime_ns, before_st.st_mtime_ns)
+            self.assertEqual(after_st.st_ino, before_st.st_ino)
+
+            # 5. Reverse duplicate casing (uppercase line wins in parser, lowercase duplicate still updated)
+            personal.write_text("QidianChat\nqidianchat\n", encoding="utf-8")
+            res_rev_dup = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "QidianChat")],
+                env=env,
+            )
+            self.assertTrue(res_rev_dup.changed)
+            self.assertEqual(res_rev_dup.updated_cases, (("qidianchat", "QidianChat"),))
+            self.assertEqual(personal.read_text(encoding="utf-8"), "QidianChat\nQidianChat\n")
+
+            # 6. set_case + add_alias in one batch updates casing AND appends alias to refreshed canonical
+            personal.write_text("QidianChat\nKeepMe <- 旧别名\n", encoding="utf-8")
+            res_combo = apply_inline_hotword_ops(
+                app_dir,
+                [
+                    InlineHotwordOp("set_case", "qidianchat"),
+                    InlineHotwordOp("add_alias", "QidianChat", "起点下载"),
+                ],
+                env=env,
+            )
+            self.assertTrue(res_combo.changed)
+            self.assertEqual(res_combo.updated_cases, (("QidianChat", "qidianchat"),))
+            self.assertEqual(res_combo.added_aliases, (("qidianchat", "起点下载"),))
+            self.assertIn("qidianchat <- 起点下载\n", personal.read_text(encoding="utf-8"))
+
+            # 7. Missing term upsert: inserts at tier 2 top, reports under added_terms, enforces suppress & conflict
+            res_upsert = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "brandnew")],
+                env=env,
+            )
+            self.assertTrue(res_upsert.changed)
+            self.assertEqual(res_upsert.added_terms, ("brandnew",))
+            self.assertEqual(res_upsert.updated_cases, ())
+            self.assertEqual(res_upsert.toast_text, "已加入热词：brandnew")
+
+            # Missing term blocked by suppress.txt
+            res_sup = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "blockednew")],
+                env=env,
+            )
+            self.assertFalse(res_sup.changed)
+            self.assertEqual(res_sup.reason_codes, ("suppressed",))
+            self.assertIn("已屏蔽未加入：blockednew", res_sup.toast_text)
+
+            # Missing term colliding with existing alias of another term -> conflict
+            res_col = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "旧别名")],
+                env=env,
+            )
+            self.assertFalse(res_col.changed)
+            self.assertEqual(res_col.reason_codes, ("conflict",))
+
+            # Direct set_case with non-empty alias -> invalid_alias
+            res_direct_al = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "qidianchat", "起点下载")],
+                env=env,
+            )
+            self.assertFalse(res_direct_al.changed)
+            self.assertEqual(res_direct_al.reason_codes, ("invalid_alias",))
+
+            # Unreadable/corrupted suppress.txt blocks missing-term upsert, but STILL allows existing-term set_case!
+            suppress.write_bytes(b"\xff\xfe\x00invalid-utf8")
+            res_missing_unreadable = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "anothernew")],
+                env=env,
+            )
+            self.assertFalse(res_missing_unreadable.changed)
+            self.assertEqual(res_missing_unreadable.reason_codes, ("suppress_unreadable",))
+
+            res_existing_unreadable = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "QIDIANCHAT")],
+                env=env,
+            )
+            self.assertTrue(res_existing_unreadable.changed)
+            self.assertEqual(res_existing_unreadable.updated_cases, (("qidianchat", "QIDIANCHAT"),))
+
+            # Entry limit: blocks missing-term upsert, but exempts existing-term set_case!
+            suppress.unlink()
+            with mock.patch.object(hw, "HOTWORDS_MAX_ENTRIES", 3):
+                res_limit_new = apply_inline_hotword_ops(
+                    app_dir,
+                    [InlineHotwordOp("set_case", "overlimit")],
+                    env=env,
+                )
+                self.assertFalse(res_limit_new.changed)
+                self.assertEqual(res_limit_new.reason_codes, ("entry_limit",))
+
+                res_limit_existing = apply_inline_hotword_ops(
+                    app_dir,
+                    [InlineHotwordOp("set_case", "qidianchat")],
+                    env=env,
+                )
+                self.assertTrue(res_limit_existing.changed)
+                self.assertEqual(res_limit_existing.updated_cases, (("QIDIANCHAT", "qidianchat"),))
+
+            # P1-2: direct '\!foobar' ops rejected (never bypass suppress.txt or append duplicates),
+            # while literal '!foobar' honors suppress.txt ('\!foobar') and is idempotent when allowed.
+            suppress.write_text(r"\!foobar" + "\n", encoding="utf-8")
+            before_esc_st = personal.stat()
+            res_esc_bad = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("add_term", r"\!foobar"), InlineHotwordOp("set_case", r"\!foobar")],
+                env=env,
+            )
+            self.assertFalse(res_esc_bad.changed)
+            self.assertEqual(res_esc_bad.reason_codes, ("invalid_term",))
+            self.assertEqual(personal.stat().st_mtime_ns, before_esc_st.st_mtime_ns)
+            self.assertEqual(personal.stat().st_ino, before_esc_st.st_ino)
+
+            res_bang_sup = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "!foobar")],
+                env=env,
+            )
+            self.assertFalse(res_bang_sup.changed)
+            self.assertEqual(res_bang_sup.reason_codes, ("suppressed",))
+
+            suppress.unlink()
+            res_bang_add = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "!FooBar")],
+                env=env,
+            )
+            self.assertTrue(res_bang_add.changed)
+            self.assertIn(r"\!FooBar", personal.read_text(encoding="utf-8"))
+            st_bang = personal.stat()
+            res_bang_idem = apply_inline_hotword_ops(
+                app_dir,
+                [InlineHotwordOp("set_case", "!FooBar")],
+                env=env,
+            )
+            self.assertFalse(res_bang_idem.changed)
+            self.assertEqual(res_bang_idem.reason_codes, ("duplicate",))
+            self.assertEqual(personal.stat().st_mtime_ns, st_bang.st_mtime_ns)
+            self.assertEqual(personal.stat().st_ino, st_bang.st_ino)
+
+            # R2 P0: remove_term("!Important") paired with rejected '\!important' (set_case/add_term,
+            # both orders) MUST all block with "conflict" and leave '!Important <- 感叹重要 # CSS' intact.
+            bang_line = r"\!Important <- 感叹重要 # CSS" + "\n"
+            personal.write_text(bang_line, encoding="utf-8")
+            seeded_tbl = hw.load_hotwords_table(personal, env=env, use_cache=False)
+            self.assertEqual(len(seeded_tbl.entries), 1)
+            self.assertEqual(seeded_tbl.entries[0].term, "!Important")
+            self.assertEqual(seeded_tbl.entries[0].aliases, ("感叹重要",))
+            self.assertFalse(seeded_tbl.entries[0].pinned)
+            before_bang_bytes = personal.read_bytes()
+            before_bang_st = personal.stat()
+
+            for paired_op in ("set_case", "add_term"):
+                for ops_json in (
+                    f'[{{"op":"remove_term","term":"!Important"}},{{"op":"{paired_op}","term":"\\\\!important"}}]',
+                    f'[{{"op":"{paired_op}","term":"\\\\!important"}},{{"op":"remove_term","term":"!Important"}}]',
+                ):
+                    parsed_bang_conflict = strip_and_parse_inline_hotwords(
+                        f'<avi_hotword_ops>{{"v":1,"ops":{ops_json}}}</avi_hotword_ops>',
+                        draft="把 !Important 改成小写",
+                    )
+                    self.assertEqual(parsed_bang_conflict.kind, "normal", ops_json)
+                    self.assertEqual(parsed_bang_conflict.ops, (), ops_json)
+                    self.assertIn("invalid_term", parsed_bang_conflict.reason_codes, ops_json)
+                    self.assertIn("conflict", parsed_bang_conflict.reason_codes, ops_json)
+                    res_bang_conflict = apply_inline_hotword_ops(
+                        app_dir,
+                        parsed_bang_conflict.ops,
+                        env=env,
+                    )
+                    self.assertFalse(res_bang_conflict.changed, ops_json)
+                    self.assertFalse(res_bang_conflict.applied, ops_json)
+                    self.assertEqual(personal.read_bytes(), before_bang_bytes, ops_json)
+                    self.assertEqual(personal.stat().st_mtime_ns, before_bang_st.st_mtime_ns, ops_json)
+                    self.assertEqual(personal.stat().st_ino, before_bang_st.st_ino, ops_json)
+
+    def test_prompts_addendum_locks_set_case_dictionary_labels_and_negatives(self) -> None:
+        from agent_voice_input import prompts as prompts_mod
+
+        add = prompts_mod.INLINE_HOTWORDS_SYSTEM_ADDENDUM
+        for label in ("词库", "个人词库", "默认词库", "热词库", "术语库"):
+            self.assertIn(label, add)
+        for anchor in (
+            "Emit set_case ONLY",
+            '{"op":"set_case","term":"x"}',
+            "'make FooBar lowercase in hotwords'",
+            "NEVER remove_term+add_term for casing",
+            "修改默认词库的代码逻辑",
+            "检查热词库去重",
+            "FooBar 应该是小写",
+            "'make FooBar lowercase' is NOT set_case",
+            "add_term/add_alias/set_case",
+        ):
+            self.assertIn(anchor, add)
+        self.assertNotIn("<avi_hotword_ops", prompts_mod._TASK_REMINDER_INLINE_TAIL)
 
 
 if __name__ == "__main__":

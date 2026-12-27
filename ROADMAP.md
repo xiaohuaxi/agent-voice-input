@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.30.11`（2026-12-27；`v0.30.1`–`v0.30.5` 完成双模型体检、正则线性化、子进程 UTF-8 与 macOS 只读 `osascript` 可取消进程组隔离、跨四端 58 条共享标题契约向量、原生 Windows 远端 SSH 探针与进程组回收、`transcribe_audio()` ASR 生命周期清理及 `codex-cli` ASR `doctor`/HUD 提示加固，`v0.30.6`–`v0.30.11` 新增两项 AST 静态红线、原生 Windows CI `78/87` 模块扩面与防静默跳过双门禁，收口 macOS 显式标题 `ps` 超时三态与单 PID `partial` 缺正证据 `fail-closed`、SSH 无标签取消/轮次隔离与同 8 位显式标签乱序保护、无标签 SSH 结构化前缀优先、`_token_requires_unique_match` 唯一性判定、`_remote_probe.py` `/run/user/<uid>` 运行目录隔离、`codex-cli` 音频 `effort` HUD/`doctor` 归类去重、扫描/SSH/休眠/`handle_cancel` 异步落盘测试稳定化，升级全部 10 类高代价终态失败至 23 态居中 `15s` 告警、空闲/管线态即时清屏、双向防覆写保护（含 Linux 独立 `alert` 槽）、HTTP `402`/明确欠费 `billing` 独立零重试分类与 `daemon.log` 纯白名单脱敏诊断行，并修复 `webm_opus` 受限解码遇浏览器 `MediaRecorder` 重复/微倒退时间戳触发非单调 DTS 误杀（限定 `webm_opus` 加 `-af asetpts=N/SR/TB` 以保留 MP3 中途变参兼容），`0.30.6` 与 `0.30.8` 未发包至 PyPI / GitHub Release、分别由 `v0.30.7` 与 `v0.30.9` 承接；完整变更记录见 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.31.0`（2026-12-27；`v0.31.0` 新增内联热词 `set_case` 原位改大小写指令（保留 `!` 置顶、`<-` 别名与行内注释）、口语词库称谓统一映射与防代码讨论误触发提示词优化、`folded_remove_add` / `conflict` / `\!` 防误删与诊断护栏，并修复 Stage 1 Pass 2 个人溢出词大小写覆盖；`v0.30.1`–`v0.30.11` 完成双模型体检、正则线性化、子进程 UTF-8 与 macOS 只读 `osascript` 可取消进程组隔离、跨四端 58 条共享标题契约向量、原生 Windows 远端 SSH 探针与进程组回收、`transcribe_audio()` ASR 生命周期清理及 `codex-cli` ASR `doctor`/HUD 提示加固，新增两项 AST 静态红线、原生 Windows CI `78/87` 模块扩面与防静默跳过双门禁，收口 macOS 显式标题 `ps` 超时三态与单 PID `partial` 缺正证据 `fail-closed`、SSH 路由隔离与唯一性判定、扫描/SSH/休眠/`handle_cancel` 异步落盘测试稳定化，升级全部 10 类高代价终态失败至 23 态居中 `15s` 告警、空闲/管线态即时清屏、双向防覆写保护、HTTP `402`/明确欠费 `billing` 独立零重试分类与 `daemon.log` 纯白名单脱敏诊断行，并修复 `webm_opus` 受限解码非单调 DTS 误杀，`0.30.6` 与 `0.30.8` 未发包至 PyPI / GitHub Release、分别由 `v0.30.7` 与 `v0.30.9` 承接；完整变更记录见 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
@@ -84,14 +84,21 @@
 1. **本地 CLI 订阅精修与零 Key 单跳音频演进**：
    - **`refiner.provider = "claude"`（规划中）**：待环境就绪后实测落地基于本机 Claude Code 的无工具纯文本精修渠道。
    - **零 Key 原生音频单跳长期观察（`codex-cli` 已于 `v0.29.0` 发布）**：持续跟踪：① `terra`/`sol` 等轻量模型开放 `audio` 模态及 ChatGPT 订阅 OAuth `/v1/responses` 放开 `input_audio`（当前仍返回 `subscription_sharing_unsupported_capability`）后的性价比演化；② 是否为 `codex-cli` 单跳配置较紧上下文上限（如 `8K–16K` token）压低大上下文冷切额度消耗；③ 运行期多渠道热切（含 `auto` 零 Key 单跳与 OAuth 登录间无重启切换）是否值得引入额外状态机复杂度。
-2. **非 Coding Agent 个人日常热词、轻量上下文与内联指令演进**：
+2. **内联语音词库管理能力深度挖掘与体验打磨（差异化旗舰专项）**：
+   - **定位与推进方式**：作为本项目面向日常高频口述的差异化旗舰能力，在 `v0.31.0` 完成 `set_case` 原位改大小写、口语词库称谓统一与防误删护栏的基础上，后续通过 `model-council` 跨模型共议系统评估下一批高价值体验演进：
+     - 高频难词的一句话置顶（`!`）与撤顶；
+     - 刚执行内联词库改动的一句话撤销；
+     - 无读音线索时跨轮指代“刚才那个词”的稳健消歧与体验打磨；
+     - 内联语音词库能力的新手引导与可发现性设计。
+   - **护栏红线**：严守提示词精简与 `0` 误触发 / `0` 误吞句硬红线，每项新增操作均须经过双通道真模正/负对抗样本实证验证后再合入。
+3. **非 Coding Agent 个人日常热词、轻量上下文与内联指令演进**：
    - **阶段二（日常热词与定期蒸馏上下文 · 暂缓，待跨模型共议收敛）**：延续「同一用户一致性优先于按好友细粒度隔离」「淘汰边界重叠 + `10K` 封口块淘汰前幂等异步蒸馏」「严格本机显式开关与防跨场景串台」三条设计基线，待基建稳定后共议定案；远期再按需评估未提词库的隐式听写纠错旁路学习（Arm C-Mixed）与二期精修备忘。
    - **内联热词混合句体验权衡**：现行 `H0` 经双渠道 × 3 臂 × 20 样本 = 120 次受控回放验证全部硬门禁零违规（误触发 `0/102`、误吞句 `0/102`、协议泄漏 `0/120`、思考膨胀 `0/120`）；纯指令句仅改词库、纯错字澄清完整保留、混合句剥离记词从句并保留澄清正文。后续择机讨论是否优化提示文案以贴合新用户心智预期。
    - **项目级热词（`~/.agent-voice-input/hotwords/projects/<slug>.txt` · 延后）**：已完成设计评估（`@match path=` / `@match remote=` 自包含匹配），暂不实施；**安全红线**：绝不自动加载陌生或远端业务仓内未授权热词文件（防 Prompt Injection），仅允许经 CLI 显式确认导入。
-3. **多渠道声学/缓存回归门禁与模型持续跟踪**：
+4. **多渠道声学/缓存回归门禁与模型持续跟踪**：
    - **多渠道真实缓存回归门禁**：凡改动精修消息结构、角色分配、分块边界或缓存断点，均须在仓外复测多块增量续写、`< 50K` 单块增长、词表热更恢复与 `agent`/`general` 分列命中率，并持续跟踪公开 `api.openai.com` `/responses` `< 50K` 尾块读写策略与火山方舟等渠道 `prompt_cache_key` 表现。
    - **真音频定向补测**：依托仓外隔离时间点回放基线，按需补测原生 Gemini 单跳路径、新一代低延迟模型，以及 Stage 1 动态词（`.agents/skills` 技能名置顶 + 8 席文件词干限额）在豆包 / 百炼 / Whisper 下的声学配对 A/B 收益。
-4. **生态 Agent、桌面端与平台可选扩展赛道**：
+5. **生态 Agent、桌面端与平台可选扩展赛道**：
    - **新兴 CLI / 桌面 Agent（基于 `v0.27.7` 公共路由基座）**：**OpenCode** 暂停无钩子启发式强合，后续改走原生插件钩子路径并复用已验证的只读 SQLite 读取核心；**Cursor** 待获取真实 transcript 样本后再推进；**DeepSeek Harness** 待官方提供稳定 TUI 标识与 `zstd` 零依赖读取方案后再推进。
    - **桌面版全新空会话 0 轮关联防线**：Antigravity 2.0、Claude Desktop 与 ChatGPT/Codex 桌面端新建空会话在生成标题/ID 前保守不绑定代码仓；实测 AGY 2.0 切回 `No Project` 时 `AXURL` 仍残留旧项目参数，若后续探索 0 轮探测须专门防假阳性。
    - **外部免费语音输入法协作（方向 A 留档）**：三家 Hook（Claude Code / Codex / Antigravity）均不支持原地改写用户原消息；仅保留零 LLM、零 API Key 的 `SessionStart` 精简词表 + `UserPromptSubmit`（Claude/Codex）精确 `<-` 误听别名注入思路，待先用 20–30 条真实外部听写样本验证净收益后再评估。
@@ -141,14 +148,15 @@
 
 ---
 
-## 四、已发布里程碑归档（`v0.1.0 – v0.30.11`）
+## 四、已发布里程碑归档（`v0.1.0 – v0.31.0`）
 
 > 以下能力与专项治理均已正式发布闭环且无悬留代码动作，按阶段精炼归档以便追溯核心架构演进；完整细节见 [CHANGELOG.md](CHANGELOG.md) 与 `docs/architecture/*.md`。
 
-### 4.1 近期里程碑（`v0.26.0 – v0.30.11`）
+### 4.1 近期里程碑（`v0.26.0 – v0.31.0`）
 
 | 版本区间 | 主题 | 已闭环交付与关键架构锚点 |
 | --- | --- | --- |
+| **`v0.31.0`** | 内联热词 `set_case` 原位改大小写、提示词抗误触发与 Stage 1 溢出词大小写优先 | 新增内联热词 `set_case` 原位改大小写指令（`_replace_term_case_in_place` 完整保留 `!` 置顶、`<-` 别名、行内注释与换行风格，HUD 显示 `old→new` 反馈）；统一口语「词库/个人词库/默认词库/热词库/术语库」映射并强化防代码/配置/内置词库讨论与裸大小写评论误触发提示词护栏；落地 `folded_remove_add`（安全折叠同词 `remove_term + add_term` 为 `set_case` 防误删元数据，且不计入 `INLINE_HW_REJECT` 诊断告警）、`conflict` 冲突拦截与 `\!` 保留转义前缀拒绝护栏；修复 Stage 1 `agent` 模式 Pass 2 动态保留词与 `personal.txt` 溢出词大小写冲突时优先采用个人拼写并保持动态保留计数。 |
 | **`v0.30.0 – v0.30.11`** | 终端标题信息密度升级、历史问题举一反三加固、终态失败告警升级与 WebM/Opus 受限解码修复 | `agy`/Claude 统一前置指纹标题 `<cli> [#id8] · <repo> [· <title>]` 与 `Stop` 钩子自动刷新、自由文本标题防误触发隔离；双模型体检与 8+2 处正则线性化、21 处 `subprocess` UTF-8 卫生、五端 `[0:1]` 与 `[@host]` 对齐、Windows 私有原子写收口、`deferred_paste` 线程失败回滚；macOS 5 处只读 `osascript` 可取消进程组隔离；跨四端 58 条共享标题契约测试向量与 `win_shim.ps1` / `_remote_probe.py` 结构化前缀解析对齐；原生 Windows 远端 SSH 探针与进程组回收加固、`transcribe_audio()` ASR `finally` 释放与 `codex-cli` ASR `doctor`/HUD 提示（含 `effort` 报错归类去重）补齐；收口 macOS 显式标题 `ps` 超时三态与单 PID `partial` 缺正证据 `fail-closed`、SSH 无标签取消/轮次隔离、空标题防 `remote_cache` 伪造标签、同 8 位显式标签乱序保护、无标签 SSH 标题结构化前缀优先、`_token_requires_unique_match` 唯一性判定与 `_remote_probe.py` `/run/user/<uid>` 运行目录隔离；落地 `subprocess` 编码与跨平台 POSIX 裸调用两项 AST 静态红线、防静默跳过双门禁并将 Windows CI 矩阵扩至 78/87 模块（期间修 `workspace_agy.py` Windows 8.3 短路径 `~`），收口跨提交健康体检（tmux `[0:1]` 跨标签防串台、`_commit_cv` 锁外取消、普通投递提交前只读探测取消透传与 sdist 共享标题向量补齐）并消除扫描预算/SSH/休眠恢复与 `handle_cancel` 异步落盘测试竞态抖动；升级全部 10 类高代价终态失败至 23 态居中 `15s` 告警、支持空闲/管线态即时清屏、落地双向防覆写保护与 Linux 独立 `alert` 槽、拆分 HTTP `402`/明确欠费为独立零重试 `billing` 分类并新增 `daemon.log` 纯白名单脱敏诊断行；修复 `webm_opus` 受限解码遇浏览器 `MediaRecorder` 重复/微倒退时间戳触发非单调 DTS 误杀并补齐 WebM 抖动与中途变参 MP3 回归测试。 |
 | **`v0.29.0 – v0.29.6`** | 零 Key 原生音频单跳、休眠唤醒韧性与桌面/路由深度收口 | `asr.provider = "codex-cli"` 零 API Key 原生音频单跳（`gpt-6.3-astra`、`32 kbps` MP3、`:audio` 线程缓存与 `general_history` 双向衔接）；双端待机/休眠唤醒 9 项核心韧性修复 + `tap_toggle` 唤醒自动停录（`P1-4`）；`local_cli.py` 独立拆出与 OpenRouter/百炼/官方 OpenAI `32 kbps` MP3 预压缩；超 7 天注册表清理三态进程探测（`alive`/`dead`/`indeterminate`）与严密路由校验；Grok Bot v1.15 `.kblob` 支持与未选会话守卫、17 态居中终态失败 HUD 与矢量徽章；`py-zerokit 0.3.1` 统一 Win32 私有 FS 与 `replace_file()` 重试；四端任意截断 UUID 前缀容错与 20 位不可变延迟粘贴槽位锚点。 |
 | **`v0.28.0 – v0.28.1`** | 原生 Windows 覆盖面与状态收敛 | 原生 Windows CI 矩阵扩充至 65 模块（配逐模块非零实际执行防静默跳过门禁）；新增 `_os_compat.is_private_path()` 只读 Win32 二进制 DACL 核验；将 `WinShimPlatformBase` 9 项单代录音状态与早到事件收敛为 `_RecordingSession` 容器。 |
