@@ -4693,10 +4693,12 @@ class VoiceInputDaemon:
         with self._commit_cv:
             pending_finalize = [t for t in wait_finalize_tasks if not t.finalize_done]
             if pending_finalize:
+                # 2.0s absorbs Windows icacls private-ACL failed/ stash & loaded disk I/O
+                # (wakes immediately on notify_all(); well within FAST_IPC_TIMEOUTS["cancel"] = 8.0s).
                 self._commit_cv.wait_for(
                     lambda: self._stop_evt.is_set()
                     or all(t.finalize_done for t in pending_finalize),
-                    timeout=0.25,
+                    timeout=2.0,
                 )
             resume_state = self._recompute_state_locked()
             cur_seq_now = self.seq_id

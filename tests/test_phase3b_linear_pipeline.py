@@ -1065,13 +1065,13 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
             try:
                 daemon.handle_trigger("toggle", win)
                 u1 = daemon.handle_trigger("toggle", win)
-                self.assertTrue(asr_entered.wait(timeout=2.0))
+                self.assertTrue(asr_entered.wait(timeout=5.0))
 
                 orig_stash = daemon._stash_task_wav_once
 
                 def _delayed_stash(task: daemon_mod._QueuedUtterance, **kw: object) -> str:
                     stash_entered.set()
-                    allow_stash_finish.wait(timeout=2.0)
+                    allow_stash_finish.wait(timeout=5.0)
                     return orig_stash(task, **kw)
 
                 daemon._stash_task_wav_once = _delayed_stash  # type: ignore[method-assign]
@@ -1086,13 +1086,13 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 th_c = threading.Thread(target=_run_cancel, daemon=True)
                 th_c.start()
 
-                self.assertTrue(stash_entered.wait(timeout=2.0))
+                self.assertTrue(stash_entered.wait(timeout=5.0))
                 # Worker has already claimed outcome_claimed & removed task from _pipeline_tasks,
                 # yet handle_cancel() MUST stay blocked until finalize_done is signalled!
                 self.assertFalse(cancel_returned.wait(timeout=0.05))
                 allow_stash_finish.set()
-                self.assertTrue(cancel_returned.wait(timeout=3.0))
-                th_c.join(timeout=3.0)
+                self.assertTrue(cancel_returned.wait(timeout=5.0))
+                th_c.join(timeout=5.0)
 
                 self.assertEqual(len(cancel_box), 1)
                 self.assertTrue(cancel_box[0].get("ok"), cancel_box[0])
@@ -1158,13 +1158,13 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
             try:
                 daemon.handle_trigger("toggle", win)
                 u1 = daemon.handle_trigger("toggle", win)
-                self.assertTrue(refine_entered2.wait(timeout=2.0))
+                self.assertTrue(refine_entered2.wait(timeout=5.0))
 
                 orig_stash2 = daemon._stash_task_wav_once
 
                 def _delayed_stash2(task: daemon_mod._QueuedUtterance, **kw: object) -> str:
                     stash_entered2.set()
-                    allow_stash2.wait(timeout=2.0)
+                    allow_stash2.wait(timeout=5.0)
                     return orig_stash2(task, **kw)
 
                 daemon._stash_task_wav_once = _delayed_stash2  # type: ignore[method-assign]
@@ -1176,7 +1176,7 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                     if events:
                         # Let worker wake up, win outcome_claimed=True, and pause inside _stash_task_wav_once
                         # BEFORE handle_cancel reaches its immediate_finalize loop.
-                        self.assertTrue(stash_entered2.wait(timeout=2.0))
+                        self.assertTrue(stash_entered2.wait(timeout=5.0))
 
                 cancel_box2: list[dict[str, object]] = []
                 cancel_ret2 = threading.Event()
@@ -1191,11 +1191,11 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 th_c2 = threading.Thread(target=_run_cancel2, daemon=True)
                 th_c2.start()
 
-                self.assertTrue(stash_entered2.wait(timeout=2.0))
+                self.assertTrue(stash_entered2.wait(timeout=5.0))
                 self.assertFalse(cancel_ret2.wait(timeout=0.05))
                 allow_stash2.set()
-                self.assertTrue(cancel_ret2.wait(timeout=3.0))
-                th_c2.join(timeout=3.0)
+                self.assertTrue(cancel_ret2.wait(timeout=5.0))
+                th_c2.join(timeout=5.0)
 
                 self.assertTrue(cancel_box2[0].get("ok"), cancel_box2[0])
                 self.assertEqual(daemon.last_result.get("seq_id"), int(u1["seq_id"]))
