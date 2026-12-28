@@ -29,6 +29,7 @@ from agent_voice_input.config import (
 from agent_voice_input.config_toml import _parse_simple_toml
 from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance, _Stage1State
 from agent_voice_input.deferred_paste import (
+    ALLOWED_DEFERRED_PASTE_DETAILS,
     PendingDeliveryMailbox,
     is_deferred_paste_eligible,
     is_deferred_target_multi_instance,
@@ -1703,7 +1704,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         self.assertTrue(all(deferred_tricky not in tok and "延迟直投" not in tok for tok in d_cmd))
         self.assertNotIn("延迟直投", str(d_env))
 
-        # 1b) Ghostty wrong surface returns "wrong_target"; not_frontmost & -1743 return "aborted"
+        # 1b) Ghostty wrong surface returns "wrong_target"; not_frontmost returns "retry_later"; -1743 & errors return "aborted"
         with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
             plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "focus_changed\n", "")
         ):
@@ -1714,10 +1715,25 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
                 ),
                 "wrong_target",
             )
-        for bad_res in (
-            subprocess.CompletedProcess(["osascript"], 0, "not_frontmost\n", ""),
-            subprocess.CompletedProcess(["osascript"], 1, "", "execution error: Not authorized (-1743)"),
+        nf_details: list[str] = []
+        with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "not_frontmost\n", "")
         ):
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "transient unfocused ghostty", g_win, seq_id=1, expected_fallback_id=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                    on_detail=nf_details.append,
+                ),
+                "retry_later",
+            )
+        self.assertEqual(nf_details, ["not_frontmost"])
+        for bad_res, exp_detail in (
+            (subprocess.CompletedProcess(["osascript"], 1, "", "execution error: Not authorized (-1743)"), "permission_denied"),
+            (subprocess.CompletedProcess(["osascript"], 1, "", "execution error: some failure (-1700)"), "osascript_failed"),
+            (subprocess.CompletedProcess(["osascript"], 0, "weird_token\n", ""), "osascript_unexpected"),
+        ):
+            bad_details: list[str] = []
             with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
                 plat, "_run_osascript", return_value=bad_res
             ):
@@ -1725,9 +1741,11 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
                     plat.deferred_paste_direct(
                         "aborted ghostty", g_win, seq_id=1, expected_fallback_id=42,
                         shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                        on_detail=bad_details.append,
                     ),
                     "aborted",
                 )
+            self.assertEqual(bad_details, [exp_detail])
 
         # 2) Ghostty fails closed on consumed_fallback_ids hit, key_count_available=False,
         #    multi-instance origin or runtime app_instances=2, or Ghostty+tmux_pane without socket; NEVER writes clipboard!
@@ -2234,6 +2252,1041 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
                 "aborted",
             )
             m_osa_b.assert_not_called()
+
+    def test_deferred_paste_direct_transient_disturbances_retry_later_and_recover_in_mailbox(self) -> None:
+        """macOS Ghostty & tmux transient focus/input/key disturbances return retry_later and preserve mailbox slots."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        g_win = _ghostty_win(title="codex [#aaaa1111]", raw_ax_title="codex [#aaaa1111]")
+        g_ok_info = ("surf-uuid-1", "codex [#aaaa1111]", "/dev/ttys001", "/tmp", 123)
+
+        # 1) Ghostty _final_probe_ok transient cases -> retry_later + sanitized detail
+        transient_probes = [
+            (
+                "key_activity",
+                _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=11, app_instances=1),
+            ),
+            (
+                "input_held",
+                _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, mouse_buttons_down=True, app_instances=1),
+            ),
+            (
+                "input_held",
+                _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, modifiers_down=True, app_instances=1),
+            ),
+            (
+                "not_frontmost",
+                _probe_res(bundle_id="com.apple.Safari", hwnd=999, clipboard_seq=42, key_down_count=10, app_instances=1),
+            ),
+            (
+                "not_frontmost",
+                _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=999, clipboard_seq=42, key_down_count=10, app_instances=1),
+            ),
+            (
+                "transient_busy",
+                DeferredProbeResult(transient_busy=True),
+            ),
+        ]
+        for exp_detail, probe_val in transient_probes:
+            with self.subTest(ghostty_probe_transient=exp_detail, probe=probe_val):
+                details: list[str] = []
+                with mock.patch.object(
+                    plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_ok_info)
+                ), mock.patch.object(
+                    plat, "deferred_paste_probe", return_value=probe_val
+                ), mock.patch.object(plat, "_run_osascript") as m_osa:
+                    res = plat.deferred_paste_direct(
+                        "keep slot", g_win, seq_id=31, expected_fallback_id=42,
+                        shim_instance_id=4, expected_key_down_count=10, on_detail=details.append,
+                    )
+                    self.assertEqual(res, "retry_later")
+                    self.assertEqual(details, [exp_detail])
+                    m_osa.assert_not_called()
+
+        # 2) Ghostty AppleScript pre-query returning not_frontmost -> retry_later (never invokes JXA)
+        details_gq: list[str] = []
+        with mock.patch.object(
+            plat, "_query_ghostty_terminal_ex", return_value=("not_frontmost", None)
+        ), mock.patch.object(plat, "_run_osascript") as m_osa_gq:
+            res_gq = plat.deferred_paste_direct(
+                "keep slot on query not_frontmost", g_win, seq_id=32, expected_fallback_id=42,
+                shim_instance_id=4, expected_key_down_count=10, on_detail=details_gq.append,
+            )
+            self.assertEqual(res_gq, "retry_later")
+            self.assertEqual(details_gq, ["not_frontmost"])
+            m_osa_gq.assert_not_called()
+
+        # 3) If cancelled/aborted while transient disturbance hits -> returns aborted (pre_commit_aborted)
+        abort_on_probe = {"v": False}
+
+        def _probe_then_abort(*_a, **_kw):
+            abort_on_probe["v"] = True
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=11, app_instances=1)
+
+        details_ab: list[str] = []
+        with mock.patch.object(
+            plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_ok_info)
+        ), mock.patch.object(plat, "deferred_paste_probe", side_effect=_probe_then_abort):
+            res_ab = plat.deferred_paste_direct(
+                "aborted during transient", g_win, seq_id=33, expected_fallback_id=42,
+                shim_instance_id=4, expected_key_down_count=10,
+                is_aborted=lambda: abort_on_probe["v"], on_detail=details_ab.append,
+            )
+            self.assertEqual(res_ab, "aborted")
+            self.assertEqual(details_ab, ["pre_commit_aborted"])
+
+        # 4) macOS tmux transient disturbances: initial fg mismatch, final_probe disturbance, and mid-load-buffer transient
+        t_win = _terminal_tmux_win()
+        t_probe_ok = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=55, key_down_count=8, app_instances=1)
+        safari_fg = ForegroundWindow(hwnd=909, process="Safari", title="Web", bundle_id="com.apple.Safari")
+        other_term_fg = ForegroundWindow(hwnd=299, process="Terminal", title="other", bundle_id="com.apple.Terminal", tty="/dev/ttys009")
+
+        for fg_away in (safari_fg, other_term_fg):
+            details_tfg: list[str] = []
+            with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+                plat, "_query_paste_foreground_window", return_value=fg_away
+            ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_tmux_skip:
+                res_tfg = plat.deferred_paste_direct(
+                    "tmux transient away", t_win, seq_id=34, expected_fallback_id=55,
+                    shim_instance_id=4, expected_key_down_count=8, on_detail=details_tfg.append,
+                )
+                self.assertEqual(res_tfg, "retry_later")
+                self.assertEqual(details_tfg, ["not_frontmost"])
+                m_tmux_skip.assert_not_called()
+
+        # tmux mid-load-buffer transient switch to Safari -> cleans buffer & returns retry_later!
+        fg_state = {"win": t_win}
+        cmds_tmux_nf: list[list[str]] = []
+
+        def _fake_tmux_nf(cmd, **kw):
+            cmds_tmux_nf.append(list(cmd))
+            if "load-buffer" in cmd:
+                fg_state["win"] = safari_fg
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        details_mid_nf: list[str] = []
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+            plat, "_query_paste_foreground_window", side_effect=lambda **kw: fg_state["win"]
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe_ok
+        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_tmux_nf):
+            res_mid_nf = plat.deferred_paste_direct(
+                "tmux mid-load focus away", t_win, seq_id=35, expected_fallback_id=55,
+                shim_instance_id=4, expected_key_down_count=8, on_detail=details_mid_nf.append,
+            )
+        self.assertEqual(res_mid_nf, "retry_later")
+        self.assertEqual(details_mid_nf, ["not_frontmost"])
+        self.assertTrue(any("load-buffer" in c for c in cmds_tmux_nf))
+        self.assertFalse(any("paste-buffer" in c for c in cmds_tmux_nf))
+        self.assertTrue(any("delete-buffer" in c for c in cmds_tmux_nf))
+
+        # tmux mid-load-buffer transient key_activity -> cleans buffer & returns retry_later!
+        probe_state = {"kdc": 8}
+        cmds_tmux_ka: list[list[str]] = []
+
+        def _fake_tmux_ka(cmd, **kw):
+            cmds_tmux_ka.append(list(cmd))
+            if "load-buffer" in cmd:
+                probe_state["kdc"] = 9
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        details_mid_ka: list[str] = []
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+            plat, "_query_paste_foreground_window", return_value=t_win
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+        ), mock.patch.object(
+            plat, "deferred_paste_probe",
+            side_effect=lambda *a, **kw: _probe_res(
+                bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=55, key_down_count=probe_state["kdc"], app_instances=1
+            ),
+        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_tmux_ka):
+            res_mid_ka = plat.deferred_paste_direct(
+                "tmux mid-load key press", t_win, seq_id=36, expected_fallback_id=55,
+                shim_instance_id=4, expected_key_down_count=8, on_detail=details_mid_ka.append,
+            )
+        self.assertEqual(res_mid_ka, "retry_later")
+        self.assertEqual(details_mid_ka, ["key_activity"])
+        self.assertFalse(any("paste-buffer" in c for c in cmds_tmux_ka))
+        self.assertTrue(any("delete-buffer" in c for c in cmds_tmux_ka))
+
+        # 5) End-to-end PendingDeliveryMailbox + real MacOSPlatform.deferred_paste_deliver:
+        #    Ghostty hits 2 consecutive key_activity retries (deduped to 1 deferred_retry log), then delivers on quiet round!
+        secret_title = "PRIVATE_GHOSTTY_TITLE_RETRY_991"
+        secret_text = "PRIVATE_SPEECH_RETRY_991"
+        g_e2e_win = _ghostty_win(title=f"{secret_title} [#aaaa1111]", raw_ax_title=f"{secret_title} [#aaaa1111]")
+        mb_logs: list[str] = []
+        done_evt = threading.Event()
+        st_e2e = {"in_origin": False, "direct_probes": 0, "kdc": 10}
+        osa_calls: list[str] = []
+
+        def _mb_probe(shim_id: int, **kw):
+            del shim_id, kw
+            if not st_e2e["in_origin"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=42, key_down_count=10, app_instances=1)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=st_e2e["kdc"], app_instances=1)
+
+        def _direct_probe(shim_id: int, **kw):
+            del shim_id, kw
+            st_e2e["direct_probes"] += 1
+            if st_e2e["direct_probes"] <= 2:
+                # User tapped a key while AppleScript ran -> key_down_count bumped!
+                st_e2e["kdc"] += 1
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=st_e2e["kdc"], app_instances=1)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=st_e2e["kdc"], app_instances=1)
+
+        def _fake_osa(args, *, input_text=None, **kw):
+            del args, kw
+            osa_calls.append(str(input_text or ""))
+            return subprocess.CompletedProcess(["osascript"], 0, "ok\n", "")
+
+        mb = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=_mb_probe,
+            deliver_fn=plat.deferred_paste_deliver,
+            root_cancel_token=CancelToken(),
+            on_pasted_after=lambda *a: done_evt.set(),
+            log_fn=mb_logs.append,
+            poll_interval_sec=0.008,
+            settle_sec=0.005,
+        )
+        try:
+            with mock.patch.object(
+                plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_ok_info)
+            ), mock.patch.object(
+                plat, "deferred_paste_probe", side_effect=_direct_probe
+            ), mock.patch.object(
+                plat, "_run_osascript", side_effect=_fake_osa
+            ), mock.patch.object(plat, "clear_clip_if_fallback_id", return_value=True):
+                self.assertTrue(
+                    mb.enqueue(
+                        origin_win=g_e2e_win, text=secret_text, seq_id=70,
+                        fallback_id=42, shim_instance_id=4, timeout_sec=60,
+                    )
+                )
+                st_e2e["in_origin"] = True
+                self.assertTrue(done_evt.wait(timeout=3.0), msg=f"logs={mb_logs!r}")
+            self.assertEqual(osa_calls, [secret_text])
+            self.assertEqual(st_e2e["direct_probes"], 3)
+            retry_lines = [ln for ln in mb_logs if "deferred_paste deferred_retry" in ln]
+            self.assertEqual(retry_lines, ["deferred_paste deferred_retry (seq=70, target=Ghostty, detail=key_activity)"])
+            self.assertTrue(any("deferred_paste delivered (seq=70, target=Ghostty" in ln for ln in mb_logs))
+            self.assertEqual([ln for ln in mb_logs if "deferred_paste disarmed" in ln], [])
+            joined = "\n".join(mb_logs)
+            self.assertNotIn(secret_title, joined)
+            self.assertNotIn(secret_text, joined)
+        finally:
+            mb.close()
+
+    def test_deferred_paste_direct_on_consumed_fallback_ids_revokes_without_deadlock(self) -> None:
+        """macOS deferred_paste_direct forwards consumed_fallback_ids, revoking sibling & current slots as paste_shortcut."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        g_win = _ghostty_win()
+        t_win = _terminal_tmux_win()
+
+        # 1) Direct unit check: unrelated consumed ID (999) is forwarded AND current item (42) still pastes cleanly
+        seen_ids: list[tuple[int, ...]] = []
+        with mock.patch.object(
+            plat, "deferred_paste_probe",
+            return_value=_probe_res(
+                bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42,
+                consumed_fallback_ids=(999,), key_down_count=10, app_instances=1,
+            ),
+        ), mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "ok\n", "")
+        ), mock.patch.object(plat, "clear_clip_if_fallback_id", return_value=True):
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "still paste A", g_win, seq_id=80, expected_fallback_id=42,
+                    shim_instance_id=4, expected_key_down_count=10,
+                    on_consumed_fallback_ids=seen_ids.append,
+                ),
+                "pasted",
+            )
+        self.assertEqual(seen_ids, [(999,)])
+
+        # 2) End-to-end PendingDeliveryMailbox + real MacOSPlatform.deferred_paste_deliver:
+        #    Slot A (seq=81, fb=101) and sibling Slot B (seq=82, fb=202) both armed;
+        #    returning to A sees consumed_fallback_ids=(101, 202) on _final_probe_ok ->
+        #    no lock-reentry deadlock, BOTH slots revoked with reason=paste_shortcut (not aborted)!
+        logs: list[str] = []
+        both_disarmed = threading.Event()
+        st = {"in_origin_a": False}
+
+        def _log(msg: str) -> None:
+            logs.append(msg)
+            if sum(1 for ln in logs if "deferred_paste disarmed" in ln) >= 2:
+                both_disarmed.set()
+
+        def _mb_probe(shim_id: int, **kw):
+            del shim_id, kw
+            if not st["in_origin_a"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=101, key_down_count=5, app_instances=1)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=101, key_down_count=5, app_instances=1)
+
+        direct_probe_consumed = _probe_res(
+            bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=101,
+            consumed_fallback_ids=(101, 202), key_down_count=5, app_instances=1,
+        )
+        mb = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=_mb_probe,
+            deliver_fn=plat.deferred_paste_deliver,
+            root_cancel_token=CancelToken(),
+            log_fn=_log,
+            poll_interval_sec=0.008,
+            settle_sec=0.005,
+        )
+        try:
+            with mock.patch.object(plat, "deferred_paste_probe", return_value=direct_probe_consumed), mock.patch.object(
+                plat, "_run_osascript"
+            ) as m_osa:
+                self.assertTrue(mb.enqueue(origin_win=g_win, text="item A", seq_id=81, fallback_id=101, shim_instance_id=4, timeout_sec=60))
+                self.assertTrue(mb.enqueue(origin_win=t_win, text="item B", seq_id=82, fallback_id=202, shim_instance_id=4, timeout_sec=60))
+                st["in_origin_a"] = True
+                self.assertTrue(both_disarmed.wait(timeout=3.0), msg=f"deadlock or missing disarm: logs={logs!r}")
+                m_osa.assert_not_called()
+            self.assertEqual(mb.pending_count(), 0)
+            disarm_lines = sorted(ln for ln in logs if "deferred_paste disarmed" in ln)
+            self.assertEqual(
+                disarm_lines,
+                [
+                    "deferred_paste disarmed (seq=81, reason=paste_shortcut)",
+                    "deferred_paste disarmed (seq=82, reason=paste_shortcut)",
+                ],
+            )
+        finally:
+            mb.close()
+
+    def test_deferred_paste_direct_permanent_aborts_emit_sanitized_detail_without_leaks(self) -> None:
+        """Permanent abort paths return aborted and log allowlisted detail codes with zero sensitive text."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        secret_title = "TOP_SECRET_TITLE_XYZ"
+        secret_speech = "TOP_SECRET_SPEECH_XYZ"
+        g_win = _ghostty_win(title=f"{secret_title} [#aaaa1111]", raw_ax_title=f"{secret_title} [#aaaa1111]")
+        g_ok_info = ("surf-uuid-1", f"{secret_title} [#aaaa1111]", "/dev/ttys001", "/tmp", 123)
+        g_probe_ok = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, app_instances=1)
+
+        # 1) Direct detail codes for permanent aborts
+        cases = [
+            ("session_conflict", "ghostty_query_conflict"),
+            ("multi_instance", "probe_multi"),
+            ("permission_denied", "jxa_1743"),
+            ("pre_commit_aborted", "pre_commit_false"),
+            ("key_count_unavailable", "probe_no_kdc"),
+            ("probe_failed", "probe_none"),
+        ]
+        for exp_detail, kind in cases:
+            with self.subTest(permanent_case=kind):
+                details: list[str] = []
+                if kind == "ghostty_query_conflict":
+                    with mock.patch.object(
+                        plat, "_query_ghostty_terminal_ex",
+                        return_value=("ok_front", ("surf-uuid-1", f"{secret_title} [#bbbb2222]", "/dev/ttys001", "/tmp", 123)),
+                    ):
+                        res = plat.deferred_paste_direct(secret_speech, g_win, seq_id=90, shim_instance_id=4, on_detail=details.append)
+                elif kind == "probe_multi":
+                    with mock.patch.object(
+                        plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_ok_info)
+                    ), mock.patch.object(
+                        plat, "deferred_paste_probe",
+                        return_value=_probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, app_instances=2),
+                    ):
+                        res = plat.deferred_paste_direct(secret_speech, g_win, seq_id=90, shim_instance_id=4, expected_key_down_count=10, on_detail=details.append)
+                elif kind == "jxa_1743":
+                    with mock.patch.object(
+                        plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_ok_info)
+                    ), mock.patch.object(
+                        plat, "deferred_paste_probe", return_value=g_probe_ok
+                    ), mock.patch.object(
+                        plat, "_run_osascript",
+                        return_value=subprocess.CompletedProcess(["osascript"], 1, "", f"Not authorized (-1743) echo {secret_speech}"),
+                    ):
+                        res = plat.deferred_paste_direct(secret_speech, g_win, seq_id=90, shim_instance_id=4, expected_key_down_count=10, on_detail=details.append)
+                elif kind == "pre_commit_false":
+                    res = plat.deferred_paste_direct(
+                        secret_speech, g_win, seq_id=90, shim_instance_id=4,
+                        pre_commit_check=lambda: False, on_detail=details.append,
+                    )
+                elif kind == "probe_no_kdc":
+                    with mock.patch.object(
+                        plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_ok_info)
+                    ), mock.patch.object(
+                        plat, "deferred_paste_probe",
+                        return_value=_probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, key_down_count=None, key_count_available=False),
+                    ):
+                        res = plat.deferred_paste_direct(secret_speech, g_win, seq_id=90, shim_instance_id=4, on_detail=details.append)
+                else:
+                    with mock.patch.object(
+                        plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_ok_info)
+                    ), mock.patch.object(plat, "deferred_paste_probe", return_value=None):
+                        res = plat.deferred_paste_direct(secret_speech, g_win, seq_id=90, shim_instance_id=4, on_detail=details.append)
+                self.assertEqual(res, "aborted")
+                self.assertEqual(details, [exp_detail])
+
+        # 2) End-to-end PendingDeliveryMailbox log includes detail=session_conflict / detail=permission_denied without leaks
+        for exp_detail, osa_ret in (
+            ("session_conflict", subprocess.CompletedProcess(["osascript"], 0, "session_conflict\n", "")),
+            ("permission_denied", subprocess.CompletedProcess(["osascript"], 1, "", f"Not authorized (-1743) {secret_speech}")),
+        ):
+            with self.subTest(e2e_detail=exp_detail):
+                logs: list[str] = []
+                disarm_evt = threading.Event()
+                st = {"in_origin": False}
+
+                def _log_e2e(msg: str, _logs=logs, _ev=disarm_evt) -> None:
+                    _logs.append(msg)
+                    if "deferred_paste disarmed" in msg:
+                        _ev.set()
+
+                def _probe_e2e(*_a, _st=st, **_kw):
+                    if not _st["in_origin"]:
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=42, key_down_count=10, app_instances=1)
+                    return g_probe_ok
+
+                mb = PendingDeliveryMailbox(
+                    platform_kind="macos",
+                    deliver_lock=threading.Lock(),
+                    probe_fn=_probe_e2e,
+                    deliver_fn=plat.deferred_paste_deliver,
+                    root_cancel_token=CancelToken(),
+                    log_fn=_log_e2e,
+                    poll_interval_sec=0.008,
+                    settle_sec=0.005,
+                )
+                try:
+                    with mock.patch.object(
+                        plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_ok_info)
+                    ), mock.patch.object(
+                        plat, "deferred_paste_probe", return_value=g_probe_ok
+                    ), mock.patch.object(plat, "_run_osascript", return_value=osa_ret):
+                        self.assertTrue(
+                            mb.enqueue(origin_win=g_win, text=secret_speech, seq_id=95, fallback_id=42, shim_instance_id=4, timeout_sec=60)
+                        )
+                        st["in_origin"] = True
+                        self.assertTrue(disarm_evt.wait(timeout=3.0), msg=f"logs={logs!r}")
+                    disarm_lines = [ln for ln in logs if "deferred_paste disarmed" in ln]
+                    self.assertEqual(disarm_lines, [f"deferred_paste disarmed (seq=95, reason=aborted, detail={exp_detail})"])
+                    joined = "\n".join(logs)
+                    self.assertNotIn(secret_title, joined)
+                    self.assertNotIn(secret_speech, joined)
+                finally:
+                    mb.close()
+
+        # 3) Non-allowlisted detail strings (including valid [a-z0-9_] tokens <= 40 chars) are stripped on BOTH aborted & retry_later paths
+        non_allowlisted = (
+            "unsafe detail with spaces & secrets!",
+            "TOP_SECRET_TITLE_XYZ",
+            "top_secret_title_xyz",
+            "123456",
+            "aaaa1111",
+        )
+        for idx, bad_detail in enumerate(non_allowlisted, start=1):
+            with self.subTest(rejected_aborted_detail=bad_detail):
+                unsafe_logs: list[str] = []
+                unsafe_evt = threading.Event()
+                st_u = {"in_origin": False}
+
+                def _deliver_unsafe(*_a, on_detail=None, _bd=bad_detail, **_kw):
+                    if on_detail is not None:
+                        on_detail(_bd)
+                    return "aborted", False
+
+                mb_u = PendingDeliveryMailbox(
+                    platform_kind="macos",
+                    deliver_lock=threading.Lock(),
+                    probe_fn=lambda *_a, _st=st_u, **_kw: g_probe_ok if _st["in_origin"] else _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=42, key_down_count=10),
+                    deliver_fn=_deliver_unsafe,
+                    root_cancel_token=CancelToken(),
+                    log_fn=lambda m, _l=unsafe_logs, _e=unsafe_evt: (_l.append(m), _e.set() if "deferred_paste disarmed" in m else None),
+                    poll_interval_sec=0.008,
+                    settle_sec=0.005,
+                )
+                try:
+                    seq_u = 960 + idx
+                    self.assertTrue(mb_u.enqueue(origin_win=g_win, text="x", seq_id=seq_u, fallback_id=42, shim_instance_id=4, timeout_sec=60))
+                    st_u["in_origin"] = True
+                    self.assertTrue(unsafe_evt.wait(timeout=3.0))
+                    disarm_u = [ln for ln in unsafe_logs if "deferred_paste disarmed" in ln]
+                    self.assertEqual(disarm_u, [f"deferred_paste disarmed (seq={seq_u}, reason=aborted)"])
+                    joined_u = "\n".join(unsafe_logs).lower()
+                    self.assertNotIn(bad_detail.strip().lower(), joined_u)
+                finally:
+                    mb_u.close()
+
+        # retry_later path also strips non-allowlisted [a-z0-9_] tokens and emits no deferred_retry log
+        retry_bad_logs: list[str] = []
+        retry_done_evt = threading.Event()
+        st_rb = {"in_origin": False, "calls": 0}
+
+        def _deliver_retry_bad(*_a, on_detail=None, **_kw):
+            st_rb["calls"] += 1
+            if st_rb["calls"] <= len(non_allowlisted):
+                if on_detail is not None:
+                    on_detail(non_allowlisted[st_rb["calls"] - 1])
+                return "retry_later", False
+            return "pasted", False
+
+        mb_rb = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=lambda *_a, **_kw: g_probe_ok if st_rb["in_origin"] else _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=42, key_down_count=10),
+            deliver_fn=_deliver_retry_bad,
+            root_cancel_token=CancelToken(),
+            on_pasted_after=lambda *_a: retry_done_evt.set(),
+            log_fn=retry_bad_logs.append,
+            poll_interval_sec=0.008,
+            settle_sec=0.005,
+        )
+        try:
+            self.assertTrue(mb_rb.enqueue(origin_win=g_win, text="x", seq_id=970, fallback_id=42, shim_instance_id=4, timeout_sec=60))
+            st_rb["in_origin"] = True
+            self.assertTrue(retry_done_evt.wait(timeout=3.0), msg=f"logs={retry_bad_logs!r}")
+            self.assertEqual([ln for ln in retry_bad_logs if "deferred_retry" in ln], [])
+            joined_rb = "\n".join(retry_bad_logs).lower()
+            for bad_detail in non_allowlisted:
+                self.assertNotIn(bad_detail.strip().lower(), joined_rb)
+        finally:
+            mb_rb.close()
+
+        # 4) Windows WinShimPlatformBase.deferred_paste_deliver on_detail codes all belong to ALLOWED_DEFERRED_PASTE_DETAILS
+        from agent_voice_input.platform_win_shim import WinShimPlatformBase, _ShimWriteTimeout
+
+        class _MiniWinPlat(WinShimPlatformBase):
+            _deferred_platform_kind = "windows"
+            def _make_shim_cmd(self): raise NotImplementedError
+            def _standalone_fg_window(self, *, deadline=None): raise NotImplementedError
+            def _standalone_copy(self, text: str, *, deadline=None) -> bool: raise NotImplementedError
+            def _standalone_beep(self, kind: str) -> None: pass
+            def _format_shim_audio_path(self, path: str) -> str: return path
+
+        wplat = _MiniWinPlat(Config(), env={})
+        try:
+            wt_win = ForegroundWindow(
+                hwnd=501, process="WindowsTerminal.exe", title="codex [#aaaa1111]", pid=4001,
+            )
+            wplat._get_live_writer_for_instance = lambda sid: object() if sid == 7 else None
+            win_cases = [
+                ("", 7, None, "aborted", "empty_text"),
+                ("hi", 999, None, "aborted", "shim_unavailable"),
+                ("hi", 7, {"ok": True, "pasted": False, "reason": "focus_changed"}, "retry_later", "focus_changed"),
+                ("hi", 7, {"ok": True, "pasted": False, "reason": "paste_shortcut_activity"}, "retry_later", "paste_shortcut_activity"),
+                ("hi", 7, {"ok": True, "pasted": False, "reason": "send_input_partial"}, "aborted", "send_input_partial"),
+                ("hi", 7, {"ok": True, "pasted": False, "reason": "unknown_win_reason"}, "aborted", "shim_rejected"),
+                ("hi", 7, _ShimWriteTimeout("not_sent", write_status="not_sent"), "retry_later", "rpc_not_sent"),
+                ("hi", 7, _ShimWriteTimeout("partial", write_status="partial"), "aborted", "rpc_partial_timeout"),
+            ]
+            for txt, sid, rpc_ret, exp_st, exp_code in win_cases:
+                w_details: list[str] = []
+                if isinstance(rpc_ret, Exception):
+                    cm = mock.patch.object(wplat, "_shim_rpc", side_effect=rpc_ret)
+                else:
+                    cm = mock.patch.object(wplat, "_shim_rpc", return_value=rpc_ret)
+                with cm:
+                    st_w, _ = wplat.deferred_paste_deliver(
+                        txt, wt_win, seq_id=980, shim_instance_id=sid, on_detail=w_details.append,
+                    )
+                self.assertEqual(st_w, exp_st)
+                self.assertEqual(w_details, [exp_code])
+                self.assertIn(exp_code, ALLOWED_DEFERRED_PASTE_DETAILS)
+        finally:
+            wplat.close()
+
+    def test_deferred_paste_direct_ghostty_ax_title_conflict_beats_concurrent_input_activity(self) -> None:
+        """P0: Ghostty AXTitle session_conflict MUST abort immediately ahead of concurrent key/modifier/mouse activity."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        orig_ghostty = _ghostty_win(title="shell", raw_ax_title="codex [#aaaa1111]")
+        g_shell_info = ("surf-uuid-1", "shell", "/dev/ttys001", "/tmp", 123)
+
+        # 1) Direct unit checks across key_activity, modifiers_down, and mouse_buttons_down
+        conflict_probes = [
+            (
+                "key_activity",
+                _probe_res(
+                    bundle_id="com.mitchellh.ghostty", hwnd=101, title="codex [#bbbb2222]",
+                    clipboard_seq=42, key_down_count=11, paste_shortcut_seq=2, app_instances=1,
+                ),
+            ),
+            (
+                "modifiers_down",
+                _probe_res(
+                    bundle_id="com.mitchellh.ghostty", hwnd=101, title="codex [#bbbb2222]",
+                    clipboard_seq=42, key_down_count=10, modifiers_down=True, paste_shortcut_seq=2, app_instances=1,
+                ),
+            ),
+            (
+                "mouse_buttons_down",
+                _probe_res(
+                    bundle_id="com.mitchellh.ghostty", hwnd=101, title="codex [#bbbb2222]",
+                    clipboard_seq=42, key_down_count=10, mouse_buttons_down=True, paste_shortcut_seq=2, app_instances=1,
+                ),
+            ),
+        ]
+        for label, probe_val in conflict_probes:
+            with self.subTest(concurrent_input=label):
+                details: list[str] = []
+                with mock.patch.object(
+                    plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_shell_info)
+                ), mock.patch.object(
+                    plat, "deferred_paste_probe", return_value=probe_val
+                ), mock.patch.object(plat, "_run_osascript") as m_osa:
+                    res = plat.deferred_paste_direct(
+                        "session A text", orig_ghostty, seq_id=160, expected_fallback_id=42,
+                        shim_instance_id=4, expected_key_down_count=10, on_detail=details.append,
+                    )
+                self.assertEqual(res, "aborted")
+                self.assertEqual(details, ["session_conflict"])
+                m_osa.assert_not_called()
+
+        # 2) End-to-end PendingDeliveryMailbox regression:
+        #    Round 1 returns session B AXTitle + bumped key_down_count; even if Round 2 would time out AXTitle (""),
+        #    Round 1 MUST permanently disarm as session_conflict with zero JXA injection.
+        logs: list[str] = []
+        disarm_evt = threading.Event()
+        st = {"in_origin": False, "direct_calls": 0}
+
+        def _mb_probe(*_a, **_kw):
+            if not st["in_origin"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=42, key_down_count=10, app_instances=1)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, app_instances=1)
+
+        def _direct_probe(*_a, **_kw):
+            st["direct_calls"] += 1
+            if st["direct_calls"] == 1:
+                return _probe_res(
+                    bundle_id="com.mitchellh.ghostty", hwnd=101, title="codex [#bbbb2222]",
+                    clipboard_seq=42, key_down_count=11, app_instances=1,
+                )
+            return _probe_res(
+                bundle_id="com.mitchellh.ghostty", hwnd=101, title="",
+                clipboard_seq=42, key_down_count=10, app_instances=1,
+            )
+
+        mb = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=_mb_probe,
+            deliver_fn=plat.deferred_paste_deliver,
+            root_cancel_token=CancelToken(),
+            log_fn=lambda m: (logs.append(m), disarm_evt.set() if "deferred_paste disarmed" in m else None),
+            poll_interval_sec=0.008,
+            settle_sec=0.005,
+        )
+        try:
+            with mock.patch.object(
+                plat, "_query_ghostty_terminal_ex", return_value=("ok_front", g_shell_info)
+            ), mock.patch.object(
+                plat, "deferred_paste_probe", side_effect=_direct_probe
+            ), mock.patch.object(plat, "_run_osascript") as m_osa_e2e:
+                self.assertTrue(
+                    mb.enqueue(
+                        origin_win=orig_ghostty, text="for session A only", seq_id=161,
+                        fallback_id=42, shim_instance_id=4, timeout_sec=60,
+                    )
+                )
+                st["in_origin"] = True
+                self.assertTrue(disarm_evt.wait(timeout=3.0), msg=f"logs={logs!r}")
+                m_osa_e2e.assert_not_called()
+            self.assertEqual(st["direct_calls"], 1)
+            self.assertEqual(mb.pending_count(), 0)
+            self.assertEqual(
+                [ln for ln in logs if "deferred_paste disarmed" in ln],
+                ["deferred_paste disarmed (seq=161, reason=aborted, detail=session_conflict)"],
+            )
+            self.assertEqual([ln for ln in logs if "deferred_retry" in ln], [])
+        finally:
+            mb.close()
+
+    def test_deferred_paste_direct_tmux_cross_app_and_hwnd_zero_retry_later_before_ambiguity(self) -> None:
+        """P1: _verify_live_tmux_fg retries later when leaving origin app/window (even with other-app multi-instance or hwnd=0),
+        while still aborting on own-window ambiguity, origin_drifted, or own-app multi-instance."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        t_win = _terminal_tmux_win(hwnd=202, app_instances=1)
+        t_probe_ok = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=55, key_down_count=8, app_instances=1)
+
+        multi_iterm_fg = ForegroundWindow(
+            hwnd=303, process="iTerm2", title="other", bundle_id="com.googlecode.iterm2",
+            tty_ambiguous=True, app_instances=2,
+        )
+        transient_hwnd0_fg = ForegroundWindow(
+            hwnd=0, process="Terminal", title="", bundle_id="com.apple.Terminal",
+            tty_ambiguous=True, app_instances=1,
+        )
+        ghostty_p2_fg = ForegroundWindow(
+            hwnd=404, process="Ghostty", title="p2", bundle_id="com.mitchellh.ghostty",
+            ghostty_window_fallback=True, app_instances=2,
+        )
+
+        # 1) Initial _verify_live_tmux_fg returns retry_later (not_frontmost) for cross-app & hwnd=0 transient switches
+        for label, fg_val in (
+            ("multi_instance_iterm2", multi_iterm_fg),
+            ("transient_hwnd_zero", transient_hwnd0_fg),
+            ("ghostty_p2_fallback", ghostty_p2_fg),
+        ):
+            with self.subTest(initial_transient=label):
+                details: list[str] = []
+                with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+                    plat, "_query_paste_foreground_window", return_value=fg_val
+                ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_deliv:
+                    res = plat.deferred_paste_direct(
+                        "tmux keep slot", t_win, seq_id=170, expected_fallback_id=55,
+                        shim_instance_id=4, expected_key_down_count=8, on_detail=details.append,
+                    )
+                self.assertEqual(res, "retry_later")
+                self.assertEqual(details, ["not_frontmost"])
+                m_deliv.assert_not_called()
+
+        # 2) Post-load-buffer _pre_tmux_paste returns retry_later (not_frontmost) and cleans buffer on multi-instance iTerm2 / hwnd=0
+        for label, mid_fg in (("mid_multi_iterm2", multi_iterm_fg), ("mid_hwnd_zero", transient_hwnd0_fg)):
+            with self.subTest(pre_paste_transient=label):
+                fg_box = {"win": t_win}
+                cmds: list[list[str]] = []
+
+                def _fake_tmux(cmd, _box=fg_box, _mid=mid_fg, _cmds=cmds, **kw):
+                    _cmds.append(list(cmd))
+                    if "load-buffer" in cmd:
+                        _box["win"] = _mid
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                details_mid: list[str] = []
+                with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+                    plat, "_query_paste_foreground_window", side_effect=lambda _b=fg_box, **kw: _b["win"]
+                ), mock.patch.object(
+                    plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+                ), mock.patch.object(
+                    plat, "deferred_paste_probe", return_value=t_probe_ok
+                ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_tmux):
+                    res_mid = plat.deferred_paste_direct(
+                        "tmux mid transient", t_win, seq_id=171, expected_fallback_id=55,
+                        shim_instance_id=4, expected_key_down_count=8, on_detail=details_mid.append,
+                    )
+                self.assertEqual(res_mid, "retry_later")
+                self.assertEqual(details_mid, ["not_frontmost"])
+                self.assertTrue(any("load-buffer" in c for c in cmds))
+                self.assertFalse(any("paste-buffer" in c for c in cmds))
+                self.assertTrue(any("delete-buffer" in c for c in cmds))
+
+        # 3) Permanent aborts remain enforced for own-window ambiguity, origin_drifted, and own-app multi-instance
+        perm_cases = [
+            (
+                "own_window_tty_ambiguous",
+                ForegroundWindow(
+                    hwnd=202, process="Terminal", title="tmux-1", bundle_id="com.apple.Terminal",
+                    tty_ambiguous=True, app_instances=1,
+                ),
+                "target_ambiguous",
+            ),
+            (
+                "own_window_ghostty_fallback",
+                ForegroundWindow(
+                    hwnd=202, process="Terminal", title="tmux-1", bundle_id="com.apple.Terminal",
+                    ghostty_window_fallback=True, app_instances=1,
+                ),
+                "target_ambiguous",
+            ),
+            (
+                "origin_drifted_empty",
+                ForegroundWindow(origin_drifted=True),
+                "origin_drifted",
+            ),
+            (
+                "origin_drifted_same_app",
+                ForegroundWindow(
+                    hwnd=202, process="Terminal", title="tmux-1", bundle_id="com.apple.Terminal",
+                    origin_drifted=True, app_instances=1,
+                ),
+                "origin_drifted",
+            ),
+            (
+                "own_app_multi_instance_other_hwnd",
+                ForegroundWindow(
+                    hwnd=299, process="Terminal", title="other", bundle_id="com.apple.Terminal",
+                    tty_ambiguous=True, app_instances=2,
+                ),
+                "multi_instance",
+            ),
+        ]
+        for label, bad_fg, exp_code in perm_cases:
+            with self.subTest(permanent_abort=label):
+                details_p: list[str] = []
+                with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+                    plat, "_query_paste_foreground_window", return_value=bad_fg
+                ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_deliv_p:
+                    res_p = plat.deferred_paste_direct(
+                        "tmux permanent abort", t_win, seq_id=172, expected_fallback_id=55,
+                        shim_instance_id=4, expected_key_down_count=8, on_detail=details_p.append,
+                    )
+                self.assertEqual(res_p, "aborted")
+                self.assertEqual(details_p, [exp_code])
+                m_deliv_p.assert_not_called()
+
+        # 4) End-to-end PendingDeliveryMailbox recovery:
+        #    Round 1 sees multi-instance iTerm2 -> retry_later; Round 2 sees transient hwnd=0 -> retry_later;
+        #    Round 3 returns to Terminal.app -> delivers via tmux paste-buffer!
+        mb_logs: list[str] = []
+        done_evt = threading.Event()
+        st_e2e = {"in_origin": False, "fg_calls": 0}
+        pasted_cmds: list[list[str]] = []
+
+        def _mb_probe_t(*_a, **_kw):
+            if not st_e2e["in_origin"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=55, key_down_count=8, app_instances=1)
+            return t_probe_ok
+
+        def _fg_seq(**_kw):
+            st_e2e["fg_calls"] += 1
+            if st_e2e["fg_calls"] == 1:
+                return multi_iterm_fg
+            if st_e2e["fg_calls"] == 2:
+                return transient_hwnd0_fg
+            return t_win
+
+        def _fake_tmux_ok(cmd, **kw):
+            pasted_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        mb = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=_mb_probe_t,
+            deliver_fn=plat.deferred_paste_deliver,
+            root_cancel_token=CancelToken(),
+            on_pasted_after=lambda *_a: done_evt.set(),
+            log_fn=mb_logs.append,
+            poll_interval_sec=0.008,
+            settle_sec=0.005,
+        )
+        try:
+            with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+                plat, "_query_paste_foreground_window", side_effect=_fg_seq
+            ), mock.patch.object(
+                plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+            ), mock.patch.object(
+                plat, "deferred_paste_probe", return_value=t_probe_ok
+            ), mock.patch(
+                "agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_tmux_ok
+            ), mock.patch.object(plat, "clear_clip_if_fallback_id", return_value=True):
+                self.assertTrue(
+                    mb.enqueue(
+                        origin_win=t_win, text="survives iterm2 and hwnd0", seq_id=173,
+                        fallback_id=55, shim_instance_id=4, timeout_sec=60,
+                    )
+                )
+                st_e2e["in_origin"] = True
+                self.assertTrue(done_evt.wait(timeout=3.0), msg=f"logs={mb_logs!r}")
+            self.assertTrue(any("paste-buffer" in c for c in pasted_cmds))
+            self.assertEqual(
+                [ln for ln in mb_logs if "deferred_retry" in ln],
+                ["deferred_paste deferred_retry (seq=173, target=tmux, detail=not_frontmost)"],
+            )
+            self.assertEqual([ln for ln in mb_logs if "deferred_paste disarmed" in ln], [])
+        finally:
+            mb.close()
+
+    def test_deferred_paste_direct_tmux_same_app_other_window_origin_drifted_retry_later(self) -> None:
+        """R2 P1: Same-app different positive hwnd with origin_drifted=True retries later (before & after load-buffer)
+        and recovers on return to origin window A; same hwnd or hwnd==0 with origin_drifted=True still aborts permanently."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        t_win_a = _terminal_tmux_win(hwnd=202, title="tmux-A", app_instances=1)
+        t_probe_a = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=56, key_down_count=9, app_instances=1)
+        other_win_b_drifted = ForegroundWindow(
+            hwnd=203, process="Terminal", title="tmux-B", bundle_id="com.apple.Terminal",
+            origin_drifted=True, app_instances=1,
+        )
+
+        # 1) Initial _verify_live_tmux_fg on window B (different positive hwnd, origin_drifted=True) -> retry_later / not_frontmost
+        details_init: list[str] = []
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+            plat, "_query_paste_foreground_window", return_value=other_win_b_drifted
+        ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_deliv_init:
+            res_init = plat.deferred_paste_direct(
+                "keep slot on other terminal window", t_win_a, seq_id=174, expected_fallback_id=56,
+                shim_instance_id=4, expected_key_down_count=9, on_detail=details_init.append,
+            )
+        self.assertEqual(res_init, "retry_later")
+        self.assertEqual(details_init, ["not_frontmost"])
+        m_deliv_init.assert_not_called()
+
+        # 2) Post-load-buffer _pre_tmux_paste switching to window B (origin_drifted=True) -> retry_later / not_frontmost + cleans buffer
+        fg_box = {"win": t_win_a}
+        cmds_mid: list[list[str]] = []
+
+        def _fake_tmux_mid(cmd, **kw):
+            cmds_mid.append(list(cmd))
+            if "load-buffer" in cmd:
+                fg_box["win"] = other_win_b_drifted
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        details_mid: list[str] = []
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+            plat, "_query_paste_foreground_window", side_effect=lambda **kw: fg_box["win"]
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe_a
+        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_tmux_mid):
+            res_mid = plat.deferred_paste_direct(
+                "keep slot mid-load on window B", t_win_a, seq_id=175, expected_fallback_id=56,
+                shim_instance_id=4, expected_key_down_count=9, on_detail=details_mid.append,
+            )
+        self.assertEqual(res_mid, "retry_later")
+        self.assertEqual(details_mid, ["not_frontmost"])
+        self.assertTrue(any("load-buffer" in c for c in cmds_mid))
+        self.assertFalse(any("paste-buffer" in c for c in cmds_mid))
+        self.assertTrue(any("delete-buffer" in c for c in cmds_mid))
+
+        # 3) End-to-end PendingDeliveryMailbox: window B (origin_drifted=True) preserves slot, returning to window A delivers
+        mb_logs: list[str] = []
+        done_evt = threading.Event()
+        st_e2e = {"in_origin": False, "fg_calls": 0}
+        pasted_cmds: list[list[str]] = []
+
+        def _mb_probe(*_a, **_kw):
+            if not st_e2e["in_origin"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=56, key_down_count=9, app_instances=1)
+            return t_probe_a
+
+        def _fg_seq(**_kw):
+            st_e2e["fg_calls"] += 1
+            if st_e2e["fg_calls"] == 1:
+                return other_win_b_drifted
+            return t_win_a
+
+        def _fake_tmux_ok(cmd, **kw):
+            pasted_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        mb = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=_mb_probe,
+            deliver_fn=plat.deferred_paste_deliver,
+            root_cancel_token=CancelToken(),
+            on_pasted_after=lambda *_a: done_evt.set(),
+            log_fn=mb_logs.append,
+            poll_interval_sec=0.008,
+            settle_sec=0.005,
+        )
+        try:
+            with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+                plat, "_query_paste_foreground_window", side_effect=_fg_seq
+            ), mock.patch.object(
+                plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+            ), mock.patch.object(
+                plat, "deferred_paste_probe", return_value=t_probe_a
+            ), mock.patch(
+                "agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_tmux_ok
+            ), mock.patch.object(plat, "clear_clip_if_fallback_id", return_value=True):
+                self.assertTrue(
+                    mb.enqueue(
+                        origin_win=t_win_a, text="recovered after window B drift", seq_id=176,
+                        fallback_id=56, shim_instance_id=4, timeout_sec=60,
+                    )
+                )
+                st_e2e["in_origin"] = True
+                self.assertTrue(done_evt.wait(timeout=3.0), msg=f"logs={mb_logs!r}")
+            self.assertTrue(any("paste-buffer" in c for c in pasted_cmds))
+            self.assertEqual(
+                [ln for ln in mb_logs if "deferred_retry" in ln],
+                ["deferred_paste deferred_retry (seq=176, target=tmux, detail=not_frontmost)"],
+            )
+            self.assertEqual([ln for ln in mb_logs if "deferred_paste disarmed" in ln], [])
+        finally:
+            mb.close()
+
+        # 4) Same-app same hwnd or hwnd==0 with origin_drifted=True MUST still permanently abort as origin_drifted
+        perm_drifted = [
+            (
+                "same_app_same_hwnd_origin_drifted",
+                ForegroundWindow(
+                    hwnd=202, process="Terminal", title="tmux-A", bundle_id="com.apple.Terminal",
+                    origin_drifted=True, app_instances=1,
+                ),
+            ),
+            (
+                "same_app_hwnd_zero_origin_drifted",
+                ForegroundWindow(
+                    hwnd=0, process="Terminal", title="tmux-A", bundle_id="com.apple.Terminal",
+                    origin_drifted=True, app_instances=1,
+                ),
+            ),
+        ]
+        for label, drifted_fg in perm_drifted:
+            with self.subTest(permanent_drifted=label):
+                details_p: list[str] = []
+                with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"), mock.patch.object(
+                    plat, "_query_paste_foreground_window", return_value=drifted_fg
+                ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_deliv_p:
+                    res_p = plat.deferred_paste_direct(
+                        "must abort on origin drift", t_win_a, seq_id=177, expected_fallback_id=56,
+                        shim_instance_id=4, expected_key_down_count=9, on_detail=details_p.append,
+                    )
+                self.assertEqual(res_p, "aborted")
+                self.assertEqual(details_p, ["origin_drifted"])
+                m_deliv_p.assert_not_called()
+
+    def test_deferred_retry_dedup_scoped_per_seq_id_across_head_change(self) -> None:
+        """P2: Retry log deduplication keys on (seq_id, detail) so removing head item does not suppress next item's first retry log."""
+        g_win = _ghostty_win()
+        g_probe_ok = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, app_instances=1)
+        logs: list[str] = []
+        a1_retried_twice = threading.Event()
+        a2_done = threading.Event()
+        st = {"in_origin": False, "a1_calls": 0, "a2_calls": 0}
+
+        def _deliver(_txt, _win, *, seq_id: int, on_detail=None, **_kw):
+            if seq_id == 201:
+                st["a1_calls"] += 1
+                if on_detail is not None:
+                    on_detail("key_activity")
+                if st["a1_calls"] >= 2:
+                    a1_retried_twice.set()
+                return "retry_later", False
+            st["a2_calls"] += 1
+            if st["a2_calls"] <= 2:
+                if on_detail is not None:
+                    on_detail("key_activity")
+                return "retry_later", False
+            return "pasted", False
+
+        mb = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=lambda *_a, **_kw: g_probe_ok if st["in_origin"] else _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=42, key_down_count=10),
+            deliver_fn=_deliver,
+            root_cancel_token=CancelToken(),
+            on_pasted_after=lambda seq_id, _w: a2_done.set() if seq_id == 202 else None,
+            log_fn=logs.append,
+            poll_interval_sec=0.008,
+            settle_sec=0.005,
+        )
+        try:
+            self.assertTrue(mb.enqueue(origin_win=g_win, text="item 1", seq_id=201, fallback_id=41, shim_instance_id=4, timeout_sec=60))
+            self.assertTrue(mb.enqueue(origin_win=g_win, text="item 2", seq_id=202, fallback_id=42, shim_instance_id=4, timeout_sec=60))
+            st["in_origin"] = True
+            self.assertTrue(a1_retried_twice.wait(timeout=3.0), msg=f"logs={logs!r}")
+            self.assertTrue(mb.cancel_matching(201, reason="manual_cancel"))
+            self.assertTrue(a2_done.wait(timeout=3.0), msg=f"logs={logs!r}")
+            retry_lines = [ln for ln in logs if "deferred_retry" in ln]
+            self.assertEqual(
+                retry_lines,
+                [
+                    "deferred_paste deferred_retry (seq=201, target=Ghostty, detail=key_activity)",
+                    "deferred_paste deferred_retry (seq=202, target=Ghostty, detail=key_activity)",
+                ],
+            )
+            self.assertEqual(st["a2_calls"], 3)
+        finally:
+            mb.close()
 
 
 class _FakeMacPlatformForDaemon:

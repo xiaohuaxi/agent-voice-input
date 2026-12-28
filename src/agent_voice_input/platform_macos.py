@@ -5551,11 +5551,25 @@ class MacOSPlatform(JsonlShimMixin):
         is_aborted: Callable[[], bool] | None = None,
         remaining_sec: float | None = None,
         pre_commit_check: Callable[[], bool] | None = None,
+        on_consumed_fallback_ids: Callable[[tuple[int, ...]], None] | None = None,
+        on_detail: Callable[[str], None] | None = None,
         cancel_token: CancelToken | None = None,
         deadline: float | None = None,
         **_: Any,
     ) -> str:
         del expected_paste_shortcut_seq
+
+        def _record_detail(code: str) -> None:
+            if code and on_detail is not None:
+                try:
+                    on_detail(code)
+                except Exception:
+                    pass
+
+        def _ret(status: str, detail: str = "") -> str:
+            if detail:
+                _record_detail(detail)
+            return status
 
         def _aborted() -> bool:
             if cancel_token is not None and cancel_token.is_cancelled():
@@ -5570,42 +5584,63 @@ class MacOSPlatform(JsonlShimMixin):
 
         orig_bundle = (origin_win.bundle_id or "").strip().lower()
         orig_surface, orig_pane, orig_sock = (origin_win.surface_id or "").strip(), (origin_win.tmux_pane or "").strip(), (origin_win.tmux_socket or "").strip()
-        if not text or _aborted() or not is_deferred_paste_eligible(origin_win, platform_kind="macos"):
-            return "aborted"
+        if not text:
+            return _ret("aborted", "empty_text")
+        if _aborted():
+            return _ret("aborted", "pre_commit_aborted")
+        if not is_deferred_paste_eligible(origin_win, platform_kind="macos"):
+            return _ret("aborted", "ineligible_target")
         cap_sec = 2.5 if remaining_sec is None else min(2.5, float(remaining_sec))
         if cap_sec <= 0.0:
-            return "aborted"
+            return _ret("aborted", "deadline_exceeded")
         eff_dl = deadline_after(cap_sec, clock=time.monotonic)
         if deadline is not None:
             eff_dl = min(eff_dl, float(deadline))
         if time.monotonic() >= eff_dl:
-            return "aborted"
+            return _ret("aborted", "deadline_exceeded")
         is_ghostty_only = (not orig_pane) and is_ghostty_app(origin_win.process, orig_bundle)
         orig_titles = (origin_win.title, origin_win.raw_ax_title)
         orig_hint = _extract_session_hint(*orig_titles)
 
-        def _final_probe_ok(*, want_title_for_hwnd: int = 0) -> tuple[str, DeferredProbeResult | None]:
-            if _aborted() or (rem := eff_dl - time.monotonic()) <= 0.05:
-                return "aborted", None
+        def _final_probe_ok(
+            *, want_title_for_hwnd: int = 0, check_ax_title_conflict: bool = False
+        ) -> tuple[str, DeferredProbeResult | None]:
+            if _aborted():
+                return _ret("aborted", "pre_commit_aborted"), None
+            if (rem := eff_dl - time.monotonic()) <= 0.05:
+                return _ret("aborted", "deadline_exceeded"), None
             p = self.deferred_paste_probe(
                 shim_instance_id, want_bundle_id=orig_bundle, want_title_for_hwnd=want_title_for_hwnd,
                 timeout_sec=min(0.35, rem), cancel_token=cancel_token,
             )
             if p is None:
-                return "aborted", None
-            if p.transient_busy:
-                return ("aborted", None) if _aborted() else ("retry_later", None)
-            if (not p.key_count_available or p.key_down_count is None
-                    or p.bundle_id.lower() != orig_bundle or p.hwnd != origin_win.hwnd
-                    or p.mouse_buttons_down or p.modifiers_down):
-                return "aborted", None
+                return _ret("aborted", "probe_failed"), None
+            if p.consumed_fallback_ids and on_consumed_fallback_ids is not None:
+                try:
+                    on_consumed_fallback_ids(p.consumed_fallback_ids)
+                except Exception:
+                    pass
             if eff_fb_id > 0 and eff_fb_id in p.consumed_fallback_ids:
-                return "aborted", None
-            if expected_key_down_count is not None and p.key_down_count != expected_key_down_count:
-                return "aborted", None
+                return _ret("aborted", "consumed_fallback"), None
+            if p.transient_busy:
+                return (_ret("aborted", "pre_commit_aborted"), None) if _aborted() else (_ret("retry_later", "transient_busy"), None)
+            if not p.key_count_available or p.key_down_count is None:
+                return _ret("aborted", "key_count_unavailable"), None
             if is_deferred_target_multi_instance(origin_win, current_bundle_id=p.bundle_id, current_app_instances=p.app_instances):
-                return "aborted", None
-            return ("ok", p) if (not _aborted()) and (time.monotonic() < eff_dl) else ("aborted", None)
+                return _ret("aborted", "multi_instance"), None
+            if p.bundle_id.lower() != orig_bundle or p.hwnd != origin_win.hwnd:
+                return (_ret("aborted", "pre_commit_aborted"), None) if _aborted() else (_ret("retry_later", "not_frontmost"), None)
+            if check_ax_title_conflict and p.title and _has_conflicting_session_token(orig_titles, (p.title,)):
+                return _ret("aborted", "session_conflict"), None
+            if p.mouse_buttons_down or p.modifiers_down:
+                return (_ret("aborted", "pre_commit_aborted"), None) if _aborted() else (_ret("retry_later", "input_held"), None)
+            if expected_key_down_count is not None and p.key_down_count != expected_key_down_count:
+                return (_ret("aborted", "pre_commit_aborted"), None) if _aborted() else (_ret("retry_later", "key_activity"), None)
+            if _aborted():
+                return _ret("aborted", "pre_commit_aborted"), None
+            if time.monotonic() >= eff_dl:
+                return _ret("aborted", "deadline_exceeded"), None
+            return "ok", p
 
         def _maybe_clear_residual_clipboard() -> None:
             if eff_fb_id > 0 and shim_instance_id > 0:
@@ -5621,12 +5656,14 @@ class MacOSPlatform(JsonlShimMixin):
 
         if orig_pane:
             if not (tmux_exe := self._resolve_tmux_exe()):
-                return "aborted"
+                return _ret("aborted", "tmux_missing")
             orig_tty = normalize_tty_path(origin_win.tty)
 
             def _verify_live_tmux_fg() -> tuple[str, str, str]:
-                if _aborted() or time.monotonic() >= eff_dl:
-                    return "aborted", "", ""
+                if _aborted():
+                    return _ret("aborted", "pre_commit_aborted"), "", ""
+                if time.monotonic() >= eff_dl:
+                    return _ret("aborted", "deadline_exceeded"), "", ""
                 try:
                     p_fn = self._query_paste_foreground_window
                     if cancel_token is not None and getattr(p_fn, "_accepts_cancel_token", False) is True:
@@ -5634,31 +5671,48 @@ class MacOSPlatform(JsonlShimMixin):
                     else:
                         fresh_fg = p_fn(deadline=eff_dl)
                 except Exception:
-                    return "aborted", "", ""
-                if _aborted() or time.monotonic() >= eff_dl:
-                    return "aborted", "", ""
-                if (fresh_fg.origin_drifted or fresh_fg.tty_ambiguous or fresh_fg.ghostty_window_fallback
-                        or fresh_fg.bundle_id.lower() != orig_bundle or fresh_fg.hwnd != origin_win.hwnd
-                        or is_deferred_target_multi_instance(
-                            origin_win, current_bundle_id=fresh_fg.bundle_id, current_app_instances=fresh_fg.app_instances
-                        )):
-                    return "aborted", "", ""
+                    return _ret("aborted", "fg_probe_failed"), "", ""
+                if _aborted():
+                    return _ret("aborted", "pre_commit_aborted"), "", ""
+                if time.monotonic() >= eff_dl:
+                    return _ret("aborted", "deadline_exceeded"), "", ""
+                cur_bundle = (fresh_fg.bundle_id or "").strip().lower()
+                if is_deferred_target_multi_instance(
+                    origin_win, current_bundle_id=cur_bundle, current_app_instances=fresh_fg.app_instances
+                ):
+                    return _ret("aborted", "multi_instance"), "", ""
+                if (cur_bundle and cur_bundle != orig_bundle) or (
+                    origin_win.hwnd > 0 and fresh_fg.hwnd > 0 and fresh_fg.hwnd != origin_win.hwnd
+                ):
+                    return _ret("retry_later", "not_frontmost"), "", ""
+                if fresh_fg.origin_drifted:
+                    return _ret("aborted", "origin_drifted"), "", ""
+                if cur_bundle != orig_bundle or fresh_fg.hwnd != origin_win.hwnd:
+                    return _ret("retry_later", "not_frontmost"), "", ""
+                if fresh_fg.tty_ambiguous or fresh_fg.ghostty_window_fallback:
+                    return _ret("aborted", "target_ambiguous"), "", ""
                 if orig_surface and fresh_fg.surface_id != orig_surface:
                     return "wrong_target", "", ""
                 if orig_tty and normalize_tty_path(fresh_fg.tty) != orig_tty:
                     return "wrong_target", "", ""
                 re_sock, re_pane = self._resolve_window_tmux_target(fresh_fg, strict_tty=True, deadline=eff_dl)
-                if _aborted() or time.monotonic() >= eff_dl:
-                    return "aborted", "", ""
+                if _aborted():
+                    return _ret("aborted", "pre_commit_aborted"), "", ""
+                if time.monotonic() >= eff_dl:
+                    return _ret("aborted", "deadline_exceeded"), "", ""
                 if not re_pane or re_pane != orig_pane or not re_sock or not _same_tmux_server(orig_sock, re_sock):
                     return "wrong_target", "", ""
                 if _has_conflicting_session_token(orig_titles, (fresh_fg.title, fresh_fg.raw_ax_title)):
-                    return "aborted", "", ""
+                    return _ret("aborted", "session_conflict"), "", ""
                 return "ok", re_sock, re_pane
 
             st, cur_sock, cur_pane = _verify_live_tmux_fg()
-            if st == "wrong_target":
-                return "aborted" if (_aborted() or time.monotonic() >= eff_dl) else "wrong_target"
+            if st in ("wrong_target", "retry_later"):
+                if _aborted():
+                    return _ret("aborted", "pre_commit_aborted")
+                if time.monotonic() >= eff_dl:
+                    return _ret("aborted", "deadline_exceeded")
+                return st
             if st != "ok":
                 return "aborted"
             fp_st, _ = _final_probe_ok()
@@ -5670,7 +5724,12 @@ class MacOSPlatform(JsonlShimMixin):
             def _pre_tmux_paste() -> bool:
                 nonlocal pre_paste_status
                 re_st, re_sock, re_pane = _verify_live_tmux_fg()
+                if re_st == "retry_later":
+                    pre_paste_status = "retry_later"
+                    return False
                 if re_st != "ok" or re_pane != cur_pane or not _same_tmux_server(cur_sock, re_sock):
+                    if re_st != "aborted":
+                        _record_detail("tmux_target_changed")
                     pre_paste_status = "aborted"
                     return False
                 re_fp_st, _ = _final_probe_ok()
@@ -5688,6 +5747,8 @@ class MacOSPlatform(JsonlShimMixin):
                 return "pasted"
             if res.status == "aborted_before_paste" and pre_paste_status == "retry_later":
                 return "retry_later"
+            if res.status != "aborted_before_paste":
+                _record_detail("tmux_delivery_failed")
             return "aborted"
 
         if orig_surface and is_ghostty_only:
@@ -5697,23 +5758,29 @@ class MacOSPlatform(JsonlShimMixin):
                 g_verdict, g_info = self._query_ghostty_terminal_ex(
                     deadline=eff_dl, cancel_token=cancel_token
                 )
-                if _aborted() or time.monotonic() >= eff_dl or g_verdict not in ("ok_front", "ok_unknown") or g_info is None:
-                    return "aborted"
+                if _aborted():
+                    return _ret("aborted", "pre_commit_aborted")
+                if time.monotonic() >= eff_dl:
+                    return _ret("aborted", "deadline_exceeded")
+                if g_verdict == "not_frontmost":
+                    return _ret("retry_later", "not_frontmost")
+                if g_verdict not in ("ok_front", "ok_unknown") or g_info is None:
+                    return _ret("aborted", "osascript_failed")
                 if g_info[0] != orig_surface:
                     return "wrong_target"
                 ghostty_live_title = g_info[1]
                 if _extract_session_hint(ghostty_live_title) is None:
                     need_ax_title = True
                 elif _has_conflicting_session_token(orig_titles, (ghostty_live_title,)):
-                    return "aborted"
-            fp_st, probe = _final_probe_ok(want_title_for_hwnd=origin_win.hwnd if need_ax_title else 0)
+                    return _ret("aborted", "session_conflict")
+            fp_st, probe = _final_probe_ok(
+                want_title_for_hwnd=origin_win.hwnd if need_ax_title else 0,
+                check_ax_title_conflict=need_ax_title,
+            )
             if fp_st != "ok" or probe is None:
                 return fp_st if fp_st == "retry_later" else "aborted"
-            if (
-                (need_ax_title and _has_conflicting_session_token(orig_titles, (ghostty_live_title, probe.title)))
-                or (osa_to := step_timeout(cap_sec, eff_dl, min_sec=0.2)) is None
-            ):
-                return "aborted"
+            if (osa_to := step_timeout(cap_sec, eff_dl, min_sec=0.2)) is None:
+                return _ret("aborted", "deadline_exceeded")
             osa_args = ["-e", _GHOSTTY_INPUT_SCRIPT, "--", orig_surface]
             if orig_hint is not None:
                 osa_args.append(orig_hint.session_token.lower())
@@ -5723,17 +5790,25 @@ class MacOSPlatform(JsonlShimMixin):
                 input_text=text,
                 timeout=osa_to,
             )
-            if p is None or p.returncode != 0:
-                return "aborted"
+            if p is None:
+                return _ret("aborted", "osascript_failed")
+            if p.returncode != 0:
+                stderr_low = (p.stderr or "").lower()
+                if "-1743" in stderr_low or "not authorized to send apple events" in stderr_low:
+                    return _ret("aborted", "permission_denied")
+                return _ret("aborted", "osascript_failed")
             verdict = (p.stdout or "").strip()
             if verdict == "ok":
                 _maybe_clear_residual_clipboard()
                 return "pasted"
             if verdict == "focus_changed":
                 return "wrong_target"
-            # "session_conflict", "not_frontmost", or unexpected output -> abort permanently.
-            return "aborted"
-        return "aborted"
+            if verdict == "not_frontmost":
+                return _ret("aborted", "pre_commit_aborted") if _aborted() else _ret("retry_later", "not_frontmost")
+            if verdict == "session_conflict":
+                return _ret("aborted", "session_conflict")
+            return _ret("aborted", "osascript_unexpected")
+        return _ret("aborted", "ineligible_target")
 
     def deferred_paste_deliver(
         self, text: str, origin_win: ForegroundWindow, **kw: Any

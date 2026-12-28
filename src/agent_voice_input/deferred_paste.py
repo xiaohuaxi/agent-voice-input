@@ -26,6 +26,52 @@ TargetKey = tuple[Any, ...]
 # (UUIDv7 encodes a 48-bit ms timestamp + 14-bit random field before char 20), while final paste
 # guards still compare each item's full raw origin token via mutual-prefix matching.
 UUID_SLOT_ANCHOR_LEN = 20
+ALLOWED_DEFERRED_PASTE_DETAILS: frozenset[str] = frozenset({
+    # Common / pre-commit / probe / target eligibility
+    "empty_text",
+    "pre_commit_aborted",
+    "ineligible_target",
+    "deadline_exceeded",
+    "probe_failed",
+    "consumed_fallback",
+    "transient_busy",
+    "key_count_unavailable",
+    "multi_instance",
+    "not_frontmost",
+    "input_held",
+    "key_activity",
+    "session_conflict",
+    # macOS tmux & osascript/JXA
+    "tmux_missing",
+    "fg_probe_failed",
+    "target_ambiguous",
+    "origin_drifted",
+    "tmux_target_changed",
+    "tmux_delivery_failed",
+    "osascript_failed",
+    "permission_denied",
+    "osascript_unexpected",
+    # Windows / WSL2 shim
+    "shim_unavailable",
+    "rpc_not_sent",
+    "rpc_partial_timeout",
+    "rpc_failed",
+    "shim_error",
+    "paste_shortcut_activity",
+    "send_input_partial",
+    "focus_changed",
+    "hotkey_held",
+    "unrestorable_snapshot",
+    "clipboard_open_failed",
+    "paste_deadline_exceeded",
+    "clipboard_changed",
+    "shim_rejected",
+})
+
+
+def _sanitize_detail_code(raw: Any) -> str:
+    clean = str(raw or "").strip().lower()
+    return clean if clean in ALLOWED_DEFERRED_PASTE_DETAILS else ""
 
 
 def _slot_token(tok: str) -> str:
@@ -184,7 +230,7 @@ class _PendingItem:
 class _TargetSlot:
     key: TargetKey; channel: str; items: deque[_PendingItem] = field(default_factory=deque)
     mode: str = "away"; away_title: str = ""; wrong_target_count: int = 0
-    backoff_until: float = 0.0
+    backoff_until: float = 0.0; last_retry_key: tuple[int, str] | None = None
 
 
 class PendingDeliveryMailbox:
@@ -706,7 +752,8 @@ class PendingDeliveryMailbox:
             self._deliver_lock.release()
             return
 
-        status, used_clipboard_paste, elapsed_ms, wrong_target_log, emit_disarm_reason = "aborted", False, 0, "", ""
+        status, used_clipboard_paste, elapsed_ms, wrong_target_log, retry_log, emit_disarm_reason = "aborted", False, 0, "", "", ""
+        deliver_detail = ""
         paused_pre_commit = False
         try:
             with self._dp_lock:
@@ -728,12 +775,18 @@ class PendingDeliveryMailbox:
                         return False
                 return (not self._root_cancel_token.is_cancelled()) and (self._remaining_sec(item) > 0.0)
 
+            def _note_detail(code: str) -> None:
+                nonlocal deliver_detail
+                if clean_code := _sanitize_detail_code(code):
+                    deliver_detail = clean_code
+
             try:
                 raw_res = self._deliver_fn(
                     item.text, item.origin_win, seq_id=item.seq_id, expected_fallback_id=item.fallback_id,
                     shim_instance_id=item.shim_instance_id, expected_key_down_count=base_key,
                     expected_paste_shortcut_seq=post.paste_shortcut_seq, pre_commit_check=_pre_commit_ok,
                     on_consumed_fallback_ids=lambda ids: self.note_consumed_fallback_ids(ids, shim_instance_id=item.shim_instance_id),
+                    on_detail=_note_detail,
                     cancel_token=self._root_cancel_token, deadline=time.monotonic() + min(self._deliver_budget_sec, rem_sec),
                 )
             except Exception:
@@ -751,7 +804,7 @@ class PendingDeliveryMailbox:
             elif raw_st in ("wrong_target", "retry_later", "retry_backoff"):
                 status = raw_st
             elif paused_pre_commit:
-                status = "retry_later"
+                status, deliver_detail = "retry_later", ""
             elif used_clipboard_paste and self._on_clipboard_busy_locked is not None:
                 try: self._on_clipboard_busy_locked()
                 except Exception: pass
@@ -777,11 +830,13 @@ class PendingDeliveryMailbox:
                     if self._pop_head_locked(key, item) and key in self._slots:
                         self._slots[key].wrong_target_count = 0
                         self._slots[key].backoff_until = 0.0
+                        self._slots[key].last_retry_key = None
                         self._wake_immediate = True
                         self._dp_cv.notify_all()
                 elif status == "wrong_target" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
                     emit_wt = (slot_fin.wrong_target_count == 0) or (next_mode != slot_fin.mode) or (bool(parked_reason) and not (slot_fin.mode == "same_window_away" and not slot_fin.away_title))
                     slot_fin.mode, slot_fin.away_title, slot_fin.wrong_target_count = next_mode, next_away_title, slot_fin.wrong_target_count + 1
+                    slot_fin.last_retry_key = None
                     if emit_wt:
                         reason_sfx = f", reason={parked_reason}" if parked_reason else ""
                         wrong_target_log = (
@@ -789,8 +844,16 @@ class PendingDeliveryMailbox:
                             f"retries={min(slot_fin.wrong_target_count, self.MAX_WRONG_TARGET_TITLE_RETRIES)}/{self.MAX_WRONG_TARGET_TITLE_RETRIES}, "
                             f"mode={next_mode}, parked={'true' if parked_reason else 'false'}{reason_sfx})"
                         )
+                elif status == "retry_later" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
+                    if deliver_detail and (retry_key := (item.seq_id, deliver_detail)) != slot_fin.last_retry_key:
+                        slot_fin.last_retry_key = retry_key
+                        retry_log = (
+                            f"deferred_paste deferred_retry (seq={item.seq_id}, "
+                            f"target={_deferred_target_label(item.origin_win, channel)}, detail={deliver_detail})"
+                        )
                 elif status == "retry_backoff" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
                     slot_fin.backoff_until = self._clock_fn() + self._send_input_backoff_sec
+                    slot_fin.last_retry_key = None
                 elif status not in ("retry_later", "retry_backoff") or inflight_cancelled or self._closed or self._is_expired(item):
                     self._pop_head_locked(key, item)
                     if (was_inflight or emit_disarm_reason) and not emit_disarm_reason:
@@ -798,8 +861,11 @@ class PendingDeliveryMailbox:
 
         if wrong_target_log:
             self._log(wrong_target_log)
+        if retry_log:
+            self._log(retry_log)
         if emit_disarm_reason:
-            self._log(f"deferred_paste disarmed (seq={item.seq_id}, reason={emit_disarm_reason})")
+            detail_sfx = f", detail={deliver_detail}" if (emit_disarm_reason == "aborted" and deliver_detail) else ""
+            self._log(f"deferred_paste disarmed (seq={item.seq_id}, reason={emit_disarm_reason}{detail_sfx})")
         if status == "pasted":
             self._log(f"deferred_paste delivered (seq={item.seq_id}, target={_deferred_target_label(item.origin_win, channel)}, elapsed_ms={elapsed_ms})")
             if self._on_pasted_after is not None:

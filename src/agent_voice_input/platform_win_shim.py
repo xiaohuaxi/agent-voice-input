@@ -1555,23 +1555,35 @@ class WinShimPlatformBase(JsonlShimMixin):
         expected_paste_shortcut_seq: int | None = None,
         pre_commit_check: Callable[[], bool] | None = None,
         on_consumed_fallback_ids: Callable[[tuple[int, ...]], None] | None = None,
+        on_detail: Callable[[str], None] | None = None,
         cancel_token: CancelToken | None = None,
         deadline: float | None = None,
         **_: Any,
     ) -> tuple[str, bool]:
+        def _note_detail(code: str) -> None:
+            if code and on_detail is not None:
+                try:
+                    on_detail(code)
+                except Exception:
+                    pass
+
         if not text or (cancel_token is not None and cancel_token.is_cancelled()):
+            _note_detail("empty_text" if not text else "pre_commit_aborted")
             return "aborted", False
         eff_fb_id = max(0, int(expected_fallback_id or 0))
         writer = self._get_live_writer_for_instance(shim_instance_id)
         if writer is None or extract_windows_title_anchor(origin_win.title) is None:
+            _note_detail("shim_unavailable" if writer is None else "ineligible_target")
             return "aborted", False
         _, title_guards = _build_win_paste_title_guards(origin_win)
         if not title_guards:
+            _note_detail("ineligible_target")
             return "aborted", False
         origin_proc = normalize_app_token(origin_win.process)
         max_dl = deadline_after(WIN_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
         eff_dl = max_dl if deadline is None else min(max_dl, float(deadline))
         if pre_commit_check is not None and not pre_commit_check():
+            _note_detail("pre_commit_aborted")
             return "aborted", False
         # Compute RPC and native budgets strictly after pre_commit_check() returns,
         # immediately before _shim_rpc, so rpc_timeout - native_deadline_ms/1000 >= 0.30s.
@@ -1582,6 +1594,7 @@ class WinShimPlatformBase(JsonlShimMixin):
             native_deadline_ms < WIN_DEFERRED_MIN_NATIVE_DEADLINE_MS
             or (cancel_token is not None and cancel_token.is_cancelled())
         ):
+            _note_detail("deadline_exceeded" if native_deadline_ms < WIN_DEFERRED_MIN_NATIVE_DEADLINE_MS else "pre_commit_aborted")
             return "aborted", False
         req: dict[str, Any] = {
             "cmd": "paste", "seq_id": seq_id, "text": text,
@@ -1604,10 +1617,16 @@ class WinShimPlatformBase(JsonlShimMixin):
                 target_writer=writer, deadline=eff_dl, cancel_token=cancel_token, raise_not_sent=True,
             )
         except _ShimWriteTimeout as exc:
-            return ("retry_later", False) if exc.write_status == "not_sent" else ("aborted", False)
+            if exc.write_status == "not_sent":
+                _note_detail("rpc_not_sent")
+                return "retry_later", False
+            _note_detail("rpc_partial_timeout")
+            return "aborted", False
         except (OperationCancelled, BrokenPipeError, Exception):
+            _note_detail("rpc_failed")
             return "aborted", False
         if not isinstance(res, dict) or res.get("ok") is False or "error" in res:
+            _note_detail("shim_error")
             return "aborted", False
         consumed = parse_consumed_fallback_ids(res.get("consumed_fallback_ids"))
         if consumed and on_consumed_fallback_ids is not None:
@@ -1621,20 +1640,28 @@ class WinShimPlatformBase(JsonlShimMixin):
         reason = str(res.get("reason") or "aborted")
         if reason == "paste_shortcut_activity":
             if eff_fb_id > 0 and eff_fb_id in consumed:
+                _note_detail("consumed_fallback")
                 return "aborted", False
+            _note_detail("paste_shortcut_activity")
             return "retry_later", False
         if reason == "send_input_partial":
             self._last_clipboard_paste_mono = time.monotonic()
+            _note_detail("send_input_partial")
             return "aborted", True
         if reason == "send_input_failed":
             sent_val = parse_optional_int(res.get("send_input_sent"))
             if sent_val is None or sent_val == 0:
                 return "retry_backoff", False
             self._last_clipboard_paste_mono = time.monotonic()
+            _note_detail("send_input_partial")
             return "aborted", True
         retry_reasons = (
             "focus_changed", "hotkey_held", "input_held", "key_activity",
             "unrestorable_snapshot", "clipboard_open_failed", "paste_deadline_exceeded",
             "clipboard_changed",
         )
-        return ("retry_later", False) if reason in retry_reasons else ("aborted", False)
+        if reason in retry_reasons:
+            _note_detail(reason)
+            return "retry_later", False
+        _note_detail("shim_rejected")
+        return "aborted", False

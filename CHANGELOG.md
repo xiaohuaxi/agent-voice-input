@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.5] - 2026-12-28
+
+### Fixed
+- **macOS `deferred_paste_direct` transient retry parity, `on_consumed_fallback_ids` propagation & allowlisted sub-reason logging (`platform_macos.py`, `platform_win_shim.py`, `deferred_paste.py`, `docs/architecture/platform-bridges.md`)**:
+  - Aligned macOS `deferred_paste_direct()` (both Ghostty and `tmux` channels) with `WinShimPlatformBase.deferred_paste_deliver()` so transient focus/input disturbances during the post-settle AppleScript/tmux/JXA window (`not_frontmost`, `bundle_id`/`hwnd` mismatch including transient `hwnd=0` switches when not `origin_drifted`, `mouse_buttons_down`/`modifiers_down`, `key_down_count` activity, and `transient_busy`) return `"retry_later"` to preserve the mailbox slot for the next quiet settle cycle instead of permanently disarming as `"aborted"`; preserved strict permanent-abort precedence for confirmed own-target `multi_instance`, Ghostty live `AXTitle` `session_conflict` ahead of concurrent input/key activity, and own-window `target_ambiguous`/`origin_drifted` while allowing cross-app switches (e.g., to multi-instance iTerm2) to retry later; active recording pause rejected via `pre_commit_check` continues to preserve the head item rather than permanently disarming.
+  - Wired `on_consumed_fallback_ids` through `MacOSPlatform.deferred_paste_direct()` so manual `Cmd+V` consumption observed on the final probe revokes matching slots as `paste_shortcut` without lock inversion or deadlocks.
+  - Added finite-`frozenset` allowlisted (`ALLOWED_DEFERRED_PASTE_DETAILS`) `on_detail` sub-reason reporting in `PendingDeliveryMailbox` (dropping any unknown detail token, appending `detail=<code>` to `reason=aborted` disarm logs, and deduplicating `deferred_retry` logs per `(seq_id, detail)` without altering existing return contracts or logging window titles, speech, or secrets).
+
 ## [0.32.4] - 2026-12-28
 
 ### Changed
