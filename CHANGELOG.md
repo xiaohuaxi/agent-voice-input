@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-29
+
 ### Added
 - **In-memory 5-slot `copy-last` recovery safety net (`daemon_pipeline.py`, `daemon.py`, `control_ipc.py`, `cli.py`, `cli_run.py`, `hud.py`)**:
   - Added a pure in-memory 5-slot `RecentDeliveryBuffer` (`256 KiB` UTF-8 per-entry cap, no TTL, cleared on daemon exit, zero disk persistence) capturing completed non-empty daemon deliveries across all modes and platforms while strictly excluding `selftest_wav`, `probe_route`, `dry_run`, pure inline hotword commands, cancellations, and failed deliveries (and without re-inserting or reordering on deferred auto-paste; standalone `once`/`retry` CLI commands run outside the daemon).
