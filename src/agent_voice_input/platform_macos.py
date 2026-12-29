@@ -4101,15 +4101,21 @@ class MacOSPlatform(JsonlShimMixin):
     def switch_to_fallback_audio(self) -> bool:
         return False
 
-    def _copy_to_clipboard(self, text: str) -> bool:
+    def _copy_to_clipboard(self, text: str, *, deadline: float | None = None) -> bool:
         pb_bin = self._which("pbcopy")
         if not pb_bin:
             return False
+        pb_timeout = 2.0
+        if deadline is not None:
+            rem = float(deadline) - time.monotonic()
+            if rem <= 0.02:
+                return False
+            pb_timeout = min(2.0, rem)
         exe = pb_bin if os.path.sep in pb_bin and Path(pb_bin).name == "pbcopy" else "pbcopy"
         try:
             p = subprocess.run(
                 [exe], input=text, text=True, encoding="utf-8", errors="replace", env=self.env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=pb_timeout, check=False,
             )
             return p.returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -5055,6 +5061,7 @@ class MacOSPlatform(JsonlShimMixin):
         same_window_verifier: Callable[[ForegroundWindow], bool] | None = None,
         clipboard_only: bool = False,
         cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
     ) -> PasteOutcome:
         del target_hwnd
         cancelled_fn = lambda: bool(
@@ -5092,9 +5099,21 @@ class MacOSPlatform(JsonlShimMixin):
             return bool(suppress_beep() if callable(suppress_beep) else suppress_beep)
 
         def _fallback_to_clipboard(
-            reason_if_ok: str, fg_proc: str, *, silent_focus_beep: bool = False
+            reason_if_ok: str,
+            fg_proc: str,
+            *,
+            silent_focus_beep: bool = False,
+            fb_deadline: float | None = None,
         ) -> PasteOutcome:
+            if fb_deadline is not None and not cancelled_fn() and time.monotonic() >= fb_deadline:
+                return PasteOutcome(
+                    False, False, "paste_deadline_exceeded", fg_proc, used_clipboard_paste=False
+                )
             _ensure_clipboard_settled()
+            if fb_deadline is not None and not cancelled_fn() and time.monotonic() >= fb_deadline:
+                return PasteOutcome(
+                    False, False, "paste_deadline_exceeded", fg_proc, used_clipboard_paste=False
+                )
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", fg_proc)
             clip_seq: int | None = None
@@ -5102,12 +5121,24 @@ class MacOSPlatform(JsonlShimMixin):
             clip_paste_seq: int | None = None
             clip_consumed: tuple[int, ...] = ()
             if self._shim_supports_paste_clip():
-                clip_ok, clip_reason, clip_seq, clip_shim_id, clip_paste_seq, clip_consumed = (
-                    self._copy_via_shim_clip(text)
-                )
+                if fb_deadline is not None:
+                    clip_ok, clip_reason, clip_seq, clip_shim_id, clip_paste_seq, clip_consumed = (
+                        self._copy_via_shim_clip(text, deadline=fb_deadline)
+                    )
+                else:
+                    clip_ok, clip_reason, clip_seq, clip_shim_id, clip_paste_seq, clip_consumed = (
+                        self._copy_via_shim_clip(text)
+                    )
             else:
-                clip_ok = self._copy_to_clipboard(text)
-                clip_reason = "clipboard_failed"
+                if fb_deadline is not None:
+                    clip_ok = self._copy_to_clipboard(text, deadline=fb_deadline)
+                else:
+                    clip_ok = self._copy_to_clipboard(text)
+                clip_reason = (
+                    "paste_deadline_exceeded"
+                    if (not clip_ok and fb_deadline is not None and time.monotonic() >= fb_deadline)
+                    else "clipboard_failed"
+                )
             if clip_ok and not silent_focus_beep and not _is_beep_suppressed():
                 self.beep("focus")
             return PasteOutcome(
@@ -5130,6 +5161,7 @@ class MacOSPlatform(JsonlShimMixin):
                 "clipboard_only",
                 origin_window.process if origin_window else "",
                 silent_focus_beep=True,
+                fb_deadline=deadline,
             )
         pre_hold_deadline = deadline_after(MACOS_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
         if origin_window is not None and origin_window.origin_drifted:
@@ -5493,6 +5525,7 @@ class MacOSPlatform(JsonlShimMixin):
         return PasteOutcome(False, True, post_reason, eff_fg_proc, used_clipboard_paste=False)
 
     deliver_text._accepts_cancel_token = True  # type: ignore[attr-defined]
+    deliver_text._accepts_deadline = True  # type: ignore[attr-defined]
 
     def deferred_paste_probe(
         self,

@@ -420,7 +420,7 @@ def _write_clipboard_fork_safe(
         return False
 
     try:
-        proc.communicate(input=payload, timeout=max(0.05, float(timeout_sec)))
+        proc.communicate(input=payload, timeout=max(0.02, float(timeout_sec)))
         return proc.returncode == 0
     except subprocess.TimeoutExpired:
         try:
@@ -2267,11 +2267,17 @@ class LinuxPlatform:
                 tmr.join(timeout=join_to)
 
     def _write_persistent_clipboard(
-        self, text: str, *, deadline: float | None = None, cap_sec: float = 1.2
+        self,
+        text: str,
+        *,
+        deadline: float | None = None,
+        cap_sec: float = 1.2,
+        cancel_restore: bool = True,
     ) -> bool:
-        settled, _ = self._cancel_pending_x11_restore(deadline=deadline)
-        if not settled:
-            return False
+        if cancel_restore:
+            settled, _ = self._cancel_pending_x11_restore(deadline=deadline)
+            if not settled:
+                return False
         if self.session.kind == "wayland":
             return self._write_wayland_clipboard_text(text, deadline=deadline, cap_sec=cap_sec)
         return self._write_x11_clipboard_bytes(
@@ -2404,7 +2410,16 @@ class LinuxPlatform:
         cancelled_fn = lambda: bool(is_cancelled is not None and is_cancelled())
         if cancelled_fn():
             return PasteOutcome(False, False, "cancelled", "")
-        _confirm_commit = make_once_commit_guard(cancelled_fn, before_commit)
+        committed = False
+        raw_confirm_commit = make_once_commit_guard(cancelled_fn, before_commit)
+
+        def _confirm_commit() -> bool:
+            nonlocal committed
+            ok = raw_confirm_commit()
+            if ok:
+                committed = True
+            return ok
+
         settled = False
 
         def _ensure_settled() -> bool:
@@ -2425,11 +2440,40 @@ class LinuxPlatform:
         def _fallback_clipboard(
             reason_if_ok: str, fg_proc: str, *, silent_focus_beep: bool = False
         ) -> PasteOutcome:
+            if not committed and not cancelled_fn() and time.monotonic() >= eff_deadline:
+                return PasteOutcome(
+                    False, False, "paste_deadline_exceeded", fg_proc, used_clipboard_paste=False
+                )
             _ensure_settled()
+            if not committed:
+                if cancelled_fn():
+                    return PasteOutcome(False, False, "cancelled", fg_proc)
+                if time.monotonic() >= eff_deadline:
+                    return PasteOutcome(
+                        False, False, "paste_deadline_exceeded", fg_proc, used_clipboard_paste=False
+                    )
+            settled_x11, _ = self._cancel_pending_x11_restore(deadline=eff_deadline)
+            if not settled_x11:
+                if (not committed) and cancelled_fn():
+                    return PasteOutcome(False, False, "cancelled", fg_proc)
+                return PasteOutcome(
+                    False,
+                    False,
+                    "paste_deadline_exceeded" if time.monotonic() >= eff_deadline else "clipboard_failed",
+                    fg_proc,
+                    used_clipboard_paste=False,
+                )
+            if not committed:
+                if cancelled_fn():
+                    return PasteOutcome(False, False, "cancelled", fg_proc)
+                if time.monotonic() >= eff_deadline:
+                    return PasteOutcome(
+                        False, False, "paste_deadline_exceeded", fg_proc, used_clipboard_paste=False
+                    )
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", fg_proc)
             clip_ok = self._write_persistent_clipboard(
-                text, deadline=eff_deadline, cap_sec=1.2
+                text, deadline=eff_deadline, cap_sec=1.2, cancel_restore=False
             )
             if clip_ok:
                 if not silent_focus_beep and not _is_beep_suppressed():
@@ -2437,8 +2481,11 @@ class LinuxPlatform:
                 return PasteOutcome(
                     False, True, reason_if_ok, fg_proc, used_clipboard_paste=False
                 )
+            fail_reason = (
+                "paste_deadline_exceeded" if time.monotonic() >= eff_deadline else "clipboard_failed"
+            )
             return PasteOutcome(
-                False, False, "clipboard_failed", fg_proc, used_clipboard_paste=False
+                False, False, fail_reason, fg_proc, used_clipboard_paste=False
             )
 
         orig_proc = origin_window.process if origin_window is not None else ""
@@ -2726,6 +2773,8 @@ class LinuxPlatform:
         # Branch 5: Wayland non-tmux / X11 without valid focus -> persistent clipboard fallback.
         reason = "manual_paste" if self.session.kind == "wayland" else "focus_changed"
         return _fallback_clipboard(reason, orig_proc)
+
+    deliver_text._accepts_deadline = True  # type: ignore[attr-defined]
 
     # ------------------------------------------------------------------
     # Lightweight dual-slot gdbus HUD (zero hot-path blocking)

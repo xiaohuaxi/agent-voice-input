@@ -15608,11 +15608,17 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                     outcome=PasteOutcome(False, True, "focus_changed", "OtherApp", used_clipboard_paste=False),
                     win=ForegroundWindow(hwnd=22, process="Ghostty", title="codex"),
                 )
-                # 3) Admitted: retry audio_source
+                # 3) Admitted: real live daemon two-stage refined direct tmux delivery (pasted=True, clipboard=False)
                 _run_one(
-                    "hello retry recovered",
-                    audio_source="retry",
-                    outcome=PasteOutcome(False, True, "clipboard_only", "Ghostty", used_clipboard_paste=False),
+                    "hello direct tmux draft",
+                    outcome=PasteOutcome(True, False, "tmux", "Ghostty", used_clipboard_paste=False),
+                    win=ForegroundWindow(hwnd=22, process="Ghostty", title="codex", tmux_pane="%1"),
+                    ref_res=RefinerResult(
+                        text="hello direct tmux refined",
+                        provider="openai",
+                        model="gpt-test",
+                        latency_ms=5,
+                    ),
                 )
                 # 4) Excluded: dry_run (no_paste=True)
                 _run_one("dry run excluded", no_paste=True)
@@ -15684,7 +15690,7 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                 # copy_last --print 2..4 match exact delivered texts
                 self.assertEqual(
                     daemon.handle_control({"cmd": "copy_last", "index": 2, "print_text": True})["text"],
-                    "hello retry recovered",
+                    "hello direct tmux refined",
                 )
                 self.assertEqual(
                     daemon.handle_control({"cmd": "copy_last", "index": 3, "print_text": True})["text"],
@@ -15699,12 +15705,12 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                 status_resp = daemon.handle_control({"cmd": "status", "history": 20})
                 self.assertEqual(status_resp["recent_deliveries_count"], 3)
                 status_blob = json.dumps(status_resp, ensure_ascii=False)
-                for needle in ("hello general pasted", "hello agent copied", "hello retry recovered", env_secret):
+                for needle in ("hello general pasted", "hello agent copied", "hello direct tmux refined", env_secret):
                     self.assertNotIn(needle, status_blob)
                 diag_path = rt / "diag.jsonl"
                 if diag_path.is_file():
                     diag_blob = diag_path.read_text(encoding="utf-8")
-                    for needle in ("hello general pasted", "hello agent copied", "hello retry recovered", env_secret):
+                    for needle in ("hello general pasted", "hello agent copied", "hello direct tmux refined", env_secret):
                         self.assertNotIn(needle, diag_blob)
                 # Ensure no copy-last persistence file was written anywhere under home or rt
                 for p in (*home.rglob("*"), *rt.rglob("*")):
@@ -15752,6 +15758,7 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                 before_clipboard_write: object = None,
                 before_commit: object = None,
                 clipboard_only: bool = False,
+                deadline: float | None = None,
             ) -> PasteOutcome:
                 del target_hwnd, origin_window
                 if callable(before_clipboard_write):
@@ -15769,9 +15776,12 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                         "seq_id": seq_id,
                         "clipboard_only": clipboard_only,
                         "suppress_beep": suppress_beep() if callable(suppress_beep) else suppress_beep,
+                        "deadline": deadline,
                     }
                 )
                 return self.next_outcome
+
+            deliver_text._accepts_deadline = True  # type: ignore[attr-defined]
 
             def deferred_paste_probe(self, *_args: object, **_kw: object) -> object:
                 from agent_voice_input.platform_common import DeferredProbeResult
@@ -15885,6 +15895,7 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                 self.assertEqual(deliver_calls[0]["text"], "recoverable beta")
                 self.assertTrue(deliver_calls[0]["clipboard_only"])
                 self.assertTrue(deliver_calls[0]["suppress_beep"])
+                self.assertIsInstance(deliver_calls[0]["deadline"], float)
 
                 # 2) Client disconnect while waiting on clipboard settle MUST abort cleanly with ZERO late clipboard writes!
                 plat.block_next = False
@@ -16113,23 +16124,31 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
         self.assertIn("copy-last", help_text)
         self.assertLess(help_text.index("retry"), help_text.index("copy-last"))
 
-        # 2) Argument validation (exit 2)
-        for bad_argv in (
-            ["copy-last", "0"],
-            ["copy-last", "-2"],
-            ["copy-last", "2", "-n", "2"],
-            ["copy-last", "2", "--list"],
-        ):
-            buf_err = io.StringIO()
-            with contextlib.redirect_stderr(buf_err):
-                rc = cli_mod.main(bad_argv)
-            self.assertEqual(rc, 2, f"argv={bad_argv} stderr={buf_err.getvalue()!r}")
-
-        # 3) CLI modes & error handling via mocked send_control_command
+        # 2) Argument validation (exit 2) & CLI modes — strictly isolated from real host HOME/.env
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
             rt.mkdir(mode=0o700)
-            env_patch = _win_isolated_os_env({"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)})
+            env_patch = _win_isolated_os_env(
+                {
+                    "HOME": td,
+                    "AGENT_VOICE_INPUT_HOME": td,
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                }
+            )
+
+            for bad_argv in (
+                ["copy-last", "0"],
+                ["copy-last", "-2"],
+                ["copy-last", "2", "-n", "2"],
+                ["copy-last", "2", "--list"],
+            ):
+                buf_err = io.StringIO()
+                with (
+                    unittest.mock.patch.dict(os.environ, env_patch, clear=True),
+                    contextlib.redirect_stderr(buf_err),
+                ):
+                    rc = cli_mod.main(bad_argv)
+                self.assertEqual(rc, 2, f"argv={bad_argv} stderr={buf_err.getvalue()!r}")
 
             def _run_cli(argv: list[str], mock_side_effect: object) -> tuple[int, str, str]:
                 out_s, err_s = io.StringIO(), io.StringIO()
@@ -16298,6 +16317,641 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                 }
             )
             self.assertNotIn("Recovery", "\n".join(lines_zero))
+
+    def test_recent_delivery_buffer_lone_utf16_surrogate_normalizes_without_dropping_slot(self) -> None:
+        from agent_voice_input.daemon_pipeline import RecentDeliveryBuffer
+
+        buf = RecentDeliveryBuffer(maxlen=5, max_bytes=64)
+        e1 = buf.record("earlier clean", seq_id=1, mode="general", target_app="Notes", delivery_status="pasted")
+        self.assertIsNotNone(e1)
+
+        # Lone UTF-16 surrogate in body and target_app MUST NOT raise UnicodeEncodeError or lose slot #1.
+        e2 = buf.record(
+            "hi\ud800world",
+            seq_id=2,
+            mode="general",
+            target_app="App\ud800Name",
+            delivery_status="pasted",
+        )
+        self.assertIsNotNone(e2)
+        assert e2 is not None
+        self.assertTrue(e2.recoverable)
+        self.assertEqual(e2.text, "hi?world")
+        self.assertEqual(e2.chars, len("hi?world"))
+        self.assertEqual(e2.target_app, "App?Name")
+        self.assertEqual(buf.count(), 2)
+        self.assertEqual(buf.get(1).seq_id, 2)  # type: ignore[union-attr]
+        self.assertEqual(buf.get(2).seq_id, 1)  # type: ignore[union-attr]
+        # Encodes cleanly to UTF-8 for IPC serialization.
+        self.assertEqual(e2.text.encode("utf-8"), b"hi?world")
+
+        # Oversized check uses replaced UTF-8 byte count (1 byte per '?' -> 65 > 64).
+        e3 = buf.record("\ud800" * 65, seq_id=3, mode="general", target_app="Notes", delivery_status="pasted")
+        self.assertIsNotNone(e3)
+        assert e3 is not None
+        self.assertTrue(e3.oversized)
+        self.assertFalse(e3.recoverable)
+        self.assertEqual(e3.text, "")
+        self.assertEqual(buf.get(1).seq_id, 3)  # type: ignore[union-attr]
+
+        # Surrogate mixed with secret still redacts whole entry.
+        secret_tok = "sk-oai-" + ("9" * 16)
+        e4 = buf.record(
+            f"tok \ud800 {secret_tok}",
+            seq_id=4,
+            mode="agent",
+            target_app="Ghostty",
+            delivery_status="pasted",
+            redact_fn=lambda s: s.replace(secret_tok, "[REDACTED]"),
+        )
+        self.assertIsNotNone(e4)
+        assert e4 is not None
+        self.assertTrue(e4.redacted)
+        self.assertEqual(e4.text, "")
+        self.assertEqual(buf.get(1).seq_id, 4)  # type: ignore[union-attr]
+
+    def test_copy_last_deadline_propagation_and_three_platform_clipboard_only_clamping(self) -> None:
+        import subprocess
+        from agent_voice_input import platform_linux
+        from agent_voice_input.platform_macos import MacOSPlatform
+        from agent_voice_input.platform_wsl import WslPlatform
+
+        # 1) Daemon deducts 0.25s safety margin and forwards deadline=eff_deadline to deliver_text
+        seen_deadlines: list[float | None] = []
+
+        class _DeadlineSpyPlat:
+            clipboard_paste_settle_sec = 0.0
+
+            def deliver_text(
+                self,
+                text: str,
+                seq_id: int,
+                target_hwnd: int = 0,
+                *,
+                origin_window: ForegroundWindow | None = None,
+                suppress_beep: object = False,
+                is_cancelled: object = None,
+                before_clipboard_write: object = None,
+                before_commit: object = None,
+                clipboard_only: bool = False,
+                deadline: float | None = None,
+            ) -> PasteOutcome:
+                del text, seq_id, target_hwnd, origin_window, suppress_beep, is_cancelled, before_clipboard_write
+                self.assert_true = clipboard_only
+                seen_deadlines.append(deadline)
+                if callable(before_commit) and not before_commit():
+                    return PasteOutcome(False, False, "cancelled", "")
+                return PasteOutcome(False, True, "clipboard_only", "", used_clipboard_paste=False)
+
+            deliver_text._accepts_deadline = True  # type: ignore[attr-defined]
+
+            def close(self, **_kw: object) -> None:
+                pass
+
+        cfg = Config()
+        cfg.refiner.provider = "off"
+        with tempfile.TemporaryDirectory() as td:
+            plat_spy = _DeadlineSpyPlat()
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td},
+                runtime_dir=Path(td) / "rt",
+                platform=plat_spy,  # type: ignore[arg-type]
+                asr_provider=unittest.mock.MagicMock(),
+                refiner=create_refiner(cfg),
+            )
+            try:
+                with daemon._lock:
+                    daemon._recent_deliveries.record(
+                        "deadline check text",
+                        seq_id=1,
+                        mode="general",
+                        target_app="Notes",
+                        delivery_status="pasted",
+                    )
+                t_before = time.monotonic()
+                resp = daemon.handle_control({"cmd": "copy_last", "index": 1, "timeout_sec": 4.0})
+                self.assertTrue(resp["ok"], resp)
+                self.assertEqual(len(seen_deadlines), 1)
+                dl = seen_deadlines[0]
+                assert dl is not None
+                # Server deducted ~0.25s margin from 4.0s client budget -> ~3.75s remaining (strictly < 3.95s)
+                rem_passed = dl - t_before
+                self.assertGreater(rem_passed, 3.0)
+                self.assertLess(rem_passed, 3.95)
+
+                # Already-expired deadline passed directly into _execute_copy_last aborts without writing
+                seen_deadlines.clear()
+                resp_exp = daemon._execute_copy_last(
+                    {"cmd": "copy_last", "index": 1},
+                    deadline=time.monotonic() - 0.5,
+                )
+                self.assertFalse(resp_exp["ok"])
+                self.assertEqual(resp_exp["error_code"], "client_timeout")
+                self.assertEqual(seen_deadlines, [])
+            finally:
+                daemon.close()
+
+        # 2) macOS deliver_text(clipboard_only=True, deadline=...) clamps shim deadline_ms/timeout,
+        #    short-circuits <=0.4s budget, blocks expired deadlines, and clamps pbcopy fallback.
+        mac = MacOSPlatform(Config(), env={})
+        mac_rpcs: list[tuple[dict[str, Any], float, float | None]] = []
+
+        def _fake_mac_rpc(
+            payload: dict[str, Any],
+            *,
+            timeout_sec: float = 5.0,
+            allow_retry: bool = False,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, Any]:
+            del allow_retry, raise_not_sent
+            mac_rpcs.append((dict(payload), float(timeout_sec), deadline))
+            return {"ok": True, "pasted": False, "clipboard": True, "reason": "clipboard_only"}
+
+        with (
+            unittest.mock.patch.object(mac, "_shim_supports_paste_clip", return_value=True),
+            unittest.mock.patch.object(mac, "_shim_rpc", side_effect=_fake_mac_rpc),
+        ):
+            # 2a) 1.5s budget clamps deadline_ms well below default 2800ms and timeout_sec <= 1.5s
+            dl_mac = time.monotonic() + 1.5
+            out_mac_ok = mac.deliver_text("mac clamped", seq_id=1, clipboard_only=True, deadline=dl_mac)
+            self.assertTrue(out_mac_ok.clipboard)
+            self.assertEqual(out_mac_ok.reason, "clipboard_only")
+            self.assertEqual(len(mac_rpcs), 1)
+            req_mac, to_mac, passed_dl = mac_rpcs[0]
+            self.assertEqual(passed_dl, dl_mac)
+            self.assertLessEqual(to_mac, 1.55)
+            self.assertLessEqual(int(req_mac["deadline_ms"]), 1200)
+            self.assertGreaterEqual(int(req_mac["deadline_ms"]), 200)
+
+            # 2b) <= 0.4s remaining budget short-circuits in _copy_via_shim_clip without sending RPC
+            mac_rpcs.clear()
+            out_mac_tight = mac.deliver_text(
+                "mac tight", seq_id=2, clipboard_only=True, deadline=time.monotonic() + 0.25
+            )
+            self.assertFalse(out_mac_tight.clipboard)
+            self.assertEqual(out_mac_tight.reason, "paste_not_sent")
+            self.assertEqual(mac_rpcs, [])
+
+            # 2c) Expired deadline refuses write BEFORE commit and sends zero RPC
+            commit_called = [False]
+            out_mac_exp = mac.deliver_text(
+                "mac expired",
+                seq_id=3,
+                clipboard_only=True,
+                deadline=time.monotonic() - 0.1,
+                before_commit=lambda: (commit_called.__setitem__(0, True) or True),
+            )
+            self.assertFalse(out_mac_exp.clipboard)
+            self.assertEqual(out_mac_exp.reason, "paste_deadline_exceeded")
+            self.assertFalse(commit_called[0])
+            self.assertEqual(mac_rpcs, [])
+
+        # 2d) macOS non-shim pbcopy fallback clamps subprocess timeout and refuses expired deadline
+        pb_timeouts: list[float] = []
+
+        def _fake_pbcopy_run(_cmd: object, **kw: Any) -> subprocess.CompletedProcess[str]:
+            pb_timeouts.append(float(kw["timeout"]))
+            return subprocess.CompletedProcess(["pbcopy"], 0, "", "")
+
+        with (
+            unittest.mock.patch.object(mac, "_shim_supports_paste_clip", return_value=False),
+            unittest.mock.patch.object(mac, "_which", return_value="/usr/bin/pbcopy"),
+            unittest.mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_pbcopy_run),
+        ):
+            out_pb_ok = mac.deliver_text(
+                "pb clamped", seq_id=4, clipboard_only=True, deadline=time.monotonic() + 0.6
+            )
+            self.assertTrue(out_pb_ok.clipboard)
+            self.assertEqual(len(pb_timeouts), 1)
+            self.assertLessEqual(pb_timeouts[0], 0.65)
+            pb_timeouts.clear()
+            # Deadline expires during settle wait -> pbcopy never spawned
+            dl_pb_exp = [time.monotonic() + 0.05]
+
+            def _slow_settle() -> None:
+                time.sleep(0.08)
+
+            out_pb_exp = mac.deliver_text(
+                "pb expired",
+                seq_id=5,
+                clipboard_only=True,
+                deadline=dl_pb_exp[0],
+                before_clipboard_write=_slow_settle,
+            )
+            self.assertFalse(out_pb_exp.clipboard)
+            self.assertEqual(out_pb_exp.reason, "paste_deadline_exceeded")
+            self.assertEqual(pb_timeouts, [])
+
+        # 3) Windows/WSL2 deliver_text(clipboard_only=True, deadline=...) clamps deadline_ms & timeout_sec
+        wsl = WslPlatform(Config(), env={})
+        wsl_rpcs: list[tuple[dict[str, Any], float, float | None, bool]] = []
+
+        def _fake_wsl_rpc(
+            req: dict[str, Any],
+            timeout_sec: float = 5.0,
+            *,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, Any]:
+            wsl_rpcs.append((dict(req), float(timeout_sec), deadline, bool(raise_not_sent)))
+            return {"ok": True, "pasted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "WT"}
+
+        with unittest.mock.patch.object(wsl, "_dispatch_paste_rpc", side_effect=_fake_wsl_rpc):
+            dl_win = time.monotonic() + 1.5
+            out_win_ok = wsl.deliver_text("win clamped", seq_id=10, clipboard_only=True, deadline=dl_win)
+            self.assertTrue(out_win_ok.clipboard)
+            self.assertEqual(len(wsl_rpcs), 1)
+            req_w, to_w, dl_w, rns_w = wsl_rpcs[0]
+            self.assertEqual(dl_w, dl_win)
+            self.assertTrue(rns_w)
+            self.assertLessEqual(to_w, 1.55)
+            self.assertLessEqual(int(req_w["deadline_ms"]), 1250)
+            self.assertGreaterEqual(int(req_w["deadline_ms"]), 200)
+
+            # Tight budget (< 0.50s -> native_deadline_ms < 200) refuses write without calling RPC
+            wsl_rpcs.clear()
+            out_win_tight = wsl.deliver_text(
+                "win tight", seq_id=11, clipboard_only=True, deadline=time.monotonic() + 0.35
+            )
+            self.assertFalse(out_win_tight.clipboard)
+            self.assertEqual(out_win_tight.reason, "paste_deadline_exceeded")
+            self.assertEqual(wsl_rpcs, [])
+
+            # Already-expired deadline refuses BEFORE commit and sends zero RPC
+            win_committed = [False]
+            out_win_exp = wsl.deliver_text(
+                "win expired",
+                seq_id=12,
+                clipboard_only=True,
+                deadline=time.monotonic() - 0.1,
+                before_commit=lambda: (win_committed.__setitem__(0, True) or True),
+            )
+            self.assertFalse(out_win_exp.clipboard)
+            self.assertEqual(out_win_exp.reason, "paste_deadline_exceeded")
+            self.assertFalse(win_committed[0])
+            self.assertEqual(wsl_rpcs, [])
+
+        # 4) Linux X11: _cancel_pending_x11_restore runs strictly BEFORE _confirm_commit(),
+        #    unsettled/expired restore aborts without committing or spawning xclip,
+        #    and xclip/wl-copy subprocess timeouts are clamped by remaining deadline.
+        lin_x11 = platform_linux.LinuxPlatform(
+            Config(), env={"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"}
+        )
+        try:
+            # 4a) Ordering + clamped xclip timeout
+            events_x11: list[str] = []
+            xclip_timeouts: list[float] = []
+
+            def _spy_cancel_restore(*, deadline: float | None = None, **_kw: Any) -> tuple[bool, bool]:
+                events_x11.append(f"cancel_restore:{deadline is not None}")
+                return True, False
+
+            def _spy_commit() -> bool:
+                events_x11.append("commit")
+                return True
+
+            def _spy_fork_safe(cmd: object, payload: bytes, *, env: object, timeout_sec: float) -> bool:
+                del cmd, payload, env
+                events_x11.append("write_proc")
+                xclip_timeouts.append(float(timeout_sec))
+                return True
+
+            with (
+                unittest.mock.patch.object(lin_x11, "_cancel_pending_x11_restore", side_effect=_spy_cancel_restore),
+                unittest.mock.patch.object(lin_x11, "_which", return_value="/usr/bin/xclip"),
+                unittest.mock.patch(
+                    "agent_voice_input.platform_linux._write_clipboard_fork_safe",
+                    side_effect=_spy_fork_safe,
+                ),
+            ):
+                out_lx_ok = lin_x11.deliver_text(
+                    "linux x11 clamped",
+                    seq_id=20,
+                    clipboard_only=True,
+                    deadline=time.monotonic() + 0.45,
+                    before_commit=_spy_commit,
+                )
+            self.assertTrue(out_lx_ok.clipboard)
+            self.assertEqual(out_lx_ok.reason, "clipboard_only")
+            self.assertEqual(events_x11, ["cancel_restore:True", "commit", "write_proc"])
+            self.assertEqual(len(xclip_timeouts), 1)
+            self.assertLessEqual(xclip_timeouts[0], 0.5)
+
+            # 4b) In-flight X11 restore stalls past deadline -> _cancel_pending_x11_restore returns False,
+            #     before_commit is NEVER called, and xclip is NEVER spawned!
+            x11_commit_called = [False]
+            with (
+                unittest.mock.patch.object(lin_x11, "_which", return_value="/usr/bin/xclip"),
+                unittest.mock.patch(
+                    "agent_voice_input.platform_linux._write_clipboard_fork_safe",
+                    side_effect=AssertionError("xclip must NOT run when X11 restore stalls past deadline"),
+                ),
+            ):
+                with lin_x11._clip_restore_cv:
+                    lin_x11._clip_restore_inflight = True
+                try:
+                    out_lx_stall = lin_x11.deliver_text(
+                        "linux x11 stalled",
+                        seq_id=21,
+                        clipboard_only=True,
+                        deadline=time.monotonic() + 0.06,
+                        before_commit=lambda: (x11_commit_called.__setitem__(0, True) or True),
+                    )
+                finally:
+                    with lin_x11._clip_restore_cv:
+                        lin_x11._clip_restore_inflight = False
+                        lin_x11._clip_restore_cv.notify_all()
+            self.assertFalse(out_lx_stall.clipboard)
+            self.assertEqual(out_lx_stall.reason, "paste_deadline_exceeded")
+            self.assertFalse(x11_commit_called[0])
+
+            # 4c) Already-expired deadline on Linux returns paste_deadline_exceeded with zero writes
+            with unittest.mock.patch(
+                "agent_voice_input.platform_linux._write_clipboard_fork_safe",
+                side_effect=AssertionError("expired Linux clipboard_only must never write"),
+            ):
+                out_lx_exp = lin_x11.deliver_text(
+                    "linux expired",
+                    seq_id=22,
+                    clipboard_only=True,
+                    deadline=time.monotonic() - 0.1,
+                )
+            self.assertFalse(out_lx_exp.clipboard)
+            self.assertEqual(out_lx_exp.reason, "paste_deadline_exceeded")
+        finally:
+            lin_x11.close()
+
+        # 5) Linux Wayland: wl-copy timeout clamped by passed deadline
+        from agent_voice_input.linux_env import LinuxSession
+
+        lin_wl = platform_linux.LinuxPlatform(
+            Config(),
+            env={"XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-0"},
+            session=LinuxSession(kind="wayland", desktop="gnome", reason="ok", wayland_display="wayland-0"),
+        )
+        try:
+            wl_timeouts: list[float] = []
+            with (
+                unittest.mock.patch.object(lin_wl, "_which", side_effect=lambda b: "/usr/bin/wl-copy" if b == "wl-copy" else None),
+                unittest.mock.patch(
+                    "agent_voice_input.platform_linux._write_clipboard_fork_safe",
+                    side_effect=lambda _cmd, _payload, *, env, timeout_sec: (wl_timeouts.append(float(timeout_sec)), True)[1],
+                ),
+            ):
+                out_wl = lin_wl.deliver_text(
+                    "wayland clamped",
+                    seq_id=23,
+                    clipboard_only=True,
+                    deadline=time.monotonic() + 0.35,
+                )
+            self.assertTrue(out_wl.clipboard)
+            self.assertEqual(len(wl_timeouts), 1)
+            self.assertLessEqual(wl_timeouts[0], 0.4)
+        finally:
+            lin_wl.close()
+
+    def test_win_shim_fallback_clipboard_not_sent_preserves_mailbox_slot(self) -> None:
+        from agent_voice_input.platform_common import _ShimWriteTimeout
+        from agent_voice_input.platform_wsl import WslPlatform
+
+        wsl = WslPlatform(Config(), env={})
+        # 1) Direct platform check: not_sent & BrokenPipeError -> paste_not_sent; partial -> shim_paste_unconfirmed
+        for exc_obj, expected_reason in (
+            (_ShimWriteTimeout("stdin busy", write_status="not_sent"), "paste_not_sent"),
+            (BrokenPipeError("broken pipe"), "paste_not_sent"),
+            (_ShimWriteTimeout("partial write", write_status="partial"), "shim_paste_unconfirmed"),
+        ):
+            with unittest.mock.patch.object(wsl, "_dispatch_paste_rpc", side_effect=exc_obj) as m_rpc:
+                out = wsl.deliver_text("recover me", seq_id=31, clipboard_only=True)
+            self.assertFalse(out.clipboard)
+            self.assertEqual(out.reason, expected_reason)
+            self.assertTrue(m_rpc.call_args.kwargs.get("raise_not_sent"))
+
+        # 2) End-to-end with VoiceInputDaemon + PendingDeliveryMailbox:
+        #    paste_not_sent preserves the pending mailbox slot; shim_paste_unconfirmed disarms it.
+        cfg = Config()
+        cfg.refiner.provider = "off"
+        cfg.delivery.deferred_paste_timeout_sec = 120
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td},
+                runtime_dir=rt,
+                platform=wsl,
+                asr_provider=unittest.mock.MagicMock(),
+                refiner=create_refiner(cfg),
+            )
+            try:
+                win_a = ForegroundWindow(
+                    hwnd=101, process="WindowsTerminal.exe", title="codex [codex:#11111111]", pid=5001
+                )
+                with daemon._lock:
+                    daemon._recent_deliveries.record(
+                        "queued for windows terminal",
+                        seq_id=41,
+                        mode="agent",
+                        target_app="WindowsTerminal",
+                        delivery_status="copied",
+                    )
+                self.assertTrue(
+                    daemon._deferred_paste.enqueue(
+                        origin_win=win_a,
+                        text="queued for windows terminal",
+                        seq_id=41,
+                        fallback_id=901,
+                        shim_instance_id=1,
+                        timeout_sec=120,
+                    )
+                )
+                self.assertEqual(daemon._deferred_paste.pending_count(), 1)
+
+                # not_sent -> error_code="paste_not_sent" and mailbox slot stays intact!
+                with unittest.mock.patch.object(
+                    wsl,
+                    "_dispatch_paste_rpc",
+                    side_effect=_ShimWriteTimeout("stdin busy", write_status="not_sent"),
+                ):
+                    r_ns = daemon.handle_control({"cmd": "copy_last", "index": 1})
+                self.assertFalse(r_ns["ok"])
+                self.assertEqual(r_ns["error_code"], "paste_not_sent")
+                self.assertEqual(daemon._deferred_paste.pending_count(), 1)
+
+                # BrokenPipeError -> also error_code="paste_not_sent" and mailbox slot stays intact!
+                with unittest.mock.patch.object(
+                    wsl, "_dispatch_paste_rpc", side_effect=BrokenPipeError("shim closed")
+                ):
+                    r_bp = daemon.handle_control({"cmd": "copy_last", "index": 1})
+                self.assertFalse(r_bp["ok"])
+                self.assertEqual(r_bp["error_code"], "paste_not_sent")
+                self.assertEqual(daemon._deferred_paste.pending_count(), 1)
+
+                # partial -> error_code="shim_paste_unconfirmed" and disarms matching slot (anti-double-paste)
+                with unittest.mock.patch.object(
+                    wsl,
+                    "_dispatch_paste_rpc",
+                    side_effect=_ShimWriteTimeout("partial", write_status="partial"),
+                ):
+                    r_part = daemon.handle_control({"cmd": "copy_last", "index": 1})
+                self.assertFalse(r_part["ok"])
+                self.assertEqual(r_part["error_code"], "shim_paste_unconfirmed")
+                self.assertEqual(daemon._deferred_paste.pending_count(), 0)
+            finally:
+                daemon.close()
+
+    def test_cli_copy_last_non_utf8_stdout_print_lossless_and_safe_metadata_exit_zero(self) -> None:
+        import io
+        from agent_voice_input import cli as cli_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            env_patch = _win_isolated_os_env(
+                {
+                    "HOME": td,
+                    "AGENT_VOICE_INPUT_HOME": td,
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                }
+            )
+
+            for enc in ("cp1252", "ascii"):
+                with self.subTest(encoding=enc):
+                    # 1) --print writes lossless UTF-8 bytes directly to stdout.buffer even under cp1252/ascii
+                    raw_out = io.BytesIO()
+                    raw_err = io.BytesIO()
+                    wrap_out = io.TextIOWrapper(raw_out, encoding=enc, errors="strict")
+                    wrap_err = io.TextIOWrapper(raw_err, encoding=enc, errors="strict")
+                    chinese_text = "你好，世界 — copy-last 恢复正文"
+                    with (
+                        unittest.mock.patch.dict(os.environ, env_patch, clear=True),
+                        unittest.mock.patch(
+                            "agent_voice_input.control_ipc.send_control_command",
+                            return_value={
+                                "ok": True,
+                                "mode": "print",
+                                "text": chinese_text,
+                                "entry": {"index": 1},
+                                "count": 1,
+                            },
+                        ),
+                        contextlib.redirect_stdout(wrap_out),
+                        contextlib.redirect_stderr(wrap_err),
+                    ):
+                        rc_print = cli_mod.main(["copy-last", "--print"])
+                    wrap_out.flush()
+                    wrap_err.flush()
+                    self.assertEqual(rc_print, 0)
+                    self.assertEqual(raw_out.getvalue().decode("utf-8"), f"{chinese_text}\n")
+                    self.assertEqual(raw_err.getvalue(), b"")
+                    wrap_out.detach()
+                    wrap_err.detach()
+
+                    # 2) Default clipboard copy with non-ASCII target_app MUST NOT flip exit code to 1
+                    raw_out2 = io.BytesIO()
+                    raw_err2 = io.BytesIO()
+                    wrap_out2 = io.TextIOWrapper(raw_out2, encoding=enc, errors="strict")
+                    wrap_err2 = io.TextIOWrapper(raw_err2, encoding=enc, errors="strict")
+                    with (
+                        unittest.mock.patch.dict(os.environ, env_patch, clear=True),
+                        unittest.mock.patch(
+                            "agent_voice_input.control_ipc.send_control_command",
+                            return_value={
+                                "ok": True,
+                                "mode": "clipboard",
+                                "clipboard": True,
+                                "entry": {
+                                    "index": 1,
+                                    "chars": 18,
+                                    "ts": "2026-12-29T13:05:12+08:00",
+                                    "mode": "general",
+                                    "target_app": "微信",
+                                },
+                                "count": 1,
+                            },
+                        ),
+                        contextlib.redirect_stdout(wrap_out2),
+                        contextlib.redirect_stderr(wrap_err2),
+                    ):
+                        rc_clip = cli_mod.main(["copy-last"])
+                    wrap_out2.flush()
+                    wrap_err2.flush()
+                    self.assertEqual(rc_clip, 0)
+                    out2_str = raw_out2.getvalue().decode(enc)
+                    self.assertIn("Copied #1 to clipboard", out2_str)
+                    self.assertIn("18 chars", out2_str)
+                    self.assertEqual(raw_err2.getvalue(), b"")
+                    wrap_out2.detach()
+                    wrap_err2.detach()
+
+                    # 3) --list with non-ASCII target_app safely replaces unencodable chars and exits 0
+                    raw_out3 = io.BytesIO()
+                    raw_err3 = io.BytesIO()
+                    wrap_out3 = io.TextIOWrapper(raw_out3, encoding=enc, errors="strict")
+                    wrap_err3 = io.TextIOWrapper(raw_err3, encoding=enc, errors="strict")
+                    with (
+                        unittest.mock.patch.dict(os.environ, env_patch, clear=True),
+                        unittest.mock.patch(
+                            "agent_voice_input.control_ipc.send_control_command",
+                            return_value={
+                                "ok": True,
+                                "mode": "list",
+                                "count": 1,
+                                "items": [
+                                    {
+                                        "index": 1,
+                                        "ts": "2026-12-29T13:05:12+08:00",
+                                        "chars": 18,
+                                        "mode": "general",
+                                        "target_app": "微信",
+                                        "delivery_status": "pasted",
+                                        "redacted": False,
+                                        "oversized": False,
+                                    }
+                                ],
+                            },
+                        ),
+                        contextlib.redirect_stdout(wrap_out3),
+                        contextlib.redirect_stderr(wrap_err3),
+                    ):
+                        rc_list = cli_mod.main(["copy-last", "--list"])
+                    wrap_out3.flush()
+                    wrap_err3.flush()
+                    self.assertEqual(rc_list, 0)
+                    out3_str = raw_out3.getvalue().decode(enc)
+                    self.assertIn("1. [2026-12-29 13:05:12] 18 chars | general |", out3_str)
+                    self.assertEqual(raw_err3.getvalue(), b"")
+                    wrap_out3.detach()
+                    wrap_err3.detach()
+
+                    # 4) Error message with non-ASCII on cp1252/ascii stderr does not crash
+                    raw_out4 = io.BytesIO()
+                    raw_err4 = io.BytesIO()
+                    wrap_out4 = io.TextIOWrapper(raw_out4, encoding=enc, errors="strict")
+                    wrap_err4 = io.TextIOWrapper(raw_err4, encoding=enc, errors="strict")
+                    with (
+                        unittest.mock.patch.dict(os.environ, env_patch, clear=True),
+                        unittest.mock.patch(
+                            "agent_voice_input.control_ipc.send_control_command",
+                            return_value={
+                                "ok": False,
+                                "error_code": "clipboard_failed",
+                                "error": "剪贴板写入失败",
+                                "count": 1,
+                            },
+                        ),
+                        contextlib.redirect_stdout(wrap_out4),
+                        contextlib.redirect_stderr(wrap_err4),
+                    ):
+                        rc_err = cli_mod.main(["copy-last"])
+                    wrap_out4.flush()
+                    wrap_err4.flush()
+                    self.assertEqual(rc_err, 1)
+                    self.assertIn("error:", raw_err4.getvalue().decode(enc))
+                    wrap_out4.detach()
+                    wrap_err4.detach()
 
 
 if __name__ == "__main__":

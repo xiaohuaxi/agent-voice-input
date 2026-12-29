@@ -235,6 +235,8 @@ class RecentDeliveryBuffer:
         raw = str(text or "")
         if not raw.strip():
             return None
+        encoded = raw.encode("utf-8", errors="replace")
+        normalized = encoded.decode("utf-8")
         eff_ts = str(ts or "").strip() or format_local_iso_ts()
         eff_mode = str(mode or "").strip()
         eff_deliv = str(delivery_status or "").strip()
@@ -243,17 +245,18 @@ class RecentDeliveryBuffer:
         safe_app = ""
         raw_app = " ".join(str(target_app or "").split()).strip()[:48]
         if raw_app:
+            raw_app = raw_app.encode("utf-8", errors="replace").decode("utf-8")
             try:
                 if eff_redact(raw_app) == raw_app:
                     safe_app = raw_app
             except Exception:
                 safe_app = ""
 
-        if len(raw.encode("utf-8")) > self._max_bytes:
+        if len(encoded) > self._max_bytes:
             entry = RecentDeliveryEntry(
                 seq_id=int(seq_id),
                 ts=eff_ts,
-                chars=len(raw),
+                chars=len(normalized),
                 mode=eff_mode,
                 target_app=safe_app,
                 delivery_status=eff_deliv,
@@ -266,7 +269,7 @@ class RecentDeliveryBuffer:
 
         is_redacted = False
         try:
-            if eff_redact(raw) != raw:
+            if eff_redact(normalized) != normalized:
                 is_redacted = True
         except Exception:
             is_redacted = True
@@ -274,11 +277,11 @@ class RecentDeliveryBuffer:
         entry = RecentDeliveryEntry(
             seq_id=int(seq_id),
             ts=eff_ts,
-            chars=len(raw),
+            chars=len(normalized),
             mode=eff_mode,
             target_app=safe_app,
             delivery_status=eff_deliv,
-            text="" if is_redacted else raw,
+            text="" if is_redacted else normalized,
             redacted=is_redacted,
             oversized=False,
         )

@@ -1261,6 +1261,7 @@ class WinShimPlatformBase(JsonlShimMixin):
         before_commit: Callable[[], bool] | None = None,
         same_window_verifier: Callable[[ForegroundWindow], bool] | None = None,
         clipboard_only: bool = False,
+        deadline: float | None = None,
     ) -> PasteOutcome:
         eff_hwnd = target_hwnd or (origin_window.hwnd if origin_window is not None else 0)
         origin_proc = normalize_app_token(origin_window.process) if origin_window is not None else ""
@@ -1269,20 +1270,55 @@ class WinShimPlatformBase(JsonlShimMixin):
         expect_terminal = not known_origin
         paste_chord = resolve_windows_paste_chord(origin_proc) if origin_proc else "ctrl_v"
         cancelled_fn = lambda: bool(is_cancelled is not None and is_cancelled())
-        _confirm_commit = make_once_commit_guard(cancelled_fn, before_commit)
+        committed = False
+        raw_confirm_commit = make_once_commit_guard(cancelled_fn, before_commit)
+
+        def _confirm_commit() -> bool:
+            nonlocal committed
+            ok = raw_confirm_commit()
+            if ok:
+                committed = True
+            return ok
 
         def _fallback_clipboard_via_shim(
             reason: str = "focus_changed",
             *,
             rpc_deadline: float | None = None,
             silent_focus_beep: bool = False,
+            enforce_deadline: bool = False,
         ) -> PasteOutcome:
+            if (
+                enforce_deadline
+                and not committed
+                and rpc_deadline is not None
+                and not cancelled_fn()
+                and time.monotonic() >= rpc_deadline
+            ):
+                return PasteOutcome(
+                    False, False, "paste_deadline_exceeded", origin_proc, used_clipboard_paste=False
+                )
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", "")
+            eff_timeout = 5.0
+            native_deadline_ms = 3800
+            if enforce_deadline and rpc_deadline is not None:
+                rem_sec = float(rpc_deadline) - time.monotonic()
+                eff_timeout = min(5.0, rem_sec)
+                native_deadline_ms = min(
+                    3800, int((eff_timeout - WIN_DEFERRED_RPC_HEADROOM_SEC) * 1000)
+                )
+                if native_deadline_ms < WIN_DEFERRED_MIN_NATIVE_DEADLINE_MS:
+                    return PasteOutcome(
+                        False,
+                        False,
+                        "paste_deadline_exceeded",
+                        origin_proc,
+                        used_clipboard_paste=False,
+                    )
             fb_req: dict[str, Any] = {
                 "cmd": "paste", "seq_id": seq_id, "text": text, "target_hwnd": eff_hwnd,
                 "expect_terminal": expect_terminal, "expect_process": origin_proc,
-                "paste_chord": paste_chord, "force_clipboard_only": True, "deadline_ms": 3800,
+                "paste_chord": paste_chord, "force_clipboard_only": True, "deadline_ms": native_deadline_ms,
             }
             if silent_focus_beep or bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
                 fb_req["suppress_beep"] = True
@@ -1290,7 +1326,15 @@ class WinShimPlatformBase(JsonlShimMixin):
             if tls is not None:
                 tls.last_sent_shim_id = 0
             try:
-                res_fb = self._dispatch_paste_rpc(fb_req, timeout_sec=5.0, deadline=rpc_deadline)
+                res_fb = self._dispatch_paste_rpc(
+                    fb_req, timeout_sec=eff_timeout, deadline=rpc_deadline, raise_not_sent=True
+                )
+            except (_ShimWriteTimeout, BrokenPipeError) as exc:
+                if isinstance(exc, BrokenPipeError) or exc.write_status == "not_sent":
+                    return PasteOutcome(
+                        False, False, "paste_not_sent", origin_proc, used_clipboard_paste=False
+                    )
+                return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
             except Exception:
                 return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
             if not isinstance(res_fb, dict) or res_fb.get("ok") is False or "error" in res_fb or "clipboard" not in res_fb:
@@ -1309,12 +1353,21 @@ class WinShimPlatformBase(JsonlShimMixin):
 
         if cancelled_fn():
             return PasteOutcome(False, False, "cancelled", "")
+        if clipboard_only and deadline is not None and time.monotonic() >= deadline:
+            return PasteOutcome(
+                False, False, "paste_deadline_exceeded", origin_proc, used_clipboard_paste=False
+            )
         if before_clipboard_write is not None:
             before_clipboard_write()
         if cancelled_fn():
             return PasteOutcome(False, False, "cancelled", "")
         if clipboard_only:
-            return _fallback_clipboard_via_shim("clipboard_only", silent_focus_beep=True)
+            return _fallback_clipboard_via_shim(
+                "clipboard_only",
+                rpc_deadline=deadline,
+                silent_focus_beep=True,
+                enforce_deadline=(deadline is not None),
+            )
         if origin_window is not None and origin_window.origin_drifted:
             return _fallback_clipboard_via_shim()
         is_term_guard_window, title_guards = _build_win_paste_title_guards(origin_window)
@@ -1525,6 +1578,8 @@ class WinShimPlatformBase(JsonlShimMixin):
             clipboard_seq=eff_cseq, shim_instance_id=eff_sid,
             paste_shortcut_seq=eff_pseq, consumed_fallback_ids=consumed,
         )
+
+    deliver_text._accepts_deadline = True  # type: ignore[attr-defined]
 
     def deferred_paste_probe(
         self,

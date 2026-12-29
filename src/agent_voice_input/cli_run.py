@@ -460,6 +460,43 @@ def _format_copy_last_ts(raw_ts: Any) -> str:
     return s or "-"
 
 
+def _print_copy_last_safe(line: str, *, stream: Any | None = None) -> None:
+    """Print one status/metadata/error line without raising UnicodeEncodeError on non-UTF-8 streams."""
+    target = sys.stdout if stream is None else stream
+    try:
+        print(line, file=target)
+        return
+    except UnicodeEncodeError:
+        pass
+    enc = getattr(target, "encoding", None) or "ascii"
+    try:
+        safe_line = line.encode(enc, errors="replace").decode(enc, errors="replace")
+    except LookupError:
+        safe_line = line.encode("ascii", errors="replace").decode("ascii")
+    try:
+        print(safe_line, file=target)
+    except UnicodeEncodeError:
+        print(line.encode("ascii", errors="replace").decode("ascii"), file=target)
+
+
+def _write_copy_last_utf8_line(text: str, *, stream: Any | None = None) -> None:
+    """Write ``copy-last --print`` payload as UTF-8 bytes via ``.buffer`` when available."""
+    target = sys.stdout if stream is None else stream
+    buf = getattr(target, "buffer", None)
+    if buf is not None:
+        try:
+            target.flush()
+        except Exception:
+            pass
+        buf.write(f"{text}\n".encode("utf-8", errors="replace"))
+        try:
+            buf.flush()
+        except Exception:
+            pass
+        return
+    _print_copy_last_safe(text, stream=target)
+
+
 def _cmd_copy_last(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     import socket
     from .config import get_runtime_dir, redact_secrets
@@ -470,15 +507,17 @@ def _cmd_copy_last(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     pos_idx = getattr(args, "index", None)
     opt_idx = getattr(args, "index_opt", None)
     if pos_idx is not None and opt_idx is not None:
-        print("error: specify either positional N or --index N, not both", file=sys.stderr)
+        _print_copy_last_safe(
+            "error: specify either positional N or --index N, not both", stream=sys.stderr
+        )
         return 2
     raw_idx = pos_idx if pos_idx is not None else opt_idx
     if list_only and raw_idx is not None:
-        print("error: --list does not accept an index", file=sys.stderr)
+        _print_copy_last_safe("error: --list does not accept an index", stream=sys.stderr)
         return 2
     eff_idx = 1 if raw_idx is None else int(raw_idx)
     if eff_idx < 1:
-        print(f"error: index must be >= 1 (got {eff_idx})", file=sys.stderr)
+        _print_copy_last_safe(f"error: index must be >= 1 (got {eff_idx})", stream=sys.stderr)
         return 2
 
     rt_dir = get_runtime_dir(env, create=False)
@@ -497,17 +536,17 @@ def _cmd_copy_last(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     try:
         resp = send_control_command(rt_dir, payload, timeout_sec=timeout_sec)
     except (TimeoutError, socket.timeout):
-        print(
+        _print_copy_last_safe(
             "error: agent-voice-input daemon control request timed out while running copy-last",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
         return 1
     except Exception:
-        print(
+        _print_copy_last_safe(
             "error: agent-voice-input daemon is not running "
             "(copy-last reads up to 5 recent deliveries from daemon memory, which clears on exit; "
             "enable [archive] in config.toml for persistent history)",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
         return 1
 
@@ -515,7 +554,7 @@ def _cmd_copy_last(args: argparse.Namespace, env: Mapping[str, str]) -> int:
         if list_only:
             items = resp.get("items")
             if not isinstance(items, list) or not items:
-                print(
+                _print_copy_last_safe(
                     "No recent deliveries in daemon memory "
                     "(holds up to 5 recent deliveries in RAM and clears on restart; "
                     "enable [archive] in config.toml for persistent history)."
@@ -540,10 +579,10 @@ def _cmd_copy_last(args: argparse.Namespace, env: Mapping[str, str]) -> int:
                 elif item.get("oversized"):
                     flags.append("[oversized >256 KiB]")
                 suffix = f" {' '.join(flags)}" if flags else ""
-                print(f"{idx_lbl}. [{ts_lbl}] {' | '.join(cols)}{suffix}")
+                _print_copy_last_safe(f"{idx_lbl}. [{ts_lbl}] {' | '.join(cols)}{suffix}")
             return 0
         if print_text:
-            print(str(resp.get("text") or ""))
+            _write_copy_last_utf8_line(str(resp.get("text") or ""))
             return 0
         entry = resp.get("entry") if isinstance(resp.get("entry"), Mapping) else {}
         idx_lbl = entry.get("index", eff_idx)
@@ -556,50 +595,50 @@ def _cmd_copy_last(args: argparse.Namespace, env: Mapping[str, str]) -> int:
             parts.append(mode)
         if app := str(entry.get("target_app") or "").strip():
             parts.append(app)
-        print(f"Copied #{idx_lbl} to clipboard ({', '.join(parts)})")
+        _print_copy_last_safe(f"Copied #{idx_lbl} to clipboard ({', '.join(parts)})")
         return 0
 
     err_code = str(resp.get("error_code") or "").strip()
     count = int(resp.get("count") or 0)
     if err_code == "empty":
-        print(
+        _print_copy_last_safe(
             "error: no recent deliveries in daemon memory "
             "(holds up to 5 recent deliveries in RAM and clears on restart; "
             "enable [archive] in config.toml for persistent history)",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
     elif err_code == "out_of_range":
-        print(
+        _print_copy_last_safe(
             f"error: index {eff_idx} out of range "
             f"(daemon holds {count} recent delivery(s); run 'agent-voice-input copy-last --list')",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
     elif err_code == "redacted":
-        print(
+        _print_copy_last_safe(
             f"error: entry #{eff_idx} contained secrets and was not stored in memory "
             "(kept as a placeholder so other deliveries are not copied by mistake)",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
     elif err_code == "oversized":
-        print(
+        _print_copy_last_safe(
             f"error: entry #{eff_idx} exceeded the 256 KiB in-memory limit and was not stored "
             "(enable [archive] in config.toml for full-length transcripts)",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
     elif err_code == "busy":
-        print(
+        _print_copy_last_safe(
             "error: another copy-last clipboard write is already in progress; please try again",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
     elif err_code == "shim_paste_unconfirmed":
-        print(
+        _print_copy_last_safe(
             "error: clipboard write could not be confirmed (shim_paste_unconfirmed); "
             f"run 'agent-voice-input copy-last --print {eff_idx}' to inspect text directly",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
     else:
         raw_err = str(resp.get("error") or "copy-last failed").strip() or "copy-last failed"
-        print(f"error: {redact_secrets(raw_err, env)}", file=sys.stderr)
+        _print_copy_last_safe(f"error: {redact_secrets(raw_err, env)}", stream=sys.stderr)
     return 1
 
 

@@ -190,7 +190,7 @@ func executeManagedPasteGate(
         return ManagedPasteOutcome(posted: false, clipboard: clipOk, reason: clipOk ? "cgevent_failed" : "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: clipSeq)
     }
     // Atomic main-thread sequence (<1ms, zero async, zero focus re-check):
-    // cancel old timer -> write transient text -> record writtenChangeCount -> post Cmd+V -> arm 1200ms timer
+    // cancel old timer -> write transient text -> record writtenChangeCount -> post Cmd+V -> arm 2500ms timer
     guard pasteboardGuard.writeTransient(pasteText, snap: effectiveSnap) else {
         return ManagedPasteOutcome(posted: false, clipboard: false, reason: "clipboard_failed", fgName: focus.fgName, ok: true, clipSeq: nil)
     }

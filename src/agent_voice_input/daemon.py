@@ -66,6 +66,7 @@ from .config import (
 from .control_ipc import (
     CONTROL_REQUEST_MAX_BYTES,
     CONTROL_REQUEST_READ_TIMEOUT_SEC,
+    COPY_LAST_IPC_TIMEOUT_SEC,
     DAEMON_CLOSE_BUDGET_SEC,
     DAEMON_LOG_FILENAME,
     DEFAULT_DAEMON_LOG_MAX_BYTES,
@@ -6276,6 +6277,8 @@ class VoiceInputDaemon:
             idx = raw_idx
         return idx, raw_list, raw_print, "", ""
 
+    _COPY_LAST_DEADLINE_MARGIN_SEC: float = 0.25
+
     def _execute_copy_last(
         self,
         req: Mapping[str, Any],
@@ -6288,14 +6291,29 @@ class VoiceInputDaemon:
         if err_msg:
             return {"ok": False, "error": err_msg, "error_code": err_code}
 
-        eff_deadline = deadline
-        if eff_deadline is None and not list_only and not print_text:
+        raw_deadline = deadline
+        if raw_deadline is None and not list_only and not print_text:
             try:
                 parsed_timeout = _parse_optional_timeout_sec(req.get("timeout_sec"))
             except ValueError as exc:
                 return {"ok": False, "error": str(exc), "error_code": "invalid_request"}
             if parsed_timeout is not None:
-                eff_deadline = time.monotonic() + parsed_timeout
+                raw_deadline = time.monotonic() + parsed_timeout
+        eff_deadline: float | None = None
+        if not list_only and not print_text:
+            now_mono = time.monotonic()
+            if raw_deadline is None:
+                raw_deadline = now_mono + COPY_LAST_IPC_TIMEOUT_SEC
+            rem_client = raw_deadline - now_mono
+            if rem_client <= 0.0:
+                eff_deadline = raw_deadline
+            else:
+                # Deduct a small safety margin ahead of client timeout (with a smooth 50% floor
+                # for very tight budgets) so bridge-side deadline clamping trips before caller timeout.
+                eff_deadline = now_mono + max(
+                    rem_client - self._COPY_LAST_DEADLINE_MARGIN_SEC,
+                    rem_client * 0.5,
+                )
 
         with self._lock:
             if self._stop_evt.is_set() or (cancel_token is not None and cancel_token.is_cancelled()):
@@ -6421,6 +6439,11 @@ class VoiceInputDaemon:
                 and getattr(self.platform.deliver_text, "_accepts_cancel_token", False) is True
             ):
                 extra_deliv_kw["cancel_token"] = cancel_token
+            if (
+                eff_deadline is not None
+                and getattr(self.platform.deliver_text, "_accepts_deadline", False) is True
+            ):
+                extra_deliv_kw["deadline"] = eff_deadline
 
             try:
                 paste_out = self.platform.deliver_text(
