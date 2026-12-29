@@ -2001,23 +2001,35 @@ class LinuxPlatform:
             )
         return False
 
-    def _wait_x11_restore_inflight_locked(self, eff_dl: float) -> bool:
+    def _wait_x11_restore_inflight_locked(
+        self,
+        eff_dl: float,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
         while self._clip_restore_inflight:
+            if is_cancelled is not None and is_cancelled():
+                return False
             rem = eff_dl - time.monotonic()
             if rem <= 0.0:
                 return False
-            self._clip_restore_cv.wait(timeout=rem)
+            wait_to = min(rem, 0.02) if is_cancelled is not None else rem
+            self._clip_restore_cv.wait(timeout=wait_to)
         return True
 
     def _wait_x11_restore_inflight(
-        self, *, deadline: float | None = None, cap_sec: float = 0.8
+        self,
+        *,
+        deadline: float | None = None,
+        cap_sec: float = 0.8,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> bool:
         """Wait for any in-flight async X11 clipboard restore to finish (bounded by deadline/cap)."""
         eff_dl = time.monotonic() + max(0.05, float(cap_sec))
         if deadline is not None:
             eff_dl = min(eff_dl, deadline)
         with self._clip_restore_cv:
-            return self._wait_x11_restore_inflight_locked(eff_dl)
+            return self._wait_x11_restore_inflight_locked(eff_dl, is_cancelled=is_cancelled)
 
     def _snapshot_pending_x11_restore(
         self, *, deadline: float | None = None, cap_sec: float = 0.8
@@ -2452,7 +2464,10 @@ class LinuxPlatform:
                     return PasteOutcome(
                         False, False, "paste_deadline_exceeded", fg_proc, used_clipboard_paste=False
                     )
-            settled_x11, _ = self._cancel_pending_x11_restore(deadline=eff_deadline)
+            settled_x11 = self._wait_x11_restore_inflight(
+                deadline=eff_deadline,
+                is_cancelled=(None if committed else cancelled_fn),
+            )
             if not settled_x11:
                 if (not committed) and cancelled_fn():
                     return PasteOutcome(False, False, "cancelled", fg_proc)
@@ -2473,7 +2488,7 @@ class LinuxPlatform:
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", fg_proc)
             clip_ok = self._write_persistent_clipboard(
-                text, deadline=eff_deadline, cap_sec=1.2, cancel_restore=False
+                text, deadline=eff_deadline, cap_sec=1.2, cancel_restore=True
             )
             if clip_ok:
                 if not silent_focus_beep and not _is_beep_suppressed():

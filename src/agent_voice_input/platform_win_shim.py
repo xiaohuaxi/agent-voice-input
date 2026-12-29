@@ -1280,6 +1280,14 @@ class WinShimPlatformBase(JsonlShimMixin):
                 committed = True
             return ok
 
+        def _compute_deadline_budget(dl: float) -> tuple[float, int]:
+            rem_sec = float(dl) - time.monotonic()
+            eff_to = min(5.0, rem_sec)
+            nat_ms = min(
+                3800, int((eff_to - WIN_DEFERRED_RPC_HEADROOM_SEC) * 1000)
+            )
+            return eff_to, nat_ms
+
         def _fallback_clipboard_via_shim(
             reason: str = "focus_changed",
             *,
@@ -1287,26 +1295,40 @@ class WinShimPlatformBase(JsonlShimMixin):
             silent_focus_beep: bool = False,
             enforce_deadline: bool = False,
         ) -> PasteOutcome:
-            if (
-                enforce_deadline
-                and not committed
-                and rpc_deadline is not None
-                and not cancelled_fn()
-                and time.monotonic() >= rpc_deadline
-            ):
-                return PasteOutcome(
-                    False, False, "paste_deadline_exceeded", origin_proc, used_clipboard_paste=False
-                )
+            if enforce_deadline and rpc_deadline is not None:
+                _, pre_native_ms = _compute_deadline_budget(rpc_deadline)
+                if pre_native_ms < WIN_DEFERRED_MIN_NATIVE_DEADLINE_MS:
+                    return PasteOutcome(
+                        False, False, "paste_deadline_exceeded", origin_proc, used_clipboard_paste=False
+                    )
+                try:
+                    shim_ok = bool(self._ensure_shim(deadline=rpc_deadline))
+                except Exception:
+                    shim_ok = False
+                if not shim_ok:
+                    if (not committed) and cancelled_fn():
+                        return PasteOutcome(False, False, "cancelled", "")
+                    fail_rsn = (
+                        "paste_deadline_exceeded"
+                        if time.monotonic() >= float(rpc_deadline)
+                        else "clipboard_failed"
+                    )
+                    return PasteOutcome(
+                        False, False, fail_rsn, origin_proc, used_clipboard_paste=False
+                    )
+                if (not committed) and cancelled_fn():
+                    return PasteOutcome(False, False, "cancelled", "")
+                _, post_native_ms = _compute_deadline_budget(rpc_deadline)
+                if post_native_ms < WIN_DEFERRED_MIN_NATIVE_DEADLINE_MS:
+                    return PasteOutcome(
+                        False, False, "paste_deadline_exceeded", origin_proc, used_clipboard_paste=False
+                    )
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", "")
             eff_timeout = 5.0
             native_deadline_ms = 3800
             if enforce_deadline and rpc_deadline is not None:
-                rem_sec = float(rpc_deadline) - time.monotonic()
-                eff_timeout = min(5.0, rem_sec)
-                native_deadline_ms = min(
-                    3800, int((eff_timeout - WIN_DEFERRED_RPC_HEADROOM_SEC) * 1000)
-                )
+                eff_timeout, native_deadline_ms = _compute_deadline_budget(rpc_deadline)
                 if native_deadline_ms < WIN_DEFERRED_MIN_NATIVE_DEADLINE_MS:
                     return PasteOutcome(
                         False,

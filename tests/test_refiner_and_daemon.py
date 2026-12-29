@@ -16544,7 +16544,9 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
             self.assertEqual(out_pb_exp.reason, "paste_deadline_exceeded")
             self.assertEqual(pb_timeouts, [])
 
-        # 3) Windows/WSL2 deliver_text(clipboard_only=True, deadline=...) clamps deadline_ms & timeout_sec
+        # 3) Windows/WSL2 deliver_text(clipboard_only=True, deadline=...) pre-runs _ensure_shim
+        #    before _confirm_commit(), recomputes deadline_ms & timeout_sec from remaining budget,
+        #    and refuses to commit/dispatch when budget is exhausted or _ensure_shim fails.
         wsl = WslPlatform(Config(), env={})
         wsl_rpcs: list[tuple[dict[str, Any], float, float | None, bool]] = []
 
@@ -16558,10 +16560,15 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
             wsl_rpcs.append((dict(req), float(timeout_sec), deadline, bool(raise_not_sent)))
             return {"ok": True, "pasted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "WT"}
 
-        with unittest.mock.patch.object(wsl, "_dispatch_paste_rpc", side_effect=_fake_wsl_rpc):
+        with (
+            unittest.mock.patch.object(wsl, "_ensure_shim", return_value=True) as m_ensure_ok,
+            unittest.mock.patch.object(wsl, "_dispatch_paste_rpc", side_effect=_fake_wsl_rpc),
+        ):
             dl_win = time.monotonic() + 1.5
             out_win_ok = wsl.deliver_text("win clamped", seq_id=10, clipboard_only=True, deadline=dl_win)
             self.assertTrue(out_win_ok.clipboard)
+            self.assertEqual(m_ensure_ok.call_count, 1)
+            self.assertEqual(m_ensure_ok.call_args.kwargs.get("deadline"), dl_win)
             self.assertEqual(len(wsl_rpcs), 1)
             req_w, to_w, dl_w, rns_w = wsl_rpcs[0]
             self.assertEqual(dl_w, dl_win)
@@ -16570,16 +16577,24 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
             self.assertLessEqual(int(req_w["deadline_ms"]), 1250)
             self.assertGreaterEqual(int(req_w["deadline_ms"]), 200)
 
-            # Tight budget (< 0.50s -> native_deadline_ms < 200) refuses write without calling RPC
+            # Tight budget (< 0.50s -> native_deadline_ms < 200) refuses BEFORE _ensure_shim & commit
             wsl_rpcs.clear()
+            m_ensure_ok.reset_mock()
+            tight_committed = [False]
             out_win_tight = wsl.deliver_text(
-                "win tight", seq_id=11, clipboard_only=True, deadline=time.monotonic() + 0.35
+                "win tight",
+                seq_id=11,
+                clipboard_only=True,
+                deadline=time.monotonic() + 0.35,
+                before_commit=lambda: (tight_committed.__setitem__(0, True) or True),
             )
             self.assertFalse(out_win_tight.clipboard)
             self.assertEqual(out_win_tight.reason, "paste_deadline_exceeded")
+            self.assertFalse(tight_committed[0])
+            self.assertEqual(m_ensure_ok.call_count, 0)
             self.assertEqual(wsl_rpcs, [])
 
-            # Already-expired deadline refuses BEFORE commit and sends zero RPC
+            # Already-expired deadline refuses BEFORE _ensure_shim & commit and sends zero RPC
             win_committed = [False]
             out_win_exp = wsl.deliver_text(
                 "win expired",
@@ -16591,11 +16606,176 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
             self.assertFalse(out_win_exp.clipboard)
             self.assertEqual(out_win_exp.reason, "paste_deadline_exceeded")
             self.assertFalse(win_committed[0])
+            self.assertEqual(m_ensure_ok.call_count, 0)
             self.assertEqual(wsl_rpcs, [])
 
-        # 4) Linux X11: _cancel_pending_x11_restore runs strictly BEFORE _confirm_commit(),
-        #    unsettled/expired restore aborts without committing or spawning xclip,
-        #    and xclip/wl-copy subprocess timeouts are clamped by remaining deadline.
+        # 3b) _ensure_shim blocks and consumes remaining budget -> _confirm_commit NOT called,
+        #     _dispatch_paste_rpc NOT called, returns paste_deadline_exceeded.
+        fake_mono = [1000.0]
+
+        def _fake_monotonic() -> float:
+            return fake_mono[0]
+
+        with (
+            unittest.mock.patch("agent_voice_input.platform_win_shim.time.monotonic", side_effect=_fake_monotonic),
+            unittest.mock.patch.object(wsl, "_dispatch_paste_rpc", side_effect=_fake_wsl_rpc),
+        ):
+            # Case i: _ensure_shim returns True after leaving < 200ms native budget (0.35s total left)
+            wsl_rpcs.clear()
+            commit_called_i = [False]
+
+            def _ensure_drains_to_tight(*, deadline: float | None = None, **_kw: Any) -> bool:
+                self.assertEqual(deadline, 1002.0)
+                fake_mono[0] = 1001.65  # 0.35s remaining -> 50ms native < 200ms
+                return True
+
+            with unittest.mock.patch.object(wsl, "_ensure_shim", side_effect=_ensure_drains_to_tight):
+                out_drain_ok = wsl.deliver_text(
+                    "win ensure tight",
+                    seq_id=13,
+                    clipboard_only=True,
+                    deadline=1002.0,
+                    before_commit=lambda: (commit_called_i.__setitem__(0, True) or True),
+                )
+            self.assertFalse(out_drain_ok.clipboard)
+            self.assertEqual(out_drain_ok.reason, "paste_deadline_exceeded")
+            self.assertFalse(commit_called_i[0])
+            self.assertEqual(wsl_rpcs, [])
+
+            # Case ii: _ensure_shim stalls until deadline and returns False -> paste_deadline_exceeded
+            fake_mono[0] = 1010.0
+            commit_called_ii = [False]
+
+            def _ensure_times_out(*, deadline: float | None = None, **_kw: Any) -> bool:
+                fake_mono[0] = float(deadline or 0.0)
+                return False
+
+            with unittest.mock.patch.object(wsl, "_ensure_shim", side_effect=_ensure_times_out):
+                out_drain_to = wsl.deliver_text(
+                    "win ensure timeout",
+                    seq_id=14,
+                    clipboard_only=True,
+                    deadline=1012.0,
+                    before_commit=lambda: (commit_called_ii.__setitem__(0, True) or True),
+                )
+            self.assertFalse(out_drain_to.clipboard)
+            self.assertEqual(out_drain_to.reason, "paste_deadline_exceeded")
+            self.assertFalse(commit_called_ii[0])
+            self.assertEqual(wsl_rpcs, [])
+
+            # Case iii: _ensure_shim fails before deadline (None / RuntimeError) -> clipboard_failed;
+            #           or cancelled during _ensure_shim -> cancelled (both False & True return paths).
+            for fail_side_effect in (lambda **_kw: None, RuntimeError("shim closed")):
+                fake_mono[0] = 1020.0
+                commit_called_f = [False]
+                with unittest.mock.patch.object(wsl, "_ensure_shim", side_effect=fail_side_effect):
+                    out_fail = wsl.deliver_text(
+                        "win ensure fail",
+                        seq_id=15,
+                        clipboard_only=True,
+                        deadline=1022.0,
+                        before_commit=lambda: (commit_called_f.__setitem__(0, True) or True),
+                    )
+                self.assertFalse(out_fail.clipboard)
+                self.assertEqual(out_fail.reason, "clipboard_failed")
+                self.assertFalse(commit_called_f[0])
+                self.assertEqual(wsl_rpcs, [])
+
+            for ensure_ret in (False, True):
+                fake_mono[0] = 1030.0
+                cancel_flag = [False]
+                commit_called_c = [False]
+
+                def _ensure_then_cancel(*, deadline: float | None = None, _ret: bool = ensure_ret, **_kw: Any) -> bool:
+                    del deadline
+                    fake_mono[0] += 0.2
+                    cancel_flag[0] = True
+                    return _ret
+
+                with unittest.mock.patch.object(wsl, "_ensure_shim", side_effect=_ensure_then_cancel):
+                    out_canc = wsl.deliver_text(
+                        "win ensure cancelled",
+                        seq_id=16,
+                        clipboard_only=True,
+                        deadline=1032.0,
+                        is_cancelled=lambda: cancel_flag[0],
+                        before_commit=lambda: (commit_called_c.__setitem__(0, True) or True),
+                    )
+                self.assertFalse(out_canc.clipboard)
+                self.assertEqual(out_canc.reason, "cancelled")
+                self.assertFalse(commit_called_c[0])
+                self.assertEqual(wsl_rpcs, [])
+
+            # 3c) _ensure_shim takes 1.0s out of 2.5s budget -> ordering is ensure -> commit -> rpc,
+            #     and native_deadline_ms / timeout_sec are recomputed from post-ensure remaining 1.5s!
+            fake_mono[0] = 1040.0
+            win_events: list[str] = []
+            wsl_rpcs.clear()
+
+            def _ensure_takes_1s(*, deadline: float | None = None, **_kw: Any) -> bool:
+                win_events.append(f"ensure:{deadline}")
+                fake_mono[0] += 1.0  # 2.5s -> 1.5s left -> native_deadline_ms = (1.5 - 0.3) * 1000 = 1200
+                return True
+
+            def _win_spy_commit() -> bool:
+                win_events.append("commit")
+                return True
+
+            def _win_spy_rpc(
+                req: dict[str, Any],
+                timeout_sec: float = 5.0,
+                *,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+            ) -> dict[str, Any]:
+                win_events.append("rpc")
+                return _fake_wsl_rpc(req, timeout_sec=timeout_sec, deadline=deadline, raise_not_sent=raise_not_sent)
+
+            with (
+                unittest.mock.patch.object(wsl, "_ensure_shim", side_effect=_ensure_takes_1s),
+                unittest.mock.patch.object(wsl, "_dispatch_paste_rpc", side_effect=_win_spy_rpc),
+            ):
+                out_recalc = wsl.deliver_text(
+                    "win recalc after 1s ensure",
+                    seq_id=17,
+                    clipboard_only=True,
+                    deadline=1042.5,
+                    before_commit=_win_spy_commit,
+                )
+            self.assertTrue(out_recalc.clipboard)
+            self.assertEqual(out_recalc.reason, "clipboard_only")
+            self.assertEqual(win_events, ["ensure:1042.5", "commit", "rpc"])
+            self.assertEqual(len(wsl_rpcs), 1)
+            req_rc, to_rc, dl_rc, rns_rc = wsl_rpcs[0]
+            self.assertEqual(dl_rc, 1042.5)
+            self.assertTrue(rns_rc)
+            self.assertAlmostEqual(to_rc, 1.5, places=6)
+            self.assertEqual(int(req_rc["deadline_ms"]), 1200)
+
+            # 3d) If before_commit itself consumes remaining budget below 200ms native, refuse RPC
+            fake_mono[0] = 1050.0
+            wsl_rpcs.clear()
+
+            def _slow_commit_consumes_budget() -> bool:
+                fake_mono[0] = 1051.7  # 0.3s remaining -> 0ms native < 200ms
+                return True
+
+            with unittest.mock.patch.object(wsl, "_ensure_shim", return_value=True):
+                out_post_commit_to = wsl.deliver_text(
+                    "win slow commit",
+                    seq_id=18,
+                    clipboard_only=True,
+                    deadline=1052.0,
+                    before_commit=_slow_commit_consumes_budget,
+                )
+            self.assertFalse(out_post_commit_to.clipboard)
+            self.assertEqual(out_post_commit_to.reason, "paste_deadline_exceeded")
+            self.assertEqual(wsl_rpcs, [])
+
+        # 4) Linux X11: _wait_x11_restore_inflight runs strictly BEFORE _confirm_commit() without
+        #    destroying pending timer/gen/backup; _cancel_pending_x11_restore runs only AFTER
+        #    _confirm_commit() returns True; unsettled/expired/cancelled waits abort safely and
+        #    preserve armed restore state; xclip/wl-copy timeouts are clamped by deadline.
         lin_x11 = platform_linux.LinuxPlatform(
             Config(), env={"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"}
         )
@@ -16603,6 +16783,10 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
             # 4a) Ordering + clamped xclip timeout
             events_x11: list[str] = []
             xclip_timeouts: list[float] = []
+
+            def _spy_wait_inflight(*, deadline: float | None = None, **_kw: Any) -> bool:
+                events_x11.append(f"wait_inflight:{deadline is not None}")
+                return True
 
             def _spy_cancel_restore(*, deadline: float | None = None, **_kw: Any) -> tuple[bool, bool]:
                 events_x11.append(f"cancel_restore:{deadline is not None}")
@@ -16619,6 +16803,7 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                 return True
 
             with (
+                unittest.mock.patch.object(lin_x11, "_wait_x11_restore_inflight", side_effect=_spy_wait_inflight),
                 unittest.mock.patch.object(lin_x11, "_cancel_pending_x11_restore", side_effect=_spy_cancel_restore),
                 unittest.mock.patch.object(lin_x11, "_which", return_value="/usr/bin/xclip"),
                 unittest.mock.patch(
@@ -16635,39 +16820,120 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                 )
             self.assertTrue(out_lx_ok.clipboard)
             self.assertEqual(out_lx_ok.reason, "clipboard_only")
-            self.assertEqual(events_x11, ["cancel_restore:True", "commit", "write_proc"])
+            self.assertEqual(
+                events_x11,
+                ["wait_inflight:True", "commit", "cancel_restore:True", "write_proc"],
+            )
             self.assertEqual(len(xclip_timeouts), 1)
             self.assertLessEqual(xclip_timeouts[0], 0.5)
 
-            # 4b) In-flight X11 restore stalls past deadline -> _cancel_pending_x11_restore returns False,
-            #     before_commit is NEVER called, and xclip is NEVER spawned!
-            x11_commit_called = [False]
+            # 4b) Armed X11 restore timer is preserved intact when _confirm_commit() returns False,
+            #     and the preserved timer/generation still restores the user's clipboard!
+            restored_writes: list[tuple[bytes, str]] = []
+
+            def _track_restore_write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+                del deadline, cap_sec
+                restored_writes.append((data, target))
+                return True
+
             with (
-                unittest.mock.patch.object(lin_x11, "_which", return_value="/usr/bin/xclip"),
+                unittest.mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 5.0),
+                unittest.mock.patch.object(lin_x11, "_write_x11_clipboard_bytes", side_effect=_track_restore_write),
+                unittest.mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    return_value=b"prev speech",
+                ),
                 unittest.mock.patch(
                     "agent_voice_input.platform_linux._write_clipboard_fork_safe",
-                    side_effect=AssertionError("xclip must NOT run when X11 restore stalls past deadline"),
+                    side_effect=AssertionError("xclip must NOT write when before_commit returns False"),
                 ),
             ):
-                with lin_x11._clip_restore_cv:
-                    lin_x11._clip_restore_inflight = True
+                lin_x11._arm_x11_clipboard_restore(
+                    xclip_bin="/usr/bin/xclip",
+                    text_bytes=b"prev speech",
+                    backup=("UTF8_STRING", b"original user clip"),
+                )
                 try:
-                    out_lx_stall = lin_x11.deliver_text(
-                        "linux x11 stalled",
-                        seq_id=21,
+                    gen_before = lin_x11._clip_restore_gen
+                    tmr_before = lin_x11._clip_restore_timer
+                    backup_before = lin_x11._clip_restore_backup
+                    self.assertIsNotNone(tmr_before)
+                    out_lx_abort = lin_x11.deliver_text(
+                        "linux x11 commit rejected",
+                        seq_id=201,
                         clipboard_only=True,
-                        deadline=time.monotonic() + 0.06,
-                        before_commit=lambda: (x11_commit_called.__setitem__(0, True) or True),
+                        deadline=time.monotonic() + 1.0,
+                        before_commit=lambda: False,
                     )
+                    self.assertFalse(out_lx_abort.clipboard)
+                    self.assertEqual(out_lx_abort.reason, "cancelled")
+                    self.assertEqual(lin_x11._clip_restore_gen, gen_before)
+                    self.assertIs(lin_x11._clip_restore_timer, tmr_before)
+                    assert tmr_before is not None
+                    self.assertFalse(tmr_before.finished.is_set())
+                    self.assertTrue(lin_x11._clip_restore_pending)
+                    self.assertEqual(lin_x11._clip_restore_backup, backup_before)
+                    # Invoke the armed timer callback directly to verify preserved state restores cleanly.
+                    lin_x11._run_x11_restore_timer(gen_before)
+                    self.assertEqual(restored_writes, [(b"original user clip", "UTF8_STRING")])
                 finally:
-                    with lin_x11._clip_restore_cv:
-                        lin_x11._clip_restore_inflight = False
-                        lin_x11._clip_restore_cv.notify_all()
-            self.assertFalse(out_lx_stall.clipboard)
-            self.assertEqual(out_lx_stall.reason, "paste_deadline_exceeded")
-            self.assertFalse(x11_commit_called[0])
+                    lin_x11._cancel_pending_x11_restore()
 
-            # 4c) Already-expired deadline on Linux returns paste_deadline_exceeded with zero writes
+            # 4c) In-flight X11 restore stalls past deadline OR is cancelled during wait ->
+            #     _wait_x11_restore_inflight returns False WITHOUT bumping _clip_restore_gen or
+            #     clearing _clip_restore_backup, before_commit is NEVER called, xclip NEVER runs!
+            for mode in ("timeout", "cancelled"):
+                x11_commit_called = [False]
+                cancel_x11 = [False]
+                orig_cv_wait = lin_x11._clip_restore_cv.wait
+
+                def _cancel_on_wait(timeout: float | None = None) -> bool:
+                    del timeout
+                    cancel_x11[0] = True
+                    return False
+
+                wait_cm = (
+                    unittest.mock.patch.object(lin_x11._clip_restore_cv, "wait", side_effect=_cancel_on_wait)
+                    if mode == "cancelled"
+                    else contextlib.nullcontext()
+                )
+                with (
+                    wait_cm,
+                    unittest.mock.patch.object(lin_x11, "_which", return_value="/usr/bin/xclip"),
+                    unittest.mock.patch(
+                        "agent_voice_input.platform_linux._write_clipboard_fork_safe",
+                        side_effect=AssertionError("xclip must NOT run when X11 restore wait aborts"),
+                    ),
+                ):
+                    with lin_x11._clip_restore_cv:
+                        lin_x11._clip_restore_inflight = True
+                        lin_x11._clip_restore_backup = ("UTF8_STRING", b"kept backup")
+                        gen_snap = lin_x11._clip_restore_gen
+                    try:
+                        out_lx_stall = lin_x11.deliver_text(
+                            f"linux x11 {mode}",
+                            seq_id=21,
+                            clipboard_only=True,
+                            deadline=time.monotonic() + (0.06 if mode == "timeout" else 5.0),
+                            is_cancelled=lambda: cancel_x11[0],
+                            before_commit=lambda: (x11_commit_called.__setitem__(0, True) or True),
+                        )
+                        self.assertEqual(lin_x11._clip_restore_gen, gen_snap)
+                        self.assertEqual(lin_x11._clip_restore_backup, ("UTF8_STRING", b"kept backup"))
+                    finally:
+                        del orig_cv_wait
+                        with lin_x11._clip_restore_cv:
+                            lin_x11._clip_restore_inflight = False
+                            lin_x11._clip_restore_backup = None
+                            lin_x11._clip_restore_cv.notify_all()
+                self.assertFalse(out_lx_stall.clipboard)
+                self.assertEqual(
+                    out_lx_stall.reason,
+                    "paste_deadline_exceeded" if mode == "timeout" else "cancelled",
+                )
+                self.assertFalse(x11_commit_called[0])
+
+            # 4d) Already-expired deadline on Linux returns paste_deadline_exceeded with zero writes
             with unittest.mock.patch(
                 "agent_voice_input.platform_linux._write_clipboard_fork_safe",
                 side_effect=AssertionError("expired Linux clipboard_only must never write"),
@@ -16713,7 +16979,7 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
             lin_wl.close()
 
     def test_win_shim_fallback_clipboard_not_sent_preserves_mailbox_slot(self) -> None:
-        from agent_voice_input.platform_common import _ShimWriteTimeout
+        from agent_voice_input.platform_common import DeferredProbeResult, _ShimWriteTimeout
         from agent_voice_input.platform_wsl import WslPlatform
 
         wsl = WslPlatform(Config(), env={})
@@ -16731,10 +16997,20 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
 
         # 2) End-to-end with VoiceInputDaemon + PendingDeliveryMailbox:
         #    paste_not_sent preserves the pending mailbox slot; shim_paste_unconfirmed disarms it.
+        #    Patch deferred_paste_probe deterministically so slow/instrumented runs crossing
+        #    POLL_INTERVAL_SEC (0.40s) never disarm the slot via probe_failed (no live shim).
         cfg = Config()
         cfg.refiner.provider = "off"
         cfg.delivery.deferred_paste_timeout_sec = 120
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            unittest.mock.patch.object(wsl, "_ensure_shim", return_value=True),
+            unittest.mock.patch.object(
+                wsl,
+                "deferred_paste_probe",
+                return_value=DeferredProbeResult(transient_busy=True),
+            ),
+        ):
             rt = Path(td) / "rt"
             rt.mkdir(mode=0o700)
             daemon = VoiceInputDaemon(
