@@ -453,15 +453,170 @@ def _cmd_once(args: argparse.Namespace, cfg: Config, env: dict[str, str]) -> int
     )
 
 
+def _format_copy_last_ts(raw_ts: Any) -> str:
+    s = str(raw_ts or "").strip()
+    if len(s) >= 19 and s[10] == "T":
+        return f"{s[:10]} {s[11:19]}"
+    return s or "-"
+
+
+def _cmd_copy_last(args: argparse.Namespace, env: Mapping[str, str]) -> int:
+    import socket
+    from .config import get_runtime_dir, redact_secrets
+    from .control_ipc import COPY_LAST_IPC_TIMEOUT_SEC, send_control_command
+
+    list_only = bool(getattr(args, "list_only", False))
+    print_text = bool(getattr(args, "print_text", False))
+    pos_idx = getattr(args, "index", None)
+    opt_idx = getattr(args, "index_opt", None)
+    if pos_idx is not None and opt_idx is not None:
+        print("error: specify either positional N or --index N, not both", file=sys.stderr)
+        return 2
+    raw_idx = pos_idx if pos_idx is not None else opt_idx
+    if list_only and raw_idx is not None:
+        print("error: --list does not accept an index", file=sys.stderr)
+        return 2
+    eff_idx = 1 if raw_idx is None else int(raw_idx)
+    if eff_idx < 1:
+        print(f"error: index must be >= 1 (got {eff_idx})", file=sys.stderr)
+        return 2
+
+    rt_dir = get_runtime_dir(env, create=False)
+    payload: dict[str, Any] = {"cmd": "copy_last"}
+    if list_only:
+        payload["list_only"] = True
+        timeout_sec = 8.0
+    elif print_text:
+        payload["index"] = eff_idx
+        payload["print_text"] = True
+        timeout_sec = 8.0
+    else:
+        payload["index"] = eff_idx
+        timeout_sec = COPY_LAST_IPC_TIMEOUT_SEC
+
+    try:
+        resp = send_control_command(rt_dir, payload, timeout_sec=timeout_sec)
+    except (TimeoutError, socket.timeout):
+        print(
+            "error: agent-voice-input daemon control request timed out while running copy-last",
+            file=sys.stderr,
+        )
+        return 1
+    except Exception:
+        print(
+            "error: agent-voice-input daemon is not running "
+            "(copy-last reads up to 5 recent deliveries from daemon memory, which clears on exit; "
+            "enable [archive] in config.toml for persistent history)",
+            file=sys.stderr,
+        )
+        return 1
+
+    if resp.get("ok"):
+        if list_only:
+            items = resp.get("items")
+            if not isinstance(items, list) or not items:
+                print(
+                    "No recent deliveries in daemon memory "
+                    "(holds up to 5 recent deliveries in RAM and clears on restart; "
+                    "enable [archive] in config.toml for persistent history)."
+                )
+                return 0
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                idx_lbl = item.get("index", "-")
+                ts_lbl = _format_copy_last_ts(item.get("ts"))
+                chars = int(item.get("chars") or 0)
+                cols = [f"{chars} chars"]
+                if mode := str(item.get("mode") or "").strip():
+                    cols.append(mode)
+                if app := str(item.get("target_app") or "").strip():
+                    cols.append(app)
+                if deliv := str(item.get("delivery_status") or "").strip():
+                    cols.append(deliv)
+                flags: list[str] = []
+                if item.get("redacted"):
+                    flags.append("[redacted]")
+                elif item.get("oversized"):
+                    flags.append("[oversized >256 KiB]")
+                suffix = f" {' '.join(flags)}" if flags else ""
+                print(f"{idx_lbl}. [{ts_lbl}] {' | '.join(cols)}{suffix}")
+            return 0
+        if print_text:
+            print(str(resp.get("text") or ""))
+            return 0
+        entry = resp.get("entry") if isinstance(resp.get("entry"), Mapping) else {}
+        idx_lbl = entry.get("index", eff_idx)
+        chars = int(entry.get("chars") or 0)
+        parts = [f"{chars} chars"]
+        ts_lbl = _format_copy_last_ts(entry.get("ts"))
+        if ts_lbl != "-":
+            parts.append(ts_lbl)
+        if mode := str(entry.get("mode") or "").strip():
+            parts.append(mode)
+        if app := str(entry.get("target_app") or "").strip():
+            parts.append(app)
+        print(f"Copied #{idx_lbl} to clipboard ({', '.join(parts)})")
+        return 0
+
+    err_code = str(resp.get("error_code") or "").strip()
+    count = int(resp.get("count") or 0)
+    if err_code == "empty":
+        print(
+            "error: no recent deliveries in daemon memory "
+            "(holds up to 5 recent deliveries in RAM and clears on restart; "
+            "enable [archive] in config.toml for persistent history)",
+            file=sys.stderr,
+        )
+    elif err_code == "out_of_range":
+        print(
+            f"error: index {eff_idx} out of range "
+            f"(daemon holds {count} recent delivery(s); run 'agent-voice-input copy-last --list')",
+            file=sys.stderr,
+        )
+    elif err_code == "redacted":
+        print(
+            f"error: entry #{eff_idx} contained secrets and was not stored in memory "
+            "(kept as a placeholder so other deliveries are not copied by mistake)",
+            file=sys.stderr,
+        )
+    elif err_code == "oversized":
+        print(
+            f"error: entry #{eff_idx} exceeded the 256 KiB in-memory limit and was not stored "
+            "(enable [archive] in config.toml for full-length transcripts)",
+            file=sys.stderr,
+        )
+    elif err_code == "busy":
+        print(
+            "error: another copy-last clipboard write is already in progress; please try again",
+            file=sys.stderr,
+        )
+    elif err_code == "shim_paste_unconfirmed":
+        print(
+            "error: clipboard write could not be confirmed (shim_paste_unconfirmed); "
+            f"run 'agent-voice-input copy-last --print {eff_idx}' to inspect text directly",
+            file=sys.stderr,
+        )
+    else:
+        raw_err = str(resp.get("error") or "copy-last failed").strip() or "copy-last failed"
+        print(f"error: {redact_secrets(raw_err, env)}", file=sys.stderr)
+    return 1
+
+
 def _cmd_retry(args: argparse.Namespace, cfg: Config, env: dict[str, str]) -> int:
     from .audio_proc import get_failed_audio_dir, list_failed_audios, resolve_failed_audio
     from .config import get_runtime_dir
 
     rt_dir = get_runtime_dir(env, create=False)
+    copy_last_tip = (
+        "Tip: if a recent dictation missed pasting or pasted old clipboard text, "
+        "run 'agent-voice-input copy-last' (or 'agent-voice-input copy-last --list')."
+    )
     if args.list_only:
         items = list_failed_audios(rt_dir)
         if not items:
             print(f"no saved failed recordings in {get_failed_audio_dir(rt_dir)}")
+            print(copy_last_tip)
             return 0
         for idx, p in enumerate(items, 1):
             try:
@@ -472,7 +627,14 @@ def _cmd_retry(args: argparse.Namespace, cfg: Config, env: dict[str, str]) -> in
                 ts_str, kb = "-", 0
             print(f"{idx}. [{ts_str}] {p.name} ({kb} KB) -> {p}")
         return 0
-    wav_path = resolve_failed_audio(rt_dir, args.target)
+    try:
+        wav_path = resolve_failed_audio(rt_dir, args.target)
+    except FileNotFoundError as exc:
+        if not list_failed_audios(rt_dir):
+            print(f"error: {exc}", file=sys.stderr)
+            print(copy_last_tip, file=sys.stderr)
+            return 1
+        raise
     print(f"[agent-voice-input] retrying failed audio: {wav_path}", file=sys.stderr, flush=True)
     return _run_wav_or_live(
         wav_file=wav_path,

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **In-memory 5-slot `copy-last` recovery safety net (`daemon_pipeline.py`, `daemon.py`, `control_ipc.py`, `cli.py`, `cli_run.py`, `hud.py`)**:
+  - Added a pure in-memory 5-slot `RecentDeliveryBuffer` (`256 KiB` UTF-8 per-entry cap, no TTL, cleared on daemon exit, zero disk persistence) capturing completed non-empty deliveries across all modes and platforms while strictly excluding `selftest_wav`, `probe_route`, `dry_run`, pure inline hotword commands, cancellations, and failed deliveries (and without re-inserting or reordering on deferred auto-paste).
+  - Enforced whole-entry `redact_secrets` and `> 256 KiB` non-text tombstones so `copy-last` never silently copies an older unrelated entry when the latest slot is redacted or oversized, and kept spoken prose strictly out of `status`, `status --history`, `diag.jsonl`, and `daemon.log`.
+  - Added `agent-voice-input copy-last [N] [--list] [--print]` and the `copy_last` control IPC command: read-only `--list` / `--print` serve locked snapshots immediately, while default clipboard writes dispatch asynchronously via `_dispatch_control_async` (`_copy_last_lock` + `_deliver_lock`) over the single clipboard writer (`clipboard_only=True`) with cancellable settle waits, disconnect/timeout guards (zero late writes), and `PendingDeliveryMailbox` deduplication (`note_consumed_fallback_ids` + `cancel_matching(..., reason="copy_last")` on confirmed write or `shim_paste_unconfirmed`, preserving the slot on confirmed failure).
+  - Added discoverability without extra noise: a one-shot per-daemon-run `4000ms` `"done"` HUD hint on the first `>= 60s` recoverable simulated clipboard paste (preserving default `"✓ 已填入"` / `"✓ Inserted"` and never preempting higher-priority alerts or recording), a pure count `Recovery` row in human-readable `status`, empty-state `copy-last` guidance in `retry` / `retry --list`, and `copy-last` listed beside `retry` in `--help`.
+
+### Changed
+- **macOS clipboard restore window & `.currentHostOnly` isolation (`mac_shim/ClipboardGuard.swift`, `mac_shim/SelfCheck.swift`, `platform_macos.py`)**:
+  - Raised the macOS asynchronous clipboard restore delay and consecutive-paste settle window from `1200ms` (`1.2s`) to `2500ms` (`2.5s`) to cover slow AppKit/Electron cold-path paste reads (Windows/WSL2 and Linux X11 remain `1.2s`; Wayland remains `0.0s`).
+  - Switched macOS `writeTransient` and `flushPendingRestore` (`.items` and `.clearOnly`) from `clearContents()` to `prepareForNewContents(with: .currentHostOnly)` to prevent transient dictation and sensitive-clipboard restores from broadcasting over Universal Clipboard, while keeping plain `clearContents()` on `writePersistentFallback` and `.plainFallback` restores.
+
 ## [0.32.5] - 2026-12-28
 
 ### Fixed

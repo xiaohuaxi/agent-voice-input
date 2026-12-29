@@ -1,6 +1,7 @@
 """Single-shot voice pipeline, Stage 1/2 context & ASR helpers, routing probes, and selftest runners."""
 from __future__ import annotations
 
+from collections import deque
 import concurrent.futures
 import contextlib
 from dataclasses import dataclass, field, replace
@@ -147,6 +148,142 @@ MAX_PENDING_UTTERANCES: int = 8
 PIPELINE_MAX_CONCURRENCY: int = 2
 MAX_STAGE2_CONCURRENCY: int = PIPELINE_MAX_CONCURRENCY
 DEFAULT_PASTE_SETTLE_SEC: float = 0.15
+RECENT_DELIVERY_MAXLEN: int = 5
+RECENT_DELIVERY_MAX_BYTES: int = 256 * 1024  # 256 KiB UTF-8 per entry
+
+
+@dataclass(frozen=True, slots=True)
+class RecentDeliveryEntry:
+    """In-memory snapshot of one delivered utterance for ``copy-last`` (never persisted to disk)."""
+
+    seq_id: int
+    ts: str
+    chars: int
+    mode: str
+    target_app: str
+    delivery_status: str
+    text: str = ""
+    redacted: bool = False
+    oversized: bool = False
+
+    @property
+    def recoverable(self) -> bool:
+        return bool(self.text) and not self.redacted and not self.oversized
+
+    def to_metadata_dict(self, index: int) -> dict[str, Any]:
+        """Return strictly text-free metadata for ``--list`` / response envelopes."""
+        return {
+            "index": int(index),
+            "seq_id": int(self.seq_id),
+            "ts": self.ts,
+            "chars": int(self.chars),
+            "mode": self.mode,
+            "target_app": self.target_app,
+            "delivery_status": self.delivery_status,
+            "redacted": bool(self.redacted),
+            "oversized": bool(self.oversized),
+            "recoverable": self.recoverable,
+        }
+
+
+class RecentDeliveryBuffer:
+    """Pure in-memory 5-slot ring buffer with whole-entry secret & 256 KiB tombstone guards."""
+
+    def __init__(
+        self,
+        *,
+        maxlen: int = RECENT_DELIVERY_MAXLEN,
+        max_bytes: int = RECENT_DELIVERY_MAX_BYTES,
+    ) -> None:
+        self._maxlen: int = max(1, int(maxlen))
+        self._max_bytes: int = max(1, int(max_bytes))
+        self._entries: deque[RecentDeliveryEntry] = deque(maxlen=self._maxlen)
+
+    @property
+    def maxlen(self) -> int:
+        return self._maxlen
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    def count(self) -> int:
+        return len(self._entries)
+
+    def recoverable_count(self) -> int:
+        return sum(1 for entry in self._entries if entry.recoverable)
+
+    def get(self, index: int) -> RecentDeliveryEntry | None:
+        if isinstance(index, bool) or not isinstance(index, int) or index < 1 or index > len(self._entries):
+            return None
+        return self._entries[index - 1]
+
+    def list_metadata(self) -> list[dict[str, Any]]:
+        return [entry.to_metadata_dict(idx) for idx, entry in enumerate(self._entries, 1)]
+
+    def record(
+        self,
+        text: str,
+        *,
+        seq_id: int,
+        ts: str = "",
+        mode: str = "",
+        target_app: str = "",
+        delivery_status: str = "",
+        redact_fn: Callable[[str], str] | None = None,
+    ) -> RecentDeliveryEntry | None:
+        raw = str(text or "")
+        if not raw.strip():
+            return None
+        eff_ts = str(ts or "").strip() or format_local_iso_ts()
+        eff_mode = str(mode or "").strip()
+        eff_deliv = str(delivery_status or "").strip()
+        eff_redact = redact_fn if redact_fn is not None else redact_secrets
+
+        safe_app = ""
+        raw_app = " ".join(str(target_app or "").split()).strip()[:48]
+        if raw_app:
+            try:
+                if eff_redact(raw_app) == raw_app:
+                    safe_app = raw_app
+            except Exception:
+                safe_app = ""
+
+        if len(raw.encode("utf-8")) > self._max_bytes:
+            entry = RecentDeliveryEntry(
+                seq_id=int(seq_id),
+                ts=eff_ts,
+                chars=len(raw),
+                mode=eff_mode,
+                target_app=safe_app,
+                delivery_status=eff_deliv,
+                text="",
+                redacted=False,
+                oversized=True,
+            )
+            self._entries.appendleft(entry)
+            return entry
+
+        is_redacted = False
+        try:
+            if eff_redact(raw) != raw:
+                is_redacted = True
+        except Exception:
+            is_redacted = True
+
+        entry = RecentDeliveryEntry(
+            seq_id=int(seq_id),
+            ts=eff_ts,
+            chars=len(raw),
+            mode=eff_mode,
+            target_app=safe_app,
+            delivery_status=eff_deliv,
+            text="" if is_redacted else raw,
+            redacted=is_redacted,
+            oversized=False,
+        )
+        self._entries.appendleft(entry)
+        return entry
 
 _SAFE_SESSION_ID_CHARS: frozenset[str] = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
@@ -1434,6 +1571,8 @@ class _Stage1State:
     ref_res: RefinerResult | None = None
     deliver_ms: int = 0
     inline_hotwords_apply: InlineHotwordApplyResult | None = None
+    used_clipboard_paste: bool = False
+    recent_delivery_recoverable: bool = False
 
 
 def _make_desktop_same_window_verifier(
@@ -4225,6 +4364,7 @@ def finalize_commit_slot_outcome(
     inline_commands_enabled: bool = False,
     recent_utterances_gen: int = 0,
     can_record_recent_fn: Callable[[], bool] | None = None,
+    on_delivery_recorded: Callable[[PipelineResult], bool] | None = None,
     ui_lang: str = "zh",
 ) -> tuple[dict[str, Any], str, int, str] | None:
     """Finalize one completed commit slot into ``(summary, hud_state, hud_duration_ms, beep_kind)``."""
@@ -4449,6 +4589,20 @@ def finalize_commit_slot_outcome(
         saved_audio=saved_p,
         inline_hotwords_apply=apply_res,
     )
+    st.used_clipboard_paste = bool(paste_out and paste_out.used_clipboard_paste)
+    if (
+        not delivery_failed
+        and not task.no_paste
+        and paste_out is not None
+        and (paste_out.pasted or paste_out.clipboard)
+        and final_text
+        and task.audio_source not in ("selftest_wav", "probe_route")
+        and on_delivery_recorded is not None
+    ):
+        try:
+            st.recent_delivery_recoverable = bool(on_delivery_recorded(res_ok))
+        except Exception:
+            st.recent_delivery_recoverable = False
     _maybe_commit_general_history(
         general_history=general_history,
         st=st,

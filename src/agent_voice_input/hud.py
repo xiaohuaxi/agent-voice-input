@@ -159,6 +159,12 @@ SINGLE_HOP_HUD_COPY: tuple[str, str] = (
     "◈ 识别精修…",
     "◈ Refining audio…",
 )
+LONG_DICTATION_COPY_LAST_HINT_MIN_SEC: float = 60.0
+LONG_DICTATION_COPY_LAST_HINT_DURATION_MS: int = 4000
+DONE_COPY_LAST_HINT_COPY: tuple[str, str] = (
+    "✓ 已填入 · 漏贴可运行 copy-last",
+    "✓ Inserted · run copy-last if missed",
+)
 
 RETRYABLE_FAILURE_HUD_STATES: frozenset[str] = frozenset(
     {
@@ -746,6 +752,15 @@ def format_deferred_pasted_hud_text(lang: str = "en") -> str:
     return "✓ 已自动填入" if (lang or "en").strip().lower() == "zh" else "✓ Auto-pasted"
 
 
+def format_done_copy_last_hint_hud_text(lang: str = "en") -> str:
+    """Format one-shot bilingual 'done' HUD copy hinting at ``copy-last`` after a long simulated paste."""
+    return (
+        DONE_COPY_LAST_HINT_COPY[0]
+        if (lang or "en").strip().lower() == "zh"
+        else DONE_COPY_LAST_HINT_COPY[1]
+    )
+
+
 def format_missing_asr_key_hud_text(lang: str = "en") -> str:
     """Format fixed bilingual HUD copy when starting hotkey dictation without a Stage 1 ASR key."""
     return (
@@ -904,10 +919,13 @@ __all__ = [
     "CENTER_COUNTDOWN_WARN_SEC",
     "CENTER_HUD_STATES",
     "DEFAULT_ERROR_HUD_DURATION_MS",
+    "DONE_COPY_LAST_HINT_COPY",
     "HOLD_CANCEL_HINT_COPY",
     "HUD_STATE_DURATIONS_MS",
     "INITIAL_SILENCE_ALL_ZERO_HUD_COPY",
     "INITIAL_SILENCE_LOW_LEVEL_HUD_COPY",
+    "LONG_DICTATION_COPY_LAST_HINT_DURATION_MS",
+    "LONG_DICTATION_COPY_LAST_HINT_MIN_SEC",
     "HudCall",
     "MainHudState",
     "POSIX_LOCALE_VARS",
@@ -928,6 +946,7 @@ __all__ = [
     "format_copied_hud_text",
     "format_countdown_hint",
     "format_deferred_pasted_hud_text",
+    "format_done_copy_last_hint_hud_text",
     "format_hold_cancel_hint",
     "format_hotkey_label",
     "format_hud_text",

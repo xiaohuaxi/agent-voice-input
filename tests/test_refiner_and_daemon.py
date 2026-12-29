@@ -15362,5 +15362,943 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         self.assertEqual(hst2, "")
 
 
+class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
+    """Comprehensive offline coverage for pure-memory 5-slot copy-last, IPC, mailbox dedupe, CLI, and one-shot >=60s HUD hint."""
+
+    @staticmethod
+    def _voiced_wav(duration_sec: float = 0.5) -> bytes:
+        n_samples = max(1600, int(16000 * duration_sec))
+        # Simple voiced square-wave pattern (fast to construct even for >60s tests? Wait: keep AudioGate mocked for >=60s!)
+        sample_pair = (6000).to_bytes(2, "little", signed=True) + (-6000).to_bytes(2, "little", signed=True)
+        pcm = sample_pair * (n_samples // 2)
+        return pack_pcm16_mono_wav(pcm)
+
+    def test_recent_delivery_buffer_ring_256kib_and_secret_tombstones(self) -> None:
+        from agent_voice_input.daemon_pipeline import (
+            RECENT_DELIVERY_MAX_BYTES,
+            RECENT_DELIVERY_MAXLEN,
+            RecentDeliveryBuffer,
+        )
+
+        buf = RecentDeliveryBuffer()
+        self.assertEqual(buf.maxlen, RECENT_DELIVERY_MAXLEN)
+        self.assertEqual(buf.max_bytes, RECENT_DELIVERY_MAX_BYTES)
+        self.assertEqual(buf.count(), 0)
+        self.assertEqual(buf.recoverable_count(), 0)
+        self.assertIsNone(buf.get(0))
+        self.assertIsNone(buf.get(1))
+        self.assertIsNone(buf.get(True))  # type: ignore[arg-type]
+        self.assertIsNone(buf.record("   \n\t  ", seq_id=1))
+        self.assertEqual(buf.count(), 0)
+
+        # 1) 5-slot ring rotation: push 6 entries -> newest is #1, oldest (#1 original) evicted
+        for i in range(1, 7):
+            ent = buf.record(
+                f"utterance-{i}",
+                seq_id=i,
+                ts=f"2026-12-29T13:00:0{i}+08:00",
+                mode="agent" if i % 2 else "general",
+                target_app="Ghostty" if i % 2 else "Grok Bot",
+                delivery_status="pasted",
+            )
+            self.assertIsNotNone(ent)
+            assert ent is not None
+            self.assertTrue(ent.recoverable)
+        self.assertEqual(buf.count(), 5)
+        self.assertEqual(buf.recoverable_count(), 5)
+        self.assertEqual([buf.get(idx).text for idx in range(1, 6)], [f"utterance-{n}" for n in (6, 5, 4, 3, 2)])  # type: ignore[union-attr]
+        self.assertIsNone(buf.get(6))
+        meta_list = buf.list_metadata()
+        self.assertEqual(len(meta_list), 5)
+        for m in meta_list:
+            self.assertNotIn("text", m)
+            self.assertTrue(m["recoverable"])
+            self.assertFalse(m["redacted"])
+            self.assertFalse(m["oversized"])
+
+        # 2) Exact 256 KiB UTF-8 boundary: 262,144 bytes admitted; 262,145 bytes -> oversized tombstone (text="")
+        exact_256k = "a" * RECENT_DELIVERY_MAX_BYTES
+        ent_ok = buf.record(exact_256k, seq_id=10, mode="general", target_app="Notes", delivery_status="pasted")
+        self.assertIsNotNone(ent_ok)
+        assert ent_ok is not None
+        self.assertTrue(ent_ok.recoverable)
+        self.assertFalse(ent_ok.oversized)
+        self.assertEqual(len(ent_ok.text.encode("utf-8")), RECENT_DELIVERY_MAX_BYTES)
+
+        # Multi-byte UTF-8 > 256 KiB (each Chinese char is 3 bytes: 87382 * 3 = 262146 > 262144)
+        over_256k_utf8 = "中" * ((RECENT_DELIVERY_MAX_BYTES // 3) + 1)
+        self.assertGreater(len(over_256k_utf8.encode("utf-8")), RECENT_DELIVERY_MAX_BYTES)
+        ent_over = buf.record(over_256k_utf8, seq_id=11, mode="general", target_app="Notes", delivery_status="pasted")
+        self.assertIsNotNone(ent_over)
+        assert ent_over is not None
+        self.assertTrue(ent_over.oversized)
+        self.assertFalse(ent_over.redacted)
+        self.assertFalse(ent_over.recoverable)
+        self.assertEqual(ent_over.text, "")
+        self.assertEqual(ent_over.chars, len(over_256k_utf8))
+        # Slot #1 is the oversized tombstone (never silently falls back to slot #2!)
+        self.assertTrue(buf.get(1).oversized)  # type: ignore[union-attr]
+        self.assertEqual(buf.get(2).seq_id, 10)  # type: ignore[union-attr]
+
+        # 3) Whole-entry secret redaction -> redacted tombstone (text=""), plus exception fail-closed
+        secret_tok = "sk-oai-" + ("7" * 16)
+        ent_sec = buf.record(
+            f"use api key {secret_tok} now",
+            seq_id=12,
+            mode="agent",
+            target_app=f"App {secret_tok}",
+            delivery_status="pasted",
+            redact_fn=lambda s: s.replace(secret_tok, "[REDACTED]"),
+        )
+        self.assertIsNotNone(ent_sec)
+        assert ent_sec is not None
+        self.assertTrue(ent_sec.redacted)
+        self.assertFalse(ent_sec.oversized)
+        self.assertFalse(ent_sec.recoverable)
+        self.assertEqual(ent_sec.text, "")
+        self.assertEqual(ent_sec.target_app, "")
+        self.assertEqual(buf.get(1).seq_id, 12)  # type: ignore[union-attr]
+
+        def _boom_redact(_s: str) -> str:
+            raise RuntimeError("redactor exploded")
+
+        ent_err = buf.record(
+            "ordinary looking text",
+            seq_id=13,
+            mode="general",
+            target_app="Notes",
+            delivery_status="pasted",
+            redact_fn=_boom_redact,
+        )
+        self.assertIsNotNone(ent_err)
+        assert ent_err is not None
+        self.assertTrue(ent_err.redacted)
+        self.assertEqual(ent_err.text, "")
+        self.assertEqual(ent_err.target_app, "")
+        self.assertFalse(ent_err.recoverable)
+        # Only 2 of the 5 slots are recoverable now (#5 seq=6, #4 seq=10; #3 seq=11 over, #2 seq=12 red, #1 seq=13 red)
+        self.assertEqual(buf.recoverable_count(), 2)
+
+    def test_daemon_admission_exclusions_privacy_and_zero_disk_writes(self) -> None:
+        from agent_voice_input.daemon import _QueuedUtterance
+        from agent_voice_input.inline_hotwords import InlineHotwordOp, InlineHotwordParseResult
+        from agent_voice_input.refiner_core import BaseRefiner
+
+        wav = self._voiced_wav(0.5)
+        cfg = Config()
+        cfg.refiner.provider = "off"
+        cfg.refiner.general_history.enabled = False
+        cfg.audio.min_duration_ms = 50
+        cfg.audio.min_voiced_ms = 20
+        cfg.audio.min_rms = 0.001
+        cfg.hotkey.debounce_ms = 0
+
+        class _StubAsr(BaseAsrProvider):
+            provider_name = "stub"
+
+            def __init__(self) -> None:
+                self.next_text = ""
+
+            def transcribe(
+                self,
+                wav_bytes: bytes,
+                context: object = None,
+                **_kw: object,
+            ) -> AsrResult:
+                del wav_bytes, context, _kw
+                return AsrResult(text=self.next_text, provider="stub", model="stub-asr", latency_ms=5)
+
+        class _StubRefiner(BaseRefiner):
+            def __init__(self) -> None:
+                self.next_res: RefinerResult | None = None
+
+            def refine(self, asr_res: AsrResult, *args: object, **kwargs: object) -> RefinerResult:
+                del args, kwargs
+                if self.next_res is not None:
+                    return self.next_res
+                return RefinerResult(text=asr_res.text, provider="stub", model="stub-ref", latency_ms=1)
+
+        class _StubPlat:
+            clipboard_paste_settle_sec = 0.0
+
+            def __init__(self) -> None:
+                self.fg = ForegroundWindow(hwnd=11, process="Grok Bot", title="Chat")
+                self.next_outcome = PasteOutcome(True, True, "ok", "Grok Bot", used_clipboard_paste=True)
+                self.delivered: list[tuple[str, bool]] = []
+                self.huds: list[tuple[str, str, int]] = []
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return self.fg
+
+            def deliver_text(self, text: str, seq_id: int, **kw: object) -> PasteOutcome:
+                del seq_id
+                self.delivered.append((text, bool(kw.get("clipboard_only", False))))
+                return self.next_outcome
+
+            def hud(self, state: str, text: str = "", duration_ms: int = 0, **_kw: object) -> None:
+                self.huds.append((state, text, duration_ms))
+
+            def beep(self, _kind: str) -> None:
+                pass
+
+            def close(self, **_kw: object) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            home.mkdir(mode=0o700)
+            rt.mkdir(mode=0o700)
+            env_secret = "sk-oai-" + ("8" * 16)
+            env_iso = {"HOME": str(home), "AGENT_VOICE_INPUT_HOME": str(home), "OPENAI_API_KEY": env_secret}
+            asr = _StubAsr()
+            ref = _StubRefiner()
+            plat = _StubPlat()
+            tracker = SessionTracker(home_dir=home, runtime_dir=rt, proc_root=root / "no_proc", env=env_iso)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env_iso,
+                runtime_dir=rt,
+                platform=plat,  # type: ignore[arg-type]
+                asr_provider=asr,
+                refiner=ref,
+                tracker=tracker,
+                paste_settle_sec=0.0,
+            )
+            try:
+                seq = [0]
+
+                def _run_one(
+                    text: str,
+                    *,
+                    audio_source: str = "live",
+                    no_paste: bool = False,
+                    outcome: PasteOutcome | None = None,
+                    win: ForegroundWindow | None = None,
+                    ref_res: RefinerResult | None = None,
+                    cancel_before: bool = False,
+                ) -> int:
+                    seq[0] += 1
+                    cur_seq = seq[0]
+                    asr.next_text = text
+                    ref.next_res = ref_res
+                    cfg.refiner.provider = "openai" if ref_res is not None else "off"
+                    if outcome is not None:
+                        plat.next_outcome = outcome
+                    t = _QueuedUtterance(
+                        seq_id=cur_seq,
+                        raw_wav=wav,
+                        audio_source=audio_source,
+                        origin_win=win or plat.fg,
+                        no_paste=no_paste,
+                    )
+                    if cancel_before:
+                        t.cancel_token.cancel("cancelled")
+                    with daemon._commit_cv:
+                        daemon._pipeline_tasks.append(t)
+                    daemon.run_utterance(t)
+                    return cur_seq
+
+                # 1) Admitted: general pasted (simulated clipboard)
+                _run_one("hello general pasted", outcome=PasteOutcome(True, True, "ok", "Grok Bot", used_clipboard_paste=True))
+                # 2) Admitted: agent clipboard fallback (focus_changed)
+                _run_one(
+                    "hello agent copied",
+                    outcome=PasteOutcome(False, True, "focus_changed", "OtherApp", used_clipboard_paste=False),
+                    win=ForegroundWindow(hwnd=22, process="Ghostty", title="codex"),
+                )
+                # 3) Admitted: retry audio_source
+                _run_one(
+                    "hello retry recovered",
+                    audio_source="retry",
+                    outcome=PasteOutcome(False, True, "clipboard_only", "Ghostty", used_clipboard_paste=False),
+                )
+                # 4) Excluded: dry_run (no_paste=True)
+                _run_one("dry run excluded", no_paste=True)
+                # 5) Excluded: delivery failed
+                _run_one(
+                    "delivery failed excluded",
+                    outcome=PasteOutcome(False, False, "clipboard_failed", "Grok Bot", used_clipboard_paste=False),
+                )
+                # 6) Excluded: cancelled utterance
+                _run_one("cancelled excluded", cancel_before=True)
+                # 7) Excluded: pure inline hotword command
+                _run_one(
+                    "add KestrelDB to hotwords",
+                    ref_res=RefinerResult(
+                        text="",
+                        provider="openai",
+                        model="gpt-test",
+                        latency_ms=5,
+                        inline_hotwords=InlineHotwordParseResult(
+                            kind="pure_command",
+                            clean_body="",
+                            ops=(InlineHotwordOp(op="add_term", term="KestrelDB"),),
+                            had_sentinel=True,
+                        ),
+                    ),
+                )
+                # 8) Excluded: selftest_wav & probe_route
+                wav_path = root / "selftest.wav"
+                wav_path.write_bytes(wav)
+                asr.next_text = "selftest secret prose should not enter copy last"
+                cfg.refiner.provider = "off"
+                st_resp = daemon.handle_control(
+                    {"cmd": "selftest_wav", "wav_path": str(wav_path), "deliver": False}
+                )
+                self.assertTrue(st_resp.get("ok"), st_resp)
+                pr_resp = daemon.handle_control({"cmd": "probe_route", "title": "codex"})
+                self.assertTrue(pr_resp.get("ok"), pr_resp)
+
+                # 9) Deferred auto-paste callback MUST NOT re-add or reorder entries
+                daemon._on_deferred_pasted_after(2, ForegroundWindow(hwnd=22, process="Ghostty", title="codex"))
+
+                # 10) Admitted as redacted tombstone: contains env secret
+                _run_one(
+                    f"deploy with {env_secret} please",
+                    outcome=PasteOutcome(True, True, "ok", "Grok Bot", used_clipboard_paste=True),
+                )
+
+                # Inspect buffer via copy_last --list
+                list_resp = daemon.handle_control({"cmd": "copy_last", "list_only": True})
+                self.assertTrue(list_resp["ok"])
+                self.assertEqual(list_resp["count"], 4)
+                self.assertEqual(list_resp["recoverable_count"], 3)
+                items = list_resp["items"]
+                # Slot #1 is the redacted tombstone (seq 10)
+                self.assertTrue(items[0]["redacted"])
+                self.assertFalse(items[0]["recoverable"])
+                self.assertNotIn("text", items[0])
+                # Slots #2..#4 are seq 3, 2, 1 in reverse chronological order
+                self.assertEqual([it["seq_id"] for it in items[1:]], [3, 2, 1])
+                self.assertEqual(items[2]["target_app"], "Ghostty")
+                self.assertEqual(items[2]["delivery_status"], "copied")
+
+                # copy_last #1 refuses redacted tombstone (never silently falls back to #2!)
+                r1 = daemon.handle_control({"cmd": "copy_last", "index": 1})
+                self.assertFalse(r1["ok"])
+                self.assertEqual(r1["error_code"], "redacted")
+                self.assertNotIn(env_secret, json.dumps(r1))
+
+                # copy_last --print 2..4 match exact delivered texts
+                self.assertEqual(
+                    daemon.handle_control({"cmd": "copy_last", "index": 2, "print_text": True})["text"],
+                    "hello retry recovered",
+                )
+                self.assertEqual(
+                    daemon.handle_control({"cmd": "copy_last", "index": 3, "print_text": True})["text"],
+                    "hello agent copied",
+                )
+                self.assertEqual(
+                    daemon.handle_control({"cmd": "copy_last", "index": 4, "print_text": True})["text"],
+                    "hello general pasted",
+                )
+
+                # Zero speech text in status, status --history, diag.jsonl, and zero extra files in home/rt
+                status_resp = daemon.handle_control({"cmd": "status", "history": 20})
+                self.assertEqual(status_resp["recent_deliveries_count"], 3)
+                status_blob = json.dumps(status_resp, ensure_ascii=False)
+                for needle in ("hello general pasted", "hello agent copied", "hello retry recovered", env_secret):
+                    self.assertNotIn(needle, status_blob)
+                diag_path = rt / "diag.jsonl"
+                if diag_path.is_file():
+                    diag_blob = diag_path.read_text(encoding="utf-8")
+                    for needle in ("hello general pasted", "hello agent copied", "hello retry recovered", env_secret):
+                        self.assertNotIn(needle, diag_blob)
+                # Ensure no copy-last persistence file was written anywhere under home or rt
+                for p in (*home.rglob("*"), *rt.rglob("*")):
+                    self.assertNotIn("copy_last", p.name.lower())
+                    self.assertNotIn("recent_deliver", p.name.lower())
+            finally:
+                daemon.close()
+
+    def test_copy_last_async_ipc_nonblocking_cancel_disconnect_and_mailbox_coordination(self) -> None:
+        from agent_voice_input.control_ipc import ControlServer
+
+        cfg = Config()
+        cfg.refiner.provider = "off"
+        cfg.delivery.deferred_paste_timeout_sec = 120
+
+        enter_deliver = threading.Event()
+        release_deliver = threading.Event()
+        deliver_calls: list[dict[str, object]] = []
+
+        class _BlockingClipboardPlatform:
+            _deferred_platform_kind = "windows"
+            clipboard_paste_settle_sec = 1.2
+
+            def __init__(self) -> None:
+                self.block_next = False
+                self.next_outcome = PasteOutcome(
+                    False,
+                    True,
+                    "clipboard_only",
+                    "",
+                    used_clipboard_paste=False,
+                    shim_instance_id=1,
+                    consumed_fallback_ids=(777,),
+                )
+
+            def deliver_text(
+                self,
+                text: str,
+                seq_id: int,
+                target_hwnd: int = 0,
+                *,
+                origin_window: ForegroundWindow | None = None,
+                suppress_beep: object = False,
+                is_cancelled: object = None,
+                before_clipboard_write: object = None,
+                before_commit: object = None,
+                clipboard_only: bool = False,
+            ) -> PasteOutcome:
+                del target_hwnd, origin_window
+                if callable(before_clipboard_write):
+                    before_clipboard_write()
+                if self.block_next:
+                    enter_deliver.set()
+                    release_deliver.wait(timeout=5.0)
+                if callable(is_cancelled) and is_cancelled():
+                    return PasteOutcome(False, False, "cancelled", "")
+                if callable(before_commit) and not before_commit():
+                    return PasteOutcome(False, False, "cancelled", "")
+                deliver_calls.append(
+                    {
+                        "text": text,
+                        "seq_id": seq_id,
+                        "clipboard_only": clipboard_only,
+                        "suppress_beep": suppress_beep() if callable(suppress_beep) else suppress_beep,
+                    }
+                )
+                return self.next_outcome
+
+            def deferred_paste_probe(self, *_args: object, **_kw: object) -> object:
+                from agent_voice_input.platform_common import DeferredProbeResult
+
+                return DeferredProbeResult(
+                    hwnd=9999,
+                    process="other.exe",
+                    title="Other",
+                    app_pid=9999,
+                    key_down_count=1,
+                    key_count_available=True,
+                )
+
+            def deferred_paste_deliver(self, *_args: object, **_kw: object) -> tuple[str, bool]:
+                return ("retry_later", False)
+
+            def close(self, **_kw: object) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            plat = _BlockingClipboardPlatform()
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td},
+                runtime_dir=rt,
+                platform=plat,  # type: ignore[arg-type]
+                asr_provider=unittest.mock.MagicMock(),
+                refiner=create_refiner(cfg),
+            )
+            srv = ControlServer(rt, use_tcp=True)
+            srv.start()
+            daemon._ctrl_server = srv
+            stop_srv = threading.Event()
+
+            def _serve_loop() -> None:
+                while not stop_srv.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except (TimeoutError, _socket_mod.timeout):
+                        continue
+                    except OSError:
+                        break
+                    daemon._handle_control_client(conn)
+
+            srv_th = threading.Thread(target=_serve_loop, daemon=True)
+            srv_th.start()
+
+            def _tcp_rpc(payload: dict[str, object], timeout_sec: float = 5.0) -> dict[str, object]:
+                req = {**payload, "auth_token": srv._token}
+                with _socket_mod.create_connection(("127.0.0.1", srv.port), timeout=timeout_sec) as s:
+                    s.settimeout(timeout_sec)
+                    s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+                    buf = b""
+                    while b"\n" not in buf:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                return json.loads(buf.decode("utf-8").strip())
+
+            try:
+                with daemon._lock:
+                    daemon._recent_deliveries.record(
+                        "recoverable alpha",
+                        seq_id=11,
+                        ts="2026-12-29T13:01:00+08:00",
+                        mode="agent",
+                        target_app="WindowsTerminal",
+                        delivery_status="copied",
+                    )
+                    daemon._recent_deliveries.record(
+                        "recoverable beta",
+                        seq_id=12,
+                        ts="2026-12-29T13:02:00+08:00",
+                        mode="general",
+                        target_app="Notes",
+                        delivery_status="pasted",
+                    )
+
+                # 1) While copy_last clipboard write is blocked in deliver_text, status/cancel/list/print stay responsive
+                #    and a second concurrent copy_last write fails fast with copy_last busy!
+                plat.block_next = True
+                first_res: list[dict[str, object]] = []
+                th1 = threading.Thread(
+                    target=lambda: first_res.append(_tcp_rpc({"cmd": "copy_last", "index": 1}, timeout_sec=5.0)),
+                    daemon=True,
+                )
+                th1.start()
+                self.assertTrue(enter_deliver.wait(timeout=3.0))
+
+                t0 = time.monotonic()
+                st_live = _tcp_rpc({"cmd": "status"}, timeout_sec=3.0)
+                list_live = _tcp_rpc({"cmd": "copy_last", "list_only": True}, timeout_sec=3.0)
+                print_live = _tcp_rpc({"cmd": "copy_last", "index": 2, "print_text": True}, timeout_sec=3.0)
+                busy_live = _tcp_rpc({"cmd": "copy_last", "index": 2}, timeout_sec=3.0)
+                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertTrue(st_live["ok"])
+                self.assertTrue(list_live["ok"])
+                self.assertEqual(print_live["text"], "recoverable alpha")
+                self.assertFalse(busy_live["ok"])
+                self.assertEqual(busy_live["error_code"], "busy")
+
+                release_deliver.set()
+                th1.join(timeout=3.0)
+                self.assertEqual(len(first_res), 1)
+                self.assertTrue(first_res[0]["ok"])
+                self.assertNotIn("text", first_res[0])
+                self.assertEqual(len(deliver_calls), 1)
+                self.assertEqual(deliver_calls[0]["text"], "recoverable beta")
+                self.assertTrue(deliver_calls[0]["clipboard_only"])
+                self.assertTrue(deliver_calls[0]["suppress_beep"])
+
+                # 2) Client disconnect while waiting on clipboard settle MUST abort cleanly with ZERO late clipboard writes!
+                plat.block_next = False
+                deliver_calls.clear()
+                with daemon._lock:
+                    daemon._clipboard_busy_until = daemon.clock_fn() + 10.0
+
+                s_disc = _socket_mod.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+                try:
+                    s_disc.sendall(
+                        (json.dumps({"cmd": "copy_last", "index": 1, "auth_token": srv._token}) + "\n").encode("utf-8")
+                    )
+                    # Wait briefly so server enters _dispatch_control_async & settle wait, then close peer socket
+                    dl_acq = time.monotonic() + 2.0
+                    while time.monotonic() < dl_acq and not daemon._copy_last_lock.locked():
+                        time.sleep(0.005)
+                finally:
+                    s_disc.close()
+
+                # Server worker detects disconnect within ~50ms slices and releases _copy_last_lock without writing!
+                dl_rel = time.monotonic() + 3.0
+                while time.monotonic() < dl_rel and daemon._copy_last_lock.locked():
+                    time.sleep(0.01)
+                self.assertFalse(daemon._copy_last_lock.locked())
+                self.assertEqual(deliver_calls, [], "disconnected client must never leave a late clipboard write")
+
+                # 3) Client timeout_sec while settling MUST also abort cleanly with ZERO late clipboard writes!
+                to_resp = _tcp_rpc({"cmd": "copy_last", "index": 1, "timeout_sec": 0.08}, timeout_sec=3.0)
+                self.assertFalse(to_resp["ok"])
+                self.assertEqual(to_resp["error_code"], "client_timeout")
+                self.assertEqual(deliver_calls, [])
+
+                # Clear busy settle window for mailbox tests
+                with daemon._lock:
+                    daemon._clipboard_busy_until = -1e9
+
+                # 4) PendingDeliveryMailbox coordination:
+                #    - clipboard=True -> forwards consumed_fallback_ids + cancels matching seq_id only
+                #    - shim_paste_unconfirmed -> STILL cancels matching seq_id (anti-double-paste)
+                #    - clipboard_failed -> PRESERVES mailbox slot
+                win_a = ForegroundWindow(hwnd=101, process="WindowsTerminal.exe", title="codex [codex:#11111111]", pid=5001)
+                win_b = ForegroundWindow(hwnd=202, process="WindowsTerminal.exe", title="claude [claude:#22222222]", pid=5002)
+                win_c = ForegroundWindow(hwnd=303, process="WindowsTerminal.exe", title="agy [agy:#33333333]", pid=5003)
+
+                self.assertTrue(
+                    daemon._deferred_paste.enqueue(
+                        origin_win=win_a, text="recoverable alpha", seq_id=11, fallback_id=501, shim_instance_id=1, timeout_sec=120
+                    )
+                )
+                self.assertTrue(
+                    daemon._deferred_paste.enqueue(
+                        origin_win=win_b, text="recoverable beta", seq_id=12, fallback_id=502, shim_instance_id=1, timeout_sec=120
+                    )
+                )
+                self.assertTrue(
+                    daemon._deferred_paste.enqueue(
+                        origin_win=win_c, text="other window", seq_id=99, fallback_id=777, shim_instance_id=1, timeout_sec=120
+                    )
+                )
+                self.assertEqual(daemon._deferred_paste.pending_count(), 3)
+
+                # 4a) Confirmed clipboard_failed for seq 12 -> preserves seq 12 (and others)
+                plat.next_outcome = PasteOutcome(False, False, "clipboard_failed", "", used_clipboard_paste=False)
+                r_fail = daemon.handle_control({"cmd": "copy_last", "index": 1})
+                self.assertFalse(r_fail["ok"])
+                self.assertEqual(r_fail["error_code"], "clipboard_failed")
+                self.assertEqual(daemon._deferred_paste.pending_count(), 3)
+
+                # 4b) Unconfirmed shim_paste_unconfirmed for seq 12 -> cancels seq 12, preserves seq 11 & 99!
+                plat.next_outcome = PasteOutcome(False, False, "shim_paste_unconfirmed", "", used_clipboard_paste=False)
+                r_unconf = daemon.handle_control({"cmd": "copy_last", "index": 1})
+                self.assertFalse(r_unconf["ok"])
+                self.assertEqual(r_unconf["error_code"], "shim_paste_unconfirmed")
+                self.assertEqual(daemon._deferred_paste.pending_count(), 2)
+                self.assertFalse(daemon._deferred_paste.has_live_items(daemon._deferred_paste.resolve_target_key(win_b)))
+                self.assertTrue(daemon._deferred_paste.has_live_items(daemon._deferred_paste.resolve_target_key(win_a)))
+
+                # 4c) Confirmed clipboard=True for seq 11 with consumed_fallback_ids=(777,) ->
+                #     cancels seq 11 (reason=copy_last) AND revokes seq 99 (fallback_id=777)!
+                plat.next_outcome = PasteOutcome(
+                    False,
+                    True,
+                    "clipboard_only",
+                    "",
+                    used_clipboard_paste=False,
+                    shim_instance_id=1,
+                    consumed_fallback_ids=(777,),
+                )
+                r_ok = daemon.handle_control({"cmd": "copy_last", "index": 2})
+                self.assertTrue(r_ok["ok"])
+                self.assertEqual(daemon._deferred_paste.pending_count(), 0)
+            finally:
+                stop_srv.set()
+                srv.close()
+                srv_th.join(timeout=3.0)
+                daemon.close()
+
+    def test_one_shot_long_dictation_copy_last_hud_hint(self) -> None:
+        from agent_voice_input.audio_proc import AudioGateResult
+        from agent_voice_input.daemon import _QueuedUtterance
+        from agent_voice_input.daemon_pipeline import _Stage1State
+        from agent_voice_input.hud import (
+            DONE_COPY_LAST_HINT_COPY,
+            LONG_DICTATION_COPY_LAST_HINT_DURATION_MS,
+        )
+        from agent_voice_input.inline_hotwords import InlineHotwordApplyResult
+
+        class _HudSpyPlat:
+            clipboard_paste_settle_sec = 0.0
+
+            def __init__(self) -> None:
+                self.huds: list[tuple[str, str, int]] = []
+
+            def hud(self, state: str, text: str = "", duration_ms: int = 0, **_kw: object) -> None:
+                self.huds.append((state, text, duration_ms))
+
+            def beep(self, _kind: str) -> None:
+                pass
+
+            def close(self, **_kw: object) -> None:
+                pass
+
+        for lang_code, expected_hint in (("zh", DONE_COPY_LAST_HINT_COPY[0]), ("en", DONE_COPY_LAST_HINT_COPY[1])):
+            with self.subTest(lang=lang_code), tempfile.TemporaryDirectory() as td:
+                cfg = Config()
+                cfg.refiner.provider = "off"
+                cfg.ui.language = lang_code
+                plat = _HudSpyPlat()
+                now = [100.0]
+                daemon = VoiceInputDaemon(
+                    cfg,
+                    env={"HOME": td},
+                    runtime_dir=Path(td) / "rt",
+                    platform=plat,  # type: ignore[arg-type]
+                    asr_provider=unittest.mock.MagicMock(),
+                    refiner=create_refiner(cfg),
+                    clock_fn=lambda: now[0],
+                    sleep_fn=lambda _: None,
+                )
+                try:
+                    seq = [0]
+
+                    def _publish(
+                        *,
+                        dur_sec: float,
+                        hud_st: str = "done",
+                        used_clip: bool = True,
+                        recoverable: bool = True,
+                        inline_apply: InlineHotwordApplyResult | None = None,
+                        rec_active: bool = False,
+                        center_protected: bool = False,
+                    ) -> list[tuple[str, str, int]]:
+                        seq[0] += 1
+                        plat.huds.clear()
+                        daemon._recording_active = rec_active
+                        daemon._active_center_toast_until = (now[0] + 10.0) if center_protected else 0.0
+                        t = _QueuedUtterance(seq_id=seq[0], raw_wav=b"", audio_source="live", origin_win=ForegroundWindow())
+                        st = _Stage1State(
+                            t_total0=now[0],
+                            gate=AudioGateResult(
+                                passed=True,
+                                reason="ok",
+                                wav_bytes=b"",
+                                duration_sec=dur_sec,
+                                voiced_sec=min(dur_sec, 10.0),
+                                rms_dbfs=-20.0,
+                                gain_db=0.0,
+                            ),
+                            inline_hotwords_apply=inline_apply,
+                            used_clipboard_paste=used_clip,
+                            recent_delivery_recoverable=recoverable,
+                        )
+                        summary = {"seq_id": seq[0], "ok": True, "raw_audio_sec": dur_sec, "pasted": hud_st == "done"}
+                        daemon._publish_utterance_outcome(t, st, (summary, hud_st, 0, ""))
+                        daemon._recording_active = False
+                        daemon._active_center_toast_until = 0.0
+                        return list(plat.huds)
+
+                    # Negative cases MUST NOT fire and MUST NOT consume the one-shot flag:
+                    # 1) < 60s
+                    self.assertEqual(_publish(dur_sec=59.9), [("done", "", 0)])
+                    self.assertFalse(daemon._long_dictation_copy_last_hint_shown)
+                    # 2) Direct paste (used_clipboard_paste=False)
+                    self.assertEqual(_publish(dur_sec=75.0, used_clip=False), [("done", "", 0)])
+                    self.assertFalse(daemon._long_dictation_copy_last_hint_shown)
+                    # 3) Tombstone (redacted or oversized -> recoverable=False)
+                    self.assertEqual(_publish(dur_sec=75.0, recoverable=False), [("done", "", 0)])
+                    self.assertFalse(daemon._long_dictation_copy_last_hint_shown)
+                    # 4) Higher-priority HUD states (copied, refiner_fallback, partial_asr)
+                    _publish(dur_sec=75.0, hud_st="copied")
+                    _publish(dur_sec=75.0, hud_st="refiner_fallback")
+                    _publish(dur_sec=75.0, hud_st="partial_asr")
+                    self.assertFalse(daemon._long_dictation_copy_last_hint_shown)
+                    # 5) Active recording or center alert or inline hotword toast
+                    _publish(dur_sec=75.0, rec_active=True)
+                    _publish(dur_sec=75.0, center_protected=True)
+                    _publish(
+                        dur_sec=75.0,
+                        inline_apply=InlineHotwordApplyResult(
+                            applied=True,
+                            changed=True,
+                            dry_run=False,
+                            toast_text="✓ 已加入热词",
+                        ),
+                    )
+                    self.assertFalse(daemon._long_dictation_copy_last_hint_shown)
+
+                    # First qualifying >=60s recoverable simulated paste fires ONCE with 4000ms bilingual copy!
+                    first_huds = _publish(dur_sec=60.0, used_clip=True, recoverable=True)
+                    self.assertEqual(first_huds, [("done", expected_hint, LONG_DICTATION_COPY_LAST_HINT_DURATION_MS)])
+                    self.assertTrue(daemon._long_dictation_copy_last_hint_shown)
+
+                    # Second >=60s qualifying utterance reverts to standard default "done" (never repeats in same run)
+                    second_huds = _publish(dur_sec=120.0, used_clip=True, recoverable=True)
+                    self.assertEqual(second_huds, [("done", "", 0)])
+                finally:
+                    daemon.close()
+
+    def test_cli_copy_last_retry_empty_guidance_status_count_and_help_adjacency(self) -> None:
+        import io
+        from agent_voice_input import cli as cli_mod
+
+        # 1) --help places copy-last right next to retry
+        help_text = cli_mod._build_parser().format_help()
+        self.assertIn("retry", help_text)
+        self.assertIn("copy-last", help_text)
+        self.assertLess(help_text.index("retry"), help_text.index("copy-last"))
+
+        # 2) Argument validation (exit 2)
+        for bad_argv in (
+            ["copy-last", "0"],
+            ["copy-last", "-2"],
+            ["copy-last", "2", "-n", "2"],
+            ["copy-last", "2", "--list"],
+        ):
+            buf_err = io.StringIO()
+            with contextlib.redirect_stderr(buf_err):
+                rc = cli_mod.main(bad_argv)
+            self.assertEqual(rc, 2, f"argv={bad_argv} stderr={buf_err.getvalue()!r}")
+
+        # 3) CLI modes & error handling via mocked send_control_command
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            env_patch = _win_isolated_os_env({"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)})
+
+            def _run_cli(argv: list[str], mock_side_effect: object) -> tuple[int, str, str]:
+                out_s, err_s = io.StringIO(), io.StringIO()
+                with (
+                    unittest.mock.patch.dict(os.environ, env_patch, clear=True),
+                    unittest.mock.patch(
+                        "agent_voice_input.control_ipc.send_control_command",
+                        side_effect=mock_side_effect if isinstance(mock_side_effect, Exception) else None,
+                        return_value=None if isinstance(mock_side_effect, Exception) else mock_side_effect,
+                    ) as m_send,
+                    contextlib.redirect_stdout(out_s),
+                    contextlib.redirect_stderr(err_s),
+                ):
+                    rc = cli_mod.main(argv)
+                self._last_cli_mock = m_send
+                return rc, out_s.getvalue(), err_s.getvalue()
+
+            # 3a) Default clipboard copy: never prints prose, prints metadata
+            rc, out, err = _run_cli(
+                ["copy-last"],
+                {
+                    "ok": True,
+                    "mode": "clipboard",
+                    "clipboard": True,
+                    "entry": {
+                        "index": 1,
+                        "seq_id": 7,
+                        "ts": "2026-12-29T13:05:12+08:00",
+                        "chars": 281,
+                        "mode": "general",
+                        "target_app": "Grok Bot",
+                        "delivery_status": "pasted",
+                        "redacted": False,
+                        "oversized": False,
+                        "recoverable": True,
+                    },
+                    "count": 2,
+                },
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("Copied #1 to clipboard", out)
+            self.assertIn("281 chars", out)
+            self.assertIn("Grok Bot", out)
+            self.assertEqual(self._last_cli_mock.call_args.args[1], {"cmd": "copy_last", "index": 1})
+
+            # 3b) Positional N and -n N
+            rc, out, _ = _run_cli(
+                ["copy-last", "2"],
+                {"ok": True, "mode": "clipboard", "clipboard": True, "entry": {"index": 2, "chars": 42, "ts": ""}, "count": 2},
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(self._last_cli_mock.call_args.args[1], {"cmd": "copy_last", "index": 2})
+
+            rc, out, _ = _run_cli(
+                ["copy-last", "-n", "3"],
+                {"ok": True, "mode": "clipboard", "clipboard": True, "entry": {"index": 3, "chars": 15, "ts": ""}, "count": 3},
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(self._last_cli_mock.call_args.args[1], {"cmd": "copy_last", "index": 3})
+
+            # 3c) --list (populated and empty)
+            rc, out, _ = _run_cli(
+                ["copy-last", "--list"],
+                {
+                    "ok": True,
+                    "mode": "list",
+                    "count": 3,
+                    "recoverable_count": 1,
+                    "items": [
+                        {"index": 1, "ts": "2026-12-29T13:05:12+08:00", "chars": 120, "mode": "general", "target_app": "Grok Bot", "delivery_status": "pasted", "redacted": False, "oversized": False},
+                        {"index": 2, "ts": "2026-12-29T13:04:00+08:00", "chars": 40, "mode": "agent", "target_app": "Ghostty", "delivery_status": "pasted", "redacted": True, "oversized": False},
+                        {"index": 3, "ts": "2026-12-29T13:03:00+08:00", "chars": 300000, "mode": "general", "target_app": "Notes", "delivery_status": "copied", "redacted": False, "oversized": True},
+                    ],
+                },
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("1. [2026-12-29 13:05:12] 120 chars | general | Grok Bot | pasted", out)
+            self.assertIn("[redacted]", out)
+            self.assertIn("[oversized >256 KiB]", out)
+
+            rc, out, _ = _run_cli(["copy-last", "--list"], {"ok": True, "mode": "list", "count": 0, "items": []})
+            self.assertEqual(rc, 0)
+            self.assertIn("[archive]", out)
+
+            # 3d) --print outputs raw text cleanly to stdout
+            rc, out, _ = _run_cli(
+                ["copy-last", "--print", "2"],
+                {"ok": True, "mode": "print", "text": "exact rescued text", "entry": {"index": 2}, "count": 2},
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, "exact rescued text\n")
+            self.assertEqual(
+                self._last_cli_mock.call_args.args[1],
+                {"cmd": "copy_last", "index": 2, "print_text": True},
+            )
+
+            # 3e) Error codes + timeout + daemon stopped
+            for code, expect_sub in (
+                ("empty", "[archive]"),
+                ("out_of_range", "copy-last --list"),
+                ("redacted", "secrets"),
+                ("oversized", "256 KiB"),
+                ("busy", "in progress"),
+                ("shim_paste_unconfirmed", "copy-last --print"),
+                ("clipboard_failed", "clipboard write failed"),
+            ):
+                rc, _, err = _run_cli(
+                    ["copy-last", "2"],
+                    {"ok": False, "error_code": code, "error": f"clipboard write failed ({code})", "count": 1},
+                )
+                self.assertEqual(rc, 1, code)
+                self.assertIn(expect_sub, err, code)
+
+            rc, _, err = _run_cli(["copy-last"], TimeoutError("timed out"))
+            self.assertEqual(rc, 1)
+            self.assertIn("timed out", err)
+
+            rc, _, err = _run_cli(["copy-last"], RuntimeError("daemon socket not found"))
+            self.assertEqual(rc, 1)
+            self.assertIn("not running", err)
+            self.assertIn("[archive]", err)
+
+            # 4) retry --list and bare retry when failed/ is empty point to copy-last
+            out_rlist, err_rlist = io.StringIO(), io.StringIO()
+            with (
+                unittest.mock.patch.dict(os.environ, env_patch, clear=True),
+                contextlib.redirect_stdout(out_rlist),
+                contextlib.redirect_stderr(err_rlist),
+            ):
+                rc_rl = cli_mod.main(["retry", "--list"])
+            self.assertEqual(rc_rl, 0)
+            self.assertIn("copy-last", out_rlist.getvalue())
+
+            out_rbare, err_rbare = io.StringIO(), io.StringIO()
+            with (
+                unittest.mock.patch.dict(os.environ, env_patch, clear=True),
+                contextlib.redirect_stdout(out_rbare),
+                contextlib.redirect_stderr(err_rbare),
+            ):
+                rc_rb = cli_mod.main(["retry"])
+            self.assertEqual(rc_rb, 1)
+            self.assertIn("copy-last", err_rbare.getvalue())
+
+            # 5) Human-readable status shows pure count Recovery row (zero text) and hides when 0
+            lines_with = cli_mod._format_status_human(
+                {
+                    "ok": True,
+                    "pid": 1234,
+                    "state": "idle",
+                    "version": __version__,
+                    "recent_deliveries_count": 3,
+                }
+            )
+            joined_with = "\n".join(lines_with)
+            self.assertIn("Recovery", joined_with)
+            self.assertIn("3 recent delivery(s) in memory", joined_with)
+            self.assertIn("agent-voice-input copy-last", joined_with)
+
+            lines_zero = cli_mod._format_status_human(
+                {
+                    "ok": True,
+                    "pid": 1234,
+                    "state": "idle",
+                    "version": __version__,
+                    "recent_deliveries_count": 0,
+                }
+            )
+            self.assertNotIn("Recovery", "\n".join(lines_zero))
+
+
 if __name__ == "__main__":
     unittest.main()

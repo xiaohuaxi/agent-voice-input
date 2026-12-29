@@ -1,4 +1,4 @@
-"""CLI entrypoint for agent-voice-input (init, auth, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, transcribe, hotwords, doctor, diagnose, key-test, install-service, uninstall-service, service-status, session-hook)."""
+"""CLI entrypoint for agent-voice-input (init, auth, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, copy-last, transcribe, hotwords, doctor, diagnose, key-test, install-service, uninstall-service, service-status, session-hook)."""
 from __future__ import annotations
 
 import argparse, json, locale, math, os, shlex, socket, sys
@@ -518,6 +518,51 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print recovered text to stdout even when automatically pasted",
     )
     p_retry.add_argument("--title", help="Optional window title override for session matching")
+    p_copy_last = sub.add_parser(
+        "copy-last",
+        help="Copy or inspect recent completed deliveries from daemon memory (up to 5 slots, never written to disk)",
+        description=(
+            "Copy a recent completed dictation from the running daemon's in-memory 5-slot ring buffer "
+            "back to the system clipboard (default: latest #1, without printing text). "
+            "Use --list to inspect safe metadata, or --print to write the text to stdout."
+        ),
+    )
+    p_copy_last.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Path to config.toml or config.json",
+    )
+    p_copy_last.add_argument(
+        "index",
+        nargs="?",
+        type=int,
+        default=None,
+        metavar="N",
+        help="1-based index of recent delivery (1 = newest, default: 1)",
+    )
+    p_copy_last.add_argument(
+        "-n",
+        "--index",
+        dest="index_opt",
+        type=int,
+        default=None,
+        metavar="N",
+        help="1-based index of recent delivery (1 = newest, same as positional N)",
+    )
+    p_copy_last_mode = p_copy_last.add_mutually_exclusive_group()
+    p_copy_last_mode.add_argument(
+        "-l",
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help="List metadata of recent in-memory deliveries (zero text output)",
+    )
+    p_copy_last_mode.add_argument(
+        "--print",
+        action="store_true",
+        dest="print_text",
+        help="Print the selected recent delivery text to stdout without changing the clipboard",
+    )
     p_hw = sub.add_parser(
         "hotwords",
         help="Manage personal hotwords & '<-' mishearing aliases (path, list, add [--pin] [--top] [--alias], remove [--pin] [--alias], check) and inspect Stage 1/2 budgets",
@@ -862,6 +907,19 @@ def _append_status_failed_audio(lines: list[str], resp: Mapping[str, Any]) -> No
         )
 
 
+def _append_status_recent_deliveries(lines: list[str], resp: Mapping[str, Any]) -> None:
+    rec_cnt = _nonneg_int_metric(resp.get("recent_deliveries_count"))
+    if rec_cnt > 0:
+        from .cli_common import _kv_line
+
+        lines.append(
+            _kv_line(
+                "Recovery",
+                f"{rec_cnt} recent delivery(s) in memory (run 'agent-voice-input copy-last')",
+            )
+        )
+
+
 def _append_status_history(
     lines: list[str],
     resp: Mapping[str, Any],
@@ -1038,6 +1096,7 @@ def _format_status_human(
             lines.append(_kv_line("Archive", format_archive_summary(cfg.archive)))
 
         _append_status_failed_audio(lines, resp)
+        _append_status_recent_deliveries(lines, resp)
 
         last_res = resp.get("last_result")
         if isinstance(last_res, Mapping) and last_res:
@@ -1396,6 +1455,14 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ConfigError):
                 env = dict(os.environ)
             return _cmd_stop(env)
+        if args.subcmd == "copy-last":
+            from .cli_run import _cmd_copy_last
+
+            try:
+                env = load_env_files(None, config_path=getattr(args, "config", None))
+            except (OSError, ConfigError):
+                env = dict(os.environ)
+            return _cmd_copy_last(args, env)
         if args.subcmd == "status":
             from .audio_proc import list_failed_audios
             from .cli_common import (

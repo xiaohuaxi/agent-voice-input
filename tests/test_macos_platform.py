@@ -1728,7 +1728,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         self.assertIn("ev.post(tap: .cghidEventTap)", paste_case_src)
         self.assertIn('"clipboard_only"', src)
         self.assertIn('"paste_deadline_exceeded"', src)
-        self.assertIn("let clearedChangeCount = pb.clearContents()", src)
+        self.assertIn("let clearedChangeCount = pb.prepareForNewContents(with: .currentHostOnly)", src)
 
         pipe_start = src.index("func runManagedPastePipeline(")
         pipe_end = src.index("@main", pipe_start)
@@ -11811,6 +11811,34 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                 if waiter_th is not None:
                     waiter_th.join(timeout=5.0)
                 self._cleanup_live_pids(live_pids)
+
+    def test_macos_clipboard_restore_window_and_current_host_only_source_contract(self) -> None:
+        self.assertEqual(MACOS_CLIP_RESTORE_DELAY_SEC, 2.5)
+        self.assertEqual(MacOSPlatform.clipboard_paste_settle_sec, MACOS_CLIP_RESTORE_DELAY_SEC)
+        self.assertEqual(MacOSPlatform.async_clipboard_restore_sec, MACOS_CLIP_RESTORE_DELAY_SEC)
+        guard_src = (
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "agent_voice_input"
+            / "mac_shim"
+            / "ClipboardGuard.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("static let defaultRestoreDelayMs = 2500", guard_src)
+        self.assertEqual(
+            guard_src.count("pb.prepareForNewContents(with: .currentHostOnly)"),
+            3,
+            "writeTransient + flushPendingRestore (.items and .clearOnly) must isolate to .currentHostOnly",
+        )
+        # Persistent fallback and .plainFallback restore must retain plain clearContents() (zero hidden markers)
+        wf_start = guard_src.index("func writePersistentFallback(")
+        wf_end = guard_src.index("func writePersistentFallbackIfWithinDeadline(")
+        self.assertIn("pb.clearContents()", guard_src[wf_start:wf_end])
+        self.assertNotIn(".currentHostOnly", guard_src[wf_start:wf_end])
+        fr_start = guard_src.index("func flushPendingRestore()")
+        pf_start = guard_src.index("case .plainFallback(", fr_start)
+        pf_end = guard_src.index("case .items(", pf_start)
+        self.assertIn("pb.clearContents()", guard_src[pf_start:pf_end])
+        self.assertNotIn(".currentHostOnly", guard_src[pf_start:pf_end])
 
 
 if __name__ == "__main__":

@@ -3595,6 +3595,74 @@ class TestJourney11HealthcheckSeamRegressions(unittest.TestCase):
                     finally:
                         d.close()
 
+    def test_copy_last_disarms_matching_mailbox_slot_without_affecting_other_window(self) -> None:
+        """Cross-window journey: copy-last #2 disarms Window A's mailbox slot (preventing double paste) while Window B still auto-pastes."""
+        win_a = ForegroundWindow(hwnd=1001, process="WindowsTerminal.exe", title="codex [codex:#aaaaaaaa]", pid=1111)
+        win_b = ForegroundWindow(hwnd=2002, process="WindowsTerminal.exe", title="claude [claude:#bbbbbbbb]", pid=2222)
+        win_away = ForegroundWindow(hwnd=3003, process="chrome.exe", title="Browser", pid=3333)
+        clock = _VirtualClock(mono_start=200.0)
+        plat = StatefulSimulatedPlatform(platform_kind="windows", clock=clock, initial_fg=win_away)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = _make_daemon(td, plat, timeout_sec=120, clock=clock)
+            dp_logs: list[str] = []
+            orig_log = d._deferred_paste._log_fn
+            d._deferred_paste._log_fn = lambda msg: (dp_logs.append(msg), orig_log(msg) if orig_log else None)
+            try:
+                # 1) Dictate in Window A, switch away -> fallback clipboard + mailbox armed for seq 1
+                t1 = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="live", origin_win=win_a)
+                out1 = d._deliver_for_utterance(t1, "window A draft", win_a)
+                self.assertTrue(out1.clipboard and t1.deferred_armed)
+                with d._lock:
+                    d._recent_deliveries.record(
+                        "window A draft",
+                        seq_id=1,
+                        ts="2026-12-29T13:00:01+08:00",
+                        mode="agent",
+                        target_app="WindowsTerminal",
+                        delivery_status="copied",
+                    )
+
+                # 2) Dictate in Window B, still away -> fallback clipboard + mailbox armed for seq 2
+                t2 = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="live", origin_win=win_b)
+                out2 = d._deliver_for_utterance(t2, "window B draft", win_b)
+                self.assertTrue(out2.clipboard and t2.deferred_armed)
+                with d._lock:
+                    d._recent_deliveries.record(
+                        "window B draft",
+                        seq_id=2,
+                        ts="2026-12-29T13:00:02+08:00",
+                        mode="agent",
+                        target_app="WindowsTerminal",
+                        delivery_status="copied",
+                    )
+                self.assertEqual(d._deferred_paste.pending_count(), 2)
+
+                # 3) User runs copy-last 2 (Window A, seq 1) -> writes Window A text to clipboard & disarms seq 1 only!
+                resp = d.handle_control({"cmd": "copy_last", "index": 2})
+                self.assertTrue(resp.get("ok"), resp)
+                self.assertNotIn("text", resp)
+                self.assertEqual(plat.clip_text, "window A draft")
+                self.assertEqual(d._deferred_paste.pending_count(), 1)
+                self.assertTrue(
+                    any("seq=1" in line and "reason=copy_last" in line for line in dp_logs),
+                    f"expected seq=1 reason=copy_last disarm log, got {dp_logs!r}",
+                )
+
+                # 4) Returning to Window A MUST NOT double-paste!
+                plat.set_fg(win_a)
+                d._deferred_paste.wake()
+                time.sleep(0.06)
+                self.assertEqual(plat.pasted_by_target, [])
+
+                # 5) Returning to Window B still auto-pastes Window B's queued utterance cleanly!
+                plat.set_fg(win_b)
+                d._deferred_paste.wake()
+                self.assertTrue(plat.wait_for_pasted_count(1, timeout=3.0))
+                self.assertEqual([t for _, _, t in plat.pasted_by_target], ["window B draft"])
+            finally:
+                d.close()
+
 
 if __name__ == "__main__":
     unittest.main()

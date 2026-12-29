@@ -1854,6 +1854,25 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             finally:
                 plat.close()
 
+    def test_done_copy_last_hint_hud_copy_bilingual_and_default_done_unchanged(self) -> None:
+        from agent_voice_input.hud import (
+            DONE_COPY_LAST_HINT_COPY,
+            LONG_DICTATION_COPY_LAST_HINT_DURATION_MS,
+            LONG_DICTATION_COPY_LAST_HINT_MIN_SEC,
+            format_done_copy_last_hint_hud_text,
+        )
+
+        self.assertEqual(LONG_DICTATION_COPY_LAST_HINT_MIN_SEC, 60.0)
+        self.assertEqual(LONG_DICTATION_COPY_LAST_HINT_DURATION_MS, 4000)
+        self.assertEqual(format_hud_text("done", "zh"), "✓ 已填入")
+        self.assertEqual(format_hud_text("done", "en"), "✓ Inserted")
+        self.assertEqual(format_done_copy_last_hint_hud_text("zh"), DONE_COPY_LAST_HINT_COPY[0])
+        self.assertEqual(format_done_copy_last_hint_hud_text("ZH"), DONE_COPY_LAST_HINT_COPY[0])
+        self.assertEqual(format_done_copy_last_hint_hud_text("en"), DONE_COPY_LAST_HINT_COPY[1])
+        self.assertEqual(format_done_copy_last_hint_hud_text(""), DONE_COPY_LAST_HINT_COPY[1])
+        self.assertIn("copy-last", DONE_COPY_LAST_HINT_COPY[0])
+        self.assertIn("copy-last", DONE_COPY_LAST_HINT_COPY[1])
+
 
 if __name__ == "__main__":
     unittest.main()

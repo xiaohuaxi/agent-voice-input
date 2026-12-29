@@ -2261,9 +2261,9 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         self.assertEqual(wsl_mod.WSL_CLIP_RESTORE_DELAY_SEC, 1.2)
         self.assertEqual(WslPlatform.clipboard_paste_settle_sec, 1.2)
         self.assertEqual(WslPlatform.async_clipboard_restore_sec, 1.2)
-        self.assertEqual(mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC, 1.2)
-        self.assertEqual(MacOSPlatform.clipboard_paste_settle_sec, 1.2)
-        self.assertEqual(MacOSPlatform.async_clipboard_restore_sec, 1.2)
+        self.assertEqual(mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC, 2.5)
+        self.assertEqual(MacOSPlatform.clipboard_paste_settle_sec, mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC)
+        self.assertEqual(MacOSPlatform.async_clipboard_restore_sec, mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC)
         self.assertEqual(linux_mod.X11_CLIP_RESTORE_DELAY_SEC, 1.2)
         self.assertEqual(linux_mod.X11_PASTE_SETTLE_SEC, 1.2)
 
@@ -2367,7 +2367,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     paste_settle_sec=0.0,
                 )
                 self.assertEqual(d_wsl._paste_settle_sec, 1.2)
-                self.assertEqual(d_mac._paste_settle_sec, 1.2)
+                self.assertEqual(d_mac._paste_settle_sec, mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC)
                 self.assertEqual(d_x11._paste_settle_sec, 1.2)
                 self.assertEqual(d_wayland._paste_settle_sec, 0.0)
                 self.assertEqual(d_plain._paste_settle_sec, dp_mod.DEFAULT_PASTE_SETTLE_SEC)
@@ -2380,7 +2380,11 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 d_wsl._note_clipboard_paste(PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True))
                 self.assertAlmostEqual(d_wsl._clipboard_busy_until, 101.2, places=6)
                 d_mac._note_clipboard_paste(PasteOutcome(True, True, "ok", "Notes", used_clipboard_paste=True))
-                self.assertAlmostEqual(d_mac._clipboard_busy_until, 101.2, places=6)
+                self.assertAlmostEqual(
+                    d_mac._clipboard_busy_until,
+                    100.0 + mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC,
+                    places=6,
+                )
                 d_x11._note_clipboard_paste(PasteOutcome(True, True, "ok", "kitty", used_clipboard_paste=True))
                 self.assertAlmostEqual(d_x11._clipboard_busy_until, 101.2, places=6)
                 d_wayland._note_clipboard_paste(PasteOutcome(True, True, "ok", "kitty", used_clipboard_paste=True))

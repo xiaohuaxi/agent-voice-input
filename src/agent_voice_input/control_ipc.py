@@ -51,6 +51,7 @@ CONTROL_REQUEST_MAX_BYTES: int = 256 * 1024
 CONTROL_REQUEST_READ_TIMEOUT_SEC: float = 2.0
 CONTROL_AUTH_TIMEOUT_SEC: float = 0.3
 CONTROL_MAX_TIMEOUT_SEC: float = 86_400.0
+COPY_LAST_IPC_TIMEOUT_SEC: float = 12.0
 CONTROL_ENDPOINT_FILENAME: str = "control.json"
 _CONTROL_ENDPOINT_MAX_BYTES: int = 4096
 _UNIX_SOCK_MAX_BYTES_DARWIN: int = 103
@@ -971,6 +972,7 @@ def build_daemon_status_response(
     hotkey: Mapping[str, Any] | str | None = None,
     config_sig: str = "",
     config_path: str = "",
+    recent_deliveries_count: int | None = None,
 ) -> dict[str, Any]:
     """Assemble the JSON-serializable response payload for a ``status`` control command."""
     import copy
@@ -1009,6 +1011,12 @@ def build_daemon_status_response(
     safe_hk = _sanitize_hotkey_status(hotkey)
     if safe_hk is not None:
         resp["hotkey"] = safe_hk
+    if (
+        recent_deliveries_count is not None
+        and not isinstance(recent_deliveries_count, bool)
+        and isinstance(recent_deliveries_count, int)
+    ):
+        resp["recent_deliveries_count"] = max(0, recent_deliveries_count)
     if want_hist:
         disk_items = read_diag_history(
             runtime_dir, limit=max(hist_limit, RECENT_RESULTS_MAXLEN)
@@ -1484,8 +1492,14 @@ def send_control_command(
             raise TimeoutError("control IPC deadline exceeded")
         s.settimeout(rem_conn)
         s.connect(target_addr)
+        cmd_name = str(req_payload.get("cmd") or "")
+        is_copy_last_write = (
+            cmd_name == "copy_last"
+            and req_payload.get("list_only") is not True
+            and req_payload.get("print_text") is not True
+        )
         if (
-            str(req_payload.get("cmd") or "") == "selftest_wav"
+            (cmd_name == "selftest_wav" or is_copy_last_write)
             and "timeout_sec" not in req_payload
             and isinstance(timeout_sec, (int, float))
             and not isinstance(timeout_sec, bool)

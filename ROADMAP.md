@@ -108,6 +108,7 @@
 ### 2.4 条件触发型技术债与架构锁定（按事件触发，不为空构而重构）
 
 - **Windows / WSL2 `ClipboardGuard.cs` 同 STA 主线程同步读板阻塞（Wave 4 专项 · 暂缓）**：当前在承载 `WH_KEYBOARD_LL` 的 STA 主线程同步调 `GetClipboardData`，外部应用持慢延迟渲染剪贴板时有触发 `LowLevelHooksTimeout` 的结构风险；因 Win32 `OpenClipboard` 为全局互斥锁，留待隔离 Windows 11 实测对比「隔离钩子线程」与「可终止读板子进程」后再拍板。另注：Linux X11 `xclip` 读回比对与写回间无原子序列号，列为 X11 平台固有微窗口边界。
+- **Windows / WSL2 与 Linux X11 剪贴板恢复窗口按实证跟进（当前维持 `1.2s`）**：macOS 已因实测 AppKit 菜单冷路径 `+1609ms` 读板超窗将恢复窗口升至 `2.5s` 并启用 `.currentHostOnly` 隔离；Windows/WSL2（全量走剪贴板无直投通道）与 Linux X11 在未出现同类 Electron/应用实证超窗前维持 `1.2s`，避免放大连发等待与手动误贴窗口；后续若任一平台出现实证超窗再按需上调，届时 **Linux X11 须同步在 `_ensure_settled()` 之后重锚/顺延 `eff_deadline`**，防止连发 settle 等待挤占 `LINUX_DELIVER_BUDGET_SEC=5.0s` 中的修饰键释放预算。
 - **精修消息角色与长上下文护栏锁定**：
   - **锁定角色教训**：`OpenAIResponsesRefiner`（`store=false`）实证仅同步索引前置 `role="developer"` 块做前缀缓存（`~91%` vs `role="user"` `0%`），调整消息角色前须先核实上游行为；
   - **`AgyRefiner` 方案 B（按需冻结）**：仅当真实长会话冷启动/重建频繁触发 `175 KB` 方案 A 裁剪且离线回放证实被裁旧术语实质影响纠错准确率时启动（同 ACP 会话 `<175 KB` 分批预注入 + 录音期预热），验收门槛为末尾草稿哨兵 `100%` 存活、旧术语召回有可观测收益、停录出字延迟不恶化、取消/切窗零错绑；
@@ -130,7 +131,7 @@
 | WSL2 跨系统强读 Windows 宿主桌面 App 上下文 | 裁剪关闭 | 原生 Windows M0–M3 已发布，避免 `/mnt/c` 9P 慢盘阻塞与跨内核 SQLite 锁争用 |
 | 切窗识别失败第二层跨线程前窗轮询补弹状态机 | 裁剪关闭 | 独立 `retry` 不经守护进程且多态竞态复杂；15s 居中终态 HUD + Linux 非瞬态通知 + `status`/`retry` 已足够 |
 | 起录初始静音告警呼吸/闪烁动效 | 裁剪关闭 | 三端静态持久居中琥珀告警已解决痛点，跨平台动画定时器徒增复杂度且 Linux `gdbus` 不支持 |
-| 重写 `pasted` 语义与纯内存 `copy-last` 命令 | 裁剪关闭 | 模拟快捷键天然无应用层落字回执，`failed/` + `retry` + 切窗持久写板与 `send_input_partial` 提示已兜底 |
+| 重写 `pasted` 语义（伪造应用层落字回执或读目标输入框） | 裁剪关闭 | 模拟快捷键天然无应用层落字回执；原同列“纯内存 `copy-last` 命令”已拆分并正式采纳为 5 槽纯内存安全网，配合 `failed/` + `retry` + 切窗持久写板形成闭环 |
 | `24 kbps` OGG Opus 语音上传压缩 | 否决留档 | 常规上行带宽下编码耗时收益倒挂且多渠道兼容面窄，已统一收口至 `32 kbps` MP3 |
 | `install-service` 跨进程注册表锁 | 裁剪关闭 | 单用户低频手工操作，加跨进程锁违背规模边界 |
 | `codex-cli` / `agy` 下 `general_history` 账号级隔离 | 结案维持 | 保持 provider 级指纹，避免启动期同步子进程探测或运行期中途清空历史 |

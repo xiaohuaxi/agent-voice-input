@@ -106,6 +106,7 @@ from .daemon_pipeline import (
     MAX_STAGE2_CONCURRENCY,
     PIPELINE_MAX_CONCURRENCY,
     PipelineResult,
+    RecentDeliveryBuffer,
     _OriginWindowProbe,
     _Stage1State,
     _capture_grokbot_origin_selection,
@@ -146,6 +147,8 @@ from .hotwords_budget import summarize_stage2_hotwords_budget
 from .http_transport import evict_all_keepalive_connections
 from .hud import (
     HudCall,
+    LONG_DICTATION_COPY_LAST_HINT_DURATION_MS,
+    LONG_DICTATION_COPY_LAST_HINT_MIN_SEC,
     MainHudState,
     RETRYABLE_FAILURE_HUD_STATES,
     TERMINAL_FAILURE_HUD_STATES,
@@ -158,6 +161,7 @@ from .hud import (
     format_config_drift_hud_text,
     format_copied_hud_text,
     format_deferred_pasted_hud_text,
+    format_done_copy_last_hint_hud_text,
     format_hud_text,
     format_initial_silence_hud_text,
     format_max_duration_warn_hud_text,
@@ -741,6 +745,8 @@ class VoiceInputDaemon:
         self._ctrl_server: ControlServer | None = None
         self._last_visible_result_seq: int = 0
         self.recent_results: deque[dict[str, Any]] = deque(maxlen=RECENT_RESULTS_MAXLEN)
+        self._recent_deliveries: RecentDeliveryBuffer = RecentDeliveryBuffer()
+        self._long_dictation_copy_last_hint_shown: bool = False
         self._cur_no_paste, self._cur_silent_hud, self._cur_loopback = False, False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
         self._rec_start_ms: int | None = None
@@ -773,6 +779,7 @@ class VoiceInputDaemon:
             on_pasted_after=self._on_deferred_pasted_after, log_fn=self._log_info, clock_fn=self.clock_fn,
         )
         self._selftest_lock = threading.Lock()
+        self._copy_last_lock = threading.Lock()
         self._probe_sem = threading.BoundedSemaphore(4)
         self._control_threads: set[threading.Thread] = set()
         self._control_cancel_tokens: set[CancelToken] = set()
@@ -4718,16 +4725,29 @@ class VoiceInputDaemon:
             "seq_id": cur_seq_now,
         }
 
-    def _wait_clipboard_settle(self, cancel_token: CancelToken | None = None) -> bool:
+    def _wait_clipboard_settle(
+        self,
+        cancel_token: CancelToken | None = None,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        deadline: float | None = None,
+    ) -> bool:
         with self._lock:
             busy_until = self._clipboard_busy_until
         rem = busy_until - self.clock_fn()
         if rem > 0.0:
+            wait_sec = rem
+            if deadline is not None and self.sleep_fn is time.sleep:
+                rem_dl = deadline - time.monotonic()
+                if rem_dl <= 0.0:
+                    return False
+                wait_sec = min(wait_sec, rem_dl)
             _sleep_cooperative(
-                rem,
+                wait_sec,
                 sleep_fn=self.sleep_fn,
                 is_cancelled=lambda: self._stop_evt.is_set()
-                or (cancel_token is not None and cancel_token.is_cancelled()),
+                or (cancel_token is not None and cancel_token.is_cancelled())
+                or (is_cancelled is not None and is_cancelled()),
                 cancel_token=cancel_token,
             )
             return True
@@ -5199,13 +5219,50 @@ class VoiceInputDaemon:
                 self._record_result_locked(summary)
                 if not self._stop_evt.is_set():
                     desired = self._derive_main_hud_locked()
+                    eff_hud_text = copied_hud_text
+                    eff_hud_dur_ms = hud_dur_ms
+                    raw_dur_sec = (
+                        float(st.gate.duration_sec)
+                        if st.gate is not None
+                        else float(summary.get("raw_audio_sec") or 0.0)
+                    )
+                    center_protected = self._is_center_toast_protected_unlocked(self.clock_fn())
+                    pre_inline_toast = (
+                        not task.silent_hud
+                        and _should_emit_inline_hotwords_toast(
+                            apply_res,
+                            hud_st=hud_st,
+                            asr_missed_chunks=st.asr_missed_chunks,
+                            delivery_owns_toast=False,
+                        )
+                    )
+                    if (
+                        not self._long_dictation_copy_last_hint_shown
+                        and not task.silent_hud
+                        and not rec_active
+                        and not desired.visible
+                        and not center_protected
+                        and not pre_inline_toast
+                        and getattr(self.platform, "hud", None) is not None
+                        and hud_st == "done"
+                        and st.used_clipboard_paste
+                        and st.recent_delivery_recoverable
+                        and raw_dur_sec >= LONG_DICTATION_COPY_LAST_HINT_MIN_SEC
+                    ):
+                        eff_hud_text = format_done_copy_last_hint_hud_text(
+                            _resolve_effective_ui_language(
+                                self.cfg, env=self.env, platform=self.platform
+                            )
+                        )
+                        eff_hud_dur_ms = LONG_DICTATION_COPY_LAST_HINT_DURATION_MS
+                        self._long_dictation_copy_last_hint_shown = True
                     hud_calls, self._last_main_hud = plan_main_hud_transition(
                         self._last_main_hud,
                         desired,
                         rec_active=rec_active,
                         event_state=hud_st,
-                        event_text=copied_hud_text,
-                        event_duration_ms=hud_dur_ms,
+                        event_text=eff_hud_text,
+                        event_duration_ms=eff_hud_dur_ms,
                         event_silent=task.silent_hud,
                     )
                     delivery_owns_toast = hud_st == "copied" and any(
@@ -5519,6 +5576,7 @@ class VoiceInputDaemon:
                     task.cancel_token.is_committed()
                     and self._is_active_recent_utterances(utt_recent, expected_gen=utt_hist_gen)
                 ),
+                on_delivery_recorded=lambda res_ok: self._record_recent_delivery(st, res_ok),
                 ui_lang=_resolve_effective_ui_language(
                     self.cfg, env=self.env, platform=self.platform
                 ),
@@ -5741,6 +5799,7 @@ class VoiceInputDaemon:
                     else None
                 )
                 mem_snap = [dict(r) for r in self.recent_results] if want_hist else []
+                recent_deliv_cnt = self._recent_deliveries.recoverable_count()
             hw_status: dict[str, int] | None = None
             try:
                 hw_path = resolve_personal_hotwords_path(self.env)
@@ -5786,6 +5845,7 @@ class VoiceInputDaemon:
                 hotkey=hotkey_status,
                 config_sig=self.config_sig,
                 config_path=self.config_path,
+                recent_deliveries_count=recent_deliv_cnt,
             )
         if cmd in ("toggle", "rec_start", "rec_stop"):
             desktop_hotkey = bool(req.get("desktop_hotkey", False))
@@ -5830,6 +5890,17 @@ class VoiceInputDaemon:
                 self._selftest_lock.release()
         if cmd == "probe_route":
             return self._execute_probe_route(req)
+        if cmd == "copy_last":
+            if req.get("list_only") is True or req.get("print_text") is True:
+                return self._execute_copy_last(req)
+            if self._stop_evt.is_set():
+                return {"ok": False, "error": "daemon stopping", "error_code": "stopping"}
+            if not self._copy_last_lock.acquire(blocking=False):
+                return {"ok": False, "error": "copy_last busy", "error_code": "busy"}
+            try:
+                return self._execute_copy_last(req)
+            finally:
+                self._copy_last_lock.release()
         if cmd == "shutdown":
             raw_expected = req.get("expected_pid")
             if raw_expected is not None:
@@ -6168,6 +6239,265 @@ class VoiceInputDaemon:
                 except Exception:
                     pass
 
+    def _record_recent_delivery(self, st: _Stage1State, res: PipelineResult) -> bool:
+        if not res.final_text or res.audio_source in ("selftest_wav", "probe_route"):
+            return False
+        paste = res.paste
+        if paste is None or (not paste.pasted and not paste.clipboard):
+            return False
+        target_app = st.win.process or st.win.bundle_id or paste.fg_process
+        deliv_status = "pasted" if paste.pasted else "copied"
+        with self._lock:
+            entry = self._recent_deliveries.record(
+                res.final_text,
+                seq_id=res.seq_id,
+                ts=res.record_ts_iso,
+                mode=res.mode,
+                target_app=target_app,
+                delivery_status=deliv_status,
+                redact_fn=self._redact_str,
+            )
+        return bool(entry is not None and entry.recoverable)
+
+    @staticmethod
+    def _parse_copy_last_request(req: Mapping[str, Any]) -> tuple[int, bool, bool, str, str]:
+        raw_list = req.get("list_only", False)
+        raw_print = req.get("print_text", False)
+        if not isinstance(raw_list, bool) or not isinstance(raw_print, bool):
+            return 1, False, False, "list_only and print_text must be booleans", "invalid_request"
+        if raw_list and raw_print:
+            return 1, False, False, "list_only and print_text are mutually exclusive", "invalid_request"
+        raw_idx = req.get("index", 1)
+        if raw_idx is None:
+            idx = 1
+        elif isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 1:
+            return 1, False, False, f"index must be a positive integer, got {raw_idx!r}", "invalid_index"
+        else:
+            idx = raw_idx
+        return idx, raw_list, raw_print, "", ""
+
+    def _execute_copy_last(
+        self,
+        req: Mapping[str, Any],
+        *,
+        cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
+        peer_disconnected: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        idx, list_only, print_text, err_msg, err_code = self._parse_copy_last_request(req)
+        if err_msg:
+            return {"ok": False, "error": err_msg, "error_code": err_code}
+
+        eff_deadline = deadline
+        if eff_deadline is None and not list_only and not print_text:
+            try:
+                parsed_timeout = _parse_optional_timeout_sec(req.get("timeout_sec"))
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), "error_code": "invalid_request"}
+            if parsed_timeout is not None:
+                eff_deadline = time.monotonic() + parsed_timeout
+
+        with self._lock:
+            if self._stop_evt.is_set() or (cancel_token is not None and cancel_token.is_cancelled()):
+                return {"ok": False, "error": "daemon stopping", "error_code": "stopping"}
+            total_count = self._recent_deliveries.count()
+            if list_only:
+                return {
+                    "ok": True,
+                    "mode": "list",
+                    "count": total_count,
+                    "recoverable_count": self._recent_deliveries.recoverable_count(),
+                    "max_slots": self._recent_deliveries.maxlen,
+                    "items": self._recent_deliveries.list_metadata(),
+                }
+            if total_count == 0:
+                return {
+                    "ok": False,
+                    "error": "no recent deliveries in memory",
+                    "error_code": "empty",
+                    "count": 0,
+                }
+            entry = self._recent_deliveries.get(idx)
+            if entry is None:
+                return {
+                    "ok": False,
+                    "error": f"index {idx} out of range (1..{total_count})",
+                    "error_code": "out_of_range",
+                    "count": total_count,
+                }
+            meta = entry.to_metadata_dict(idx)
+            if entry.redacted:
+                return {
+                    "ok": False,
+                    "error": f"entry #{idx} contained secrets and was not stored",
+                    "error_code": "redacted",
+                    "entry": meta,
+                    "count": total_count,
+                }
+            if entry.oversized:
+                return {
+                    "ok": False,
+                    "error": f"entry #{idx} exceeded the 256 KiB in-memory limit and was not stored",
+                    "error_code": "oversized",
+                    "entry": meta,
+                    "count": total_count,
+                }
+            if print_text:
+                return {
+                    "ok": True,
+                    "mode": "print",
+                    "entry": meta,
+                    "text": entry.text,
+                    "count": total_count,
+                }
+
+        if self.platform is None:
+            return {
+                "ok": False,
+                "clipboard": False,
+                "error": "platform unavailable",
+                "error_code": "platform_unavailable",
+                "entry": meta,
+                "count": total_count,
+            }
+
+        def _abort_reason() -> str:
+            if self._stop_evt.is_set():
+                return "shutdown"
+            if cancel_token is not None and cancel_token.is_cancelled():
+                return cancel_token.reason or "cancelled"
+            if eff_deadline is not None and time.monotonic() >= eff_deadline:
+                return "client_timeout"
+            if peer_disconnected is not None and peer_disconnected():
+                return "client_disconnected"
+            return ""
+
+        def _abort_resp(rsn: str) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "clipboard": False,
+                "error": "daemon stopping" if rsn == "shutdown" else rsn,
+                "error_code": rsn,
+                "entry": meta,
+                "count": total_count,
+            }
+
+        acquired_deliver = False
+        dp_logs: list[tuple[int, str]] = []
+        paste_out: PasteOutcome | None = None
+        try:
+            while True:
+                if rsn := _abort_reason():
+                    return _abort_resp(rsn)
+                wait_step = 0.05
+                if eff_deadline is not None:
+                    rem_dl = eff_deadline - time.monotonic()
+                    if rem_dl <= 0.0:
+                        return _abort_resp("client_timeout")
+                    wait_step = min(wait_step, rem_dl)
+                if self._deliver_lock.acquire(timeout=wait_step):
+                    acquired_deliver = True
+                    break
+
+            if rsn := _abort_reason():
+                return _abort_resp(rsn)
+
+            committed_box = [False]
+
+            def _is_aborted() -> bool:
+                return (not committed_box[0]) and bool(_abort_reason())
+
+            def _before_commit() -> bool:
+                if committed_box[0]:
+                    return True
+                if _abort_reason():
+                    return False
+                committed_box[0] = True
+                return True
+
+            extra_deliv_kw: dict[str, Any] = {}
+            if (
+                cancel_token is not None
+                and getattr(self.platform.deliver_text, "_accepts_cancel_token", False) is True
+            ):
+                extra_deliv_kw["cancel_token"] = cancel_token
+
+            try:
+                paste_out = self.platform.deliver_text(
+                    entry.text,
+                    seq_id=entry.seq_id,
+                    target_hwnd=0,
+                    origin_window=ForegroundWindow(),
+                    clipboard_only=True,
+                    suppress_beep=lambda: True,
+                    is_cancelled=_is_aborted,
+                    before_clipboard_write=lambda: self._wait_clipboard_settle(
+                        cancel_token,
+                        is_cancelled=_is_aborted,
+                        deadline=eff_deadline,
+                    ),
+                    before_commit=_before_commit,
+                    **extra_deliv_kw,
+                )
+            except OperationCancelled as cancel_exc:
+                return _abort_resp(cancel_exc.reason or _abort_reason() or "cancelled")
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "clipboard": False,
+                    "error": self._redact(exc),
+                    "error_code": "clipboard_failed",
+                    "entry": meta,
+                    "count": total_count,
+                }
+
+            if paste_out.consumed_fallback_ids:
+                self._deferred_paste.note_consumed_fallback_ids(
+                    paste_out.consumed_fallback_ids,
+                    shim_instance_id=paste_out.shim_instance_id,
+                )
+            if paste_out.clipboard or paste_out.reason == "shim_paste_unconfirmed":
+                self._deferred_paste.cancel_matching(
+                    entry.seq_id,
+                    reason="copy_last",
+                    disarmed_out=dp_logs,
+                )
+        finally:
+            if acquired_deliver:
+                self._deliver_lock.release()
+            if dp_logs:
+                self._deferred_paste.emit_disarmed_logs(dp_logs)
+
+        assert paste_out is not None
+        if paste_out.clipboard:
+            return {
+                "ok": True,
+                "mode": "clipboard",
+                "clipboard": True,
+                "entry": meta,
+                "count": total_count,
+            }
+        if paste_out.reason == "cancelled":
+            return _abort_resp(_abort_reason() or "cancelled")
+        if paste_out.reason == "shim_paste_unconfirmed":
+            return {
+                "ok": False,
+                "clipboard": False,
+                "error": "clipboard write unconfirmed (shim_paste_unconfirmed)",
+                "error_code": "shim_paste_unconfirmed",
+                "entry": meta,
+                "count": total_count,
+            }
+        fail_code = str(paste_out.reason or "clipboard_failed").strip() or "clipboard_failed"
+        return {
+            "ok": False,
+            "clipboard": False,
+            "error": f"clipboard write failed ({fail_code})",
+            "error_code": fail_code,
+            "entry": meta,
+            "count": total_count,
+        }
+
     def _send_control_reply(self, conn: socket.socket, resp: Mapping[str, Any]) -> None:
         send_control_reply(conn, resp)
 
@@ -6182,18 +6512,29 @@ class VoiceInputDaemon:
             self._send_control_reply(conn, {"ok": False, "error": "daemon stopping"})
             return False
         is_selftest = cmd == "selftest_wav"
+        is_copy_last = cmd == "copy_last"
         req_deadline: float | None = None
-        if is_selftest:
+        if is_selftest or is_copy_last:
             try:
                 parsed_timeout = _parse_optional_timeout_sec(req.get("timeout_sec"))
             except ValueError as exc:
-                self._send_control_reply(conn, {"ok": False, "error": str(exc)})
+                err_resp: dict[str, Any] = {"ok": False, "error": str(exc)}
+                if is_copy_last:
+                    err_resp["error_code"] = "invalid_request"
+                self._send_control_reply(conn, err_resp)
                 return False
             if parsed_timeout is not None:
                 req_deadline = time.monotonic() + parsed_timeout
-        gate = self._selftest_lock if is_selftest else self._probe_sem
+        gate = (
+            self._selftest_lock
+            if is_selftest
+            else (self._copy_last_lock if is_copy_last else self._probe_sem)
+        )
         if not gate.acquire(blocking=False):
-            self._send_control_reply(conn, {"ok": False, "error": f"{cmd} busy"})
+            busy_resp: dict[str, Any] = {"ok": False, "error": f"{cmd} busy"}
+            if is_copy_last:
+                busy_resp["error_code"] = "busy"
+            self._send_control_reply(conn, busy_resp)
             return False
         gate_held = True
 
@@ -6215,16 +6556,22 @@ class VoiceInputDaemon:
                 released = False
                 try:
                     try:
-                        resp = (
-                            self._execute_selftest_wav(
+                        if is_selftest:
+                            resp = self._execute_selftest_wav(
                                 req,
                                 cancel_token=cancel_tok,
                                 deadline=req_deadline,
                                 peer_disconnected=_peer_disconnected,
                             )
-                            if is_selftest
-                            else self._execute_probe_route(req, cancel_token=cancel_tok)
-                        )
+                        elif is_copy_last:
+                            resp = self._execute_copy_last(
+                                req,
+                                cancel_token=cancel_tok,
+                                deadline=req_deadline,
+                                peer_disconnected=_peer_disconnected,
+                            )
+                        else:
+                            resp = self._execute_probe_route(req, cancel_token=cancel_tok)
                     except OperationCancelled as cancel_exc:
                         rsn = cancel_exc.reason or "cancelled"
                         resp = {"ok": False, "error": "daemon stopping" if rsn == "shutdown" else rsn}
@@ -6249,7 +6596,11 @@ class VoiceInputDaemon:
 
             th = threading.Thread(
                 target=_worker,
-                name="avi-selftest-wav" if is_selftest else "avi-probe-route",
+                name=(
+                    "avi-selftest-wav"
+                    if is_selftest
+                    else ("avi-copy-last" if is_copy_last else "avi-probe-route")
+                ),
                 daemon=True,
             )
             stopping = False
@@ -6588,7 +6939,11 @@ class VoiceInputDaemon:
                 req = parsed if isinstance(parsed, dict) else {}
             authenticated = True
             cmd = str(req.get("cmd") or "status")
-            if cmd in ("selftest_wav", "probe_route"):
+            if cmd in ("selftest_wav", "probe_route") or (
+                cmd == "copy_last"
+                and req.get("list_only") is not True
+                and req.get("print_text") is not True
+            ):
                 handed_off = self._dispatch_control_async(conn, req, cmd=cmd)
             elif cmd in ("toggle", "rec_start", "rec_stop", "cancel"):
                 handed_off = self._dispatch_control_trigger(conn, req)

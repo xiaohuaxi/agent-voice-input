@@ -1894,7 +1894,7 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
 
             try check(PasteboardGuard.defaultMaxSnapshotBytes == 10 * 1024 * 1024, "pb defaultMaxSnapshotBytes 10MiB")
             try check(PasteboardGuard.defaultMaxCaptureMs == 500, "pb defaultMaxCaptureMs 500ms")
-            try check(PasteboardGuard.defaultRestoreDelayMs == 1200, "pb defaultRestoreDelayMs 1200ms")
+            try check(PasteboardGuard.defaultRestoreDelayMs == 2500, "pb defaultRestoreDelayMs 2500ms")
 
             // 0) pasteboardItems == nil vs empty array semantics + minimal wire framing round-trip
             if case .readFailed = PasteboardGuard.classifyRawPasteboardItems(nil) {
@@ -2057,6 +2057,41 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
                 RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
             }
             try check(testPb.string(forType: .string) == "user_micro_window_copy" && testPb.data(forType: .png) == nil, "pb micro-window concurrent user copy never overwritten")
+
+            // 3c) .currentHostOnly writes bump changeCount strictly, keep payloads readable, and
+            //     flushPendingRestore rejects concurrent changeCount mutations on both .items and .clearOnly.
+            testPb.clearContents()
+            try check(testPb.setString("orig_local_only_text", forType: .string), "pb seed .currentHostOnly items test")
+            let ccBeforeTransient = testPb.changeCount
+            try check(try linearPasteSync(pbg, "voice_local_only_transient"), "pb .currentHostOnly writeTransient succeeded")
+            let ccAfterTransient = testPb.changeCount
+            try check(ccAfterTransient > ccBeforeTransient, "pb .currentHostOnly writeTransient incremented changeCount")
+            try check(testPb.string(forType: .string) == "voice_local_only_transient", "pb .currentHostOnly writeTransient readable")
+            try check(pbg.flushPendingRestore(), "pb .currentHostOnly .items restore succeeded")
+            try check(testPb.changeCount > ccAfterTransient, "pb .currentHostOnly .items restore incremented changeCount")
+            try check(testPb.string(forType: .string) == "orig_local_only_text", "pb .currentHostOnly .items restore readable")
+
+            testPb.clearContents()
+            let concealedLocal = NSPasteboardItem()
+            _ = concealedLocal.setString("secret_local_only", forType: .string)
+            _ = concealedLocal.setData(Data(), forType: PasteboardGuard.concealedType)
+            try check(testPb.writeObjects([concealedLocal]), "pb seed concealed for .currentHostOnly .clearOnly test")
+            try check(try linearPasteSync(pbg, "voice_over_concealed_local"), "pb transient over concealed_local")
+            let ccBeforeClearOnly = testPb.changeCount
+            try check(pbg.flushPendingRestore(), "pb .currentHostOnly .clearOnly flush succeeded")
+            try check(testPb.changeCount > ccBeforeClearOnly && (testPb.pasteboardItems ?? []).isEmpty, "pb .currentHostOnly .clearOnly incremented changeCount and cleared")
+
+            testPb.clearContents()
+            let concealedConcurrent = NSPasteboardItem()
+            _ = concealedConcurrent.setString("secret_concurrent", forType: .string)
+            _ = concealedConcurrent.setData(Data(), forType: PasteboardGuard.concealedType)
+            try check(testPb.writeObjects([concealedConcurrent]), "pb seed concealed for concurrent changeCount reject")
+            try check(try linearPasteSync(pbg, "voice_over_concealed_concurrent"), "pb transient over concealed_concurrent")
+            testPb.clearContents()
+            try check(testPb.setString("user_copy_before_clearonly_flush", forType: .string), "pb user copy before clearOnly flush")
+            let ccForeignBeforeClearOnly = testPb.changeCount
+            try check(!pbg.flushPendingRestore(), "pb .clearOnly flush rejected concurrent changeCount change")
+            try check(testPb.changeCount == ccForeignBeforeClearOnly && testPb.string(forType: .string) == "user_copy_before_clearonly_flush", "pb .clearOnly concurrent user copy preserved")
 
             // 4) ConcealedType & external TransientType -> clearOnly; oversize (>maxSnapshotBytes) -> nil snap & still pastes
             testPb.clearContents()
