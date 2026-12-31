@@ -2897,6 +2897,7 @@ class VoiceInputDaemon:
         sync_main_if_silent: bool = False,
         clear_recording: bool = False,
         clear_stopping: bool = False,
+        startup_reopen_count: int = 0,
     ) -> dict[str, Any]:
         err, err_reason, err_hud_state, err_hud_dur, err_hud_text = classify_capture_error(
             exc,
@@ -2922,8 +2923,21 @@ class VoiceInputDaemon:
             if err_reason:
                 lr["skipped_reason"] = err_reason
             raw_reopen = getattr(exc, "startup_reopen_count", 0)
-            if isinstance(raw_reopen, int) and not isinstance(raw_reopen, bool) and raw_reopen > 0:
-                lr["startup_reopen_count"] = raw_reopen
+            exc_reopen = (
+                raw_reopen
+                if isinstance(raw_reopen, int) and not isinstance(raw_reopen, bool) and raw_reopen > 0
+                else 0
+            )
+            passed_reopen = (
+                startup_reopen_count
+                if isinstance(startup_reopen_count, int)
+                and not isinstance(startup_reopen_count, bool)
+                and startup_reopen_count > 0
+                else 0
+            )
+            eff_reopen = max(exc_reopen, passed_reopen)
+            if eff_reopen > 0:
+                lr["startup_reopen_count"] = eff_reopen
             lr_snap = self._record_result_locked(lr)
             err_state = self._recompute_state_locked()
         self._append_diag(lr_snap)
@@ -4327,6 +4341,7 @@ class VoiceInputDaemon:
                 restore_main_if_needed=True,
                 sync_main_if_silent=not started_silent,
                 clear_stopping=True,
+                startup_reopen_count=startup_reopen_count,
             )
 
         task = _QueuedUtterance(

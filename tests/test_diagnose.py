@@ -156,6 +156,15 @@ class TestDiagnoseStartupFields(unittest.TestCase):
         self.assertNotIn("startup_reopen_count", clean_bad)
         self.assertNotIn("startup_nonzero_timeout", clean_bad)
 
+        # startup_reopen_count strictly enforces positive non-bool integers (sparse contract)
+        for bad_reopen in (None, False, True, 0, -1, 1.0, 1.5, "1"):
+            cleaned = _sanitize_diag_record({"startup_reopen_count": bad_reopen}, lambda s: s)
+            self.assertNotIn("startup_reopen_count", cleaned, msg=f"bad_reopen={bad_reopen!r}")
+        self.assertEqual(
+            _sanitize_diag_record({"startup_reopen_count": 2}, lambda s: s).get("startup_reopen_count"),
+            2,
+        )
+
     def test_build_pipeline_summary_sparse_startup_fields(self) -> None:
         res = PipelineResult(seq_id=1, ok=True, audio_source="avfoundation", final_text="hi")
         s_normal = build_pipeline_summary(

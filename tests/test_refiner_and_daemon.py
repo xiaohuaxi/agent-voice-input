@@ -8351,9 +8351,11 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
     def test_wsl_wasapi_startup_reopen_count_diag_success_and_failure(self) -> None:
         import base64
         import struct
+        from unittest import mock
         from agent_voice_input.audio_proc import pack_pcm16_mono_wav
         from agent_voice_input.config import AudioConfig, HotkeyConfig, RefinerConfig
         from agent_voice_input.diagnose import DIAG_FILENAME
+        from agent_voice_input.platform_common import _ShimWriteTimeout
         from agent_voice_input.platform_wsl import WslPlatform
 
         voiced_wav = pack_pcm16_mono_wav(struct.pack("<6400h", *([6000 if (i % 8 < 4) else -6000 for i in range(6400)])))
@@ -8493,6 +8495,36 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 r_fail0 = daemon.handle_trigger("toggle", win)
                 self.assertFalse(r_fail0["ok"])
                 self.assertFalse(pulse_called)
+
+                # 6) ok=True with startup_reopen_count=1, then stop_recording() raises _ShimWriteTimeout(not_sent)
+                #    -> failure diag record MUST retain startup_reopen_count=1
+                wplat._shim_rpc({"cmd": "set_mode", "mode": "ok_reopen"}, timeout_sec=2.0)
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                self.assertEqual(wplat.startup_stats(), {"reopen_count": 1})
+                daemon._last_trigger_ts = -1e9
+                with mock.patch.object(
+                    wplat,
+                    "stop_recording",
+                    side_effect=_ShimWriteTimeout("stop write timed out before send", write_status="not_sent"),
+                ):
+                    r_stop_fail = daemon.handle_trigger("toggle", win)
+                self.assertFalse(r_stop_fail["ok"])
+
+                # 7) Next clean recording after failed stop MUST NOT inherit prior startup_reopen_count
+                wplat._shim_rpc({"cmd": "set_mode", "mode": "ok_clean"}, timeout_sec=2.0)
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                self.assertEqual(wplat.startup_stats(), {})
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(
+                            lambda: daemon.state == "idle" and daemon._active_workers == 0 and not daemon._pipeline_tasks,
+                            timeout=3.0,
+                        )
+                    )
             finally:
                 daemon.close()
 
@@ -8501,7 +8533,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 for ln in (rt / DIAG_FILENAME).read_text(encoding="utf-8").splitlines()
                 if ln.strip()
             ]
-            self.assertEqual(len(lines), 5)
+            self.assertEqual(len(lines), 7)
             self.assertTrue(lines[0]["ok"])
             self.assertEqual(lines[0]["startup_reopen_count"], 1)
             self.assertFalse(lines[1]["ok"])
@@ -8513,6 +8545,10 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
             self.assertNotIn("startup_reopen_count", lines[3])
             self.assertFalse(lines[4]["ok"])
             self.assertNotIn("startup_reopen_count", lines[4])
+            self.assertFalse(lines[5]["ok"])
+            self.assertEqual(lines[5]["startup_reopen_count"], 1)
+            self.assertTrue(lines[6]["ok"])
+            self.assertNotIn("startup_reopen_count", lines[6])
 
     def test_v091_noop_passthrough_telemetry_openrouter_refiner_cache_and_pipeline_single_hop(self) -> None:
         from unittest import mock

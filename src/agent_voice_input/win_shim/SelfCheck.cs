@@ -233,6 +233,17 @@ public static partial class VoiceWinShim {
             throw new InvalidOperationException("WasapiStartupReopen: remaining at t=6000ms must clamp to 0");
         if (ComputeWasapiStartupRemainingMs(baseTick, baseTick + swFreq * 9L) != 0L)
             throw new InvalidOperationException("WasapiStartupReopen: remaining past budget must clamp to 0");
+
+        // 7. Post-backoff recheck aborts reopen when initial endpoint turned inactive during backoff
+        string postErr;
+        if (!ShouldProceedWasapiStartupReopenAfterBackoff(false, true, out postErr) || !string.IsNullOrEmpty(postErr))
+            throw new InvalidOperationException("WasapiStartupReopen: active endpoint after backoff must proceed");
+        if (ShouldProceedWasapiStartupReopenAfterBackoff(false, false, out postErr) || postErr != "no_mic:wasapi_endpoint_inactive")
+            throw new InvalidOperationException("WasapiStartupReopen: inactive endpoint after backoff must abort with endpoint_inactive");
+        if (ShouldProceedWasapiStartupReopenAfterBackoff(true, true, out postErr) || postErr != "mic_busy:wasapi_aborted")
+            throw new InvalidOperationException("WasapiStartupReopen: aborted after backoff (active) must return wasapi_aborted");
+        if (ShouldProceedWasapiStartupReopenAfterBackoff(true, false, out postErr) || postErr != "mic_busy:wasapi_aborted")
+            throw new InvalidOperationException("WasapiStartupReopen: aborted after backoff (inactive) must return wasapi_aborted");
     }
 
     private sealed class MemClipStore : IClipStore {

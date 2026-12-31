@@ -1494,6 +1494,43 @@ def _is_unique_audio_device_name(st: Mapping[str, Any], uid: str, name: str) -> 
     )
 
 
+def _resolve_unique_named_input_uid(st: Mapping[str, Any], dev_spec: str) -> tuple[str, str, bool]:
+    """Resolve an explicit non-default macOS device name to a unique CoreAudio UID.
+
+    Numeric indices (e.g. ``"0"``) and duplicate/prefix-colliding names cannot be reliably
+    bound to a CoreAudio UID across AVFoundation re-enumeration, so they return empty.
+    """
+    name = dev_spec.lstrip(":").strip()
+    if not name or name.lower() == "default" or name.isdigit() or ":" in name:
+        return "", "", False
+    if st.get("hal_ok") is False or st.get("list_complete") is False:
+        return "", "", False
+    raw_uid_names = st.get("uid_names")
+    if not isinstance(raw_uid_names, Mapping):
+        return "", "", False
+    raw_alive = st.get("alive_uids")
+    alive_set = (
+        {str(u).strip() for u in raw_alive if str(u).strip()}
+        if isinstance(raw_alive, (list, tuple, set, frozenset))
+        else None
+    )
+    matches: list[str] = []
+    for raw_uid, raw_name in raw_uid_names.items():
+        uid = str(raw_uid or "").strip()
+        if not uid:
+            continue
+        if alive_set is not None and uid not in alive_set:
+            continue
+        if str(raw_name or "").strip() == name:
+            matches.append(uid)
+    if len(matches) != 1:
+        return "", "", False
+    matched_uid = matches[0]
+    if not _is_unique_audio_device_name(st, matched_uid, name):
+        return "", "", False
+    return matched_uid, name, True
+
+
 class MacOSPlatform(JsonlShimMixin):
     _shim_graceful = True
     _shim_ready_timeout = 10.0
@@ -1535,6 +1572,7 @@ class MacOSPlatform(JsonlShimMixin):
         self._default_input_name: str = ""
         self._default_input_name_unique: bool = False
         self._alive_input_uids: set[str] = set()
+        self._input_uid_names: dict[str, str] | None = None
         self._mic_auth: str = ""
         self._has_graphic_session: bool | None = None
         self._is_remote_session: bool | None = None
@@ -1695,6 +1733,16 @@ class MacOSPlatform(JsonlShimMixin):
         default_uid = str(st.get("default_uid") or "").strip()
         default_name = str(st.get("default_name") or "").strip()
         default_unique = _is_unique_audio_device_name(st, default_uid, default_name)
+        raw_uid_names = st.get("uid_names")
+        uid_names = (
+            {
+                str(u).strip(): str(n or "").strip()
+                for u, n in raw_uid_names.items()
+                if str(u).strip()
+            }
+            if isinstance(raw_uid_names, Mapping)
+            else None
+        )
         has_perm_fields = any(k in st for k in ("mic_auth", "has_graphic_session", "is_remote_session"))
         mic_auth = str(st.get("mic_auth") or "").strip().lower()
         raw_graphic = st.get("has_graphic_session")
@@ -1718,6 +1766,12 @@ class MacOSPlatform(JsonlShimMixin):
             self._default_input_name = default_name
             self._default_input_name_unique = default_unique
             self._alive_input_uids = alive_uids
+            if uid_names is not None:
+                self._input_uid_names = uid_names
+            elif self._input_uid_names is not None:
+                self._input_uid_names = {
+                    u: n for u, n in self._input_uid_names.items() if u in alive_uids
+                }
             if has_perm_fields:
                 self._mic_auth = mic_auth
                 self._has_graphic_session = has_graphic
@@ -3441,6 +3495,19 @@ class MacOSPlatform(JsonlShimMixin):
             except OSError:
                 pass
 
+    def _read_trusted_default_input_cache(self) -> tuple[str, str, bool, bool]:
+        """Return latest trusted default input ``(uid, name, unique, in_alive)`` outside ``_rec_cond``."""
+        with self._audio_cache_lock:
+            if not (self._audio_status_known and self._hal_ok and self._default_input_uid):
+                return "", "", False, False
+            uid = self._default_input_uid
+            return (
+                uid,
+                self._default_input_name,
+                bool(self._default_input_name_unique and self._list_complete),
+                bool(uid in self._alive_input_uids),
+            )
+
     def _check_selected_input_disconnected(
         self,
         *,
@@ -3471,6 +3538,8 @@ class MacOSPlatform(JsonlShimMixin):
     def _snapshot_audio_gate_from_live(
         self,
         live_st: dict[str, Any] | None,
+        *,
+        allow_untrusted_hal_no_mic: bool = True,
     ) -> tuple[bool, dict[str, Any], str, str, bool, set[str]]:
         """Evaluate live or cached CoreAudio snapshot and enforce fail-fast input/permission gates.
 
@@ -3500,6 +3569,7 @@ class MacOSPlatform(JsonlShimMixin):
                         "hal_ok": hal_ok,
                         "list_complete": list_complete,
                         "has_input": has_in,
+                        "alive_uids": sorted(alive),
                         "mic_auth": self._mic_auth,
                         "has_graphic_session": self._has_graphic_session,
                         "is_remote_session": self._is_remote_session,
@@ -3507,13 +3577,15 @@ class MacOSPlatform(JsonlShimMixin):
                     if known
                     else {}
                 )
+                if known and self._input_uid_names is not None:
+                    eff_st["uid_names"] = dict(self._input_uid_names)
         if known and hal_ok and not has_in:
             self.last_audio_error = "coreaudio_no_input_device"
             raise NoMicrophoneError("no microphone input device available on macOS")
         if (perm_err := classify_macos_mic_permission(eff_st, self.env)) is not None:
             self.last_audio_error = "macos_mic_permission"
             raise perm_err
-        if known and not has_in:
+        if known and not has_in and (hal_ok or allow_untrusted_hal_no_mic):
             self.last_audio_error = "coreaudio_no_input_device"
             raise NoMicrophoneError("no microphone input device available on macOS")
         return known, eff_st, def_uid, def_name, def_uniq, alive
@@ -3601,6 +3673,11 @@ class MacOSPlatform(JsonlShimMixin):
                     locked_uid = def_uid
                     locked_name = def_name
                     locked_name_unique = def_uniq
+                    had_locked_uid_in_alive = bool(locked_uid and locked_uid in init_alive)
+                else:
+                    locked_uid, locked_name, locked_name_unique = _resolve_unique_named_input_uid(
+                        eff_st, self.audio_dev
+                    )
                     had_locked_uid_in_alive = bool(locked_uid and locked_uid in init_alive)
 
         # Phase 1: check cached device state outside _rec_cond, then register in-flight spawn under _rec_cond.
@@ -3741,9 +3818,12 @@ class MacOSPlatform(JsonlShimMixin):
                 )
 
                 # Single-shot soft reopen when Attempt 0 degrades on an active all-zero AVFoundation stream.
+                # Non-default devices must resolve uniquely to a CoreAudio UID via uid_names so disconnect
+                # gating can prevent silent mic switching (numeric indices / duplicate names skip reopen).
                 can_eval_reopen = (
                     not is_loopback
                     and isinstance(rec_obj, FfmpegWavRecorder)
+                    and (is_default_dev or bool(locked_uid))
                     and initial_mic_auth != "not_determined"
                     and init_is_remote_session is not True
                     and init_has_graphic_session is not False
@@ -3765,49 +3845,92 @@ class MacOSPlatform(JsonlShimMixin):
 
                     if cancel_token is not None:
                         cancel_token.checkpoint()
-                    rpc_budget = min(
-                        MACOS_STARTUP_REOPEN_AUDIO_QUERY_TIMEOUT_SEC,
-                        max(0.05, overall_deadline - time.monotonic() - MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC),
-                    )
-                    re_live_st = (
-                        self._query_live_audio_status(timeout_sec=rpc_budget, cancel_token=cancel_token)
-                        if (not self._shim_disabled and not self._closed)
-                        else None
-                    )
-                    if cancel_token is not None:
-                        cancel_token.checkpoint()
                     with self._rec_cond:
                         keep_existing = (
-                            self._closed
+                            (cancel_token is not None and cancel_token.is_cancelled())
+                            or self._closed
                             or self._rec_gen != start_gen
                             or self._pending_stop_gen == start_gen
                             or session.aborted
                             or session.rec is not rec_obj
                         )
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
+                    re_live_st: dict[str, Any] | None = None
                     if not keep_existing:
-                        re_known, _re_eff_st, re_def_uid, re_def_name, re_def_uniq, re_alive = (
-                            self._snapshot_audio_gate_from_live(re_live_st)
+                        rpc_budget = min(
+                            MACOS_STARTUP_REOPEN_AUDIO_QUERY_TIMEOUT_SEC,
+                            max(0.05, overall_deadline - time.monotonic() - MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC),
                         )
-                        if is_default_dev and re_known and re_def_uid and re_def_uid != locked_uid:
-                            new_locked_uid = re_def_uid
-                            new_locked_name = re_def_name
-                            new_locked_name_unique = re_def_uniq
-                            new_had_locked_uid_in_alive = bool(re_def_uid in re_alive)
-                        else:
-                            disc_re, has_in_re, _ = self._check_selected_input_disconnected(
-                                locked_uid=locked_uid,
-                                had_locked_uid_in_alive=had_locked_uid_in_alive,
-                                has_known_input=has_known_input,
+                        re_live_st = (
+                            self._query_live_audio_status(timeout_sec=rpc_budget, cancel_token=cancel_token)
+                            if (not self._shim_disabled and not self._closed)
+                            else None
+                        )
+                        if cancel_token is not None:
+                            cancel_token.checkpoint()
+                        with self._rec_cond:
+                            keep_existing = (
+                                self._closed
+                                or self._rec_gen != start_gen
+                                or self._pending_stop_gen == start_gen
+                                or session.aborted
+                                or session.rec is not rec_obj
                             )
-                            if disc_re:
-                                self.last_audio_error = "coreaudio_device_disconnected"
-                                if not has_in_re:
-                                    raise NoMicrophoneError("no microphone input device available on macOS")
-                                raise MicrophoneUnavailableError(
-                                    "selected microphone disconnected before capture start",
-                                    reason_code="mic_unavailable",
-                                    hud_state="mic_unavailable",
+                    if not keep_existing:
+                        re_known, re_eff_st, re_def_uid, re_def_name, re_def_uniq, re_alive = (
+                            self._snapshot_audio_gate_from_live(
+                                re_live_st,
+                                allow_untrusted_hal_no_mic=False,
+                            )
+                        )
+                        re_mic_auth = str(re_eff_st.get("mic_auth") or "").strip().lower()
+                        if (
+                            (re_known and re_eff_st.get("hal_ok") is False)
+                            or re_mic_auth == "not_determined"
+                            or re_eff_st.get("is_remote_session") is True
+                            or re_eff_st.get("has_graphic_session") is False
+                        ):
+                            keep_existing = True
+                        else:
+                            if is_default_dev:
+                                if re_known and re_def_uid and re_def_uid != locked_uid:
+                                    new_locked_uid = re_def_uid
+                                    new_locked_name = re_def_name
+                                    new_locked_name_unique = re_def_uniq
+                                    new_had_locked_uid_in_alive = bool(re_def_uid in re_alive)
+                                else:
+                                    c_uid, c_name, c_uniq, c_in_alive = (
+                                        self._read_trusted_default_input_cache()
+                                    )
+                                    if c_uid and c_uid != locked_uid:
+                                        new_locked_uid = c_uid
+                                        new_locked_name = c_name
+                                        new_locked_name_unique = c_uniq
+                                        new_had_locked_uid_in_alive = c_in_alive
+                            if not new_locked_uid:
+                                disc_re, has_in_re, _ = self._check_selected_input_disconnected(
+                                    locked_uid=locked_uid,
+                                    had_locked_uid_in_alive=had_locked_uid_in_alive,
+                                    has_known_input=has_known_input,
                                 )
+                                if disc_re:
+                                    self.last_audio_error = "coreaudio_device_disconnected"
+                                    if not has_in_re:
+                                        raise NoMicrophoneError("no microphone input device available on macOS")
+                                    raise MicrophoneUnavailableError(
+                                        "selected microphone disconnected before capture start",
+                                        reason_code="mic_unavailable",
+                                        hud_state="mic_unavailable",
+                                    )
+                                if not is_default_dev and re_known and (
+                                    re_eff_st.get("list_complete") is False
+                                    or (
+                                        isinstance(re_eff_st.get("uid_names"), Mapping)
+                                        and not _is_unique_audio_device_name(re_eff_st, locked_uid, locked_name)
+                                    )
+                                ):
+                                    keep_existing = True
 
                     if not keep_existing:
                         with self._rec_cond:
@@ -3866,6 +3989,18 @@ class MacOSPlatform(JsonlShimMixin):
                         # _stopping=True and callbacks clear before termination), keeping
                         # _spawning_recs[start_gen] registered until single-point arbitration.
                         old_wav = rec_obj.stop(drain_sec=0.0)
+                        rec1_stats = self._read_session_startup_stats(session)
+                        if is_default_dev:
+                            # Refresh latest trusted default-input identity outside _rec_cond so a
+                            # default-device switch during grace/stop binds rec_2 to the new device.
+                            c_uid, c_name, c_uniq, c_in_alive = (
+                                self._read_trusted_default_input_cache()
+                            )
+                            if c_uid:
+                                new_locked_uid = c_uid
+                                new_locked_name = c_name
+                                new_locked_name_unique = c_uniq
+                                new_had_locked_uid_in_alive = c_in_alive
                         reopen_action = "start_rec2"
                         with self._rec_cond:
                             if cancel_token is not None and cancel_token.is_cancelled():
@@ -3890,7 +4025,7 @@ class MacOSPlatform(JsonlShimMixin):
                                     session.pcm.extend(old_wav[44:])
                                 session.active = False
                                 self._cur_session = session
-                                self._last_startup_stats = self._read_session_startup_stats(session)
+                                self._last_startup_stats = rec1_stats
                                 deferred_silence_state = ""
                                 defer_silence = False
                                 self._spawning_recs.pop(start_gen, None)

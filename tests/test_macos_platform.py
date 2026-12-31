@@ -12282,6 +12282,7 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
         audio_status: dict[str, Any] | None = None,
         rpc_side_effect: Any = None,
         audio_dev: str = "",
+        tail_drain_sec: float = 0.0,
     ) -> MacOSPlatform:
         default_st = {
             "hal_ok": True,
@@ -12299,7 +12300,7 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
         }
         if audio_status is not None:
             default_st.update(audio_status)
-        cfg = Config(audio=AudioConfig(tail_drain_sec=0.0, macos_device=audio_dev))
+        cfg = Config(audio=AudioConfig(tail_drain_sec=tail_drain_sec, macos_device=audio_dev))
         plat = MacOSPlatform(cfg, env={"HOME": str(tmp)}, cache_dir=tmp / "cache")
         plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
         if rpc_side_effect is not None:
@@ -12712,37 +12713,186 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                 "    time.sleep(0.01)\n"
             )
 
-            # 1) CancelToken during grace window
+            # 1a) CancelToken inside the grace-window polling loop (_rec_cond.wait after 2nd RPC)
+            pid1a_file = tmp / "rec1a.pid"
+            slow_zero_pid_src = (
+                "import os, pathlib, time\n"
+                f"pathlib.Path({str(pid1a_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "dl = time.monotonic() + 10.0\n"
+                "while time.monotonic() < dl:\n"
+                "    os.write(1, b'\\x00' * 320)\n"
+                "    time.sleep(0.01)\n"
+            )
             plat1 = self._make_reopen_test_platform(tmp)
-            plat1._ff_rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", slow_zero_src])
+            spawn_n1 = 0
+
+            def _factory1(_f: str, _s: str) -> list[str]:
+                nonlocal spawn_n1
+                spawn_n1 += 1
+                return [sys.executable, "-u", "-c", slow_zero_pid_src]
+
+            plat1._ff_rec = FfmpegWavRecorder(cmd_factory=_factory1)
             tok1 = CancelToken()
-            entered_recheck = threading.Event()
+            entered_grace_wait = threading.Event()
             orig_query = plat1._query_live_audio_status
             q_calls = 0
 
-            def _hook_query_cancel(*a: Any, **kw: Any) -> dict[str, Any] | None:
+            def _hook_query_count(*a: Any, **kw: Any) -> dict[str, Any] | None:
                 nonlocal q_calls
                 q_calls += 1
-                res = orig_query(*a, **kw)
-                if q_calls == 2:
-                    entered_recheck.set()
-                    tok1.cancel("user_cancel")
-                return res
+                return orig_query(*a, **kw)
 
-            plat1._query_live_audio_status = _hook_query_cancel  # type: ignore[method-assign]
+            orig_cond_wait1 = plat1._rec_cond.wait
+
+            def _spy_grace_wait(*a: Any, **kw: Any) -> bool:
+                if q_calls >= 2 and not entered_grace_wait.is_set():
+                    entered_grace_wait.set()
+                    threading.Thread(
+                        target=lambda: tok1.cancel("grace_poll_cancel"),
+                        daemon=True,
+                    ).start()
+                return orig_cond_wait1(*a, **kw)
+
+            plat1._query_live_audio_status = _hook_query_count  # type: ignore[method-assign]
             try:
-                with mock.patch("agent_voice_input.platform_macos.MACOS_STARTUP_NONZERO_TIMEOUT_SEC", 0.12):
+                with (
+                    mock.patch("agent_voice_input.platform_macos.MACOS_STARTUP_NONZERO_TIMEOUT_SEC", 0.12),
+                    mock.patch.object(plat1._rec_cond, "wait", side_effect=_spy_grace_wait),
+                ):
                     with self.assertRaises(OperationCancelled):
                         plat1.start_recording(rt, seq_id=501, cancel_token=tok1)
-                self.assertTrue(entered_recheck.is_set())
+                self.assertTrue(entered_grace_wait.is_set())
+                self.assertEqual(spawn_n1, 1)
                 self.assertEqual(plat1._spawning_recs, {})
                 self.assertFalse(plat1.is_recording)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid1a_file.read_text(encoding="utf-8").strip()), 0)
             finally:
                 plat1.close()
 
+            # 1b) Order Y Collision #1: CancelToken during rec_1.stop(drain_sec=0.0) -> OperationCancelled, rec_2 never started
+            orig_stop_cls = FfmpegWavRecorder.stop
+            plat1b = self._make_reopen_test_platform(tmp)
+            spawn_n1b = 0
+
+            def _factory1b(_f: str, _s: str) -> list[str]:
+                nonlocal spawn_n1b
+                spawn_n1b += 1
+                return [sys.executable, "-u", "-c", burst_src]
+
+            plat1b._ff_rec = FfmpegWavRecorder(cmd_factory=_factory1b)
+            tok1b = CancelToken()
+            in_stop_1b = threading.Event()
+            allow_stop_1b = threading.Event()
+
+            def _spy_stop_1b(rec_self: FfmpegWavRecorder, *, drain_sec: float = 0.0) -> bytes:
+                if not in_stop_1b.is_set():
+                    in_stop_1b.set()
+                    allow_stop_1b.wait(timeout=3.0)
+                return orig_stop_cls(rec_self, drain_sec=drain_sec)
+
+            exc_1b: list[BaseException] = []
+
+            def _bg_start_1b() -> None:
+                try:
+                    plat1b.start_recording(rt, seq_id=5011, cancel_token=tok1b)
+                except BaseException as exc:
+                    exc_1b.append(exc)
+
+            try:
+                with mock.patch.object(FfmpegWavRecorder, "stop", autospec=True, side_effect=_spy_stop_1b):
+                    th_s1b = threading.Thread(target=_bg_start_1b, daemon=True)
+                    th_s1b.start()
+                    self.assertTrue(in_stop_1b.wait(timeout=3.0))
+                    tok1b.cancel("cancel_during_rec1_stop")
+                    allow_stop_1b.set()
+                    th_s1b.join(timeout=3.0)
+                self.assertEqual(len(exc_1b), 1)
+                self.assertIsInstance(exc_1b[0], OperationCancelled)
+                self.assertEqual(spawn_n1b, 1)
+                self.assertEqual(plat1b._spawning_recs, {})
+                self.assertFalse(plat1b.is_recording)
+            finally:
+                plat1b.close()
+
+            # 1c) Dynamic _abort_on_cancel targeting rec_2 while rec_2.start() is blocked waiting for first byte
+            rec2_pid_file = tmp / "rec2_block.pid"
+            rec2_pid_tmp = tmp / "rec2_block.pid.tmp"
+            rec2_block_src = (
+                "import os, pathlib, time\n"
+                f"p_tmp = pathlib.Path({str(rec2_pid_tmp)!r})\n"
+                f"p_dst = pathlib.Path({str(rec2_pid_file)!r})\n"
+                "p_tmp.write_text(str(os.getpid()), encoding='utf-8')\n"
+                "os.replace(p_tmp, p_dst)\n"
+                "time.sleep(15.0)\n"
+            )
+            plat1c = self._make_reopen_test_platform(tmp)
+            spawn_n1c = 0
+            created_recs_1c: list[FfmpegWavRecorder] = []
+            orig_new_rec_1c = plat1c._new_recorder
+
+            def _capture_new_rec_1c() -> Any:
+                r = orig_new_rec_1c()
+                created_recs_1c.append(r)
+                return r
+
+            def _factory1c(_f: str, _s: str) -> list[str]:
+                nonlocal spawn_n1c
+                spawn_n1c += 1
+                return [sys.executable, "-u", "-c", burst_src if spawn_n1c == 1 else rec2_block_src]
+
+            aborted_recs_1c: list[Any] = []
+            orig_abort_1c = plat1c._abort_recorder
+
+            def _spy_abort_1c(rec_obj: Any) -> None:
+                aborted_recs_1c.append(rec_obj)
+                orig_abort_1c(rec_obj)
+
+            plat1c._ff_rec = FfmpegWavRecorder(cmd_factory=_factory1c)
+            plat1c._new_recorder = _capture_new_rec_1c  # type: ignore[method-assign]
+            plat1c._abort_recorder = _spy_abort_1c  # type: ignore[method-assign]
+            tok1c = CancelToken()
+            exc_1c: list[BaseException] = []
+
+            def _bg_start_1c() -> None:
+                try:
+                    plat1c.start_recording(rt, seq_id=5012, cancel_token=tok1c)
+                except BaseException as exc:
+                    exc_1c.append(exc)
+
+            try:
+                th_s1c = threading.Thread(target=_bg_start_1c, daemon=True)
+                th_s1c.start()
+                dl_1c = time.monotonic() + 4.0
+                while time.monotonic() < dl_1c:
+                    if rec2_pid_file.is_file() and len(created_recs_1c) == 2:
+                        with plat1c._rec_cond:
+                            if created_recs_1c[1] in plat1c._spawning_recs.values():
+                                break
+                    time.sleep(0.01)
+                self.assertTrue(rec2_pid_file.is_file(), "rec_2 did not start blocking before cancel")
+                self.assertEqual(len(created_recs_1c), 2)
+                pid2 = int(rec2_pid_file.read_text(encoding="utf-8").strip())
+                t_cancel = time.monotonic()
+                tok1c.cancel("cancel_during_rec2_start")
+                th_s1c.join(timeout=3.0)
+                cancel_elapsed = time.monotonic() - t_cancel
+                self.assertFalse(th_s1c.is_alive())
+                self.assertLess(cancel_elapsed, 1.5)
+                self.assertEqual(len(exc_1c), 1)
+                self.assertIsInstance(exc_1c[0], OperationCancelled)
+                self.assertIn(created_recs_1c[1], aborted_recs_1c)
+                self.assertEqual(plat1c._spawning_recs, {})
+                self.assertFalse(plat1c.is_recording)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid2, 0)
+            finally:
+                plat1c.close()
+
             # 2) Order Y Collision #3: _pending_stop_gen == start_gen during rec_1.stop(drain_sec=0.0)
-            # Must NOT start rec_2; puts old_wav[44:] into session.pcm and wakes stop_recording() with drain_sec=0.0!
-            plat2 = self._make_reopen_test_platform(tmp)
+            # With non-zero tail_drain_sec=0.25, must NOT start rec_2, MUST use drain_sec=0.0 on stop_recording(),
+            # and MUST return exact byte-for-byte WAV matching old_wav!
+            plat2 = self._make_reopen_test_platform(tmp, tail_drain_sec=0.25)
             spawn_n2 = 0
 
             def _factory2(_f: str, _s: str) -> list[str]:
@@ -12751,17 +12901,21 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                 return [sys.executable, "-u", "-c", burst_src]
 
             plat2._ff_rec = FfmpegWavRecorder(cmd_factory=_factory2)
-            orig_stop_cls = FfmpegWavRecorder.stop
             in_rec1_stop = threading.Event()
             allow_rec1_stop = threading.Event()
             stop_calls_drain: list[float] = []
+            captured_old_wav: list[bytes] = []
 
             def _spy_stop(rec_self: FfmpegWavRecorder, *, drain_sec: float = 0.0) -> bytes:
                 stop_calls_drain.append(drain_sec)
-                if not in_rec1_stop.is_set():
+                first_call = not in_rec1_stop.is_set()
+                if first_call:
                     in_rec1_stop.set()
                     allow_rec1_stop.wait(timeout=3.0)
-                return orig_stop_cls(rec_self, drain_sec=drain_sec)
+                out_wav = orig_stop_cls(rec_self, drain_sec=drain_sec)
+                if first_call:
+                    captured_old_wav.append(out_wav)
+                return out_wav
 
             stop_result: dict[str, Any] = {}
             start_done2 = threading.Event()
@@ -12798,9 +12952,12 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                     th_stop.join(timeout=3.0)
                 self.assertEqual(spawn_n2, 1)  # rec_2 was NEVER started!
                 self.assertEqual(stop_result.get("src"), "avfoundation")
-                # Returned full all-zero WAV from old_wav[44:]
-                self.assertGreater(len(stop_result.get("wav", b"")), 44 + 16000)
-                # Both rec_1.stop and stop_recording's idempotent stop used drain_sec=0.0
+                # Returned exact full all-zero WAV from old_wav (no duplication or truncation)
+                self.assertEqual(len(captured_old_wav), 1)
+                self.assertGreater(len(captured_old_wav[0]), 44 + 16000)
+                self.assertEqual(stop_result.get("wav"), captured_old_wav[0])
+                # Even with tail_drain_sec=0.25, BOTH rec_1.stop and stop_recording's idempotent stop used drain_sec=0.0
+                self.assertGreaterEqual(len(stop_calls_drain), 2)
                 self.assertTrue(all(d == 0.0 for d in stop_calls_drain))
                 self.assertEqual(plat2._spawning_recs, {})
                 self.assertFalse(plat2.is_recording)
@@ -12939,22 +13096,39 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                         sess.busy = False
                         plat4._rec_cond.notify_all()
 
-                # And if rec_1 was waiting on _spawning_recs before session.rec swapped to rec_2, it must exit cleanly
+                # And if rec_1 was waiting on _spawning_recs before session.rec swapped to rec_2,
+                # deterministically prove the loop-condition identity guard exits even while
+                # _spawning_recs STILL holds sess.gen (zero time.sleep guesswork).
+                rec_1_in_wait = threading.Event()
                 rec_1_wait_done = threading.Event()
+                orig_wait4 = plat4._rec_cond.wait
+
+                def _spy_wait4(*a: Any, **kw: Any) -> bool:
+                    rec_1_in_wait.set()
+                    return orig_wait4(*a, **kw)
+
                 with plat4._rec_cond:
                     plat4._spawning_recs[sess.gen] = rec_1
                     sess.rec = rec_1
-                t_exit = threading.Thread(
-                    target=lambda: (plat4._on_ffmpeg_unexpected_exit(sess, rec_1), rec_1_wait_done.set()),
-                    daemon=True,
-                )
-                t_exit.start()
-                time.sleep(0.02)
-                with plat4._rec_cond:
-                    sess.rec = rec_2
-                    plat4._spawning_recs.pop(sess.gen, None)
-                    plat4._rec_cond.notify_all()
-                self.assertTrue(rec_1_wait_done.wait(timeout=2.0))
+                try:
+                    with mock.patch.object(plat4._rec_cond, "wait", side_effect=_spy_wait4):
+                        t_exit = threading.Thread(
+                            target=lambda: (plat4._on_ffmpeg_unexpected_exit(sess, rec_1), rec_1_wait_done.set()),
+                            daemon=True,
+                        )
+                        t_exit.start()
+                        self.assertTrue(rec_1_in_wait.wait(timeout=2.0))
+                        # Acquiring _rec_cond guarantees t_exit has released it inside orig_wait4.
+                        with plat4._rec_cond:
+                            # Keep sess.gen in _spawning_recs (pointing to rec_2) so ONLY session.rec != rec_1 can wake & exit!
+                            sess.rec = rec_2
+                            plat4._spawning_recs[sess.gen] = rec_2
+                            plat4._rec_cond.notify_all()
+                        self.assertTrue(rec_1_wait_done.wait(timeout=2.0))
+                finally:
+                    with plat4._rec_cond:
+                        plat4._spawning_recs.pop(sess.gen, None)
+                        plat4._rec_cond.notify_all()
                 self.assertTrue(plat4.is_recording)
                 self.assertTrue(rec_2.is_running)
                 self.assertEqual(lost_calls, [])
@@ -13057,6 +13231,593 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                 plat_b.stop_recording(drain=False)
             finally:
                 plat_b.close()
+
+    def test_macos_startup_soft_reopen_non_default_device_identity_gating(self) -> None:
+        """P1-1: Non-default reopen requires unique uid_names match; numeric index / duplicate names skip; unplug raises mic_unavailable."""
+        with tempfile.TemporaryDirectory(prefix="avi-mac-reopen-nondef-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            rt.mkdir()
+            pid_file = tmp / "nondef_rec1.pid"
+            burst_src = (
+                "import os, pathlib, time\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "os.write(1, b'\\x00' * 80000)\n"
+                "dl = time.monotonic() + 10.0\n"
+                "while time.monotonic() < dl:\n"
+                "    os.write(1, b'\\x00' * 320)\n"
+                "    time.sleep(0.01)\n"
+            )
+            voiced_src = (
+                "import os, struct, time\n"
+                "os.write(1, struct.pack('<1600h', *([3500 if (i % 8 < 4) else -3500 for i in range(1600)])))\n"
+                "time.sleep(5.0)\n"
+            )
+
+            # 1) Unique non-default device name -> resolves locked_uid and enables soft reopen
+            st_unique = {
+                "default_uid": "uid-builtin",
+                "default_name": "MacBook Pro Microphone",
+                "default_name_unique": True,
+                "input_count": 2,
+                "alive_uids": ["uid-builtin", "uid-usb"],
+                "uid_names": {"uid-builtin": "MacBook Pro Microphone", "uid-usb": "USB Podcast Mic"},
+            }
+            spawns_1 = 0
+
+            def _fac_1(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_1
+                spawns_1 += 1
+                return [sys.executable, "-u", "-c", burst_src if spawns_1 == 1 else voiced_src]
+
+            plat_u = self._make_reopen_test_platform(tmp, audio_status=st_unique, audio_dev="USB Podcast Mic")
+            plat_u._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_1)
+            try:
+                plat_u.start_recording(rt, seq_id=701)
+                self.assertEqual(spawns_1, 2)
+                self.assertEqual(plat_u.startup_stats().get("reopen_count"), 1)
+                assert plat_u._cur_session is not None
+                self.assertEqual(plat_u._cur_session.active_uid, "uid-usb")
+                self.assertEqual(plat_u._cur_session.active_name, "USB Podcast Mic")
+                self.assertTrue(plat_u._cur_session.active_name_unique)
+                plat_u.stop_recording(drain=False)
+            finally:
+                plat_u.close()
+
+            # 2) Numeric index ("0") -> cannot bind CoreAudio UID -> skips soft reopen
+            spawns_idx = 0
+
+            def _fac_idx(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_idx
+                spawns_idx += 1
+                return [sys.executable, "-u", "-c", burst_src]
+
+            plat_idx = self._make_reopen_test_platform(tmp, audio_status=st_unique, audio_dev="0")
+            plat_idx._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_idx)
+            try:
+                plat_idx.start_recording(rt, seq_id=702)
+                self.assertEqual(spawns_idx, 1)
+                self.assertNotIn("reopen_count", plat_idx.startup_stats())
+                plat_idx.stop_recording(drain=False)
+            finally:
+                plat_idx.close()
+
+            # 3) Duplicate names and prefix-colliding names -> skip soft reopen
+            for dup_label, dup_uid_names, dup_alive in (
+                (
+                    "duplicate_name",
+                    {"uid-usb-1": "USB Mic", "uid-usb-2": "USB Mic"},
+                    ["uid-usb-1", "uid-usb-2"],
+                ),
+                (
+                    "prefix_collision",
+                    {"uid-usb-1": "USB Mic", "uid-usb-2": "USB Mic Pro"},
+                    ["uid-usb-1", "uid-usb-2"],
+                ),
+            ):
+                spawns_dup = 0
+
+                def _fac_dup(_f: str, _s: str) -> list[str]:
+                    nonlocal spawns_dup
+                    spawns_dup += 1
+                    return [sys.executable, "-u", "-c", burst_src]
+
+                plat_dup = self._make_reopen_test_platform(
+                    tmp,
+                    audio_status={
+                        "default_uid": "uid-usb-1",
+                        "default_name": "USB Mic",
+                        "default_name_unique": False,
+                        "input_count": 2,
+                        "alive_uids": dup_alive,
+                        "uid_names": dup_uid_names,
+                    },
+                    audio_dev="USB Mic",
+                )
+                plat_dup._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_dup)
+                try:
+                    plat_dup.start_recording(rt, seq_id=703)
+                    self.assertEqual(spawns_dup, 1, msg=dup_label)
+                    self.assertNotIn("reopen_count", plat_dup.startup_stats(), msg=dup_label)
+                    plat_dup.stop_recording(drain=False)
+                finally:
+                    plat_dup.close()
+
+            # 4) Unplugging uniquely-named non-default device before recheck (while built-in remains) ->
+            #    MUST fail fast with mic_unavailable (never reopen or silently switch to built-in mic)
+            rpc_calls_unplug = 0
+            spawns_unplug = 0
+
+            def _rpc_unplug_nondef(payload: dict[str, Any], timeout_sec: float = 0.8, **_kw: Any) -> dict[str, Any]:
+                nonlocal rpc_calls_unplug
+                if payload.get("cmd") != "audio_status":
+                    return {"ok": True}
+                rpc_calls_unplug += 1
+                base = {
+                    "hal_ok": True,
+                    "list_complete": True,
+                    "has_input": True,
+                    "mic_auth": "authorized",
+                    "has_graphic_session": True,
+                    "is_remote_session": False,
+                }
+                if rpc_calls_unplug == 1:
+                    return {"ok": True, "reply": True, "audio_status": {**base, **st_unique}}
+                return {
+                    "ok": True,
+                    "reply": True,
+                    "audio_status": {
+                        **base,
+                        "default_uid": "uid-builtin",
+                        "default_name": "MacBook Pro Microphone",
+                        "default_name_unique": True,
+                        "input_count": 1,
+                        "alive_uids": ["uid-builtin"],
+                        "uid_names": {"uid-builtin": "MacBook Pro Microphone"},
+                    },
+                }
+
+            def _fac_unplug(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_unplug
+                spawns_unplug += 1
+                return [sys.executable, "-u", "-c", burst_src]
+
+            plat_unplug = self._make_reopen_test_platform(
+                tmp, rpc_side_effect=_rpc_unplug_nondef, audio_dev="USB Podcast Mic"
+            )
+            plat_unplug._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_unplug)
+            try:
+                with self.assertRaises(MicrophoneUnavailableError) as cm_unplug:
+                    plat_unplug.start_recording(rt, seq_id=704)
+                self.assertEqual(cm_unplug.exception.reason_code, "mic_unavailable")
+                self.assertEqual(plat_unplug.last_audio_error, "coreaudio_device_disconnected")
+                self.assertEqual(spawns_unplug, 1)
+                self.assertEqual(plat_unplug._spawning_recs, {})
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text(encoding="utf-8").strip()), 0)
+            finally:
+                plat_unplug.close()
+
+            # 5) Duplicate name appearing mid-startup on recheck -> keeps rec_1 instead of ambiguous reopen
+            rpc_calls_amb = 0
+            spawns_amb = 0
+
+            def _rpc_ambiguous_recheck(payload: dict[str, Any], timeout_sec: float = 0.8, **_kw: Any) -> dict[str, Any]:
+                nonlocal rpc_calls_amb
+                if payload.get("cmd") != "audio_status":
+                    return {"ok": True}
+                rpc_calls_amb += 1
+                base = {
+                    "hal_ok": True,
+                    "list_complete": True,
+                    "has_input": True,
+                    "mic_auth": "authorized",
+                    "has_graphic_session": True,
+                    "is_remote_session": False,
+                }
+                if rpc_calls_amb == 1:
+                    return {"ok": True, "reply": True, "audio_status": {**base, **st_unique}}
+                return {
+                    "ok": True,
+                    "reply": True,
+                    "audio_status": {
+                        **base,
+                        "default_uid": "uid-builtin",
+                        "default_name": "MacBook Pro Microphone",
+                        "default_name_unique": True,
+                        "input_count": 3,
+                        "alive_uids": ["uid-builtin", "uid-usb", "uid-usb-2"],
+                        "uid_names": {
+                            "uid-builtin": "MacBook Pro Microphone",
+                            "uid-usb": "USB Podcast Mic",
+                            "uid-usb-2": "USB Podcast Mic",
+                        },
+                    },
+                }
+
+            def _fac_amb(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_amb
+                spawns_amb += 1
+                return [sys.executable, "-u", "-c", burst_src]
+
+            plat_amb = self._make_reopen_test_platform(
+                tmp, rpc_side_effect=_rpc_ambiguous_recheck, audio_dev="USB Podcast Mic"
+            )
+            plat_amb._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_amb)
+            try:
+                plat_amb.start_recording(rt, seq_id=705)
+                self.assertEqual(spawns_amb, 1)
+                self.assertNotIn("reopen_count", plat_amb.startup_stats())
+                plat_amb.stop_recording(drain=False)
+            finally:
+                plat_amb.close()
+
+    def test_macos_startup_soft_reopen_default_switch_during_stop_refreshes_rec2_uid(self) -> None:
+        """P1-2: Default input switch arriving via audio_devices_changed during grace/rec_1.stop refreshes rec_2 binding."""
+        with tempfile.TemporaryDirectory(prefix="avi-mac-reopen-defsw-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            rt.mkdir()
+            burst_src = (
+                "import os, time\n"
+                "os.write(1, b'\\x00' * 80000)\n"
+                "dl = time.monotonic() + 10.0\n"
+                "while time.monotonic() < dl:\n"
+                "    os.write(1, b'\\x00' * 320)\n"
+                "    time.sleep(0.01)\n"
+            )
+            voiced_src = (
+                "import os, struct, time\n"
+                "os.write(1, struct.pack('<1600h', *([3500 if (i % 8 < 4) else -3500 for i in range(1600)])))\n"
+                "time.sleep(5.0)\n"
+            )
+            orig_stop_cls = FfmpegWavRecorder.stop
+
+            # Case A: Old default A disappears & new default B arrives during rec_1.stop() ->
+            # Phase 2 MUST NOT destroy healthy rec_2 (bound to B)!
+            spawns_a = 0
+
+            def _fac_a(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_a
+                spawns_a += 1
+                return [sys.executable, "-u", "-c", burst_src if spawns_a == 1 else voiced_src]
+
+            plat_a = self._make_reopen_test_platform(
+                tmp,
+                audio_status={
+                    "default_uid": "uid-old-a",
+                    "default_name": "Old Mic A",
+                    "default_name_unique": True,
+                    "alive_uids": ["uid-old-a"],
+                    "uid_names": {"uid-old-a": "Old Mic A"},
+                },
+            )
+            plat_a._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_a)
+            injected_a = [False]
+
+            def _stop_inject_switch_a(rec_self: FfmpegWavRecorder, *, drain_sec: float = 0.0) -> bytes:
+                out = orig_stop_cls(rec_self, drain_sec=drain_sec)
+                if not injected_a[0]:
+                    injected_a[0] = True
+                    plat_a._on_shim_internal_event(
+                        {
+                            "event": "audio_devices_changed",
+                            "hal_ok": True,
+                            "list_complete": True,
+                            "has_input": True,
+                            "default_uid": "uid-bt-b",
+                            "default_name": "AirPods B",
+                            "default_name_unique": True,
+                            "alive_uids": ["uid-bt-b"],
+                            "uid_names": {"uid-bt-b": "AirPods B"},
+                        }
+                    )
+                return out
+
+            try:
+                with mock.patch.object(FfmpegWavRecorder, "stop", autospec=True, side_effect=_stop_inject_switch_a):
+                    plat_a.start_recording(rt, seq_id=801)
+                self.assertEqual(spawns_a, 2)
+                self.assertTrue(plat_a.is_recording)
+                assert plat_a._cur_session is not None
+                self.assertEqual(plat_a._cur_session.active_uid, "uid-bt-b")
+                self.assertEqual(plat_a._cur_session.active_name, "AirPods B")
+                self.assertTrue(plat_a._cur_session.active_name_unique)
+                self.assertEqual(plat_a.startup_stats().get("reopen_count"), 1)
+                plat_a.stop_recording(drain=False)
+            finally:
+                plat_a.close()
+
+            # Case B: Both A & B alive during switch, then A unplugged AFTER commit -> B stays recording (zero false disconnect)
+            spawns_b = 0
+
+            def _fac_b(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_b
+                spawns_b += 1
+                return [sys.executable, "-u", "-c", burst_src if spawns_b == 1 else voiced_src]
+
+            plat_b = self._make_reopen_test_platform(
+                tmp,
+                audio_status={
+                    "default_uid": "uid-old-a",
+                    "default_name": "Old Mic A",
+                    "default_name_unique": True,
+                    "alive_uids": ["uid-old-a"],
+                    "uid_names": {"uid-old-a": "Old Mic A"},
+                },
+            )
+            plat_b._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_b)
+            lost_calls_b: list[int | None] = []
+            plat_b.set_recorder_lost_callback(lambda seq: lost_calls_b.append(seq))
+            injected_b = [False]
+
+            def _stop_inject_switch_b(rec_self: FfmpegWavRecorder, *, drain_sec: float = 0.0) -> bytes:
+                out = orig_stop_cls(rec_self, drain_sec=drain_sec)
+                if not injected_b[0]:
+                    injected_b[0] = True
+                    plat_b._on_shim_internal_event(
+                        {
+                            "event": "audio_devices_changed",
+                            "hal_ok": True,
+                            "list_complete": True,
+                            "has_input": True,
+                            "default_uid": "uid-bt-b",
+                            "default_name": "AirPods B",
+                            "default_name_unique": True,
+                            "alive_uids": ["uid-old-a", "uid-bt-b"],
+                            "uid_names": {"uid-old-a": "Old Mic A", "uid-bt-b": "AirPods B"},
+                        }
+                    )
+                return out
+
+            try:
+                with mock.patch.object(FfmpegWavRecorder, "stop", autospec=True, side_effect=_stop_inject_switch_b):
+                    plat_b.start_recording(rt, seq_id=802)
+                assert plat_b._cur_session is not None
+                self.assertEqual(plat_b._cur_session.active_uid, "uid-bt-b")
+                # Now unplug old device A -> must NOT kill active recording on B!
+                plat_b._on_shim_internal_event(
+                    {
+                        "event": "audio_devices_changed",
+                        "hal_ok": True,
+                        "list_complete": True,
+                        "has_input": True,
+                        "default_uid": "uid-bt-b",
+                        "default_name": "AirPods B",
+                        "default_name_unique": True,
+                        "alive_uids": ["uid-bt-b"],
+                        "uid_names": {"uid-bt-b": "AirPods B"},
+                    }
+                )
+                self.assertTrue(plat_b.is_recording)
+                self.assertEqual(lost_calls_b, [])
+                plat_b.stop_recording(drain=False)
+            finally:
+                plat_b.close()
+
+    def test_macos_startup_soft_reopen_recheck_hal_error_and_pre_rpc_gates(self) -> None:
+        """P1-3 (hal_ok=False preserves live stream but keeps TCC check), P2-2 (pre-RPC pending_stop skip), P2-3 (re_eff_st skip gates)."""
+        with tempfile.TemporaryDirectory(prefix="avi-mac-reopen-hal-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            rt.mkdir()
+            pid_file = tmp / "hal_rec1.pid"
+            # Emits zeros past shortened 0.12s nonzero timeout, then turns voiced while recheck RPC runs
+            recover_gate = tmp / "emit_voiced.gate"
+            recovering_src = (
+                "import os, pathlib, struct, time\n"
+                f"gate = pathlib.Path({str(recover_gate)!r})\n"
+                "dl = time.monotonic() + 10.0\n"
+                "while time.monotonic() < dl and not gate.exists():\n"
+                "    os.write(1, b'\\x00' * 320)\n"
+                "    time.sleep(0.01)\n"
+                "os.write(1, struct.pack('<1600h', *([3500 if (i % 8 < 4) else -3500 for i in range(1600)])))\n"
+                "time.sleep(5.0)\n"
+            )
+            burst_src = (
+                "import os, pathlib, time\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "os.write(1, b'\\x00' * 80000)\n"
+                "dl = time.monotonic() + 10.0\n"
+                "while time.monotonic() < dl:\n"
+                "    os.write(1, b'\\x00' * 320)\n"
+                "    time.sleep(0.01)\n"
+            )
+            base_ok = {
+                "hal_ok": True,
+                "list_complete": True,
+                "has_input": True,
+                "input_count": 1,
+                "default_uid": "uid-mic",
+                "default_name": "Built-in Mic",
+                "default_name_unique": True,
+                "alive_uids": ["uid-mic"],
+                "uid_names": {"uid-mic": "Built-in Mic"},
+                "mic_auth": "authorized",
+                "has_graphic_session": True,
+                "is_remote_session": False,
+            }
+
+            # 1) P1-3a: Recheck returns hal_ok=False, has_input=False, mic_auth="authorized" while rec_1 recovers ->
+            #    MUST keep live rec_1 without raising NoMicrophoneError!
+            rpc_n1 = 0
+            spawns_1 = 0
+
+            def _rpc_hal_fail_auth(payload: dict[str, Any], timeout_sec: float = 0.8, **_kw: Any) -> dict[str, Any]:
+                nonlocal rpc_n1
+                if payload.get("cmd") != "audio_status":
+                    return {"ok": True}
+                rpc_n1 += 1
+                if rpc_n1 == 1:
+                    return {"ok": True, "reply": True, "audio_status": dict(base_ok)}
+                # Trigger rec_1 to start emitting voiced PCM while transient HAL failure occurs
+                recover_gate.write_text("go", encoding="utf-8")
+                return {
+                    "ok": True,
+                    "reply": True,
+                    "audio_status": {
+                        "hal_ok": False,
+                        "list_complete": False,
+                        "has_input": False,
+                        "input_count": 0,
+                        "alive_uids": [],
+                        "mic_auth": "authorized",
+                        "has_graphic_session": True,
+                        "is_remote_session": False,
+                    },
+                }
+
+            def _fac_1(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_1
+                spawns_1 += 1
+                return [sys.executable, "-u", "-c", recovering_src]
+
+            plat_1 = self._make_reopen_test_platform(tmp, rpc_side_effect=_rpc_hal_fail_auth)
+            plat_1._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_1)
+            try:
+                with mock.patch("agent_voice_input.platform_macos.MACOS_STARTUP_NONZERO_TIMEOUT_SEC", 0.12):
+                    plat_1.start_recording(rt, seq_id=901)
+                self.assertEqual(spawns_1, 1)
+                self.assertEqual(rpc_n1, 2)
+                self.assertTrue(plat_1.is_recording)
+                self.assertNotIn("reopen_count", plat_1.startup_stats())
+                wav1, _ = plat_1.stop_recording(drain=False)
+                self.assertGreater(len(wav1), 44)
+            finally:
+                plat_1.close()
+
+            # 2) P1-3b: Recheck returns hal_ok=False, has_input=False, mic_auth="denied" ->
+            #    TCC permission check STILL fails fast and reaps rec_1!
+            rpc_n2 = 0
+
+            def _rpc_hal_fail_denied(payload: dict[str, Any], timeout_sec: float = 0.8, **_kw: Any) -> dict[str, Any]:
+                nonlocal rpc_n2
+                if payload.get("cmd") != "audio_status":
+                    return {"ok": True}
+                rpc_n2 += 1
+                if rpc_n2 == 1:
+                    return {"ok": True, "reply": True, "audio_status": dict(base_ok)}
+                return {
+                    "ok": True,
+                    "reply": True,
+                    "audio_status": {
+                        "hal_ok": False,
+                        "list_complete": False,
+                        "has_input": False,
+                        "input_count": 0,
+                        "alive_uids": [],
+                        "mic_auth": "denied",
+                        "has_graphic_session": True,
+                        "is_remote_session": False,
+                    },
+                }
+
+            plat_2 = self._make_reopen_test_platform(tmp, rpc_side_effect=_rpc_hal_fail_denied)
+            plat_2._ff_rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", burst_src])
+            try:
+                with self.assertRaises(MicrophoneUnavailableError) as cm_hal_perm:
+                    plat_2.start_recording(rt, seq_id=902)
+                self.assertEqual(cm_hal_perm.exception.reason_code, "mic_permission")
+                self.assertEqual(plat_2.last_audio_error, "macos_mic_permission")
+                self.assertEqual(plat_2._spawning_recs, {})
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text(encoding="utf-8").strip()), 0)
+            finally:
+                plat_2.close()
+
+            # 3) P2-2: Pre-RPC _pending_stop_gen check skips live audio_status RPC when stop_recording() already arrived
+            rpc_n3 = 0
+            spawns_3 = 0
+
+            def _rpc_count_3(payload: dict[str, Any], timeout_sec: float = 0.8, **_kw: Any) -> dict[str, Any]:
+                nonlocal rpc_n3
+                if payload.get("cmd") == "audio_status":
+                    rpc_n3 += 1
+                    return {"ok": True, "reply": True, "audio_status": dict(base_ok)}
+                return {"ok": True}
+
+            in_attempt0_start = threading.Event()
+            allow_attempt0_return = threading.Event()
+            orig_start_cls = FfmpegWavRecorder.start
+
+            def _spy_attempt0_start(rec_self: FfmpegWavRecorder, *a: Any, **kw: Any) -> None:
+                orig_start_cls(rec_self, *a, **kw)
+                in_attempt0_start.set()
+                allow_attempt0_return.wait(timeout=3.0)
+
+            def _fac_3(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_3
+                spawns_3 += 1
+                return [sys.executable, "-u", "-c", burst_src]
+
+            plat_3 = self._make_reopen_test_platform(tmp, rpc_side_effect=_rpc_count_3)
+            plat_3._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_3)
+            stop_out_3: dict[str, Any] = {}
+            try:
+                with mock.patch.object(FfmpegWavRecorder, "start", autospec=True, side_effect=_spy_attempt0_start):
+                    th_s3 = threading.Thread(target=lambda: plat_3.start_recording(rt, seq_id=903), daemon=True)
+                    th_s3.start()
+                    self.assertTrue(in_attempt0_start.wait(timeout=3.0))
+                    th_st3 = threading.Thread(
+                        target=lambda: stop_out_3.update({"res": plat_3.stop_recording(drain=False)}),
+                        daemon=True,
+                    )
+                    th_st3.start()
+                    dl3 = time.monotonic() + 3.0
+                    while time.monotonic() < dl3:
+                        with plat_3._rec_cond:
+                            if plat_3._pending_stop_gen > 0:
+                                break
+                        time.sleep(0.005)
+                    with plat_3._rec_cond:
+                        self.assertGreater(plat_3._pending_stop_gen, 0)
+                    allow_attempt0_return.set()
+                    th_s3.join(timeout=3.0)
+                    th_st3.join(timeout=3.0)
+                self.assertEqual(rpc_n3, 1)  # 2nd RPC skipped completely!
+                self.assertEqual(spawns_3, 1)
+                self.assertGreater(len(stop_out_3["res"][0]), 44)
+            finally:
+                plat_3.close()
+
+            # 4) P2-3: Cold-start initial live_st=None followed by recheck revealing skip gates -> keeps rec_1
+            for label4, re_override in (
+                ("recheck_not_determined", {"mic_auth": "not_determined"}),
+                ("recheck_remote_session", {"is_remote_session": True}),
+                ("recheck_headless", {"has_graphic_session": False}),
+            ):
+                rpc_n4 = 0
+                spawns_4 = 0
+
+                def _rpc_cold4(
+                    payload: dict[str, Any],
+                    timeout_sec: float = 0.8,
+                    _ov: dict[str, Any] = re_override,
+                    **_kw: Any,
+                ) -> dict[str, Any] | None:
+                    nonlocal rpc_n4
+                    if payload.get("cmd") != "audio_status":
+                        return {"ok": True}
+                    rpc_n4 += 1
+                    if rpc_n4 == 1:
+                        return None  # simulate cold-start RPC timeout with unknown cache
+                    return {"ok": True, "reply": True, "audio_status": {**base_ok, **_ov}}
+
+                def _fac_4(_f: str, _s: str) -> list[str]:
+                    nonlocal spawns_4
+                    spawns_4 += 1
+                    return [sys.executable, "-u", "-c", burst_src]
+
+                plat_4 = self._make_reopen_test_platform(tmp, rpc_side_effect=_rpc_cold4)
+                plat_4._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_4)
+                try:
+                    plat_4.start_recording(rt, seq_id=904)
+                    self.assertEqual(rpc_n4, 2, msg=label4)
+                    self.assertEqual(spawns_4, 1, msg=label4)
+                    self.assertNotIn("reopen_count", plat_4.startup_stats(), msg=label4)
+                    plat_4.stop_recording(drain=False)
+                finally:
+                    plat_4.close()
 
 
 if __name__ == "__main__":

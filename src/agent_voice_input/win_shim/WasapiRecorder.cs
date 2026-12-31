@@ -369,6 +369,22 @@ public static partial class VoiceWinShim {
             && remainingMs >= (WasapiStartupReopenBackoffMs + WasapiStartupReopenMinRemainMs);
     }
 
+    public static bool ShouldProceedWasapiStartupReopenAfterBackoff(
+        bool aborted,
+        bool initialEndpointActive,
+        out string abortErr) {
+        if (aborted) {
+            abortErr = "mic_busy:wasapi_aborted";
+            return false;
+        }
+        if (!initialEndpointActive) {
+            abortErr = "no_mic:wasapi_endpoint_inactive";
+            return false;
+        }
+        abortErr = "";
+        return true;
+    }
+
     private static void ReleaseWasapiStream(ref IAudioCaptureClient cap, ref IAudioClient client, bool started) {
         if (started && client != null) { try { client.Stop(); } catch { } }
         if (cap != null) { try { Marshal.ReleaseComObject(cap); } catch { } cap = null; }
@@ -738,13 +754,22 @@ public static partial class VoiceWinShim {
                             started = false;
                             if (dev != null) { try { Marshal.ReleaseComObject(dev); } catch { } dev = null; }
                             if (en != null) { try { Marshal.ReleaseComObject(en); } catch { } en = null; }
-                            sess.StartupReopenCount = 1;
                             if (sess.StopEvt.WaitOne((int)WasapiStartupReopenBackoffMs) || IsWasapiStartAborted(sess)) {
                                 sess.Err = "mic_busy:wasapi_aborted";
                                 return;
                             }
                             en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                            if (IsWasapiStartAborted(sess)) { sess.Err = "mic_busy:wasapi_aborted"; return; }
+                            bool postBackoffAborted = IsWasapiStartAborted(sess);
+                            bool initialStillActive = !postBackoffAborted && IsEndpointStillActive(en, initialDeviceId);
+                            string postBackoffErr;
+                            if (!ShouldProceedWasapiStartupReopenAfterBackoff(
+                                postBackoffAborted,
+                                initialStillActive,
+                                out postBackoffErr)) {
+                                sess.Err = postBackoffErr;
+                                return;
+                            }
+                            sess.StartupReopenCount = 1;
                             hr = en.GetDefaultAudioEndpoint(1, 0, out dev);
                             if (hr < 0 || dev == null) {
                                 sess.Err = ClassifyWasapiStartHr((hr < 0) ? hr : unchecked((int)0x80070490));

@@ -440,7 +440,10 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
     for k in _DIAG_NUMERIC_FIELDS:
         if k in rec:
             v = rec[k]
-            if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)):
+            if k == "startup_reopen_count":
+                if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                    clean[k] = v
+            elif v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)):
                 clean[k] = v
     for k in _DIAG_BOOL_FIELDS:
         if k in rec and isinstance(rec[k], bool):

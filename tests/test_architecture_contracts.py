@@ -2206,6 +2206,13 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
             launch_body.index('"mic_busy:wasapi_startup_no_frames"'),
             launch_body.index("sess.InitOk = true;"),
         )
+        # Post-backoff recheck must verify original initialDeviceId is still active BEFORE GetDefaultAudioEndpoint
+        reopen_part = launch_body.split("WasapiStartupReopenBackoffMs", 1)[1]
+        self.assertIn("ShouldProceedWasapiStartupReopenAfterBackoff", reopen_part)
+        self.assertLess(
+            reopen_part.index("IsEndpointStillActive(en, initialDeviceId)"),
+            reopen_part.index("en.GetDefaultAudioEndpoint(1, 0, out dev)"),
+        )
 
         # FFmpeg startup timeouts & macOS soft-reopen budget fit inside macOS busy-wait ceiling
         ff_start_default = float(

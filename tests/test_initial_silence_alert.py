@@ -453,24 +453,32 @@ class TestPlatformSilenceRouting(unittest.TestCase):
             plat._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", zero_script]
             )
+            orig_start = FfmpegWavRecorder.start
+            captured_kw: list[dict[str, object]] = []
+
+            def _spy_start(self_rec, *args, **kw):
+                captured_kw.append(dict(kw))
+                return orig_start(self_rec, *args, **kw)
+
             try:
-                plat.start_recording(rt, seq_id=11)
+                with mock.patch.object(FfmpegWavRecorder, "start", _spy_start):
+                    plat.start_recording(rt, seq_id=11)
                 self.assertTrue(seen_evt.wait(timeout=3.0))
                 self.assertEqual(seen, [(11, "all_zero")])
-                cur_sess = plat._cur_session
+                real_silence_cbs = [
+                    kw["on_silence_state"]
+                    for kw in captured_kw
+                    if callable(kw.get("on_silence_state"))
+                ]
+                self.assertGreaterEqual(len(real_silence_cbs), 1)
                 plat.stop_recording(drain=False)
-                # Stale session callback after stop must be ignored
-                assert cur_sess is not None
-                plat._on_recorder_silence_state(cur_sess, "active")
+                # Stale real on_silence_state callback(s) after stop must be ignored
+                for cb in real_silence_cbs:
+                    cb("active")  # type: ignore[operator]
                 self.assertEqual(seen, [(11, "all_zero")])
 
                 # 2) Loopback recording must NOT attach on_silence_state
-                captured_kw: list[dict[str, object]] = []
-                orig_start = FfmpegWavRecorder.start
-
-                def _spy_start(self_rec, *args, **kw):
-                    captured_kw.append(dict(kw))
-                    return orig_start(self_rec, *args, **kw)
+                captured_kw.clear()
 
                 with mock.patch.object(FfmpegWavRecorder, "start", _spy_start):
                     plat.start_recording(rt, loopback=True, seq_id=12)
