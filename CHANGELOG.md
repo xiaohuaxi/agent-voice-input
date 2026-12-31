@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.1] - 2026-12-31
+
 ### Fixed
 - **macOS `mac_shim` `CGWindowList` primary-window filtering & shared HUD/AX geometry gate (`mac_shim/WindowProbe.swift`, `mac_shim/HudLayout.swift`, `mac_shim/SelfCheck.swift`, `tests/test_title_contract_vectors.py`, `tests/test_macos_platform.py`, `docs/architecture/platform-bridges.md`)**:
   - Consolidated `CgWindowCandidate` (requiring an explicit `windowNumber`), primary-window bounds filtering (`isPrimaryWindowBounds`: finite positive raw `size.width`/`size.height` with `min(w, h) >= 40.0` and `w * h >= 10_000.0`), visibility checks (`windowNumber > 0`, finite `alpha > 0.01`), and unified Z-order selection (`selectFrontmostWindowCgMatch` / `selectFrontmostWindowNumber`) into `WindowProbe.swift` backed by a single shared `CGWindowListCopyWindowInfo` scan, preventing transient `L=0`/`L=3` micro-overlays (such as `66x20` traffic-light hover tooltips or `64x64`/`84x77` IME floating windows) from flipping `hwnd` mid-dictation and causing false `focus_changed` rejections or mis-anchored HUD pills.
