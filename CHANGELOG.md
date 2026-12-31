@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.4] - 2026-12-31
+
 ### Fixed
 - **Zero-retry policy/safety/refusal enforcement & live eval batch circuit breaker (`http_retry.py`, `llm_common.py`, `refiner.py`, `refiner_responses.py`, `asr_providers.py`, `refiner_codex_cli.py`, `refiner_agy.py`, `voice-eval` scripts)**:
-  - Added narrow policy/safety/refusal classification (`is_policy_block_http_error`, `"content_policy"` HTTP category, and shared `detect_policy_block_reason`) so HTTP/SSE policy blocks, `codex-cli` policy/refusal turns (`source="policy"`, `phase="refusal"`), `agy` expanded refusal stops / RPC policy errors, Gemini `promptFeedback` / expanded `finishReason` blocks, and OpenAI-compatible/DashScope `message.refusal` responses fail closed with zero retries and discard affected CLI workers without polluting `config_error` status.
-  - Added unified policy circuit-breaker aborts with redacted `stderr` alerts, report annotations, and non-zero exits across `bench_refiner.py`, `eval_recordings.py` (also hard-locking `refiner.fast = False`), and `e2e_system.py`.
+  - **Production zero-retry & worker/thread isolation**: Added narrow policy/safety/refusal classification (`is_policy_block_http_error`, `"content_policy"` HTTP category, `extract_http_error_fields`, and shared `detect_policy_block_reason`) across HTTP/SSE (`OpenAIResponsesRefiner` non-200 including top-level/detail error codes, `response.failed`, `response.refusal.*`, `response.content_part.added`/`.done`, `output_item.done`, and `incomplete` refusal paths; Gemini `promptFeedback` / expanded `finishReason` blocks; OpenAI-compatible/DashScope `message.refusal` responses), `codex-cli` (`source="policy"`, `phase="refusal"`, JSON `additionalDetails`), and `agy` (expanded refusal stops and RPC policy errors), enforcing zero retries and discarding/evicting affected CLI workers and threads without polluting `config_error` status.
+  - **Live evaluation batch circuit breakers**: Added unified policy circuit-breaker aborts with redacted `stderr` alerts, report annotations, shared abort propagation into observing ASR/Refiner proxies, and non-zero exits across `bench_refiner.py`, `eval_recordings.py` (also hard-locking `refiner.fast = False`), and `e2e_system.py`.
 
 ## [0.33.3] - 2026-12-31
 
