@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import http.client
 import json
+import logging
 import os
 import random
 import re
+import socket
+import ssl
 import subprocess
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+import urllib.error
 import urllib.parse
 import uuid
 
@@ -87,6 +92,205 @@ from .session_ctx import SessionTracker
 DEFAULT_REFINER_PROMPT = REFINER_SYSTEM_PROMPT
 _REFINER_SESSION_UUID_NS = uuid.UUID("7f9c4e12-5a38-4b91-9e24-3c8a1d7f0b62")
 
+logger = logging.getLogger(__name__)
+# Idempotently attach a NullHandler on the package logger (without adding imports to __init__.py)
+# so non-daemon CLI paths (e.g. `transcribe --json`) never emit raw WARNING lines via lastResort.
+_PKG_LOGGER = logging.getLogger("agent_voice_input")
+if not any(isinstance(h, logging.NullHandler) for h in _PKG_LOGGER.handlers):
+    _PKG_LOGGER.addHandler(logging.NullHandler())
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_MODEL_DISPLAY_MAX_LEN = 80
+
+
+def sanitize_model_display(
+    raw: Any,
+    *,
+    redact_fn: Callable[[str], str] | None = None,
+    max_len: int = _MODEL_DISPLAY_MAX_LEN,
+) -> str:
+    """Redact secrets, strip control characters, collapse whitespace, and cap length for model display."""
+    txt = str(raw or "")
+    if not txt:
+        return ""
+    clean_fn = redact_fn if redact_fn is not None else redact_secrets
+    txt = clean_fn(txt)
+    txt = _CONTROL_CHARS_RE.sub(" ", txt)
+    txt = " ".join(txt.split())
+    if max_len > 3 and len(txt) > max_len:
+        return txt[: max_len - 3].rstrip() + "..."
+    return txt[:max_len]
+
+
+_SAFE_REFINER_LOG_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "codex-cli",
+        "chatgpt",
+        "codex",
+        "openai",
+        "openrouter",
+        "gemini",
+        "agy",
+        "deepseek",
+        "dashscope",
+        "volcengine",
+        "groq",
+        "siliconflow",
+        "openai-compatible",
+        "off",
+    }
+)
+_SAFE_REFINER_LOG_CODES: frozenset[str] = frozenset(
+    {
+        # Local refiner / transport / CLI codes
+        "budget_timeout",
+        "protocol_echo",
+        "transport_timeout",
+        "transport_eof",
+        "transport_error",
+        "hard_timeout",
+        "exit",
+        "no_result",
+        "status",
+        "protocol",
+        "config",
+        "empty",
+        "rate_limit",
+        "server_error",
+        "auth",
+        "billing",
+        "model_not_found",
+        "model_not_supported",
+        "conversation",
+        "tool",
+        "tool_blocked",
+        "denied",
+        "payload_too_large",
+        "missing_cli",
+        "no_audio_model",
+        "usage_limit",
+        "oauth_refresh_failed",
+        "oauth_transient",
+        "auth_required",
+        "stale_access_token",
+        "policy",
+        "filtered",
+        "refusal",
+        "max_tokens",
+        "max_turn_requests",
+        "cancelled",
+        # Standard API short error codes (strict finite allowlist)
+        "rate_limit_exceeded",
+        "insufficient_quota",
+        "billing_hard_limit_reached",
+        "quota_exceeded",
+        "context_length_exceeded",
+        "invalid_api_key",
+        "invalid_request_error",
+        "authentication_error",
+        "permission_denied",
+        "not_found",
+        "internal_error",
+        "server_overloaded",
+        "overloaded",
+        "service_unavailable",
+        "timeout",
+        "bad_gateway",
+        "gateway_timeout",
+        "deadline_exceeded",
+        "resource_exhausted",
+        "content_policy_violation",
+        "content_filter",
+        "safety",
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_rate_limit_exceeded",
+        "subscription_sharing_unsupported_capability",
+        "subscription_sharing_invalid_request",
+        "account_deactivated",
+        "invalid_grant",
+        "token_expired",
+        "unauthorized",
+        "forbidden",
+    }
+)
+_SAFE_REFINER_LOG_KINDS: frozenset[str] = frozenset({"never", "transient", "rate_limit"})
+_SAFE_REFINER_LOG_STOPS: frozenset[str] = frozenset(
+    {"non_retryable", "retry_limit", "budget", "refresh_failed"}
+)
+
+
+def _safe_refiner_log_provider(provider: Any) -> str:
+    tok = str(provider or "").strip().lower()
+    return tok if tok in _SAFE_REFINER_LOG_PROVIDERS else "other"
+
+
+def _safe_refiner_log_code(code: Any) -> str:
+    tok = str(code or "").strip().lower()
+    if not tok:
+        return "-"
+    return tok if tok in _SAFE_REFINER_LOG_CODES else "other"
+
+
+def _safe_refiner_log_status(http_status: Any) -> str:
+    if isinstance(http_status, int) and not isinstance(http_status, bool) and 100 <= http_status <= 599:
+        return str(http_status)
+    return "-"
+
+
+def _safe_refiner_log_kind(retry_kind: Any) -> str:
+    tok = str(retry_kind or "").strip().lower()
+    return tok if tok in _SAFE_REFINER_LOG_KINDS else "other"
+
+
+def _safe_refiner_log_stop(stop: Any) -> str:
+    tok = str(stop or "").strip().lower()
+    return tok if tok in _SAFE_REFINER_LOG_STOPS else "other"
+
+
+def _safe_refiner_log_model(
+    model: Any,
+    *,
+    env: Mapping[str, str],
+    cfg: Config | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    cleaned = sanitize_model_display(
+        model,
+        redact_fn=lambda s: redact_secrets(s, env, cfg=cfg, extra_secrets=extra_secrets),
+    )
+    if not cleaned:
+        return "-"
+    return cleaned.replace(" ", "_")
+
+
+def _transport_error_code(exc: BaseException) -> str:
+    """Classify low-level transport exceptions into deterministic allowlisted error codes."""
+    if isinstance(exc, HttpTransportError):
+        reason = (exc.reason or "").strip().lower()
+        if "timeout" in reason or "timed_out" in reason:
+            return "transport_timeout"
+        if "eof" in reason or "closed" in reason or "incomplete" in reason or "reset" in reason:
+            return "transport_eof"
+        return "transport_error"
+    cur: BaseException = exc
+    if isinstance(cur, urllib.error.URLError) and isinstance(cur.reason, BaseException):
+        cur = cur.reason
+    if isinstance(cur, (TimeoutError, socket.timeout)):
+        return "transport_timeout"
+    if isinstance(
+        cur,
+        (
+            EOFError,
+            ssl.SSLEOFError,
+            http.client.IncompleteRead,
+            http.client.RemoteDisconnected,
+            BrokenPipeError,
+            ConnectionResetError,
+        ),
+    ):
+        return "transport_eof"
+    return "transport_error"
+
 
 @dataclass(frozen=True)
 class RefinerResult:
@@ -111,6 +315,8 @@ class RefinerResult:
     draft_backfilled: bool = False
     inline_hotwords: InlineHotwordParseResult | None = None
     lock_wait_ms: int = 0
+    used_fast: bool = False
+    session_init_ms: int = 0
 
 
 class _RefinerAttemptError(RuntimeError):
@@ -378,6 +584,7 @@ def _fallback_result(
     context_chunks: int = 0,
     used_prior_session: bool = False,
     lock_wait_ms: int = 0,
+    session_init_ms: int = 0,
 ) -> RefinerResult:
     return RefinerResult(
         strip_lenticular_artifacts(clean_draft).strip(),
@@ -392,6 +599,8 @@ def _fallback_result(
         context_chunks=context_chunks,
         used_prior_session=used_prior_session,
         lock_wait_ms=max(0, int(lock_wait_ms)),
+        used_fast=False,
+        session_init_ms=max(0, int(session_init_ms)),
     )
 
 
@@ -1017,6 +1226,7 @@ def _run_refiner_retry_loop(
     deadline = t0 + tsec
     max_retries = max(0, int(cfg.refiner.max_retries))
     base_retries = max(0, int(prior_retries))
+    attempt_no = 0
     retries_used = 0
     refreshed_401 = False
     first_attempt = True
@@ -1025,6 +1235,10 @@ def _run_refiner_retry_loop(
     cancelled = (lambda: False) if eff_cancelled is None else eff_cancelled
     _cancel_kind = lambda: _cancel_fallback_kind(cancel_token, is_cancelled) or "superseded"
     _cur_model = (lambda: model) if model_fn is None else model_fn
+    safe_prov = _safe_refiner_log_provider(provider_name)
+
+    def _safe_mod(extra_secs: Sequence[str]) -> str:
+        return _safe_refiner_log_model(_cur_model(), env=env, cfg=cfg, extra_secrets=extra_secs)
 
     def _fb(kind: str, warn: str = "") -> RefinerResult:
         return _fallback_result(
@@ -1051,6 +1265,7 @@ def _run_refiner_retry_loop(
     try:
         while True:
             _check_cancel()
+            attempt_no += 1
             pacer_key = pacer_key_fn()
             secrets = secrets_fn()
             try:
@@ -1058,6 +1273,7 @@ def _run_refiner_retry_loop(
                     raise _RefinerAttemptError(
                         f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
                         retry_kind="transient",
+                        error_code="budget_timeout",
                     )
                 try:
                     with _RATE_PACER.guard(
@@ -1074,8 +1290,15 @@ def _run_refiner_retry_loop(
                             raise _RefinerAttemptError(
                                 f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
                                 retry_kind="transient",
+                                error_code="budget_timeout",
                             )
                         raw_rem = deadline - now_send
+                        # Deliberate exception: the first attempt intentionally receives the full
+                        # remaining total budget (`tsec`) instead of a tighter per-attempt cap.
+                        # Consequently, pure `hard_timeout` failures on attempt 1 leave `rem <= 0.02`
+                        # (0 outer retries); this avoids killing slow-but-valid utterances (e.g.,
+                        # `fast=false` or host swap jitter) and discarding warm thread caches.
+                        # Re-evaluate only when ROADMAP.md live-evidence triggers are met.
                         req_timeout = (
                             tsec
                             if (retries_used == 0 and not pacer_waited and raw_rem >= tsec - 0.02)
@@ -1092,7 +1315,9 @@ def _run_refiner_retry_loop(
                 except Exception as exc:
                     rkind = classify_transport_error(exc)
                     raise _RefinerAttemptError(
-                        sanitize_transport_exception_text(exc), retry_kind=rkind
+                        sanitize_transport_exception_text(exc),
+                        retry_kind=rkind,
+                        error_code=_transport_error_code(exc),
                     ) from None
 
                 _check_cancel()
@@ -1100,13 +1325,18 @@ def _run_refiner_retry_loop(
                     raise _RefinerAttemptError(
                         f"Refiner HTTP response exceeded timeout budget ({tsec:.2f}s)",
                         retry_kind="transient",
+                        error_code="budget_timeout",
                     )
                 thought_chunks, thought_chars = (
                     thought_stats_fn() if thought_stats_fn is not None else (0, 0)
                 )
                 inline_res: InlineHotwordParseResult | None
                 if _has_inline_hotword_protocol_echo_anchor(out_txt, clean_draft):
-                    raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
+                    raise _RefinerAttemptError(
+                        "refiner echoed protocol block",
+                        retry_kind="never",
+                        error_code="protocol_echo",
+                    )
                 if not cfg.hotwords.inline_commands:
                     if _is_protocol_block_echo(
                         out_txt,
@@ -1114,7 +1344,11 @@ def _run_refiner_retry_loop(
                         has_personal_history=has_personal_history,
                         strip_vocab_echo=has_vocabulary_hints,
                     ):
-                        raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
+                        raise _RefinerAttemptError(
+                            "refiner echoed protocol block",
+                            retry_kind="never",
+                            error_code="protocol_echo",
+                        )
                     cleaned_out, draft_backfilled = _clean_model_out(
                         out_txt, clean_draft, strip_vocab_echo=has_vocabulary_hints
                     )
@@ -1136,7 +1370,9 @@ def _run_refiner_retry_loop(
                             cleaned_out, draft_backfilled, inline_res = "", False, parse_res
                         elif _is_pure_protocol_block_echo(parse_res.clean_body, clean_draft):
                             raise _RefinerAttemptError(
-                                "refiner echoed protocol block", retry_kind="never"
+                                "refiner echoed protocol block",
+                                retry_kind="never",
+                                error_code="protocol_echo",
                             )
                         else:
                             cleaned_body, body_empty = _clean_model_out(
@@ -1160,7 +1396,9 @@ def _run_refiner_retry_loop(
                                 check_inline_ops=True,
                             ):
                                 raise _RefinerAttemptError(
-                                    "refiner echoed protocol block", retry_kind="never"
+                                    "refiner echoed protocol block",
+                                    retry_kind="never",
+                                    error_code="protocol_echo",
                                 )
                             else:
                                 cleaned_out, draft_backfilled = cleaned_body, False
@@ -1179,7 +1417,9 @@ def _run_refiner_retry_loop(
                             check_inline_ops=True,
                         ):
                             raise _RefinerAttemptError(
-                                "refiner echoed protocol block", retry_kind="never"
+                                "refiner echoed protocol block",
+                                retry_kind="never",
+                                error_code="protocol_echo",
                             )
                         cleaned_out, draft_backfilled = _clean_model_out(
                             parse_res.clean_body, clean_draft, strip_vocab_echo=has_vocabulary_hints
@@ -1219,6 +1459,18 @@ def _run_refiner_retry_loop(
                     refreshed_401 = True
                     rem_401 = deadline - clock_fn()
                     if rem_401 <= 0.02:
+                        logger.warning(
+                            "refiner_fallback target=asr_draft provider=%s model=%s stage=refine attempt=%d retries=%d kind=%s status=%s code=%s stop=%s elapsed_ms=%d",
+                            safe_prov,
+                            _safe_mod(secrets),
+                            attempt_no,
+                            base_retries + retries_used,
+                            _safe_refiner_log_kind(err.retry_kind),
+                            _safe_refiner_log_status(err.http_status),
+                            _safe_refiner_log_code(err.error_code),
+                            "budget",
+                            _ms(t0, clock_fn),
+                        )
                         return _fb(
                             "asr_draft",
                             redact_secrets(str(err), env, cfg=cfg, extra_secrets=secrets),
@@ -1230,16 +1482,36 @@ def _run_refiner_retry_loop(
                             if "positional argument" not in str(type_exc):
                                 raise
                             on_401_refresh()  # type: ignore[call-arg]
+                        logger.info(
+                            "refiner_auth_refreshed provider=%s model=%s stage=auth_401 attempt=%d status=401 elapsed_ms=%d",
+                            safe_prov,
+                            _safe_mod(secrets_fn()),
+                            attempt_no,
+                            _ms(t0, clock_fn),
+                        )
                         continue
                     except OperationCancelled:
                         raise
                     except Exception as ref_exc:
                         _check_cancel()
+                        ref_secrets = secrets_fn()
+                        logger.warning(
+                            "refiner_fallback target=asr_draft provider=%s model=%s stage=refine attempt=%d retries=%d kind=%s status=%s code=%s stop=%s elapsed_ms=%d",
+                            safe_prov,
+                            _safe_mod(ref_secrets),
+                            attempt_no,
+                            base_retries + retries_used,
+                            _safe_refiner_log_kind(err.retry_kind),
+                            "401",
+                            "oauth_refresh_failed",
+                            "refresh_failed",
+                            _ms(t0, clock_fn),
+                        )
                         safe_401 = redact_secrets(
                             f"{err}; refresh failed: {ref_exc}",
                             env,
                             cfg=cfg,
-                            extra_secrets=secrets_fn(),
+                            extra_secrets=ref_secrets,
                         )
                         return _fb("asr_draft", safe_401)
 
@@ -1251,7 +1523,15 @@ def _run_refiner_retry_loop(
                         retry_after_sec=err.retry_after_sec,
                         is_concurrency=err.is_concurrency_limit,
                     )
-                can_retry = err.retry_kind in ("rate_limit", "transient") and retries_used < max_retries
+                if err.retry_kind not in ("rate_limit", "transient"):
+                    can_retry = False
+                    stop_reason = "non_retryable"
+                elif retries_used >= max_retries:
+                    can_retry = False
+                    stop_reason = "retry_limit"
+                else:
+                    can_retry = True
+                    stop_reason = "budget"
                 if can_retry:
                     rem = deadline - now_err
                     if rem <= 0.02 or (err.retry_after_sec is not None and err.retry_after_sec >= rem):
@@ -1266,6 +1546,19 @@ def _run_refiner_retry_loop(
                         if delay >= rem - 0.01:
                             can_retry = False
                         else:
+                            logger.warning(
+                                "refiner_retry_scheduled provider=%s model=%s stage=refine attempt=%d retries=%d/%d kind=%s status=%s code=%s delay_ms=%d elapsed_ms=%d",
+                                safe_prov,
+                                _safe_mod(secrets),
+                                attempt_no,
+                                retries_used + 1,
+                                max_retries,
+                                _safe_refiner_log_kind(err.retry_kind),
+                                _safe_refiner_log_status(err.http_status),
+                                _safe_refiner_log_code(err.error_code),
+                                max(0, int(round(delay * 1000))),
+                                _ms(t0, clock_fn),
+                            )
                             sleep_cooperative(
                                 delay,
                                 sleep_fn=sleep_fn,
@@ -1277,6 +1570,18 @@ def _run_refiner_retry_loop(
                                 can_retry = False
                 _check_cancel()
                 if not can_retry:
+                    logger.warning(
+                        "refiner_fallback target=asr_draft provider=%s model=%s stage=refine attempt=%d retries=%d kind=%s status=%s code=%s stop=%s elapsed_ms=%d",
+                        safe_prov,
+                        _safe_mod(secrets),
+                        attempt_no,
+                        base_retries + retries_used,
+                        _safe_refiner_log_kind(err.retry_kind),
+                        _safe_refiner_log_status(err.http_status),
+                        _safe_refiner_log_code(err.error_code),
+                        _safe_refiner_log_stop(stop_reason),
+                        _ms(t0, clock_fn),
+                    )
                     return _fb("asr_draft", redact_secrets(str(err), env, cfg=cfg, extra_secrets=secrets))
                 retries_used += 1
     except OperationCancelled as cancel_exc:
@@ -1463,6 +1768,8 @@ class NoopRefiner(BaseRefiner):
                 thought_chunks=asr_input.thought_chunks,
                 thought_chars=asr_input.thought_chars,
                 lock_wait_ms=asr_input.lock_wait_ms,
+                used_fast=bool(asr_input.used_fast),
+                session_init_ms=max(0, int(asr_input.session_init_ms)),
             )
         return RefinerResult(
             strip_lenticular_artifacts(draft).strip(),

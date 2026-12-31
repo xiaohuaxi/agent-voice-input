@@ -51,11 +51,13 @@ from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa:
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
     PipelineResult,
     _Stage1State,
+    _build_transcript_archive_record,
     _transcribe_wav_chunks,
     build_pipeline_summary,
     finalize_commit_slot_outcome,
 )
 from agent_voice_input.diagnose import (  # noqa: E402
+    _DIAG_BOOL_FIELDS,
     _DIAG_NUMERIC_FIELDS,
     _sanitize_diag_record,
 )
@@ -71,7 +73,9 @@ from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner_agy import AgyRefiner  # noqa: E402
 from agent_voice_input.refiner_codex_cli import CodexCliRefiner  # noqa: E402
-from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, NoopRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
+from tests._win_test_helpers import write_fake_python_cli  # noqa: E402
 
 
 def _make_speech_wav(duration_sec: float = 0.6, *, sample_rate: int = 16000) -> bytes:
@@ -1740,6 +1744,406 @@ class TestRefinerLockWaitMsObservability(unittest.TestCase):
             self.assertEqual(san["asr_chunk_ms"], [120, 0, 450])
             san_empty = _sanitize_diag_record({"asr_chunk_ms": [True, "x"]}, lambda s: s)
             self.assertNotIn("asr_chunk_ms", san_empty)
+
+
+class TestSparseRefinerFastAndSessionInitDiag(unittest.TestCase):
+    def test_refiner_fast_sparse_contract_across_providers_fallbacks_and_chunks(self) -> None:
+        # 1. OpenAIResponsesRefiner: official openai fast=True sets used_fast=True;
+        #    fast=False, allow_fast=False, non-official base_url, and fallback all stay False.
+        sse_ok = (
+            b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK."}\n\n'
+            b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed",'
+            b'"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":5},"output_tokens":2}}}\n\n'
+        )
+        cfg_fast = Config(refiner=RefinerConfig(provider="openai", model="gpt-6.1-terra", fast=True))
+        env_key = {"OPENAI_API_KEY": "sk-" + ("a" * 24)}
+        ref_fast = OpenAIResponsesRefiner(
+            cfg_fast,
+            env=env_key,
+            transport=lambda _req: HttpResponse(status=200, headers={"content-type": "text/event-stream"}, body=sse_ok),
+        )
+        try:
+            r_ok = ref_fast.refine("测试快模式", allow_fast=True)
+            self.assertEqual(r_ok.used_fallback, "")
+            self.assertTrue(r_ok.used_fast)
+            s_ok = build_pipeline_summary(1, PipelineResult(ok=True, seq_id=1, refined=r_ok, final_text=r_ok.text))
+            self.assertIs(s_ok.get("refiner_fast"), True)
+
+            # allow_fast=False (selftest_wav / probe_route / transcribe) MUST stay False & omitted
+            r_no_allow = ref_fast.refine("测试探活", allow_fast=False)
+            self.assertFalse(r_no_allow.used_fast)
+            s_no_allow = build_pipeline_summary(
+                2, PipelineResult(ok=True, seq_id=2, refined=r_no_allow, final_text=r_no_allow.text)
+            )
+            self.assertNotIn("refiner_fast", s_no_allow)
+        finally:
+            ref_fast.close()
+
+        # Fallback to asr_draft MUST force used_fast=False even when fast=True
+        ref_fail = OpenAIResponsesRefiner(
+            Config(refiner=RefinerConfig(provider="openai", model="gpt-6.1-terra", fast=True, max_retries=0)),
+            env=env_key,
+            transport=lambda _req: HttpResponse(
+                status=400, headers={"content-type": "application/json"}, body=b'{"error":{"message":"bad"}}'
+            ),
+        )
+        try:
+            r_fb = ref_fail.refine("测试降级", allow_fast=True)
+            self.assertEqual(r_fb.used_fallback, "asr_draft")
+            self.assertFalse(r_fb.used_fast)
+            s_fb = build_pipeline_summary(3, PipelineResult(ok=True, seq_id=3, refined=r_fb, final_text=r_fb.text))
+            self.assertNotIn("refiner_fast", s_fb)
+        finally:
+            ref_fail.close()
+
+        # Non-official base_url MUST NOT set service_tier or used_fast
+        ref_third = OpenAIResponsesRefiner(
+            Config(
+                refiner=RefinerConfig(
+                    provider="openai",
+                    model="gpt-6.1-terra",
+                    api="responses",
+                    base_url="https://proxy.example.test/v1",
+                    fast=True,
+                )
+            ),
+            env=env_key,
+            transport=lambda _req: HttpResponse(status=200, headers={"content-type": "text/event-stream"}, body=sse_ok),
+        )
+        try:
+            r_third = ref_third.refine("第三方端点", allow_fast=True)
+            self.assertEqual(r_third.used_fallback, "")
+            self.assertFalse(r_third.used_fast)
+            s_third = build_pipeline_summary(4, PipelineResult(ok=True, seq_id=4, refined=r_third, final_text=r_third.text))
+            self.assertNotIn("refiner_fast", s_third)
+        finally:
+            ref_third.close()
+
+        # 2. Single-hop passthrough & forced two-stage override
+        sh_asr = AsrResult(
+            text="单跳完成",
+            provider="codex-cli",
+            model="gpt-6.3-astra",
+            latency_ms=800,
+            is_single_hop_refined=True,
+            used_fast=True,
+            session_init_ms=260,
+        )
+        r_noop = NoopRefiner().refine(sh_asr)
+        self.assertEqual(r_noop.used_fallback, "single_hop_passthrough")
+        self.assertTrue(r_noop.used_fast)
+        self.assertEqual(r_noop.session_init_ms, 260)
+        s_sh = build_pipeline_summary(5, PipelineResult(ok=True, seq_id=5, asr=sh_asr, refined=r_noop, final_text=r_noop.text))
+        self.assertIs(s_sh.get("refiner_fast"), True)
+        self.assertEqual(s_sh.get("refiner_session_init_ms"), 260)
+
+        # Forced Stage 2 non-fast refiner overrides Stage 1 used_fast=True
+        r_stage2_slow = RefinerResult(text="二段精修", provider="agy", model="gemini-helium", latency_ms=500, used_fast=False)
+        s_forced = build_pipeline_summary(
+            6, PipelineResult(ok=True, seq_id=6, asr=sh_asr, refined=r_stage2_slow, final_text=r_stage2_slow.text)
+        )
+        self.assertNotIn("refiner_fast", s_forced)
+        self.assertNotIn("refiner_session_init_ms", s_forced)
+
+        # 3. Multi-chunk single-hop aggregation: all(used_fast) & sum(session_init_ms)
+        two_wav = _make_speech_wav(2.2) + b""
+        # Build a 4.4s wav with middle pause so max_chunk_sec=2.5 splits into 2 chunks
+        sr = 16000
+        speech = [4000 if (i // 16) % 2 == 0 else -4000 for i in range(int(sr * 1.8))]
+        pause = [0] * int(sr * 0.6)
+        two_chunk_wav = pack_pcm16_mono_wav(speech + pause + speech, sample_rate=sr)
+
+        class _MultiChunkFastStub:
+            provider_name = "codex-cli"
+            max_chunk_concurrency = 1
+            single_hop = True
+
+            def __init__(self, flags: list[bool], sess_ms: list[int]) -> None:
+                self._flags = list(flags)
+                self._sess_ms = list(sess_ms)
+                self._idx = 0
+
+            def transcribe(self, _wav: bytes, **_kw: object) -> AsrResult:
+                i = self._idx
+                self._idx += 1
+                return AsrResult(
+                    text=f"chunk{i}",
+                    provider="codex-cli",
+                    model="gpt-6.3-astra",
+                    latency_ms=100,
+                    is_single_hop_refined=True,
+                    used_fast=self._flags[i],
+                    session_init_ms=self._sess_ms[i],
+                )
+
+        res_all, n_all, _ = _transcribe_wav_chunks(
+            two_chunk_wav,
+            eff_asr=_MultiChunkFastStub([True, True], [180, 40]),  # type: ignore[arg-type]
+            asr_ctx=None,
+            floor_dbfs=-50.0,
+            max_chunk_sec=2.5,
+        )
+        self.assertEqual(n_all, 2)
+        self.assertTrue(res_all.used_fast)
+        self.assertEqual(res_all.session_init_ms, 220)
+
+        res_mixed, n_mixed, _ = _transcribe_wav_chunks(
+            two_chunk_wav,
+            eff_asr=_MultiChunkFastStub([True, False], [150, 0]),  # type: ignore[arg-type]
+            asr_ctx=None,
+            floor_dbfs=-50.0,
+            max_chunk_sec=2.5,
+        )
+        self.assertEqual(n_mixed, 2)
+        self.assertFalse(res_mixed.used_fast)
+        self.assertEqual(res_mixed.session_init_ms, 150)
+
+        # 4. [archive] 16-field contract strictly untouched
+        arch_rec = _build_transcript_archive_record(
+            PipelineResult(ok=True, seq_id=7, asr=sh_asr, refined=r_noop, final_text="单跳完成"),
+            utterance_id="utt-arch-1",
+            ts_iso="2026-12-31T10:00:00+08:00",
+        )
+        self.assertEqual(len(arch_rec), 16)
+        self.assertNotIn("refiner_fast", arch_rec)
+        self.assertNotIn("refiner_session_init_ms", arch_rec)
+
+    def test_agy_and_codex_session_init_ms_fake_clock_accumulation_and_hot_zero(self) -> None:
+        # 1. AgyRefiner real _run_acp_session with deterministic fake clock advancing per RPC
+        agy_script = """\
+import json, sys
+mode_file = sys.argv[1] if len(sys.argv) > 1 else ""
+turn = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        turn += 1
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {
+                "sessionId": f"cid-{turn}",
+                "configOptions": [
+                    {"id": "model", "currentValue": "other-model", "options": [{"value": "gemini-helium"}]},
+                    {"id": "thought_level", "currentValue": "high", "options": [{"value": "low"}, {"value": "high"}]},
+                ],
+            },
+        }), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "error": {"code": -32602, "message": "conversation not found"},
+        }), flush=True)
+    elif m == "session/set_config_option":
+        cid = msg["params"]["configId"]
+        val = msg["params"]["value"]
+        opts = [
+            {"id": "model", "currentValue": "gemini-helium", "options": [{"value": "gemini-helium"}]},
+            {"id": "thought_level", "currentValue": val if cid == "thought_level" else "high", "options": [{"value": "low"}, {"value": "high"}]},
+        ]
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": opts}}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        txt = msg["params"]["prompt"][0]["text"]
+        if "FAIL_PROMPT" in txt:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "transient err"}}), flush=True)
+            continue
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "AGY_OK"}}},
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"""
+        clock = _FakeClock(1000.0)
+        with tempfile.TemporaryDirectory(prefix="avi-agy-sessinit-") as td:
+            td_path = Path(td)
+            fake_agy = write_fake_python_cli(td_path, "agy", agy_script)
+            cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=1, include_git_status=False))
+            ref = AgyRefiner(
+                cfg,
+                env={"HOME": str(td_path), "AGY_BIN": str(fake_agy)},
+                runtime_dir=td_path / "rt",
+                clock_fn=clock,
+                sleep_fn=clock.advance,
+                rand_fn=lambda: 0.0,
+            )
+            orig_spawn = ref._spawn_worker
+
+            def _clocked_spawn(*, agy_bin: str, workdir: Path):
+                w = orig_spawn(agy_bin=agy_bin, workdir=workdir)
+                orig_write = w.stdin_writer.write
+
+                def _timed_write(data: bytes, **kw: object):
+                    m = json.loads(data.decode("utf-8")).get("method")
+                    if m == "initialize":
+                        clock.advance(0.300)
+                    elif m == "session/new":
+                        clock.advance(0.200)
+                    elif m == "session/resume":
+                        clock.advance(0.110)
+                    elif m == "session/set_config_option":
+                        clock.advance(0.045)
+                    elif m == "session/prompt":
+                        clock.advance(0.500)
+                    return orig_write(data, **kw)
+
+                w.stdin_writer.write = _timed_write  # type: ignore[method-assign]
+                return w
+
+            try:
+                with mock.patch.object(ref, "_spawn_worker", side_effect=_clocked_spawn):
+                    # Cold turn 1: session/new (200ms) + model switch (45ms) + thought_level switch (45ms) = 290ms
+                    r1 = ref.refine("第一句", session_key="agy-sess-1")
+                    self.assertEqual(r1.used_fallback, "")
+                    self.assertFalse(r1.used_fast)
+                    self.assertEqual(r1.session_init_ms, 290)
+                    s1 = build_pipeline_summary(1, PipelineResult(ok=True, seq_id=1, refined=r1, final_text=r1.text))
+                    self.assertEqual(s1["refiner_session_init_ms"], 290)
+                    self.assertNotIn("refiner_fast", s1)
+
+                    # Hot turn 2 (already loaded in live worker): session_init_ms == 0 (omitted)
+                    r2 = ref.refine("第二句", session_key="agy-sess-1")
+                    self.assertEqual(r2.used_fallback, "")
+                    self.assertEqual(r2.session_init_ms, 0)
+                    s2 = build_pipeline_summary(2, PipelineResult(ok=True, seq_id=2, refined=r2, final_text=r2.text))
+                    self.assertNotIn("refiner_session_init_ms", s2)
+
+                    # Simulate worker eviction -> resume rejects (conversation, 110ms) -> cold new+set_config (290ms) = 400ms
+                    assert ref._worker is not None
+                    ref._worker.loaded_sessions.clear()
+                    r3 = ref.refine("第三句", session_key="agy-sess-1")
+                    self.assertEqual(r3.used_fallback, "")
+                    self.assertEqual(r3.session_init_ms, 400)
+
+                    # Fallback preserves accumulated session_init_ms across 2 attempts (290 + 290 = 580ms)
+                    r4 = ref.refine("FAIL_PROMPT", session_key="agy-sess-fail")
+                    self.assertEqual(r4.used_fallback, "asr_draft")
+                    self.assertEqual(r4.retries, 1)
+                    self.assertEqual(r4.session_init_ms, 580)
+            finally:
+                ref.close()
+
+        # 2. CodexCliRefiner real _run_app_server_session with deterministic fake clock
+        codex_script = """\
+import json, sys
+threads = 0
+turns = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    p = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}}), flush=True)
+    elif m == "initialized":
+        continue
+    elif m == "account/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"account": {"type": "chatgpt", "planType": "plus"}, "userId": "u1"}}), flush=True)
+    elif m == "config/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"config": {"model_provider": "openai", "mcp_servers": {}}, "layers": []}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"data": [
+            {"id": "gpt-6.1-terra", "model": "gpt-6.1-terra", "hidden": False, "inputModalities": ["text"], "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]},
+            {"id": "gpt-6.3-astra", "model": "gpt-6.3-astra", "hidden": False, "inputModalities": ["text", "audio"], "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]},
+        ], "nextCursor": None}}), flush=True)
+    elif m == "thread/unsubscribe":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"status": "unsubscribed"}}), flush=True)
+    elif m == "thread/start":
+        threads += 1
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": f"thr-{threads}"}, "model": p.get("model", "gpt-6.1-terra"), "modelProvider": "openai"}}), flush=True)
+    elif m == "turn/start":
+        turns += 1
+        tid = p.get("threadId", "")
+        turn_id = f"turn-{turns}"
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}}), flush=True)
+        in_txt = " ".join(str(x.get("text") or "") for x in p.get("input", []))
+        if "FAIL_CODEX" in in_txt:
+            print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "failed", "items": [], "error": {"codexErrorInfo": {"serverError": {}}, "message": "blip"}}}}), flush=True)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": {"id": "a1", "type": "agentMessage", "text": "CODEX_OK"}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": []}}}), flush=True)
+"""
+        clock_c = _FakeClock(2000.0)
+        with tempfile.TemporaryDirectory(prefix="avi-codex-sessinit-") as td:
+            td_path = Path(td)
+            fake_codex = write_fake_python_cli(td_path, "codex", codex_script)
+            cfg_c = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=1, fast=True, include_git_status=False))
+            ref_c = CodexCliRefiner(
+                cfg_c,
+                env={"HOME": str(td_path), "CODEX_BIN": str(fake_codex)},
+                runtime_dir=td_path / "rt",
+                clock_fn=clock_c,
+                sleep_fn=clock_c.advance,
+                rand_fn=lambda: 0.0,
+            )
+            orig_spawn_c = ref_c._spawn_worker
+
+            def _clocked_spawn_c(*, codex_bin: str, empty_dir: Path):
+                w = orig_spawn_c(codex_bin=codex_bin, empty_dir=empty_dir)
+                orig_write = w.stdin_writer.write
+
+                def _timed_write(data: bytes, **kw: object):
+                    m = json.loads(data.decode("utf-8")).get("method")
+                    if m == "config/read":
+                        clock_c.advance(0.090)
+                    elif m == "thread/start":
+                        clock_c.advance(0.210)
+                    elif m == "thread/unsubscribe":
+                        clock_c.advance(0.070)
+                    elif m == "turn/start":
+                        clock_c.advance(0.300)
+                    return orig_write(data, **kw)
+
+                w.stdin_writer.write = _timed_write  # type: ignore[method-assign]
+                return w
+
+            try:
+                with mock.patch.object(ref_c, "_spawn_worker", side_effect=_clocked_spawn_c):
+                    # Cold turn 1 on fresh worker: config_fresh_for_next_thread=True skips config/read,
+                    # only thread/start (210ms) counted!
+                    rc1 = ref_c.refine("首句", session_key="c-sess-1", allow_fast=True)
+                    self.assertEqual(rc1.used_fallback, "")
+                    self.assertTrue(rc1.used_fast)
+                    self.assertEqual(rc1.session_init_ms, 210)
+
+                    # Hot turn 2 on same thread: 0ms
+                    rc2 = ref_c.refine("续句", session_key="c-sess-1", allow_fast=True)
+                    self.assertEqual(rc2.used_fallback, "")
+                    self.assertTrue(rc2.used_fast)
+                    self.assertEqual(rc2.session_init_ms, 0)
+
+                    # Cold turn 3 on reused worker for new session: config/read (90ms) + thread/start (210ms) = 300ms
+                    rc3 = ref_c.refine("新会话", session_key="c-sess-2", allow_fast=False)
+                    self.assertEqual(rc3.used_fallback, "")
+                    self.assertFalse(rc3.used_fast)
+                    self.assertEqual(rc3.session_init_ms, 300)
+
+                    # Single-hop audio cold turn on reused worker: isolate_session=False -> used_fast=True, sess_init=300ms
+                    a1 = ref_c.transcribe_audio("data:audio/wav;base64,AAAA", session_key="c-aud-1", allow_fast=True)
+                    self.assertEqual(a1.text, "CODEX_OK")
+                    self.assertTrue(a1.used_fast)
+                    self.assertEqual(a1.session_init_ms, 300)
+                    # isolate_session=True -> used_fast=False
+                    a2 = ref_c.transcribe_audio("data:audio/wav;base64,AAAA", isolate_session=True, allow_fast=True)
+                    self.assertFalse(a2.used_fast)
+
+                    # Multi-retry fallback preserves accumulated session_init_ms (300ms on reused + 210ms on fresh = 510ms) and used_fast=False
+                    rc_fail = ref_c.refine("FAIL_CODEX", session_key="c-sess-fail", allow_fast=True)
+                    self.assertEqual(rc_fail.used_fallback, "asr_draft")
+                    self.assertEqual(rc_fail.retries, 1)
+                    self.assertFalse(rc_fail.used_fast)
+                    self.assertEqual(rc_fail.session_init_ms, 510)
+            finally:
+                ref_c.close()
 
 
 if __name__ == "__main__":

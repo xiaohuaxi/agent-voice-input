@@ -322,6 +322,7 @@ _DIAG_NUMERIC_FIELDS: frozenset[str] = frozenset(
         "refine_init_ms",
         "refine_ms",
         "refiner_lock_wait_ms",
+        "refiner_session_init_ms",
         "deliver_ms",
         "total_ms",
         "asr_chars",
@@ -361,6 +362,7 @@ _DIAG_BOOL_FIELDS: frozenset[str] = frozenset(
         "pasted",
         "clipboard",
         "is_single_hop_refined",
+        "refiner_fast",
         "dry_run",
         "capture_interrupted",
         "recitation_rescued",
@@ -658,6 +660,7 @@ def summarize_diag_records(records: Sequence[Mapping[str, Any]]) -> dict[str, An
         for r in ok_recs
         if str(r.get("refiner_fallback") or "").strip() not in ("", "single_hop_passthrough")
     )
+    refiner_fast_count = sum(1 for r in ok_recs if r.get("refiner_fast") is True)
     recitation_rescued_count = sum(1 for r in records if r.get("recitation_rescued") is True)
     asr_retry_records = 0
     asr_retries_total = 0
@@ -716,6 +719,7 @@ def summarize_diag_records(records: Sequence[Mapping[str, Any]]) -> dict[str, An
         "ok_count": len(ok_recs),
         "failed_or_skipped": len(records) - len(ok_recs),
         "fallback_count": fallback_count,
+        "refiner_fast_count": refiner_fast_count,
         "recitation_rescued_count": recitation_rescued_count,
         "asr_ms_p50": r1(_percentile(asr_ms, 50)),
         "refine_ms_p50": r1(_percentile(ref_ms, 50)),
@@ -1090,9 +1094,11 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
             if recitation_rescued_cnt > 0
             else ""
         )
+        fast_cnt = _safe_nonneg_int(stats.get("refiner_fast_count"))
+        fast_part = f", fast=`{fast_cnt}/{stats['ok_count']}`" if fast_cnt > 0 else ""
         lines.append(
             f"- Recent Stats (`{stats['ok_count']}/{stats['total']}` ok, fallbacks=`{stats['fallback_count']}`, "
-            f"failed/skipped=`{stats['failed_or_skipped']}`{recitation_part}): "
+            f"failed/skipped=`{stats['failed_or_skipped']}`{recitation_part}{fast_part}): "
             f"p50 total=`{f_ms(stats.get('total_ms_p50'))}` (ASR=`{f_ms(stats.get('asr_ms_p50'))}`, "
             f"Refine=`{f_ms(stats.get('refine_ms_p50'))}`), {cache_part}"
         )
@@ -1271,9 +1277,16 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
             )
             refine_ms_val = int(rec.get("refine_ms") or 0)
             lock_wait_val = _safe_nonneg_int(rec.get("refiner_lock_wait_ms"))
+            sess_init_val = _safe_nonneg_int(rec.get("refiner_session_init_ms"))
+            incl_bits: list[str] = []
+            if refine_ms_val > 0:
+                if lock_wait_val > 0:
+                    incl_bits.append(f"lock {lock_wait_val}")
+                if sess_init_val > 0:
+                    incl_bits.append(f"sess {sess_init_val}")
             refine_col = (
-                f"{refine_ms_val} (incl. lock {lock_wait_val})"
-                if lock_wait_val > 0
+                f"{refine_ms_val} (incl. {', '.join(incl_bits)})"
+                if incl_bits
                 else f"{refine_ms_val}"
             )
             lines.append(

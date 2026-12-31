@@ -74,6 +74,7 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
     "tests.test_hud_language",
     "tests.test_diagnose",
     "tests.test_diag_observability",
+    "tests.test_daemon_log_bridge",
     "tests.test_app_scope_and_global_delivery",
     "tests.test_delivery_focus_drift_matrix",
     "tests.test_deferred_paste",

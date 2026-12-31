@@ -100,6 +100,8 @@ class AsrResult:
     thought_chunks: int = 0
     thought_chars: int = 0
     chunk_ms: tuple[int, ...] = ()
+    used_fast: bool = False
+    session_init_ms: int = 0
 
 
 MAX_ASR_RETRY_REASONS: int = 8

@@ -59,6 +59,9 @@ from .refiner_core import (
     _is_protocol_block_echo,
     _ms,
     _run_refiner_retry_loop,
+    _safe_refiner_log_code,
+    _safe_refiner_log_kind,
+    _safe_refiner_log_model,
     _unpack,
     acquire_lock_until,
     compute_context_delta,
@@ -76,6 +79,26 @@ _CODEX_HANDSHAKE_STEP_TIMEOUT_SEC: float = 5.0
 _CODEX_INTERRUPT_GRACE_SEC: float = 0.5
 _CODEX_UNSUBSCRIBE_TIMEOUT_SEC: float = 0.5
 _CODEX_IDLE_TTL_SEC: float = 3600.0
+_CODEX_SLOW_TURN_LOG_MS: int = 15_000
+_CODEX_TURN_OUTCOME_WHITELIST: frozenset[str] = frozenset(
+    {
+        "ok",
+        "hard_timeout",
+        "exit",
+        "no_result",
+        "status",
+        "protocol",
+        "config",
+        "empty",
+        "policy",
+        "tool",
+        "denied",
+        "auth",
+        "usage_limit",
+        "missing_cli",
+        "no_audio_model",
+    }
+)
 _PREWARM_COOLDOWN_SEC: float = 30.0
 _CODEX_MAX_THREADS: int = 32
 _CODEX_MAX_TURNS_PER_THREAD: int = 20
@@ -453,6 +476,7 @@ class _CodexTurnOutcome:
     has_prior: bool
     has_personal_history: bool
     saw_secret: bool = False
+    used_fast: bool = False
 
 
 def _codex_safe_token(val: Any) -> str:
@@ -1692,6 +1716,7 @@ class _CodexCliWorker:
         self.active_disabled_features = active_disabled_features
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stderr_lines: list[str] = []
+        self.stderr_total_lines: int = 0
         self.stderr_lock = threading.Lock()
         self._unknown_config_fields: list[str] = []
         self._unknown_config_fields_seen: set[str] = set()
@@ -1757,6 +1782,7 @@ class _CodexCliWorker:
             for line in self.proc.stderr:
                 fields = _codex_extract_unknown_config_fields(line)
                 with self.stderr_lock:
+                    self.stderr_total_lines += 1
                     self.stderr_lines.append(line)
                     if len(self.stderr_lines) > 200:
                         del self.stderr_lines[:100]
@@ -1785,6 +1811,10 @@ class _CodexCliWorker:
     def clear_stderr(self) -> None:
         with self.stderr_lock:
             self.stderr_lines.clear()
+
+    def stderr_line_count(self) -> int:
+        with self.stderr_lock:
+            return self.stderr_total_lines
 
     def get_unknown_config_fields(self) -> tuple[tuple[str, ...], bool]:
         """Return ``(unknown_fields, stderr_drained)`` collected from stderr."""
@@ -2495,6 +2525,7 @@ class CodexCliRefiner(BaseRefiner):
                 list[int],
                 list[bool],
                 list[str],
+                list[float],
             ],
             tuple[Any, bool],
         ],
@@ -2516,6 +2547,8 @@ class CodexCliRefiner(BaseRefiner):
         graceful_cancel_box: list[bool] = [False]
         resolved_bin_box: list[str] = [""]
         saw_secret_box: list[bool] = [False]
+        used_fast_box: list[bool] = [False]
+        session_init_sec_box: list[float] = [0.0]
 
         def _commit_slot(outcome: _CodexTurnOutcome, *, model_override: str = "") -> None:
             if thread_key is None or not outcome.thread_id:
@@ -2538,6 +2571,7 @@ class CodexCliRefiner(BaseRefiner):
             graceful_cancel_box[0] = False
             resolved_bin_box[0] = ""
             saw_secret_box[0] = False
+            used_fast_box[0] = False
             resumed_box, prev_turns_box = [False], [0]
             turn_has_prior_box, turn_has_personal_box = [input_has_prior], [False]
             slot_box: list[_CodexThreadState | None] = [None]
@@ -2589,6 +2623,8 @@ class CodexCliRefiner(BaseRefiner):
                 on_prompt_dispatch=_clear_slot, graceful_cancel_out=graceful_cancel_box,
                 resolved_bin_out=resolved_bin_box, fast=fast, expected_missing_seq=expected_missing_seq,
                 saw_secret_out=(saw_secret_box if require_audio else None),
+                used_fast_out=used_fast_box,
+                session_init_sec_out=session_init_sec_box,
                 extra_secrets=extra_secrets,
             )
             if require_audio:
@@ -2609,6 +2645,7 @@ class CodexCliRefiner(BaseRefiner):
                 next_input_tokens=max(0, int(last_in_tok)) if last_in_tok is not None else 0,
                 has_prior=turn_has_prior_box[0], has_personal_history=turn_has_personal_box[0],
                 saw_secret=saw_secret_box[0],
+                used_fast=used_fast_box[0],
             )
 
         worker_lock_acquired = worker_busy_marked = keep_worker = False
@@ -2627,7 +2664,7 @@ class CodexCliRefiner(BaseRefiner):
                 worker_busy_marked = True
             result, keep_worker = body_fn(
                 _run_attempt, _commit_slot, lock_wait_ms,
-                thought_stats_box, graceful_cancel_box, resolved_bin_box,
+                thought_stats_box, graceful_cancel_box, resolved_bin_box, session_init_sec_box,
             )
             return result
         finally:
@@ -2810,6 +2847,8 @@ class CodexCliRefiner(BaseRefiner):
         graceful_cancel_out: list[bool] | None = None,
         resolved_bin_out: list[str] | None = None,
         saw_secret_out: list[bool] | None = None,
+        used_fast_out: list[bool] | None = None,
+        session_init_sec_out: list[float] | None = None,
         extra_secrets: Sequence[str] = (),
         fast: bool = False,
         expected_missing_seq: int | None = None,
@@ -2847,6 +2886,24 @@ class CodexCliRefiner(BaseRefiner):
         active_turn_id = ""
         thought_chunks = 0
         thought_chars = 0
+        reused_worker = False
+        worker_idle_sec = 0.0
+        cold_thread = False
+        turn_sess_init_ms = 0
+        wire_used_fast = False
+        actual_model = requested_model
+        last_usage: _TokenUsageTuple = _EMPTY_USAGE
+        turn_diag_active = False
+        turn_t0: float | None = None
+        turn_stderr_start = 0
+        turn_start_rpc_ms: int | None = None
+        turn_first_event_ms: int | None = None
+        turn_last_event_ts: float | None = None
+        turn_max_gap_sec = 0.0
+        turn_err_n = 0
+        turn_will_retry_n = 0
+        turn_other_notifs_n = 0
+        turn_outcome_source = ""
 
         def _is_session_cancel_event(owner: Any) -> bool:
             if owner is None:
@@ -3224,6 +3281,7 @@ class CodexCliRefiner(BaseRefiner):
         try:
             init_ms = 0
             reused_worker = False
+            worker_idle_sec = 0.0
             if use_reusable:
                 with self._state_lock:
                     cand = self._worker
@@ -3236,6 +3294,7 @@ class CodexCliRefiner(BaseRefiner):
                     and cand.drain_idle_events()
                 ):
                     worker = cand
+                    worker_idle_sec = round(max(0.0, float(self.clock_fn()) - worker.last_active_mono), 1)
                     worker.clear_stderr()
                     reused_worker = True
                 elif cand is not None:
@@ -3252,6 +3311,7 @@ class CodexCliRefiner(BaseRefiner):
                         self._discard_worker(worker, fast=True)
                         worker = None
                         reused_worker = False
+                        worker_idle_sec = 0.0
                         break
             if not reused_worker:
                 active_codex_bin = codex_bin
@@ -3443,76 +3503,100 @@ class CodexCliRefiner(BaseRefiner):
                 _try_unsubscribe(old_tid_to_unsub)
 
             actual_model = resolved_model
-            if is_cold or not resume_tid:
-                if not worker.config_fresh_for_next_thread:
-                    _read_config_gate()
-                worker.config_fresh_for_next_thread = False
-                ts_res = _codex_unwrap_rpc(
-                    _rpc_call(
-                        "thread/start",
-                        {
-                            "ephemeral": True,
-                            "cwd": str(empty_dir),
-                            "approvalPolicy": "never",
-                            "sandbox": "read-only",
-                            "model": resolved_model,
-                            "modelProvider": "openai",
-                            "baseInstructions": base_instructions,
-                            "developerInstructions": developer_instructions,
-                            "config": {
-                                "mcp_servers": worker.disabled_mcp,
-                                "web_search": "disabled",
-                                "project_doc_max_bytes": 0,
-                                "project_doc_fallback_filenames": [],
-                                "notify": [],
+            cold_thread = bool(is_cold or not resume_tid)
+            if cold_thread:
+                t_sess_init0 = float(self.clock_fn())
+                try:
+                    if not worker.config_fresh_for_next_thread:
+                        _read_config_gate()
+                    worker.config_fresh_for_next_thread = False
+                    ts_res = _codex_unwrap_rpc(
+                        _rpc_call(
+                            "thread/start",
+                            {
+                                "ephemeral": True,
+                                "cwd": str(empty_dir),
+                                "approvalPolicy": "never",
+                                "sandbox": "read-only",
+                                "model": resolved_model,
+                                "modelProvider": "openai",
+                                "baseInstructions": base_instructions,
+                                "developerInstructions": developer_instructions,
+                                "config": {
+                                    "mcp_servers": worker.disabled_mcp,
+                                    "web_search": "disabled",
+                                    "project_doc_max_bytes": 0,
+                                    "project_doc_fallback_filenames": [],
+                                    "notify": [],
+                                },
                             },
-                        },
-                        step_timeout_sec=_CODEX_HANDSHAKE_STEP_TIMEOUT_SEC,
-                    ),
-                    "thread/start",
-                )
-                resp_provider = str(ts_res.get("modelProvider") or "").strip().lower()
-                if resp_provider != "openai":
-                    raise _CodexCliRpcError(
-                        f"codex-cli thread/start returned unexpected modelProvider ({_codex_safe_token(resp_provider) or 'other'})",
-                        source="config",
+                            step_timeout_sec=_CODEX_HANDSHAKE_STEP_TIMEOUT_SEC,
+                        ),
+                        "thread/start",
                     )
-                thread_obj = ts_res.get("thread")
-                tid_raw = (
-                    thread_obj.get("id")
-                    if isinstance(thread_obj, Mapping)
-                    else ts_res.get("threadId")
-                )
-                if not isinstance(tid_raw, str) or not tid_raw.strip():
-                    raise _CodexCliRpcError("codex-cli thread/start did not return thread id", source="protocol")
-                active_thread_id = tid_raw.strip()
-                worker.threads_created += 1
-                resp_model = str(ts_res.get("model") or "").strip()
-                if resp_model:
-                    if resp_model.lower() != resolved_model.lower():
-                        if model_explicit:
-                            if use_reusable:
-                                _try_unsubscribe(active_thread_id)
-                            emergency_kill = True
-                            raise _CodexCliRpcError(
-                                "codex-cli thread/start returned mismatched model "
-                                f"({_codex_safe_token(resp_model) or 'other'}, "
-                                f"expected {_codex_safe_token(resolved_model) or 'requested'})",
-                                source="config",
-                            )
-                        actual_model = resp_model
+                    resp_provider = str(ts_res.get("modelProvider") or "").strip().lower()
+                    if resp_provider != "openai":
+                        raise _CodexCliRpcError(
+                            f"codex-cli thread/start returned unexpected modelProvider ({_codex_safe_token(resp_provider) or 'other'})",
+                            source="config",
+                        )
+                    thread_obj = ts_res.get("thread")
+                    tid_raw = (
+                        thread_obj.get("id")
+                        if isinstance(thread_obj, Mapping)
+                        else ts_res.get("threadId")
+                    )
+                    if not isinstance(tid_raw, str) or not tid_raw.strip():
+                        raise _CodexCliRpcError("codex-cli thread/start did not return thread id", source="protocol")
+                    active_thread_id = tid_raw.strip()
+                    worker.threads_created += 1
+                    resp_model = str(ts_res.get("model") or "").strip()
+                    if resp_model:
+                        if resp_model.lower() != resolved_model.lower():
+                            if model_explicit:
+                                if use_reusable:
+                                    _try_unsubscribe(active_thread_id)
+                                emergency_kill = True
+                                raise _CodexCliRpcError(
+                                    "codex-cli thread/start returned mismatched model "
+                                    f"({_codex_safe_token(resp_model) or 'other'}, "
+                                    f"expected {_codex_safe_token(resolved_model) or 'requested'})",
+                                    source="config",
+                                )
+                            actual_model = resp_model
+                finally:
+                    sess_dt = max(0.0, float(self.clock_fn()) - t_sess_init0)
+                    turn_sess_init_ms = max(0, int(round(sess_dt * 1000)))
+                    if session_init_sec_out is not None and session_init_sec_out:
+                        session_init_sec_out[0] += sess_dt
             else:
                 active_thread_id = resume_tid
 
             agent_messages: list[tuple[str, str]] = []
             turn_saw_secret = False
-            last_usage: _TokenUsageTuple = _EMPTY_USAGE
+            last_usage = _EMPTY_USAGE
             last_input_tokens: int | None = None
             completed_turn_obj: Mapping[str, Any] | None = None
-            buffered_notifs: list[Mapping[str, Any]] = []
+            buffered_notifs: list[tuple[float, Mapping[str, Any]]] = []
 
-            def _process_turn_notification(msg: Mapping[str, Any]) -> None:
-                nonlocal actual_model, emergency_kill, last_usage, last_input_tokens, completed_turn_obj, thought_chunks, thought_chars, turn_saw_secret
+            def _note_turn_event_ts(ts: float) -> None:
+                nonlocal turn_first_event_ms, turn_last_event_ts, turn_max_gap_sec
+                if turn_t0 is None:
+                    return
+                eff_ts = max(turn_t0, ts)
+                if turn_first_event_ms is None:
+                    turn_first_event_ms = max(0, int(round((eff_ts - turn_t0) * 1000)))
+                if turn_last_event_ts is not None:
+                    gap = eff_ts - turn_last_event_ts
+                    if gap > turn_max_gap_sec:
+                        turn_max_gap_sec = gap
+                    if eff_ts > turn_last_event_ts:
+                        turn_last_event_ts = eff_ts
+                else:
+                    turn_last_event_ts = eff_ts
+
+            def _process_turn_notification(msg: Mapping[str, Any], *, received_at: float) -> None:
+                nonlocal actual_model, emergency_kill, last_usage, last_input_tokens, completed_turn_obj, thought_chunks, thought_chars, turn_saw_secret, turn_err_n, turn_will_retry_n, turn_other_notifs_n
                 method = msg.get("method")
                 if not isinstance(method, str):
                     return
@@ -3528,7 +3612,11 @@ class CodexCliRefiner(BaseRefiner):
                         _trigger_tool_sentinel(bad_tool)
                 if scope != "match":
                     return
+                if method != "turn/started":
+                    _note_turn_event_ts(received_at)
                 params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+                if method == "turn/started":
+                    return
                 if method == "turn/completed":
                     completed_turn_obj = (
                         params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
@@ -3536,6 +3624,9 @@ class CodexCliRefiner(BaseRefiner):
                     return
 
                 if method == "error":
+                    turn_err_n += 1
+                    if params.get("willRetry") is True:
+                        turn_will_retry_n += 1
                     err_payload = (
                         params.get("error") if isinstance(params.get("error"), Mapping) else params
                     )
@@ -3622,9 +3713,13 @@ class CodexCliRefiner(BaseRefiner):
                             last_usage = usage_tup
                         if in_tok is not None:
                             last_input_tokens = in_tok
+                    return
+
+                # Count any other matching notifications without ever logging unknown method names.
+                turn_other_notifs_n += 1
 
             def _buffer_turn_start_notif(msg: Mapping[str, Any]) -> None:
-                buffered_notifs.append(msg)
+                buffered_notifs.append((float(self.clock_fn()), msg))
                 b_method = msg.get("method")
                 if not isinstance(b_method, str) or b_method in _CODEX_OPT_OUT_NOTIFICATIONS:
                     return
@@ -3643,8 +3738,15 @@ class CodexCliRefiner(BaseRefiner):
                 "effort": resolved_effort,
                 "summary": "none",
             }
-            if fast is True:
+            wire_used_fast = fast is True
+            if wire_used_fast:
                 turn_params["serviceTierForTurn"] = "priority"
+            if used_fast_out is not None and used_fast_out:
+                used_fast_out[0] = wire_used_fast
+            turn_t0 = float(self.clock_fn())
+            turn_last_event_ts = turn_t0
+            turn_stderr_start = worker.stderr_line_count()
+            turn_diag_active = True
             turn_res = _codex_unwrap_rpc(
                 _rpc_call(
                     "turn/start",
@@ -3663,9 +3765,10 @@ class CodexCliRefiner(BaseRefiner):
             if not isinstance(turn_id_raw, str) or not turn_id_raw.strip():
                 raise _CodexCliRpcError("codex-cli turn/start did not return turn id", source="protocol")
             active_turn_id = turn_id_raw.strip()
+            turn_start_rpc_ms = max(0, int(round((float(self.clock_fn()) - turn_t0) * 1000)))
 
-            for notif in buffered_notifs:
-                _process_turn_notification(notif)
+            for notif_ts, notif in buffered_notifs:
+                _process_turn_notification(notif, received_at=notif_ts)
             buffered_notifs.clear()
 
             while completed_turn_obj is None:
@@ -3723,7 +3826,7 @@ class CodexCliRefiner(BaseRefiner):
                     if "id" in msg and "method" in msg:
                         _reject_server_request(msg)
                     if "method" in msg:
-                        _process_turn_notification(msg)
+                        _process_turn_notification(msg, received_at=float(self.clock_fn()))
 
             turn_has_refusal = any(ph == "refusal" for ph, _ in agent_messages)
             if not turn_has_refusal:
@@ -3811,7 +3914,76 @@ class CodexCliRefiner(BaseRefiner):
                 init_ms,
                 worker.plan_type,
             )
+        except _CodexCliRpcError as exc:
+            turn_outcome_source = exc.source
+            raise
+        except Exception:
+            turn_outcome_source = "other"
+            raise
         finally:
+            if turn_diag_active and turn_t0 is not None and worker is not None:
+                try:
+                    is_user_cancelled = (turn_outcome_source == "cancelled") or _is_aborted()
+                    if not is_user_cancelled:
+                        end_ts = max(turn_t0, float(self.clock_fn()))
+                        turn_ms = max(0, int(round((end_ts - turn_t0) * 1000)))
+                        eff_max_gap_sec = turn_max_gap_sec
+                        if turn_last_event_ts is not None:
+                            tail_gap = max(0.0, end_ts - turn_last_event_ts)
+                            if tail_gap > eff_max_gap_sec:
+                                eff_max_gap_sec = tail_gap
+                        should_warn = (
+                            (not turn_ok and turn_ms >= _CODEX_SLOW_TURN_LOG_MS) or turn_err_n > 0
+                        )
+                        should_info = (
+                            turn_ok and turn_ms >= _CODEX_SLOW_TURN_LOG_MS and turn_err_n == 0
+                        )
+                        if should_warn or should_info:
+                            stage_lbl = "audio" if require_audio else "refine"
+                            outcome_lbl = (
+                                "ok"
+                                if turn_ok
+                                else (
+                                    turn_outcome_source
+                                    if turn_outcome_source in _CODEX_TURN_OUTCOME_WHITELIST
+                                    else "other"
+                                )
+                            )
+                            safe_model = _safe_refiner_log_model(
+                                actual_model or requested_model,
+                                env=self.env,
+                                cfg=self.cfg,
+                                extra_secrets=extra_secrets,
+                            )
+                            stderr_delta = max(0, worker.stderr_line_count() - turn_stderr_start)
+                            log_fn = logger.warning if should_warn else logger.info
+                            log_fn(
+                                "codex_turn: stage=%s outcome=%s model=%s fast=%d reused_worker=%d cold_thread=%d "
+                                "idle_s=%.1f sess_init_ms=%d start_rpc_ms=%s first_event_ms=%s max_gap_ms=%d "
+                                "turn_ms=%d in_tok=%s cached_tok=%s out_tok=%s err_n=%d will_retry_n=%d "
+                                "other_notifs_n=%d stderr_delta=%d",
+                                stage_lbl,
+                                outcome_lbl,
+                                safe_model,
+                                1 if wire_used_fast else 0,
+                                1 if reused_worker else 0,
+                                1 if cold_thread else 0,
+                                worker_idle_sec,
+                                turn_sess_init_ms,
+                                str(turn_start_rpc_ms) if turn_start_rpc_ms is not None else "-",
+                                str(turn_first_event_ms) if turn_first_event_ms is not None else "-",
+                                max(0, int(round(eff_max_gap_sec * 1000))),
+                                turn_ms,
+                                str(last_usage[0]) if last_usage[0] is not None else "-",
+                                str(last_usage[1]) if last_usage[1] is not None else "-",
+                                str(last_usage[2]) if last_usage[2] is not None else "-",
+                                turn_err_n,
+                                turn_will_retry_n,
+                                turn_other_notifs_n,
+                                stderr_delta,
+                            )
+                except Exception:
+                    pass
             if cancel_token is not None and abort_hook_id:
                 cancel_token.unregister_abort(abort_hook_id)
             if worker is not None:
@@ -4209,16 +4381,19 @@ class CodexCliRefiner(BaseRefiner):
             thought_stats_box: list[int],
             graceful_cancel_box: list[bool],
             resolved_bin_box: list[str],
+            session_init_sec_box: list[float],
         ) -> tuple[RefinerResult, bool]:
             resolved_model_box, resolved_plan_box = [requested_model], [""]
             pending_fail_status: list[CodexRuntimeStatus] = []
             pending_commit: list[_CodexTurnOutcome] = []
             effective_used_prior_box = [False]
+            effective_used_fast_box = [False]
 
             def _attempt(req_timeout: float, _wall_dl: float | None, _is_first: bool) -> tuple[str, _TokenUsageTuple, int]:
                 pending_commit.clear()
                 pending_fail_status.clear()
                 effective_used_prior_box[0] = False
+                effective_used_fast_box[0] = False
                 attempt_deadline = min(overall_deadline, self.clock_fn() + req_timeout)
                 wall_dl = attempt_deadline if self.clock_fn is time.monotonic else None
                 try:
@@ -4233,6 +4408,7 @@ class CodexCliRefiner(BaseRefiner):
                     rkind = "never" if exc.source in _CODEX_NON_RETRYABLE_SOURCES else "transient"
                     raise _RefinerAttemptError(str(exc), retry_kind=rkind, error_code=exc.source) from None
                 effective_used_prior_box[0] = outcome.has_prior
+                effective_used_fast_box[0] = outcome.used_fast
                 if thread_key is not None and outcome.thread_id:
                     pending_commit.append(outcome)
                 if outcome.model:
@@ -4253,10 +4429,17 @@ class CodexCliRefiner(BaseRefiner):
                 has_personal_history=has_personal_history,
                 inline_hotwords_recent_utterances=grounding_recent,
             )
+            session_init_ms = max(0, int(round(session_init_sec_box[0] * 1000)))
             if not res.used_fallback:
-                res = replace(res, used_prior_session=effective_used_prior_box[0], lock_wait_ms=lock_wait_ms)
-            elif lock_wait_ms > 0:
-                res = replace(res, lock_wait_ms=lock_wait_ms)
+                res = replace(
+                    res,
+                    used_prior_session=effective_used_prior_box[0],
+                    lock_wait_ms=lock_wait_ms,
+                    used_fast=effective_used_fast_box[0],
+                    session_init_ms=session_init_ms,
+                )
+            elif lock_wait_ms > 0 or session_init_ms > 0:
+                res = replace(res, lock_wait_ms=lock_wait_ms, session_init_ms=session_init_ms)
             is_cancelled_now = (
                 self._closed or (eff_cancelled is not None and eff_cancelled())
                 or res.used_fallback in ("cancelled", "shutdown", "superseded")
@@ -4342,6 +4525,7 @@ class CodexCliRefiner(BaseRefiner):
         def _empty_asr(
             *, latency_ms: int | None = None, retries: int = 0,
             retry_reasons: Sequence[str] = (), lock_wait_ms: int = 0,
+            session_init_ms: int = 0,
         ) -> AsrResult:
             return AsrResult(
                 text="", provider=self.provider_name, model=requested_model,
@@ -4349,6 +4533,8 @@ class CodexCliRefiner(BaseRefiner):
                 is_single_hop_refined=True, retries=retries, context_chars=context_chars,
                 context_chunks=context_chunks, retry_reasons=cap_asr_retry_reasons(retry_reasons),
                 lock_wait_ms=lock_wait_ms,
+                used_fast=False,
+                session_init_ms=max(0, int(session_init_ms)),
             )
 
         def _audio_err(
@@ -4434,14 +4620,22 @@ class CodexCliRefiner(BaseRefiner):
             thought_stats_box: list[int],
             graceful_cancel_box: list[bool],
             resolved_bin_box: list[str],
+            session_init_sec_box: list[float],
         ) -> tuple[AsrResult, bool]:
             max_retries = max(0, int(self.cfg.asr.max_retries))
+            attempt_no = 0
             retries_used = 0
             retry_reasons: list[str] = []
 
             while True:
                 if _is_aborted():
-                    return _empty_asr(retries=retries_used, retry_reasons=retry_reasons, lock_wait_ms=lock_wait_ms), False
+                    return _empty_asr(
+                        retries=retries_used,
+                        retry_reasons=retry_reasons,
+                        lock_wait_ms=lock_wait_ms,
+                        session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
+                    ), False
+                attempt_no += 1
                 rem = overall_deadline - self.clock_fn()
                 if rem <= 0:
                     raise _audio_err(
@@ -4454,7 +4648,12 @@ class CodexCliRefiner(BaseRefiner):
                 except _CodexCliRpcError as exc:
                     if exc.source == "cancelled" or _is_aborted():
                         return (
-                            _empty_asr(retries=retries_used, retry_reasons=retry_reasons, lock_wait_ms=lock_wait_ms),
+                            _empty_asr(
+                                retries=retries_used,
+                                retry_reasons=retry_reasons,
+                                lock_wait_ms=lock_wait_ms,
+                                session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
+                            ),
                             self._can_keep_live_worker() and graceful_cancel_box[0],
                         )
                     rkind = "never" if exc.source in _CODEX_NON_RETRYABLE_SOURCES else "transient"
@@ -4473,6 +4672,19 @@ class CodexCliRefiner(BaseRefiner):
                             if len(retry_reasons) < MAX_ASR_RETRY_REASONS and err.retry_reason:
                                 retry_reasons.append(err.retry_reason)
                             retries_used += 1
+                            logger.warning(
+                                "refiner_retry_scheduled provider=codex-cli model=%s stage=audio attempt=%d retries=%d/%d kind=%s status=- code=%s delay_ms=%d elapsed_ms=%d",
+                                _safe_refiner_log_model(
+                                    requested_model, env=self.env, cfg=self.cfg, extra_secrets=secrets
+                                ),
+                                attempt_no,
+                                retries_used,
+                                max_retries,
+                                _safe_refiner_log_kind(rkind),
+                                _safe_refiner_log_code(exc.source),
+                                max(0, int(round(delay * 1000))),
+                                _ms(start_ts, self.clock_fn),
+                            )
                             sleep_cooperative(
                                 delay, sleep_fn=self.sleep_fn,
                                 is_cancelled=eff_cancelled, cancel_token=cancel_token,
@@ -4549,6 +4761,8 @@ class CodexCliRefiner(BaseRefiner):
                         init_ms=outcome.init_ms, lock_wait_ms=lock_wait_ms,
                         used_prior_session=outcome.has_prior,
                         thought_chunks=thought_stats_box[0], thought_chars=thought_stats_box[1],
+                        used_fast=outcome.used_fast,
+                        session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
                     ),
                     keep_live_worker,
                 )

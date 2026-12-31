@@ -2522,5 +2522,223 @@ class TestWave1BCliAndDiagnoseUX(unittest.TestCase):
             self.assertNotIn("--config <path>", md_def_unresp)
 
 
+class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
+    def test_allowlist_flags_summary_markdown_14_cols_and_status_history_unchanged(self) -> None:
+        from agent_voice_input.cli import _format_last_result_brief
+        from agent_voice_input.diagnose import (
+            diagnose_record_flags,
+            format_live_diagnostics_markdown,
+            summarize_diag_records,
+        )
+
+        # 1. Allowlist + sanitize + backward compat
+        self.assertIn("refiner_fast", _DIAG_BOOL_FIELDS)
+        self.assertIn("refiner_session_init_ms", _DIAG_NUMERIC_FIELDS)
+        clean = _sanitize_diag_record(
+            {
+                "seq_id": 1,
+                "ok": True,
+                "refiner_fast": True,
+                "refiner_session_init_ms": 380,
+                "refine_ms": 2400,
+                "refine_init_ms": 0,
+            },
+            lambda s: s,
+        )
+        self.assertIs(clean["refiner_fast"], True)
+        self.assertEqual(clean["refiner_session_init_ms"], 380)
+
+        clean_bad = _sanitize_diag_record(
+            {"refiner_fast": "true", "refiner_session_init_ms": True},
+            lambda s: s,
+        )
+        self.assertNotIn("refiner_fast", clean_bad)
+        self.assertNotIn("refiner_session_init_ms", clean_bad)
+
+        # Legacy records without either field sanitize cleanly
+        legacy = _sanitize_diag_record({"seq_id": 2, "ok": True, "refine_ms": 500}, lambda s: s)
+        self.assertNotIn("refiner_fast", legacy)
+        self.assertNotIn("refiner_session_init_ms", legacy)
+
+        # 2. Zero new diag_flags (no FAST, no COLD_SESS; COLD_INIT stays strictly refine_init_ms >= 250)
+        flags_no_cold = diagnose_record_flags(
+            {
+                "ok": True,
+                "pasted": True,
+                "mode": "general",
+                "refine_init_ms": 0,
+                "refiner_session_init_ms": 950,
+                "refiner_fast": True,
+                "refine_ms": 1500,
+                "asr_ms": 500,
+            },
+            is_first_for_session=True,
+        )
+        self.assertEqual(flags_no_cold, [])
+        flags_cold = diagnose_record_flags(
+            {
+                "ok": True,
+                "pasted": True,
+                "mode": "general",
+                "refine_init_ms": 260,
+                "refine_ms": 1500,
+                "asr_ms": 500,
+            },
+            is_first_for_session=True,
+        )
+        self.assertIn("COLD_INIT", flags_cold)
+
+        # 3. summarize_diag_records counts only ok_recs with refiner_fast is True
+        recs_with_fast = [
+            {
+                "seq_id": 1,
+                "ts": "2026-12-31T10:00:00+08:00",
+                "ok": True,
+                "pasted": True,
+                "session_tag": "codex:aaa",
+                "raw_audio_sec": 3.0,
+                "voiced_audio_sec": 2.5,
+                "sync_ms": 10,
+                "asr_ms": 600,
+                "refine_init_ms": 0,
+                "refine_ms": 2400,
+                "refiner_session_init_ms": 380,
+                "refiner_fast": True,
+                "deliver_ms": 40,
+                "total_ms": 3050,
+                "diag_flags": [],
+            },
+            {
+                "seq_id": 2,
+                "ts": "2026-12-31T10:01:00+08:00",
+                "ok": True,
+                "pasted": True,
+                "session_tag": "codex:aaa",
+                "raw_audio_sec": 3.0,
+                "voiced_audio_sec": 2.5,
+                "sync_ms": 10,
+                "asr_ms": 600,
+                "refine_init_ms": 0,
+                "refine_ms": 2400,
+                "refiner_lock_wait_ms": 120,
+                "refiner_session_init_ms": 380,
+                "refiner_fast": True,
+                "deliver_ms": 40,
+                "total_ms": 3050,
+                "diag_flags": [],
+            },
+            {
+                "seq_id": 3,
+                "ts": "2026-12-31T10:02:00+08:00",
+                "ok": True,
+                "pasted": True,
+                "session_tag": "codex:aaa",
+                "raw_audio_sec": 3.0,
+                "voiced_audio_sec": 2.5,
+                "sync_ms": 10,
+                "asr_ms": 900,
+                "refine_init_ms": 0,
+                "refine_ms": 0,
+                "refiner_fallback": "single_hop_passthrough",
+                "refiner_lock_wait_ms": 90,
+                "refiner_session_init_ms": 310,
+                "deliver_ms": 40,
+                "total_ms": 950,
+                "diag_flags": [],
+            },
+            {
+                "seq_id": 4,
+                "ts": "2026-12-31T10:03:00+08:00",
+                "ok": False,
+                "skipped_reason": "empty_asr",
+                "session_tag": "codex:aaa",
+                "refiner_fast": True,
+                "diag_flags": ["SKIP(empty_asr)"],
+            },
+        ]
+        stats_fast = summarize_diag_records(recs_with_fast)
+        self.assertEqual(stats_fast["ok_count"], 3)
+        self.assertEqual(stats_fast["refiner_fast_count"], 2)
+
+        payload_base = {
+            "version": "0.33.4",
+            "diag_elapsed_ms": 12,
+            "daemon": {
+                "online": True,
+                "state": "idle",
+                "pid": 123,
+                "pending_count": 0,
+                "shim_ok": True,
+                "version": "0.33.4",
+                "build_id": "abcdef012345",
+                "asr_provider": "openrouter",
+                "asr_model": "stt",
+                "refiner_provider": "codex-cli",
+                "refiner_model": "gpt-6.1-terra",
+                "refiner_effort": "low",
+            },
+            "pipeline": {"summary": "Stage 1 -> Stage 2"},
+            "session_match": {"matched": False},
+            "storage": {"diag_kb": 1.0, "failed_audio_count": 0},
+            "requested_last": 10,
+            "summary": stats_fast,
+            "recent_results": recs_with_fast,
+        }
+        md_fast = format_live_diagnostics_markdown(payload_base)
+        # Strictly 14 columns preserved
+        header_line = next(ln for ln in md_fast.splitlines() if ln.startswith("| Seq |"))
+        self.assertEqual(len([c for c in header_line.split("|")[1:-1]]), 14)
+        # Recent Stats appends `, fast=\`2/3\`` only when > 0
+        self.assertIn(", fast=`2/3`):", md_fast)
+        # Wait Breakdown does NOT include session_init
+        wait_lines = [ln for ln in md_fast.splitlines() if ln.startswith("- Wait Breakdown:")]
+        self.assertEqual(len(wait_lines), 1)
+        self.assertNotIn("sess", wait_lines[0].lower())
+        # Refine cell formatting: sess only, lock+sess, and single-hop refine_ms==0 omits (incl. ...)
+        self.assertIn("| 2400 (incl. sess 380) |", md_fast)
+        self.assertIn("| 2400 (incl. lock 120, sess 380) |", md_fast)
+        self.assertIn("| 900 | 0 | 0 | 40 |", md_fast)
+        self.assertNotIn("| 0 (incl. sess", md_fast)
+        self.assertNotIn("| 0 (incl. lock", md_fast)
+
+        # When refiner_fast_count == 0, Recent Stats omits fast= completely
+        recs_no_fast = [{k: v for k, v in r.items() if k != "refiner_fast"} for r in recs_with_fast[:1]]
+        stats_no_fast = summarize_diag_records(recs_no_fast)
+        self.assertEqual(stats_no_fast["refiner_fast_count"], 0)
+        md_no_fast = format_live_diagnostics_markdown(
+            {**payload_base, "summary": stats_no_fast, "recent_results": recs_no_fast}
+        )
+        self.assertNotIn("fast=", md_no_fast)
+
+        # 4. status --history brief formatter unchanged by new diag fields
+        brief_plain = _format_last_result_brief(
+            {
+                "seq_id": 1,
+                "ok": True,
+                "pasted": True,
+                "total_ms": 1500,
+                "asr_ms": 500,
+                "refine_ms": 900,
+                "refiner_provider": "codex-cli",
+                "refiner_model": "gpt-6.1-terra",
+            }
+        )
+        brief_with_new = _format_last_result_brief(
+            {
+                "seq_id": 1,
+                "ok": True,
+                "pasted": True,
+                "total_ms": 1500,
+                "asr_ms": 500,
+                "refine_ms": 900,
+                "refiner_provider": "codex-cli",
+                "refiner_model": "gpt-6.1-terra",
+                "refiner_fast": True,
+                "refiner_session_init_ms": 380,
+            }
+        )
+        self.assertEqual(brief_plain, brief_with_new)
+
+
 if __name__ == "__main__":
     unittest.main()

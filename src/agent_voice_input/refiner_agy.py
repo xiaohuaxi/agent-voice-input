@@ -1185,6 +1185,7 @@ class AgyRefiner(BaseRefiner):
         sys_prompt_appended_out: list[bool] | None = None,
         expected_sys_prompt_appended: bool | None = None,
         resolved_model_out: list[str] | None = None,
+        session_init_sec_out: list[float] | None = None,
     ) -> tuple[str, str, str, _TokenUsageTuple, int]:
         """Run one ACP turn (reusing the warm ``agy acp`` worker when ``reuse_worker=True``)."""
         t_start = time.monotonic()
@@ -1606,165 +1607,170 @@ class AgyRefiner(BaseRefiner):
                 resolved_model = loaded_entry[2]
                 worker.loaded_sessions.move_to_end(sid)
             else:
-                if conversation_id:
-                    sess_res = _unwrap_rpc(
-                        _rpc_call(
+                t_sess_init0 = self.clock_fn()
+                try:
+                    if conversation_id:
+                        sess_res = _unwrap_rpc(
+                            _rpc_call(
+                                "session/resume",
+                                {"sessionId": conversation_id, "cwd": str(workdir), "mcpServers": []},
+                            ),
                             "session/resume",
-                            {"sessionId": conversation_id, "cwd": str(workdir), "mcpServers": []},
-                        ),
-                        "session/resume",
-                    )
-                else:
-                    new_params: dict[str, Any] = {"cwd": str(workdir), "mcpServers": []}
-                    expected_prefix = (
-                        f"{_AGY_PROMPT_PREFIX}{system_prompt_append}\n\n"
-                        if system_prompt_append
-                        else ""
-                    )
-                    if (
-                        expected_prefix
-                        and worker.supports_system_prompt_append
-                        and prompt_text is not None
-                        and prompt_text.startswith(expected_prefix)
-                    ):
-                        new_params["_meta"] = {
-                            "antigravity": {"systemPrompt": {"append": system_prompt_append}}
-                        }
-                        prompt_text = f"{_AGY_PROMPT_PREFIX}{prompt_text[len(expected_prefix):]}"
-                        if cold_task_reminder:
-                            prompt_text = _agy_replace_task_reminder(prompt_text, cold_task_reminder)
-                        if sys_prompt_appended_out is not None:
-                            sys_prompt_appended_out[0] = True
-                    sess_res = _unwrap_rpc(
-                        _rpc_call(
-                            "session/new",
-                            new_params,
-                        ),
-                        "session/new",
-                    )
-
-                sid_raw = sess_res.get("sessionId")
-                if not isinstance(sid_raw, str) or not sid_raw.strip():
-                    raise _AgyRpcError("agy did not report a sessionId", source="conversation")
-                sid = sid_raw.strip()
-                if conversation_id and sid != conversation_id:
-                    raise _AgyRpcError(
-                        "agy answered in an unexpected session",
-                        source="conversation",
-                    )
-
-                config_options = list(sess_res.get("configOptions") or ())
-                model_entry = _agy_config_entry(config_options, "model")
-                available_models = _agy_option_values(model_entry)
-                current_model = str(model_entry.get("currentValue") or "") if isinstance(model_entry, Mapping) else ""
-
-                target_model, implied_effort = (
-                    _agy_match_model(
-                        requested_model,
-                        available_models,
-                        model_explicit=model_explicit,
-                    )
-                    if requested_model.strip()
-                    else (current_model or None, None)
-                )
-                if (
-                    not model_explicit
-                    and target_model
-                    and implied_effort is None
-                    and requested_model.strip()
-                    and target_model.lower() != requested_model.strip().lower()
-                ):
-                    logger.info(
-                        "agy default model %r unavailable; falling back to lightweight candidate %r",
-                        _agy_safe_model_label(requested_model.strip(), self.env, self.cfg),
-                        _agy_safe_model_label(target_model, self.env, self.cfg),
-                    )
-                if target_model and target_model.lower() != current_model.lower():
-                    cfg_res = _unwrap_rpc(
-                        _rpc_call(
-                            "session/set_config_option",
-                            {"sessionId": sid, "configId": "model", "value": target_model},
-                        ),
-                        "session/set_config_option",
-                    )
-                    if isinstance(cfg_res.get("configOptions"), list):
-                        config_options = list(cfg_res["configOptions"])
-                        model_entry = _agy_config_entry(config_options, "model")
-                        reported_model = (
-                            str(model_entry.get("currentValue") or "").strip()
-                            if isinstance(model_entry, Mapping)
+                        )
+                    else:
+                        new_params: dict[str, Any] = {"cwd": str(workdir), "mcpServers": []}
+                        expected_prefix = (
+                            f"{_AGY_PROMPT_PREFIX}{system_prompt_append}\n\n"
+                            if system_prompt_append
                             else ""
                         )
-                        if reported_model and reported_model.lower() != target_model.lower():
-                            safe_target = _agy_safe_model_label(target_model, self.env, self.cfg)
-                            safe_reported = _agy_safe_model_label(reported_model, self.env, self.cfg)
-                            raise _AgyRpcError(
-                                f"agy ACP model switch to {safe_target!r} did not take effect "
-                                f"(currentValue={safe_reported!r})",
-                                source="config",
-                            )
-                        current_model = reported_model or target_model
-                    else:
-                        current_model = target_model
+                        if (
+                            expected_prefix
+                            and worker.supports_system_prompt_append
+                            and prompt_text is not None
+                            and prompt_text.startswith(expected_prefix)
+                        ):
+                            new_params["_meta"] = {
+                                "antigravity": {"systemPrompt": {"append": system_prompt_append}}
+                            }
+                            prompt_text = f"{_AGY_PROMPT_PREFIX}{prompt_text[len(expected_prefix):]}"
+                            if cold_task_reminder:
+                                prompt_text = _agy_replace_task_reminder(prompt_text, cold_task_reminder)
+                            if sys_prompt_appended_out is not None:
+                                sys_prompt_appended_out[0] = True
+                        sess_res = _unwrap_rpc(
+                            _rpc_call(
+                                "session/new",
+                                new_params,
+                            ),
+                            "session/new",
+                        )
 
-                resolved_model = target_model or current_model or requested_model
-                eff_tl = _agy_match_effort(
-                    resolved_model,
-                    requested_effort,
-                    effort_explicit=effort_explicit,
-                    implied_effort=implied_effort,
-                    config_options=config_options,
-                )
-                if eff_tl is not None:
-                    tl_entry = _agy_config_entry(config_options, "thought_level")
-                    current_tl = (
-                        str(tl_entry.get("currentValue") or "").strip()
-                        if isinstance(tl_entry, Mapping)
-                        else ""
+                    sid_raw = sess_res.get("sessionId")
+                    if not isinstance(sid_raw, str) or not sid_raw.strip():
+                        raise _AgyRpcError("agy did not report a sessionId", source="conversation")
+                    sid = sid_raw.strip()
+                    if conversation_id and sid != conversation_id:
+                        raise _AgyRpcError(
+                            "agy answered in an unexpected session",
+                            source="conversation",
+                        )
+
+                    config_options = list(sess_res.get("configOptions") or ())
+                    model_entry = _agy_config_entry(config_options, "model")
+                    available_models = _agy_option_values(model_entry)
+                    current_model = str(model_entry.get("currentValue") or "") if isinstance(model_entry, Mapping) else ""
+
+                    target_model, implied_effort = (
+                        _agy_match_model(
+                            requested_model,
+                            available_models,
+                            model_explicit=model_explicit,
+                        )
+                        if requested_model.strip()
+                        else (current_model or None, None)
                     )
-                    if eff_tl.lower() != current_tl.lower():
-                        tl_res = _unwrap_rpc(
+                    if (
+                        not model_explicit
+                        and target_model
+                        and implied_effort is None
+                        and requested_model.strip()
+                        and target_model.lower() != requested_model.strip().lower()
+                    ):
+                        logger.info(
+                            "agy default model %r unavailable; falling back to lightweight candidate %r",
+                            _agy_safe_model_label(requested_model.strip(), self.env, self.cfg),
+                            _agy_safe_model_label(target_model, self.env, self.cfg),
+                        )
+                    if target_model and target_model.lower() != current_model.lower():
+                        cfg_res = _unwrap_rpc(
                             _rpc_call(
                                 "session/set_config_option",
-                                {"sessionId": sid, "configId": "thought_level", "value": eff_tl},
+                                {"sessionId": sid, "configId": "model", "value": target_model},
                             ),
                             "session/set_config_option",
                         )
-                        if isinstance(tl_res.get("configOptions"), list):
-                            config_options = list(tl_res["configOptions"])
-                            tl_entry = _agy_config_entry(config_options, "thought_level")
-                            reported_tl = (
-                                str(tl_entry.get("currentValue") or "").strip()
-                                if isinstance(tl_entry, Mapping)
+                        if isinstance(cfg_res.get("configOptions"), list):
+                            config_options = list(cfg_res["configOptions"])
+                            model_entry = _agy_config_entry(config_options, "model")
+                            reported_model = (
+                                str(model_entry.get("currentValue") or "").strip()
+                                if isinstance(model_entry, Mapping)
                                 else ""
                             )
-                            if reported_tl and reported_tl.lower() != eff_tl.lower():
-                                safe_tl = _agy_safe_model_label(reported_tl, self.env, self.cfg)
+                            if reported_model and reported_model.lower() != target_model.lower():
+                                safe_target = _agy_safe_model_label(target_model, self.env, self.cfg)
+                                safe_reported = _agy_safe_model_label(reported_model, self.env, self.cfg)
                                 raise _AgyRpcError(
-                                    f"agy ACP thought_level switch to {eff_tl!r} did not take effect "
-                                    f"(currentValue={safe_tl!r})",
+                                    f"agy ACP model switch to {safe_target!r} did not take effect "
+                                    f"(currentValue={safe_reported!r})",
                                     source="config",
                                 )
-                            tl_model_entry = _agy_config_entry(config_options, "model")
-                            tl_reported_model = (
-                                str(tl_model_entry.get("currentValue") or "").strip()
-                                if isinstance(tl_model_entry, Mapping)
-                                else ""
+                            current_model = reported_model or target_model
+                        else:
+                            current_model = target_model
+
+                    resolved_model = target_model or current_model or requested_model
+                    eff_tl = _agy_match_effort(
+                        resolved_model,
+                        requested_effort,
+                        effort_explicit=effort_explicit,
+                        implied_effort=implied_effort,
+                        config_options=config_options,
+                    )
+                    if eff_tl is not None:
+                        tl_entry = _agy_config_entry(config_options, "thought_level")
+                        current_tl = (
+                            str(tl_entry.get("currentValue") or "").strip()
+                            if isinstance(tl_entry, Mapping)
+                            else ""
+                        )
+                        if eff_tl.lower() != current_tl.lower():
+                            tl_res = _unwrap_rpc(
+                                _rpc_call(
+                                    "session/set_config_option",
+                                    {"sessionId": sid, "configId": "thought_level", "value": eff_tl},
+                                ),
+                                "session/set_config_option",
                             )
-                            if (
-                                resolved_model
-                                and tl_reported_model
-                                and tl_reported_model.lower() != resolved_model.lower()
-                            ):
-                                safe_target = _agy_safe_model_label(resolved_model, self.env, self.cfg)
-                                safe_reported = _agy_safe_model_label(tl_reported_model, self.env, self.cfg)
-                                raise _AgyRpcError(
-                                    f"agy ACP thought_level switch changed model from {safe_target!r} "
-                                    f"to {safe_reported!r}",
-                                    source="config",
+                            if isinstance(tl_res.get("configOptions"), list):
+                                config_options = list(tl_res["configOptions"])
+                                tl_entry = _agy_config_entry(config_options, "thought_level")
+                                reported_tl = (
+                                    str(tl_entry.get("currentValue") or "").strip()
+                                    if isinstance(tl_entry, Mapping)
+                                    else ""
                                 )
-                if track_loaded_session and use_reusable:
-                    worker.record_loaded_session(sid, model_key, effort_key, resolved_model)
+                                if reported_tl and reported_tl.lower() != eff_tl.lower():
+                                    safe_tl = _agy_safe_model_label(reported_tl, self.env, self.cfg)
+                                    raise _AgyRpcError(
+                                        f"agy ACP thought_level switch to {eff_tl!r} did not take effect "
+                                        f"(currentValue={safe_tl!r})",
+                                        source="config",
+                                    )
+                                tl_model_entry = _agy_config_entry(config_options, "model")
+                                tl_reported_model = (
+                                    str(tl_model_entry.get("currentValue") or "").strip()
+                                    if isinstance(tl_model_entry, Mapping)
+                                    else ""
+                                )
+                                if (
+                                    resolved_model
+                                    and tl_reported_model
+                                    and tl_reported_model.lower() != resolved_model.lower()
+                                ):
+                                    safe_target = _agy_safe_model_label(resolved_model, self.env, self.cfg)
+                                    safe_reported = _agy_safe_model_label(tl_reported_model, self.env, self.cfg)
+                                    raise _AgyRpcError(
+                                        f"agy ACP thought_level switch changed model from {safe_target!r} "
+                                        f"to {safe_reported!r}",
+                                        source="config",
+                                    )
+                    if track_loaded_session and use_reusable:
+                        worker.record_loaded_session(sid, model_key, effort_key, resolved_model)
+                finally:
+                    if session_init_sec_out is not None and session_init_sec_out:
+                        session_init_sec_out[0] += max(0.0, self.clock_fn() - t_sess_init0)
 
             if resolved_model and resolved_model_out is not None:
                 resolved_model_out[0] = resolved_model
@@ -2173,6 +2179,7 @@ class AgyRefiner(BaseRefiner):
         effective_used_prior_box: list[bool] = [False]
         effective_recent_box: list[tuple[RecentUtterance, ...]] = [grounding_recent]
         thought_stats_box: list[int] = [0, 0]
+        session_init_sec_box: list[float] = [0.0]
         try:
             t_wlock0 = self.clock_fn()
             lock_err = _agy_acquire_lock_until(
@@ -2328,6 +2335,7 @@ class AgyRefiner(BaseRefiner):
                         ),
                         sys_prompt_appended_out=sys_appended_box,
                         resolved_model_out=resolved_model_box,
+                        session_init_sec_out=session_init_sec_box,
                     )
                     _clear_thread_state()
                     return (
@@ -2413,6 +2421,7 @@ class AgyRefiner(BaseRefiner):
                                     on_prompt_dispatch=_clear_thread_state,
                                     expected_sys_prompt_appended=prev_sys_prompt_appended,
                                     resolved_model_out=resolved_model_box,
+                                    session_init_sec_out=session_init_sec_box,
                                 )
                                 _clear_thread_state()
                                 resumed = True
@@ -2427,6 +2436,9 @@ class AgyRefiner(BaseRefiner):
                                     raise
                                 if exc.source != "conversation":
                                     raise
+                                logger.info(
+                                    "agy session/resume rejected (source=conversation); falling back to cold session"
+                                )
                                 _clear_thread_state()
                                 thought_stats_box[0] = 0
                                 thought_stats_box[1] = 0
@@ -2492,14 +2504,20 @@ class AgyRefiner(BaseRefiner):
                 inline_hotwords_recent_utterances=grounding_recent,
                 inline_hotwords_recent_fn=lambda: effective_recent_box[0],
             )
+            session_init_ms = max(0, int(round(session_init_sec_box[0] * 1000)))
             if not res.used_fallback:
                 res = replace(
                     res,
                     used_prior_session=effective_used_prior_box[0],
                     lock_wait_ms=lock_wait_ms,
+                    session_init_ms=session_init_ms,
                 )
-            elif lock_wait_ms > 0:
-                res = replace(res, lock_wait_ms=lock_wait_ms)
+            elif lock_wait_ms > 0 or session_init_ms > 0:
+                res = replace(
+                    res,
+                    lock_wait_ms=lock_wait_ms,
+                    session_init_ms=session_init_ms,
+                )
             succeeded = (
                 not res.used_fallback
                 and not res.draft_backfilled

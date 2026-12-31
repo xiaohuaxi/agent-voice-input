@@ -115,6 +115,7 @@ from .refiner_core import (
     RefinerResult,
     attach_single_hop_context,
     build_refiner_context_chunks,
+    sanitize_model_display,
 )
 from .remote_ssh import RemoteSshManager
 from .session_ctx import SessionTracker
@@ -362,29 +363,6 @@ class PipelineResult:
     inline_hotwords_apply: InlineHotwordApplyResult | None = None
 
 
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_MODEL_DISPLAY_MAX_LEN = 80
-
-
-def sanitize_model_display(
-    raw: Any,
-    *,
-    redact_fn: Callable[[str], str] | None = None,
-    max_len: int = _MODEL_DISPLAY_MAX_LEN,
-) -> str:
-    """Redact secrets, strip control characters, collapse whitespace, and cap length for model display."""
-    txt = str(raw or "")
-    if not txt:
-        return ""
-    clean_fn = redact_fn if redact_fn is not None else redact_secrets
-    txt = clean_fn(txt)
-    txt = _CONTROL_CHARS_RE.sub(" ", txt)
-    txt = " ".join(txt.split())
-    if max_len > 3 and len(txt) > max_len:
-        return txt[: max_len - 3].rstrip() + "..."
-    return txt[:max_len]
-
-
 def _is_pure_inline_hotword_command(ref_res: RefinerResult | None) -> bool:
     inline_hw = ref_res.inline_hotwords if ref_res is not None else None
     return bool(inline_hw is not None and inline_hw.kind == "pure_command")
@@ -559,6 +537,20 @@ def build_pipeline_summary(
         summary["asr_request_id"] = clean_str(res.asr.request_id)
     if res.refined and res.refined.lock_wait_ms > 0:
         summary["refiner_lock_wait_ms"] = int(res.refined.lock_wait_ms)
+    eff_fast = (
+        bool(res.refined.used_fast)
+        if res.refined is not None
+        else bool(res.asr.used_fast if res.asr is not None else False)
+    )
+    if eff_fast:
+        summary["refiner_fast"] = True
+    eff_sess_init_ms = (
+        int(res.refined.session_init_ms)
+        if res.refined is not None
+        else int(res.asr.session_init_ms if res.asr is not None else 0)
+    )
+    if eff_sess_init_ms > 0:
+        summary["refiner_session_init_ms"] = eff_sess_init_ms
     if res.refined and res.refined.retries > 0:
         summary["refiner_retries"] = res.refined.retries
     if res.refined and res.refined.warning:
@@ -1420,6 +1412,8 @@ def _transcribe_wav_chunks(
             thought_chunks=sum(max(0, int(r.thought_chunks)) for r in non_null),
             thought_chars=sum(max(0, int(r.thought_chars)) for r in non_null),
             chunk_ms=final_chunk_ms,
+            used_fast=bool(non_null) and all(r.used_fast for r in non_null),
+            session_init_ms=sum(max(0, int(r.session_init_ms)) for r in non_null),
         ),
         len(active_infos),
         chunk_secs,

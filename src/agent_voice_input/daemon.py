@@ -5,8 +5,10 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 import datetime
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import sys
@@ -209,6 +211,89 @@ from .session_model import SessionSnapshot
 from .session_registry import prune_stale_session_registry
 
 _LOG_ROTATE_CHECK_INTERVAL_SEC: float = 60.0
+_VALID_DAEMON_LOG_LEVELS: frozenset[str] = frozenset({"INFO", "WARNING", "ERROR", "CRITICAL"})
+_DAEMON_LOG_CTRL_WS_RE = re.compile(r"[\r\n\t]+")
+_DAEMON_LOG_CTRL_OTHER_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
+_DAEMON_LOG_BRIDGE_LOCK = threading.Lock()
+
+
+class _DaemonStderrLogHandler(logging.Handler):
+    """Handle-free bridge forwarding ``agent_voice_input.*`` logs to ``VoiceInputDaemon._log_line``.
+
+    Deliberately keeps default ``createLock()`` (for ``logging.shutdown()`` compatibility) while
+    overriding ``handle()`` to bypass ``with self.lock:`` (avoiding Python 3.13+ ``TypeError`` if
+    lock were ``None`` and avoiding ``Handler.lock <-> _log_rotate_lock`` nesting). Serialization
+    and re-entrancy protection are owned exclusively by ``_log_line`` under leaf ``_log_rotate_lock``.
+    """
+
+    def __init__(self, sink: Callable[[str, str], None]) -> None:
+        super().__init__(level=logging.INFO)
+        self._sink = sink
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        rv = self.filter(record)
+        if rv:
+            self.emit(record)
+        return bool(rv)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            try:
+                msg = record.getMessage()
+            except Exception:
+                msg = "<malformed log record>"
+            exc_info = record.exc_info
+            if (
+                isinstance(exc_info, tuple)
+                and len(exc_info) >= 1
+                and isinstance(exc_info[0], type)
+            ):
+                msg = f"{msg} [exc={exc_info[0].__name__}]"
+            mod_name = str(record.name or "")
+            if mod_name.startswith("agent_voice_input."):
+                mod_name = mod_name[len("agent_voice_input."):]
+            prefixed = (
+                f"{mod_name}: {msg}"
+                if mod_name and mod_name != "agent_voice_input"
+                else msg
+            )
+            self._sink(record.levelname, prefixed)
+        except Exception:
+            # Never delegate to Handler.handleError(), which writes raw tracebacks to stderr.
+            pass
+
+
+def _attach_daemon_log_bridge(sink: Callable[[str, str], None]) -> Callable[[], None]:
+    """Attach a single handle-free bridge on ``agent_voice_input`` and return an idempotent restore fn."""
+    pkg_logger = logging.getLogger("agent_voice_input")
+    with _DAEMON_LOG_BRIDGE_LOCK:
+        if any(isinstance(h, _DaemonStderrLogHandler) for h in pkg_logger.handlers):
+            return lambda: None
+        prev_level = pkg_logger.level
+        prev_propagate = pkg_logger.propagate
+        handler = _DaemonStderrLogHandler(sink)
+        pkg_logger.addHandler(handler)
+        pkg_logger.setLevel(logging.INFO)
+        pkg_logger.propagate = False
+    restored = False
+
+    def _restore() -> None:
+        nonlocal restored
+        with _DAEMON_LOG_BRIDGE_LOCK:
+            if restored:
+                return
+            restored = True
+            pkg_logger.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:
+                pass
+            pkg_logger.setLevel(prev_level)
+            pkg_logger.propagate = prev_propagate
+
+    return _restore
+
+
 _FAILED_PRUNE_CHECK_INTERVAL_SEC: float = 3600.0
 _SHIM_RECOVERY_CHECK_INTERVAL_SEC: float = 30.0
 _OAUTH_KEEPALIVE_CHECK_INTERVAL_SEC: float = 6 * 3600.0
@@ -801,6 +886,7 @@ class VoiceInputDaemon:
         self._owns_runtime_files: bool = False
         self._log_max_bytes: int = max(0, int(log_max_bytes))
         self._log_rotate_lock = threading.Lock()
+        self._log_local = threading.local()
         self._last_log_rotate_check: float = -1e9
         self._failed_prune_lock = threading.Lock()
         self._last_failed_prune_check: float = -1e9
@@ -832,15 +918,21 @@ class VoiceInputDaemon:
     @property
     def log_path(self) -> Path: return self.runtime_dir / DAEMON_LOG_FILENAME
 
-    def _maybe_rotate_daemon_log(self, *, force: bool = False) -> bool:
+    def _maybe_rotate_daemon_log_locked(self, *, force: bool = False) -> bool:
+        # Hold _log_rotate_lock; NEVER call logging inside.
         if self._log_max_bytes <= 0:
             return False
         now = self.clock_fn()
+        if not force and (now - self._last_log_rotate_check) < _LOG_ROTATE_CHECK_INTERVAL_SEC:
+            return False
+        self._last_log_rotate_check = now
+        return rotate_daemon_log_if_needed(self.log_path, max_bytes=self._log_max_bytes)
+
+    def _maybe_rotate_daemon_log(self, *, force: bool = False) -> bool:
+        if self._log_max_bytes <= 0:
+            return False
         with self._log_rotate_lock:
-            if not force and (now - self._last_log_rotate_check) < _LOG_ROTATE_CHECK_INTERVAL_SEC:
-                return False
-            self._last_log_rotate_check = now
-            return rotate_daemon_log_if_needed(self.log_path, max_bytes=self._log_max_bytes)
+            return self._maybe_rotate_daemon_log_locked(force=force)
 
     def _maybe_prune_failed_audio(self, *, force: bool = False) -> bool:
         now = self.clock_fn()
@@ -1677,14 +1769,38 @@ class VoiceInputDaemon:
                     self._keepalive_thread = None
                 return False
 
-    def _log_info(self, message: str) -> None:
-        self._maybe_rotate_daemon_log(force=True)
-        clean = self._redact(message)
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    def _log_line(self, level_name: str, message: str) -> None:
+        if getattr(self._log_local, "in_log", False):
+            return
+        self._log_local.in_log = True
         try:
-            print(f"{ts} [agent-voice-input] INFO: {clean}", file=sys.stderr, flush=True)
-        except Exception:
-            pass
+            try:
+                raw_lvl = str(level_name or "INFO").strip().upper()
+                lvl = raw_lvl if raw_lvl in _VALID_DAEMON_LOG_LEVELS else "INFO"
+                raw_flat = " ".join(str(message).splitlines())
+                raw_flat = _DAEMON_LOG_CTRL_OTHER_RE.sub("", _DAEMON_LOG_CTRL_WS_RE.sub(" ", raw_flat))
+                clean = self._redact(raw_flat[:4096])[:500]
+                ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                line = f"{ts} [agent-voice-input] {lvl}: {clean}\n"
+            except Exception:
+                return
+            with self._log_rotate_lock:
+                try:
+                    self._maybe_rotate_daemon_log_locked(force=True)
+                except Exception:
+                    pass
+                stream = sys.stderr
+                if stream is not None:
+                    try:
+                        stream.write(line)
+                        stream.flush()
+                    except Exception:
+                        pass
+        finally:
+            self._log_local.in_log = False
+
+    def _log_info(self, message: str) -> None:
+        self._log_line("INFO", message)
 
     def acquire_lock(self) -> None:
         if self._lock_fd is not None:
@@ -7066,10 +7182,12 @@ class VoiceInputDaemon:
         prev_hup = None
         if is_main and hup_sig is not None and signal.getsignal(hup_sig) != signal.SIG_IGN:
             prev_hup = signal.signal(hup_sig, _on_sigterm)
+        restore_log_bridge: Callable[[], None] | None = None
         try:
             ctrl = ControlServer(self.runtime_dir, sock_path=self.sock_path)
             ctrl.validate_endpoint()
             self.acquire_lock()
+            restore_log_bridge = _attach_daemon_log_bridge(self._log_line)
             self._startup_general_history_after_lock()
             ctrl.cleanup_stale()
             self._ctrl_server = ctrl
@@ -7124,8 +7242,12 @@ class VoiceInputDaemon:
                 self._handle_control_client(conn)
         finally:
             try:
-                self._lock_close_deadline()
-                self.close()
+                try:
+                    self._lock_close_deadline()
+                    self.close()
+                finally:
+                    if restore_log_bridge is not None:
+                        restore_log_bridge()
             finally:
                 if is_main and prev_int is not None:
                     signal.signal(signal.SIGINT, prev_int)

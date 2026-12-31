@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -103,6 +104,10 @@ from .refiner_core import (
     _ms,
     _resolve_refiner_api_key,
     _run_refiner_retry_loop,
+    _safe_refiner_log_code,
+    _safe_refiner_log_model,
+    _safe_refiner_log_provider,
+    _safe_refiner_log_status,
     _sanitize_probe_excerpt,
     _unpack,
     effective_refiner_timeout_sec,
@@ -110,6 +115,8 @@ from .refiner_core import (
     prepare_refiner_turn,
 )
 from .session_ctx import SessionTracker
+
+logger = logging.getLogger(__name__)
 
 _CONCRETE_RESPONSES_EFFORTS: frozenset[str] = frozenset(
     {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -1464,11 +1471,26 @@ class OpenAIResponsesRefiner(BaseRefiner):
         # retries so post-wake DNS recovery does not starve inference; both are summed
         # into RefinerResult.retries for accurate latency diagnostics.
         max_auth_retries = min(2, max(0, int(self.cfg.refiner.max_retries)))
+        auth_attempt_no = 0
         auth_retries_used = 0
         try:
             while True:
+                auth_attempt_no += 1
                 rem_auth = logical_deadline - self.clock_fn()
                 if rem_auth <= 0.02:
+                    logger.warning(
+                        "refiner_fallback target=asr_draft provider=%s model=%s stage=auth_pre_send attempt=%d retries=%d kind=transient status=- code=budget_timeout stop=budget elapsed_ms=%d",
+                        _safe_refiner_log_provider(self.provider_name),
+                        _safe_refiner_log_model(
+                            model,
+                            env=self.env,
+                            cfg=self.cfg,
+                            extra_secrets=self._extra_redaction_secrets(None),
+                        ),
+                        auth_attempt_no,
+                        auth_retries_used,
+                        _ms(t0, self.clock_fn),
+                    )
                     return _fallback_result(
                         clean_draft, self.provider_name, model, t0, self.clock_fn, "asr_draft",
                         f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
@@ -1504,6 +1526,22 @@ class OpenAIResponsesRefiner(BaseRefiner):
                     delay = compute_retry_delay("transient", next_attempt, rand_fn=self.rand_fn)
                     if rem_wait <= 0.05 or delay >= rem_wait - 0.02:
                         raise
+                    logger.warning(
+                        "refiner_retry_scheduled provider=%s model=%s stage=auth_pre_send attempt=%d retries=%d/%d kind=transient status=%s code=oauth_transient delay_ms=%d elapsed_ms=%d",
+                        _safe_refiner_log_provider(self.provider_name),
+                        _safe_refiner_log_model(
+                            model,
+                            env=self.env,
+                            cfg=self.cfg,
+                            extra_secrets=self._extra_redaction_secrets(None),
+                        ),
+                        auth_attempt_no,
+                        next_attempt,
+                        max_auth_retries,
+                        _safe_refiner_log_status(getattr(auth_exc, "status_code", None)),
+                        max(0, int(round(delay * 1000))),
+                        _ms(t0, self.clock_fn),
+                    )
                     sleep_cooperative(
                         delay,
                         sleep_fn=self.sleep_fn,
@@ -1532,6 +1570,39 @@ class OpenAIResponsesRefiner(BaseRefiner):
                     retries=auth_retries_used,
                     context_chars=ctx_chars, context_chunks=ctx_chunks,
                 )
+            if isinstance(exc, OAuthTransientError):
+                log_kind = "transient" if exc.retryable_pre_send else "never"
+                log_code = "oauth_transient"
+                log_stop = (
+                    "non_retryable"
+                    if not exc.retryable_pre_send
+                    else ("retry_limit" if auth_retries_used >= max_auth_retries else "budget")
+                )
+            elif isinstance(exc, OAuthAuthRequiredError):
+                log_kind = "never"
+                log_code = _safe_refiner_log_code(getattr(exc, "code", "") or "auth_required")
+                log_stop = "non_retryable"
+            else:
+                log_kind = "never"
+                log_code = "oauth_refresh_failed"
+                log_stop = "non_retryable"
+            logger.warning(
+                "refiner_fallback target=asr_draft provider=%s model=%s stage=auth_pre_send attempt=%d retries=%d kind=%s status=%s code=%s stop=%s elapsed_ms=%d",
+                _safe_refiner_log_provider(self.provider_name),
+                _safe_refiner_log_model(
+                    model,
+                    env=self.env,
+                    cfg=self.cfg,
+                    extra_secrets=self._extra_redaction_secrets(None),
+                ),
+                auth_attempt_no,
+                auth_retries_used,
+                log_kind,
+                _safe_refiner_log_status(getattr(exc, "status_code", None)),
+                log_code,
+                log_stop,
+                _ms(t0, self.clock_fn),
+            )
             warn = redact_secrets(str(exc), self.env, cfg=self.cfg, extra_secrets=self._extra_redaction_secrets(None))
             return _fallback_result(
                 clean_draft, self.provider_name, model, t0, self.clock_fn, "asr_draft", warn,
@@ -1544,6 +1615,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 session_key=session_key, workspace_cwd=workspace_cwd, auth_target=auth_box[0]
             )
         ]
+        wire_fast_box = [False]
 
         def _encode_body(target: _ResponsesAuthTarget, req_model: str, sess_uuid: str) -> bytes:
             payload = self._build_payload(
@@ -1556,6 +1628,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 url=target.url,
                 fast=effective_fast,
             )
+            wire_fast_box[0] = payload.get("service_tier") == "priority"
             return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         body_box = [_encode_body(auth_box[0], model, session_uuid_box[0])]
@@ -1610,7 +1683,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 body_box[0] = _encode_body(new_auth, model, new_sess_uuid)
             auth_box[0] = new_auth
 
-        return _run_refiner_retry_loop(
+        res = _run_refiner_retry_loop(
             cfg=self.cfg,
             env=self.env,
             provider_name=self.provider_name,
@@ -1653,6 +1726,9 @@ class OpenAIResponsesRefiner(BaseRefiner):
             has_personal_history=turn.has_personal_history,
             inline_hotwords_recent_utterances=turn.grounding_recent,
         )
+        if not res.used_fallback and wire_fast_box[0]:
+            res = replace(res, used_fast=True)
+        return res
 
     def probe_live_inference(
         self,
