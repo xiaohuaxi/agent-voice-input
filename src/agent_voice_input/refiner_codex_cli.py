@@ -3598,7 +3598,7 @@ class CodexCliRefiner(BaseRefiner):
 
             def _note_turn_event_ts(ts: float, *, count_as_first_event: bool = True) -> None:
                 nonlocal turn_first_event_ms, turn_last_event_ts, turn_max_gap_sec
-                if turn_t0 is None:
+                if turn_t0 is None or turn_completed_ts is not None:
                     return
                 eff_ts = max(turn_t0, ts)
                 if count_as_first_event and turn_first_event_ms is None:
@@ -3612,13 +3612,23 @@ class CodexCliRefiner(BaseRefiner):
                 else:
                     turn_last_event_ts = eff_ts
 
+            def _freeze_turn_completed(ts: float, stderr_count: int | None = None) -> None:
+                nonlocal turn_completed_ts, turn_completed_stderr_count
+                if turn_completed_ts is None:
+                    assert turn_t0 is not None
+                    turn_completed_ts = max(turn_t0, ts)
+                    assert worker is not None
+                    turn_completed_stderr_count = (
+                        worker.stderr_line_count() if stderr_count is None else stderr_count
+                    )
+
             def _process_turn_notification(
                 msg: Mapping[str, Any],
                 *,
                 received_at: float,
                 stderr_count: int | None = None,
             ) -> None:
-                nonlocal actual_model, emergency_kill, last_usage, last_input_tokens, completed_turn_obj, thought_chunks, thought_chars, turn_saw_secret, turn_err_n, turn_will_retry_n, turn_other_notifs_n, turn_completed_ts, turn_completed_stderr_count
+                nonlocal actual_model, emergency_kill, last_usage, last_input_tokens, completed_turn_obj, thought_chunks, thought_chars, turn_saw_secret, turn_err_n, turn_will_retry_n, turn_other_notifs_n
                 method = msg.get("method")
                 if not isinstance(method, str):
                     return
@@ -3643,13 +3653,7 @@ class CodexCliRefiner(BaseRefiner):
                 if method == "turn/started":
                     return
                 if method == "turn/completed":
-                    if turn_completed_ts is None:
-                        assert turn_t0 is not None
-                        turn_completed_ts = max(turn_t0, received_at)
-                        assert worker is not None
-                        turn_completed_stderr_count = (
-                            worker.stderr_line_count() if stderr_count is None else stderr_count
-                        )
+                    _freeze_turn_completed(received_at, stderr_count)
                     completed_turn_obj = (
                         params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
                     )
@@ -3793,7 +3797,7 @@ class CodexCliRefiner(BaseRefiner):
                 policy_err: _CodexCliRpcError | None = None
                 pending = list(buffered_notifs)
                 buffered_notifs.clear()
-                for b_ts, _, b_msg in pending:
+                for b_ts, b_stderr_n, b_msg in pending:
                     b_method = b_msg.get("method")
                     if not isinstance(b_method, str) or b_method in _CODEX_OPT_OUT_NOTIFICATIONS:
                         continue
@@ -3827,6 +3831,7 @@ class CodexCliRefiner(BaseRefiner):
                         if notif_err.source == "policy" and policy_err is None:
                             policy_err = notif_err
                     elif b_method == "turn/completed":
+                        _freeze_turn_completed(b_ts, b_stderr_n)
                         t_obj = (
                             b_params.get("turn")
                             if isinstance(b_params.get("turn"), Mapping)

@@ -7975,6 +7975,160 @@ class CodexCliSlowTurnForensicsTests(unittest.TestCase):
             finally:
                 ref.close()
 
+    def test_buffered_turn_completed_freezes_metrics_on_start_error_and_ignores_trailing_notifs(self) -> None:
+        # 1. _drain_buffered_notifs_on_turn_start_error freezes turn_completed_ts & stderr_count
+        #    and skips trailing buffered notifications after turn/completed so max_gap_ms/turn_ms/stderr_delta stay exact.
+        clock_err = [9100.0]
+        stderr_err = [0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "turn_behavior_by_turn": {"1": "rpc_error_before_turn_start_resp"},
+                    "pre_turn_start_notifs": [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "error",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turnId": "__TURN_ID__",
+                                "willRetry": True,
+                                "error": {"message": "upstream blip"},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turn": {"id": "__TURN_ID__", "status": "completed", "items": []},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "custom/trailingAfterCompleted",
+                            "params": {"threadId": "__TID__", "turnId": "__TURN_ID__"},
+                        },
+                    ],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0, include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: clock_err[0])
+
+            def _on_err_ev(msg: dict[str, object], clk: list[float]) -> None:
+                m = msg.get("method")
+                if m == "error":
+                    clk[0] += 1.000
+                    stderr_err[0] = 1
+                elif m == "turn/completed":
+                    clk[0] += 13.800
+                    stderr_err[0] = 2
+                elif m == "custom/trailingAfterCompleted":
+                    clk[0] += 20.000
+                    stderr_err[0] = 7
+                elif "id" in msg and "error" in msg:
+                    clk[0] += 5.000
+                    stderr_err[0] = 9
+
+            base_spawn_err = self._wrap_spawn_with_event_clock(ref, clock_err, _on_err_ev)
+
+            def _spawn_err(*, codex_bin: str, empty_dir: Path) -> _CodexCliWorker:
+                w = base_spawn_err(codex_bin=codex_bin, empty_dir=empty_dir)  # type: ignore[operator]
+                w.stderr_line_count = lambda: stderr_err[0]  # type: ignore[method-assign]
+                return w
+
+            try:
+                with (
+                    mock.patch.object(ref, "_spawn_worker", side_effect=_spawn_err),
+                    self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING") as cm,
+                ):
+                    res = ref.refine("start error freeze", session_key="sess-err-freeze")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                self.assertEqual(len(turn_logs), 1, cm.output)
+                self.assertIn("first_event_ms=1000 max_gap_ms=13800 turn_ms=14800", turn_logs[0])
+                self.assertIn("err_n=1 will_retry_n=1 other_notifs_n=1 stderr_delta=2", turn_logs[0])
+            finally:
+                ref.close()
+
+        # 2. Normal buffered replay with trailing notification after turn/completed MUST NOT inflate max_gap_ms.
+        clock_ok = [9200.0]
+        stderr_ok = [0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reply_text": "Ignored extra.",
+                    "pre_turn_start_notifs": [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "item/completed",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turnId": "__TURN_ID__",
+                                "item": {"id": "buf1", "type": "agentMessage", "text": "Buffered ok."},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turn": {"id": "__TURN_ID__", "status": "completed", "items": []},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "custom/trailingAfterCompleted",
+                            "params": {"threadId": "__TID__", "turnId": "__TURN_ID__"},
+                        },
+                    ],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: clock_ok[0])
+
+            def _on_ok_ev(msg: dict[str, object], clk: list[float]) -> None:
+                m = msg.get("method")
+                if m == "item/completed":
+                    clk[0] += 1.000
+                    stderr_ok[0] = 1
+                elif m == "turn/completed":
+                    clk[0] += 14.200
+                    stderr_ok[0] = 2
+                elif m == "custom/trailingAfterCompleted":
+                    clk[0] += 20.000
+                    stderr_ok[0] = 8
+                elif "id" in msg and isinstance(msg.get("result"), dict) and "turn" in msg["result"]:  # type: ignore[operator]
+                    clk[0] += 1.000
+                    stderr_ok[0] = 9
+
+            base_spawn_ok = self._wrap_spawn_with_event_clock(ref, clock_ok, _on_ok_ev)
+
+            def _spawn_ok(*, codex_bin: str, empty_dir: Path) -> _CodexCliWorker:
+                w = base_spawn_ok(codex_bin=codex_bin, empty_dir=empty_dir)  # type: ignore[operator]
+                w.stderr_line_count = lambda: stderr_ok[0]  # type: ignore[method-assign]
+                return w
+
+            try:
+                with (
+                    mock.patch.object(ref, "_spawn_worker", side_effect=_spawn_ok),
+                    self.assertLogs("agent_voice_input.refiner_codex_cli", level="INFO") as cm,
+                ):
+                    res = ref.refine("normal trailing freeze", session_key="sess-ok-freeze")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "Buffered ok.")
+                turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                self.assertEqual(len(turn_logs), 1, cm.output)
+                self.assertIn("first_event_ms=1000 max_gap_ms=14200 turn_ms=15200", turn_logs[0])
+                self.assertIn("other_notifs_n=1 stderr_delta=2", turn_logs[0])
+            finally:
+                ref.close()
+
 
 if __name__ == "__main__":
     unittest.main()

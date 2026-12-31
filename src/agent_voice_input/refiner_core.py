@@ -248,6 +248,9 @@ def _safe_refiner_log_stop(stop: Any) -> str:
     return tok if tok in _SAFE_REFINER_LOG_STOPS else "other"
 
 
+_SAFE_REFINER_LOG_MODEL_RE = re.compile(r"^[A-Za-z0-9_./:@+-]{1,80}$")
+
+
 def _safe_refiner_log_model(
     model: Any,
     *,
@@ -255,13 +258,13 @@ def _safe_refiner_log_model(
     cfg: Config | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> str:
-    cleaned = sanitize_model_display(
-        model,
-        redact_fn=lambda s: redact_secrets(s, env, cfg=cfg, extra_secrets=extra_secrets),
-    )
-    if not cleaned:
+    raw = str(model or "").strip()
+    if not raw:
         return "-"
-    return cleaned.replace(" ", "_")
+    redacted = redact_secrets(raw, env, cfg=cfg, extra_secrets=extra_secrets)
+    if redacted != raw or not _SAFE_REFINER_LOG_MODEL_RE.fullmatch(redacted):
+        return "other"
+    return redacted
 
 
 def _transport_error_code(exc: BaseException) -> str:

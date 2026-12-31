@@ -43,6 +43,7 @@ from agent_voice_input.refiner_core import (  # noqa: E402
     _RefinerAttemptError,
     _run_refiner_retry_loop,
     _safe_refiner_log_code,
+    _safe_refiner_log_model,
     _transport_error_code,
 )
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
@@ -571,6 +572,58 @@ class TestSafeRefinerRetryAndFallbackLogs(unittest.TestCase):
         self.assertEqual(_transport_error_code(TimeoutError("secret timeout")), "transport_timeout")
         self.assertEqual(_transport_error_code(ConnectionResetError("secret reset")), "transport_eof")
         self.assertEqual(_transport_error_code(RuntimeError("secret runtime")), "transport_error")
+
+    def test_safe_refiner_log_model_strict_charset_and_fallback_redaction(self) -> None:
+        secret_tok = "sk-proj-" + ("z" * 24)
+        env = {"OPENAI_API_KEY": secret_tok}
+        # Real provider model IDs (Codex/OpenRouter/Gemini/Azure/Vertex) pass through verbatim.
+        for valid in (
+            "gpt-6.1-terra",
+            "google/gemini-3-flash",
+            "openai/gpt-5:free",
+            "azure/gpt-4o@2024-11-20",
+            "claude-3.5+beta",
+            "  gpt-6.1-terra  ",
+        ):
+            self.assertEqual(_safe_refiner_log_model(valid, env=env), valid.strip())
+        self.assertEqual(_safe_refiner_log_model("", env=env), "-")
+        self.assertEqual(_safe_refiner_log_model("   ", env=env), "-")
+        # Spaces/free-text, control chars, non-ASCII, overlong tokens, and secrets fall back to "other".
+        for bad in (
+            "SYNTHETIC LOG SENTINEL",
+            "gpt-5\ninjected=1",
+            "你好世界",
+            "a" * 81,
+            secret_tok,
+        ):
+            self.assertEqual(_safe_refiner_log_model(bad, env=env), "other", bad)
+
+        # End-to-end refiner_fallback log must emit model=other (never underscore-joined free text).
+        clock = _FakeClock(850.0)
+        cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0, timeout_sec=10.0))
+        with self.assertLogs("agent_voice_input.refiner_core", level="WARNING") as cm:
+            res = _run_refiner_retry_loop(
+                cfg=cfg,
+                env=env,
+                provider_name="codex-cli",
+                model="gpt-6.1-terra",
+                model_fn=lambda: "SYNTHETIC LOG SENTINEL",
+                clean_draft="hello",
+                t0=clock(),
+                tsec=10.0,
+                clock_fn=clock,
+                sleep_fn=clock.advance,
+                rand_fn=lambda: 0.0,
+                is_cancelled=None,
+                pacer_key_fn=lambda: "p-bad-model",
+                secrets_fn=lambda: (secret_tok,),
+                attempt_fn=lambda *_a: ("<task_reminder>echo</task_reminder>", (5, 0, 5, 0), 0),
+            )
+        self.assertEqual(res.used_fallback, "asr_draft")
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("provider=codex-cli model=other", cm.output[0])
+        self.assertNotIn("SYNTHETIC", cm.output[0])
+        self.assertNotIn("SENTINEL", cm.output[0])
 
     def test_retry_loop_no_logs_on_clean_success_or_cancel(self) -> None:
         clock = _FakeClock(10.0)
