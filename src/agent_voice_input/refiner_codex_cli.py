@@ -32,7 +32,7 @@ from .config import (
     resolve_credentials,
     validate_effort_value,
 )
-from .http_retry import compute_retry_delay, make_rate_pacer_key
+from .http_retry import compute_retry_delay, is_policy_block_http_error, make_rate_pacer_key
 from .inline_hotwords import RecentUtterance
 from .llm_common import (
     AsrResult,
@@ -253,6 +253,7 @@ _CODEX_NON_RETRYABLE_SOURCES: frozenset[str] = frozenset(
         "denied",
         "cancelled",
         "usage_limit",
+        "policy",
     }
 )
 
@@ -1383,6 +1384,18 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
         return _CodexCliRpcError(
             f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
         )
+    data_msg = str(raw_data.get("message") or "").strip() if isinstance(raw_data, Mapping) else ""
+    info_msg = str(raw_info.get("message") or "").strip() if isinstance(raw_info, Mapping) else ""
+    if is_policy_block_http_error(
+        f"{msg_low} {data_msg} {info_msg}",
+        error_code=info_low,
+        error_type=safe_code,
+    ):
+        return _CodexCliRpcError(
+            f"codex-cli blocked by policy ({method}{code_bit})",
+            source="policy",
+            persistent=False,
+        )
     if (
         classified := _codex_classify_http_413_or_400(
             http_status,
@@ -1497,6 +1510,17 @@ def _codex_error_from_turn_failed(
     if http_status is not None and 500 <= http_status <= 599:
         return _CodexCliRpcError(
             f"codex-cli turn failed{suffix}", source="status", persistent=False
+        )
+    info_msg = str(raw_info.get("message") or "").strip() if isinstance(raw_info, Mapping) else ""
+    extra_details = str(err_map.get("additionalDetails") or "").strip()
+    if is_policy_block_http_error(
+        f"{msg_low} {info_msg} {extra_details}",
+        error_code=info_low,
+    ):
+        return _CodexCliRpcError(
+            f"codex-cli blocked by policy{suffix}",
+            source="policy",
+            persistent=False,
         )
     if (
         classified := _codex_classify_http_413_or_400(
@@ -3508,6 +3532,8 @@ class CodexCliRefiner(BaseRefiner):
                                     != txt
                                 ):
                                     turn_saw_secret = True
+                            elif phase == "refusal":
+                                agent_messages.append((phase, ""))
                         elif it_type == "reasoning":
                             thought_chunks += 1
                             for fld in ("summary", "content"):
@@ -3645,6 +3671,12 @@ class CodexCliRefiner(BaseRefiner):
             if saw_secret_out is not None and saw_secret_out:
                 saw_secret_out[0] = turn_saw_secret
             if not out_text:
+                if any(ph == "refusal" for ph, _ in agent_messages):
+                    raise _CodexCliRpcError(
+                        "codex-cli refused the turn",
+                        source="policy",
+                        persistent=False,
+                    )
                 if use_reusable:
                     if not _try_unsubscribe(active_thread_id) and turn_saw_secret:
                         emergency_kill = True

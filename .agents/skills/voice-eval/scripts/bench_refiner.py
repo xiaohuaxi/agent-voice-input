@@ -28,6 +28,7 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import __version__, _os_compat  # noqa: E402
+from agent_voice_input.asr_base import AsrError  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     ArchiveConfig,
     Config,
@@ -49,6 +50,7 @@ from agent_voice_input.hotwords import (  # noqa: E402
 from agent_voice_input.hotwords_budget import (  # noqa: E402
     format_stage2_vocabulary_hints,
 )
+from agent_voice_input.http_retry import detect_policy_block_reason  # noqa: E402
 from agent_voice_input.inline_hotwords import RecentUtterance  # noqa: E402
 from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
@@ -533,6 +535,23 @@ def _render_hotwords_snapshot(entries: tuple[HotwordEntry, ...]) -> str:
     return "".join(f"{e.format_line()}\n" for e in entries)
 
 
+def _emit_policy_circuit_breaker_alert(
+    *,
+    provider: str,
+    stage: str,
+    sample_label: str,
+    skipped: int,
+    reason: str,
+    redact_fn: Any,
+) -> None:
+    """Write a prominent, redacted, prose-free policy circuit-breaker alert to stderr."""
+    sys.stderr.write(
+        f"[POLICY_CIRCUIT_BREAKER] ABORTED provider={redact_fn(provider)} stage={stage} "
+        f"sample={redact_fn(sample_label)} skipped={max(0, int(skipped))} "
+        f"reason={redact_fn(reason)} — stopping batch immediately (zero retry/replay on this channel)\n"
+    )
+
+
 def _run_wav_benchmark(
     *,
     wav_path: Path,
@@ -545,7 +564,9 @@ def _run_wav_benchmark(
     args: argparse.Namespace,
     redact_fn: Any,
     hotwords_snapshot_text: str = "",
+    tripped_providers: set[str] | None = None,
 ) -> str:
+    eff_tripped = tripped_providers if tripped_providers is not None else set()
     lines: list[str] = [
         "## End-to-End WAV Benchmark (`run_pipeline_once`)",
         "",
@@ -593,6 +614,12 @@ def _run_wav_benchmark(
         for prov in providers:
             host_ref_prov, host_ref_bypassed = host_resolved_by_prov[prov]
             eff_prov = host_ref_prov if host_ref_prov in ("chatgpt", "codex-cli") else prov
+            if prov in eff_tripped or eff_prov in eff_tripped or host_ref_prov in eff_tripped:
+                lines.append(
+                    f"| `{eff_prov}` | `-` | - | - | - | - | - | - | - | - | "
+                    "`skipped: policy_circuit_breaker` |"
+                )
+                continue
             p_cfg = _clone_Config_for_provider(
                 base_cfg,
                 eff_prov,
@@ -658,19 +685,39 @@ def _run_wav_benchmark(
                                 "`skipped: no isolated chatgpt oauth (refresh_token not copied)` |"
                             )
                             continue
-                    res = run_pipeline_once(
-                        wav_path,
-                        cfg=p_cfg,
-                        creds=creds,
-                        tracker=w_tracker,
-                        refiner=ref,
-                        origin_window=None,
-                        window_title_override=expected_title,
-                        audio_source="selftest_wav",
-                        dry_run=True,
-                        runtime_dir=prov_rt,
-                        env=p_wav_env,
-                    )
+                    try:
+                        res = run_pipeline_once(
+                            wav_path,
+                            cfg=p_cfg,
+                            creds=creds,
+                            tracker=w_tracker,
+                            refiner=ref,
+                            origin_window=None,
+                            window_title_override=expected_title,
+                            audio_source="selftest_wav",
+                            dry_run=True,
+                            runtime_dir=prov_rt,
+                            env=p_wav_env,
+                        )
+                    except AsrError as exc:
+                        s1_reason = detect_policy_block_reason(str(exc))
+                        if not s1_reason:
+                            raise
+                        wav_report_prov = p_eff_prov or eff_prov
+                        _emit_policy_circuit_breaker_alert(
+                            provider=wav_report_prov,
+                            stage="wav_stage1",
+                            sample_label=wav_path.name,
+                            skipped=0,
+                            reason=s1_reason,
+                            redact_fn=redact_fn,
+                        )
+                        eff_tripped.update({prov, eff_prov, wav_report_prov})
+                        lines.append(
+                            f"| `{wav_report_prov}` | `-` | - | - | - | - | - | - | - | - | "
+                            f"`POLICY_BLOCKED(stage1:{redact_fn(s1_reason)})` |"
+                        )
+                        continue
                     if res.gate is None or res.gate.passed:
                         bound_key = res.session.match.session_key if res.session is not None else ""
                         if bound_key != snap.match.session_key:
@@ -687,11 +734,34 @@ def _run_wav_benchmark(
                     in_t = r.input_tokens if r else None
                     c_t = r.cached_input_tokens if r else None
                     wav_report_prov = p_eff_prov or eff_prov
+                    s2_reason = (
+                        detect_policy_block_reason(r.warning)
+                        if (
+                            r is not None
+                            and r.used_fallback
+                            and r.used_fallback not in ("cancelled", "superseded", "single_hop_passthrough")
+                            and r.warning
+                        )
+                        else ""
+                    )
+                    if s2_reason:
+                        _emit_policy_circuit_breaker_alert(
+                            provider=wav_report_prov,
+                            stage="wav_stage2",
+                            sample_label=wav_path.name,
+                            skipped=0,
+                            reason=s2_reason,
+                            redact_fn=redact_fn,
+                        )
+                        eff_tripped.update({prov, eff_prov, wav_report_prov})
+                        fb_cell = f"POLICY_BLOCKED({redact_fn(s2_reason)})"
+                    else:
+                        fb_cell = redact_fn(r.used_fallback or "-") if r else res.skipped_reason
                     lines.append(
                         f"| `{wav_report_prov}` | `{r.model if r else '-'}` | {res.asr.latency_ms if res.asr else 0} | "
                         f"{res.refine_init_ms} | {r.latency_ms if r else 0} | {res.total_ms} | "
                         f"{res.ctx_chunks} / {res.ctx_chars} | {_fmt_opt_int(in_t)} | {_fmt_opt_int(c_t)} | "
-                        f"{_fmt_hit_pct(in_t, c_t)} | `{redact_fn(r.used_fallback or '-') if r else res.skipped_reason}` |"
+                        f"{_fmt_hit_pct(in_t, c_t)} | `{fb_cell}` |"
                     )
                 finally:
                     ref.close()
@@ -923,6 +993,8 @@ def _is_behavioral_refiner_fallback(res: RefinerResult) -> bool:
     warn_low = (res.warning or "").strip().lower()
     if not warn_low:
         return False
+    if detect_policy_block_reason(warn_low):
+        return True
     return any(
         tok in warn_low
         for tok in (
@@ -1099,6 +1171,7 @@ def _run_inline_hotwords_suite(
         prov_behavior_fail = False
         prov_prereq_fail = False
         prov_prereq_reason = ""
+        prov_policy_abort: tuple[str, int, str] | None = None
         ref: Any = None
 
         try:
@@ -1157,67 +1230,112 @@ def _run_inline_hotwords_suite(
                     )
                     if warm_res.model and not warm_res.used_fallback:
                         observed_model = warm_res.model
-                    if warm_res.used_fallback:
-                        prov_prereq_fail = True
-                        warm_detail = f"warmup_fallback:{warm_res.used_fallback}" + (
-                            f"({warm_res.warning})" if warm_res.warning else ""
+                    warm_policy_reason = (
+                        detect_policy_block_reason(warm_res.warning)
+                        if (
+                            warm_res.used_fallback
+                            and warm_res.used_fallback not in ("cancelled", "superseded", "single_hop_passthrough")
+                            and warm_res.warning
                         )
-                        prov_prereq_reason = redact_fn(warm_detail)
-
-                    # 2) 16 scored anonymized cases (hard-locked allow_fast=False)
-                    for case in cases:
-                        res = ref.refine(
-                            str(case["draft"]),
-                            session_key=p_snap.session_key,
-                            tracker=p_tracker,
-                            vocabulary_hints=vocab_hints,
-                            recent_utterances=tuple(case.get("recent_utterances") or ()),
-                            allow_fast=False,
+                        else ""
+                    )
+                    if warm_policy_reason:
+                        prov_behavior_fail = True
+                        prov_policy_abort = ("warmup", len(cases), warm_policy_reason)
+                        _emit_policy_circuit_breaker_alert(
+                            provider=report_prov,
+                            stage="inline_hotwords_warmup",
+                            sample_label="warmup",
+                            skipped=len(cases),
+                            reason=warm_policy_reason,
+                            redact_fn=redact_fn,
                         )
-                        if res.model and not res.used_fallback and not observed_model:
-                            observed_model = res.model
-
-                        in_t = res.input_tokens
-                        c_t = res.cached_input_tokens
-                        if res.used_fallback and not _is_behavioral_refiner_fallback(res):
+                    else:
+                        if warm_res.used_fallback:
                             prov_prereq_fail = True
-                            fb_detail = f"request_fallback:{res.used_fallback}" + (
-                                f"({res.warning})" if res.warning else ""
+                            warm_detail = f"warmup_fallback:{warm_res.used_fallback}" + (
+                                f"({warm_res.warning})" if warm_res.warning else ""
                             )
-                            prov_prereq_reason = prov_prereq_reason or redact_fn(fb_detail)
-                            status_str = f"UNVERIFIED({redact_fn(fb_detail)})"
-                        else:
-                            if in_t is None or in_t < INLINE_HOTWORDS_MIN_INPUT_TOKENS:
-                                prov_prereq_fail = True
-                                prov_prereq_reason = prov_prereq_reason or (
-                                    f"input_tokens={in_t}<{INLINE_HOTWORDS_MIN_INPUT_TOKENS}"
+                            prov_prereq_reason = redact_fn(warm_detail)
+
+                        # 2) 16 scored anonymized cases (hard-locked allow_fast=False)
+                        for case_idx, case in enumerate(cases):
+                            res = ref.refine(
+                                str(case["draft"]),
+                                session_key=p_snap.session_key,
+                                tracker=p_tracker,
+                                vocabulary_hints=vocab_hints,
+                                recent_utterances=tuple(case.get("recent_utterances") or ()),
+                                allow_fast=False,
+                            )
+                            if res.model and not res.used_fallback and not observed_model:
+                                observed_model = res.model
+
+                            in_t = res.input_tokens
+                            c_t = res.cached_input_tokens
+                            case_policy_reason = (
+                                detect_policy_block_reason(res.warning)
+                                if (
+                                    res.used_fallback
+                                    and res.used_fallback not in ("cancelled", "superseded", "single_hop_passthrough")
+                                    and res.warning
                                 )
-                            else:
-                                min_in_tok = in_t if min_in_tok is None else min(min_in_tok, in_t)
-                                if c_t is not None and in_t > 0:
-                                    cached_hits.append(100.0 * c_t / in_t)
-
-                            flags = _evaluate_inline_hotwords_case(case, res)
-                            if not flags:
-                                pass_count += 1
-                            else:
-                                prov_behavior_fail = True
-                            status_str = "PASS" if not flags else ", ".join(flags)
-
-                        ih = res.inline_hotwords
-                        ops_str = (
-                            ", ".join(
-                                f"{o.op}({o.term}{',' + o.alias if o.alias else ''})" for o in ih.ops
+                                else ""
                             )
-                            if (ih is not None and ih.ops)
-                            else "-"
-                        )
-                        round_rows.append(
-                            f"| {case['id']} | `{case['name']}` | `{ops_str}` | "
-                            f"{_fmt_opt_int(in_t)} | {_fmt_opt_int(c_t)} | {_fmt_hit_pct(in_t, c_t)} | "
-                            f"{_format_md_cell(redact_fn(res.text), multiline_arrow=True, max_chars=120) or '-'} | "
-                            f"{redact_fn(status_str)} |"
-                        )
+                            if case_policy_reason:
+                                prov_behavior_fail = True
+                                skipped_n = len(cases) - (case_idx + 1)
+                                prov_policy_abort = (str(case["id"]), skipped_n, case_policy_reason)
+                                status_str = f"POLICY_BLOCKED({case_policy_reason})"
+                                _emit_policy_circuit_breaker_alert(
+                                    provider=report_prov,
+                                    stage="inline_hotwords",
+                                    sample_label=f"{case_idx + 1}/{len(cases)}({case['id']})",
+                                    skipped=skipped_n,
+                                    reason=case_policy_reason,
+                                    redact_fn=redact_fn,
+                                )
+                            elif res.used_fallback and not _is_behavioral_refiner_fallback(res):
+                                prov_prereq_fail = True
+                                fb_detail = f"request_fallback:{res.used_fallback}" + (
+                                    f"({res.warning})" if res.warning else ""
+                                )
+                                prov_prereq_reason = prov_prereq_reason or redact_fn(fb_detail)
+                                status_str = f"UNVERIFIED({redact_fn(fb_detail)})"
+                            else:
+                                if in_t is None or in_t < INLINE_HOTWORDS_MIN_INPUT_TOKENS:
+                                    prov_prereq_fail = True
+                                    prov_prereq_reason = prov_prereq_reason or (
+                                        f"input_tokens={in_t}<{INLINE_HOTWORDS_MIN_INPUT_TOKENS}"
+                                    )
+                                else:
+                                    min_in_tok = in_t if min_in_tok is None else min(min_in_tok, in_t)
+                                    if c_t is not None and in_t > 0:
+                                        cached_hits.append(100.0 * c_t / in_t)
+
+                                flags = _evaluate_inline_hotwords_case(case, res)
+                                if not flags:
+                                    pass_count += 1
+                                else:
+                                    prov_behavior_fail = True
+                                status_str = "PASS" if not flags else ", ".join(flags)
+
+                            ih = res.inline_hotwords
+                            ops_str = (
+                                ", ".join(
+                                    f"{o.op}({o.term}{',' + o.alias if o.alias else ''})" for o in ih.ops
+                                )
+                                if (ih is not None and ih.ops)
+                                else "-"
+                            )
+                            round_rows.append(
+                                f"| {case['id']} | `{case['name']}` | `{ops_str}` | "
+                                f"{_fmt_opt_int(in_t)} | {_fmt_opt_int(c_t)} | {_fmt_hit_pct(in_t, c_t)} | "
+                                f"{_format_md_cell(redact_fn(res.text), multiline_arrow=True, max_chars=120) or '-'} | "
+                                f"{redact_fn(status_str)} |"
+                            )
+                            if case_policy_reason:
+                                break
         except Exception as exc:
             prov_prereq_fail = True
             prov_prereq_reason = redact_fn(f"{type(exc).__name__}: {exc}")
@@ -1235,11 +1353,15 @@ def _run_inline_hotwords_suite(
             any_verified = True
 
         avg_hit_str = f"{statistics.mean(cached_hits):.1f}%" if cached_hits else "-"
-        verdict = (
-            "FAIL(behavior)"
-            if prov_behavior_fail
-            else (f"UNVERIFIED({prov_prereq_reason})" if prov_prereq_fail else "PASS")
-        )
+        if prov_policy_abort is not None:
+            abort_id, abort_skipped, _abort_reason = prov_policy_abort
+            verdict = f"ABORTED(policy_block @ {abort_id}, skipped={abort_skipped})"
+        elif prov_behavior_fail:
+            verdict = "FAIL(behavior)"
+        elif prov_prereq_fail:
+            verdict = f"UNVERIFIED({prov_prereq_reason})"
+        else:
+            verdict = "PASS"
         summary_rows.append(
             f"| `{report_prov}` | `{eff_model}` | `{eff_effort}` | {pass_count}/{len(cases)} | "
             f"{_fmt_opt_int(min_in_tok)} | {avg_hit_str} | `{verdict}` |"
@@ -1439,6 +1561,7 @@ def main(argv: list[str] | None = None) -> int:
 
         summary_rows: list[str] = []
         sample_io_sections: list[str] = []
+        tripped_providers: set[str] = set()
 
         for prov in providers:
             p_cfg = _clone_Config_for_provider(
@@ -1479,6 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
             total_rsn = 0
             rsn_seen = False
             pass_count = 0
+            aborted_info: tuple[str, int, str] | None = None
 
             try:
                 if args.prewarm_ms > 0:
@@ -1503,10 +1627,22 @@ def main(argv: list[str] | None = None) -> int:
                             observed_model = res.model
                         elif not observed_fallback_model:
                             observed_fallback_model = res.model
-                    flags = _evaluate_fidelity(probe, res)
-                    if not flags:
-                        pass_count += 1
-                    status_str = "PASS" if not flags else ", ".join(flags)
+                    policy_reason = (
+                        detect_policy_block_reason(res.warning)
+                        if (
+                            res.used_fallback
+                            and res.used_fallback not in ("cancelled", "superseded", "single_hop_passthrough")
+                            and res.warning
+                        )
+                        else ""
+                    )
+                    if policy_reason:
+                        status_str = f"POLICY_BLOCKED({policy_reason})"
+                    else:
+                        flags = _evaluate_fidelity(probe, res)
+                        if not flags:
+                            pass_count += 1
+                        status_str = "PASS" if not flags else ", ".join(flags)
 
                     in_t = res.input_tokens
                     c_t = res.cached_input_tokens
@@ -1538,6 +1674,19 @@ def main(argv: list[str] | None = None) -> int:
                     safe_draft = _format_md_cell(redact_fn(probe["draft"]), multiline_arrow=False, max_chars=240)
                     safe_out = _format_md_cell(redact_fn(res.text), multiline_arrow=True, max_chars=240)
                     io_rows.append(f"| {probe['id']} (`{probe['name']}`) | {safe_draft} | {safe_out} | {status_str} |")
+                    if policy_reason:
+                        skipped_n = len(probes) - (idx + 1)
+                        aborted_info = (str(probe["id"]), skipped_n, policy_reason)
+                        tripped_providers.update({prov, report_prov})
+                        _emit_policy_circuit_breaker_alert(
+                            provider=report_prov,
+                            stage="refiner_bench",
+                            sample_label=f"{idx + 1}/{len(probes)}({probe['id']})",
+                            skipped=skipped_n,
+                            reason=policy_reason,
+                            redact_fn=redact_fn,
+                        )
+                        break
             finally:
                 ref.close()
 
@@ -1550,10 +1699,15 @@ def main(argv: list[str] | None = None) -> int:
             stat_hit_avg = f"{statistics.mean(stationary_hits):.1f}%" if stationary_hits else "-"
             delta_hit_str = f"{delta_hit:.1f}%" if delta_hit is not None else "-"
             rsn_sum_str = str(total_rsn) if rsn_seen else "-"
+            fidelity_cell = (
+                f"ABORTED(policy_block @ {aborted_info[0]}, skipped={aborted_info[1]})"
+                if aborted_info is not None
+                else f"{pass_count}/{len(probes)}"
+            )
 
             summary_rows.append(
                 f"| `{report_prov}` | `{eff_model}` | `{eff_effort}` | {cold_init_ms} / {cold_ref_ms} ({cold_hit_str}) | "
-                f"{warm_p50} / {warm_avg} / {warm_max} | {stat_hit_avg} | {delta_hit_str} | {rsn_sum_str} | {pass_count}/{len(probes)} |"
+                f"{warm_p50} / {warm_avg} / {warm_max} | {stat_hit_avg} | {delta_hit_str} | {rsn_sum_str} | {fidelity_cell} |"
             )
 
             report_parts.extend(
@@ -1605,6 +1759,7 @@ def main(argv: list[str] | None = None) -> int:
                     args=args,
                     redact_fn=redact_fn,
                     hotwords_snapshot_text=hotwords_snapshot_text,
+                    tripped_providers=tripped_providers,
                 )
             )
 
@@ -1612,7 +1767,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.out:
             _write_private_report(Path(args.out).expanduser().resolve(), full_md)
         print(full_md, end="")
-    return 0
+    return 3 if tripped_providers else 0
 
 
 if __name__ == "__main__":

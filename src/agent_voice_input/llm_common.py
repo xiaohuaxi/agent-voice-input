@@ -18,7 +18,16 @@ from .config import (
 )
 
 _GEMINI_BLOCKED_FINISH_REASONS = frozenset(
-    {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"}
+    {
+        "SAFETY",
+        "RECITATION",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+        "IMAGE_SAFETY",
+        "MODEL_ARMOR",
+        "JAILBREAK",
+    }
 )
 
 _GEMINI_BLOCK_REASONS: frozenset[str] = frozenset(
@@ -737,6 +746,31 @@ def apply_chat_effort_params(
             payload["reasoning_effort"] = oai_eff
             payload.pop("temperature", None)
         return
+
+
+def extract_chat_message_refusal(data: Mapping[str, Any]) -> str:
+    """Return a bounded refusal indicator from a ``/chat/completions`` message, or ``''``."""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        return ""
+    msg = choices[0].get("message")
+    if not isinstance(msg, Mapping):
+        return ""
+    raw_refusal = msg.get("refusal")
+    if isinstance(raw_refusal, str):
+        cleaned = " ".join(raw_refusal.split())
+        if cleaned:
+            return cleaned[:160]
+    content = msg.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, Mapping) and str(item.get("type") or "").strip().lower() == "refusal":
+                part_txt = item.get("refusal")
+                if not isinstance(part_txt, str) or not part_txt.strip():
+                    part_txt = item.get("text")
+                cleaned = " ".join(part_txt.split()) if isinstance(part_txt, str) else ""
+                return cleaned[:160] if cleaned else "refusal"
+    return ""
 
 
 def extract_chat_message_text(data: Mapping[str, Any]) -> str:

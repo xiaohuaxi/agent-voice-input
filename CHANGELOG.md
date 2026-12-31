@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Zero-retry policy/safety/refusal enforcement & live eval batch circuit breaker (`http_retry.py`, `llm_common.py`, `refiner.py`, `refiner_responses.py`, `asr_providers.py`, `refiner_codex_cli.py`, `refiner_agy.py`, `voice-eval` scripts)**:
+  - Added narrow policy/safety/refusal classification (`is_policy_block_http_error`, `"content_policy"` HTTP category, and shared `detect_policy_block_reason`) so HTTP/SSE policy blocks, `codex-cli` policy/refusal turns (`source="policy"`, `phase="refusal"`), `agy` expanded refusal stops / RPC policy errors, Gemini `promptFeedback` / expanded `finishReason` blocks, and OpenAI-compatible/DashScope `message.refusal` responses fail closed with zero retries and discard affected CLI workers without polluting `config_error` status.
+  - Added unified policy circuit-breaker aborts with redacted `stderr` alerts, report annotations, and non-zero exits across `bench_refiner.py`, `eval_recordings.py` (also hard-locking `refiner.fast = False`), and `e2e_system.py`.
+
 ## [0.33.3] - 2026-12-31
 
 ### Added

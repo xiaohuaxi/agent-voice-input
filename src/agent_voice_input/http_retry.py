@@ -217,6 +217,86 @@ def _has_explicit_billing_exhaustion(text: str) -> bool:
     return is_explicit_billing_exhaustion(text)
 
 
+_POLICY_BLOCK_HTTP_TOKENS: tuple[str, ...] = (
+    "content_policy_violation",
+    "policy_violation",
+    "content_policy",
+    "content policy",
+    "content_filter",
+    "content filter",
+    "moderation_blocked",
+    "invalid_prompt",
+    "datainspectionfailed",
+    "contentinspectionfailed",
+    "prohibited_content",
+    "model_armor",
+    "jailbreak",
+    "rejected as a result of our safety system",
+    "violates our usage policies",
+    "violating our usage policy",
+    "violates our content policy",
+    "safety_violation",
+)
+
+
+def is_policy_block_http_error(
+    error_message: str = "",
+    *,
+    error_code: str = "",
+    error_type: str = "",
+) -> bool:
+    """Return True when HTTP/API error fields unambiguously signal policy/safety blocking."""
+    code_low = str(error_code or "").strip().lower()
+    type_low = str(error_type or "").strip().lower()
+    msg_low = str(error_message or "").strip().lower()
+    combined = f"{code_low} {type_low} {msg_low}"
+    return any(tok in combined for tok in _POLICY_BLOCK_HTTP_TOKENS)
+
+
+_POLICY_GEMINI_BLOCKED_RE = re.compile(
+    r"gemini generatecontent blocked \((?P<reason>[a-z0-9_]{1,32})\)"
+)
+_POLICY_OUTPUT_BLOCKED_RE = re.compile(
+    r"(?:refiner output|chat/completions) blocked \((?P<reason>content_filter|safety)\)"
+)
+_POLICY_RESPONSES_INCOMPLETE_RE = re.compile(
+    r"responses stream incomplete \((?P<reason>content_filter|safety)\)"
+)
+_POLICY_CODEX_REFUSED_RE = re.compile(
+    r"\bcodex-cli refused(?!\s+(?:non-openai|non-empty|cross-account))\b"
+)
+
+
+def detect_policy_block_reason(text: str) -> str:
+    """Return a short canonical, prose-free reason tag if ``text`` signals policy/safety blocking or model refusal."""
+    low = str(text or "").strip().lower()
+    if not low:
+        return ""
+    if "(content_policy)" in low:
+        return "content_policy"
+    if m := _POLICY_GEMINI_BLOCKED_RE.search(low):
+        return f"gemini_blocked:{m.group('reason')}"
+    if "gemini generatecontent blocked (" in low:
+        return "gemini_blocked"
+    if "gemini safety filter blocked" in low:
+        return "gemini_safety_filter"
+    if m := _POLICY_OUTPUT_BLOCKED_RE.search(low):
+        return f"output_blocked:{m.group('reason')}"
+    if m := _POLICY_RESPONSES_INCOMPLETE_RE.search(low):
+        return f"responses_incomplete:{m.group('reason')}"
+    if "blocked by refusal" in low:
+        return "model_refusal"
+    if "agy refused the refinement turn" in low or "stopreason=refusal" in low:
+        return "agy_refusal"
+    if "codex-cli blocked by policy" in low:
+        return "codex_policy_block"
+    if _POLICY_CODEX_REFUSED_RE.search(low) is not None:
+        return "codex_refusal"
+    if is_policy_block_http_error(low):
+        return "content_policy"
+    return ""
+
+
 def _is_transient_http_status(status: int) -> bool:
     return status in (408, 425, 500, 502, 503, 504) or (520 <= status <= 529)
 
@@ -278,6 +358,8 @@ def classify_http_failure(
     if non_json:
         if is_explicit_billing_exhaustion(api_msg, error_code=api_code):
             return "never", None, False
+        if is_policy_block_http_error(api_msg, error_code=api_code):
+            return "never", None, False
         if status == 429:
             return "rate_limit", retry_after, False
         if status in _NON_RETRYABLE_HTTP_STATUSES:
@@ -289,6 +371,8 @@ def classify_http_failure(
     payload = data if isinstance(data, Mapping) else {}
 
     if prov == "doubao":
+        if is_policy_block_http_error(api_msg, error_code=api_code):
+            return "never", None, False
         is_rl, is_conc = _is_doubao_rate_limit(status, api_code, api_msg)
         if is_rl:
             return "rate_limit", retry_after, is_conc
@@ -307,6 +391,8 @@ def classify_http_failure(
         code_low = (api_code or ext_code).strip().lower()
         type_low = ext_type.strip().lower()
         msg_str = (api_msg or ext_msg).strip().lower()
+        if is_policy_block_http_error(msg_str, error_code=code_low, error_type=type_low):
+            return "never", None, False
         if is_explicit_billing_exhaustion(msg_str, error_code=code_low, error_type=type_low) or any(
             perm in code_low or perm in type_low or perm in msg_str
             for perm in ("arrearage", "allocationquota", "freetieronly", "invalidapikey")
@@ -343,6 +429,8 @@ def classify_http_failure(
         g_status = (str(err_dict.get("status") or "").strip() or ext_code).upper()
         g_msg = (ext_msg or api_msg).lower()
         if status == 402 or g_code == 402:
+            return "never", None, False
+        if is_policy_block_http_error(g_msg, error_code=g_status, error_type=ext_type):
             return "never", None, False
         if g_status in (
             "INVALID_ARGUMENT",
@@ -385,6 +473,8 @@ def classify_http_failure(
     finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
 
     if status == 402 or err_code == 402:
+        return "never", None, False
+    if is_policy_block_http_error(err_msg, error_code=err_code_low, error_type=f"{err_type} {meta_type}"):
         return "never", None, False
     if err_code_low.startswith("subscription_sharing_") or err_type.startswith(
         "subscription_sharing_"
@@ -530,7 +620,10 @@ def classify_http_error_category(
             return "unauthorized"
         if status == 402:
             return "insufficient_balance"
-        if status == 403:
+        is_policy_nj = is_policy_block_http_error(
+            error_message, error_code=error_code, error_type=error_type
+        )
+        if status == 403 and not is_policy_nj:
             return "forbidden"
         if status == 404:
             return "not_found"
@@ -542,6 +635,8 @@ def classify_http_error_category(
             return billing_cat
         if status == 429:
             return "rate_limited"
+        if is_policy_nj:
+            return "content_policy"
         if status in (408, 504):
             return "timeout"
         if status >= 500:
@@ -597,8 +692,11 @@ def classify_http_error_category(
     is_sub_sharing = code_low.startswith("subscription_sharing_") or type_low.startswith(
         "subscription_sharing_"
     )
+    is_policy_block = is_policy_block_http_error(
+        msg_low, error_code=code_low, error_type=type_low
+    )
     if (
-        status == 403
+        (status == 403 and not is_policy_block)
         or code_low in (
             "permission_denied",
             "forbidden",
@@ -642,6 +740,8 @@ def classify_http_error_category(
         )
     ):
         return "rate_limited"
+    if is_policy_block:
+        return "content_policy"
     if any(
         tok in combined
         for tok in ("context_length_exceeded", "maximum context length", "token limit")

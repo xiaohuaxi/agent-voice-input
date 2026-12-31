@@ -363,6 +363,22 @@ FAKE_AUDIO_CODEX_SCRIPT = textwrap.dedent(
                 deadline_g = time.monotonic() + 5.0
                 while not os.path.exists(gate_file) and time.monotonic() < deadline_g:
                     time.sleep(0.01)
+            refusals = cfg.get("refusal_replies") or []
+            if turn_idx <= len(refusals) and refusals[turn_idx - 1]:
+                ref_item = {{"type": "agentMessage", "phase": "refusal"}}
+                if isinstance(refusals[turn_idx - 1], str):
+                    ref_item["text"] = refusals[turn_idx - 1]
+                _send(
+                    {{
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {{
+                            "threadId": tid,
+                            "turnId": turn_id,
+                            "item": ref_item,
+                        }},
+                    }}
+                )
             if reply is not None:
                 _send(
                     {{
@@ -5358,6 +5374,119 @@ class TestCodexCliDoctorHints(unittest.TestCase):
                 self.assertEqual(summ["asr_ms"], 53000)
                 self.assertEqual(summ["asr_chunk_ms"], [12000, 12000, 12000])
                 self.assertIn("ASR_SLOW", diagnose_record_flags(summ, is_first_for_session=False))
+            finally:
+                prov.close()
+
+
+class CodexCliAudioPolicyZeroRetryTests(unittest.TestCase):
+    @staticmethod
+    def _read_events(log_path: Path) -> list[dict[str, object]]:
+        if not log_path.is_file():
+            return []
+        return [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def test_audio_turn_failed_policy_block_zero_retry_discards_worker_and_fresh_thread(self) -> None:
+        wav = _make_wav_bytes(1.0)
+        for case_name, err_obj in (
+            (
+                "http_400_content_policy",
+                {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}},
+                    "message": "content_policy_violation: blocked",
+                },
+            ),
+            (
+                "invalid_prompt",
+                {
+                    "codexErrorInfo": {"other": {}},
+                    "message": "invalid_prompt: violates our usage policies",
+                },
+            ),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                _bin, log_path, env, rt_dir = _setup_fake_codex(
+                    td_path,
+                    {
+                        "async_turn_failed_errors": [err_obj, None],
+                        "replies": ["unused", "恢复后的音频转写"],
+                    },
+                )
+                cfg = Config(asr=AsrConfig(provider="codex-cli", max_retries=2))
+                prov = CodexCliAudioProvider(cfg, resolve_credentials(cfg, env), env=env, runtime_dir=rt_dir)
+                try:
+                    with self.assertRaises(AsrError) as cm:
+                        prov.transcribe(wav, context=AsrContext(mode="agent", session_key="codex:audio-pol"))
+                    self.assertIn("codex-cli blocked by policy", str(cm.exception))
+                    self.assertIsNone(prov._engine._worker)
+                    self.assertNotEqual(prov.runtime_status().state, "config_error")
+                    self.assertNotEqual(prov.runtime_status().status_category, "config_error")
+                    ev1 = self._read_events(log_path)
+                    self.assertEqual(len([e for e in ev1 if e["event"] == "turn/start"]), 1)
+
+                    res2 = prov.transcribe(wav, context=AsrContext(mode="agent", session_key="codex:audio-pol"))
+                    self.assertEqual(res2.text, "恢复后的音频转写")
+                    ev2 = self._read_events(log_path)
+                    self.assertEqual(len([e for e in ev2 if e["event"] == "spawn"]), 2)
+                    self.assertEqual(len([e for e in ev2 if e["event"] == "thread/start"]), 2)
+                    self.assertEqual(len([e for e in ev2 if e["event"] == "thread/resume"]), 0)
+                finally:
+                    prov.close()
+
+    def test_audio_turn_start_rpc_policy_error_zero_retry_and_no_config_error(self) -> None:
+        wav = _make_wav_bytes(1.0)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            _bin, log_path, env, rt_dir = _setup_fake_codex(
+                td_path,
+                {
+                    "turn_start_rpc_errors": [
+                        {"code": -32600, "message": "HTTP 400: violates our usage policies"},
+                        None,
+                    ],
+                    "replies": ["unused", "干净转写"],
+                },
+            )
+            cfg = Config(asr=AsrConfig(provider="codex-cli", max_retries=2))
+            prov = CodexCliAudioProvider(cfg, resolve_credentials(cfg, env), env=env, runtime_dir=rt_dir)
+            try:
+                with self.assertRaises(AsrError) as cm:
+                    prov.transcribe(wav, context=AsrContext(mode="agent", session_key="codex:audio-rpc"))
+                self.assertIn("codex-cli blocked by policy", str(cm.exception))
+                self.assertIsNone(prov._engine._worker)
+                self.assertNotEqual(prov.runtime_status().state, "config_error")
+                self.assertNotEqual(prov.runtime_status().status_category, "config_error")
+                self.assertEqual(len([e for e in self._read_events(log_path) if e["event"] == "turn/start"]), 1)
+            finally:
+                prov.close()
+
+    def test_audio_phase_refusal_raises_asr_error_never_returns_empty_string(self) -> None:
+        wav = _make_wav_bytes(1.0)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            _bin, log_path, env, rt_dir = _setup_fake_codex(
+                td_path,
+                {
+                    "refusal_replies": ["I cannot transcribe this.", None],
+                    "replies": [None, "正常转写输出"],
+                },
+            )
+            cfg = Config(asr=AsrConfig(provider="codex-cli", max_retries=2))
+            prov = CodexCliAudioProvider(cfg, resolve_credentials(cfg, env), env=env, runtime_dir=rt_dir)
+            try:
+                with self.assertRaises(AsrError) as cm:
+                    prov.transcribe(wav, context=AsrContext(mode="agent", session_key="codex:audio-ref"))
+                self.assertIn("codex-cli refused the turn", str(cm.exception))
+                self.assertIsNone(prov._engine._worker)
+                self.assertNotEqual(prov.runtime_status().state, "config_error")
+                self.assertNotEqual(prov.runtime_status().status_category, "config_error")
+                self.assertEqual(len([e for e in self._read_events(log_path) if e["event"] == "turn/start"]), 1)
+
+                res2 = prov.transcribe(wav, context=AsrContext(mode="agent", session_key="codex:audio-ref"))
+                self.assertEqual(res2.text, "正常转写输出")
+                ev2 = self._read_events(log_path)
+                self.assertEqual(len([e for e in ev2 if e["event"] == "spawn"]), 2)
+                self.assertEqual(len([e for e in ev2 if e["event"] == "thread/resume"]), 0)
             finally:
                 prov.close()
 

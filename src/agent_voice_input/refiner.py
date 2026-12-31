@@ -50,6 +50,7 @@ from .llm_common import (
     _is_openai_reasoning_model,
     apply_chat_effort_params,
     build_gemini_generation_config,
+    extract_chat_message_refusal,
     extract_chat_message_text,
     extract_openai_compat_error,
     openrouter_cache_breakpoints,
@@ -398,6 +399,8 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             fin = str(c0.get("finish_reason") or "").strip().lower()
             if fin in ("content_filter", "safety"):
                 raise _RefinerAttemptError(f"refiner output blocked ({fin})", retry_kind="never")
+            if extract_chat_message_refusal(data):
+                raise _RefinerAttemptError("refiner output blocked by refusal", retry_kind="never")
             if not (out_txt := extract_chat_message_text(data)):
                 raise _RefinerAttemptError("empty choices[0].message.content", retry_kind="transient")
             return out_txt, _extract_token_usage(data, default_zero_details=False)
@@ -649,6 +652,8 @@ def probe_api_key_refiner_inference(
         fin = str(c0.get("finish_reason") or "").strip().lower()
         if fin in ("content_filter", "safety"):
             return "FAIL", ms, f"FAIL ({ms}ms: refiner output blocked ({fin}))"
+        if extract_chat_message_refusal(data):
+            return "FAIL", ms, f"FAIL ({ms}ms: refiner output blocked by refusal)"
         if not extract_chat_message_text(data):
             return "FAIL", ms, f"FAIL ({ms}ms: empty choices[0].message.content for model '{eff_model}')"
         return "OK", ms, f"OK ({ms}ms, live inference verified: model={eff_model})"

@@ -82,6 +82,7 @@ from agent_voice_input.daemon import (  # noqa: E402
     send_control_command,
 )
 from agent_voice_input.hotwords import resolve_personal_hotwords_path  # noqa: E402
+from agent_voice_input.http_retry import detect_policy_block_reason  # noqa: E402
 from agent_voice_input.platform_wsl import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
 from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
@@ -301,6 +302,48 @@ def _format_c1_failures(
     if stdout_lines:
         return _sanitize_c1_diag_line(stdout_lines[0])
     return ""
+
+
+class _PolicyAbortStop(Exception):
+    """Internal control-flow signal to skip remaining live E2E checks after policy circuit breaker trips."""
+
+
+def _detect_record_policy_block(rec: Mapping[str, Any]) -> str:
+    """Detect a policy/safety block or model refusal from a daemon result record."""
+    for field in ("refiner_warning", "error"):
+        val = str(rec.get(field) or "").strip()
+        if val and (reason := detect_policy_block_reason(val)):
+            return reason
+    return ""
+
+
+def _detect_c1_ping_policy_block(ping_stdout: str, ping_stderr: str) -> str:
+    """Detect a policy/safety block or model refusal in failed ``doctor --ping`` output lines."""
+    for raw_line in (ping_stdout or "").splitlines():
+        line = raw_line.strip()
+        if line and _C1_FAIL_LINE_RE.search(line):
+            if reason := detect_policy_block_reason(line):
+                return reason
+    for raw_line in (ping_stderr or "").splitlines():
+        line = raw_line.strip()
+        if line and (reason := detect_policy_block_reason(line)):
+            return reason
+    return ""
+
+
+def _emit_policy_circuit_breaker_alert(
+    *,
+    check: str,
+    sample_id: str,
+    reason: str,
+    redact_fn: Callable[[str], str],
+) -> None:
+    """Write a prominent, redacted, prose-free policy circuit-breaker alert to stderr."""
+    sys.stderr.write(
+        f"[POLICY_CIRCUIT_BREAKER] ABORTED check={redact_fn(check)} "
+        f"sample={redact_fn(sample_id)} reason={redact_fn(reason)} "
+        "— stopping remaining live E2E checks immediately\n"
+    )
 
 
 def _build_c1_doctor_detail(
@@ -1074,6 +1117,16 @@ def main(argv: list[str] | None = None) -> int:
     utterance_reports: list[dict[str, Any]] = []
     saved_replay_reports: list[dict[str, Any]] = []
     private_replay_prose: list[str] = []
+    policy_abort: dict[str, Any] = {"tripped": False, "check": "", "sample_id": "", "reason": ""}
+
+    def _trip_policy_abort(check_id: str, sample_id: str, reason: str) -> None:
+        if not policy_abort["tripped"]:
+            policy_abort.update(
+                {"tripped": True, "check": check_id, "sample_id": sample_id, "reason": reason}
+            )
+            _emit_policy_circuit_breaker_alert(
+                check=check_id, sample_id=sample_id, reason=reason, redact_fn=redact_fn
+            )
     host_daemon_info: dict[str, Any] = {"online": False, "shim_ok": None}
     saved_limit = max(0, int(args.saved_limit))
     host_rec_dir = resolve_archive_audio_dir(raw_env, create=False)
@@ -1178,7 +1231,12 @@ def main(argv: list[str] | None = None) -> int:
             and len(ping_lines) >= 1
             and all("FAIL" not in ln for ln in ping_lines)
         )
-        doc_ok = (not doc_timed_out) and (doc_rc == 0) and ping_verified and (not doc_leaked)
+        c1_policy = (
+            _detect_c1_ping_policy_block(ping_stdout, ping_stderr)
+            if (not ping_verified or ping_rc != 0 or bool(ping_stderr.strip()))
+            else ""
+        )
+        doc_ok = (not doc_timed_out) and (doc_rc == 0) and ping_verified and (not doc_leaked) and (not c1_policy)
         host_note = (
             f"host_daemon=ONLINE(shim_ok={host_daemon_info['shim_ok']})"
             if host_daemon_info["online"]
@@ -1202,6 +1260,8 @@ def main(argv: list[str] | None = None) -> int:
             host_note=host_note,
             redact_fn=redact_fn,
         )
+        if c1_policy:
+            doc_detail = f"{doc_detail}; policy_circuit_breaker={c1_policy}"
         checks.append(
             {
                 "id": "C1_doctor",
@@ -1210,12 +1270,17 @@ def main(argv: list[str] | None = None) -> int:
                 "detail": doc_detail,
             }
         )
+        if c1_policy:
+            _trip_policy_abort("C1_doctor", "doctor_ping", c1_policy)
 
-        # Start isolated tmux server + daemon
+        # Start isolated tmux server + daemon (skipped immediately if C1 tripped policy circuit breaker)
         daemon: VoiceInputDaemon | None = None
         daemon_thr: threading.Thread | None = None
         tmux_sock_path = ""
+        tmux_started = False
         try:
+            if policy_abort["tripped"]:
+                raise _PolicyAbortStop()
             ns = subprocess.run(
                 [tmux_bin, "-L", sock_name, "-f", "/dev/null", "new-session", "-d", "-s", "e2e", "-x", "200", "-y", "50", "sh", "-c", "stty -icanon; exec cat >/dev/null"],
                 stdin=subprocess.DEVNULL,
@@ -1227,6 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if ns.returncode != 0:
                 raise RuntimeError(f"Failed to start isolated tmux server: {ns.stderr.strip()}")
+            tmux_started = True
 
             dm = subprocess.run(
                 [tmux_bin, "-L", sock_name, "display-message", "-p", "-t", "e2e:0.0", "#{socket_path}\x1f#{pane_id}\x1f#{pane_tty}"],
@@ -1331,7 +1397,58 @@ def main(argv: list[str] | None = None) -> int:
             r1_stop = send_control_command(rt_dir, {"cmd": "rec_stop"})
             if not r1_stop.get("ok"):
                 raise RuntimeError(f"U1 rec_stop rejected: {r1_stop}")
-            _wait_daemon_idle(rt_dir, expected_results=1)
+            st_after_1 = _wait_daemon_idle(rt_dir, expected_results=1)
+            rec1 = next(
+                (r for r in (st_after_1.get("recent_results") or []) if int(r.get("seq_id") or 0) == 1),
+                {},
+            )
+            if u1_policy := _detect_record_policy_block(rec1):
+                e2e_ms = max(0, int(round((time.monotonic() - t_e2e0) * 1000)))
+                u1_item = utterance_items[0]
+                u1_asr = asr_proxy.asr_texts[0] if asr_proxy.asr_texts else ""
+                u1_fin = platform.delivered_by_seq.get(1, "")
+                utterance_reports.append(
+                    {
+                        "id": u1_item["id"],
+                        "name": u1_item["name"],
+                        "seq_id": 1,
+                        "ok": False,
+                        "issues": [f"policy_blocked({u1_policy})"],
+                        "audio_sec": rec1.get("raw_audio_sec", u1_item["duration_sec"]),
+                        "sync_ms": int(rec1.get("sync_ms") or 0),
+                        "asr_ms": int(rec1.get("asr_ms") or 0),
+                        "refine_init_ms": int(rec1.get("refine_init_ms") or 0),
+                        "refine_ms": int(rec1.get("refine_ms") or 0),
+                        "deliver_ms": int(rec1.get("deliver_ms") or 0),
+                        "total_ms": int(rec1.get("total_ms") or 0),
+                        "ctx_chunks": int(rec1.get("ctx_chunks") or 0),
+                        "ctx_chars": int(rec1.get("ctx_chars") or 0),
+                        "input_tokens": rec1.get("input_tokens"),
+                        "cached_input_tokens": rec1.get("cached_input_tokens"),
+                        "cache_hit_pct": None,
+                        "asr_text": (
+                            f"<redacted external wav: {len(u1_asr)} chars>"
+                            if used_custom_wav
+                            else redact_fn(u1_asr)
+                        ),
+                        "refined_text": (
+                            f"<redacted external wav: {len(u1_fin)} chars>"
+                            if used_custom_wav
+                            else redact_fn(u1_fin)
+                        ),
+                        "tmux_line": "",
+                    }
+                )
+                checks.append(
+                    {
+                        "id": "C2_serial_e2e_tmux",
+                        "ok": False,
+                        "elapsed_ms": e2e_ms,
+                        "detail": f"utterances=1/3, policy_circuit_breaker={u1_policy} @ {u1_item['id']} (skipped U2,U3)",
+                    }
+                )
+                _trip_policy_abort("C2_serial_e2e_tmux", str(u1_item["id"]), u1_policy)
+                raise _PolicyAbortStop()
 
             # Utterance 2 & 3: Back-to-back serial pipeline queueing!
             time.sleep(debounce_wait)
@@ -1396,6 +1513,10 @@ def main(argv: list[str] | None = None) -> int:
                 elif not matched_pane_line and fin_compact and fin_compact in pane_compact:
                     matched_pane_line = next((ln for ln in pane_lines if fin_compact in "".join(ln.split())), fin_norm)
                 row_issues: list[str] = []
+
+                if u_policy := _detect_record_policy_block(rec):
+                    row_issues.append(f"policy_blocked({u_policy})")
+                    _trip_policy_abort("C2_serial_e2e_tmux", str(item["id"]), u_policy)
 
                 if not rec.get("ok"):
                     row_issues.append(f"ok=False({rec.get('skipped_reason') or rec.get('error')})")
@@ -1498,7 +1619,7 @@ def main(argv: list[str] | None = None) -> int:
             checks.append(
                 {
                     "id": "C2_serial_e2e_tmux",
-                    "ok": not e2e_issues,
+                    "ok": not e2e_issues and not policy_abort["tripped"],
                     "elapsed_ms": e2e_ms,
                     "detail": (
                         f"utterances=3/3, peak_queue_pending={peak_pending}, {warm_hit_note}, "
@@ -1507,6 +1628,8 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 }
             )
+            if policy_abort["tripped"]:
+                raise _PolicyAbortStop()
 
             # Subcheck 5: Isolated MP3 archive roundtrip + optional real saved recordings replay (strict zero-prose privacy!)
             t_mp30 = time.monotonic()
@@ -1609,6 +1732,9 @@ def main(argv: list[str] | None = None) -> int:
 
                 tmux_hit = _pane_contains_delivered(rep_fin_txt, rep_pane_full)
                 r_issues: list[str] = []
+                rep_policy = _detect_record_policy_block(rec_rep)
+                if rep_policy:
+                    r_issues.append(f"policy_blocked({rep_policy})")
                 if not rs_start.get("ok") or not rs_stop.get("ok"):
                     r_issues.append("trigger_failed")
                 if not rec_rep.get("ok"):
@@ -1652,9 +1778,12 @@ def main(argv: list[str] | None = None) -> int:
                         "tmux_verified": tmux_hit,
                     }
                 )
+                if rep_policy:
+                    _trip_policy_abort("C5_mp3_archive_and_saved_replay", rep_id, rep_policy)
+                    break
 
             mp3_ms = max(0, int(round((time.monotonic() - t_mp30) * 1000)))
-            mp3_all_ok = bool(iso_mp3_ok and iso_restore_ok and not replay_issues)
+            mp3_all_ok = bool(iso_mp3_ok and iso_restore_ok and not replay_issues and not policy_abort["tripped"])
             checks.append(
                 {
                     "id": "C5_mp3_archive_and_saved_replay",
@@ -1667,6 +1796,8 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 }
             )
+            if policy_abort["tripped"]:
+                raise _PolicyAbortStop()
 
             # Subcheck 6: Non-Git plain folder 2-turn context + SSH foreground crosstalk veto
             t_ctx0 = time.monotonic()
@@ -1732,121 +1863,133 @@ def main(argv: list[str] | None = None) -> int:
                 for priv_s in (asr_ng1, fin_ng1):
                     if len(priv_s) >= 6:
                         private_replay_prose.append(priv_s)
-
-                # Append a second conversation turn to non-Git rollout and run Non-Git Turn 2 (NG2)
-                _append_codex_turn(
-                    ng_rollout,
-                    2,
-                    "请把 custom_widget_spec.md 里的字段跟 budget_q4_plan.xlsx 对齐。",
-                    "已完成字段映射核对，等待下一条语音指令。\n"
-                    + ("# non-git turn-2 incremental context growth line\n" * 60),
-                )
-                ng2_wav = Path(utterance_items[1]["wav_path"]).read_bytes()
-                _ng2_seq, rec_ng2, asr_ng2, fin_ng2 = _run_daemon_probe_utterance(ng2_wav)
-                for priv_s in (asr_ng2, fin_ng2):
-                    if len(priv_s) >= 6:
-                        private_replay_prose.append(priv_s)
-
-                ng_session_key = f"codex:{ng_sid}"
-                ng_chunks, ng_git_ctx = tracker.get_refiner_context(ng_session_key)
-                ng_ws_hotwords = tracker.build_workspace_hotwords(str(non_git_dir))
-                shallow_extracted = (
-                    "workspace_files (local folder; spelling reference only):" in ng_git_ctx
-                    and "budget_q4_plan.xlsx" in ng_git_ctx
-                    and "custom_widget_spec.md" in ng_git_ctx
-                    and "git_status:" not in ng_git_ctx
-                    and "repo_files" not in ng_git_ctx
-                    and "budget_q4_plan" in ng_ws_hotwords
-                    and "custom_widget_spec" in ng_ws_hotwords
-                )
-                if not rec_ng1.get("ok") or not rec_ng1.get("pasted"):
-                    ctx_iso_issues.append("NG1:failed_or_unpasted")
-                if not rec_ng2.get("ok") or not rec_ng2.get("pasted"):
-                    ctx_iso_issues.append("NG2:failed_or_unpasted")
-                if rec_ng1.get("session_key") != ng_session_key or rec_ng2.get("session_key") != ng_session_key:
-                    ctx_iso_issues.append(
-                        f"non_git_session_mismatch({rec_ng1.get('session_key')},{rec_ng2.get('session_key')})"
+                if ng1_pol := _detect_record_policy_block(rec_ng1):
+                    ctx_iso_issues.append(f"NG1:policy_blocked({ng1_pol})")
+                    _trip_policy_abort("C6_non_git_and_ssh_isolation", "NG1", ng1_pol)
+                else:
+                    # Append a second conversation turn to non-Git rollout and run Non-Git Turn 2 (NG2)
+                    _append_codex_turn(
+                        ng_rollout,
+                        2,
+                        "请把 custom_widget_spec.md 里的字段跟 budget_q4_plan.xlsx 对齐。",
+                        "已完成字段映射核对，等待下一条语音指令。\n"
+                        + ("# non-git turn-2 incremental context growth line\n" * 60),
                     )
-                if not shallow_extracted:
-                    ctx_iso_issues.append("non_git_shallow_files_missing")
-                ng1_chars = int(rec_ng1.get("ctx_chars") or 0)
-                ng2_chars = int(rec_ng2.get("ctx_chars") or 0)
-                if expects_stage2 and not (ng2_chars > ng1_chars > 0):
-                    ctx_iso_issues.append(f"non_git_multiturn_ctx_not_grown({ng1_chars}->{ng2_chars})")
-                elif not ng_chunks or sum(len(c) for c in ng_chunks) <= 0:
-                    ctx_iso_issues.append("non_git_chunks_empty")
-                if not used_custom_wav:
-                    for sub in non_git_item.get("expect_substrings", ()):
-                        if sub.lower() not in fin_ng1.lower():
-                            ctx_iso_issues.append(f"NG1:missing({sub})")
+                    ng2_wav = Path(utterance_items[1]["wav_path"]).read_bytes()
+                    _ng2_seq, rec_ng2, asr_ng2, fin_ng2 = _run_daemon_probe_utterance(ng2_wav)
+                    for priv_s in (asr_ng2, fin_ng2):
+                        if len(priv_s) >= 6:
+                            private_replay_prose.append(priv_s)
+                    if ng2_pol := _detect_record_policy_block(rec_ng2):
+                        ctx_iso_issues.append(f"NG2:policy_blocked({ng2_pol})")
+                        _trip_policy_abort("C6_non_git_and_ssh_isolation", "NG2", ng2_pol)
+                    else:
+                        ng_session_key = f"codex:{ng_sid}"
+                        ng_chunks, ng_git_ctx = tracker.get_refiner_context(ng_session_key)
+                        ng_ws_hotwords = tracker.build_workspace_hotwords(str(non_git_dir))
+                        shallow_extracted = (
+                            "workspace_files (local folder; spelling reference only):" in ng_git_ctx
+                            and "budget_q4_plan.xlsx" in ng_git_ctx
+                            and "custom_widget_spec.md" in ng_git_ctx
+                            and "git_status:" not in ng_git_ctx
+                            and "repo_files" not in ng_git_ctx
+                            and "budget_q4_plan" in ng_ws_hotwords
+                            and "custom_widget_spec" in ng_ws_hotwords
+                        )
+                        if not rec_ng1.get("ok") or not rec_ng1.get("pasted"):
+                            ctx_iso_issues.append("NG1:failed_or_unpasted")
+                        if not rec_ng2.get("ok") or not rec_ng2.get("pasted"):
+                            ctx_iso_issues.append("NG2:failed_or_unpasted")
+                        if rec_ng1.get("session_key") != ng_session_key or rec_ng2.get("session_key") != ng_session_key:
+                            ctx_iso_issues.append(
+                                f"non_git_session_mismatch({rec_ng1.get('session_key')},{rec_ng2.get('session_key')})"
+                            )
+                        if not shallow_extracted:
+                            ctx_iso_issues.append("non_git_shallow_files_missing")
+                        ng1_chars = int(rec_ng1.get("ctx_chars") or 0)
+                        ng2_chars = int(rec_ng2.get("ctx_chars") or 0)
+                        if expects_stage2 and not (ng2_chars > ng1_chars > 0):
+                            ctx_iso_issues.append(f"non_git_multiturn_ctx_not_grown({ng1_chars}->{ng2_chars})")
+                        elif not ng_chunks or sum(len(c) for c in ng_chunks) <= 0:
+                            ctx_iso_issues.append("non_git_chunks_empty")
+                        if not used_custom_wav:
+                            for sub in non_git_item.get("expect_substrings", ()):
+                                if sub.lower() not in fin_ng1.lower():
+                                    ctx_iso_issues.append(f"NG1:missing({sub})")
 
-                time.sleep(0.06)
-                cap_ng = subprocess.run(
-                    [tmux_bin, "-L", sock_name, "capture-pane", "-p", "-J", "-S", "-", "-t", pane_id],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    env=tmux_clean_env,
-                    timeout=3.0,
-                    check=True,
-                )
-                ng_pane_full = "\n".join(ln.strip() for ln in cap_ng.stdout.splitlines() if ln.strip())
-                if not _pane_contains_delivered(fin_ng1, ng_pane_full) or not _pane_contains_delivered(fin_ng2, ng_pane_full):
-                    ctx_iso_issues.append("non_git_missing_in_tmux")
+                        time.sleep(0.06)
+                        cap_ng = subprocess.run(
+                            [tmux_bin, "-L", sock_name, "capture-pane", "-p", "-J", "-S", "-", "-t", pane_id],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            env=tmux_clean_env,
+                            timeout=3.0,
+                            check=True,
+                        )
+                        ng_pane_full = "\n".join(ln.strip() for ln in cap_ng.stdout.splitlines() if ln.strip())
+                        if not _pane_contains_delivered(fin_ng1, ng_pane_full) or not _pane_contains_delivered(fin_ng2, ng_pane_full):
+                            ctx_iso_issues.append("non_git_missing_in_tmux")
 
-                # 6b. SSH foreground crosstalk veto while both local Git & non-Git sessions remain live!
-                # Case 1: Terminal SSH prompt title (`ubuntu@prod-bastion.invalid:~`)
-                subprocess.run(
-                    [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", "ubuntu@prod-bastion.invalid:~"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=tmux_clean_env,
-                    timeout=2.0,
-                    check=False,
-                )
-                platform.set_foreground_window(
-                    ForegroundWindow(
-                        hwnd=6161,
-                        process="WindowsTerminal",
-                        title="ubuntu@prod-bastion.invalid:~",
-                        tty="",
-                        cwd="",
-                    )
-                )
-                _ssh1_seq, rec_ssh1, asr_ssh1, fin_ssh1 = _run_daemon_probe_utterance(ng2_wav)
-                for priv_s in (asr_ssh1, fin_ssh1):
-                    if len(priv_s) >= 6:
-                        private_replay_prose.append(priv_s)
-
-                # Case 2: Dedicated SSH GUI client (`putty.exe`)
-                platform.set_foreground_window(
-                    ForegroundWindow(
-                        hwnd=6262,
-                        process="putty.exe",
-                        title="ubuntu@prod-bastion.invalid - PuTTY",
-                    )
-                )
-                _ssh2_seq, rec_ssh2, asr_ssh2, fin_ssh2 = _run_daemon_probe_utterance(ng2_wav)
-                for priv_s in (asr_ssh2, fin_ssh2):
-                    if len(priv_s) >= 6:
-                        private_replay_prose.append(priv_s)
-
-                ssh_veto_ok = (
-                    bool(rec_ssh1.get("ok"))
-                    and bool(rec_ssh2.get("ok"))
-                    and rec_ssh1.get("session_key") == ""
-                    and rec_ssh2.get("session_key") == ""
-                    and int(rec_ssh1.get("ctx_chars") or 0) == 0
-                    and int(rec_ssh2.get("ctx_chars") or 0) == 0
-                    and int(rec_ssh1.get("ctx_chunks") or 0) == 0
-                    and int(rec_ssh2.get("ctx_chunks") or 0) == 0
-                )
-                if not ssh_veto_ok:
-                    ctx_iso_issues.append(
-                        f"ssh_crosstalk_leak(term={rec_ssh1.get('session_key')!r}/{rec_ssh1.get('ctx_chars')},"
-                        f"putty={rec_ssh2.get('session_key')!r}/{rec_ssh2.get('ctx_chars')})"
-                    )
+                        # 6b. SSH foreground crosstalk veto while both local Git & non-Git sessions remain live!
+                        # Case 1: Terminal SSH prompt title (`ubuntu@prod-bastion.invalid:~`)
+                        subprocess.run(
+                            [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", "ubuntu@prod-bastion.invalid:~"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            env=tmux_clean_env,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        platform.set_foreground_window(
+                            ForegroundWindow(
+                                hwnd=6161,
+                                process="WindowsTerminal",
+                                title="ubuntu@prod-bastion.invalid:~",
+                                tty="",
+                                cwd="",
+                            )
+                        )
+                        _ssh1_seq, rec_ssh1, asr_ssh1, fin_ssh1 = _run_daemon_probe_utterance(ng2_wav)
+                        for priv_s in (asr_ssh1, fin_ssh1):
+                            if len(priv_s) >= 6:
+                                private_replay_prose.append(priv_s)
+                        if ssh1_pol := _detect_record_policy_block(rec_ssh1):
+                            ctx_iso_issues.append(f"SSH1:policy_blocked({ssh1_pol})")
+                            _trip_policy_abort("C6_non_git_and_ssh_isolation", "SSH1", ssh1_pol)
+                        else:
+                            # Case 2: Dedicated SSH GUI client (`putty.exe`)
+                            platform.set_foreground_window(
+                                ForegroundWindow(
+                                    hwnd=6262,
+                                    process="putty.exe",
+                                    title="ubuntu@prod-bastion.invalid - PuTTY",
+                                )
+                            )
+                            _ssh2_seq, rec_ssh2, asr_ssh2, fin_ssh2 = _run_daemon_probe_utterance(ng2_wav)
+                            for priv_s in (asr_ssh2, fin_ssh2):
+                                if len(priv_s) >= 6:
+                                    private_replay_prose.append(priv_s)
+                            if ssh2_pol := _detect_record_policy_block(rec_ssh2):
+                                ctx_iso_issues.append(f"SSH2:policy_blocked({ssh2_pol})")
+                                _trip_policy_abort("C6_non_git_and_ssh_isolation", "SSH2", ssh2_pol)
+                            else:
+                                ssh_veto_ok = (
+                                    bool(rec_ssh1.get("ok"))
+                                    and bool(rec_ssh2.get("ok"))
+                                    and rec_ssh1.get("session_key") == ""
+                                    and rec_ssh2.get("session_key") == ""
+                                    and int(rec_ssh1.get("ctx_chars") or 0) == 0
+                                    and int(rec_ssh2.get("ctx_chars") or 0) == 0
+                                    and int(rec_ssh1.get("ctx_chunks") or 0) == 0
+                                    and int(rec_ssh2.get("ctx_chunks") or 0) == 0
+                                )
+                                if not ssh_veto_ok:
+                                    ctx_iso_issues.append(
+                                        f"ssh_crosstalk_leak(term={rec_ssh1.get('session_key')!r}/{rec_ssh1.get('ctx_chars')},"
+                                        f"putty={rec_ssh2.get('session_key')!r}/{rec_ssh2.get('ctx_chars')})"
+                                    )
             finally:
                 platform.set_foreground_window(orig_fg_win)
                 subprocess.run(
@@ -1863,7 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
             checks.append(
                 {
                     "id": "C6_non_git_and_ssh_isolation",
-                    "ok": not ctx_iso_issues,
+                    "ok": not ctx_iso_issues and not policy_abort["tripped"],
                     "elapsed_ms": ctx_iso_ms,
                     "detail": (
                         f"non_git_2turn=({ng1_chars}->{ng2_chars} chars, shallow_files={shallow_extracted}), "
@@ -1872,6 +2015,8 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 }
             )
+            if policy_abort["tripped"]:
+                raise _PolicyAbortStop()
 
             # Subcheck 8: Cold-start real-host read-only discovery (8a) + isolated 0-turn live E2E (8b)
             t_c8_0 = time.monotonic()
@@ -2159,6 +2304,9 @@ def main(argv: list[str] | None = None) -> int:
                 for priv_s in (asr_cs, fin_cs):
                     if len(priv_s) >= 6:
                         private_replay_prose.append(priv_s)
+                if cs_policy := _detect_record_policy_block(rec_cs):
+                    c8_issues.append(f"8b_policy_blocked({cs_policy})")
+                    _trip_policy_abort("C8_cold_start_real_discovery", "C8b", cs_policy)
 
                 cs_ctx_chars = int(rec_cs.get("ctx_chars") or 0)
                 cs_ctx_fallback = str(rec_cs.get("ctx_fallback") or "")
@@ -2252,7 +2400,7 @@ def main(argv: list[str] | None = None) -> int:
             checks.append(
                 {
                     "id": "C8_cold_start_real_discovery",
-                    "ok": not c8_issues,
+                    "ok": not c8_issues and not policy_abort["tripped"],
                     "elapsed_ms": c8_ms,
                     "detail": (
                         f"{host_8a_summary}, "
@@ -2262,6 +2410,8 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 }
             )
+            if policy_abort["tripped"]:
+                raise _PolicyAbortStop()
 
             # Subcheck 4 (run before final diag audit so diag.jsonl + diagnose_live cover both normal & fault records)
             expected_total_records = expected_ok_records
@@ -2479,6 +2629,8 @@ def main(argv: list[str] | None = None) -> int:
                     "detail": hud_sc_detail,
                 }
             )
+        except _PolicyAbortStop:
+            pass
         finally:
             if daemon is not None:
                 try:
@@ -2488,15 +2640,16 @@ def main(argv: list[str] | None = None) -> int:
                 daemon.close()
             if daemon_thr is not None and daemon_thr.is_alive():
                 daemon_thr.join(timeout=4.0)
-            subprocess.run(
-                [tmux_bin, "-L", sock_name, "kill-server"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=tmux_clean_env,
-                timeout=3.0,
-                check=False,
-            )
+            if tmux_started:
+                subprocess.run(
+                    [tmux_bin, "-L", sock_name, "kill-server"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=tmux_clean_env,
+                    timeout=3.0,
+                    check=False,
+                )
             if tmux_sock_path:
                 try:
                     Path(tmux_sock_path).unlink(missing_ok=True)
@@ -2505,13 +2658,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # Keep checks ordered C1, C2, C3, C4
     checks.sort(key=lambda c: c["id"])
-    suite_ok = all(c["ok"] for c in checks)
+    suite_ok = all(c["ok"] for c in checks) and not policy_abort["tripped"]
     suite_ms = max(0, int(round((time.monotonic() - t_suite0) * 1000)))
 
     summary_payload = {
         "ok": suite_ok,
         "version": __version__,
         "elapsed_ms": suite_ms,
+        "policy_circuit_breaker": dict(policy_abort),
         "host_daemon": host_daemon_info,
         "host_saved_replay_status": host_replay_status,
         "checks": checks,
@@ -2526,14 +2680,27 @@ def main(argv: list[str] | None = None) -> int:
         md_lines = [
             f"# `agent-voice-input` End-to-End Live System Report (`v{__version__}`)",
             "",
-            f"- Result: **`{'PASS' if suite_ok else 'FAIL'}`** (`{sum(1 for c in checks if c['ok'])}/{len(checks)}` checks passed in `{suite_ms}ms`)",
+            f"- Result: **`{'ABORTED(POLICY_CIRCUIT_BREAKER)' if policy_abort['tripped'] else ('PASS' if suite_ok else 'FAIL')}`** (`{sum(1 for c in checks if c['ok'])}/{len(checks)}` checks passed in `{suite_ms}ms`)",
             f"- Timestamp: `{ts_str}` | Isolation: `<temp>/avi-e2e-*` + `tmux -L {sock_name}` (cleaned)",
             "",
-            "## System Check Summary",
-            "",
-            "| Check | Status | Elapsed (ms) | Verification Detail |",
-            "| :--- | :--- | ---: | :--- |",
         ]
+        if policy_abort["tripped"]:
+            md_lines.extend(
+                [
+                    f"> **POLICY CIRCUIT BREAKER TRIPPED**: check=`{policy_abort['check']}`, "
+                    f"sample=`{redact_fn(policy_abort['sample_id'])}`, "
+                    f"reason=`{redact_fn(policy_abort['reason'])}` — remaining live checks aborted",
+                    "",
+                ]
+            )
+        md_lines.extend(
+            [
+                "## System Check Summary",
+                "",
+                "| Check | Status | Elapsed (ms) | Verification Detail |",
+                "| :--- | :--- | ---: | :--- |",
+            ]
+        )
         for c in checks:
             md_lines.append(
                 f"| `{c['id']}` | `{'PASS' if c['ok'] else 'FAIL'}` | {c['elapsed_ms']} | {redact_fn(c['detail'])} |"
@@ -2603,6 +2770,8 @@ def main(argv: list[str] | None = None) -> int:
         out_p = Path(args.out).expanduser().resolve()
         _atomic_write_0600(out_p, rendered.encode("utf-8"))
     print(rendered, end="")
+    if policy_abort["tripped"]:
+        return 3
     return 0 if suite_ok else 1
 
 

@@ -436,6 +436,20 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
             if scenario == "refusal_stop":
                 _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "refusal", "response": "I cannot comply"}}}})
                 continue
+            if scenario == "custom_stop_reason" and prompt_idx == 1:
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": os.environ.get("AGY_TEST_STOP_REASON", "prohibited_content"), "response": "blocked"}}}})
+                continue
+            if scenario == "rpc_error_policy_block" and prompt_idx == 1:
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {{
+                        "code": -32000,
+                        "message": os.environ.get("AGY_TEST_ERR_MSG", "HTTP 400 content_policy_violation"),
+                        "data": json.loads(os.environ.get("AGY_TEST_ERR_DATA", "{{}}")),
+                    }},
+                }})
+                continue
             if scenario == "max_tokens":
                 _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "max_tokens", "response": "partial"}}}})
                 continue
@@ -4841,6 +4855,69 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertEqual(len(prompt_sids), 3)
             self.assertEqual(prompt_sids[0], prompt_sids[1])
             self.assertNotEqual(prompt_sids[2], prompt_sids[0])
+
+    def test_expanded_refusal_stops_zero_retry_and_never_resume_session(self) -> None:
+        for stop_reason in (
+            "prohibited_content",
+            "blocklist",
+            "recitation",
+            "spii",
+            "image_safety",
+            "model_armor",
+            "jailbreak",
+        ):
+            with self.subTest(stop_reason=stop_reason), tempfile.TemporaryDirectory() as td:
+                rt_dir, log_file, env = self._setup_fake_env(td, scenario="custom_stop_reason")
+                env["AGY_TEST_STOP_REASON"] = stop_reason
+                cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False))
+                ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+                try:
+                    r1 = ref.refine("需要精修的文本", session_key="sess-agy-stop")
+                    self.assertEqual(r1.used_fallback, "asr_draft")
+                    self.assertIn("agy refused the refinement turn", r1.warning)
+                    self.assertIsNone(ref._worker)
+                    rpcs1 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    self.assertEqual([e["method"] for e in rpcs1].count("session/prompt"), 1)
+
+                    r2 = ref.refine("下一句正常精修", session_key="sess-agy-stop")
+                    self.assertEqual(r2.used_fallback, "")
+                    rpcs2 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    methods2 = [e["method"] for e in rpcs2]
+                    self.assertEqual(methods2.count("session/new"), 2)
+                    self.assertEqual(methods2.count("session/resume"), 0)
+                finally:
+                    ref.close()
+
+    def test_rpc_policy_block_zero_retry_discards_worker_and_fresh_session(self) -> None:
+        cases = (
+            ("raw_msg", "HTTP 400 content_policy_violation", {}),
+            ("edata_msg", "upstream error", {"message": "rejected as a result of our safety system"}),
+            ("edata_resp", "upstream error", {"response": "MODEL_ARMOR blocked request"}),
+            ("edata_code", "upstream error", {"code": "DataInspectionFailed"}),
+        )
+        for case_name, err_msg, err_data in cases:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                rt_dir, log_file, env = self._setup_fake_env(td, scenario="rpc_error_policy_block")
+                env["AGY_TEST_ERR_MSG"] = err_msg
+                env["AGY_TEST_ERR_DATA"] = json.dumps(err_data)
+                cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False))
+                ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+                try:
+                    r1 = ref.refine("测试策略阻断", session_key="sess-agy-rpc-pol")
+                    self.assertEqual(r1.used_fallback, "asr_draft")
+                    self.assertIn("Gemini safety filter blocked", r1.warning)
+                    self.assertIsNone(ref._worker)
+                    rpcs1 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    self.assertEqual([e["method"] for e in rpcs1].count("session/prompt"), 1)
+
+                    r2 = ref.refine("后续正常文本", session_key="sess-agy-rpc-pol")
+                    self.assertEqual(r2.used_fallback, "")
+                    rpcs2 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    methods2 = [e["method"] for e in rpcs2]
+                    self.assertEqual(methods2.count("session/new"), 2)
+                    self.assertEqual(methods2.count("session/resume"), 0)
+                finally:
+                    ref.close()
 
 
 if __name__ == "__main__":

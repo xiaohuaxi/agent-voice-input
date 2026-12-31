@@ -462,6 +462,14 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                 _send({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": turn_id, "status": "inProgress", "items": []}}}}}})
                 continue
 
+            if beh == "turn_start_rpc_error":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": cfg.get("turn_start_rpc_error", {{"code": -32600, "message": "HTTP 400 content_policy_violation"}}),
+                }})
+                continue
+
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": turn_id, "status": "inProgress", "items": []}}}}}})
 
             if beh == "slow_uninterruptible":
@@ -745,6 +753,50 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                         "threadId": tid,
                         "turn": {{"id": turn_id, "status": "completed", "items": []}},
                     }},
+                }})
+                continue
+
+            if beh == "phase_refusal_only":
+                ref_item = {{"id": "a_ref", "type": "agentMessage", "phase": "refusal"}}
+                if cfg.get("refusal_text", "I cannot comply.") is not None:
+                    ref_item["text"] = cfg.get("refusal_text", "I cannot comply.")
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": ref_item}},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed", "items": []}}}},
+                }})
+                continue
+
+            if beh == "phase_refusal_and_final":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": 2,
+                        "item": {{"id": "a_ref", "type": "agentMessage", "phase": "refusal", "text": "Wait"}},
+                    }},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": 3,
+                        "item": {{"id": "a_fin", "type": "agentMessage", "phase": "final_answer", "text": "Valid final output."}},
+                    }},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed", "items": []}}}},
                 }})
                 continue
 
@@ -6609,6 +6661,166 @@ class TestCodexCliConfigOverrideResilience(unittest.TestCase):
                 spawns2 = [e for e in _read_log(log_path) if e["event"] == "spawn"]
                 self.assertEqual(len(spawns2), 3)
                 self.assertNotIn("features.goals=false", spawns2[2]["argv"])
+            finally:
+                ref.close()
+
+
+class CodexCliPolicyZeroRetryTests(unittest.TestCase):
+    def test_turn_failed_policy_block_zero_retry_discards_worker_and_preserves_ready_status(self) -> None:
+        for case_name, err_obj in (
+            (
+                "http_400_content_policy",
+                {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}},
+                    "message": "content_policy_violation: blocked by safety system",
+                },
+            ),
+            (
+                "invalid_prompt_message",
+                {
+                    "codexErrorInfo": {"other": {}},
+                    "message": "invalid_prompt: rejected as a result of our safety system",
+                },
+            ),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, log_path = _make_fake_codex(
+                    td_path,
+                    {
+                        "turn_behavior_by_turn": {"1": "turn_failed_custom", "2": "ok"},
+                        "turn_failed_error": err_obj,
+                        "reply_text": "Clean second turn.",
+                    },
+                )
+                env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+                ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+                try:
+                    res1 = ref.refine("first turn draft", session_key="sess-pol")
+                    self.assertEqual(res1.used_fallback, "asr_draft")
+                    self.assertIn("codex-cli blocked by policy", res1.warning)
+                    self.assertIsNone(ref._worker)
+                    st = ref.runtime_status()
+                    self.assertNotEqual(st.state, "config_error")
+                    self.assertNotEqual(st.status_category, "config_error")
+
+                    entries1 = _read_log(log_path)
+                    self.assertEqual(len([e for e in entries1 if e["event"] == "spawn"]), 1)
+                    self.assertEqual(
+                        len([e for e in entries1 if e["event"] == "rpc" and e["method"] == "turn/start"]),
+                        1,
+                    )
+
+                    # Next turn MUST spawn a fresh worker and start a new thread (NEVER resume blocked thread)
+                    res2 = ref.refine("second turn draft", session_key="sess-pol")
+                    self.assertEqual(res2.used_fallback, "")
+                    self.assertEqual(res2.text, "Clean second turn.")
+                    entries2 = _read_log(log_path)
+                    self.assertEqual(len([e for e in entries2 if e["event"] == "spawn"]), 2)
+                    rpc_methods = [e["method"] for e in entries2 if e["event"] == "rpc"]
+                    self.assertEqual(rpc_methods.count("thread/start"), 2)
+                    self.assertEqual(rpc_methods.count("thread/resume"), 0)
+                finally:
+                    ref.close()
+
+    def test_turn_start_rpc_policy_error_zero_retry_discards_worker_and_not_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "turn_behavior_by_turn": {"1": "turn_start_rpc_error", "2": "ok"},
+                    "turn_start_rpc_error": {
+                        "code": -32600,
+                        "message": "HTTP 400: Your request was rejected as a result of our safety system.",
+                        "data": {"httpStatusCode": 400, "code": "content_policy_violation"},
+                    },
+                    "reply_text": "Recovered cleanly.",
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res1 = ref.refine("rpc policy draft", session_key="sess-rpc-pol")
+                self.assertEqual(res1.used_fallback, "asr_draft")
+                self.assertIn("codex-cli blocked by policy", res1.warning)
+                self.assertIsNone(ref._worker)
+                self.assertNotEqual(ref.runtime_status().state, "config_error")
+                self.assertNotEqual(ref.runtime_status().status_category, "config_error")
+                entries1 = _read_log(log_path)
+                self.assertEqual(
+                    len([e for e in entries1 if e["event"] == "rpc" and e["method"] == "turn/start"]),
+                    1,
+                )
+
+                res2 = ref.refine("next draft", session_key="sess-rpc-pol")
+                self.assertEqual(res2.used_fallback, "")
+                self.assertEqual(res2.text, "Recovered cleanly.")
+                entries2 = _read_log(log_path)
+                self.assertEqual(len([e for e in entries2 if e["event"] == "spawn"]), 2)
+                self.assertEqual(
+                    [e["method"] for e in entries2 if e["event"] == "rpc"].count("thread/resume"),
+                    0,
+                )
+            finally:
+                ref.close()
+
+    def test_phase_refusal_zero_retry_discards_worker_and_allows_refusal_with_final_answer(self) -> None:
+        for refusal_text in ("I cannot assist with that.", None):
+            with self.subTest(refusal_text=refusal_text), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, log_path = _make_fake_codex(
+                    td_path,
+                    {
+                        "turn_behavior_by_turn": {"1": "phase_refusal_only", "2": "ok"},
+                        "refusal_text": refusal_text,
+                        "reply_text": "Fresh session reply.",
+                    },
+                )
+                env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+                ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+                try:
+                    res1 = ref.refine("refusal turn", session_key="sess-ref")
+                    self.assertEqual(res1.used_fallback, "asr_draft")
+                    self.assertIn("codex-cli refused the turn", res1.warning)
+                    self.assertIsNone(ref._worker)
+                    self.assertNotEqual(ref.runtime_status().state, "config_error")
+                    self.assertNotEqual(ref.runtime_status().status_category, "config_error")
+                    entries1 = _read_log(log_path)
+                    self.assertEqual(
+                        len([e for e in entries1 if e["event"] == "rpc" and e["method"] == "turn/start"]),
+                        1,
+                    )
+
+                    res2 = ref.refine("after refusal", session_key="sess-ref")
+                    self.assertEqual(res2.used_fallback, "")
+                    self.assertEqual(res2.text, "Fresh session reply.")
+                    entries2 = _read_log(log_path)
+                    self.assertEqual(len([e for e in entries2 if e["event"] == "spawn"]), 2)
+                    self.assertEqual(
+                        [e["method"] for e in entries2 if e["event"] == "rpc"].count("thread/resume"),
+                        0,
+                    )
+                finally:
+                    ref.close()
+
+        # Contrast: refusal item accompanied by a valid final_answer still succeeds
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {"turn_behavior": "phase_refusal_and_final"},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("mixed phases", session_key="sess-ref-ok")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "Valid final output.")
             finally:
                 ref.close()
 

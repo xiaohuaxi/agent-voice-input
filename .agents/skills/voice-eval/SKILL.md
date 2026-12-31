@@ -18,6 +18,7 @@ description: 在本机真实长会话或合成样本上实测语音输入精修�
 ## 安全与隐私红线
 
 - 红线：调用 `OpenAIResponsesRefiner` 或任何 `codex` 子进程做实测时，严禁通过参数、配置或环境变量开启 Fast 模式。
+- 红线：实弹评测脚本（`bench_refiner.py`、`eval_recordings.py`、`e2e_system.py`）遇上游策略阻断、安全过滤或模型拒答时立即触发策略熔断，向 `stderr` 输出脱敏告警并中止当前通道剩余轮次/样本与后续实弹检查（零重试、不续原线程、不换通道重放），且以非零退出码返回。
 - 红线：严禁将任何真实会话内容、语音样本、`diag.jsonl` / `daemon.log` 运行流水、宿主机隐私路径或未脱敏凭据写入版本库。
 - 本地输出脱敏与隔离边界：终端报告与仓外文件统一经 `redact_secrets` 过滤密钥，但不同产物的正文与路径留存边界不同。`diagnose_live.py` 不输出任何会话或口述正文（结果记录将 `saved_audio` 转为布尔字段 `has_saved_audio` 隐去失败录音路径，但脱敏后的 `daemon.log` 尾部及异常文本仍可能保留本机路径）；`e2e_system.py` 对宿主机 `audio/` 归档目录（`resolve_archive_audio_dir()`）真实历史录音回放仅报告音频时长、分段耗时、token/缓存命中数与落字字符长度，不打印真实用户口述原文或隐私路径；`bench_refiner.py` 仅对合成测试句及最多 2 个从会话提取的安全代码标识符展示精修对照（超长异常输出自动截断）；`eval_recordings.py` 终端仅打印聚合指标，但写入仓外私有评测目录（默认 `${XDG_CACHE_HOME:-~/.cache}/agent-voice-input/eval-runs/`，目录权限 `0700`）的 `0600` 文件 `<tag>.json` 与 `diff_*.md` 保留过滤密钥后的识别初稿、精修正文与历史参考文本供本机复盘，不可当作无口述正文的公开报告外发。`bench_refiner.py`、`e2e_system.py` 与 `regress_matrix.py` Layer A 全程在临时 `0700` `runtime_dir`（及隔离 `HOME` / `AGENT_VOICE_INPUT_HOME` / `XDG_CACHE_HOME`）运行并自动清理；`regress_matrix.py` 默认零对话正文输出（仅传 `--show-text` 时在本地终端回显合成测试句结果），`e2e_system.py` 与 `regress_matrix.py` 复用的合成测试 WAV 仅缓存于仓外 `~/.cache/agent-voice-input/eval-wavs/`（权限 `0700`）。
 

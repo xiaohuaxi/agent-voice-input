@@ -17432,5 +17432,406 @@ class TestCopyLastSafetyNetAndLongDictationHint(unittest.TestCase):
                     wrap_err4.detach()
 
 
+class PolicyBlockHardeningTests(unittest.TestCase):
+    def test_http_retry_policy_detection_classification_and_negative_controls(self) -> None:
+        from agent_voice_input.http_retry import (
+            classify_http_error_category,
+            classify_http_failure,
+            detect_policy_block_reason,
+            is_policy_block_http_error,
+        )
+
+        # Positive is_policy_block_http_error tokens
+        for msg, code, etype in (
+            ("content_policy_violation", "", ""),
+            ("", "policy_violation", ""),
+            ("", "", "content_policy"),
+            ("triggered content_filter", "", ""),
+            ("moderation_blocked by upstream", "", ""),
+            ("", "invalid_prompt", ""),
+            ("", "DataInspectionFailed", ""),
+            ("ContentInspectionFailed", "", ""),
+            ("PROHIBITED_CONTENT", "", ""),
+            ("blocked by MODEL_ARMOR", "", ""),
+            ("detected JAILBREAK attempt", "", ""),
+            ("Your request was rejected as a result of our safety system.", "", ""),
+            ("This request violates our usage policies.", "", ""),
+            ("safety_violation", "", ""),
+        ):
+            self.assertTrue(
+                is_policy_block_http_error(msg, error_code=code, error_type=etype),
+                (msg, code, etype),
+            )
+
+        # Negative controls for is_policy_block_http_error
+        for msg, code, etype in (
+            ("Invalid API key provided", "invalid_api_key", "authentication_error"),
+            ("HTTP 403 permission denied", "forbidden", "permission_error"),
+            ("Rate limit reached for requests", "rate_limit_exceeded", "rate_limit_error"),
+            ("You exceeded your current quota", "insufficient_quota", ""),
+            ("Internal server error", "server_error", "server_error"),
+            ("Request timed out", "timeout", ""),
+            ("Unknown parameter: foo", "invalid_request_error", "invalid_request_error"),
+            ("refusing forbidden chatgpt.com URL", "", ""),
+            ("codex-cli refused non-openai model_provider (custom)", "", ""),
+        ):
+            self.assertFalse(
+                is_policy_block_http_error(msg, error_code=code, error_type=etype),
+                (msg, code, etype),
+            )
+
+        # classify_http_failure: zero retry across ALL provider branches & non_json=True
+        self.assertEqual(
+            classify_http_failure("openai", 500, {}, None, non_json=True, api_msg="content_policy_violation"),
+            ("never", None, False),
+        )
+        self.assertEqual(
+            classify_http_failure("doubao", 429, {}, {}, api_code="400", api_msg="content_filter triggered"),
+            ("never", None, False),
+        )
+        self.assertEqual(
+            classify_http_failure(
+                "dashscope",
+                400,
+                {},
+                {"error": {"code": "DataInspectionFailed", "message": "inappropriate content"}},
+            ),
+            ("never", None, False),
+        )
+        self.assertEqual(
+            classify_http_failure(
+                "gemini",
+                400,
+                {},
+                {"error": {"status": "INVALID_ARGUMENT", "message": "PROHIBITED_CONTENT"}},
+            ),
+            ("never", None, False),
+        )
+        self.assertEqual(
+            classify_http_failure(
+                "openai",
+                400,
+                {},
+                {"error": {"code": "invalid_prompt", "message": "rejected as a result of our safety system"}},
+            ),
+            ("never", None, False),
+        )
+        self.assertEqual(
+            classify_http_failure(
+                "openrouter",
+                403,
+                {},
+                {"error": {"code": "moderation_blocked", "message": "flagged"}},
+            ),
+            ("never", None, False),
+        )
+
+        # classify_http_error_category: content_policy without hijacking auth/billing/quota/rate_limited/model_not_found
+        self.assertEqual(
+            classify_http_error_category(400, non_json=True, error_message="content_policy_violation"),
+            "content_policy",
+        )
+        self.assertEqual(
+            classify_http_error_category(403, non_json=True, error_message="moderation_blocked"),
+            "content_policy",
+        )
+        self.assertEqual(
+            classify_http_error_category(403, non_json=True, error_message="access denied"),
+            "forbidden",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                400, error_code="content_policy_violation", error_type="invalid_request_error", error_message="blocked"
+            ),
+            "content_policy",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                403, error_code="moderation_blocked", error_message="content flagged"
+            ),
+            "content_policy",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                401, error_code="invalid_api_key", error_message="content_policy_violation"
+            ),
+            "unauthorized",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                402, error_message="content_policy_violation"
+            ),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429, error_code="rate_limit_exceeded", error_message="content_policy_violation"
+            ),
+            "rate_limited",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                404, error_code="model_not_found", error_message="model not found"
+            ),
+            "model_not_found",
+        )
+        self.assertEqual(
+            classify_http_error_category(403, error_code="forbidden", error_message="denied"),
+            "forbidden",
+        )
+        self.assertEqual(
+            classify_http_error_category(400, error_code="invalid_request_error", error_message="bad param"),
+            "bad_request",
+        )
+
+        # detect_policy_block_reason positive matrix
+        pos_cases = (
+            ("HTTP 400 (content_policy)", "content_policy"),
+            ("response.failed (content_policy)", "content_policy"),
+            ("Gemini generateContent blocked (SAFETY)", "gemini_blocked:safety"),
+            ("Gemini generateContent blocked (MODEL_ARMOR)", "gemini_blocked:model_armor"),
+            ("Gemini generateContent blocked ()", "gemini_blocked"),
+            ("Gemini safety filter blocked the agy reply", "gemini_safety_filter"),
+            ("refiner output blocked (content_filter)", "output_blocked:content_filter"),
+            ("dashscope chat/completions blocked (safety)", "output_blocked:safety"),
+            ("responses stream incomplete (content_filter)", "responses_incomplete:content_filter"),
+            ("responses stream incomplete (safety)", "responses_incomplete:safety"),
+            ("refiner output blocked by refusal", "model_refusal"),
+            ("openai chat/completions blocked by refusal", "model_refusal"),
+            ("agy refused the refinement turn", "agy_refusal"),
+            ("stopReason=refusal", "agy_refusal"),
+            ("codex-cli blocked by policy (HTTP 400)", "codex_policy_block"),
+            ("codex-cli refused the turn", "codex_refusal"),
+            ("DataInspectionFailed", "content_policy"),
+        )
+        for text, expected in pos_cases:
+            self.assertEqual(detect_policy_block_reason(text), expected, text)
+
+        # detect_policy_block_reason negative matrix (never false-positive on normal/tool/guardrail errors)
+        neg_cases = (
+            "",
+            "HTTP 401 (unauthorized)",
+            "HTTP 403 (forbidden)",
+            "HTTP 429 (rate_limited)",
+            "HTTP 503 (server_error)",
+            "HTTP 503 service unavailable",
+            "timeout after 30s",
+            "Gemini generateContent finishReason MAX_TOKENS",
+            "responses stream incomplete (max_output_tokens)",
+            "refiner echoed protocol block",
+            "refusing forbidden chatgpt.com URL",
+            "codex-cli refused non-openai model_provider (custom)",
+            "codex-cli refused non-empty openai_base_url",
+            "codex-cli refused cross-account reuse",
+            "codex-cli blocked disallowed tool item (commandExecution)",
+            "agy ACP blocked tool call",
+            "agy ACP permission denied",
+        )
+        for text in neg_cases:
+            self.assertEqual(detect_policy_block_reason(text), "", text)
+
+    def test_llm_common_extract_chat_message_refusal_and_gemini_blocked_reasons(self) -> None:
+        from agent_voice_input.llm_common import (
+            _GEMINI_BLOCKED_FINISH_REASONS,
+            extract_chat_message_refusal,
+        )
+
+        self.assertIn("IMAGE_SAFETY", _GEMINI_BLOCKED_FINISH_REASONS)
+        self.assertIn("MODEL_ARMOR", _GEMINI_BLOCKED_FINISH_REASONS)
+        self.assertIn("JAILBREAK", _GEMINI_BLOCKED_FINISH_REASONS)
+        self.assertNotIn("MAX_TOKENS", _GEMINI_BLOCKED_FINISH_REASONS)
+
+        # Every branch of extract_chat_message_refusal
+        self.assertEqual(extract_chat_message_refusal({}), "")
+        self.assertEqual(extract_chat_message_refusal({"choices": []}), "")
+        self.assertEqual(extract_chat_message_refusal({"choices": ["bad"]}), "")
+        self.assertEqual(extract_chat_message_refusal({"choices": [{"message": "bad"}]}), "")
+        self.assertEqual(
+            extract_chat_message_refusal({"choices": [{"message": {"content": "normal text"}}]}),
+            "",
+        )
+        self.assertEqual(
+            extract_chat_message_refusal(
+                {"choices": [{"message": {"refusal": "  cannot   comply  ", "content": None}}]}
+            ),
+            "cannot comply",
+        )
+        # >160 char clamping
+        long_ref = "x" * 200
+        self.assertEqual(
+            len(extract_chat_message_refusal({"choices": [{"message": {"refusal": long_ref}}]})),
+            160,
+        )
+        # Blank refusal falls through to content list
+        self.assertEqual(
+            extract_chat_message_refusal(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "refusal": "   ",
+                                "content": [
+                                    "non-mapping",
+                                    {"type": "text", "text": "hi"},
+                                    {"type": "refusal", "refusal": "blocked part"},
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ),
+            "blocked part",
+        )
+        # Refusal part with empty refusal falls back to text
+        self.assertEqual(
+            extract_chat_message_refusal(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": [{"type": "refusal", "refusal": "  ", "text": "safety refusal text"}]
+                            }
+                        }
+                    ]
+                }
+            ),
+            "safety refusal text",
+        )
+        # Refusal part with neither refusal nor text returns canonical "refusal"
+        self.assertEqual(
+            extract_chat_message_refusal(
+                {"choices": [{"message": {"content": [{"type": "refusal", "refusal": "", "text": None}]}}]}
+            ),
+            "refusal",
+        )
+        # Content list with no refusal part returns ""
+        self.assertEqual(
+            extract_chat_message_refusal(
+                {"choices": [{"message": {"content": [{"type": "text", "text": "ok"}]}}]}
+            ),
+            "",
+        )
+
+    def test_openai_compatible_and_responses_refiners_policy_zero_retry(self) -> None:
+        from agent_voice_input.refiner import (
+            OpenAICompatibleRefiner,
+            probe_api_key_refiner_inference,
+        )
+        from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
+
+        env = {"OPENAI_API_KEY": "sk-test-policy-oai"}
+
+        # 1) OpenAICompatibleRefiner refusal string, refusal content part, and HTTP 400 content_policy_violation
+        compat_cases = (
+            (
+                "refusal_field",
+                200,
+                {"choices": [{"finish_reason": "stop", "message": {"content": None, "refusal": "cannot comply"}}]},
+                "refiner output blocked by refusal",
+            ),
+            (
+                "refusal_part",
+                200,
+                {"choices": [{"finish_reason": "stop", "message": {"content": [{"type": "refusal", "refusal": "no"}]}}]},
+                "refiner output blocked by refusal",
+            ),
+            (
+                "http_400_policy",
+                400,
+                {"error": {"code": "content_policy_violation", "message": "blocked"}},
+                "HTTP 400 (content_policy)",
+            ),
+        )
+        for case_name, status, body_obj, expected_warn in compat_cases:
+            with self.subTest(compat_case=case_name):
+                calls = [0]
+
+                def _tx(_req: HttpRequest) -> HttpResponse:
+                    calls[0] += 1
+                    return HttpResponse(status, {"content-type": "application/json"}, json.dumps(body_obj).encode("utf-8"))
+
+                cfg = Config(refiner=RefinerConfig(provider="openai", model="gpt-5-mini", max_retries=2))
+                creds = resolve_credentials(cfg, env)
+                ref = OpenAICompatibleRefiner(
+                    cfg,
+                    creds,
+                    provider_name="openai",
+                    env=env,
+                    transport=_tx,
+                    sleep_fn=lambda _s: None,
+                )
+                res = ref.refine("test draft")
+                self.assertEqual(calls[0], 1)
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn(expected_warn, res.warning)
+
+        # 2) probe_api_key_refiner_inference catches message.refusal immediately
+        probe_calls = [0]
+
+        def _tx_probe(_req: HttpRequest) -> HttpResponse:
+            probe_calls[0] += 1
+            return HttpResponse(
+                200,
+                {"content-type": "application/json"},
+                json.dumps(
+                    {"choices": [{"finish_reason": "stop", "message": {"content": None, "refusal": "no"}}]}
+                ).encode("utf-8"),
+            )
+
+        cfg_p = Config(refiner=RefinerConfig(provider="openai", api="chat-completions", model="gpt-5-mini", max_retries=2))
+        creds_p = resolve_credentials(cfg_p, env)
+        st_p, _ms_p, detail_p = probe_api_key_refiner_inference(
+            provider="openai",
+            cfg=cfg_p,
+            creds=creds_p,
+            env=env,
+            base_url="https://api.openai.com/v1",
+            api_key="sk-test-policy-oai",
+            target_model="gpt-5-mini",
+            transport=_tx_probe,
+        )
+        self.assertEqual(st_p, "FAIL")
+        self.assertIn("refiner output blocked by refusal", detail_p)
+        self.assertEqual(probe_calls[0], 1)
+
+        # 3) OpenAIResponsesRefiner response.failed (with invalid_prompt AND with empty code + safety prose) -> 0 retries
+        resp_cases = (
+            (
+                "invalid_prompt_code",
+                {"code": "invalid_prompt", "message": "flagged"},
+            ),
+            (
+                "empty_code_safety_prose",
+                {"code": "", "type": "", "message": "Your request was rejected as a result of our safety system."},
+            ),
+        )
+        for case_name, err_obj in resp_cases:
+            with self.subTest(responses_case=case_name):
+                calls = [0]
+                sse_body = (
+                    "event: response.failed\n"
+                    f"data: {json.dumps({'type': 'response.failed', 'response': {'error': err_obj}})}\n\n"
+                ).encode("utf-8")
+
+                def _tx_sse(_req: HttpRequest) -> HttpResponse:
+                    calls[0] += 1
+                    return HttpResponse(200, {"content-type": "text/event-stream"}, sse_body)
+
+                cfg_r = Config(refiner=RefinerConfig(provider="openai", api="responses", model="gpt-5-mini", max_retries=2))
+                creds_r = resolve_credentials(cfg_r, env)
+                ref_r = OpenAIResponsesRefiner(
+                    cfg_r,
+                    creds_r,
+                    provider_name="openai",
+                    env=env,
+                    transport=_tx_sse,
+                    sleep_fn=lambda _s: None,
+                )
+                res_r = ref_r.refine("test draft")
+                self.assertEqual(calls[0], 1)
+                self.assertEqual(res_r.used_fallback, "asr_draft")
+                self.assertIn("response.failed (content_policy)", res_r.warning)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7617,5 +7617,138 @@ class SessionCtxTests(unittest.TestCase):
         self.assertAlmostEqual(effective_single_hop_timeout_sec(0.0, _fake_wav(600.0)), 0.005)
 
 
+class AsrPolicyBlockZeroRetryTests(unittest.TestCase):
+    def test_chat_audio_asr_refusal_string_and_content_part_zero_retry(self) -> None:
+        wav = _sample_wav()
+        env = {"OPENAI_API_KEY": "sk-test-chat-audio"}
+        payloads = (
+            {
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": None, "refusal": "I cannot comply."}}
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": [{"type": "refusal", "refusal": "Policy block"}]},
+                    }
+                ]
+            },
+        )
+        for idx, body_obj in enumerate(payloads):
+            with self.subTest(case=idx):
+                calls = [0]
+
+                def _tx(_req: HttpRequest) -> HttpResponse:
+                    calls[0] += 1
+                    return HttpResponse(200, {"content-type": "application/json"}, json.dumps(body_obj).encode("utf-8"))
+
+                cfg = Config()
+                cfg.asr.provider = "openai"
+                cfg.asr.model = "gpt-audio-mini"
+                cfg.asr.max_retries = 2
+                prov = create_asr_provider(
+                    cfg, resolve_credentials(cfg, env), env=env, transport=_tx, sleep_fn=lambda _s: None
+                )
+                with self.assertRaises(AsrError) as cm:
+                    prov.transcribe(wav)
+                self.assertIn("chat/completions blocked by refusal", str(cm.exception))
+                self.assertEqual(calls[0], 1)
+
+    def test_dashscope_compat_route_content_filter_safety_refusal_and_http400_zero_retry(self) -> None:
+        wav = _sample_wav()
+        env = {"DASHSCOPE_API_KEY": "sk-test-ds-asr"}
+        cases = (
+            (
+                "finish_content_filter",
+                200,
+                {"choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]},
+                "dashscope chat/completions blocked (content_filter)",
+            ),
+            (
+                "finish_safety",
+                200,
+                {"choices": [{"finish_reason": "safety", "message": {"content": ""}}]},
+                "dashscope chat/completions blocked (safety)",
+            ),
+            (
+                "message_refusal",
+                200,
+                {"choices": [{"finish_reason": "stop", "message": {"content": None, "refusal": "refused"}}]},
+                "dashscope chat/completions blocked by refusal",
+            ),
+            (
+                "http_400_data_inspection",
+                400,
+                {"error": {"code": "DataInspectionFailed", "message": "Input data may contain inappropriate content."}},
+                "(content_policy)",
+            ),
+        )
+        for case_name, status, body_obj, expected_substr in cases:
+            with self.subTest(case=case_name):
+                calls = [0]
+
+                def _tx(_req: HttpRequest) -> HttpResponse:
+                    calls[0] += 1
+                    return HttpResponse(status, {"content-type": "application/json"}, json.dumps(body_obj).encode("utf-8"))
+
+                cfg = Config()
+                cfg.asr.provider = "dashscope"
+                cfg.asr.model = "qwen3-asr-flash"
+                cfg.asr.max_retries = 2
+                prov = create_asr_provider(
+                    cfg, resolve_credentials(cfg, env), env=env, transport=_tx, sleep_fn=lambda _s: None
+                )
+                with self.assertRaises(AsrError) as cm:
+                    prov.transcribe(wav)
+                self.assertIn(expected_substr, str(cm.exception))
+                self.assertEqual(calls[0], 1)
+
+    def test_gemini_audio_prompt_feedback_precedence_and_expanded_finish_reasons_zero_retry(self) -> None:
+        wav = _sample_wav()
+        env = {"GEMINI_API_KEY": "AIza-test-gemini-asr"}
+
+        # 1) promptFeedback.blockReason MUST be checked BEFORE non-empty candidates
+        calls_pf = [0]
+
+        def _tx_pf(_req: HttpRequest) -> HttpResponse:
+            calls_pf[0] += 1
+            body = {
+                "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "leaked partial"}]}}],
+            }
+            return HttpResponse(200, {"content-type": "application/json"}, json.dumps(body).encode("utf-8"))
+
+        cfg = Config()
+        cfg.asr.provider = "gemini"
+        cfg.asr.max_retries = 2
+        prov_pf = create_asr_provider(
+            cfg, resolve_credentials(cfg, env), env=env, transport=_tx_pf, sleep_fn=lambda _s: None
+        )
+        with self.assertRaises(AsrError) as cm_pf:
+            prov_pf.transcribe(wav)
+        self.assertIn("Gemini generateContent blocked (PROHIBITED_CONTENT)", str(cm_pf.exception))
+        self.assertEqual(calls_pf[0], 1)
+
+        # 2) Expanded finishReason values zero-retry
+        for reason in ("IMAGE_SAFETY", "MODEL_ARMOR", "JAILBREAK"):
+            with self.subTest(finish_reason=reason):
+                calls = [0]
+
+                def _tx_fr(_req: HttpRequest) -> HttpResponse:
+                    calls[0] += 1
+                    body = {"candidates": [{"finishReason": reason, "content": {"parts": []}}]}
+                    return HttpResponse(200, {"content-type": "application/json"}, json.dumps(body).encode("utf-8"))
+
+                prov = create_asr_provider(
+                    cfg, resolve_credentials(cfg, env), env=env, transport=_tx_fr, sleep_fn=lambda _s: None
+                )
+                with self.assertRaises(AsrError) as cm:
+                    prov.transcribe(wav)
+                self.assertIn(f"Gemini generateContent blocked ({reason})", str(cm.exception))
+                self.assertEqual(calls[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

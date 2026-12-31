@@ -36,7 +36,7 @@ from .config import (
     resolve_credentials,
     validate_effort_value,
 )
-from .http_retry import make_rate_pacer_key
+from .http_retry import is_policy_block_http_error, make_rate_pacer_key
 from .inline_hotwords import RecentUtterance
 from .llm_common import AsrResult, _EMPTY_USAGE, _TokenUsageTuple, _opt_int
 from .prompts import (
@@ -123,7 +123,20 @@ _AGY_ENV_PREFIXES: tuple[str, ...] = (
 )
 _AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "extra", "max")
 _AGY_FILTER_NOTICE = "This request was blocked by Gemini's filters"
-_AGY_REFUSAL_STOPS: frozenset[str] = frozenset({"refusal", "safety", "content_filter"})
+_AGY_REFUSAL_STOPS: frozenset[str] = frozenset(
+    {
+        "refusal",
+        "safety",
+        "content_filter",
+        "prohibited_content",
+        "blocklist",
+        "recitation",
+        "spii",
+        "image_safety",
+        "model_armor",
+        "jailbreak",
+    }
+)
 _AGY_KNOWN_ERROR_STOPS: frozenset[str] = frozenset({"max_tokens", "cancelled", "max_turn_requests"})
 _AGY_ERROR_LINE_RE = re.compile(r"AGY_ERROR:\s*(\{.*\})\s*$", re.M)
 _AGY_PRINT_TIMEOUT_RE = re.compile(r"print timeout after \S+ with turn in progress")
@@ -1424,6 +1437,25 @@ class AgyRefiner(BaseRefiner):
                             f"agy RPC error ({method}{code_bit}, stopReason={estatus})",
                             source=estatus,
                         )
+                edata_code = (
+                    str(edata.get("code") or edata.get("reason") or "").strip()
+                    if isinstance(edata, Mapping)
+                    else ""
+                )
+                edata_type = (
+                    str(edata.get("type") or edata.get("status") or "").strip()
+                    if isinstance(edata, Mapping)
+                    else ""
+                )
+                if is_policy_block_http_error(
+                    f"{raw_msg} {edata_msg} {edata_resp}",
+                    error_code=edata_code,
+                    error_type=edata_type,
+                ):
+                    raise _AgyRpcError(
+                        "Gemini safety filter blocked the agy reply",
+                        source="filtered",
+                    )
                 raise _AgyRpcError(f"agy RPC error ({method}{code_bit})", source="status")
             res = resp_msg.get("result")
             return res if isinstance(res, Mapping) else {}

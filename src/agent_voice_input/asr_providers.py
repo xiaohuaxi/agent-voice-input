@@ -104,6 +104,7 @@ from .llm_common import (
     _opt_int,
     apply_chat_effort_params,
     build_gemini_generation_config,
+    extract_chat_message_refusal,
     extract_chat_message_text,
     extract_openai_compat_error,
     openrouter_cache_breakpoints,
@@ -441,6 +442,25 @@ class DashScopeAsrProvider(BaseAsrProvider):
                 api_msg=err_msg,
             )
 
+        choices = data.get("choices")
+        c0 = (
+            choices[0]
+            if isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+            else {}
+        )
+        fin = str(c0.get("finish_reason") or "").strip().lower()
+        if fin in ("content_filter", "safety"):
+            raise self._fail(
+                f"{self.provider_name} chat/completions blocked ({fin})",
+                extra_secrets=(secret,),
+                retry_kind="never",
+            )
+        if extract_chat_message_refusal(data):
+            raise self._fail(
+                f"{self.provider_name} chat/completions blocked by refusal",
+                extra_secrets=(secret,),
+                retry_kind="never",
+            )
         return extract_chat_message_text(data)
 
     def _call_native_route(
@@ -761,16 +781,15 @@ class GeminiAudioProvider(BaseAsrProvider):
 
             usage_box[0] = _extract_gemini_usage(data)
             audio_tok_box[0] = _extract_gemini_audio_tokens(data)
+            if isinstance(pf := data.get("promptFeedback"), Mapping) and pf.get("blockReason"):
+                block_reason = sanitize_gemini_block_reason(pf.get("blockReason"))
+                raise self._fail(
+                    f"Gemini generateContent blocked ({block_reason})",
+                    extra_secrets=(cred.value,),
+                    retry_kind="never",
+                )
             candidates = data.get("candidates")
             if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
-                pf = data.get("promptFeedback")
-                if isinstance(pf, dict) and pf.get("blockReason"):
-                    block_reason = sanitize_gemini_block_reason(pf.get("blockReason"))
-                    raise self._fail(
-                        f"Gemini generateContent blocked ({block_reason})",
-                        extra_secrets=(cred.value,),
-                        retry_kind="never",
-                    )
                 return ""
 
             finish_reason = str(candidates[0].get("finishReason") or "").strip().upper()
@@ -1625,6 +1644,12 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             if fin in ("content_filter", "safety"):
                 raise self._fail(
                     f"{self.provider_name} chat/completions blocked ({fin})",
+                    extra_secrets=secrets,
+                    retry_kind="never",
+                )
+            if extract_chat_message_refusal(data):
+                raise self._fail(
+                    f"{self.provider_name} chat/completions blocked by refusal",
                     extra_secrets=secrets,
                     retry_kind="never",
                 )

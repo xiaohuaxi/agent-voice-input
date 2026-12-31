@@ -11,6 +11,7 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import __version__  # noqa: E402
+from agent_voice_input.asr_base import AsrError  # noqa: E402
 from agent_voice_input.asr_providers import AsrResult, create_asr_provider  # noqa: E402
 from agent_voice_input.audio_proc import _write_temp_0600, list_saved_recordings, process_wav  # noqa: E402
 from agent_voice_input.config import DEFAULT_ASR_BASE_URLS, ensure_secure_dir, expand_user_path, get_runtime_dir, load_config, normalize_asr_provider, normalize_refiner_provider, redact_secrets, resolve_archive_audio_dir, resolve_credentials, select_asr_provider  # noqa: E402
@@ -27,6 +28,7 @@ from agent_voice_input.hotwords_budget import (  # noqa: E402
     format_stage2_vocabulary_hints,
     resolve_hotwords_quota_spec,
 )
+from agent_voice_input.http_retry import detect_policy_block_reason  # noqa: E402
 from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
 from agent_voice_input.refiner_core import attach_single_hop_context  # noqa: E402
 from agent_voice_input._remote_probe import (  # noqa: E402
@@ -522,7 +524,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     tag = _validate_tag(args.tag)
-    ov: dict[str, Any] = {"archive.save_audio": False, "archive.save_transcripts": False}
+    ov: dict[str, Any] = {
+        "archive.save_audio": False,
+        "archive.save_transcripts": False,
+        "refiner.fast": False,
+    }
     if args.asr_provider.strip():
         ap_val = normalize_asr_provider(args.asr_provider)
         ov["asr.provider"] = ap_val
@@ -667,8 +673,19 @@ def main(argv: list[str] | None = None) -> int:
         seen_warm, samples_out = set(), []
         observed_ref_model = ""
         observed_ref_fallback_model = ""
+        total_n = len(prepared)
+        cb_state: dict[str, Any] = {
+            "tripped": False,
+            "stage": "",
+            "provider": "",
+            "trigger_index": None,
+            "trigger_recording": "",
+            "completed": 0,
+            "total_prepared": total_n,
+            "skipped_remaining": 0,
+            "reason": "",
+        }
         try:
-            total_n = len(prepared)
             for idx_n, (p, rec_sha1, mtime, gate) in enumerate(prepared, 1):
                 stop_ts = _estimate_rec_stop_ts(p, mtime)
                 cutoff_ts, tel = stop_ts - gate.duration_sec, tel_map.get(p.name, {})
@@ -690,6 +707,7 @@ def main(argv: list[str] | None = None) -> int:
                     snap, personal_hotwords=personal_stage1_hotwords, mode=rec_mode, language=cfg.ui.language
                 )
                 asr_ctx.manual_hotwords_loaded = True
+                asr_ctx.allow_fast = False
                 is_single_hop_asr = bool(getattr(eff_asr, "single_hop", False))
                 if is_single_hop_asr and asr_from_map is None:
                     asr_ctx = attach_single_hop_context(
@@ -733,7 +751,39 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     asr_cached = True
                 elif is_single_hop_asr:
-                    asr_res, _, _ = _transcribe_wav_chunks(gate.wav_bytes, eff_asr=eff_asr, asr_ctx=asr_ctx, floor_dbfs=cfg.audio.floor_dbfs)
+                    try:
+                        asr_res, _, _ = _transcribe_wav_chunks(gate.wav_bytes, eff_asr=eff_asr, asr_ctx=asr_ctx, floor_dbfs=cfg.audio.floor_dbfs)
+                    except AsrError as exc:
+                        s1_policy = detect_policy_block_reason(str(exc))
+                        if not s1_policy:
+                            raise
+                        skipped_rem = total_n - idx_n
+                        samples_out.append(
+                            {
+                                "recording_name": p.name, "recording_sha1": rec_sha1, "ok": False,
+                                "policy_blocked": True, "skipped_reason": "policy_blocked",
+                                "policy_block_reason": s1_policy,
+                                "duration_sec": round(gate.duration_sec, 2), "mode": rec_mode,
+                                "session_tag": _mask_session_key(eff_skey),
+                                "asr_cached": False, "is_single_hop_refined": True,
+                                "asr_ms": 0, "e2e_ms": 0, "refined_text": "", "refiner_warning": "",
+                                "asr_error": redact_fn(str(exc))[:240],
+                            }
+                        )
+                        cb_state.update(
+                            {
+                                "tripped": True, "stage": "stage1", "provider": asr_prov,
+                                "trigger_index": idx_n, "trigger_recording": p.name,
+                                "completed": idx_n - 1, "total_prepared": total_n,
+                                "skipped_remaining": skipped_rem, "reason": s1_policy,
+                            }
+                        )
+                        sys.stderr.write(
+                            f"[POLICY_CIRCUIT_BREAKER] ABORTED stage=stage1 provider={redact_fn(asr_prov)} "
+                            f"sample={idx_n}/{total_n}({redact_fn(p.name)}) skipped={skipped_rem} "
+                            f"reason={redact_fn(s1_policy)} — stopping replay batch immediately\n"
+                        )
+                        break
                     asr_cached = False
                 else:
                     wav_sha1 = hashlib.sha1(gate.wav_bytes).hexdigest()
@@ -756,7 +806,39 @@ def main(argv: list[str] | None = None) -> int:
                     if isinstance(hit, Mapping) and "text" in hit:
                         asr_res, asr_cached = AsrResult(str(hit.get("text") or ""), asr_prov, asr_mod, int(hit.get("latency_ms") or 0), bool(hit.get("is_single_hop_refined", False))), True
                     else:
-                        asr_res, chunks_n, _ = _transcribe_wav_chunks(gate.wav_bytes, eff_asr=eff_asr, asr_ctx=asr_ctx, floor_dbfs=cfg.audio.floor_dbfs)
+                        try:
+                            asr_res, chunks_n, _ = _transcribe_wav_chunks(gate.wav_bytes, eff_asr=eff_asr, asr_ctx=asr_ctx, floor_dbfs=cfg.audio.floor_dbfs)
+                        except AsrError as exc:
+                            s1_policy = detect_policy_block_reason(str(exc))
+                            if not s1_policy:
+                                raise
+                            skipped_rem = total_n - idx_n
+                            samples_out.append(
+                                {
+                                    "recording_name": p.name, "recording_sha1": rec_sha1, "ok": False,
+                                    "policy_blocked": True, "skipped_reason": "policy_blocked",
+                                    "policy_block_reason": s1_policy,
+                                    "duration_sec": round(gate.duration_sec, 2), "mode": rec_mode,
+                                    "session_tag": _mask_session_key(eff_skey),
+                                    "asr_cached": False, "is_single_hop_refined": False,
+                                    "asr_ms": 0, "e2e_ms": 0, "refined_text": "", "refiner_warning": "",
+                                    "asr_error": redact_fn(str(exc))[:240],
+                                }
+                            )
+                            cb_state.update(
+                                {
+                                    "tripped": True, "stage": "stage1", "provider": asr_prov,
+                                    "trigger_index": idx_n, "trigger_recording": p.name,
+                                    "completed": idx_n - 1, "total_prepared": total_n,
+                                    "skipped_remaining": skipped_rem, "reason": s1_policy,
+                                }
+                            )
+                            sys.stderr.write(
+                                f"[POLICY_CIRCUIT_BREAKER] ABORTED stage=stage1 provider={redact_fn(asr_prov)} "
+                                f"sample={idx_n}/{total_n}({redact_fn(p.name)}) skipped={skipped_rem} "
+                                f"reason={redact_fn(s1_policy)} — stopping replay batch immediately\n"
+                            )
+                            break
                         asr_cached = False
                         asr_entries[ckey] = {
                             "recording_sha1": rec_sha1, "audio_sha1": wav_sha1,
@@ -802,7 +884,61 @@ def main(argv: list[str] | None = None) -> int:
                     is_cancelled=None,
                     mode=rec_mode,
                     vocabulary_hints=stage2_vocabulary_hints,
+                    allow_fast=False,
                 )
+                s2_policy = (
+                    detect_policy_block_reason(ref_res.warning)
+                    if (
+                        ref_res.used_fallback
+                        and ref_res.used_fallback not in ("cancelled", "superseded", "single_hop_passthrough")
+                        and ref_res.warning
+                    )
+                    else ""
+                )
+                if s2_policy:
+                    skipped_rem = total_n - idx_n
+                    e2e_val = int(asr_res.latency_ms) + int(prep_ms) + int(ref_res.latency_ms)
+                    refine_init_total = int(prep_ms) + int(ref_res.init_ms)
+                    if ref_res.model and not observed_ref_fallback_model:
+                        observed_ref_fallback_model = ref_res.model
+                    samples_out.append(
+                        {
+                            "recording_name": p.name, "recording_sha1": rec_sha1, "ok": False,
+                            "policy_blocked": True, "skipped_reason": "policy_blocked",
+                            "policy_block_reason": s2_policy,
+                            "duration_sec": round(gate.duration_sec, 2), "mode": rec_mode,
+                            "session_tag": _mask_session_key(eff_skey),
+                            "ctx_chunks": ref_res.context_chunks, "ctx_chars": ref_res.context_chars,
+                            "diag_ctx_chars": tel.get("ctx_chars"), "hotword_count": len(asr_ctx.hotwords),
+                            "asr_cached": asr_cached, "is_single_hop_refined": asr_res.is_single_hop_refined,
+                            "e2e_ms": e2e_val, "asr_ms": asr_res.latency_ms, "prep_ms": prep_ms,
+                            "refine_init_ms": refine_init_total, "refine_ms": ref_res.latency_ms,
+                            "is_warm": is_warm, "input_tokens": ref_res.input_tokens,
+                            "cached_input_tokens": ref_res.cached_input_tokens,
+                            "output_tokens": ref_res.output_tokens, "reasoning_tokens": ref_res.reasoning_tokens,
+                            "audio_tokens": ref_res.audio_tokens if ref_res.audio_tokens is not None else asr_res.audio_tokens,
+                            "used_fallback": redact_fn(ref_res.used_fallback),
+                            "refiner_warning": redact_fn(ref_res.warning),
+                            "refiner_model": str(ref_res.model or ""),
+                            "asr_draft": redact_fn(asr_res.text.strip()),
+                            "refined_text": "",
+                            "submitted_user_ref": redact_fn(submitted_ref),
+                        }
+                    )
+                    cb_state.update(
+                        {
+                            "tripped": True, "stage": "stage2", "provider": eff_ref_prov,
+                            "trigger_index": idx_n, "trigger_recording": p.name,
+                            "completed": idx_n - 1, "total_prepared": total_n,
+                            "skipped_remaining": skipped_rem, "reason": s2_policy,
+                        }
+                    )
+                    sys.stderr.write(
+                        f"[POLICY_CIRCUIT_BREAKER] ABORTED stage=stage2 provider={redact_fn(eff_ref_prov)} "
+                        f"sample={idx_n}/{total_n}({redact_fn(p.name)}) skipped={skipped_rem} "
+                        f"reason={redact_fn(s2_policy)} — stopping replay batch immediately\n"
+                    )
+                    break
                 if eff_skey:
                     seen_warm.add(eff_skey)
                 final_txt = ref_res.text.strip() or asr_res.text.strip()
@@ -835,6 +971,7 @@ def main(argv: list[str] | None = None) -> int:
                     "input_tokens": in_t, "cached_input_tokens": c_t, "output_tokens": ref_res.output_tokens, "reasoning_tokens": ref_res.reasoning_tokens,
                     "audio_tokens": aud_t,
                     "cache_hit_pct": hit_pct, "used_fallback": redact_fn(ref_res.used_fallback),
+                    "refiner_warning": redact_fn(ref_res.warning),
                     "refiner_model": "" if is_passthrough else str(ref_res.model or ""),
                     "session_hotwords": [redact_fn(w) for w in (snap.hotwords[:40] if snap else ())],
                     **evaluate_sample_metrics(metric_draft, final_txt, session_hotwords=snap.hotwords if snap else (), used_fallback=ref_res.used_fallback),
@@ -848,6 +985,8 @@ def main(argv: list[str] | None = None) -> int:
                         "asr_reasoning_tokens": asr_res.reasoning_tokens,
                     })
                 samples_out.append(rec_out)
+            else:
+                cb_state["completed"] = total_n
         finally:
             eff_ref.close()
 
@@ -864,6 +1003,7 @@ def main(argv: list[str] | None = None) -> int:
         "refiner_model": observed_ref_model or observed_ref_fallback_model or cfg.refiner.effective_model(eff_ref_prov),
         "refiner_effort": cfg.refiner.effective_effort(eff_ref_prov),
         "context_max_chars": cfg.refiner.context_max_chars,
+        "policy_circuit_breaker": dict(cb_state),
     }
     if manifest_tag:
         meta.update({
@@ -876,11 +1016,20 @@ def main(argv: list[str] | None = None) -> int:
             "manifest_filtered": manifest_filtered,
         })
     agg = aggregate_run_metrics(samples_out, manifest_expected=manifest_expected)
+    agg["policy_circuit_breaker"] = dict(cb_state)
     out_path = eval_dir / f"{tag}.json"
     _atomic_write_0600(out_path, json.dumps({"tag": tag, "meta": meta, "aggregate": agg, "samples": samples_out}, ensure_ascii=False, indent=2) + "\n")
     rows_md = "\n".join(f"| {lbl} | `{val}` |" for lbl, val in _summary_rows(agg))
-    print(f"# Recording Replay Summary (`{tag}`)\n\n- Pipeline: `{asr_prov}/{asr_mod}` -> `{meta['refiner_provider']}/{meta['refiner_model']}` (`effort={meta['refiner_effort']}`)\n- Saved JSON (`0600`): `{_display_path(out_path, home)}`\n\n| Metric | Value |\n| :--- | ---: |\n{rows_md}")
-    return 0
+    cb_banner = (
+        f"\n> **POLICY CIRCUIT BREAKER TRIPPED**: stage=`{cb_state['stage']}`, "
+        f"provider=`{redact_fn(cb_state['provider'])}`, "
+        f"trigger=`#{cb_state['trigger_index']}/{cb_state['total_prepared']} ({redact_fn(cb_state['trigger_recording'])})`, "
+        f"skipped=`{cb_state['skipped_remaining']}`, reason=`{redact_fn(cb_state['reason'])}`\n"
+        if cb_state["tripped"]
+        else ""
+    )
+    print(f"# Recording Replay Summary (`{tag}`)\n{cb_banner}\n- Pipeline: `{asr_prov}/{asr_mod}` -> `{meta['refiner_provider']}/{meta['refiner_model']}` (`effort={meta['refiner_effort']}`)\n- Saved JSON (`0600`): `{_display_path(out_path, home)}`\n\n| Metric | Value |\n| :--- | ---: |\n{rows_md}")
+    return 3 if cb_state["tripped"] else 0
 
 
 if __name__ == "__main__":
