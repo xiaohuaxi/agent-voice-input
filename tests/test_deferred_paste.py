@@ -4587,6 +4587,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             probe_fn=None,
             deliver_fn=None,
             is_paused_fn=None,
+            on_pasted_after=None,
             log_fn=None,
             clock_fn=time.monotonic,
             wall_clock_fn=time.time,
@@ -4600,6 +4601,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 deliver_fn=deliver_fn or (lambda *a, **kw: ("retry_later", False)),
                 root_cancel_token=CancelToken(),
                 is_paused_fn=is_paused_fn,
+                on_pasted_after=on_pasted_after,
                 log_fn=log_fn,
                 clock_fn=clock_fn,
                 wall_clock_fn=wall_clock_fn,
@@ -4712,11 +4714,13 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
 
         def _iso_deliver(txt, _win, **_kw):
             iso_delivered.append(txt)
-            if txt == "A3":
-                iso_a3_done.set()
-            elif txt == "A2":
-                iso_a2_done.set()
             return ("pasted", True)
+
+        def _iso_pasted_after(seq_id, _win):
+            if seq_id == 3:
+                iso_a3_done.set()
+            elif seq_id == 2:
+                iso_a2_done.set()
 
         mb_iso2 = _make_mb(
             platform_kind="windows",
@@ -4726,6 +4730,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             ),
             deliver_fn=_iso_deliver,
             is_paused_fn=lambda: iso_paused["v"],
+            on_pasted_after=_iso_pasted_after,
         )
         try:
             self.assertTrue(mb_iso2.enqueue(origin_win=w_bare, text="A1", seq_id=1, fallback_id=10, shim_instance_id=1, timeout_sec=60))
@@ -4945,10 +4950,14 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             if win.surface_id != "surf-2":
                 return ("wrong_target", False)
             mac_delivered.append((win.surface_id, txt))
-            mac_s2_done.set()
             return ("pasted", False)
 
-        mb_mac_e2e = _make_mb(platform_kind="macos", probe_fn=_mac_e2e_probe, deliver_fn=_mac_e2e_deliver)
+        mb_mac_e2e = _make_mb(
+            platform_kind="macos",
+            probe_fn=_mac_e2e_probe,
+            deliver_fn=_mac_e2e_deliver,
+            on_pasted_after=lambda seq_id, _w: mac_s2_done.set() if seq_id == 2 else None,
+        )
         try:
             g1 = _ghostty_win(surface_id="surf-1", title=f"agy --conversation={uuid_v4_1}", raw_ax_title=f"agy --conversation={uuid_v4_1}")
             g2 = _ghostty_win(surface_id="surf-2", title=f"agy --conversation={uuid_v4_1}", raw_ax_title=f"agy --conversation={uuid_v4_1}")
@@ -4975,6 +4984,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             probe_fn=None,
             deliver_fn=None,
             is_paused_fn=None,
+            on_pasted_after=None,
             settle_sec: float = 0.0,
         ) -> PendingDeliveryMailbox:
             return PendingDeliveryMailbox(
@@ -4984,6 +4994,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 deliver_fn=deliver_fn or (lambda *a, **kw: ("retry_later", False)),
                 root_cancel_token=CancelToken(),
                 is_paused_fn=is_paused_fn,
+                on_pasted_after=on_pasted_after,
                 poll_interval_sec=0.008,
                 settle_sec=settle_sec,
             )
@@ -5097,10 +5108,8 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 win_b_done = threading.Event()
                 win_paused = {"v": True}
 
-                def _deliv_b(txt, _win, _d=win_deliv, _ev=win_b_done, **_kw):
+                def _deliv_b(txt, _win, _d=win_deliv, **_kw):
                     _d.append(txt)
-                    if txt == "B":
-                        _ev.set()
                     return ("pasted", True)
 
                 mb_w = _make_mb(
@@ -5108,6 +5117,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                     probe_fn=lambda *a, _pb=pb, **kw: _pb,
                     deliver_fn=_deliv_b,
                     is_paused_fn=lambda _p=win_paused: _p["v"],
+                    on_pasted_after=lambda seq_id, _w, _ev=win_b_done: _ev.set() if seq_id == 2 else None,
                 )
                 try:
                     self.assertTrue(mb_w.enqueue(origin_win=wa, text="A", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
