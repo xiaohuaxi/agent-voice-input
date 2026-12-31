@@ -63,6 +63,8 @@ from .platform_common import (
     effective_paste_hold_timeout_sec,
     foreground_identity_matches,
     idle_paste_hold_timeout_sec,
+    is_uuid_v4_short_pair,
+    session_tokens_equivalent_for_guard,
     session_tokens_match,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
@@ -82,7 +84,7 @@ from .session_discovery import (
     collect_darwin_window_pty_tree,
     normalize_tty_path,
 )
-from .session_model import TitleHint, parse_window_title_hint
+from .session_model import TitleHint, extract_effective_title_cli, parse_window_title_hint
 from .session_registry import _collect_registry_tmux_sockets
 from .workspace_claude import _parse_claude_desktop_page_url
 
@@ -167,13 +169,30 @@ def _allow_unscoped_env_tmux_fallback(
     )
 
 
-def _extract_session_hint(*titles: str | None) -> TitleHint | None:
+def _extract_session_hint_with_title(*titles: str | None) -> tuple[TitleHint, str] | None:
     for title in titles:
         if not title:
             continue
         if (hint := parse_window_title_hint(title)) is not None:
-            return hint
+            return hint, title
     return None
+
+
+def _extract_session_hint(*titles: str | None) -> TitleHint | None:
+    pair = _extract_session_hint_with_title(*titles)
+    return pair[0] if pair is not None else None
+
+
+def _guard_session_hints_compatible(
+    orig_hint: TitleHint, orig_title: str, cur_hint: TitleHint, cur_title: str
+) -> bool:
+    if session_tokens_match(cur_hint.session_token, orig_hint.session_token):
+        return True
+    if not is_uuid_v4_short_pair(cur_hint.session_token, orig_hint.session_token):
+        return False
+    o_cli = extract_effective_title_cli(orig_title)
+    c_cli = extract_effective_title_cli(cur_title)
+    return not (o_cli and c_cli and o_cli != c_cli)
 
 
 def _has_conflicting_session_token(
@@ -182,12 +201,14 @@ def _has_conflicting_session_token(
 ) -> bool:
     orig_seq = (orig_titles,) if isinstance(orig_titles, str) else orig_titles
     cur_seq = (cur_titles,) if isinstance(cur_titles, str) else cur_titles
-    orig_hint = _extract_session_hint(*orig_seq)
-    if orig_hint is None:
+    orig_pair = _extract_session_hint_with_title(*orig_seq)
+    if orig_pair is None:
         return False
-    cur_hint = _extract_session_hint(*cur_seq)
-    return cur_hint is not None and not session_tokens_match(
-        cur_hint.session_token, orig_hint.session_token
+    cur_pair = _extract_session_hint_with_title(*cur_seq)
+    if cur_pair is None:
+        return False
+    return not _guard_session_hints_compatible(
+        orig_pair[0], orig_pair[1], cur_pair[0], cur_pair[1]
     )
 
 
@@ -358,6 +379,25 @@ function sessionTokensMatch(a, b) {
     }
     return false;
 }
+function isStrict8Hex(s) {
+    var ns = (typeof s === "string") ? s.trim().toLowerCase() : "";
+    return /^[0-9a-f]{8}$/.test(ns);
+}
+function isRfc4122UuidV4OrTrunc(s) {
+    var ns = (typeof s === "string") ? s.trim().toLowerCase() : "";
+    var re = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{1,4}|[0-9a-f]{4}-[0-9a-f]{1,12})$/;
+    return re.test(ns) && ns.length >= 20 && ns.charAt(14) === "4" && "89ab".indexOf(ns.charAt(19)) !== -1;
+}
+function isUuidV4ShortPair(a, b) {
+    var na = (typeof a === "string") ? a.trim().toLowerCase() : "";
+    var nb = (typeof b === "string") ? b.trim().toLowerCase() : "";
+    if (!na || !nb) return false;
+    return (isStrict8Hex(na) && isRfc4122UuidV4OrTrunc(nb) && nb.indexOf(na) === 0)
+        || (isStrict8Hex(nb) && isRfc4122UuidV4OrTrunc(na) && na.indexOf(nb) === 0);
+}
+function sessionTokensEquivalentForGuard(a, b) {
+    return sessionTokensMatch(a, b) || isUuidV4ShortPair(a, b);
+}
 function run(argv) {
     var targetId = (argv && argv.length > 0) ? String(argv[0]) : "";
     var expectedToken = (argv && argv.length > 1) ? String(argv[1]).trim().toLowerCase() : "";
@@ -385,7 +425,7 @@ function run(argv) {
             curName = "";
         }
         var curToken = extractTitleSessionToken(curName);
-        if (curToken && !sessionTokensMatch(curToken, expectedToken)) return "session_conflict";
+        if (curToken && !sessionTokensEquivalentForGuard(curToken, expectedToken)) return "session_conflict";
     }
     app.inputText(pasteText, { to: app.terminals.byId(targetId) });
     return "ok";
@@ -3249,7 +3289,7 @@ class MacOSPlatform(JsonlShimMixin):
                 t_hint = _extract_session_hint(t_title)
                 r_hint = _extract_session_hint(r_title)
                 if t_hint is not None and r_hint is not None:
-                    if not session_tokens_match(t_hint.session_token, r_hint.session_token):
+                    if not _guard_session_hints_compatible(t_hint, t_title, r_hint, r_title):
                         return True
                 elif t_hint is not None or r_hint is not None:
                     tmux_appended_tag = False
@@ -4121,34 +4161,35 @@ class MacOSPlatform(JsonlShimMixin):
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _is_focus_drifted(self, origin: ForegroundWindow | None, current: ForegroundWindow) -> bool:
+    def _classify_focus_drift(self, origin: ForegroundWindow | None, current: ForegroundWindow) -> str:
+        """Return ``''`` when focus matches, ``'session_conflict'`` on verified same-TTY/pane token conflict, else ``'focus_changed'``."""
         if origin is None:
-            return False
+            return ""
         if origin.origin_drifted:
-            return True
+            return "focus_changed"
         if origin.bundle_id and current.bundle_id:
             if origin.bundle_id.lower() != current.bundle_id.lower():
-                return True
+                return "focus_changed"
         elif origin.process and current.process and origin.process.lower() != current.process.lower():
-            return True
+            return "focus_changed"
         if (origin.process or origin.bundle_id) and not (current.process or current.bundle_id):
-            return True
+            return "focus_changed"
         if origin.hwnd > 0 and current.hwnd > 0 and origin.hwnd != current.hwnd:
-            return True
+            return "focus_changed"
         if origin.surface_id and current.surface_id and origin.surface_id != current.surface_id:
-            return True
+            return "focus_changed"
         if origin.surface_id and current.ghostty_window_fallback:
-            return True
+            return "focus_changed"
         if origin.ghostty_window_fallback:
             if current.hwnd <= 0 or current.surface_id:
-                return True
+                return "focus_changed"
             if origin.pid > 1 and current.pid > 1 and origin.pid != current.pid:
-                return True
+                return "focus_changed"
             if current.ghostty_window_fallback:
                 orig_tty_fb = normalize_tty_path(origin.tty)
                 cur_tty_fb = normalize_tty_path(current.tty)
                 if orig_tty_fb and cur_tty_fb and orig_tty_fb != cur_tty_fb:
-                    return True
+                    return "focus_changed"
                 o_hint_fb = _extract_session_hint(origin.title)
                 c_hint_fb = _extract_session_hint(current.title)
                 if is_terminal_title_drifted(
@@ -4157,14 +4198,14 @@ class MacOSPlatform(JsonlShimMixin):
                     origin_token=o_hint_fb.session_token if o_hint_fb is not None else "",
                     current_token=c_hint_fb.session_token if c_hint_fb is not None else "",
                 ):
-                    return True
-                return False
+                    return "focus_changed"
+                return ""
         if (not origin.surface_id and not current.surface_id
                 and (_is_multi_instance_terminal_without_surface(origin)
                      or _is_multi_instance_terminal_without_surface(current))):
             if (origin.hwnd <= 0 or current.hwnd <= 0 or origin.hwnd != current.hwnd
                     or origin.pid <= 1 or current.pid <= 1 or origin.pid != current.pid):
-                return True
+                return "focus_changed"
         if (
             not self.is_allowed_terminal(origin)
             and not is_dedicated_ssh_client_window(origin, is_macos=True)
@@ -4176,39 +4217,39 @@ class MacOSPlatform(JsonlShimMixin):
                 is_claude_desktop_window(origin)
                 and _is_claude_desktop_page_url_drifted(origin.page_url, current.page_url)
             ):
-                return True
-            return False
+                return "focus_changed"
+            return ""
         if origin.tmux_pane:
             if not current.tmux_pane or origin.tmux_pane != current.tmux_pane:
-                return True
+                return "focus_changed"
             if (
                 origin.tmux_socket
                 and current.tmux_socket
                 and not _same_tmux_server(origin.tmux_socket, current.tmux_socket)
             ):
-                return True
+                return "focus_changed"
         orig_tty = normalize_tty_path(origin.tty)
         cur_tty = normalize_tty_path(current.tty)
         if orig_tty and not cur_tty:
-            return True
+            return "focus_changed"
         if origin.hwnd > 0 and current.hwnd <= 0 and not cur_tty and (not current.title or current.ax_trusted is not None):
-            return True
+            return "focus_changed"
         if (
             self.env.get("TMUX")
             and not origin.tmux_pane
             and (not current.tmux_pane or origin.tty_ambiguous)
         ):
             if _has_conflicting_session_token((origin.raw_ax_title,), (current.raw_ax_title,)):
-                return True
+                return "focus_changed"
         if orig_tty and cur_tty:
             if orig_tty != cur_tty:
-                return True
+                return "focus_changed"
             if _has_conflicting_session_token((origin.title,), (current.title,)):
-                return True
+                return "session_conflict"
             if not origin.tmux_pane and current.tmux_pane and origin.title and current.title:
                 if _normalize_tmux_title_for_drift(origin.title) != _normalize_tmux_title_for_drift(current.title):
-                    return True
-            return False
+                    return "focus_changed"
+            return ""
         has_term_identity = bool(
             (origin.surface_id and current.surface_id)
             or (origin.tmux_pane and current.tmux_pane)
@@ -4227,7 +4268,7 @@ class MacOSPlatform(JsonlShimMixin):
             and origin.hwnd <= 0
             and current.hwnd > 0
         ):
-            return True
+            return "focus_changed"
         if origin.process or origin.bundle_id:
             o_hint = _extract_session_hint(origin.title)
             c_hint = _extract_session_hint(current.title)
@@ -4237,8 +4278,13 @@ class MacOSPlatform(JsonlShimMixin):
                 origin_token=o_hint.session_token if o_hint is not None else "",
                 current_token=c_hint.session_token if c_hint is not None else "",
             ):
-                return True
-        return False
+                if origin.tmux_pane and current.tmux_pane and o_hint is not None and c_hint is not None:
+                    return "session_conflict"
+                return "focus_changed"
+        return ""
+
+    def _is_focus_drifted(self, origin: ForegroundWindow | None, current: ForegroundWindow) -> bool:
+        return bool(self._classify_focus_drift(origin, current))
 
     def _deliver_via_tmux_buffer(
         self,
@@ -4456,9 +4502,28 @@ class MacOSPlatform(JsonlShimMixin):
             expected_token = appended_hint.session_token if appended_hint is not None else ""
         if expected_token and pane_title_out:
             snap_hint = _extract_session_hint(pane_title_out[0])
-            if snap_hint is None or not session_tokens_match(snap_hint.session_token, expected_token):
+            if snap_hint is None or not session_tokens_equivalent_for_guard(
+                snap_hint.session_token, expected_token
+            ):
                 keep_appended = False
                 origin_drifted = True
+            elif is_uuid_v4_short_pair(snap_hint.session_token, expected_token):
+                raw_ax = (win.raw_ax_title or "").strip(_TITLE_ASCII_WS)
+                src_title = (
+                    win.title[len(raw_ax):].strip(_TITLE_ASCII_WS)
+                    if (keep_appended and raw_ax and win.title.startswith(raw_ax))
+                    else win.title
+                )
+                src_hint = _extract_session_hint(src_title)
+                o_cli = (
+                    extract_effective_title_cli(src_title)
+                    if (src_hint is not None and session_tokens_match(src_hint.session_token, expected_token))
+                    else ""
+                )
+                c_cli = extract_effective_title_cli(pane_title_out[0])
+                if o_cli and c_cli and o_cli != c_cli:
+                    keep_appended = False
+                    origin_drifted = True
         return replace(
             win,
             tmux_socket=sock_path,
@@ -4672,8 +4737,8 @@ class MacOSPlatform(JsonlShimMixin):
         verdict = p.stdout.strip()
         if verdict == "ok":
             return on_direct_success("ok", "Ghostty")
-        # Both "focus_changed" (surface switch / no window) and "session_conflict" (same-surface
-        # token drift) map to focus_changed fallback on the Ghostty process.
+        if verdict == "session_conflict":
+            return on_fallback("session_conflict", "Ghostty")
         cur_proc = _query_not_frontmost_process() if verdict == "not_frontmost" else "Ghostty"
         return on_fallback("focus_changed", cur_proc)
 
@@ -5227,9 +5292,10 @@ class MacOSPlatform(JsonlShimMixin):
                 on_fallback=_fallback_to_clipboard,
                 deadline=pre_hold_deadline,
             )
+        drift_reason = self._classify_focus_drift(origin_window, fg)
         if (
             fg.origin_drifted
-            or self._is_focus_drifted(origin_window, fg)
+            or drift_reason
             or (
                 unknown_origin
                 and (fg.process or fg.bundle_id)
@@ -5237,7 +5303,12 @@ class MacOSPlatform(JsonlShimMixin):
             )
             or not _verify_same_window(fg, deadline=first_fg_dl)
         ):
-            return _fallback_to_clipboard("focus_changed", fg.process)
+            fb_reason = (
+                "session_conflict"
+                if (drift_reason == "session_conflict" and not fg.origin_drifted)
+                else "focus_changed"
+            )
+            return _fallback_to_clipboard(fb_reason, fg.process)
         fg_is_term = self.is_allowed_terminal(fg)
         require_window_guard = _requires_window_guard(origin_window, fg)
         if (
@@ -5456,10 +5527,11 @@ class MacOSPlatform(JsonlShimMixin):
             if cancelled_fn():
                 return PasteOutcome(False, False, "cancelled", prev_fg_proc)
             fg_recheck_timed_out = time.monotonic() >= fg_recheck_deadline
+            drift_reason = self._classify_focus_drift(origin_window, fg)
             if (
                 fg_recheck_timed_out
                 or fg.origin_drifted
-                or self._is_focus_drifted(origin_window, fg)
+                or drift_reason
                 or (
                     unknown_origin
                     and (fg.process or fg.bundle_id)
@@ -5468,7 +5540,12 @@ class MacOSPlatform(JsonlShimMixin):
                 or not _verify_same_window(fg, deadline=fg_recheck_deadline)
                 or time.monotonic() >= fg_recheck_deadline
             ):
-                return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
+                fb_reason = (
+                    "session_conflict"
+                    if (drift_reason == "session_conflict" and not fg_recheck_timed_out and not fg.origin_drifted)
+                    else "focus_changed"
+                )
+                return _fallback_to_clipboard(fb_reason, fg.process or prev_fg_proc)
             if same_window_verifier is not None:
                 # Single lightweight post-verifier foreground check: catches in-window
                 # conversation switches (e.g. A -> B with unchanged window_id) that occurred

@@ -219,6 +219,43 @@ def session_tokens_match(a: str, b: str) -> bool:
     if _UUID_OR_TRUNC_PREFIX_RE.match(na) and _UUID_OR_TRUNC_PREFIX_RE.match(nb):
         return na.startswith(nb) or nb.startswith(na)
     return False
+
+
+_STRICT_8HEX_RE = re.compile(r"[0-9a-f]{8}")
+
+
+def is_strict_8hex(tok: str) -> bool:
+    """Return True iff ``tok`` normalizes to a strict 8-hex short tag."""
+    clean = (tok or "").strip().lower()
+    return bool(_STRICT_8HEX_RE.fullmatch(clean))
+
+
+def is_rfc4122_uuid_v4_or_trunc(tok: str) -> bool:
+    """Return True iff ``tok`` is a 20..36-char RFC 4122 UUIDv4 (version '4', variant in '89ab')."""
+    clean = (tok or "").strip().lower()
+    return bool(
+        _UUID_OR_TRUNC_PREFIX_RE.match(clean)
+        and len(clean) >= 20
+        and clean[14] == "4"
+        and clean[19] in "89ab"
+    )
+
+
+def is_uuid_v4_short_pair(a: str, b: str) -> bool:
+    """Return True iff ``a`` and ``b`` form a symmetric 8-hex <-> RFC 4122 UUIDv4 prefix pair."""
+    na = (a or "").strip().lower()
+    nb = (b or "").strip().lower()
+    if not na or not nb:
+        return False
+    return (
+        (is_strict_8hex(na) and is_rfc4122_uuid_v4_or_trunc(nb) and nb.startswith(na))
+        or (is_strict_8hex(nb) and is_rfc4122_uuid_v4_or_trunc(na) and na.startswith(nb))
+    )
+
+
+def session_tokens_equivalent_for_guard(a: str, b: str) -> bool:
+    """Guard-only token equivalence for delivery & origin drift guards (never session routing/remote probe)."""
+    return session_tokens_match(a, b) or is_uuid_v4_short_pair(a, b)
 _WORD_CLI_RE = re.compile(
     r"(?:^|[\s\[\(\{·|:])(agy|antigravity|claude|codex)(?=$|[\s\]\)\}·|:])",
     re.IGNORECASE,
@@ -2397,6 +2434,21 @@ def _infer_cli_word(title: str) -> str | None:
 def _infer_cli_from_title(title: str) -> str | None:
     """Prefer structured CLI prefix before falling back to generic word scan."""
     return _infer_structured_cli_prefix(title) or _infer_cli_word(title)
+
+
+def _extract_effective_title_cli_raw(title: str) -> str:
+    """Return effective non-default CLI from ``title`` (excluding bare-UUID ``'codex'`` fallback)."""
+    if not title:
+        return ""
+    clean = _strip_host_tags_linear(title)
+    if not clean:
+        return ""
+    pm = list(_PREFIXED_TAG_RE.finditer(clean))
+    if pm:
+        return pm[-1].group(1).lower()
+    if _HASH_TAG_RE.search(clean) is None and _FULL_UUID_RE.search(clean) is None:
+        return ""
+    return _infer_cli_from_title(clean) or ""
 
 
 def _parse_claude_argv_intent(args: Sequence[str]) -> tuple[str, set[str], bool]:

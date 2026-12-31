@@ -698,6 +698,7 @@ private let kFullUuidRe = try! NSRegularExpression(
 private let kUuidOrTruncPrefixRe = try! NSRegularExpression(
     pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{1,4}|[0-9a-f]{4}-[0-9a-f]{1,12})$"
 )
+private let kStrict8HexRe = try! NSRegularExpression(pattern: "^[0-9a-f]{8}$")
 
 func normalizeTerminalTitleForDrift(_ title: String) -> String {
     var body = title.trimmingCharacters(in: kTitleAsciiWsSet)
@@ -844,6 +845,37 @@ func sessionTokensMatch(_ a: String, _ b: String) -> Bool {
     return false
 }
 
+func isStrict8Hex(_ s: String) -> Bool {
+    let clean = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard clean.utf8.count == 8 else { return false }
+    let r = NSRange(location: 0, length: (clean as NSString).length)
+    return kStrict8HexRe.firstMatch(in: clean, range: r) != nil
+}
+
+func isRfc4122UuidV4OrTrunc(_ s: String) -> Bool {
+    let clean = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let ns = clean as NSString
+    guard ns.length >= 20 else { return false }
+    let r = NSRange(location: 0, length: ns.length)
+    guard kUuidOrTruncPrefixRe.firstMatch(in: clean, range: r) != nil else { return false }
+    let c14 = ns.character(at: 14)
+    let c19 = ns.character(at: 19)
+    // ASCII '4' = 52; '8' = 56, '9' = 57, 'a' = 97, 'b' = 98
+    return c14 == 52 && (c19 == 56 || c19 == 57 || c19 == 97 || c19 == 98)
+}
+
+func isUuidV4ShortPair(_ a: String, _ b: String) -> Bool {
+    let na = a.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let nb = b.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if na.isEmpty || nb.isEmpty { return false }
+    return (isStrict8Hex(na) && isRfc4122UuidV4OrTrunc(nb) && nb.hasPrefix(na))
+        || (isStrict8Hex(nb) && isRfc4122UuidV4OrTrunc(na) && na.hasPrefix(nb))
+}
+
+func sessionTokensEquivalentForGuard(_ a: String, _ b: String) -> Bool {
+    return sessionTokensMatch(a, b) || isUuidV4ShortPair(a, b)
+}
+
 func matchesPasteTitleExpectation(
     currentTitle: String,
     expectSessionToken: String,
@@ -852,7 +884,7 @@ func matchesPasteTitleExpectation(
     let expTok = expectSessionToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if !expTok.isEmpty {
         let curTok = extractTitleSessionToken(currentTitle)
-        return !curTok.isEmpty && sessionTokensMatch(curTok, expTok)
+        return !curTok.isEmpty && sessionTokensEquivalentForGuard(curTok, expTok)
     }
     let expTitle = expectTitle.trimmingCharacters(in: kTitleAsciiWsSet)
     if !expTitle.isEmpty {

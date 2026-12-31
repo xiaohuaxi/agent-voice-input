@@ -328,6 +328,28 @@ function Test-SessionTokensMatch([string]$a, [string]$b) {
     }
     return $false
 }
+function Test-Strict8Hex([string]$s) {
+    $clean = if ($null -eq $s) { "" } else { $s.Trim().ToLowerInvariant() }
+    return ($clean.Length -eq 8) -and [regex]::IsMatch($clean, '^[0-9a-f]{8}$')
+}
+function Test-Rfc4122UuidV4OrTrunc([string]$s) {
+    $clean = if ($null -eq $s) { "" } else { $s.Trim().ToLowerInvariant() }
+    if ($clean.Length -lt 20) { return $false }
+    $uuidOrTruncRe = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{1,4}|[0-9a-f]{4}-[0-9a-f]{1,12})$'
+    if (-not [regex]::IsMatch($clean, $uuidOrTruncRe)) { return $false }
+    return ($clean[14] -eq [char]'4') -and ("89ab".IndexOf($clean[19]) -ge 0)
+}
+function Test-UuidV4ShortPair([string]$a, [string]$b) {
+    $na = if ($null -eq $a) { "" } else { $a.Trim().ToLowerInvariant() }
+    $nb = if ($null -eq $b) { "" } else { $b.Trim().ToLowerInvariant() }
+    if ($na -eq "" -or $nb -eq "") { return $false }
+    if ((Test-Strict8Hex $na) -and (Test-Rfc4122UuidV4OrTrunc $nb) -and $nb.StartsWith($na, [System.StringComparison]::Ordinal)) { return $true }
+    if ((Test-Strict8Hex $nb) -and (Test-Rfc4122UuidV4OrTrunc $na) -and $na.StartsWith($nb, [System.StringComparison]::Ordinal)) { return $true }
+    return $false
+}
+function Test-SessionTokensEquivalent([string]$a, [string]$b) {
+    return (Test-SessionTokensMatch $a $b) -or (Test-UuidV4ShortPair $a $b)
+}
 function Test-WinPasteTargetMatch(
     [long]$curHwnd, [int]$curPid, [string]$curProc, [string]$curTitle,
     [long]$targetHwnd, [int]$expectPid, [string]$expectProc, [bool]$expectTerm,
@@ -341,9 +363,21 @@ function Test-WinPasteTargetMatch(
     $pNorm = ($curProc -replace '\.exe$','').ToLowerInvariant()
     if ($expectProc -ne "" -and $pNorm -ne $expectProc) { return $false }
     if ($expectTerm -and ($allowedTerminals -notcontains $pNorm)) { return $false }
-    if ($expectTok -ne "" -and -not (Test-SessionTokensMatch (Get-TitleSessionToken $curTitle) $expectTok)) { return $false }
+    $isShortUuidAlias = $false
+    if ($expectTok -ne "") {
+        $curTok = Get-TitleSessionToken $curTitle
+        if (-not (Test-SessionTokensEquivalent $curTok $expectTok)) { return $false }
+        $isShortUuidAlias = (-not (Test-SessionTokensMatch $curTok $expectTok)) -and (Test-UuidV4ShortPair $curTok $expectTok)
+    }
     if ($hasExpectHostTag -and (Get-TitleHostTag $curTitle) -ne $expectHostTag) { return $false }
-    if ($hasExpectCli -and (Get-TitleSessionCli $curTitle) -ne $expectCli) { return $false }
+    if ($hasExpectCli) {
+        if ($isShortUuidAlias) {
+            $curExplicitCli = Get-TitleSessionCli $curTitle -NoUuidDefault
+            if ($expectCli -ne "" -and $curExplicitCli -ne "" -and $curExplicitCli -ne $expectCli) { return $false }
+        } elseif ((Get-TitleSessionCli $curTitle) -ne $expectCli) {
+            return $false
+        }
+    }
     if ($expectShell -ne "" -and (Get-NormalizedWindowsShellTitle $curTitle) -ne $expectShell) { return $false }
     if ($expectTitle -ne "" -and (Get-NormalizedTerminalTitle $curTitle) -cne $expectTitle) { return $false }
     $asciiWs = [char[]]@(0x20, 0x09, 0x0D, 0x0A, 0x0B, 0x0C)
@@ -392,7 +426,7 @@ function Get-TitleSessionToken([string]$title) {
     if ($m3.Count -gt 0) { return $m3[$m3.Count - 1].Groups[1].Value.TrimEnd('-').ToLowerInvariant() }
     return ""
 }
-function Get-TitleSessionCli([string]$title) {
+function Get-TitleSessionCli([string]$title, [switch]$NoUuidDefault) {
     if ([string]::IsNullOrWhiteSpace($title) -or (Test-ExplicitWindowsShellTitle $title)) { return "" }
     $clean = Remove-TitleHostTags $title
     if ([string]::IsNullOrWhiteSpace($clean)) { return "" }
@@ -417,7 +451,7 @@ function Get-TitleSessionCli([string]$title) {
         $w2 = $mw.Groups[1].Value.ToLowerInvariant()
         return $(if ($w2 -eq "antigravity") { "agy" } else { $w2 })
     }
-    if ($isUuid) { return "codex" }
+    if ($isUuid -and -not $NoUuidDefault) { return "codex" }
     return ""
 }
 function Remove-TitleLeadPrefixes([string]$title) {
@@ -547,6 +581,15 @@ if ($Mode -eq "self-check") {
         if (Test-SessionTokensMatch "a1b2c3d4" "a1b2c3") { throw "Test-SessionTokensMatch must reject 8-hex vs 6-hex" }
         if (Test-SessionTokensMatch "0196abcd" "0196abcd-1111-4222-8333-444444444444") { throw "Test-SessionTokensMatch must reject 8-hex vs full UUID" }
         if (Test-SessionTokensMatch "0196abcd-1111-4222-8333-44444" "0196abcd-1111-4222-8333-55555") { throw "Test-SessionTokensMatch must reject diverging trunc UUIDs" }
+        if (-not (Test-SessionTokensEquivalent "f1beb941" "f1beb941-1111-4222-8333-444444444444")) { throw "Test-SessionTokensEquivalent 8-hex vs UUIDv4 failed" }
+        if (-not (Test-SessionTokensEquivalent "F1BEB941-1111-4222-9333-444444444444" "f1beb941")) { throw "Test-SessionTokensEquivalent UUIDv4 vs 8-hex failed" }
+        if (-not (Test-SessionTokensEquivalent "f1beb941" "f1beb941-1111-4222-a")) { throw "Test-SessionTokensEquivalent 8-hex vs 20-char trunc UUIDv4 failed" }
+        if (Test-SessionTokensEquivalent "f1beb941" "f1beb941-1111-4222-5333-444444444444") { throw "Test-SessionTokensEquivalent must reject non-RFC4122 variant 5" }
+        if (Test-SessionTokensEquivalent "0196abcd" "0196abcd-1111-7222-8333-444444444444") { throw "Test-SessionTokensEquivalent must reject 8-hex vs UUIDv7" }
+        if (Test-SessionTokensEquivalent "f1beb9" "f1beb941-1111-4222-8333-444444444444") { throw "Test-SessionTokensEquivalent must reject 6-hex vs UUIDv4" }
+        if ((Get-TitleSessionCli "f1beb941-1111-4222-8333-444444444444" -NoUuidDefault) -ne "") { throw "Get-TitleSessionCli -NoUuidDefault bare UUID failed" }
+        if ((Get-TitleSessionCli "agy --conversation=f1beb941-1111-4222-8333-444444444444" -NoUuidDefault) -ne "agy") { throw "Get-TitleSessionCli -NoUuidDefault agy failed" }
+        if ((Get-TitleSessionCli "codex f1beb941-1111-4222-8333-444444444444" -NoUuidDefault) -ne "codex") { throw "Get-TitleSessionCli -NoUuidDefault codex failed" }
         if ((Get-NormalizedWindowsShellTitle "pwsh | C:/repoA") -ne "pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle pwsh failed" }
         if ((Get-NormalizedWindowsShellTitle "[1/2] Administrator: pwsh | C:\repoA") -ne "[1/2] pwsh | c:/repoa") { throw "Get-NormalizedWindowsShellTitle admin pwsh failed" }
         if ((Get-NormalizedWindowsShellTitle "[1/2] pwsh | C:\repoA") -eq (Get-NormalizedWindowsShellTitle "[2/2] pwsh | C:\repoA")) { throw "Get-NormalizedWindowsShellTitle distinct tab indices collided" }
@@ -678,6 +721,24 @@ if ($Mode -eq "self-check") {
         }
         if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex [#a1b2c3]" 100L 42 "windowsterminal" $true "a1b2c3d4" $true "" "" "" "" $scAllowed $true "codex") {
             throw "Test-WinPasteTargetMatch must reject 8-hex vs 6-hex"
+        }
+        if (-not (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "agy --conversation=f1beb941-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "f1beb941" $true "" "" "" "" $scAllowed $true "agy")) {
+            throw "Test-WinPasteTargetMatch agy 8-hex -> agy UUIDv4 failed"
+        }
+        if (-not (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "f1beb941-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "f1beb941" $true "" "" "" "" $scAllowed $true "agy")) {
+            throw "Test-WinPasteTargetMatch agy 8-hex -> bare UUIDv4 failed"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex f1beb941-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "f1beb941" $true "" "" "" "" $scAllowed $true "agy") {
+            throw "Test-WinPasteTargetMatch must reject agy 8-hex -> explicit codex UUIDv4"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "claude --resume f1beb941-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "f1beb941" $true "" "" "" "" $scAllowed $true "agy") {
+            throw "Test-WinPasteTargetMatch must reject agy 8-hex -> explicit claude UUIDv4"
+        }
+        if (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex 0196abcd-1111-7222-8333-444444444444" 100L 42 "windowsterminal" $true "0196abcd" $true "" "" "" "" $scAllowed $true "codex") {
+            throw "Test-WinPasteTargetMatch must reject 8-hex -> UUIDv7"
+        }
+        if (-not (Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "agy [#f1beb941] - repo" 100L 42 "windowsterminal" $true "f1beb941-1111-4222-8333-444444444444" $true "" "" "" "" $scAllowed $false "")) {
+            throw "Test-WinPasteTargetMatch bare UUIDv4 -> agy 8-hex reverse failed"
         }
         $realClipOk = $false
         if ($RealClipboard) {

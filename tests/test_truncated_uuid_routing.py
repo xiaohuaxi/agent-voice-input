@@ -1129,6 +1129,116 @@ class TestCrossPlatformGuardsAndDeferredPaste(unittest.TestCase):
             finally:
                 tracker.close()
 
+    def test_guard_uuid_v4_short_pair_effective_cli_and_win_no_uuid_default_contract(self) -> None:
+        from agent_voice_input._remote_probe import (
+            is_rfc4122_uuid_v4_or_trunc,
+            is_strict_8hex,
+            is_uuid_v4_short_pair,
+            session_tokens_equivalent_for_guard,
+        )
+        from agent_voice_input.session_model import extract_effective_title_cli
+
+        uuid_v4 = "f1beb941-1111-4222-8333-444444444444"
+        uuid_v4_trunc20 = "f1beb941-1111-4222-a"
+        uuid_v4_bad_var = "f1beb941-1111-4222-5333-444444444444"
+        uuid_v7 = "0196abcd-1111-7222-8333-444444444444"
+
+        self.assertTrue(is_strict_8hex("f1beb941"))
+        self.assertTrue(is_strict_8hex(" F1BEB941 "))
+        self.assertFalse(is_strict_8hex("f1beb9"))
+        self.assertFalse(is_strict_8hex(uuid_v4))
+        self.assertTrue(is_rfc4122_uuid_v4_or_trunc(uuid_v4))
+        self.assertTrue(is_rfc4122_uuid_v4_or_trunc(uuid_v4_trunc20))
+        self.assertFalse(is_rfc4122_uuid_v4_or_trunc("f1beb941-1111-4222-"))
+        self.assertFalse(is_rfc4122_uuid_v4_or_trunc(uuid_v4_bad_var))
+        self.assertFalse(is_rfc4122_uuid_v4_or_trunc(uuid_v7))
+
+        # Guard equivalence vs strict session_tokens_match separation
+        self.assertTrue(is_uuid_v4_short_pair("f1beb941", uuid_v4))
+        self.assertTrue(is_uuid_v4_short_pair(uuid_v4, "F1BEB941"))
+        self.assertTrue(session_tokens_equivalent_for_guard("f1beb941", uuid_v4))
+        self.assertTrue(session_tokens_equivalent_for_guard("f1beb941", uuid_v4_trunc20))
+        self.assertFalse(session_tokens_match("f1beb941", uuid_v4))
+        self.assertFalse(session_tokens_equivalent_for_guard("0196abcd", uuid_v7))
+        self.assertFalse(session_tokens_equivalent_for_guard("f1beb9", uuid_v4))
+        self.assertFalse(session_tokens_equivalent_for_guard("f1beb941", uuid_v4_bad_var))
+        self.assertFalse(is_uuid_v4_short_pair("", uuid_v4))
+
+        # Effective non-default CLI excludes bare-UUID default "codex" while preserving TitleHint.cli
+        bare_title = f"proj | {uuid_v4}"
+        bare_hint = parse_window_title_hint(bare_title)
+        self.assertIsNotNone(bare_hint)
+        assert bare_hint is not None
+        self.assertEqual(bare_hint.cli, "codex")
+        self.assertEqual(extract_effective_title_cli(bare_title), "")
+        self.assertEqual(extract_effective_title_cli(f"agy --conversation={uuid_v4}"), "agy")
+        self.assertEqual(extract_effective_title_cli(f"codex {uuid_v4}"), "codex")
+        self.assertEqual(extract_effective_title_cli(f"claude --resume {uuid_v4}"), "claude")
+        self.assertEqual(extract_effective_title_cli("[claude:#f1beb941]"), "claude")
+        self.assertEqual(extract_effective_title_cli("agy [#f1beb941] · repo"), "agy")
+        self.assertEqual(extract_effective_title_cli("pwsh | C:/work/[#f1beb941]"), "")
+        self.assertEqual(extract_effective_title_cli("zsh"), "")
+        self.assertEqual(extract_effective_title_cli(""), "")
+
+        # is_terminal_title_drifted allows same-CLI or bare UUIDv4 short-alias, rejects cross-CLI & UUIDv7
+        self.assertFalse(
+            is_terminal_title_drifted(
+                "agy [#f1beb941] · repo",
+                f"agy --conversation={uuid_v4}",
+                origin_token="f1beb941",
+                current_token=uuid_v4,
+            )
+        )
+        self.assertFalse(
+            is_terminal_title_drifted(
+                "agy [#f1beb941] · repo",
+                bare_title,
+                origin_token="f1beb941",
+                current_token=uuid_v4,
+            )
+        )
+        self.assertTrue(
+            is_terminal_title_drifted(
+                "agy [#f1beb941] · repo",
+                f"codex {uuid_v4}",
+                origin_token="f1beb941",
+                current_token=uuid_v4,
+            )
+        )
+        self.assertTrue(
+            is_terminal_title_drifted(
+                "claude [#f1beb941] · repo",
+                f"agy --conversation={uuid_v4}",
+                origin_token="f1beb941",
+                current_token=uuid_v4,
+            )
+        )
+        self.assertTrue(
+            is_terminal_title_drifted(
+                "codex [#0196abcd] · repo",
+                f"codex {uuid_v7}",
+                origin_token="0196abcd",
+                current_token=uuid_v7,
+            )
+        )
+
+        # Windows win_shim.ps1 contract: -NoUuidDefault + Test-SessionTokensEquivalent + 7-bit ASCII
+        ps1_path = REPO_ROOT / "src" / "agent_voice_input" / "win_shim.ps1"
+        ps1_raw = ps1_path.read_bytes()
+        self.assertFalse(ps1_raw.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(all(b < 128 for b in ps1_raw))
+        ps1 = ps1_raw.decode("ascii")
+        self.assertIn("function Test-UuidV4ShortPair([string]$a, [string]$b)", ps1)
+        self.assertIn("function Test-SessionTokensEquivalent([string]$a, [string]$b)", ps1)
+        self.assertIn("function Get-TitleSessionCli([string]$title, [switch]$NoUuidDefault)", ps1)
+        self.assertIn("if ($isUuid -and -not $NoUuidDefault) { return \"codex\" }", ps1)
+        self.assertIn("Get-TitleSessionCli $curTitle -NoUuidDefault", ps1)
+        # Strict Test-SessionTokensMatch self-check rejection for 8-hex vs UUIDv4 stays intact
+        self.assertIn(
+            'if (Test-SessionTokensMatch "0196abcd" "0196abcd-1111-4222-8333-444444444444")',
+            ps1,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

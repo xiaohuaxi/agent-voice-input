@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **False `session_conflict` rejections & zombie `same_window_away` deferred-paste slots across mid-dictation CLI exit/resume title transitions (`_remote_probe.py`, `session_model.py`, `platform_common.py`, `platform_macos.py`, `mac_shim/WindowProbe.swift`, `mac_shim/SelfCheck.swift`, `win_shim.ps1`, `deferred_paste.py`, `daemon.py`, `hud.py`)**:
+  - Added stateless, guard-only token equivalence (`session_tokens_equivalent_for_guard` in Python, `sessionTokensEquivalentForGuard` in Ghostty JXA & Swift `mac_shim`, and `Test-SessionTokensEquivalent` in PowerShell `win_shim.ps1`) symmetrically admitting strict 8-hex <-> 20–36-char RFC 4122 UUIDv4 (`v4` version nibble `'4'` and variant nibble in `'89ab'`) prefix pairs when effective non-default CLIs do not conflict, while leaving underlying `session_tokens_match`, session routing, remote probes, and UUIDv7 collision defenses completely unchanged (zero new `ForegroundWindow` fields or native RPC/argv parameters).
+  - Wired guard-only equivalence into delivery guards across all platforms (including Windows `Get-TitleSessionCli -NoUuidDefault` on UUIDv4 short-alias matches so bare UUIDv4 titles pass while explicit cross-CLI UUIDv4 titles remain blocked) and all three macOS origin-resolution race checks (`_resolve_ghostty_window`, `origin_resolution_conflicted`, `_enrich_window_tmux_target`).
+  - Decoupled verified same-surface Ghostty (`_deliver_to_ghostty_surface`) and same-TTY / same-`tmux_pane` (`_classify_focus_drift`) token conflicts to return `"session_conflict"` instead of folding to `"focus_changed"`, preventing `PendingDeliveryMailbox` from arming 600s zombie `same_window_away` slots while preserving `"focus_changed"` for tab/surface/pane switches and Windows/X11/`mac_shim` windows lacking per-tab identity; added bilingual `"✓ 已复制(会话已切换)"` / `"✓ Copied (session switched)"` copy in `hud.py` and `daemon.py`.
+  - Added lightweight compatible-slot lookup in `PendingDeliveryMailbox` (reusing a unique matching live slot across 8-hex <-> UUIDv4 transitions on the same physical target/host without changing `TargetKey` tuples or lock hierarchy, and failing closed on multi-slot ambiguity) alongside probe/slot-selection/initial-classification parity to preserve strict FIFO order.
+
 ## [0.33.1] - 2026-12-31
 
 ### Fixed

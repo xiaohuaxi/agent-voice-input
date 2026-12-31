@@ -24,6 +24,7 @@ from agent_voice_input.config import (
     Config,
     ConfigError,
     DeliveryConfig,
+    UiConfig,
     load_config,
 )
 from agent_voice_input.config_toml import _parse_simple_toml
@@ -31,8 +32,11 @@ from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance, _Stage1
 from agent_voice_input.deferred_paste import (
     ALLOWED_DEFERRED_PASTE_DETAILS,
     PendingDeliveryMailbox,
+    _PendingItem,
     is_deferred_paste_eligible,
     is_deferred_target_multi_instance,
+    windows_deferred_target_key,
+    windows_probe_matches_target_key,
 )
 from agent_voice_input.hud import (
     format_copied_hud_text,
@@ -184,6 +188,8 @@ class TestDeferredPasteConfigAndHud(unittest.TestCase):
     def test_hud_bilingual_copy(self) -> None:
         self.assertEqual(format_copied_hud_text("deferred_armed", "zh"), "✓ 已复制 · 切回自动填入")
         self.assertEqual(format_copied_hud_text("deferred_armed", "en"), "✓ Copied · auto-paste on return")
+        self.assertEqual(format_copied_hud_text("session_conflict", "zh"), "✓ 已复制(会话已切换)")
+        self.assertEqual(format_copied_hud_text("session_conflict", "en"), "✓ Copied (session switched)")
         self.assertEqual(format_copied_hud_text("focus_changed", "zh"), "✓ 已复制(窗口已切换)")
         self.assertEqual(format_deferred_pasted_hud_text("zh"), "✓ 已自动填入")
         self.assertEqual(format_deferred_pasted_hud_text("en"), "✓ Auto-pasted")
@@ -2140,7 +2146,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         #    strictly before app.inputText(...) so a late session switch on the same surface never injects.
         # 2) deferred_paste_direct passes language="JavaScript", the exact argv [surface_id, token],
         #    and stdin text to _run_osascript, returning "aborted" on "session_conflict".
-        tok_check_pos = _GHOSTTY_INPUT_SCRIPT.index('if (curToken && !sessionTokensMatch(curToken, expectedToken)) return "session_conflict";')
+        tok_check_pos = _GHOSTTY_INPUT_SCRIPT.index('if (curToken && !sessionTokensEquivalentForGuard(curToken, expectedToken)) return "session_conflict";')
         input_call_pos = _GHOSTTY_INPUT_SCRIPT.index("app.inputText(pasteText,")
         self.assertLess(tok_check_pos, input_call_pos)
         self.assertIn("extractTitleSessionToken(curName)", _GHOSTTY_INPUT_SCRIPT)
@@ -4051,6 +4057,259 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             self.assertEqual(delivered, ["second"])
         finally:
             ctrl.close()
+
+    def test_3c_light_compatible_slot_fifo_probe_and_ambiguity_fail_closed(self) -> None:
+        """3c-light: A1([#id8]) -> resume UUIDv4 -> A2 shares slot with strict [A1, A2] FIFO; ambiguity fails closed."""
+        uuid_v4 = "f1beb941-1111-4222-8333-444444444444"
+        uuid_v4_alt = "f1beb941-9999-4aaa-9bbb-cccccccccccc"
+        uuid_v7 = "f1beb941-1111-7222-8333-444444444444"
+
+        def _make_mb(
+            *,
+            platform_kind: str = "macos",
+            probe_fn=None,
+            deliver_fn=None,
+            is_paused_fn=None,
+            poll_interval_sec: float = 0.01,
+            settle_sec: float = 0.0,
+        ) -> PendingDeliveryMailbox:
+            return PendingDeliveryMailbox(
+                platform_kind=platform_kind,
+                deliver_lock=threading.Lock(),
+                probe_fn=probe_fn or (lambda *a, **kw: None),
+                deliver_fn=deliver_fn or (lambda *a, **kw: ("retry_later", False)),
+                root_cancel_token=CancelToken(),
+                is_paused_fn=is_paused_fn,
+                poll_interval_sec=poll_interval_sec,
+                settle_sec=settle_sec,
+            )
+
+        # 1. macOS Ghostty & Windows Terminal FIFO: A1([#id8]) queued while away -> resume UUIDv4 -> A2 shares slot -> [A1, A2]
+        for kind in ("macos", "windows"):
+            with self.subTest(kind=kind):
+                if kind == "macos":
+                    win_a1 = _ghostty_win(title="agy [#f1beb941] · repo", raw_ax_title="agy [#f1beb941] · repo")
+                    win_a2 = _ghostty_win(title=f"agy --conversation={uuid_v4}", raw_ax_title=f"agy --conversation={uuid_v4}")
+                    away_probe = _probe_res(bundle_id="com.apple.Safari", hwnd=999, key_down_count=1, key_count_available=True)
+                    back_probe = _probe_res(
+                        bundle_id="com.mitchellh.ghostty", hwnd=101,
+                        title=f"agy --conversation={uuid_v4}", key_down_count=1, key_count_available=True,
+                    )
+                else:
+                    win_a1 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="agy [#f1beb941] · repo")
+                    win_a2 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4}")
+                    away_probe = _probe_res(app_pid=99, hwnd=999, process="notepad.exe", title="Notes", key_down_count=1, key_count_available=True)
+                    back_probe = _probe_res(
+                        app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                        title=f"agy --conversation={uuid_v4}", key_down_count=1, key_count_available=True,
+                    )
+                state = {"back": False}
+                delivered: list[str] = []
+                both_done = threading.Event()
+
+                def _deliver(txt, _win, **_kw):
+                    delivered.append(txt)
+                    if len(delivered) >= 2:
+                        both_done.set()
+                    return ("pasted", kind == "windows")
+
+                mb = _make_mb(
+                    platform_kind=kind,
+                    probe_fn=lambda *a, **kw: back_probe if state["back"] else away_probe,
+                    deliver_fn=_deliver,
+                    poll_interval_sec=0.008,
+                    settle_sec=0.0,
+                )
+                try:
+                    self.assertTrue(mb.enqueue(origin_win=win_a1, text="A1", seq_id=1, fallback_id=10, shim_instance_id=1, timeout_sec=60))
+                    # A2 arrives after CLI resumed with full UUIDv4 -> has_live_items=True & enqueues into same slot!
+                    key_a2 = mb.resolve_target_key(win_a2)
+                    self.assertTrue(mb.has_live_items(key_a2, origin_win=win_a2))
+                    self.assertTrue(
+                        mb.enqueue(
+                            origin_win=win_a2, text="A2", seq_id=2, fallback_id=11,
+                            shim_instance_id=1, timeout_sec=60, force_same_slot=True,
+                        )
+                    )
+                    with mb._dp_lock:
+                        self.assertEqual(len(mb._slots), 1)
+                        self.assertEqual([it.text for it in next(iter(mb._slots.values())).items], ["A1", "A2"])
+                    state["back"] = True
+                    mb.wake()
+                    self.assertTrue(both_done.wait(timeout=3.0))
+                    self.assertEqual(delivered, ["A1", "A2"])
+                finally:
+                    mb.close()
+
+        # 2. Reverse direction (A1 UUIDv4 -> A2 [#id8]) + cross-CLI & UUIDv7 stay isolated
+        mb_rev = _make_mb(
+            platform_kind="macos",
+            probe_fn=lambda *a, **kw: _probe_res(bundle_id="com.apple.Safari", hwnd=999, key_down_count=1, key_count_available=True),
+            deliver_fn=lambda *a, **kw: "retry_later",
+            is_paused_fn=lambda: True,
+        )
+        try:
+            w_v4 = _ghostty_win(title=f"agy --conversation={uuid_v4}", raw_ax_title=f"agy --conversation={uuid_v4}")
+            w_short_agy = _ghostty_win(title="agy [#f1beb941] · repo", raw_ax_title="agy [#f1beb941] · repo")
+            w_short_claude = _ghostty_win(title="claude [#f1beb941] · repo", raw_ax_title="claude [#f1beb941] · repo")
+            w_v7 = _ghostty_win(title=f"codex {uuid_v7}", raw_ax_title=f"codex {uuid_v7}")
+            self.assertTrue(mb_rev.enqueue(origin_win=w_v4, text="R1", seq_id=10, fallback_id=20, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_rev.has_live_items(mb_rev.resolve_target_key(w_short_agy), origin_win=w_short_agy))
+            self.assertFalse(mb_rev.has_live_items(mb_rev.resolve_target_key(w_short_claude), origin_win=w_short_claude))
+            self.assertFalse(mb_rev.has_live_items(mb_rev.resolve_target_key(w_v7), origin_win=w_v7))
+        finally:
+            mb_rev.close()
+
+        # 3. _classify_macos_window_state initial check: equivalent UUIDv4 returns same_window (no zombie same_window_away!)
+        mb_cls = _make_mb(
+            platform_kind="macos",
+            probe_fn=lambda *a, **kw: _probe_res(
+                bundle_id="com.mitchellh.ghostty", hwnd=101,
+                title=f"agy --conversation={uuid_v4}", key_down_count=1, key_count_available=True,
+            ),
+            deliver_fn=lambda *a, **kw: "retry_later",
+        )
+        try:
+            w_orig = _ghostty_win(title="agy [#f1beb941] · repo", raw_ax_title="agy [#f1beb941] · repo")
+            self.assertEqual(mb_cls._classify_macos_window_state(w_orig, 1), ("", "", "", "same_window"))
+            w_cross = _ghostty_win(title="claude [#f1beb941] · repo", raw_ax_title="claude [#f1beb941] · repo")
+            self.assertEqual(mb_cls._classify_macos_window_state(w_cross, 1)[0], "same_window_away")
+        finally:
+            mb_cls.close()
+
+        # 4. _select_macos_slot_for_probe matches alias slot & handles multi-slot selection
+        mb_sel = _make_mb(
+            platform_kind="macos",
+            probe_fn=lambda *a, **kw: _probe_res(bundle_id="com.apple.Safari", hwnd=999, key_down_count=1, key_count_available=True),
+            deliver_fn=lambda *a, **kw: "retry_later",
+            is_paused_fn=lambda: True,
+        )
+        try:
+            w_s1 = _ghostty_win(surface_id="surf-1", title="agy [#f1beb941] · repo", raw_ax_title="agy [#f1beb941] · repo")
+            w_s2 = _ghostty_win(surface_id="surf-2", title="agy [#deadbeef] · other", raw_ax_title="agy [#deadbeef] · other")
+            k1, k2 = mb_sel.resolve_target_key(w_s1), mb_sel.resolve_target_key(w_s2)
+            assert k1 is not None and k2 is not None
+            it1 = _PendingItem(1, w_s1, "a", 1, 1, 100.0, 100.0, 0.0)
+            it2 = _PendingItem(2, w_s2, "b", 2, 1, 100.0, 100.0, 0.0)
+            probe_v4 = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=f"agy --conversation={uuid_v4}")
+            chosen = mb_sel._select_macos_slot_for_probe(probe_v4, [(k2, it2, "away", ""), (k1, it1, "away", "")])
+            self.assertEqual(chosen, k1)
+        finally:
+            mb_sel.close()
+
+        # 5. windows_probe_matches_target_key matrix (including reverse explicit-CLI codex <uuidv4> vs agy [#id8] rejection)
+        win_agy_short = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="agy [#f1beb941] · repo")
+        k_win_agy = windows_deferred_target_key(win_agy_short)
+        assert k_win_agy is not None
+        self.assertTrue(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4}"), k_win_agy, origin_win=win_agy_short))
+        self.assertTrue(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"proj | {uuid_v4}"), k_win_agy, origin_win=win_agy_short))
+        self.assertFalse(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"codex {uuid_v4}"), k_win_agy, origin_win=win_agy_short))
+        self.assertFalse(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"claude --resume {uuid_v4}"), k_win_agy, origin_win=win_agy_short))
+        self.assertFalse(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"codex {uuid_v7}"), k_win_agy, origin_win=win_agy_short))
+        self.assertFalse(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4} [@other]"), k_win_agy, origin_win=win_agy_short))
+        win_codex_u4 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"codex {uuid_v4}")
+        k_win_codex = windows_deferred_target_key(win_codex_u4)
+        assert k_win_codex is not None
+        self.assertFalse(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title="agy [#f1beb941] · repo"), k_win_codex, origin_win=win_codex_u4))
+        self.assertTrue(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title="codex [#f1beb941] · repo"), k_win_codex, origin_win=win_codex_u4))
+        win_bare_u4 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"proj | {uuid_v4}")
+        k_win_bare = windows_deferred_target_key(win_bare_u4)
+        assert k_win_bare is not None
+        self.assertTrue(windows_probe_matches_target_key(_probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title="agy [#f1beb941] · repo"), k_win_bare, origin_win=win_bare_u4))
+
+        # 6. Multi-slot ambiguity fail-closed (2 distinct UUIDv4 slots sharing same 8-hex prefix):
+        #    - has_live_items / enqueue do NOT merge into either ambiguous slot
+        #    - worker loop with only 2 ambiguous UUIDv4 slots does NOT auto-deliver on [#id8]
+        #    - adding exact [#id8] slot lets exact match win cleanly over the 2 aliases
+        amb_polls = [0]
+        amb_enough = threading.Event()
+        exact_delivered: list[str] = []
+        exact_done = threading.Event()
+        amb_paused = [True]
+
+        def _amb_probe(*_a, **_kw):
+            amb_polls[0] += 1
+            if amb_polls[0] >= 4:
+                amb_enough.set()
+            return _probe_res(
+                app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                title="agy [#f1beb941]", key_down_count=1, key_count_available=True,
+            )
+
+        def _amb_deliver(txt, _win, **_kw):
+            exact_delivered.append(txt)
+            exact_done.set()
+            return ("pasted", True)
+
+        mb_amb = _make_mb(
+            platform_kind="windows",
+            probe_fn=_amb_probe,
+            deliver_fn=_amb_deliver,
+            is_paused_fn=lambda: amb_paused[0],
+            poll_interval_sec=0.008,
+            settle_sec=0.0,
+        )
+        try:
+            w_u1 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4}")
+            w_u2 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_alt}")
+            w_short = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="agy [#f1beb941]")
+            self.assertTrue(mb_amb.enqueue(origin_win=w_u1, text="U1", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_amb.enqueue(origin_win=w_u2, text="U2", seq_id=2, fallback_id=2, shim_instance_id=1, timeout_sec=60))
+            self.assertFalse(mb_amb.has_live_items(mb_amb.resolve_target_key(w_short), origin_win=w_short))
+            # Unpause with only the 2 ambiguous UUIDv4 slots -> worker probes [#f1beb941] and MUST NOT deliver either!
+            amb_paused[0] = False
+            mb_amb.wake()
+            self.assertTrue(amb_enough.wait(timeout=3.0))
+            self.assertEqual(exact_delivered, [])
+            # Now enqueue the exact [#f1beb941] slot -> exact match wins over the 2 aliases and delivers "S"!
+            self.assertTrue(mb_amb.enqueue(origin_win=w_short, text="S", seq_id=3, fallback_id=3, shim_instance_id=1, timeout_sec=60))
+            mb_amb.wake()
+            self.assertTrue(exact_done.wait(timeout=3.0))
+            self.assertEqual(exact_delivered, ["S"])
+        finally:
+            mb_amb.close()
+
+    def test_daemon_session_conflict_does_not_enqueue_and_shows_session_switched_hud(self) -> None:
+        """session_conflict skips PendingDeliveryMailbox (zero zombie slot) and formats bilingual session-switched HUD."""
+        with tempfile.TemporaryDirectory() as td:
+            win_orig = _ghostty_win(title="agy [#f1beb941] · repo", raw_ax_title="agy [#f1beb941] · repo")
+            out_sc_cfg = PasteOutcome(
+                False, True, "session_conflict", "Ghostty", clipboard_seq=77, shim_instance_id=3
+            )
+            daemon, plat = self._make_daemon(td, timeout_sec=600, outcome=out_sc_cfg)
+            try:
+                # 1. session_conflict -> NOT enqueued!
+                t_sc = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win_orig)
+                out_sc = daemon._deliver_for_utterance(t_sc, "for A", win_orig)
+                self.assertEqual(out_sc.reason, "session_conflict")
+                self.assertFalse(t_sc.deferred_armed)
+                self.assertFalse(daemon._deferred_paste.is_armed())
+                self.assertEqual(daemon._deferred_paste.pending_count(), 0)
+                st = _Stage1State(t_total0=time.monotonic(), queue_wait_ms=0, win=win_orig)
+                self.assertEqual(
+                    daemon._format_commit_hud_text(st, {"paste_reason": "session_conflict"}, "copied", deferred_armed=False),
+                    "✓ 已复制(会话已切换)",
+                )
+                daemon.cfg = Config(delivery=DeliveryConfig(deferred_paste_timeout_sec=600), ui=UiConfig(language="en"))
+                self.assertEqual(
+                    daemon._format_commit_hud_text(st, {"paste_reason": "session_conflict"}, "copied", deferred_armed=False),
+                    "✓ Copied (session switched)",
+                )
+
+                # 2. focus_changed -> still enqueues normally!
+                plat.deliver_outcome = PasteOutcome(
+                    False, True, "focus_changed", "Safari", clipboard_seq=78, shim_instance_id=3
+                )
+                plat.probe_state = _probe_res(
+                    bundle_id="com.apple.Safari", hwnd=999, clipboard_seq=78, key_down_count=1, key_count_available=True
+                )
+                t_fc = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="mic", origin_win=win_orig)
+                out_fc = daemon._deliver_for_utterance(t_fc, "for A away", win_orig)
+                self.assertEqual(out_fc.reason, "focus_changed")
+                self.assertTrue(t_fc.deferred_armed)
+                self.assertTrue(daemon._deferred_paste.is_armed())
+            finally:
+                daemon.close()
 
 
 if __name__ == "__main__":

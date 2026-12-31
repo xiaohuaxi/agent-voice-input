@@ -3515,12 +3515,12 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertFalse(out_tab_drift.pasted)
                 self.assertEqual(out_tab_drift.reason, "focus_changed")
 
-                # 5. Conflicting explicit [#tag] on the SAME tab TTY -> focus_changed!
+                # 5. Conflicting explicit [#tag] on the SAME tab TTY -> session_conflict!
                 term_state["tty"] = "/dev/ttys004"
                 term_state["tcustom"] = "claude · ~/other [#ffff9999]"
                 out_tag_drift = plat.deliver_text("同TTY切会话标签拦截", seq_id=3, origin_window=origin_term)
                 self.assertFalse(out_tag_drift.pasted)
-                self.assertEqual(out_tag_drift.reason, "focus_changed")
+                self.assertEqual(out_tag_drift.reason, "session_conflict")
 
                 # 6. Automation denied (-1743) on Terminal.app degrades gracefully to shim/AX title without failing
                 term_state["denied"] = True
@@ -8017,12 +8017,12 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     self.assertEqual(m_in_same.call_args.kwargs["input_text"], "same session")
                     self.assertNotIn("same session", m_in_same.call_args.args[0])
 
-                # 2) Single JXA reports session_conflict or focus_changed ->
+                # 2) Single JXA reports session_conflict (preserved as session_conflict) or focus_changed ->
                 #    falls back to clipboard with fg_process='Ghostty' in 1 osascript call
-                for orig_case, expected_tok, jxa_verdict in (
-                    (orig_token, "aaaa1111", "session_conflict\n"),
-                    (orig_ax_only, "aabb1122", "session_conflict\n"),
-                    (orig_token, "aaaa1111", "focus_changed\n"),
+                for orig_case, expected_tok, jxa_verdict, expected_reason in (
+                    (orig_token, "aaaa1111", "session_conflict\n", "session_conflict"),
+                    (orig_ax_only, "aabb1122", "session_conflict\n", "session_conflict"),
+                    (orig_token, "aaaa1111", "focus_changed\n", "focus_changed"),
                 ):
                     copied: list[str] = []
                     with (
@@ -8040,7 +8040,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         out_diff = plat.deliver_text("for session A", seq_id=2, origin_window=orig_case)
                     self.assertFalse(out_diff.pasted)
                     self.assertTrue(out_diff.clipboard)
-                    self.assertEqual(out_diff.reason, "focus_changed")
+                    self.assertEqual(out_diff.reason, expected_reason)
                     self.assertEqual(out_diff.fg_process, "Ghostty")
                     self.assertEqual(copied, ["for session A"])
                     m_in_diff.assert_called_once()
@@ -9738,6 +9738,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             ("[ ! ] Action Required | proj | 0196abcd-1111-4222-8333-44444...", "proj | 0196abcd-1111-4222-8333-444444444444"),
             ("proj | 0196abcd-1111-4222-8333-44444...", "proj | 0196abcd-1111-4222-8333-55555..."),
             ("codex [#0196abcd]", "proj | 0196abcd-1111-4222-8333-444444444444"),
+            ("codex [#0196abcd]", "proj | 0196abcd-1111-7222-8333-444444444444"),
             ("zsh", "claude [#bbbb2222]"),
         ]
         diff_harness = (
@@ -9746,17 +9747,19 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             f"    var __pairs = {json.dumps(conflict_pairs)};\n"
             "    var __fns = (function() {\n"
             f"{_GHOSTTY_INPUT_SCRIPT}\n"
-            "        return {extract: extractTitleSessionToken, match: sessionTokensMatch};\n"
+            "        return {extract: extractTitleSessionToken, match: sessionTokensMatch, equiv: sessionTokensEquivalentForGuard};\n"
             "    })();\n"
             "    var __toks = [];\n"
             "    for (var i = 0; i < __titles.length; i++) __toks.push(__fns.extract(__titles[i]));\n"
+            "    var __strict_matches = [];\n"
             "    var __conflicts = [];\n"
             "    for (var j = 0; j < __pairs.length; j++) {\n"
             "        var oTok = __fns.extract(__pairs[j][0]);\n"
             "        var cTok = __fns.extract(__pairs[j][1]);\n"
-            "        __conflicts.push(Boolean(oTok && cTok && !__fns.match(cTok, oTok)));\n"
+            "        __strict_matches.push(Boolean(oTok && cTok && __fns.match(cTok, oTok)));\n"
+            "        __conflicts.push(Boolean(oTok && cTok && !__fns.equiv(cTok, oTok)));\n"
             "    }\n"
-            "    return JSON.stringify({tokens: __toks, conflicts: __conflicts});\n"
+            "    return JSON.stringify({tokens: __toks, strict_matches: __strict_matches, conflicts: __conflicts});\n"
             "}\n"
         )
         cp_diff = subprocess.run(
@@ -9782,6 +9785,19 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 py_tok,
                 msg=f"JXA extractTitleSessionToken diverged from Python parse_window_title_hint for {title!r}: jxa={jxa_tok!r} py={py_tok!r}",
             )
+        from agent_voice_input.platform_common import session_tokens_match as _py_tokens_match
+
+        py_strict_matches = [
+            bool(
+                (oh := parse_window_title_hint(orig_t)) is not None
+                and (ch := parse_window_title_hint(cur_t)) is not None
+                and _py_tokens_match(ch.session_token, oh.session_token)
+            )
+            for orig_t, cur_t in conflict_pairs
+        ]
+        self.assertEqual(diff_res["strict_matches"], py_strict_matches)
+        # Strict sessionTokensMatch STILL rejects 8-hex vs full UUIDv4!
+        self.assertFalse(diff_res["strict_matches"][-3])
         py_conflicts = [
             _has_conflicting_session_token(orig_t, cur_t)
             for orig_t, cur_t in conflict_pairs
@@ -11900,6 +11916,241 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
         pf_end = guard_src.index("case .items(", pf_start)
         self.assertIn("pb.clearContents()", guard_src[pf_start:pf_end])
         self.assertNotIn(".currentHostOnly", guard_src[pf_start:pf_end])
+
+    def test_resume_uuidv4_short_alias_end_to_end_ghostty_jxa_and_session_conflict_decoupling(self) -> None:
+        """End-to-end accident repro: agy [#id8] <-> agy --conversation=<uuidv4> pastes directly; real conflict returns session_conflict."""
+        osa_bin = shutil.which("osascript")
+        if not osa_bin:
+            self.skipTest("osascript not available")
+
+        uuid_v4 = "f1beb941-1111-4222-8333-444444444444"
+        uuid_v7 = "f1beb941-1111-7222-8333-444444444444"
+        other_v4 = "deadbeef-1111-4222-8333-444444444444"
+
+        def _exec_stubbed_ghostty_jxa(
+            osa_args: list[str],
+            *,
+            cur_name: str,
+            cur_id: str = "surf-1",
+            input_text: str = "",
+            captured_inputs: list[tuple[str, str]] | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            # Run the REAL _GHOSTTY_INPUT_SCRIPT with a stubbed Ghostty Application() object (zero GUI side effects).
+            assert osa_args[0] == "-e" and osa_args[1] == _GHOSTTY_INPUT_SCRIPT and osa_args[2] == "--"
+            jxa_argv = osa_args[3:]
+            wrapper = (
+                "function run(argv) {\n"
+                "    var __captured = [];\n"
+                "    var __fakeApplication = function(bid) {\n"
+                "        return {\n"
+                "            running: function() { return true; },\n"
+                "            frontmost: function() { return true; },\n"
+                "            windows: [{}],\n"
+                "            frontWindow: function() {\n"
+                "                return { selectedTab: function() { return { focusedTerminal: function() {\n"
+                f"                    return {{ id: function() {{ return {json.dumps(cur_id)}; }}, name: function() {{ return {json.dumps(cur_name)}; }} }};\n"
+                "                } }; } };\n"
+                "            },\n"
+                "            terminals: { byId: function(id) { return { _id: id }; } },\n"
+                "            inputText: function(txt, opts) { __captured.push([opts.to._id, txt]); }\n"
+                "        };\n"
+                "    };\n"
+                "    var __v = (function(Application) {\n"
+                f"{_GHOSTTY_INPUT_SCRIPT}\n"
+                "        return run(argv);\n"
+                "    })(__fakeApplication);\n"
+                "    return JSON.stringify({verdict: __v, captured: __captured});\n"
+                "}\n"
+            )
+            cp = subprocess.run(
+                [osa_bin, "-l", "JavaScript", "-e", wrapper, "--", *jxa_argv],
+                input=input_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            parsed = json.loads(cp.stdout)
+            if captured_inputs is not None:
+                captured_inputs.extend((a, b) for a, b in parsed["captured"])
+            return subprocess.CompletedProcess(["osascript"], 0, parsed["verdict"] + "\n", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td))
+            try:
+                # 1. Forward accident repro: origin agy [#f1beb941] -> current agy --conversation=<uuidv4> -> direct paste!
+                orig_short = ForegroundWindow(
+                    101, "Ghostty", "agy [#f1beb941] · repo · task", GHOSTTY_BUNDLE_ID,
+                    surface_id="surf-1", tty="/dev/ttys001", pid=900, app_instances=1,
+                    raw_ax_title="agy [#f1beb941] · repo · task",
+                )
+                cap_fwd: list[tuple[str, str]] = []
+                with (
+                    mock.patch.object(
+                        plat, "_run_osascript",
+                        side_effect=lambda args, language="AppleScript", input_text=None, timeout=2.5: _exec_stubbed_ghostty_jxa(
+                            args, cur_name=f"agy --conversation={uuid_v4}", input_text=input_text or "", captured_inputs=cap_fwd
+                        ),
+                    ),
+                    mock.patch.object(plat, "_copy_to_clipboard", side_effect=AssertionError("must not fall back to clipboard")),
+                ):
+                    out_fwd = plat.deliver_text("继续修复", seq_id=1, origin_window=orig_short)
+                self.assertTrue(out_fwd.pasted)
+                self.assertFalse(out_fwd.clipboard)
+                self.assertEqual(out_fwd.reason, "ok")
+                self.assertEqual(cap_fwd, [("surf-1", "继续修复")])
+
+                # 2. Reverse accident repro: origin agy --conversation=<uuidv4> -> current agy [#f1beb941] · repo -> direct paste!
+                orig_full = ForegroundWindow(
+                    101, "Ghostty", f"agy --conversation={uuid_v4}", GHOSTTY_BUNDLE_ID,
+                    surface_id="surf-1", tty="/dev/ttys001", pid=900, app_instances=1,
+                    raw_ax_title=f"agy --conversation={uuid_v4}",
+                )
+                cap_rev: list[tuple[str, str]] = []
+                with (
+                    mock.patch.object(
+                        plat, "_run_osascript",
+                        side_effect=lambda args, language="AppleScript", input_text=None, timeout=2.5: _exec_stubbed_ghostty_jxa(
+                            args, cur_name="agy [#f1beb941] · repo · refreshed", input_text=input_text or "", captured_inputs=cap_rev
+                        ),
+                    ),
+                    mock.patch.object(plat, "_copy_to_clipboard", side_effect=AssertionError("must not fall back to clipboard")),
+                ):
+                    out_rev = plat.deliver_text("反向也直贴", seq_id=2, origin_window=orig_full)
+                self.assertTrue(out_rev.pasted)
+                self.assertFalse(out_rev.clipboard)
+                self.assertEqual(out_rev.reason, "ok")
+                self.assertEqual(cap_rev, [("surf-1", "反向也直贴")])
+
+                # 3. UUIDv7 or unrelated session on same surface -> real session_conflict (NOT folded to focus_changed!)
+                for bad_title in (f"codex {uuid_v7}", f"agy --conversation={other_v4}"):
+                    copied: list[str] = []
+                    with (
+                        mock.patch.object(
+                            plat, "_run_osascript",
+                            side_effect=lambda args, language="AppleScript", input_text=None, timeout=2.5, _t=bad_title: _exec_stubbed_ghostty_jxa(
+                                args, cur_name=_t, input_text=input_text or ""
+                            ),
+                        ),
+                        mock.patch.object(plat, "_copy_to_clipboard", side_effect=lambda t: (copied.append(t), True)[1]),
+                        mock.patch.object(plat, "beep"),
+                    ):
+                        out_bad = plat.deliver_text("must block", seq_id=3, origin_window=orig_short)
+                    self.assertFalse(out_bad.pasted)
+                    self.assertTrue(out_bad.clipboard)
+                    self.assertEqual(out_bad.reason, "session_conflict", msg=bad_title)
+                    self.assertEqual(copied, ["must block"])
+
+                # 4. Switching to another Ghostty surface -> still returns focus_changed!
+                copied_sw: list[str] = []
+                with (
+                    mock.patch.object(
+                        plat, "_run_osascript",
+                        side_effect=lambda args, language="AppleScript", input_text=None, timeout=2.5: _exec_stubbed_ghostty_jxa(
+                            args, cur_name="agy [#f1beb941]", cur_id="surf-2", input_text=input_text or ""
+                        ),
+                    ),
+                    mock.patch.object(plat, "_copy_to_clipboard", side_effect=lambda t: (copied_sw.append(t), True)[1]),
+                    mock.patch.object(plat, "beep"),
+                ):
+                    out_sw = plat.deliver_text("other split", seq_id=4, origin_window=orig_short)
+                self.assertFalse(out_sw.pasted)
+                self.assertEqual(out_sw.reason, "focus_changed")
+
+                # 5. _classify_focus_drift: same TTY / same tmux pane token conflict -> session_conflict; pane/tab switch -> focus_changed
+                from dataclasses import replace
+
+                tmux_orig = ForegroundWindow(
+                    55, "Terminal", "agy [#f1beb941] · repo", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys001", pid=500, tmux_socket="/tmp/tmux-test", tmux_pane="%1",
+                )
+                tmux_same_resume = replace(tmux_orig, title=f"agy --conversation={uuid_v4}")
+                tmux_diff_session = replace(tmux_orig, title="agy [#deadbeef] · repo")
+                tmux_diff_pane = replace(tmux_orig, tmux_pane="%2", title="agy [#deadbeef] · repo")
+                tmux_diff_tty = replace(tmux_orig, tty="/dev/ttys002", title="agy [#f1beb941] · repo")
+                self.assertEqual(plat._classify_focus_drift(tmux_orig, tmux_same_resume), "")
+                self.assertEqual(plat._classify_focus_drift(tmux_orig, tmux_diff_session), "session_conflict")
+                self.assertEqual(plat._classify_focus_drift(tmux_orig, tmux_diff_pane), "focus_changed")
+                self.assertEqual(plat._classify_focus_drift(tmux_orig, tmux_diff_tty), "focus_changed")
+                # Without per-tab identity (Alacritty no tty/tmux), token mismatch stays focus_changed
+                alac_a = ForegroundWindow(77, "Alacritty", "agy [#f1beb941]", "org.alacritty", pid=600)
+                alac_b = ForegroundWindow(77, "Alacritty", "agy [#deadbeef]", "org.alacritty", pid=600)
+                self.assertEqual(plat._classify_focus_drift(alac_a, alac_b), "focus_changed")
+                # Alacritty with verified same tmux_pane (no tty) token conflict -> session_conflict
+                alac_tmux_a = replace(alac_a, tmux_socket="/tmp/tmux-test", tmux_pane="%7")
+                alac_tmux_b = replace(alac_b, tmux_socket="/tmp/tmux-test", tmux_pane="%7")
+                self.assertEqual(plat._classify_focus_drift(alac_tmux_a, alac_tmux_b), "session_conflict")
+            finally:
+                plat.close()
+
+    def test_startup_three_race_sites_allow_uuidv4_short_pair_and_reject_uuidv7_or_cross_cli(self) -> None:
+        """All 3 startup race checks (_resolve_ghostty_window, origin_resolution_conflicted, _enrich_window_tmux_target) close the race."""
+        uuid_v4 = "f1beb941-1111-4222-8333-444444444444"
+        uuid_v7 = "f1beb941-1111-7222-8333-444444444444"
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td))
+            try:
+                # Site 1: _resolve_ghostty_window (eff_raw_ax vs q_title)
+                for raw_ax, q_title, expect_drifted in (
+                    ("agy [#f1beb941] · repo", f"agy --conversation={uuid_v4}", False),
+                    (f"agy --conversation={uuid_v4}", "agy [#f1beb941] · repo", False),
+                    ("agy [#f1beb941] · repo", f"proj | {uuid_v4}", False),
+                    ("claude [#f1beb941] · repo", f"agy --conversation={uuid_v4}", True),
+                    ("agy [#f1beb941] · repo", f"codex {uuid_v4}", True),
+                    ("codex [#f1beb941] · repo", f"codex {uuid_v7}", True),
+                ):
+                    hint = ForegroundWindow(
+                        101, "Ghostty", "", GHOSTTY_BUNDLE_ID, pid=901,
+                        ax_trusted=True, app_instances=1, raw_ax_title=raw_ax,
+                    )
+                    live = ("surf-1", q_title, "/dev/ttys001", td, 955)
+                    with (
+                        mock.patch.object(plat, "_query_ghostty_terminal_ex", return_value=("ok_front", live)),
+                        mock.patch.object(plat, "_enrich_window_tmux_target", side_effect=lambda w, **kw: w),
+                    ):
+                        res = plat._resolve_ghostty_window(
+                            app_hwnd=101, app_name="Ghostty", win_title="", bundle_id=GHOSTTY_BUNDLE_ID,
+                            app_pid=901, from_shim=True, ax_trusted=True, app_instances=1,
+                            hint=hint, lightweight_origin=True, raw_ax_title=raw_ax,
+                        )
+                    self.assertEqual(res.origin_drifted, expect_drifted, msg=(raw_ax, q_title))
+
+                # Site 2: origin_resolution_conflicted (trigger_win vs resolved)
+                for t_title, r_title, expect_conflict in (
+                    ("agy [#f1beb941] · repo", f"agy --conversation={uuid_v4}", False),
+                    (f"agy --conversation={uuid_v4}", "agy [#f1beb941] · repo", False),
+                    ("agy [#f1beb941] · repo", f"proj | {uuid_v4}", False),
+                    ("claude [#f1beb941] · repo", f"agy --conversation={uuid_v4}", True),
+                    ("agy [#f1beb941] · repo", f"codex {uuid_v4}", True),
+                    ("codex [#f1beb941] · repo", f"codex {uuid_v7}", True),
+                    ("agy [#f1beb941] · repo", "zsh", True),  # missing token still drifts!
+                ):
+                    tw = ForegroundWindow(101, "Ghostty", t_title, GHOSTTY_BUNDLE_ID, surface_id="surf-1", tty="/dev/ttys001")
+                    rw = ForegroundWindow(101, "Ghostty", r_title, GHOSTTY_BUNDLE_ID, surface_id="surf-1", tty="/dev/ttys001")
+                    self.assertEqual(plat.origin_resolution_conflicted(tw, rw), expect_conflict, msg=(t_title, r_title))
+
+                # Site 3: _enrich_window_tmux_target (first_tmux_token vs pane_title_out[0])
+                for w_title, first_tok, pane_title, expect_drifted in (
+                    ("agy [#f1beb941] · repo", "f1beb941", f"agy --conversation={uuid_v4}", False),
+                    (f"agy --conversation={uuid_v4}", uuid_v4, "agy [#f1beb941] · repo", False),
+                    ("agy [#f1beb941] · repo", "f1beb941", f"proj | {uuid_v4}", False),
+                    ("claude [#f1beb941] · repo", "f1beb941", f"agy --conversation={uuid_v4}", True),
+                    ("codex [#f1beb941] · repo", "f1beb941", f"codex {uuid_v7}", True),
+                    ("agy [#f1beb941] · repo", "f1beb941", "zsh", True),  # missing token still drifts!
+                ):
+                    wb = ForegroundWindow(55, "Terminal", w_title, APPLE_TERMINAL_BUNDLE_ID, tty="/dev/ttys001", pid=500)
+                    def _fake_resolve(_w, deadline=None, ambiguous_out=None, pane_title_out=None, _pt=pane_title):
+                        if pane_title_out is not None:
+                            pane_title_out.append(_pt)
+                        return "/tmp/tmux-test", "%1"
+                    with mock.patch.object(plat, "_resolve_window_tmux_target", side_effect=_fake_resolve):
+                        enriched = plat._enrich_window_tmux_target(wb, first_tmux_token=first_tok)
+                    self.assertEqual(enriched.origin_drifted, expect_drifted, msg=(w_title, first_tok, pane_title))
+            finally:
+                plat.close()
 
 
 if __name__ == "__main__":

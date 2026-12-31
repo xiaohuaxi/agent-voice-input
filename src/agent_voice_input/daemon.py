@@ -4801,7 +4801,9 @@ class VoiceInputDaemon:
                 and not task.no_paste and task.audio_source not in ("retry", "file", "selftest_wav")
             )
             target_key = self._deferred_paste.resolve_target_key(origin_win) if can_defer else None
-            same_slot_queued = (target_key is not None) and self._deferred_paste.has_live_items(target_key)
+            same_slot_queued = (target_key is not None) and self._deferred_paste.has_live_items(
+                target_key, origin_win=origin_win
+            )
             extra_deliv_kw: dict[str, Any] = {}
             if same_window_verifier is not None:
                 extra_deliv_kw["same_window_verifier"] = same_window_verifier
@@ -5081,6 +5083,7 @@ class VoiceInputDaemon:
             if any(
                 tok in low_pr
                 for tok in (
+                    "session_conflict",
                     "accessibility_denied",
                     "automation_denied",
                     "hotkey_held",

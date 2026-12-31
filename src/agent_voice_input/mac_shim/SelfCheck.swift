@@ -2789,6 +2789,17 @@ private func runPasteGuardSelfCheck() throws -> Int {
     try assertPG(!sessionTokensMatch("0196abcd", "0196abcd-1111-4222-8333-444444444444"), "plain 8-hex vs full UUID rejected")
     try assertPG(!sessionTokensMatch("", "0196abcd-1111-4222-8333-44444"), "empty token rejected")
 
+    // 2c. sessionTokensEquivalentForGuard (guard-only 8-hex <-> RFC 4122 UUIDv4 short-alias equivalence)
+    try assertPG(sessionTokensEquivalentForGuard("f1beb941", "f1beb941-1111-4222-8333-444444444444"), "guard allows 8-hex -> full UUIDv4")
+    try assertPG(sessionTokensEquivalentForGuard("F1BEB941-1111-4222-9333-444444444444", "f1beb941"), "guard allows full UUIDv4 -> 8-hex mixed case")
+    try assertPG(sessionTokensEquivalentForGuard("f1beb941", "f1beb941-1111-4222-a"), "guard allows 8-hex <-> 20-char trunc UUIDv4")
+    try assertPG(sessionTokensEquivalentForGuard("f1beb941", "f1beb941-1111-4222-b333-444444444444"), "guard allows variant b UUIDv4")
+    try assertPG(!sessionTokensEquivalentForGuard("f1beb941", "f1beb941-1111-4222-"), "guard rejects 19-char trunc UUIDv4")
+    try assertPG(!sessionTokensEquivalentForGuard("f1beb941", "f1beb941-1111-4222-5333-444444444444"), "guard rejects non-RFC4122 variant 5")
+    try assertPG(!sessionTokensEquivalentForGuard("0196abcd", "0196abcd-1111-7222-8333-444444444444"), "guard rejects 8-hex <-> UUIDv7")
+    try assertPG(!sessionTokensEquivalentForGuard("f1beb9", "f1beb941-1111-4222-8333-444444444444"), "guard rejects 6-hex <-> UUIDv4")
+    try assertPG(!sessionTokensEquivalentForGuard("deadbeef", "f1beb941-1111-4222-8333-444444444444"), "guard rejects mismatched prefix UUIDv4")
+
     // 3. matchesPasteTitleExpectation matrix
     try assertPG(matchesPasteTitleExpectation(currentTitle: "claude \u{00b7} repo [#A1B2C3D4] running", expectSessionToken: "a1b2c3d4", expectTitle: ""), "token match ignores dynamic suffix & case")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "claude \u{00b7} repo [#deadbeef]", expectSessionToken: "a1b2c3d4", expectTitle: ""), "token mismatch rejected")
@@ -2796,6 +2807,9 @@ private func runPasteGuardSelfCheck() throws -> Int {
     try assertPG(matchesPasteTitleExpectation(currentTitle: "proj | chat | 0196abcd-1111-4222-8333-444444444444", expectSessionToken: "0196abcd-1111-4222-8333-44444", expectTitle: ""), "truncated-to-full UUID allowed")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "proj | chat | 0196abcd-1111-4222-8333-55555...", expectSessionToken: "0196abcd-1111-4222-8333-44444", expectTitle: ""), "diverging truncated UUID rejected")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "claude [#a1b2c3]", expectSessionToken: "a1b2c3d4", expectTitle: ""), "8-hex vs 6-hex rejected in paste expectation")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "agy --conversation=f1beb941-1111-4222-8333-444444444444", expectSessionToken: "f1beb941", expectTitle: ""), "8-hex -> full UUIDv4 allowed in paste expectation")
+    try assertPG(matchesPasteTitleExpectation(currentTitle: "agy [#f1beb941] \u{00b7} repo", expectSessionToken: "f1beb941-1111-4222-8333-444444444444", expectTitle: ""), "full UUIDv4 -> 8-hex allowed in paste expectation")
+    try assertPG(!matchesPasteTitleExpectation(currentTitle: "codex 0196abcd-1111-7222-8333-444444444444", expectSessionToken: "0196abcd", expectTitle: ""), "8-hex -> UUIDv7 rejected in paste expectation")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "", expectSessionToken: "a1b2c3d4", expectTitle: ""), "empty title fails closed under token expectation")
     try assertPG(!matchesPasteTitleExpectation(currentTitle: "[1/2] zsh", expectSessionToken: "a1b2c3d4", expectTitle: ""), "missing token fails closed under token expectation")
     try assertPG(matchesPasteTitleExpectation(currentTitle: "[1/2] \u{2819} zsh", expectSessionToken: "", expectTitle: "[1/2] zsh"), "title match ignores spinner variation")

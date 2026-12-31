@@ -17,7 +17,12 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Protocol
 
-from ._remote_probe import session_tokens_match
+from ._remote_probe import (
+    _extract_effective_title_cli_raw,
+    is_uuid_v4_short_pair,
+    session_tokens_equivalent_for_guard,
+    session_tokens_match,
+)
 from ._shim_transport import (
     ReverseTcpShimTransport,
     ShimHandshakeError,
@@ -191,13 +196,16 @@ def is_terminal_title_drifted(
     *,
     origin_token: str = "",
     current_token: str = "",
+    origin_cli: str = "",
+    current_cli: str = "",
 ) -> bool:
     """Return True when terminal title identity drifted (unified fail-closed truth table).
 
     Callers parse session tokens externally (avoiding ``platform_common`` <-> ``session_model``
     cycles) and pass them via ``origin_token`` / ``current_token``:
     - Origin has neither token nor normalized title -> ``False`` (allow untitled terminals).
-    - Origin has a session token -> require matching non-empty ``current_token`` (fail-closed).
+    - Origin has a session token -> require guard-equivalent non-empty ``current_token``
+      (fail-closed), rejecting explicit cross-CLI conflicts on 8-hex <-> RFC 4122 UUIDv4 pairs.
     - Origin has normalized title only -> fail-closed if ``current_token`` appears or
       ``current_title`` normalizes to empty (empty / timeout / pure spinner); otherwise
       compare normalized titles.
@@ -205,7 +213,13 @@ def is_terminal_title_drifted(
     o_tok = (origin_token or "").strip().lower()
     c_tok = (current_token or "").strip().lower()
     if o_tok:
-        return (not c_tok) or (not session_tokens_match(o_tok, c_tok))
+        if not c_tok or not session_tokens_equivalent_for_guard(o_tok, c_tok):
+            return True
+        if not session_tokens_match(o_tok, c_tok) and is_uuid_v4_short_pair(o_tok, c_tok):
+            o_cli = (origin_cli or "").strip().lower() or _extract_effective_title_cli_raw(origin_title)
+            c_cli = (current_cli or "").strip().lower() or _extract_effective_title_cli_raw(current_title)
+            return bool(o_cli and c_cli and o_cli != c_cli)
+        return False
     o_norm = normalize_terminal_title_for_drift(origin_title)
     if not o_norm:
         return False

@@ -1873,6 +1873,16 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertIn("copy-last", DONE_COPY_LAST_HINT_COPY[0])
         self.assertIn("copy-last", DONE_COPY_LAST_HINT_COPY[1])
 
+    def test_session_conflict_copied_hud_copy_bilingual(self) -> None:
+        from agent_voice_input.hud import format_copied_hud_text
+
+        self.assertEqual(format_copied_hud_text("session_conflict", "zh"), "✓ 已复制(会话已切换)")
+        self.assertEqual(format_copied_hud_text("SESSION_CONFLICT", "zh"), "✓ 已复制(会话已切换)")
+        self.assertEqual(format_copied_hud_text("session_conflict", "en"), "✓ Copied (session switched)")
+        self.assertEqual(format_copied_hud_text("session_conflict", ""), "✓ Copied (session switched)")
+        self.assertEqual(format_copied_hud_text("focus_changed", "zh"), "✓ 已复制(窗口已切换)")
+        self.assertEqual(format_copied_hud_text("focus_changed", "en"), "✓ Copied (window switched)")
+
 
 if __name__ == "__main__":
     unittest.main()

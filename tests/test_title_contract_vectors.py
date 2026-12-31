@@ -48,6 +48,11 @@ _PS_REQUIRED_FUNCTIONS: tuple[str, ...] = (
     "Test-ExplicitWindowsShellTitle",
     "Get-TitleHostTag",
     "Test-SessionTokensMatch",
+    "Test-Strict8Hex",
+    "Test-Rfc4122UuidV4OrTrunc",
+    "Test-UuidV4ShortPair",
+    "Test-SessionTokensEquivalent",
+    "Test-WinPasteTargetMatch",
     "Get-NormalizedWindowsShellTitle",
     "Remove-TitleHostTags",
     "Get-TitleSessionToken",
@@ -211,9 +216,32 @@ foreach ($p in $fixture.token_match_pairs) {
     })
 }
 
+$equivResults = New-Object 'System.Collections.Generic.List[object]'
+foreach ($p in $fixture.token_equivalence_pairs) {
+    $equivResults.Add([ordered]@{
+        id = [string]$p.id
+        equivalent = [bool](Test-SessionTokensEquivalent ([string]$p.a) ([string]$p.b))
+    })
+}
+
+$scAllowed = @("windowsterminal")
+$winGuardChecks = [ordered]@{
+    bare_uuid_cli_no_default = [string](Get-TitleSessionCli "f1beb941-1111-4222-8333-444444444444" -NoUuidDefault)
+    agy_uuid_cli_no_default = [string](Get-TitleSessionCli "agy --conversation=f1beb941-1111-4222-8333-444444444444" -NoUuidDefault)
+    codex_uuid_cli_no_default = [string](Get-TitleSessionCli "codex f1beb941-1111-4222-8333-444444444444" -NoUuidDefault)
+    agy_to_agy_uuidv4 = [bool](Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "agy --conversation=f1beb941-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "f1beb941" $true "" "" "" "" $scAllowed $true "agy")
+    agy_to_bare_uuidv4 = [bool](Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "f1beb941-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "f1beb941" $true "" "" "" "" $scAllowed $true "agy")
+    agy_to_codex_uuidv4 = [bool](Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex f1beb941-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "f1beb941" $true "" "" "" "" $scAllowed $true "agy")
+    agy_to_claude_uuidv4 = [bool](Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "claude --resume f1beb941-1111-4222-8333-444444444444" 100L 42 "windowsterminal" $true "f1beb941" $true "" "" "" "" $scAllowed $true "agy")
+    codex_to_uuidv7 = [bool](Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "codex 0196abcd-1111-7222-8333-444444444444" 100L 42 "windowsterminal" $true "0196abcd" $true "" "" "" "" $scAllowed $true "codex")
+    bare_uuidv4_to_agy = [bool](Test-WinPasteTargetMatch 100L 42 "WindowsTerminal" "agy [#f1beb941] - repo" 100L 42 "windowsterminal" $true "f1beb941-1111-4222-8333-444444444444" $true "" "" "" "" $scAllowed $false "")
+}
+
 $outObj = [ordered]@{
     vectors = $vecResults
     token_match_pairs = $pairResults
+    token_equivalence_pairs = $equivResults
+    win_guard_checks = $winGuardChecks
 }
 $jsonOut = $outObj | ConvertTo-Json -Depth 6
 $utf8NoBom = New-Object 'System.Text.UTF8Encoding' $false
@@ -235,7 +263,8 @@ guard args.count >= 2 else {
 let data = try Data(contentsOf: URL(fileURLWithPath: args[1]))
 guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
       let vectors = root["vectors"] as? [[String: Any]],
-      let pairs = root["token_match_pairs"] as? [[String: Any]] else {
+      let pairs = root["token_match_pairs"] as? [[String: Any]],
+      let equivPairs = root["token_equivalence_pairs"] as? [[String: Any]] else {
     fputs("invalid fixture json\\n", stderr)
     exit(2)
 }
@@ -261,8 +290,18 @@ for p in pairs {
         "match": sessionTokensMatch(a, b),
     ])
 }
+var equivOut: [[String: Any]] = []
+for p in equivPairs {
+    let pid = (p["id"] as? String) ?? ""
+    let a = (p["a"] as? String) ?? ""
+    let b = (p["b"] as? String) ?? ""
+    equivOut.append([
+        "id": pid,
+        "equivalent": sessionTokensEquivalentForGuard(a, b),
+    ])
+}
 let outData = try JSONSerialization.data(
-    withJSONObject: ["vectors": vecOut, "token_match_pairs": pairOut],
+    withJSONObject: ["vectors": vecOut, "token_match_pairs": pairOut, "token_equivalence_pairs": equivOut],
     options: []
 )
 FileHandle.standardOutput.write(outData)
@@ -275,7 +314,12 @@ def _build_jxa_harness_script(ghostty_script: str) -> str:
     if idx < 0:
         raise AssertionError("function run(argv) not found in _GHOSTTY_INPUT_SCRIPT")
     prefix = ghostty_script[:idx]
-    for fn in ("function stripHostTags(", "function extractTitleSessionToken(", "function sessionTokensMatch("):
+    for fn in (
+        "function stripHostTags(",
+        "function extractTitleSessionToken(",
+        "function sessionTokensMatch(",
+        "function sessionTokensEquivalentForGuard(",
+    ):
         if fn not in prefix:
             raise AssertionError(f"Expected {fn!r} in _GHOSTTY_INPUT_SCRIPT")
     harness_run = """
@@ -304,7 +348,15 @@ function run(argv) {
             match: Boolean(sessionTokensMatch(p.a, p.b))
         });
     }
-    return JSON.stringify({ vectors: vecOut, token_match_pairs: pairOut });
+    var equivOut = [];
+    for (var k = 0; k < fixture.token_equivalence_pairs.length; k++) {
+        var ep = fixture.token_equivalence_pairs[k];
+        equivOut.push({
+            id: ep.id,
+            equivalent: Boolean(sessionTokensEquivalentForGuard(ep.a, ep.b))
+        });
+    }
+    return JSON.stringify({ vectors: vecOut, token_match_pairs: pairOut, token_equivalence_pairs: equivOut });
 }
 """
     return prefix + harness_run
@@ -319,6 +371,7 @@ class TestTitleContractVectors(unittest.TestCase):
         cls.fixture = _load_fixture()
         cls.vectors: list[dict] = cls.fixture["vectors"]
         cls.pairs: list[dict] = cls.fixture["token_match_pairs"]
+        cls.equiv_pairs: list[dict] = cls.fixture["token_equivalence_pairs"]
 
     def test_fixture_integrity_and_unique_ids(self) -> None:
         self.assertGreaterEqual(len(self.vectors), 45)
@@ -328,6 +381,9 @@ class TestTitleContractVectors(unittest.TestCase):
         pair_ids = [p["id"] for p in self.pairs]
         self.assertEqual(len(pair_ids), len(set(pair_ids)), "duplicate token_match_pairs ids in fixture")
         self.assertGreaterEqual(len(self.pairs), 12)
+        equiv_ids = [p["id"] for p in self.equiv_pairs]
+        self.assertEqual(len(equiv_ids), len(set(equiv_ids)), "duplicate token_equivalence_pairs ids in fixture")
+        self.assertGreaterEqual(len(self.equiv_pairs), 12)
         for v in self.vectors:
             scope = v.get("remote_probe_scope")
             if scope is not None:
@@ -462,6 +518,13 @@ class TestTitleContractVectors(unittest.TestCase):
                     p["match"],
                 )
 
+        for p in self.equiv_pairs:
+            with self.subTest(equiv_pair=p["id"]):
+                self.assertEqual(
+                    platform_common.session_tokens_equivalent_for_guard(p["a"], p["b"]),
+                    p["equivalent"],
+                )
+
     def test_powershell_harness_extracts_all_required_functions(self) -> None:
         ps_src = WIN_SHIM_PS1_PATH.read_text(encoding="utf-8")
         script_text = _build_ps_harness_script(ps_src)
@@ -541,6 +604,23 @@ class TestTitleContractVectors(unittest.TestCase):
             with self.subTest(ps_pair=p["id"]):
                 self.assertEqual(pair_by_id[p["id"]]["match"], p["match"])
 
+        equiv_by_id = {item["id"]: item for item in actual["token_equivalence_pairs"]}
+        self.assertEqual(len(equiv_by_id), len(self.equiv_pairs))
+        for p in self.equiv_pairs:
+            with self.subTest(ps_equiv_pair=p["id"]):
+                self.assertEqual(equiv_by_id[p["id"]]["equivalent"], p["equivalent"])
+
+        wgc = actual["win_guard_checks"]
+        self.assertEqual(wgc["bare_uuid_cli_no_default"], "")
+        self.assertEqual(wgc["agy_uuid_cli_no_default"], "agy")
+        self.assertEqual(wgc["codex_uuid_cli_no_default"], "codex")
+        self.assertTrue(wgc["agy_to_agy_uuidv4"])
+        self.assertTrue(wgc["agy_to_bare_uuidv4"])
+        self.assertFalse(wgc["agy_to_codex_uuidv4"])
+        self.assertFalse(wgc["agy_to_claude_uuidv4"])
+        self.assertFalse(wgc["codex_to_uuidv7"])
+        self.assertTrue(wgc["bare_uuidv4_to_agy"])
+
     def test_macos_swift_window_probe_differential(self) -> None:
         if sys.platform != "darwin":
             self.skipTest("macOS Swift WindowProbe differential runs on darwin only")
@@ -610,6 +690,12 @@ class TestTitleContractVectors(unittest.TestCase):
             with self.subTest(swift_pair=p["id"]):
                 self.assertEqual(pair_by_id[p["id"]]["match"], p["match"])
 
+        equiv_by_id = {item["id"]: item for item in actual["token_equivalence_pairs"]}
+        self.assertEqual(len(equiv_by_id), len(self.equiv_pairs))
+        for p in self.equiv_pairs:
+            with self.subTest(swift_equiv_pair=p["id"]):
+                self.assertEqual(equiv_by_id[p["id"]]["equivalent"], p["equivalent"])
+
     def test_macos_ghostty_jxa_differential(self) -> None:
         if sys.platform != "darwin":
             self.skipTest("macOS Ghostty JXA differential runs on darwin only")
@@ -653,6 +739,12 @@ class TestTitleContractVectors(unittest.TestCase):
         for p in self.pairs:
             with self.subTest(jxa_pair=p["id"]):
                 self.assertEqual(pair_by_id[p["id"]]["match"], p["match"])
+
+        equiv_by_id = {item["id"]: item for item in actual["token_equivalence_pairs"]}
+        self.assertEqual(len(equiv_by_id), len(self.equiv_pairs))
+        for p in self.equiv_pairs:
+            with self.subTest(jxa_equiv_pair=p["id"]):
+                self.assertEqual(equiv_by_id[p["id"]]["equivalent"], p["equivalent"])
 
     def test_ci_forbids_silent_skip_when_windows_powershell_missing(self) -> None:
         for ci_env in (

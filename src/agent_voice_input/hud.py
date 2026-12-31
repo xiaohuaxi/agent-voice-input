@@ -351,6 +351,8 @@ def format_copied_hud_text(reason: str = "", lang: str = "en") -> str:
     zh = (lang or "en").strip().lower() == "zh"
     if "deferred_armed" in low:
         return "✓ 已复制 · 切回自动填入" if zh else "✓ Copied · auto-paste on return"
+    if "session_conflict" in low:
+        return "✓ 已复制(会话已切换)" if zh else "✓ Copied (session switched)"
     if "accessibility_denied" in low:
         return "✓ 已复制(需开启辅助功能)" if zh else "✓ Copied (grant Accessibility)"
     if "automation_denied" in low:

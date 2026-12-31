@@ -12,6 +12,7 @@ from ._remote_probe import (
     _HASH_TAG_RE,
     _PREFIXED_TAG_RE,
     _STRICT_UUID_RE,
+    _extract_effective_title_cli_raw,
     _infer_cli_word,
     _infer_structured_cli_prefix,
 )
@@ -178,6 +179,17 @@ def parse_window_title_hint(window_title: str) -> TitleHint | None:
         )
 
     return None
+
+
+def extract_effective_title_cli(window_title: str) -> str:
+    """Return effective non-default CLI from ``window_title`` (excluding bare-UUID ``'codex'`` fallback).
+
+    Preserves ``TitleHint.cli`` routing semantics while letting delivery/origin guards avoid
+    false conflicts when a bare UUIDv4 title (without an explicit CLI word) matches a short tag.
+    """
+    if not window_title or not window_title.strip() or is_explicit_windows_shell_title(window_title):
+        return ""
+    return _extract_effective_title_cli_raw(window_title)
 
 
 @dataclass(frozen=True, slots=True)

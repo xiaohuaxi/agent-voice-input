@@ -9,7 +9,11 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 
-from ._remote_probe import _is_uuid_or_trunc_token
+from ._remote_probe import (
+    _is_uuid_or_trunc_token,
+    is_uuid_v4_short_pair,
+    session_tokens_match,
+)
 from .app_scope import (
     GHOSTTY_BUNDLE_ID, MACOS_TERMINAL_BUNDLE_IDS, MACOS_TERMINALS,
     is_dedicated_ssh_client_window, is_windows_terminal_process, normalize_app_token,
@@ -17,7 +21,7 @@ from .app_scope import (
 from .cancel import CancelToken
 from .platform_common import DeferredProbeResult, ForegroundWindow, normalize_terminal_title_for_drift
 from .remote_foreground import is_explicit_windows_shell_title, parse_window_host_tag
-from .session_model import TitleHint, parse_window_title_hint
+from .session_model import TitleHint, extract_effective_title_cli, parse_window_title_hint
 
 TargetKey = tuple[Any, ...]
 # Deliberate exception: normalize full & truncated UUIDs to an immutable 20-char slot anchor
@@ -85,6 +89,21 @@ def _slot_cli(hint: TitleHint) -> str:
     if (hint.is_full_uuid or hint.is_truncated_uuid) and not hint.explicit_cli:
         return ""
     return (hint.cli or "").strip().lower()
+
+
+def _origin_effective_cli(win: ForegroundWindow | None) -> str:
+    if win is None:
+        return ""
+    for raw in (win.title, win.raw_ax_title):
+        if raw and parse_window_title_hint(raw) is not None:
+            return extract_effective_title_cli(raw)
+    return ""
+
+
+def _tokens_and_cli_compatible(tok_a: str, tok_b: str, cli_a: str, cli_b: str) -> bool:
+    if session_tokens_match(tok_a, tok_b):
+        return True
+    return is_uuid_v4_short_pair(tok_a, tok_b) and not (cli_a and cli_b and cli_a != cli_b)
 
 
 def _windows_slot_anchor(anchor: tuple[str, Any] | None) -> tuple[str, Any] | None:
@@ -210,14 +229,24 @@ def is_deferred_paste_eligible(origin_win: ForegroundWindow, *, platform_kind: s
     return build_deferred_target_key(origin_win, platform_kind=platform_kind) is not None
 
 
-def windows_probe_matches_target_key(probe: DeferredProbeResult, key: TargetKey) -> bool:
+def windows_probe_matches_target_key(
+    probe: DeferredProbeResult, key: TargetKey, *, origin_win: ForegroundWindow | None = None
+) -> bool:
     """Return True iff a live Windows ``deferred_probe`` matches ``("win_term", ...)`` strictly."""
     if len(key) != 6 or key[0] != "win_term":
         return False
     _, pid, hwnd, proc_norm, anchor_kind, anchor_val = key
     if probe.app_pid != pid or probe.hwnd != hwnd or (probe.process and normalize_app_token(probe.process) != proc_norm):
         return False
-    return _windows_slot_anchor(extract_windows_title_anchor(probe.title)) == (anchor_kind, anchor_val)
+    cur_anchor = _windows_slot_anchor(extract_windows_title_anchor(probe.title))
+    if cur_anchor == (anchor_kind, anchor_val):
+        return True
+    if anchor_kind == "tok" and cur_anchor is not None and cur_anchor[0] == "tok":
+        c_tok, c_host, _ = cur_anchor[1]
+        a_tok, a_host, a_cli = anchor_val
+        a_eff_cli = _origin_effective_cli(origin_win) if origin_win is not None else a_cli
+        return c_host == a_host and _tokens_and_cli_compatible(c_tok, a_tok, extract_effective_title_cli(probe.title), a_eff_cli)
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,14 +386,35 @@ class PendingDeliveryMailbox:
         with self._dp_lock:
             return 0 if self._closed else sum(1 for s in self._slots.values() for it in s.items if it is not self._inflight_item or not self._inflight_cancelled)
 
-    def has_live_items(self, key: TargetKey | None) -> bool:
+    def _find_compatible_slot_key_locked(
+        self, exact_key: TargetKey, origin_win: ForegroundWindow | None = None
+    ) -> TargetKey | None:
+        if exact_key in self._slots:
+            return exact_key
+        if not exact_key or not isinstance(exact_key[-1], tuple) or len(exact_key[-1]) != 3:
+            return None
+        if exact_key[0] == "win_term" and (len(exact_key) != 6 or exact_key[4] != "tok"):
+            return None
+        e_tok, e_host, e_key_cli = exact_key[-1]
+        e_cli = _origin_effective_cli(origin_win) if origin_win is not None else e_key_cli
+        matches = [
+            k for k, s in self._slots.items()
+            if k[:-1] == exact_key[:-1] and isinstance(k[-1], tuple) and len(k[-1]) == 3
+            and any(it is not self._inflight_item or not self._inflight_cancelled for it in s.items)
+            and k[-1][1] == e_host
+            and _tokens_and_cli_compatible(k[-1][0], e_tok, _origin_effective_cli(s.items[0].origin_win), e_cli)
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def has_live_items(self, key: TargetKey | None, *, origin_win: ForegroundWindow | None = None) -> bool:
         if key is None:
             return False
         expired_logs, live = [], False
         with self._dp_lock:
             if not self._closed:
                 expired_logs = self._prune_expired_locked()
-                slot = self._slots.get(key)
+                slot_key = self._find_compatible_slot_key_locked(key, origin_win=origin_win)
+                slot = self._slots.get(slot_key) if slot_key is not None else None
                 live = bool(slot and any(it is not self._inflight_item or not self._inflight_cancelled for it in slot.items))
         self.emit_disarmed_logs(expired_logs)
         return live
@@ -516,7 +566,15 @@ class PendingDeliveryMailbox:
             return "away", "", "", ""
         orig_ax, cur_t = normalize_terminal_title_for_drift(origin_win.raw_ax_title or ""), normalize_terminal_title_for_drift(probe.title or "")
         if wrong_target_count is None:
-            return ("same_window_away", cur_t, "", "") if (orig_ax and cur_t and cur_t != orig_ax) else ("", "", "", "same_window")
+            if orig_ax and cur_t and cur_t != orig_ax:
+                orig_h = parse_window_title_hint(origin_win.title or "") or parse_window_title_hint(origin_win.raw_ax_title or "")
+                cur_h = parse_window_title_hint(probe.title or "")
+                if orig_h is not None and cur_h is not None and _tokens_and_cli_compatible(
+                    orig_h.session_token, cur_h.session_token, _origin_effective_cli(origin_win), extract_effective_title_cli(probe.title or "")
+                ):
+                    return "", "", "", "same_window"
+                return "same_window_away", cur_t, "", ""
+            return "", "", "", "same_window"
         if wrong_target_count >= self.MAX_WRONG_TARGET_TITLE_RETRIES:
             return "same_window_away", "", "retry_limit", ""
         if not cur_t:
@@ -569,6 +627,7 @@ class PendingDeliveryMailbox:
                 return False
             evicted_logs.extend(self._prune_expired_locked())
             evicted_logs.extend(self._filter_items_locked(lambda it: it.shim_instance_id != sid, "shim_restarted")[0])
+            key = self._find_compatible_slot_key_locked(key, origin_win=origin_win) or key
             if key in self._slots:
                 slot = self._slots[key]
                 prev_slot_state = (slot.mode, slot.away_title)
@@ -683,7 +742,7 @@ class PendingDeliveryMailbox:
         if not probe.key_count_available or probe.key_down_count is None:
             return False, "key_count_unavailable"
         if key[0] == "win_term":
-            return windows_probe_matches_target_key(probe, key), ""
+            return windows_probe_matches_target_key(probe, key, origin_win=item.origin_win), ""
         if is_deferred_target_multi_instance(item.origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
             return False, "multi_instance"
         if probe.bundle_id.lower() != item.origin_win.bundle_id.strip().lower() or probe.hwnd != item.origin_win.hwnd:
@@ -891,22 +950,19 @@ class PendingDeliveryMailbox:
         if len(ready) <= 1:
             return ready[0][0] if ready else None
         if (cur_hint := parse_window_title_hint(probe.title or "")) is not None:
-            cur_slot_tok = _slot_token(cur_hint.session_token)
-            hit = next(
-                (
-                    k
-                    for k, h in ready
-                    if (
-                        oh := parse_window_title_hint(h.origin_win.title or "")
-                        or parse_window_title_hint(h.origin_win.raw_ax_title or "")
-                    )
-                    is not None
-                    and _slot_token(oh.session_token) == cur_slot_tok
-                ),
-                None,
-            )
-            if hit is not None:
+            cur_slot_tok, cur_cli = _slot_token(cur_hint.session_token), extract_effective_title_cli(probe.title or "")
+            tagged = [
+                (k, h, oh) for k, h in ready
+                if (oh := parse_window_title_hint(h.origin_win.title or "") or parse_window_title_hint(h.origin_win.raw_ax_title or "")) is not None
+            ]
+            if (hit := next((k for k, _, oh in tagged if _slot_token(oh.session_token) == cur_slot_tok), None)) is not None:
                 return hit
+            alias_hits = [
+                k for k, h, oh in tagged
+                if _tokens_and_cli_compatible(oh.session_token, cur_hint.session_token, _origin_effective_cli(h.origin_win), cur_cli)
+            ]
+            if len(alias_hits) == 1:
+                return alias_hits[0]
         if cur_norm := normalize_terminal_title_for_drift(probe.title or ""):
             hit = next((k for k, h in ready if normalize_terminal_title_for_drift(h.origin_win.raw_ax_title or h.origin_win.title or "") == cur_norm), None)
             if hit is not None:
@@ -940,7 +996,7 @@ class PendingDeliveryMailbox:
                         head = s.items[0]
                         shim_id = shim_id or head.shim_instance_id
                         if s.channel == "win_clipboard":
-                            win_slots_snap.append((k, s.backoff_until))
+                            win_slots_snap.append((k, head.origin_win, s.backoff_until))
                         else:
                             mac_slots_snap.append((k, head, s.mode, s.away_title))
                             mac_hwnd_counts[head.origin_win.hwnd] = mac_hwnd_counts.get(head.origin_win.hwnd, 0) + 1
@@ -951,7 +1007,7 @@ class PendingDeliveryMailbox:
                     probe_kw = self._build_probe_kwargs(
                         bundles=dict.fromkeys(b for _, h, _, _ in mac_slots_snap if (b := h.origin_win.bundle_id.strip().lower())),
                         title_hwnds=dict.fromkeys(h.origin_win.hwnd for _, h, m, aw in mac_slots_snap if h.origin_win.hwnd > 0 and ((m == "same_window_away" and aw) or mac_hwnd_counts.get(h.origin_win.hwnd, 0) > 1)),
-                        win_hwnds=dict.fromkeys(self._slots[k].items[0].origin_win.hwnd for k, _ in win_slots_snap if self._slots[k].items[0].origin_win.hwnd > 0),
+                        win_hwnds=dict.fromkeys(w_orig.hwnd for _, w_orig, _ in win_slots_snap if w_orig.hwnd > 0),
                     )
             self.emit_disarmed_logs(expired_logs)
             if shim_id <= 0 or self._is_paused():
@@ -975,12 +1031,19 @@ class PendingDeliveryMailbox:
             if win_slots_snap:
                 now_mono = self._clock_fn()
                 clear_backoff_keys: list[TargetKey] = []
-                for wk, backoff_until in win_slots_snap:
-                    if windows_probe_matches_target_key(probe, wk):
-                        if matched_key is None and (backoff_until <= 0.0 or now_mono >= backoff_until):
-                            matched_key = wk
+                win_hits: list[tuple[TargetKey, float]] = []
+                for wk, w_orig, backoff_until in win_slots_snap:
+                    if windows_probe_matches_target_key(probe, wk, origin_win=w_orig):
+                        win_hits.append((wk, backoff_until))
                     elif backoff_until > 0.0:
                         clear_backoff_keys.append(wk)
+                if len(win_hits) == 1 and (win_hits[0][1] <= 0.0 or now_mono >= win_hits[0][1]):
+                    matched_key = win_hits[0][0]
+                elif len(win_hits) > 1:
+                    cur_anchor = _windows_slot_anchor(extract_windows_title_anchor(probe.title))
+                    exact = [(wk, bo) for wk, bo in win_hits if (wk[4], wk[5]) == cur_anchor]
+                    if len(exact) == 1 and (exact[0][1] <= 0.0 or now_mono >= exact[0][1]):
+                        matched_key = exact[0][0]
                 if clear_backoff_keys:
                     with self._dp_lock:
                         for ck in clear_backoff_keys:

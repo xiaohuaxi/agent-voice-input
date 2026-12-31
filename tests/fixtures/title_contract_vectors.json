@@ -1093,5 +1093,97 @@
       "b": "",
       "match": false
     }
+  ],
+  "token_equivalence_pairs": [
+    {
+      "id": "equiv_8hex_to_full_uuidv4_v8",
+      "a": "f1beb941",
+      "b": "f1beb941-1111-4222-8333-444444444444",
+      "equivalent": true
+    },
+    {
+      "id": "equiv_full_uuidv4_to_8hex_v9",
+      "a": "f1beb941-1111-4222-9333-444444444444",
+      "b": "f1beb941",
+      "equivalent": true
+    },
+    {
+      "id": "equiv_8hex_to_trunc20_uuidv4_va",
+      "a": "f1beb941",
+      "b": "f1beb941-1111-4222-a",
+      "equivalent": true
+    },
+    {
+      "id": "equiv_trunc20_uuidv4_vb_to_8hex",
+      "a": "f1beb941-1111-4222-b",
+      "b": "f1beb941",
+      "equivalent": true
+    },
+    {
+      "id": "equiv_mixed_case_ws_uuidv4",
+      "a": " F1BEB941 ",
+      "b": "f1beb941-AAAA-4BBB-A333-444444444444",
+      "equivalent": true
+    },
+    {
+      "id": "equiv_reject_trunc19_uuidv4",
+      "a": "f1beb941",
+      "b": "f1beb941-1111-4222-",
+      "equivalent": false
+    },
+    {
+      "id": "equiv_reject_variant5_uuidv4",
+      "a": "f1beb941",
+      "b": "f1beb941-1111-4222-5333-444444444444",
+      "equivalent": false
+    },
+    {
+      "id": "equiv_reject_variantc_uuidv4",
+      "a": "f1beb941",
+      "b": "f1beb941-1111-4222-c333-444444444444",
+      "equivalent": false
+    },
+    {
+      "id": "equiv_reject_8hex_to_uuidv7",
+      "a": "0196f3a8",
+      "b": "0196f3a8-1234-7abc-9def-0123456789ab",
+      "equivalent": false
+    },
+    {
+      "id": "equiv_reject_uuidv7_to_8hex",
+      "a": "0196f3a8-1234-7abc-9def-0123456789ab",
+      "b": "0196f3a8",
+      "equivalent": false
+    },
+    {
+      "id": "equiv_reject_6hex_to_uuidv4",
+      "a": "f1beb9",
+      "b": "f1beb941-1111-4222-8333-444444444444",
+      "equivalent": false
+    },
+    {
+      "id": "equiv_reject_prefix_mismatch_uuidv4",
+      "a": "deadbeef",
+      "b": "f1beb941-1111-4222-8333-444444444444",
+      "equivalent": false
+    },
+    {
+      "id": "equiv_exact_8hex_still_true",
+      "a": "a1b2c3d4",
+      "b": "A1B2C3D4",
+      "equivalent": true
+    },
+    {
+      "id": "equiv_full_vs_trunc_uuidv7_still_true",
+      "a": "0196f3a8-1234-7abc-9def-0123456789ab",
+      "b": "0196f3a8-1234-7abc-9",
+      "equivalent": true
+    },
+    {
+      "id": "equiv_empty_rejected",
+      "a": "",
+      "b": "f1beb941-1111-4222-8333-444444444444",
+      "equivalent": false
+    }
   ]
 }
