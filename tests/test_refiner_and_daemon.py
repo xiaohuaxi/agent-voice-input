@@ -8348,6 +8348,172 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
             finally:
                 daemon.close()
 
+    def test_wsl_wasapi_startup_reopen_count_diag_success_and_failure(self) -> None:
+        import base64
+        import struct
+        from agent_voice_input.audio_proc import pack_pcm16_mono_wav
+        from agent_voice_input.config import AudioConfig, HotkeyConfig, RefinerConfig
+        from agent_voice_input.diagnose import DIAG_FILENAME
+        from agent_voice_input.platform_wsl import WslPlatform
+
+        voiced_wav = pack_pcm16_mono_wav(struct.pack("<6400h", *([6000 if (i % 8 < 4) else -6000 for i in range(6400)])))
+        voiced_b64 = base64.b64encode(voiced_wav).decode("ascii")
+        mock_shim_code = (
+            "import json, sys\n"
+            "for _s in (sys.stdin, sys.stdout):\n"
+            "    if hasattr(_s, 'reconfigure'):\n"
+            "        _s.reconfigure(encoding='utf-8')\n"
+            "def emit(obj):\n"
+            "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            f"VOICED_B64 = {voiced_b64!r}\n"
+            "emit({'event': 'ready', 'ui_culture': 'en-US'})\n"
+            "mode = ['ok_reopen']\n"
+            "for raw in iter(sys.stdin.readline, ''):\n"
+            "    if not raw.strip():\n"
+            "        continue\n"
+            "    msg = json.loads(raw)\n"
+            "    op = msg.get('cmd')\n"
+            "    seq = int(msg.get('seq_id') or 0)\n"
+            "    if op == 'set_mode':\n"
+            "        mode[0] = str(msg.get('mode') or '')\n"
+            "        emit({'type': 'reply', 'reply': 'set_mode', 'seq_id': seq, 'ok': True})\n"
+            "    elif op == 'rec_start':\n"
+            "        m = mode[0]\n"
+            "        if m == 'ok_reopen':\n"
+            "            emit({'type': 'reply', 'reply': 'rec_start', 'seq_id': seq, 'ok': True, 'rec_error': '', 'startup_reopen_count': 1})\n"
+            "        elif m == 'ok_clean':\n"
+            "            emit({'type': 'reply', 'reply': 'rec_start', 'seq_id': seq, 'ok': True, 'rec_error': ''})\n"
+            "        elif m == 'fail_reopen':\n"
+            "            emit({'type': 'reply', 'reply': 'rec_start', 'seq_id': seq, 'ok': False, 'rec_error': 'mic_busy:wasapi_startup_no_frames', 'startup_reopen_count': 1})\n"
+            "        elif m == 'ok_bad_types':\n"
+            "            emit({'type': 'reply', 'reply': 'rec_start', 'seq_id': seq, 'ok': True, 'rec_error': '', 'startup_reopen_count': True})\n"
+            "        else:\n"
+            "            emit({'type': 'reply', 'reply': 'rec_start', 'seq_id': seq, 'ok': False, 'rec_error': 'mic_busy:wasapi_startup_no_frames', 'startup_reopen_count': 0})\n"
+            "    elif op == 'rec_stop':\n"
+            "        emit({'type': 'reply', 'reply': 'rec_stop', 'seq_id': seq, 'ok': True, 'rec_gen': int(msg.get('rec_gen') or 0), 'pcm_bytes': 12800, 'wav_b64': VOICED_B64, 'rec_error': ''})\n"
+            "    elif op == 'paste':\n"
+            "        emit({'type': 'reply', 'reply': 'paste', 'seq_id': seq, 'ok': True, 'pasted': True, 'clipboard': False, 'reason': 'ok', 'fg_process': 'WindowsTerminal'})\n"
+            "    elif op == 'fg_window':\n"
+            "        emit({'type': 'reply', 'reply': 'fg_window', 'seq_id': seq, 'ok': True, 'hwnd': 77, 'pid': 123, 'process': 'WindowsTerminal', 'title': 'codex'})\n"
+            "    elif op == 'key_state':\n"
+            "        emit({'type': 'reply', 'reply': 'key_state', 'seq_id': seq, 'ok': True, 'hotkey_held': False})\n"
+            "    elif op == 'quit':\n"
+            "        break\n"
+            "    else:\n"
+            "        emit({'type': 'reply', 'reply': op, 'seq_id': seq, 'ok': True})\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            cfg = Config(
+                hotkey=HotkeyConfig(trigger_mode="tap_toggle", debounce_ms=0),
+                audio=AudioConfig(wsl_source="auto", tail_drain_sec=0.0, beep=False),
+                refiner=RefinerConfig(provider="off"),
+            )
+            wplat = WslPlatform(
+                cfg,
+                env=_win_isolated_os_env({"HOME": td}),
+                shim_cmd_factory=lambda: [sys.executable, "-X", "utf8", "-u", "-c", mock_shim_code],
+            )
+            wplat._primary_winmm = True
+            wplat._use_winmm = True
+            pulse_called = False
+
+            def _forbid_pulse(*_a: object, **_k: object) -> None:
+                nonlocal pulse_called
+                pulse_called = True
+                raise AssertionError("PulseAudio fallback must not run on WASAPI startup reopen failure")
+
+            wplat._ff_rec.start = _forbid_pulse  # type: ignore[method-assign]
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td},
+                runtime_dir=rt,
+                platform=wplat,
+                asr_provider=_FakeAsr("hello world"),
+                refiner=create_refiner(cfg),
+                tracker=_isolated_tracker(rt),
+            )
+            win = ForegroundWindow(77, "WindowsTerminal", "codex")
+            try:
+                # 1) ok=True with startup_reopen_count=1 -> diag.jsonl records startup_reopen_count=1
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                self.assertEqual(wplat.startup_stats(), {"reopen_count": 1})
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(
+                            lambda: daemon.state == "idle" and daemon._active_workers == 0 and not daemon._pipeline_tasks,
+                            timeout=3.0,
+                        )
+                    )
+
+                # 2) ok=False with startup_reopen_count=1 -> exception carries attribute -> diag.jsonl records 1, no PulseAudio fallback
+                wplat._shim_rpc({"cmd": "set_mode", "mode": "fail_reopen"}, timeout_sec=2.0)
+                daemon._last_trigger_ts = -1e9
+                r_fail = daemon.handle_trigger("toggle", win)
+                self.assertFalse(r_fail["ok"])
+                self.assertEqual(r_fail.get("skipped_reason"), "mic_no_stream")
+                self.assertFalse(pulse_called)
+
+                # 3) ok=True without startup_reopen_count -> omitted sparsely (no leak from prior utterances)
+                wplat._shim_rpc({"cmd": "set_mode", "mode": "ok_clean"}, timeout_sec=2.0)
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                self.assertEqual(wplat.startup_stats(), {})
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(
+                            lambda: daemon.state == "idle" and daemon._active_workers == 0 and not daemon._pipeline_tasks,
+                            timeout=3.0,
+                        )
+                    )
+
+                # 4) ok=True with invalid boolean startup_reopen_count -> ignored/omitted
+                wplat._shim_rpc({"cmd": "set_mode", "mode": "ok_bad_types"}, timeout_sec=2.0)
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                self.assertEqual(wplat.startup_stats(), {})
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", win)["ok"])
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(
+                            lambda: daemon.state == "idle" and daemon._active_workers == 0 and not daemon._pipeline_tasks,
+                            timeout=3.0,
+                        )
+                    )
+
+                # 5) ok=False with startup_reopen_count=0 -> omitted sparsely
+                wplat._shim_rpc({"cmd": "set_mode", "mode": "fail_zero"}, timeout_sec=2.0)
+                daemon._last_trigger_ts = -1e9
+                r_fail0 = daemon.handle_trigger("toggle", win)
+                self.assertFalse(r_fail0["ok"])
+                self.assertFalse(pulse_called)
+            finally:
+                daemon.close()
+
+            lines = [
+                json.loads(ln)
+                for ln in (rt / DIAG_FILENAME).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(lines), 5)
+            self.assertTrue(lines[0]["ok"])
+            self.assertEqual(lines[0]["startup_reopen_count"], 1)
+            self.assertFalse(lines[1]["ok"])
+            self.assertEqual(lines[1]["skipped_reason"], "mic_no_stream")
+            self.assertEqual(lines[1]["startup_reopen_count"], 1)
+            self.assertTrue(lines[2]["ok"])
+            self.assertNotIn("startup_reopen_count", lines[2])
+            self.assertTrue(lines[3]["ok"])
+            self.assertNotIn("startup_reopen_count", lines[3])
+            self.assertFalse(lines[4]["ok"])
+            self.assertNotIn("startup_reopen_count", lines[4])
+
     def test_v091_noop_passthrough_telemetry_openrouter_refiner_cache_and_pipeline_single_hop(self) -> None:
         from unittest import mock
         from agent_voice_input import prompts

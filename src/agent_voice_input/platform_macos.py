@@ -96,6 +96,10 @@ MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
 MACOS_STARTUP_NONZERO_TIMEOUT_SEC: float = 1.2
 MACOS_STARTUP_HUD_DELAY_SEC: float = 1.0
 MACOS_REC_BUSY_WAIT_TIMEOUT_SEC: float = 7.0
+MACOS_STARTUP_REOPEN_GRACE_SEC: float = 0.4
+MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC: float = 2.5
+MACOS_STARTUP_REOPEN_MAX: int = 1
+MACOS_STARTUP_REOPEN_AUDIO_QUERY_TIMEOUT_SEC: float = 0.5
 # Shared ceiling for one get_foreground_window() probe chain (strictly < 4.0s daemon origin timeout).
 MACOS_FG_PROBE_BUDGET_SEC: float = 3.7
 # Split Swift native paste validity (2.8s) from Python RPC confirmation window (5.0s).
@@ -1455,6 +1459,7 @@ class _MacRecSession:
         self.pending_exit: bool = False
         self.force_lost_reason: str = ""
         self.respawn_used: bool = False
+        self.startup_reopen_count: int = 0
         self.start_ts: float = time.monotonic()
 
 
@@ -1622,14 +1627,24 @@ class MacOSPlatform(JsonlShimMixin):
                 return dict(raw)
         return {}
 
+    @classmethod
+    def _read_session_startup_stats(cls, session: _MacRecSession) -> dict[str, Any]:
+        stats = cls._read_recorder_startup_stats(session.initial_rec)
+        if session.startup_reopen_count > 0:
+            stats["reopen_count"] = session.startup_reopen_count
+        return stats
+
     def startup_stats(self) -> dict[str, Any]:
         """Return a read-only startup timing/deadzone snapshot for the active or latest capture."""
         with self._rec_cond:
             s = self._cur_session
             rec = s.initial_rec if (s is not None and not s.aborted) else None
+            reopen_cnt = s.startup_reopen_count if (s is not None and not s.aborted) else 0
             cached = dict(self._last_startup_stats)
         if rec is not None:
             live = self._read_recorder_startup_stats(rec)
+            if reopen_cnt > 0:
+                live["reopen_count"] = reopen_cnt
             if live:
                 return live
         return cached
@@ -3453,6 +3468,65 @@ class MacOSPlatform(JsonlShimMixin):
                 return True, bool(self._has_audio_input), cur_ver
             return False, bool(self._has_audio_input), cur_ver
 
+    def _snapshot_audio_gate_from_live(
+        self,
+        live_st: dict[str, Any] | None,
+    ) -> tuple[bool, dict[str, Any], str, str, bool, set[str]]:
+        """Evaluate live or cached CoreAudio snapshot and enforce fail-fast input/permission gates.
+
+        Must be called strictly outside ``_rec_cond`` and ``_audio_cache_lock``.
+        """
+        if live_st is not None:
+            eff_st: dict[str, Any] = live_st
+            known = True
+            hal_ok = bool(live_st.get("hal_ok", True))
+            has_in = bool(live_st.get("has_input", True))
+            def_uid = str(live_st.get("default_uid") or "").strip()
+            def_name = str(live_st.get("default_name") or "").strip()
+            def_uniq = bool(live_st.get("default_name_unique", False))
+            alive = {str(u).strip() for u in (live_st.get("alive_uids") or []) if str(u).strip()}
+        else:
+            with self._audio_cache_lock:
+                known = self._audio_status_known
+                hal_ok = self._hal_ok
+                list_complete = self._list_complete
+                has_in = self._has_audio_input
+                def_uid = self._default_input_uid
+                def_name = self._default_input_name
+                def_uniq = self._default_input_name_unique and hal_ok and list_complete
+                alive = set(self._alive_input_uids)
+                eff_st = (
+                    {
+                        "hal_ok": hal_ok,
+                        "list_complete": list_complete,
+                        "has_input": has_in,
+                        "mic_auth": self._mic_auth,
+                        "has_graphic_session": self._has_graphic_session,
+                        "is_remote_session": self._is_remote_session,
+                    }
+                    if known
+                    else {}
+                )
+        if known and hal_ok and not has_in:
+            self.last_audio_error = "coreaudio_no_input_device"
+            raise NoMicrophoneError("no microphone input device available on macOS")
+        if (perm_err := classify_macos_mic_permission(eff_st, self.env)) is not None:
+            self.last_audio_error = "macos_mic_permission"
+            raise perm_err
+        if known and not has_in:
+            self.last_audio_error = "coreaudio_no_input_device"
+            raise NoMicrophoneError("no microphone input device available on macOS")
+        return known, eff_st, def_uid, def_name, def_uniq, alive
+
+    def _should_consider_startup_reopen(self, rec: Any) -> bool:
+        stats = self._read_recorder_startup_stats(rec)
+        if not (bool(stats.get("nonzero_timeout")) and stats.get("deadzone_ms") is None):
+            return False
+        if not getattr(rec, "is_running", False):
+            return False
+        last_ts = float(getattr(rec, "last_chunk_ts", 0.0) or 0.0)
+        return last_ts > 0.0 and (time.monotonic() - last_ts) < 0.5
+
     def start_recording(
         self,
         runtime_dir: Path,
@@ -3501,6 +3575,8 @@ class MacOSPlatform(JsonlShimMixin):
         locked_name_unique = False
         had_locked_uid_in_alive = False
         initial_mic_auth = ""
+        init_is_remote_session: bool | None = None
+        init_has_graphic_session: bool | None = None
         is_default_dev = self.audio_dev.lstrip(":").strip().lower() in ("", "default")
         if not self._shim_disabled and not self._closed:
             live_st = self._query_live_audio_status(timeout_sec=0.8, cancel_token=cancel_token)
@@ -3509,49 +3585,18 @@ class MacOSPlatform(JsonlShimMixin):
             with self._rec_cond:
                 if self._closed or self._rec_gen != start_gen:
                     return
-            if live_st is not None:
-                eff_st: dict[str, Any] = live_st
-                known = True
-                hal_ok = bool(live_st.get("hal_ok", True))
-                has_in = bool(live_st.get("has_input", True))
-                def_uid = str(live_st.get("default_uid") or "").strip()
-                def_name = str(live_st.get("default_name") or "").strip()
-                def_uniq = bool(live_st.get("default_name_unique", False))
-                init_alive = {str(u).strip() for u in (live_st.get("alive_uids") or []) if str(u).strip()}
-            else:
-                with self._audio_cache_lock:
-                    known = self._audio_status_known
-                    hal_ok = self._hal_ok
-                    list_complete = self._list_complete
-                    has_in = self._has_audio_input
-                    def_uid = self._default_input_uid
-                    def_name = self._default_input_name
-                    def_uniq = self._default_input_name_unique and hal_ok and list_complete
-                    init_alive = set(self._alive_input_uids)
-                    eff_st = (
-                        {
-                            "hal_ok": hal_ok,
-                            "list_complete": list_complete,
-                            "has_input": has_in,
-                            "mic_auth": self._mic_auth,
-                            "has_graphic_session": self._has_graphic_session,
-                            "is_remote_session": self._is_remote_session,
-                        }
-                        if known
-                        else {}
-                    )
-            if known and hal_ok and not has_in:
-                self.last_audio_error = "coreaudio_no_input_device"
-                raise NoMicrophoneError("no microphone input device available on macOS")
-            if (perm_err := classify_macos_mic_permission(eff_st, self.env)) is not None:
-                self.last_audio_error = "macos_mic_permission"
-                raise perm_err
-            if known and not has_in:
-                self.last_audio_error = "coreaudio_no_input_device"
-                raise NoMicrophoneError("no microphone input device available on macOS")
+            known, eff_st, def_uid, def_name, def_uniq, init_alive = (
+                self._snapshot_audio_gate_from_live(live_st)
+            )
             if known:
                 has_known_input = True
                 initial_mic_auth = str(eff_st.get("mic_auth") or "").strip().lower()
+                raw_remote = eff_st.get("is_remote_session")
+                if isinstance(raw_remote, bool):
+                    init_is_remote_session = raw_remote
+                raw_gui = eff_st.get("has_graphic_session")
+                if isinstance(raw_gui, bool):
+                    init_has_graphic_session = raw_gui
                 if is_default_dev:
                     locked_uid = def_uid
                     locked_name = def_name
@@ -3594,23 +3639,76 @@ class MacOSPlatform(JsonlShimMixin):
             )
             self._spawning_recs[start_gen] = rec_obj
 
-        def _abort_on_cancel(
-            s: _MacRecSession = session,
-            r: Any = rec_obj,
-        ) -> None:
-            try:
-                self._abort_recorder(r)
-            except Exception:
-                pass
+        # Race 1 guard: buffer Attempt 0 silence alerts (incl. burst all_zero) until rec_1 is kept or replaced.
+        defer_silence = isinstance(rec_obj, FfmpegWavRecorder) and not is_loopback
+        flushing_silence = False
+        deferred_silence_state = ""
+
+        def _make_silence_cb(target_rec: Any, *, gated: bool) -> Callable[[str], None]:
+            def _cb(st: str, s: _MacRecSession = session, r: Any = target_rec) -> None:
+                nonlocal deferred_silence_state
+                with self._rec_cond:
+                    if (
+                        self._closed
+                        or self._rec_gen != s.gen
+                        or not s.active
+                        or s.aborted
+                        or s.rec is not r
+                    ):
+                        return
+                    if gated and defer_silence:
+                        if st == "active":
+                            deferred_silence_state = "active" if flushing_silence else ""
+                        else:
+                            deferred_silence_state = st
+                        return
+                    seq_cb = s.daemon_seq_id
+                invoke_silence_alert_callback(self._silence_alert_cb, seq_cb, st)
+
+            return _cb
+
+        def _flush_deferred_silence() -> None:
+            nonlocal defer_silence, flushing_silence, deferred_silence_state
+            while True:
+                with self._rec_cond:
+                    if (
+                        self._closed
+                        or self._rec_gen != start_gen
+                        or not session.active
+                        or session.aborted
+                    ):
+                        deferred_silence_state = ""
+                        defer_silence = False
+                        flushing_silence = False
+                        return
+                    pending_st = deferred_silence_state
+                    deferred_silence_state = ""
+                    if not pending_st:
+                        defer_silence = False
+                        flushing_silence = False
+                        return
+                    flushing_silence = True
+                    seq_cb = session.daemon_seq_id
+                invoke_silence_alert_callback(self._silence_alert_cb, seq_cb, pending_st)
+
+        # Race 3 guard: dynamically target current session.rec on cancel instead of stale rec_1.
+        def _abort_on_cancel(s: _MacRecSession = session) -> None:
             with self._rec_cond:
+                cur_r = s.rec
                 s.active = False
                 s.aborted = True
                 if self._cur_session is s:
                     self._cur_session = None
                 self._rec_cond.notify_all()
+            if cur_r is not None:
+                try:
+                    self._abort_recorder(cur_r)
+                except Exception:
+                    pass
 
         # Spawn and verify FFmpeg completely outside _rec_cond and _audio_cache_lock.
         startup_timeout = 15.0 if initial_mic_auth == "not_determined" else MACOS_FFMPEG_STARTUP_TIMEOUT_SEC
+        overall_deadline = time.monotonic() + startup_timeout
         start_exc: BaseException | None = None
         cancel_ctx = (
             cancel_token.on_cancel(_abort_on_cancel)
@@ -3626,23 +3724,240 @@ class MacOSPlatform(JsonlShimMixin):
                     "startup_timeout_sec": startup_timeout,
                     "stall_timeout_sec": 1.2,
                     "has_known_input": has_known_input,
-                    "on_unexpected_exit": lambda s=session: self._on_ffmpeg_unexpected_exit(s),
+                    "on_unexpected_exit": lambda s=session, r=rec_obj: self._on_ffmpeg_unexpected_exit(s, r),
                     "on_level": self._on_recorder_level,
                 }
-                if isinstance(session.rec, FfmpegWavRecorder) and not is_loopback:
-                    start_kw["on_silence_state"] = (
-                        lambda st, s=session: self._on_recorder_silence_state(s, st)
-                    )
+                if isinstance(rec_obj, FfmpegWavRecorder) and not is_loopback:
+                    start_kw["on_silence_state"] = _make_silence_cb(rec_obj, gated=True)
                     start_kw["silence_floor_dbfs"] = float(self.cfg.audio.floor_dbfs)
                     start_kw["startup_nonzero_timeout_sec"] = MACOS_STARTUP_NONZERO_TIMEOUT_SEC
                     start_kw["trim_leading_zeros"] = True
-                session.rec.start(
+                rec_obj.start(
                     "avfoundation",
                     f":{self.audio_dev}",
                     runtime_dir,
                     self.env,
                     **start_kw,
                 )
+
+                # Single-shot soft reopen when Attempt 0 degrades on an active all-zero AVFoundation stream.
+                can_eval_reopen = (
+                    not is_loopback
+                    and isinstance(rec_obj, FfmpegWavRecorder)
+                    and initial_mic_auth != "not_determined"
+                    and init_is_remote_session is not True
+                    and init_has_graphic_session is not False
+                    and MACOS_STARTUP_REOPEN_MAX > 0
+                    and self._should_consider_startup_reopen(rec_obj)
+                    and (overall_deadline - time.monotonic()) >= MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC
+                )
+                if can_eval_reopen:
+                    now_eval = time.monotonic()
+                    grace_deadline = min(
+                        now_eval + MACOS_STARTUP_REOPEN_GRACE_SEC,
+                        overall_deadline - MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC,
+                    )
+                    new_locked_uid = ""
+                    new_locked_name = ""
+                    new_locked_name_unique = False
+                    new_had_locked_uid_in_alive = False
+                    keep_existing = False
+
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
+                    rpc_budget = min(
+                        MACOS_STARTUP_REOPEN_AUDIO_QUERY_TIMEOUT_SEC,
+                        max(0.05, overall_deadline - time.monotonic() - MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC),
+                    )
+                    re_live_st = (
+                        self._query_live_audio_status(timeout_sec=rpc_budget, cancel_token=cancel_token)
+                        if (not self._shim_disabled and not self._closed)
+                        else None
+                    )
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
+                    with self._rec_cond:
+                        keep_existing = (
+                            self._closed
+                            or self._rec_gen != start_gen
+                            or self._pending_stop_gen == start_gen
+                            or session.aborted
+                            or session.rec is not rec_obj
+                        )
+                    if not keep_existing:
+                        re_known, _re_eff_st, re_def_uid, re_def_name, re_def_uniq, re_alive = (
+                            self._snapshot_audio_gate_from_live(re_live_st)
+                        )
+                        if is_default_dev and re_known and re_def_uid and re_def_uid != locked_uid:
+                            new_locked_uid = re_def_uid
+                            new_locked_name = re_def_name
+                            new_locked_name_unique = re_def_uniq
+                            new_had_locked_uid_in_alive = bool(re_def_uid in re_alive)
+                        else:
+                            disc_re, has_in_re, _ = self._check_selected_input_disconnected(
+                                locked_uid=locked_uid,
+                                had_locked_uid_in_alive=had_locked_uid_in_alive,
+                                has_known_input=has_known_input,
+                            )
+                            if disc_re:
+                                self.last_audio_error = "coreaudio_device_disconnected"
+                                if not has_in_re:
+                                    raise NoMicrophoneError("no microphone input device available on macOS")
+                                raise MicrophoneUnavailableError(
+                                    "selected microphone disconnected before capture start",
+                                    reason_code="mic_unavailable",
+                                    hud_state="mic_unavailable",
+                                )
+
+                    if not keep_existing:
+                        with self._rec_cond:
+                            burst_all_zero = deferred_silence_state == "all_zero"
+                        if not burst_all_zero:
+                            while True:
+                                if not self._should_consider_startup_reopen(rec_obj):
+                                    keep_existing = True
+                                    break
+                                rem_grace = grace_deadline - time.monotonic()
+                                if rem_grace <= 0.0:
+                                    break
+                                with self._rec_cond:
+                                    if (
+                                        (cancel_token is not None and cancel_token.is_cancelled())
+                                        or self._closed
+                                        or self._rec_gen != start_gen
+                                        or self._pending_stop_gen == start_gen
+                                        or session.aborted
+                                        or session.rec is not rec_obj
+                                    ):
+                                        keep_existing = True
+                                        break
+                                    self._rec_cond.wait(timeout=min(0.02, rem_grace))
+                            if cancel_token is not None:
+                                cancel_token.checkpoint()
+
+                    if not keep_existing:
+                        if (
+                            not self._should_consider_startup_reopen(rec_obj)
+                            or (overall_deadline - time.monotonic()) < MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC
+                        ):
+                            keep_existing = True
+
+                    rec_2: Any = None
+                    if not keep_existing:
+                        with self._rec_cond:
+                            if (
+                                (cancel_token is not None and cancel_token.is_cancelled())
+                                or self._closed
+                                or self._rec_gen != start_gen
+                                or self._pending_stop_gen == start_gen
+                                or session.aborted
+                                or session.rec is not rec_obj
+                            ):
+                                keep_existing = True
+                            else:
+                                rec_2 = self._new_recorder()
+                                if rec_2 is rec_obj:
+                                    keep_existing = True
+                        if cancel_token is not None:
+                            cancel_token.checkpoint()
+
+                    if not keep_existing:
+                        # Order Y: stop rec_1 cleanly outside _rec_cond (never abort() first so
+                        # _stopping=True and callbacks clear before termination), keeping
+                        # _spawning_recs[start_gen] registered until single-point arbitration.
+                        old_wav = rec_obj.stop(drain_sec=0.0)
+                        reopen_action = "start_rec2"
+                        with self._rec_cond:
+                            if cancel_token is not None and cancel_token.is_cancelled():
+                                reopen_action = "cancelled"
+                                session.active = False
+                                session.aborted = True
+                                deferred_silence_state = ""
+                                defer_silence = False
+                                self._spawning_recs.pop(start_gen, None)
+                                self._rec_cond.notify_all()
+                            elif self._closed or self._rec_gen != start_gen or session.aborted:
+                                reopen_action = "aborted"
+                                session.active = False
+                                session.aborted = True
+                                deferred_silence_state = ""
+                                defer_silence = False
+                                self._spawning_recs.pop(start_gen, None)
+                                self._rec_cond.notify_all()
+                            elif self._pending_stop_gen == start_gen:
+                                reopen_action = "pending_stop"
+                                if len(old_wav) > 44:
+                                    session.pcm.extend(old_wav[44:])
+                                session.active = False
+                                self._cur_session = session
+                                self._last_startup_stats = self._read_session_startup_stats(session)
+                                deferred_silence_state = ""
+                                defer_silence = False
+                                self._spawning_recs.pop(start_gen, None)
+                                self._rec_cond.notify_all()
+                            else:
+                                rem_after_stop = overall_deadline - time.monotonic()
+                                if rem_after_stop < 0.02:
+                                    reopen_action = "budget_exhausted"
+                                    session.active = False
+                                    session.aborted = True
+                                    deferred_silence_state = ""
+                                    defer_silence = False
+                                    self._spawning_recs.pop(start_gen, None)
+                                    self._rec_cond.notify_all()
+                                else:
+                                    session.rec = rec_2
+                                    session.initial_rec = rec_2
+                                    session.startup_reopen_count = 1
+                                    if is_default_dev and new_locked_uid:
+                                        locked_uid = new_locked_uid
+                                        locked_name = new_locked_name
+                                        locked_name_unique = new_locked_name_unique
+                                        had_locked_uid_in_alive = new_had_locked_uid_in_alive
+                                        session.active_uid = locked_uid
+                                        session.active_name = locked_name
+                                        session.active_name_unique = locked_name_unique
+                                    deferred_silence_state = ""
+                                    defer_silence = False
+                                    self._spawning_recs[start_gen] = rec_2
+                                    self._rec_cond.notify_all()
+
+                        if reopen_action == "cancelled":
+                            assert cancel_token is not None
+                            cancel_token.checkpoint()
+                            raise OperationCancelled("cancelled")  # pragma: no cover - defensive
+                        if reopen_action in ("aborted", "pending_stop"):
+                            return
+                        if reopen_action == "budget_exhausted":
+                            self.last_audio_error = "macos_startup_reopen_budget_exhausted"
+                            raise MicrophoneUnavailableError(
+                                "microphone startup budget exhausted during reopen",
+                                reason_code="mic_no_stream",
+                                hud_state="mic_no_stream",
+                            )
+
+                        if cancel_token is not None:
+                            cancel_token.checkpoint()
+                        start_kw_2: dict[str, Any] = {
+                            "verify_startup": True,
+                            "startup_timeout_sec": max(0.02, overall_deadline - time.monotonic()),
+                            "stall_timeout_sec": 1.2,
+                            "has_known_input": has_known_input,
+                            "on_unexpected_exit": lambda s=session, r=rec_2: self._on_ffmpeg_unexpected_exit(s, r),
+                            "on_level": self._on_recorder_level,
+                        }
+                        if isinstance(rec_2, FfmpegWavRecorder) and not is_loopback:
+                            start_kw_2["on_silence_state"] = _make_silence_cb(rec_2, gated=False)
+                            start_kw_2["silence_floor_dbfs"] = float(self.cfg.audio.floor_dbfs)
+                            start_kw_2["startup_nonzero_timeout_sec"] = MACOS_STARTUP_NONZERO_TIMEOUT_SEC
+                            start_kw_2["trim_leading_zeros"] = True
+                        rec_2.start(
+                            "avfoundation",
+                            f":{self.audio_dev}",
+                            runtime_dir,
+                            self.env,
+                            **start_kw_2,
+                        )
         except BaseException as exc:
             start_exc = exc
 
@@ -3654,16 +3969,20 @@ class MacOSPlatform(JsonlShimMixin):
             with self._rec_cond:
                 session.active = False
                 session.aborted = True
+                deferred_silence_state = ""
+                defer_silence = False
                 if self._cur_session is session:
                     self._cur_session = None
                 aborted_or_closed = self._closed or self._rec_gen != start_gen
+            # Always stop any live recorder outside _rec_cond BEFORE clearing _spawning_recs
+            # (covers live rec_1 when CoreAudio/permission recheck fails after Attempt 0 returned).
+            try:
+                session.rec.stop(drain_sec=0.0)
+            finally:
+                with self._rec_cond:
+                    self._spawning_recs.pop(start_gen, None)
+                    self._rec_cond.notify_all()
             if is_token_cancel or aborted_or_closed:
-                try:
-                    session.rec.stop(drain_sec=0.0)
-                finally:
-                    with self._rec_cond:
-                        self._spawning_recs.pop(start_gen, None)
-                        self._rec_cond.notify_all()
                 if is_token_cancel:
                     if isinstance(start_exc, OperationCancelled):
                         raise start_exc
@@ -3671,17 +3990,20 @@ class MacOSPlatform(JsonlShimMixin):
                     cancel_token.checkpoint()
                     raise OperationCancelled("cancelled")  # pragma: no cover - defensive
                 return
-            with self._rec_cond:
-                self._spawning_recs.pop(start_gen, None)
-                self._rec_cond.notify_all()
+            exc_to_raise: BaseException = start_exc
             if session.initial_mic_auth == "not_determined":
                 post_st = self._query_live_audio_status(timeout_sec=0.6, cancel_token=cancel_token)
                 if cancel_token is not None:
                     cancel_token.checkpoint()
                 if (perm_err := classify_macos_mic_permission(post_st, self.env)) is not None:
                     self.last_audio_error = "macos_mic_permission"
-                    raise perm_err from None
-            self.last_audio_error = session.rec.diagnostic_summary()
+                    exc_to_raise = perm_err
+            if exc_to_raise is start_exc and not self.last_audio_error:
+                self.last_audio_error = session.rec.diagnostic_summary()
+            if session.startup_reopen_count > 0 and isinstance(exc_to_raise, Exception):
+                setattr(exc_to_raise, "startup_reopen_count", session.startup_reopen_count)
+            if exc_to_raise is not start_exc:
+                raise exc_to_raise from None
             raise start_exc
 
         # Phase 2: re-check audio cache outside _rec_cond, then atomically commit or abort under _rec_cond.
@@ -3693,7 +4015,7 @@ class MacOSPlatform(JsonlShimMixin):
         cancelled_post = False
         disc_post = False
         has_in_post = True
-        init_startup_stats = self._read_recorder_startup_stats(session.initial_rec)
+        init_startup_stats = self._read_session_startup_stats(session)
         while True:
             disc_post, has_in_post, ver_post = self._check_selected_input_disconnected(
                 locked_uid=locked_uid,
@@ -3706,6 +4028,8 @@ class MacOSPlatform(JsonlShimMixin):
                 if cancelled_post or stale_or_closed or disc_post:
                     session.active = False
                     session.aborted = True
+                    deferred_silence_state = ""
+                    defer_silence = False
                     break
                 if self._rec_audio_event_ver > ver_post:
                     continue
@@ -3714,6 +4038,9 @@ class MacOSPlatform(JsonlShimMixin):
                 committed = True
                 self._spawning_recs.pop(start_gen, None)
                 pending_stop = self._pending_stop_gen == start_gen
+                if pending_stop:
+                    deferred_silence_state = ""
+                    defer_silence = False
                 self._rec_cond.notify_all()
                 break
 
@@ -3731,15 +4058,20 @@ class MacOSPlatform(JsonlShimMixin):
             if disc_post and not stale_or_closed:
                 self.last_audio_error = "coreaudio_device_disconnected"
                 if not has_in_post:
-                    raise NoMicrophoneError("no microphone input device available on macOS")
-                raise MicrophoneUnavailableError(
-                    "selected microphone disconnected before capture start",
-                    reason_code="mic_unavailable",
-                    hud_state="mic_unavailable",
-                )
+                    err_disc: Exception = NoMicrophoneError("no microphone input device available on macOS")
+                else:
+                    err_disc = MicrophoneUnavailableError(
+                        "selected microphone disconnected before capture start",
+                        reason_code="mic_unavailable",
+                        hud_state="mic_unavailable",
+                    )
+                if session.startup_reopen_count > 0:
+                    setattr(err_disc, "startup_reopen_count", session.startup_reopen_count)
+                raise err_disc
             return
 
         if not pending_stop:
+            _flush_deferred_silence()
             self._start_level_streamer(lambda s=session: s.rec.current_level)
             with self._rec_cond:
                 still_active = (
@@ -3751,17 +4083,34 @@ class MacOSPlatform(JsonlShimMixin):
             if not still_active:
                 self._stop_level_streamer()
 
-    def _on_ffmpeg_unexpected_exit(self, session: _MacRecSession) -> None:
+    def _on_ffmpeg_unexpected_exit(
+        self,
+        session: _MacRecSession,
+        expected_rec: Any = None,
+    ) -> None:
         owns_busy = False
         with self._rec_cond:
+            if expected_rec is not None and session.rec is not expected_rec:
+                return
             if session.busy:
                 if not session.aborted and session.active:
                     session.pending_exit = True
                     self._rec_cond.notify_all()
                 return
-            while session.gen in self._spawning_recs and not session.aborted and not self._closed:
+            while (
+                session.gen in self._spawning_recs
+                and not session.aborted
+                and not self._closed
+                and (expected_rec is None or session.rec is expected_rec)
+            ):
                 self._rec_cond.wait(timeout=0.05)
-            if self._closed or session.aborted or not session.active or self._cur_session is not session:
+            if (
+                self._closed
+                or session.aborted
+                or not session.active
+                or self._cur_session is not session
+                or (expected_rec is not None and session.rec is not expected_rec)
+            ):
                 return
             session.pending_exit = False
             session.busy = True
@@ -4058,7 +4407,7 @@ class MacOSPlatform(JsonlShimMixin):
             seg_wav = session.rec.stop(drain_sec=drain_sec)
         finally:
             self._finish_stopping(stop_tok)
-        final_stats = self._read_recorder_startup_stats(session.initial_rec)
+        final_stats = self._read_session_startup_stats(session)
         if final_stats:
             with self._rec_cond:
                 if self._rec_gen == stop_gen:

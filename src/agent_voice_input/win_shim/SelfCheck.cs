@@ -154,6 +154,23 @@ public static partial class VoiceWinShim {
                 throw new InvalidOperationException("PendingRecStart check 4a: timed-out start not reported ready");
             if (!TryCompletePendingStart(out cSeq, out cOk, out cErr) || cSeq != 780 || cOk || cErr != "mic_busy:wasapi_init_timeout" || s4.Run || _recSess != null || _pendingRecStart != null)
                 throw new InvalidOperationException("PendingRecStart check 4b: timeout completion mismatch");
+
+            // 5. 4-arg overload forwards StartupReopenCount on both success and failure
+            int cReopen;
+            RecSession s5 = new RecSession { RecGen = 305L, Run = true, InitOk = true, InitDone = true, StartupReopenCount = 1 };
+            lock (_recSync) {
+                _pendingRecStart = new PendingRecStart { Session = s5, SeqId = 781, RecGen = 305L, StartTick = Stopwatch.GetTimestamp() };
+            }
+            if (!TryCompletePendingStart(out cSeq, out cOk, out cErr, out cReopen) || cSeq != 781 || !cOk || cReopen != 1)
+                throw new InvalidOperationException("PendingRecStart check 5a: success startup_reopen_count mismatch");
+            lock (_recSync) { _recSess = null; }
+
+            RecSession s6 = new RecSession { RecGen = 306L, Run = true, InitOk = false, InitDone = true, Err = "mic_busy:wasapi_startup_no_frames", StartupReopenCount = 1 };
+            lock (_recSync) {
+                _pendingRecStart = new PendingRecStart { Session = s6, SeqId = 782, RecGen = 306L, StartTick = Stopwatch.GetTimestamp() };
+            }
+            if (!TryCompletePendingStart(out cSeq, out cOk, out cErr, out cReopen) || cSeq != 782 || cOk || cErr != "mic_busy:wasapi_startup_no_frames" || cReopen != 1)
+                throw new InvalidOperationException("PendingRecStart check 5b: failure startup_reopen_count mismatch");
         } finally {
             StopRecStartWatchdog();
             lock (_recSync) {
@@ -161,6 +178,61 @@ public static partial class VoiceWinShim {
                 _recSess = prevSess;
             }
         }
+    }
+
+    public static void RunWasapiStartupReopenSelfCheck() {
+        // 1. Valid 0-frame active-endpoint timeout triggers reopen at threshold >= 1650ms
+        if (!ShouldWasapiStartupReopen(false, false, 0, false, 0L, true, 0, 1650L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected true at exact 1650ms threshold");
+        if (!ShouldWasapiStartupReopen(false, false, 0, false, 0L, true, 0, 4200L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected true with 4200ms remaining");
+
+        // 2. Budget below 1650ms rejects reopen
+        if (ShouldWasapiStartupReopen(false, false, 0, false, 0L, true, 0, 1649L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected false at 1649ms remaining");
+        if (ShouldWasapiStartupReopen(false, false, 0, false, 0L, true, 0, 0L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected false at 0ms remaining");
+
+        // 3. Reopen cap (max 1) rejects second reopen
+        if (ShouldWasapiStartupReopen(false, false, 0, false, 0L, true, 1, 4000L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected false when reopensDone == 1");
+
+        // 4. Loopback, aborted, non-zero PCM, inactive endpoint, missing device id all reject reopen
+        if (ShouldWasapiStartupReopen(true, false, 0, false, 0L, true, 0, 4000L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected false for loopback");
+        if (ShouldWasapiStartupReopen(false, true, 0, false, 0L, true, 0, 4000L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected false when aborted");
+        if (ShouldWasapiStartupReopen(false, false, 0, true, 0L, true, 0, 4000L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected false when endpointInactive");
+        if (ShouldWasapiStartupReopen(false, false, 0, false, 320L, true, 0, 4000L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected false when pcmBytes > 0");
+        if (ShouldWasapiStartupReopen(false, false, 0, false, 0L, false, 0, 4000L))
+            throw new InvalidOperationException("WasapiStartupReopen: expected false when initialDeviceId missing");
+
+        // 5. Any negative HRESULT rejects reopen (invalidated, device in use, access denied, not found)
+        int[] badHrs = new int[] {
+            unchecked((int)0x88890004),
+            unchecked((int)0x8889000A),
+            unchecked((int)0x80070005),
+            unchecked((int)0x80070490)
+        };
+        foreach (int bhr in badHrs) {
+            if (ShouldWasapiStartupReopen(false, false, bhr, false, 0L, true, 0, 4000L))
+                throw new InvalidOperationException("WasapiStartupReopen: expected false for failHr");
+        }
+
+        // 6. Remaining startup budget calculation clamps cleanly at >= 0
+        long swFreq = Stopwatch.Frequency;
+        long baseTick = 10000L;
+        if (ComputeWasapiStartupRemainingMs(baseTick, baseTick) != 6000L)
+            throw new InvalidOperationException("WasapiStartupReopen: remaining at t=0 mismatch");
+        long rem1800 = ComputeWasapiStartupRemainingMs(baseTick, baseTick + (long)(swFreq * 1.8));
+        if (rem1800 < 4195L || rem1800 > 4205L)
+            throw new InvalidOperationException("WasapiStartupReopen: remaining at t=1800ms mismatch");
+        if (ComputeWasapiStartupRemainingMs(baseTick, baseTick + swFreq * 6L) != 0L)
+            throw new InvalidOperationException("WasapiStartupReopen: remaining at t=6000ms must clamp to 0");
+        if (ComputeWasapiStartupRemainingMs(baseTick, baseTick + swFreq * 9L) != 0L)
+            throw new InvalidOperationException("WasapiStartupReopen: remaining past budget must clamp to 0");
     }
 
     private sealed class MemClipStore : IClipStore {
@@ -1873,6 +1945,7 @@ public static partial class VoiceWinShim {
         RunClipStateSelfCheck();
         RunStoppedRecSlotSelfCheck();
         RunPendingRecStartSelfCheck();
+        RunWasapiStartupReopenSelfCheck();
         RunInitialSilenceTrackerSelfCheck();
         RunToastSingleSlotSelfCheck();
         RunPowerResumeSelfCheck();

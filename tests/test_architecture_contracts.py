@@ -2183,12 +2183,45 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         self.assertLess(init_ms, rec_rpc_ms)
         self.assertEqual(wsl_mod.WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC, 6.0)
 
-        # FFmpeg startup timeouts fit inside macOS busy-wait ceiling
+        # WASAPI single-shot startup soft reopen budget & Thread.Sleep prohibition contracts
+        m_probe = re.search(r"WasapiStartupProbeMs\s*=\s*(\d+)L", wasapi_src)
+        m_backoff = re.search(r"WasapiStartupReopenBackoffMs\s*=\s*(\d+)L", wasapi_src)
+        m_min_rem = re.search(r"WasapiStartupReopenMinRemainMs\s*=\s*(\d+)L", wasapi_src)
+        m_max_reopen = re.search(r"WasapiStartupMaxReopens\s*=\s*(\d+)", wasapi_src)
+        self.assertIsNotNone(m_probe)
+        self.assertIsNotNone(m_backoff)
+        self.assertIsNotNone(m_min_rem)
+        self.assertIsNotNone(m_max_reopen)
+        probe_ms = int(m_probe.group(1))  # type: ignore[union-attr]
+        backoff_ms = int(m_backoff.group(1))  # type: ignore[union-attr]
+        min_rem_ms = int(m_min_rem.group(1))  # type: ignore[union-attr]
+        max_reopens = int(m_max_reopen.group(1))  # type: ignore[union-attr]
+        self.assertEqual((probe_ms, backoff_ms, min_rem_ms, max_reopens), (1800, 150, 1500, 1))
+        self.assertLessEqual(probe_ms + backoff_ms + min_rem_ms, first_ms)
+        launch_body = wasapi_src.split("private static RecSession LaunchWasapiRecSession(", 1)[1].split(
+            "public static bool HasPendingRecStartUpdate()", 1
+        )[0]
+        self.assertNotIn("Thread.Sleep", launch_body)
+        self.assertLess(
+            launch_body.index('"mic_busy:wasapi_startup_no_frames"'),
+            launch_body.index("sess.InitOk = true;"),
+        )
+
+        # FFmpeg startup timeouts & macOS soft-reopen budget fit inside macOS busy-wait ceiling
         ff_start_default = float(
             inspect.signature(ffrec_mod.FfmpegWavRecorder.start).parameters["startup_timeout_sec"].default
         )
         self.assertEqual(ff_start_default, 6.0)
         self.assertEqual(mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC, 6.0)
+        self.assertEqual(mac_mod.MACOS_STARTUP_REOPEN_MAX, 1)
+        self.assertEqual(mac_mod.MACOS_STARTUP_REOPEN_GRACE_SEC, 0.4)
+        self.assertEqual(mac_mod.MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC, 2.5)
+        self.assertLess(
+            mac_mod.MACOS_STARTUP_NONZERO_TIMEOUT_SEC
+            + mac_mod.MACOS_STARTUP_REOPEN_GRACE_SEC
+            + mac_mod.MACOS_STARTUP_REOPEN_MIN_REMAIN_SEC,
+            mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC,
+        )
         self.assertLess(ff_start_default, mac_mod.MACOS_REC_BUSY_WAIT_TIMEOUT_SEC)
         self.assertLess(mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC, mac_mod.MACOS_REC_BUSY_WAIT_TIMEOUT_SEC)
 

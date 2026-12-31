@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Cross-platform single-shot microphone startup soft self-healing & `startup_reopen_count` diagnostic metric (`win_shim/WasapiRecorder.cs`, `win_shim/SelfCheck.cs`, `win_shim.ps1`, `platform_win_shim.py`, `platform_macos.py`, `diagnose.py`, `daemon.py`, `daemon_pipeline.py`)**:
+  - **Windows / WSL2 WASAPI**: Added a single in-place startup soft reopen inside the locked `WasapiStartupFirstFrameTimeoutMs = 6000L` budget (`WasapiStartupProbeMs = 1800L`, interruptible `WasapiStartupReopenBackoffMs = 150L`, `WasapiStartupReopenMinRemainMs = 1500L`, requiring `remaining >= 1650L` and non-empty `initialDeviceId`) strictly when `!loopback && initHr == 0 && !initInactive && Pcm.Length == 0`—rebuilding all four COM objects including `IMMDeviceEnumerator` and re-resolving `GetDefaultAudioEndpoint` without `Thread.Sleep` or altering mid-stream `wasapi_stream_stalled` / `(6000, 7000, 8000)` / `(900L, 500L)` constants—and added headless `RunWasapiStartupReopenSelfCheck()` coverage.
+  - **macOS `avfoundation`**: Added a single-shot soft reopen in `MacOSPlatform.start_recording()` (leaving `FfmpegWavRecorder` untouched) when Attempt 0 degrades on a live active all-zero stream with `>= 2.5s` remaining inside the shared `overall_deadline` (`0.4s` merged grace window with lock-free live CoreAudio/permission recheck and burst `all_zero` fast skip, preserving slow-starting Bluetooth headsets and skipping `not_determined`/remote/headless/loopback/reused test doubles), closing all four startup reopen races (Attempt 0 `on_silence_state` gating, lock-free CoreAudio recheck with live-process cleanup on gate errors, Order Y `rec_1.stop(drain_sec=0.0)` + dynamic `_abort_on_cancel` + single-point `_pending_stop_gen`/cancel/budget arbitration, and `expected_rec` identity guards in `_on_ffmpeg_unexpected_exit`).
+  - **Diagnostics**: Added sparse numeric allowlist field `startup_reopen_count` (`> 0` only, omitted when `0`/absent) across both capture-success paths (`startup_stats()["reopen_count"]`, preserved across `stop_recording()` and `recorder_lost`) and capture-start failure paths (exception attribute read by `_handle_capture_failure`), and expanded the macOS all-zero `mic_no_stream` diagnostic string to also mention headset connection/mute state while retaining all existing TCC guidance substrings.
+
 ## [0.33.2] - 2026-12-31
 
 ### Fixed

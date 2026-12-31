@@ -119,7 +119,7 @@ class _FakeStartupPlatform:
 
 class TestDiagnoseStartupFields(unittest.TestCase):
     def test_diagnose_allowlist_and_sanitize_startup_metrics(self) -> None:
-        for k in ("rec_start_ms", "startup_first_byte_ms", "startup_deadzone_ms"):
+        for k in ("rec_start_ms", "startup_first_byte_ms", "startup_deadzone_ms", "startup_reopen_count"):
             self.assertIn(k, _DIAG_NUMERIC_FIELDS)
         self.assertIn("startup_nonzero_timeout", _DIAG_BOOL_FIELDS)
 
@@ -129,6 +129,7 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             "rec_start_ms": 612,
             "startup_first_byte_ms": 180,
             "startup_deadzone_ms": 420,
+            "startup_reopen_count": 1,
             "startup_nonzero_timeout": True,
             "unknown_secret_field": "must_be_dropped",
         }
@@ -136,6 +137,7 @@ class TestDiagnoseStartupFields(unittest.TestCase):
         self.assertEqual(clean["rec_start_ms"], 612)
         self.assertEqual(clean["startup_first_byte_ms"], 180)
         self.assertEqual(clean["startup_deadzone_ms"], 420)
+        self.assertEqual(clean["startup_reopen_count"], 1)
         self.assertIs(clean["startup_nonzero_timeout"], True)
         self.assertNotIn("unknown_secret_field", clean)
 
@@ -144,12 +146,14 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             "rec_start_ms": True,
             "startup_first_byte_ms": "180",
             "startup_deadzone_ms": False,
+            "startup_reopen_count": True,
             "startup_nonzero_timeout": 1,
         }
         clean_bad = _sanitize_diag_record(bad, lambda s: s)
         self.assertNotIn("rec_start_ms", clean_bad)
         self.assertNotIn("startup_first_byte_ms", clean_bad)
         self.assertNotIn("startup_deadzone_ms", clean_bad)
+        self.assertNotIn("startup_reopen_count", clean_bad)
         self.assertNotIn("startup_nonzero_timeout", clean_bad)
 
     def test_build_pipeline_summary_sparse_startup_fields(self) -> None:
@@ -161,11 +165,13 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             startup_first_byte_ms=120,
             startup_deadzone_ms=0,
             startup_nonzero_timeout=False,
+            startup_reopen_count=0,
         )
         self.assertEqual(s_normal["rec_start_ms"], 480)
         self.assertEqual(s_normal["startup_first_byte_ms"], 120)
         self.assertEqual(s_normal["startup_deadzone_ms"], 0)
         self.assertNotIn("startup_nonzero_timeout", s_normal)
+        self.assertNotIn("startup_reopen_count", s_normal)
 
         s_timeout = build_pipeline_summary(
             2,
@@ -174,11 +180,13 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             startup_first_byte_ms=140,
             startup_deadzone_ms=None,
             startup_nonzero_timeout=True,
+            startup_reopen_count=1,
         )
         self.assertEqual(s_timeout["rec_start_ms"], 1350)
         self.assertEqual(s_timeout["startup_first_byte_ms"], 140)
         self.assertNotIn("startup_deadzone_ms", s_timeout)
         self.assertIs(s_timeout["startup_nonzero_timeout"], True)
+        self.assertEqual(s_timeout["startup_reopen_count"], 1)
 
     def test_daemon_normal_stop_and_recorder_lost_write_startup_metrics_to_diag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -466,6 +474,111 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             finally:
                 d_mac.close()
                 d_lin.close()
+
+    def test_startup_reopen_count_success_failure_lost_and_no_cross_gen_leak(self) -> None:
+        from agent_voice_input.llm_common import AsrResult
+        from agent_voice_input.platform_common import MicrophoneUnavailableError
+
+        class _OkAsr:
+            provider_name = "stub"
+
+            def __init__(self, text: str) -> None:
+                self._text = text
+
+            def transcribe(self, wav_bytes: bytes, context: Any = None, **kw: Any) -> AsrResult:
+                del wav_bytes, context, kw
+                return AsrResult(text=self._text, provider="stub", model="stub-1", latency_ms=10)
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            cfg = Config(audio=AudioConfig(tail_drain_sec=0.0), refiner=RefinerConfig(provider="off"))
+            plat = _FakeStartupPlatform(
+                wav_bytes=_voiced_wav(500),
+                live_stats={"first_byte_ms": 210, "deadzone_ms": 180, "nonzero_timeout": False, "reopen_count": 1},
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_OkAsr("healed"),
+                refiner=create_refiner(cfg),
+                tracker=SessionTracker(home_dir=Path(td), env={"HOME": td}, runtime_dir=rt, proc_root=Path(td) / "np"),
+            )
+            try:
+                # 1) Normal stop with startup_reopen_count=1
+                self.assertTrue(daemon.handle_trigger("toggle", plat.get_foreground_window())["ok"])
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", plat.get_foreground_window())["ok"])
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and daemon.state != "idle":
+                    time.sleep(0.01)
+                self.assertEqual(daemon.state, "idle")
+
+                # 2) Startup failure carrying exception attribute startup_reopen_count=1
+                orig_start = plat.start_recording
+
+                def _fail_after_reopen(*_a: Any, **_k: Any) -> None:
+                    exc = MicrophoneUnavailableError(
+                        "microphone produced no audio frames (mic_busy:wasapi_startup_no_frames)",
+                        reason_code="mic_no_stream",
+                        hud_state="mic_no_stream",
+                    )
+                    setattr(exc, "startup_reopen_count", 1)
+                    raise exc
+
+                plat.start_recording = _fail_after_reopen  # type: ignore[method-assign]
+                daemon._last_trigger_ts = -1e9
+                r_fail = daemon.handle_trigger("toggle", plat.get_foreground_window())
+                self.assertFalse(r_fail["ok"])
+                self.assertEqual(r_fail.get("skipped_reason"), "mic_no_stream")
+                plat.start_recording = orig_start  # type: ignore[method-assign]
+
+                # 3) Next normal recording without reopen must NOT leak startup_reopen_count across generations
+                plat._live_stats = {"first_byte_ms": 130, "deadzone_ms": 140, "nonzero_timeout": False}
+                plat._post_stop_stats = None
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", plat.get_foreground_window())["ok"])
+                daemon._last_trigger_ts = -1e9
+                self.assertTrue(daemon.handle_trigger("toggle", plat.get_foreground_window())["ok"])
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and daemon.state != "idle":
+                    time.sleep(0.01)
+                self.assertEqual(daemon.state, "idle")
+
+                # 4) recorder_lost early gate-failed path with startup_reopen_count=1
+                plat._wav_bytes = b""
+                plat._live_stats = {"first_byte_ms": 150, "deadzone_ms": 90, "nonzero_timeout": False, "reopen_count": 1}
+                daemon._last_trigger_ts = -1e9
+                r_s4 = daemon.handle_trigger("toggle", plat.get_foreground_window())
+                self.assertEqual(r_s4.get("state"), "recording")
+                seq4 = int(r_s4["seq_id"])
+                daemon._on_recorder_lost(seq_id=seq4)
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and (
+                    daemon.state != "idle" or daemon.last_result.get("seq_id") != seq4
+                ):
+                    time.sleep(0.01)
+                self.assertEqual(daemon.state, "idle")
+            finally:
+                daemon.close()
+
+            lines = [
+                json.loads(ln)
+                for ln in (rt / DIAG_FILENAME).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(lines), 4)
+            self.assertEqual(lines[0]["startup_reopen_count"], 1)
+            self.assertNotIn("startup_nonzero_timeout", lines[0])
+            self.assertFalse(lines[1]["ok"])
+            self.assertEqual(lines[1]["skipped_reason"], "mic_no_stream")
+            self.assertEqual(lines[1]["startup_reopen_count"], 1)
+            self.assertTrue(lines[2]["ok"])
+            self.assertNotIn("startup_reopen_count", lines[2])
+            self.assertEqual(lines[3]["skipped_reason"], "mic_disconnected")
+            self.assertEqual(lines[3]["startup_reopen_count"], 1)
 
     def test_inline_command_delivery_ok_flags_and_diag_allowlist(self) -> None:
         from agent_voice_input.diagnose import (

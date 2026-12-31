@@ -513,6 +513,8 @@ class TestM3MacOsSilentAllZeroDetection(unittest.TestCase):
         self.assertEqual(hud_state, "mic_no_stream")
         self.assertIn("macOS", summary["error"])
         self.assertIn("all-zero", summary["error"])
+        self.assertIn("headset connection/mute state", summary["error"])
+        self.assertIn("Microphone TCC permission", summary["error"])
 
 
 class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):

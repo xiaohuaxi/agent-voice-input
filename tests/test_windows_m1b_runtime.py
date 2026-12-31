@@ -3360,6 +3360,45 @@ class TestWindowsM1HealthFixes(unittest.TestCase):
             mock_chmod.assert_not_called()
             mock_fchmod.assert_called_once()
 
+    def test_windows_platform_startup_stats_and_reopen_count_parsing(self) -> None:
+        from agent_voice_input.platform_common import MicrophoneUnavailableError
+        from agent_voice_input.platform_win_shim import WinShimPlatformBase
+
+        self.assertEqual(WinShimPlatformBase._parse_startup_reopen_count(None), 0)
+        self.assertEqual(WinShimPlatformBase._parse_startup_reopen_count(0), 0)
+        self.assertEqual(WinShimPlatformBase._parse_startup_reopen_count(-2), 0)
+        self.assertEqual(WinShimPlatformBase._parse_startup_reopen_count(True), 0)
+        self.assertEqual(WinShimPlatformBase._parse_startup_reopen_count("bad"), 0)
+        self.assertEqual(WinShimPlatformBase._parse_startup_reopen_count(1), 1)
+        self.assertEqual(WinShimPlatformBase._parse_startup_reopen_count(99), 3)
+
+        with tempfile.TemporaryDirectory(prefix="avi-win-reopen-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            plat = platform_windows.WindowsPlatform(Config(), env={"HOME": td})
+            plat._ensure_shim = lambda **_kw: True  # type: ignore[method-assign]
+            plat._current_shim_writer = lambda: object()  # type: ignore[method-assign]
+            try:
+                plat._shim_rpc = lambda _req, **_kw: {  # type: ignore[method-assign]
+                    "ok": True,
+                    "rec_error": "",
+                    "startup_reopen_count": 1,
+                }
+                plat.start_recording(rt, seq_id=1)
+                self.assertEqual(plat.startup_stats(), {"reopen_count": 1})
+
+                plat._shim_rpc = lambda _req, **_kw: {  # type: ignore[method-assign]
+                    "ok": False,
+                    "rec_error": "mic_busy:wasapi_startup_no_frames",
+                    "startup_reopen_count": 1,
+                }
+                with self.assertRaises(MicrophoneUnavailableError) as cm:
+                    plat.start_recording(rt, seq_id=2)
+                self.assertEqual(cm.exception.reason_code, "mic_no_stream")
+                self.assertEqual(getattr(cm.exception, "startup_reopen_count", 0), 1)
+            finally:
+                plat.close()
+
 
 @unittest.skipUnless(os.name == "nt", "native Windows host integration checks")
 class TestNativeWindowsIntegration(unittest.TestCase):

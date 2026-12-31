@@ -808,9 +808,11 @@ try {
     Write-JsonLine @{ event = "ready"; target_vk = ("0x{0:X2}" -f $targetVk); mode = $TriggerMode; wave_in_devs = [VoiceWinShim]::waveInGetNumDevs(); ui_culture = [VoiceWinShim]::GetHostUiCulture(); caps = @("deferred_paste") }
     $bridgeReady = $true
     function Complete-PendingRecStart {
-        $pSeq = 0; $pOk = $false; $pErr = ""
-        if ([VoiceWinShim]::TryCompletePendingStart([ref]$pSeq, [ref]$pOk, [ref]$pErr)) {
-            Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $pSeq; ok = [bool]$pOk; rec_error = [string]$pErr }
+        $pSeq = 0; $pOk = $false; $pErr = ""; $pReopen = 0
+        if ([VoiceWinShim]::TryCompletePendingStart([ref]$pSeq, [ref]$pOk, [ref]$pErr, [ref]$pReopen)) {
+            $recReply = @{ type = "reply"; reply = "rec_start"; seq_id = $pSeq; ok = [bool]$pOk; rec_error = [string]$pErr }
+            if ($pReopen -gt 0) { $recReply.startup_reopen_count = [int]$pReopen }
+            Write-JsonLine $recReply
         }
     }
     :bridgeLoop while ([VoiceWinShim]::PumpOnce()) {

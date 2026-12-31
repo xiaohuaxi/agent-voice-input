@@ -597,8 +597,9 @@ class WinShimPlatformBase(JsonlShimMixin):
         return b"", "winmm"
 
     def startup_stats(self) -> dict[str, Any]:
-        """Return read-only startup metrics for the active/last capture (empty for WASAPI)."""
-        return {}
+        """Return read-only startup metrics for the active/last capture."""
+        with self._winmm_state_lock:
+            return dict(self._last_startup_stats)
 
     def switch_to_fallback_audio(self) -> bool:
         """Switch to an optional fallback audio backend if the host supports one."""
@@ -843,6 +844,16 @@ class WinShimPlatformBase(JsonlShimMixin):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _parse_startup_reopen_count(raw: Any) -> int:
+        if isinstance(raw, bool) or raw is None:
+            return 0
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(3, val))
+
+    @staticmethod
     def _classify_wasapi_start_error(err: str) -> NoMicrophoneError | MicrophoneUnavailableError:
         low = (err or "").strip().lower()
         if low.startswith("mic_permission") or "0x80070005" in low or "access_denied" in low:
@@ -1003,6 +1014,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                     )
                     return
                 raise
+            reopen_cnt = self._parse_startup_reopen_count(res.get("startup_reopen_count"))
             if res.get("ok"):
                 early_lost = ""
                 early_gaps: list[int] = []
@@ -1020,7 +1032,7 @@ class WinShimPlatformBase(JsonlShimMixin):
                         sess.starting = False
                         sess.rpc_dispatched = False
                         sess.mode = "winmm"
-                        self._last_startup_stats = {}
+                        self._last_startup_stats = {"reopen_count": reopen_cnt} if reopen_cnt > 0 else {}
                         early_lost = sess.pending_lost_reason
                         sess.pending_lost_reason = ""
                         early_gaps = list(sess.pending_recovered_gaps)
@@ -1062,7 +1074,10 @@ class WinShimPlatformBase(JsonlShimMixin):
             self.last_audio_error = err
             # Never fall back to a dummy audio source when Windows itself confirmed the
             # microphone is missing, denied, or temporarily busy.
-            raise self._classify_wasapi_start_error(err)
+            exc = self._classify_wasapi_start_error(err)
+            if reopen_cnt > 0:
+                setattr(exc, "startup_reopen_count", reopen_cnt)
+            raise exc
 
         with self._winmm_state_lock:
             if self._closed:

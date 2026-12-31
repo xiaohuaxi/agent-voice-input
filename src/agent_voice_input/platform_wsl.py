@@ -459,7 +459,7 @@ class WslPlatform(WinShimPlatformBase):
         return wav, "pulse"
 
     def startup_stats(self) -> dict[str, Any]:
-        """Return read-only FFmpeg startup metrics for PulseAudio captures (empty for WASAPI)."""
+        """Return read-only startup metrics for PulseAudio or WASAPI captures."""
         with self._winmm_state_lock:
             is_pulse = self._rec_session is not None and self._rec_session.mode == "pulse"
             cached = dict(self._last_startup_stats)

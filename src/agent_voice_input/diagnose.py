@@ -350,6 +350,7 @@ _DIAG_NUMERIC_FIELDS: frozenset[str] = frozenset(
         "rec_start_ms",
         "startup_first_byte_ms",
         "startup_deadzone_ms",
+        "startup_reopen_count",
         "inline_hotwords_ops",
     }
 )

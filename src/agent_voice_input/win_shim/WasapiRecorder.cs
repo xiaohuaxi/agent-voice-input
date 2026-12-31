@@ -251,12 +251,17 @@ public static partial class VoiceWinShim {
     private const long WasapiStartupInitTimeoutMs = 7000L;
     private const long WasapiStallTimeoutMs = 900L;
     private const long WasapiReopenVerifyTimeoutMs = 500L;
+    private const long WasapiStartupProbeMs = 1800L;
+    private const long WasapiStartupReopenBackoffMs = 150L;
+    private const long WasapiStartupReopenMinRemainMs = 1500L;
+    private const int WasapiStartupMaxReopens = 1;
 
     private sealed class RecSession {
         public volatile bool Run = true;
         public volatile bool InitOk = false;
         public volatile bool InitDone = false;
         public volatile string Err = "";
+        public volatile int StartupReopenCount = 0;
         public volatile float Level = 0f;
         public long LevelTick = 0L;
         public long RecGen = 0L;
@@ -334,14 +339,45 @@ public static partial class VoiceWinShim {
         return string.Format(CultureInfo.InvariantCulture, "mic_busy:0x{0:X8}", (uint)hr);
     }
 
+    private static bool IsWasapiStartAborted(RecSession sess) {
+        if (sess == null || !sess.Run || StdinClosed) return true;
+        ManualResetEvent se = sess.StopEvt;
+        return (se != null) && se.WaitOne(0);
+    }
+
+    public static long ComputeWasapiStartupRemainingMs(long startupTick, long nowTick) {
+        long rem = WasapiStartupFirstFrameTimeoutMs - ElapsedStopwatchMs(startupTick, nowTick);
+        return (rem > 0L) ? rem : 0L;
+    }
+
+    public static bool ShouldWasapiStartupReopen(
+        bool loopback,
+        bool aborted,
+        int failHr,
+        bool endpointInactive,
+        long pcmBytes,
+        bool hasInitialDeviceId,
+        int reopensDone,
+        long remainingMs) {
+        return !loopback
+            && !aborted
+            && failHr == 0
+            && !endpointInactive
+            && pcmBytes == 0L
+            && hasInitialDeviceId
+            && reopensDone < WasapiStartupMaxReopens
+            && remainingMs >= (WasapiStartupReopenBackoffMs + WasapiStartupReopenMinRemainMs);
+    }
+
     private static void ReleaseWasapiStream(ref IAudioCaptureClient cap, ref IAudioClient client, bool started) {
         if (started && client != null) { try { client.Stop(); } catch { } }
         if (cap != null) { try { Marshal.ReleaseComObject(cap); } catch { } cap = null; }
         if (client != null) { try { Marshal.ReleaseComObject(client); } catch { } client = null; }
     }
 
-    private static string OpenWasapiStreamOnDevice(IMMDevice dev, bool loopback, out IAudioClient client, out IAudioCaptureClient cap, out int failHr) {
+    private static string OpenWasapiStreamOnDevice(IMMDevice dev, bool loopback, out IAudioClient client, out IAudioCaptureClient cap, out int failHr, RecSession abortSess = null) {
         client = null; cap = null; failHr = 0;
+        if (abortSess != null && IsWasapiStartAborted(abortSess)) return "mic_busy:wasapi_aborted";
         Guid iidCli = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
         object oCli = null;
         int hr = dev.Activate(ref iidCli, 23, IntPtr.Zero, out oCli);
@@ -350,6 +386,10 @@ public static partial class VoiceWinShim {
             return ClassifyWasapiStartHr(failHr);
         }
         client = (IAudioClient)oCli;
+        if (abortSess != null && IsWasapiStartAborted(abortSess)) {
+            ReleaseWasapiStream(ref cap, ref client, false);
+            return "mic_busy:wasapi_aborted";
+        }
         WAVEFORMATEX wf = new WAVEFORMATEX { wFormatTag = 1, nChannels = 1, nSamplesPerSec = 16000, wBitsPerSample = 16, nBlockAlign = 2, nAvgBytesPerSec = 32000, cbSize = 0 };
         uint sflags = 0x88000000u | (loopback ? 0x00020000u : 0u);
         hr = client.Initialize(0, sflags, 10000000L, 0L, ref wf, IntPtr.Zero);
@@ -357,6 +397,10 @@ public static partial class VoiceWinShim {
             failHr = hr;
             ReleaseWasapiStream(ref cap, ref client, false);
             return ClassifyWasapiStartHr(hr);
+        }
+        if (abortSess != null && IsWasapiStartAborted(abortSess)) {
+            ReleaseWasapiStream(ref cap, ref client, false);
+            return "mic_busy:wasapi_aborted";
         }
         Guid iidCap = new Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
         object oCap = null;
@@ -367,6 +411,10 @@ public static partial class VoiceWinShim {
             return ClassifyWasapiStartHr(failHr);
         }
         cap = (IAudioCaptureClient)oCap;
+        if (abortSess != null && IsWasapiStartAborted(abortSess)) {
+            ReleaseWasapiStream(ref cap, ref client, false);
+            return "mic_busy:wasapi_aborted";
+        }
         hr = client.Start();
         if (hr < 0) {
             failHr = hr;
@@ -490,8 +538,10 @@ public static partial class VoiceWinShim {
                     return false;
                 }
             }
-            if (ElapsedStopwatchMs(startTick, nowTick) >= timeoutMs) return false;
-            if (sess.StopEvt.WaitOne(10)) break;
+            long elapsed = ElapsedStopwatchMs(startTick, nowTick);
+            if (elapsed >= timeoutMs) return false;
+            int waitMs = (int)Math.Min(10L, Math.Max(1L, timeoutMs - elapsed));
+            if (sess.StopEvt.WaitOne(waitMs)) break;
         }
         return false;
     }
@@ -646,13 +696,15 @@ public static partial class VoiceWinShim {
             bool initNotified = false;
             InitialSilenceTracker silenceTracker = loopback ? null : new InitialSilenceTracker(silencePeakThreshold, 16000);
             try {
+                long startupTick = Stopwatch.GetTimestamp();
                 en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+                if (IsWasapiStartAborted(sess)) { sess.Err = "mic_busy:wasapi_aborted"; return; }
                 int hr = en.GetDefaultAudioEndpoint(loopback ? 0 : 1, 0, out dev);
                 if (hr < 0 || dev == null) {
                     sess.Err = ClassifyWasapiStartHr((hr < 0) ? hr : unchecked((int)0x80070490));
                     return;
                 }
-                if (!sess.Run || StdinClosed) { sess.Err = "mic_busy:wasapi_aborted"; return; }
+                if (IsWasapiStartAborted(sess)) { sess.Err = "mic_busy:wasapi_aborted"; return; }
                 string initialDeviceId = "";
                 IntPtr idPtr = IntPtr.Zero;
                 int idHr = dev.GetId(out idPtr);
@@ -661,19 +713,71 @@ public static partial class VoiceWinShim {
                     finally { Marshal.FreeCoTaskMem(idPtr); }
                 }
                 int openHr;
-                string openErr = OpenWasapiStreamOnDevice(dev, loopback, out client, out cap, out openHr);
+                string openErr = OpenWasapiStreamOnDevice(dev, loopback, out client, out cap, out openHr, sess);
                 if (!string.IsNullOrEmpty(openErr)) { sess.Err = openErr; return; }
                 started = true;
-                if (!sess.Run || StdinClosed) { sess.Err = "mic_busy:wasapi_aborted"; return; }
+                if (IsWasapiStartAborted(sess)) { sess.Err = "mic_busy:wasapi_aborted"; return; }
                 byte[] zeros = new byte[8192]; byte[] scratch = null;
                 long lastPacketTick = Stopwatch.GetTimestamp();
                 long lastDeviceCheckTick = lastPacketTick;
                 if (!loopback) {
-                    int initHr; bool initInactive;
-                    if (!WaitForWasapiPacket(sess, en, initialDeviceId, cap, sess.Pcm, zeros, ref scratch, WasapiStartupFirstFrameTimeoutMs, out lastPacketTick, out initHr, out initInactive, silenceTracker)) {
+                    int initHr = 0; bool initInactive = false;
+                    long remBeforeProbe = ComputeWasapiStartupRemainingMs(startupTick, Stopwatch.GetTimestamp());
+                    long probeWaitMs = Math.Min(WasapiStartupProbeMs, remBeforeProbe);
+                    bool gotInitPacket = (probeWaitMs > 0L) && WaitForWasapiPacket(
+                        sess, en, initialDeviceId, cap, sess.Pcm, zeros, ref scratch,
+                        probeWaitMs, out lastPacketTick, out initHr, out initInactive, silenceTracker);
+                    if (!gotInitPacket) {
+                        long remAfterProbe = ComputeWasapiStartupRemainingMs(startupTick, Stopwatch.GetTimestamp());
+                        bool abortedNow = IsWasapiStartAborted(sess);
+                        if (ShouldWasapiStartupReopen(
+                            loopback, abortedNow, initHr, initInactive,
+                            sess.Pcm.Length, !string.IsNullOrEmpty(initialDeviceId),
+                            sess.StartupReopenCount, remAfterProbe)) {
+                            ReleaseWasapiStream(ref cap, ref client, started);
+                            started = false;
+                            if (dev != null) { try { Marshal.ReleaseComObject(dev); } catch { } dev = null; }
+                            if (en != null) { try { Marshal.ReleaseComObject(en); } catch { } en = null; }
+                            sess.StartupReopenCount = 1;
+                            if (sess.StopEvt.WaitOne((int)WasapiStartupReopenBackoffMs) || IsWasapiStartAborted(sess)) {
+                                sess.Err = "mic_busy:wasapi_aborted";
+                                return;
+                            }
+                            en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+                            if (IsWasapiStartAborted(sess)) { sess.Err = "mic_busy:wasapi_aborted"; return; }
+                            hr = en.GetDefaultAudioEndpoint(1, 0, out dev);
+                            if (hr < 0 || dev == null) {
+                                sess.Err = ClassifyWasapiStartHr((hr < 0) ? hr : unchecked((int)0x80070490));
+                                return;
+                            }
+                            initialDeviceId = "";
+                            idPtr = IntPtr.Zero;
+                            idHr = dev.GetId(out idPtr);
+                            if (idHr >= 0 && idPtr != IntPtr.Zero) {
+                                try { initialDeviceId = Marshal.PtrToStringUni(idPtr) ?? ""; }
+                                finally { Marshal.FreeCoTaskMem(idPtr); }
+                            }
+                            if (IsWasapiStartAborted(sess)) { sess.Err = "mic_busy:wasapi_aborted"; return; }
+                            openErr = OpenWasapiStreamOnDevice(dev, loopback, out client, out cap, out openHr, sess);
+                            if (!string.IsNullOrEmpty(openErr)) { sess.Err = openErr; return; }
+                            started = true;
+                            if (IsWasapiStartAborted(sess)) { sess.Err = "mic_busy:wasapi_aborted"; return; }
+                            long remWaitMs = ComputeWasapiStartupRemainingMs(startupTick, Stopwatch.GetTimestamp());
+                            if (remWaitMs > 0L) {
+                                gotInitPacket = WaitForWasapiPacket(
+                                    sess, en, initialDeviceId, cap, sess.Pcm, zeros, ref scratch,
+                                    remWaitMs, out lastPacketTick, out initHr, out initInactive, silenceTracker);
+                            }
+                        } else if (!abortedNow && initHr == 0 && !initInactive && remAfterProbe > 0L) {
+                            gotInitPacket = WaitForWasapiPacket(
+                                sess, en, initialDeviceId, cap, sess.Pcm, zeros, ref scratch,
+                                remAfterProbe, out lastPacketTick, out initHr, out initInactive, silenceTracker);
+                        }
+                    }
+                    if (!gotInitPacket) {
                         sess.Err = initInactive ? "no_mic:wasapi_endpoint_inactive"
                                  : (initHr < 0) ? ClassifyWasapiStartHr(initHr)
-                                 : (!sess.Run || StdinClosed || sess.StopEvt.WaitOne(0)) ? "mic_busy:wasapi_aborted"
+                                 : IsWasapiStartAborted(sess) ? "mic_busy:wasapi_aborted"
                                  : "mic_busy:wasapi_startup_no_frames";
                         return;
                     }
@@ -881,9 +985,15 @@ public static partial class VoiceWinShim {
     }
 
     public static bool TryCompletePendingStart(out int seqId, out bool ok, out string error) {
+        int unusedReopenCount;
+        return TryCompletePendingStart(out seqId, out ok, out error, out unusedReopenCount);
+    }
+
+    public static bool TryCompletePendingStart(out int seqId, out bool ok, out string error, out int startupReopenCount) {
         seqId = 0;
         ok = false;
         error = "";
+        startupReopenCount = 0;
         PendingRecStart pending = _pendingRecStart;
         if (pending == null) return false;
         RecSession sess = pending.Session;
@@ -906,10 +1016,12 @@ public static partial class VoiceWinShim {
             }
             ok = true;
             error = "";
+            startupReopenCount = sess.StartupReopenCount;
             return true;
         }
 
         AbortPendingSession(sess, initDone);
+        startupReopenCount = (sess != null) ? sess.StartupReopenCount : 0;
         if (timedOut) {
             error = "mic_busy:wasapi_init_timeout";
         } else if (waitAborted && (sess == null || string.IsNullOrEmpty(sess.Err))) {

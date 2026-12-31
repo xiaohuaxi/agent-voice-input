@@ -460,6 +460,7 @@ def build_pipeline_summary(
     startup_first_byte_ms: int | None = None,
     startup_deadzone_ms: int | None = None,
     startup_nonzero_timeout: bool = False,
+    startup_reopen_count: int = 0,
     redact_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Build a strictly text-free, secret-redacted numeric summary for status & diag.jsonl."""
@@ -597,6 +598,8 @@ def build_pipeline_summary(
         summary["startup_deadzone_ms"] = max(0, int(startup_deadzone_ms))
     if startup_nonzero_timeout:
         summary["startup_nonzero_timeout"] = True
+    if startup_reopen_count > 0:
+        summary["startup_reopen_count"] = int(startup_reopen_count)
     inline_hw = res.refined.inline_hotwords if res.refined is not None else None
     if inline_hw is not None and (
         inline_hw.kind in ("pure_command", "mixed") or inline_hw.had_sentinel
@@ -4425,8 +4428,8 @@ def finalize_commit_slot_outcome(
         sr = st.skipped_reason
         saved_p = stash_fn() if sr == "empty_asr" else ""
         skip_err = (
-            "macOS AVFoundation captured all-zero audio frames (>0.5s); check Microphone TCC permission "
-            "and run 'agent-voice-input restart' inside a local macOS terminal (outside SSH/SSH-tmux)"
+            "macOS AVFoundation captured all-zero audio frames (>0.5s); check headset connection/mute state, "
+            "or check Microphone TCC permission and run 'agent-voice-input restart' inside a local macOS terminal (outside SSH/SSH-tmux)"
             if sr == "mic_no_stream" and task.audio_source == "avfoundation"
             else ""
         )

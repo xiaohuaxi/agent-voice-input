@@ -335,6 +335,7 @@ class _QueuedUtterance:
     startup_first_byte_ms: int | None = None
     startup_deadzone_ms: int | None = None
     startup_nonzero_timeout: bool = False
+    startup_reopen_count: int = 0
 
 
 class _StartupCancelWaiter:
@@ -754,6 +755,7 @@ class VoiceInputDaemon:
         self._rec_startup_first_byte_ms: int | None = None
         self._rec_startup_deadzone_ms: int | None = None
         self._rec_startup_nonzero_timeout: bool = False
+        self._rec_startup_reopen_count: int = 0
         self._pending_recovery_toast_seq: int = -1
         self._pending_initial_silence_seq: int = -1
         self._pending_initial_silence_state: str = ""
@@ -1794,6 +1796,7 @@ class VoiceInputDaemon:
         self._rec_startup_first_byte_ms = None
         self._rec_startup_deadzone_ms = None
         self._rec_startup_nonzero_timeout = False
+        self._rec_startup_reopen_count = 0
         self._pending_recovery_toast_seq = -1
         self._pending_initial_silence_seq = -1
         self._pending_initial_silence_state = ""
@@ -1827,16 +1830,16 @@ class VoiceInputDaemon:
             return 0
         return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
 
-    def _read_platform_startup_stats(self) -> tuple[int | None, int | None, bool]:
+    def _read_platform_startup_stats(self) -> tuple[int | None, int | None, bool, int]:
         fn = getattr(self.platform, "startup_stats", None)
         if not callable(fn):
-            return None, None, False
+            return None, None, False, 0
         try:
             raw = fn()
         except Exception:
-            return None, None, False
+            return None, None, False, 0
         if not isinstance(raw, Mapping):
-            return None, None, False
+            return None, None, False, 0
         raw_fb = raw.get("first_byte_ms")
         fb_ms = (
             max(0, int(raw_fb))
@@ -1850,7 +1853,13 @@ class VoiceInputDaemon:
             else None
         )
         nz_to = bool(raw.get("nonzero_timeout", False))
-        return fb_ms, dz_ms, nz_to
+        raw_reopen = raw.get("reopen_count")
+        reopen_cnt = (
+            max(0, int(raw_reopen))
+            if isinstance(raw_reopen, int) and not isinstance(raw_reopen, bool)
+            else 0
+        )
+        return fb_ms, dz_ms, nz_to, reopen_cnt
 
     def _arm_startup_hud_timer(
         self, seq_id: int, startup_tok: CancelToken, *, loopback: bool = False
@@ -2676,6 +2685,7 @@ class VoiceInputDaemon:
             startup_fb_ms = self._rec_startup_first_byte_ms
             startup_dz_ms = self._rec_startup_deadzone_ms
             startup_nz_to = self._rec_startup_nonzero_timeout
+            startup_reopen_cnt = self._rec_startup_reopen_count
             origin_probe_snap = self._origin_probe
             origin_tok_snap = self._origin_cancel_token
             origin_shim_id_snap = self._recording_origin_shim_id
@@ -2703,12 +2713,14 @@ class VoiceInputDaemon:
         except Exception:
             raw_wav, src_used = b"", ""
         snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
-        if startup_dz_ms is None:
-            post_fb, post_dz, _ = self._read_platform_startup_stats()
+        if startup_dz_ms is None or startup_reopen_cnt <= 0:
+            post_fb, post_dz, _, post_reopen = self._read_platform_startup_stats()
             if startup_fb_ms is None and post_fb is not None:
                 startup_fb_ms = post_fb
-            if post_dz is not None:
+            if startup_dz_ms is None and post_dz is not None:
                 startup_dz_ms = post_dz
+            if startup_reopen_cnt <= 0 and post_reopen > 0:
+                startup_reopen_cnt = post_reopen
         gate = None
         if len(raw_wav) > 44:
             try:
@@ -2748,6 +2760,8 @@ class VoiceInputDaemon:
                 lr_lost["startup_deadzone_ms"] = max(0, int(startup_dz_ms))
             if startup_nz_to:
                 lr_lost["startup_nonzero_timeout"] = True
+            if startup_reopen_cnt > 0:
+                lr_lost["startup_reopen_count"] = int(startup_reopen_cnt)
             with self._lock:
                 self._capture_phase = "idle"
                 self._stopping_capture = False
@@ -2788,6 +2802,7 @@ class VoiceInputDaemon:
             startup_first_byte_ms=startup_fb_ms,
             startup_deadzone_ms=startup_dz_ms,
             startup_nonzero_timeout=startup_nz_to,
+            startup_reopen_count=startup_reopen_cnt,
         )
         self._prepare_utterance_hooks(task)
         with self._commit_cv:
@@ -2836,6 +2851,7 @@ class VoiceInputDaemon:
         startup_first_byte_ms: int | None = None,
         startup_deadzone_ms: int | None = None,
         startup_nonzero_timeout: bool = False,
+        startup_reopen_count: int = 0,
     ) -> dict[str, Any]:
         eff_audio_err = str(getattr(self.platform, "last_audio_error", "") or "") if audio_error is None else audio_error
         return build_pipeline_summary(
@@ -2850,6 +2866,7 @@ class VoiceInputDaemon:
             startup_first_byte_ms=startup_first_byte_ms,
             startup_deadzone_ms=startup_deadzone_ms,
             startup_nonzero_timeout=startup_nonzero_timeout,
+            startup_reopen_count=startup_reopen_count,
             redact_fn=self._redact_str,
         )
 
@@ -2904,6 +2921,9 @@ class VoiceInputDaemon:
             }
             if err_reason:
                 lr["skipped_reason"] = err_reason
+            raw_reopen = getattr(exc, "startup_reopen_count", 0)
+            if isinstance(raw_reopen, int) and not isinstance(raw_reopen, bool) and raw_reopen > 0:
+                lr["startup_reopen_count"] = raw_reopen
             lr_snap = self._record_result_locked(lr)
             err_state = self._recompute_state_locked()
         self._append_diag(lr_snap)
@@ -3614,6 +3634,7 @@ class VoiceInputDaemon:
                 startup_fb_ms = self._rec_startup_first_byte_ms
                 startup_dz_ms = self._rec_startup_deadzone_ms
                 startup_nz_to = self._rec_startup_nonzero_timeout
+                startup_reopen_cnt = self._rec_startup_reopen_count
                 origin_probe_snap = self._origin_probe
                 origin_tok_snap = self._origin_cancel_token
                 origin_shim_id_snap = self._recording_origin_shim_id
@@ -3695,6 +3716,7 @@ class VoiceInputDaemon:
             startup_first_byte_ms=startup_fb_ms,
             startup_deadzone_ms=startup_dz_ms,
             startup_nonzero_timeout=startup_nz_to,
+            startup_reopen_count=startup_reopen_cnt,
         )
 
     def _try_absorb_recent_stop_locked(
@@ -3781,6 +3803,7 @@ class VoiceInputDaemon:
         self._rec_startup_first_byte_ms = None
         self._rec_startup_deadzone_ms = None
         self._rec_startup_nonzero_timeout = False
+        self._rec_startup_reopen_count = 0
         self._pending_recovery_toast_seq = -1
         self._pending_initial_silence_seq = -1
         self._pending_initial_silence_state = ""
@@ -4087,7 +4110,7 @@ class VoiceInputDaemon:
             live_rec_start_ms = max(
                 0, int(round((self.clock_fn() - startup_sess.arrival_ts) * 1000.0))
             )
-            snap_fb_ms, snap_dz_ms, snap_nz_to = self._read_platform_startup_stats()
+            snap_fb_ms, snap_dz_ms, snap_nz_to, snap_reopen_cnt = self._read_platform_startup_stats()
             post_start_shim_id = self._current_platform_shim_instance_id()
             committed = False
             stopping_after_commit = False
@@ -4112,6 +4135,7 @@ class VoiceInputDaemon:
                             self._rec_startup_first_byte_ms = snap_fb_ms
                             self._rec_startup_deadzone_ms = snap_dz_ms
                             self._rec_startup_nonzero_timeout = snap_nz_to
+                            self._rec_startup_reopen_count = snap_reopen_cnt
             if not committed:
                 return self._finish_aborted_startup(
                     startup_sess,
@@ -4236,6 +4260,7 @@ class VoiceInputDaemon:
         startup_first_byte_ms: int | None = None,
         startup_deadzone_ms: int | None = None,
         startup_nonzero_timeout: bool = False,
+        startup_reopen_count: int = 0,
     ) -> dict[str, Any]:
         self._cancel_max_duration_timer()
         self._cancel_startup_hud_timer()
@@ -4270,12 +4295,14 @@ class VoiceInputDaemon:
             )
             snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
             stop_rec_lost = bool(getattr(self.platform, "_last_stop_recorder_lost", False))
-            if startup_deadzone_ms is None:
-                post_fb, post_dz, _ = self._read_platform_startup_stats()
+            if startup_deadzone_ms is None or startup_reopen_count <= 0:
+                post_fb, post_dz, _, post_reopen = self._read_platform_startup_stats()
                 if startup_first_byte_ms is None and post_fb is not None:
                     startup_first_byte_ms = post_fb
-                if post_dz is not None:
+                if startup_deadzone_ms is None and post_dz is not None:
                     startup_deadzone_ms = post_dz
+                if startup_reopen_count <= 0 and post_reopen > 0:
+                    startup_reopen_count = post_reopen
             _mark_auto_stop_done()
             if not eff_silent and not self._stop_evt.is_set():
                 self.platform.beep("stop")
@@ -4321,6 +4348,7 @@ class VoiceInputDaemon:
             startup_first_byte_ms=startup_first_byte_ms,
             startup_deadzone_ms=startup_deadzone_ms,
             startup_nonzero_timeout=startup_nonzero_timeout,
+            startup_reopen_count=startup_reopen_count,
         )
         self._prepare_utterance_hooks(task)
         with self._commit_cv:
@@ -5044,6 +5072,7 @@ class VoiceInputDaemon:
                 startup_first_byte_ms=task.startup_first_byte_ms,
                 startup_deadzone_ms=task.startup_deadzone_ms,
                 startup_nonzero_timeout=task.startup_nonzero_timeout,
+                startup_reopen_count=task.startup_reopen_count,
             )
             summary.setdefault("id", generate_utterance_id())
             summary.setdefault("ts", format_local_iso_ts())
@@ -5543,6 +5572,7 @@ class VoiceInputDaemon:
                     startup_first_byte_ms=task.startup_first_byte_ms,
                     startup_deadzone_ms=task.startup_deadzone_ms,
                     startup_nonzero_timeout=task.startup_nonzero_timeout,
+                    startup_reopen_count=task.startup_reopen_count,
                 ),
                 stash_fn=lambda: self._stash_task_wav_once(
                     task, gate=st.gate, snap=st.snap, win=st.win, workspace_cwd=st.workspace_cwd
