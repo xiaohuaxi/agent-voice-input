@@ -256,6 +256,8 @@ def is_uuid_v4_short_pair(a: str, b: str) -> bool:
 def session_tokens_equivalent_for_guard(a: str, b: str) -> bool:
     """Guard-only token equivalence for delivery & origin drift guards (never session routing/remote probe)."""
     return session_tokens_match(a, b) or is_uuid_v4_short_pair(a, b)
+
+
 _WORD_CLI_RE = re.compile(
     r"(?:^|[\s\[\(\{·|:])(agy|antigravity|claude|codex)(?=$|[\s\]\)\}·|:])",
     re.IGNORECASE,

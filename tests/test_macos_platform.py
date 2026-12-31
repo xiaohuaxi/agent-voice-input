@@ -12152,6 +12152,129 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
             finally:
                 plat.close()
 
+    def test_tmux_outer_title_cli_word_no_pollution_and_inherited_tmux_same_tty_session_conflict(self) -> None:
+        """Review fixes 5 & 6: outer CLI word must not pollute _enrich_window_tmux_target; inherited $TMUX same-TTY conflict returns session_conflict."""
+        uuid_v4 = "f1beb941-1111-4222-8333-444444444444"
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(
+                Config(),
+                env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none", "TMUX": "/tmp/tmux-501/default,123,0"},
+                cache_dir=Path(td),
+            )
+            try:
+                # Fix 5a: _append_tmux_pane_title captures raw pane_t effective CLI on both list-clients and display-message paths
+                from agent_voice_input._tmux import _TMUX_FIELD_SEP
+                for client_tty, stdout_text, expected_cli in (
+                    ("/dev/ttys001", f"/dev/ttys001{_TMUX_FIELD_SEP}agy [#f1beb941]\n", "agy"),
+                    ("", "agy [#f1beb941]\n", "agy"),
+                    ("", "[#f1beb941]\n", ""),
+                ):
+                    tok_out: list[str] = []
+                    cli_out: list[str] = []
+                    with (
+                        mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                        mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["tmux"], 0, stdout_text, "")),
+                    ):
+                        merged = plat._append_tmux_pane_title(
+                            "codex | project",
+                            "Alacritty",
+                            "org.alacritty",
+                            client_tty=client_tty,
+                            token_out=tok_out,
+                            cli_out=cli_out,
+                        )
+                    self.assertEqual(tok_out, ["f1beb941"])
+                    self.assertEqual(cli_out, [expected_cli])
+                    # Concatenated outer title starts with "codex | project", keep_appended=False -> MUST NOT drift on agy UUIDv4!
+                    wb = ForegroundWindow(
+                        77, "Alacritty", merged, "org.alacritty", pid=600,
+                        raw_ax_title="codex | project", tmux_title_appended=False,
+                    )
+                    def _fake_res_ok(_w, deadline=None, ambiguous_out=None, pane_title_out=None):
+                        if pane_title_out is not None:
+                            pane_title_out.append(f"agy --conversation={uuid_v4}")
+                        return "/tmp/tmux-test", "%1"
+                    with mock.patch.object(plat, "_resolve_window_tmux_target", side_effect=_fake_res_ok):
+                        enriched = plat._enrich_window_tmux_target(
+                            wb, first_tmux_token=tok_out[0], first_tmux_cli=cli_out[0]
+                        )
+                    self.assertFalse(enriched.origin_drifted, msg=(client_tty, merged, cli_out))
+
+                # Fix 5b: real cross-CLI in pane_t (claude [#id8] -> agy UUIDv4) still drifts even under outer "agy | project"
+                tok_bad: list[str] = []
+                cli_bad: list[str] = []
+                with (
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                    mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["tmux"], 0, "claude [#f1beb941]\n", "")),
+                ):
+                    merged_bad = plat._append_tmux_pane_title(
+                        "agy | project", "Alacritty", "org.alacritty", token_out=tok_bad, cli_out=cli_bad
+                    )
+                wb_bad = ForegroundWindow(77, "Alacritty", merged_bad, "org.alacritty", pid=600, raw_ax_title="agy | project")
+                with mock.patch.object(
+                    plat, "_resolve_window_tmux_target",
+                    side_effect=lambda _w, deadline=None, ambiguous_out=None, pane_title_out=None: (
+                        pane_title_out.append(f"agy --conversation={uuid_v4}") or ("/tmp/tmux-test", "%1")
+                    ),
+                ):
+                    enriched_bad = plat._enrich_window_tmux_target(
+                        wb_bad, first_tmux_token=tok_bad[0], first_tmux_cli=cli_bad[0]
+                    )
+                self.assertTrue(enriched_bad.origin_drifted)
+
+                # Fix 5c: end-to-end _get_foreground_window_scoped passes cli_out from _append_tmux_pane_title to _enrich_window_tmux_target
+                hint_alac = ForegroundWindow(
+                    77, "Alacritty", "codex | project", "org.alacritty",
+                    pid=600, ax_trusted=True, raw_ax_title="codex | project",
+                )
+                with (
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                    mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["tmux"], 0, "agy [#f1beb941]\n", "")),
+                    mock.patch.object(
+                        plat, "_resolve_window_tmux_target",
+                        side_effect=lambda _w, deadline=None, ambiguous_out=None, pane_title_out=None: (
+                            pane_title_out.append(f"agy --conversation={uuid_v4}") or ("/tmp/tmux-test", "%9")
+                        ),
+                    ),
+                ):
+                    resolved_alac = plat._get_foreground_window_scoped(hint=hint_alac)
+                self.assertEqual(resolved_alac.tmux_pane, "%9")
+                self.assertFalse(resolved_alac.origin_drifted)
+
+                # Fix 6: inherited $TMUX, no tmux_pane, raw_ax_title conflict:
+                # - verified identical unambiguous tty -> session_conflict
+                # - differing tty, tty_ambiguous=True, or empty tty -> focus_changed
+                orig_same_tty = ForegroundWindow(
+                    55, "Terminal", "agy [#f1beb941]", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys001", pid=500, raw_ax_title="agy [#f1beb941]",
+                )
+                cur_same_tty = ForegroundWindow(
+                    55, "Terminal", "agy [#deadbeef]", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys001", pid=500, raw_ax_title="agy [#deadbeef]",
+                )
+                cur_diff_tty = ForegroundWindow(
+                    55, "Terminal", "agy [#deadbeef]", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys002", pid=500, raw_ax_title="agy [#deadbeef]",
+                )
+                orig_ambig_tty = ForegroundWindow(
+                    55, "Terminal", "agy [#f1beb941]", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys001", pid=500, tty_ambiguous=True, raw_ax_title="agy [#f1beb941]",
+                )
+                orig_no_tty = ForegroundWindow(
+                    77, "Alacritty", "agy [#f1beb941]", "org.alacritty",
+                    pid=600, raw_ax_title="agy [#f1beb941]",
+                )
+                cur_no_tty = ForegroundWindow(
+                    77, "Alacritty", "agy [#deadbeef]", "org.alacritty",
+                    pid=600, raw_ax_title="agy [#deadbeef]",
+                )
+                self.assertEqual(plat._classify_focus_drift(orig_same_tty, cur_same_tty), "session_conflict")
+                self.assertEqual(plat._classify_focus_drift(orig_same_tty, cur_diff_tty), "focus_changed")
+                self.assertEqual(plat._classify_focus_drift(orig_ambig_tty, cur_same_tty), "focus_changed")
+                self.assertEqual(plat._classify_focus_drift(orig_no_tty, cur_no_tty), "focus_changed")
+            finally:
+                plat.close()
+
 
 if __name__ == "__main__":
     unittest.main()

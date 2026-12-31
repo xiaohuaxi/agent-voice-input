@@ -311,6 +311,8 @@ tell application id "com.mitchellh.ghostty"
     return tid & sep & tname & sep & ttty & sep & tcwd & sep & (tpid as text) & sep & isFront
 end tell"""
 
+# Deliberate exception: keep Ghostty JXA argv at [surface_id, expected_token] with zero new CLI arg;
+# physical surface_id identity and RFC 4122 UUIDv4 2^-32 prefix randomness bound same-surface alias risk.
 _GHOSTTY_INPUT_SCRIPT = r"""ObjC.import("Foundation");
 function readUtf8Stdin() {
     var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
@@ -2666,6 +2668,7 @@ class MacOSPlatform(JsonlShimMixin):
         windowless_shim = bool(from_shim and app_hwnd <= 0)
         will_enrich = not windowless_shim
         g_first_tok: list[str] = []
+        g_first_cli: list[str] = []
         g_title_fb = self._append_tmux_pane_title(
             win_title,
             eff_name,
@@ -2675,6 +2678,7 @@ class MacOSPlatform(JsonlShimMixin):
             app_instances=app_instances,
             tty_ambiguous=windowless_shim,
             token_out=g_first_tok,
+            cli_out=g_first_cli,
         )
         g_win = ForegroundWindow(
             app_hwnd,
@@ -2689,7 +2693,10 @@ class MacOSPlatform(JsonlShimMixin):
         )
         return (
             self._enrich_window_tmux_target(
-                g_win, deadline=deadline, first_tmux_token=g_first_tok[0] if g_first_tok else ""
+                g_win,
+                deadline=deadline,
+                first_tmux_token=g_first_tok[0] if g_first_tok else "",
+                first_tmux_cli=g_first_cli[0] if g_first_cli else None,
             )
             if will_enrich
             else g_win
@@ -2763,6 +2770,7 @@ class MacOSPlatform(JsonlShimMixin):
         tty_ambiguous: bool = False,
         client_tty: str = "",
         token_out: list[str] | None = None,
+        cli_out: list[str] | None = None,
     ) -> str:
         if app_instances >= 2 or tty_ambiguous:
             return win_title
@@ -2796,11 +2804,15 @@ class MacOSPlatform(JsonlShimMixin):
                     if normalize_tty_path(raw_tty) == norm_client_tty:
                         matched_titles.append(raw_pane_title.strip(_TITLE_ASCII_WS))
                 if len(matched_titles) == 1 and matched_titles[0]:
-                    if token_out is not None:
-                        pane_hint = _extract_session_hint(matched_titles[0])
+                    pane_t = matched_titles[0]
+                    if token_out is not None or cli_out is not None:
+                        pane_hint = _extract_session_hint(pane_t)
                         if pane_hint is not None:
-                            token_out.append(pane_hint.session_token)
-                    return f"{win_title} {matched_titles[0]}".strip(_TITLE_ASCII_WS)
+                            if token_out is not None:
+                                token_out.append(pane_hint.session_token)
+                            if cli_out is not None:
+                                cli_out.append(extract_effective_title_cli(pane_t))
+                    return f"{win_title} {pane_t}".strip(_TITLE_ASCII_WS)
                 return win_title
             try:
                 tp = subprocess.run(
@@ -2809,10 +2821,13 @@ class MacOSPlatform(JsonlShimMixin):
                 )
                 if tp.returncode == 0 and tp.stdout.strip(_TITLE_ASCII_WS):
                     pane_t = tp.stdout.strip(_TITLE_ASCII_WS)
-                    if token_out is not None:
+                    if token_out is not None or cli_out is not None:
                         pane_hint = _extract_session_hint(pane_t)
                         if pane_hint is not None:
-                            token_out.append(pane_hint.session_token)
+                            if token_out is not None:
+                                token_out.append(pane_hint.session_token)
+                            if cli_out is not None:
+                                cli_out.append(extract_effective_title_cli(pane_t))
                     return f"{win_title} {pane_t}".strip(_TITLE_ASCII_WS)
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -2995,6 +3010,7 @@ class MacOSPlatform(JsonlShimMixin):
                         eff_hwnd = t_wid if t_wid > 0 else app_hwnd
                         merged_title = t_title or win_title
                         t_first_tok: list[str] = []
+                        t_first_cli: list[str] = []
                         enriched_title = self._append_tmux_pane_title(
                             merged_title,
                             eff_name,
@@ -3004,6 +3020,7 @@ class MacOSPlatform(JsonlShimMixin):
                             app_instances=app_instances,
                             client_tty=t_tty,
                             token_out=t_first_tok,
+                            cli_out=t_first_cli,
                         )
                         norm_t_tty = normalize_tty_path(t_tty)
                         tmux_title_appended = bool(
@@ -3028,6 +3045,7 @@ class MacOSPlatform(JsonlShimMixin):
                             ),
                             deadline=deadline,
                             first_tmux_token=t_first_tok[0] if t_first_tok else "",
+                            first_tmux_cli=t_first_cli[0] if t_first_cli else None,
                         )
                     saw_other_panel = True
             if not win_title and not from_shim and ax_trusted is not False:
@@ -3039,6 +3057,7 @@ class MacOSPlatform(JsonlShimMixin):
             tty_ambiguous = bool(multi_instance or saw_other_panel or windowless_shim)
             will_enrich = not tty_ambiguous
             term_first_tok: list[str] = []
+            term_first_cli: list[str] = []
             term_enriched_title = self._append_tmux_pane_title(
                 win_title,
                 eff_name,
@@ -3048,6 +3067,7 @@ class MacOSPlatform(JsonlShimMixin):
                 app_instances=app_instances,
                 tty_ambiguous=tty_ambiguous,
                 token_out=term_first_tok,
+                cli_out=term_first_cli,
             )
             term_win = ForegroundWindow(
                 app_hwnd,
@@ -3065,6 +3085,7 @@ class MacOSPlatform(JsonlShimMixin):
                     term_win,
                     deadline=deadline,
                     first_tmux_token=term_first_tok[0] if term_first_tok else "",
+                    first_tmux_cli=term_first_cli[0] if term_first_cli else None,
                 )
             return term_win
 
@@ -3108,6 +3129,7 @@ class MacOSPlatform(JsonlShimMixin):
                         if it_title and win_title and it_title not in win_title:
                             merged_it_title = f"{win_title} {it_title}".strip(_TITLE_ASCII_WS)
                         it_first_tok: list[str] = []
+                        it_first_cli: list[str] = []
                         enriched_it_title = self._append_tmux_pane_title(
                             merged_it_title,
                             eff_name,
@@ -3117,6 +3139,7 @@ class MacOSPlatform(JsonlShimMixin):
                             app_instances=app_instances,
                             client_tty=it_tty,
                             token_out=it_first_tok,
+                            cli_out=it_first_cli,
                         )
                         norm_it_tty = normalize_tty_path(it_tty)
                         tmux_title_appended = bool(
@@ -3141,6 +3164,7 @@ class MacOSPlatform(JsonlShimMixin):
                             ),
                             deadline=deadline,
                             first_tmux_token=it_first_tok[0] if it_first_tok else "",
+                            first_tmux_cli=it_first_cli[0] if it_first_cli else None,
                         )
                     saw_other_iterm_panel = True
             if hint is not None and not win_title and not from_shim and ax_trusted is not False:
@@ -3152,6 +3176,7 @@ class MacOSPlatform(JsonlShimMixin):
             tty_ambiguous = bool(multi_instance or saw_other_iterm_panel or windowless_shim)
             will_enrich = not tty_ambiguous
             iterm_first_tok: list[str] = []
+            iterm_first_cli: list[str] = []
             iterm_enriched_title = self._append_tmux_pane_title(
                 win_title,
                 eff_name,
@@ -3161,6 +3186,7 @@ class MacOSPlatform(JsonlShimMixin):
                 app_instances=app_instances,
                 tty_ambiguous=tty_ambiguous,
                 token_out=iterm_first_tok,
+                cli_out=iterm_first_cli,
             )
             iterm_win = ForegroundWindow(
                 app_hwnd,
@@ -3179,6 +3205,7 @@ class MacOSPlatform(JsonlShimMixin):
                     iterm_win,
                     deadline=deadline,
                     first_tmux_token=iterm_first_tok[0] if iterm_first_tok else "",
+                    first_tmux_cli=iterm_first_cli[0] if iterm_first_cli else None,
                 )
             return iterm_win
 
@@ -3188,6 +3215,7 @@ class MacOSPlatform(JsonlShimMixin):
         )
         will_enrich = not windowless_shim
         other_first_tok: list[str] = []
+        other_first_cli: list[str] = []
         other_enriched_title = self._append_tmux_pane_title(
             win_title,
             app_name,
@@ -3197,6 +3225,7 @@ class MacOSPlatform(JsonlShimMixin):
             app_instances=app_instances,
             tty_ambiguous=other_tty_ambiguous,
             token_out=other_first_tok,
+            cli_out=other_first_cli,
         )
         other_win = ForegroundWindow(
             app_hwnd,
@@ -3216,6 +3245,7 @@ class MacOSPlatform(JsonlShimMixin):
                 other_win,
                 deadline=deadline,
                 first_tmux_token=other_first_tok[0] if other_first_tok else "",
+                first_tmux_cli=other_first_cli[0] if other_first_cli else None,
             )
             if will_enrich
             else other_win
@@ -4240,6 +4270,8 @@ class MacOSPlatform(JsonlShimMixin):
             and (not current.tmux_pane or origin.tty_ambiguous)
         ):
             if _has_conflicting_session_token((origin.raw_ax_title,), (current.raw_ax_title,)):
+                if orig_tty and cur_tty and orig_tty == cur_tty and not origin.tty_ambiguous:
+                    return "session_conflict"
                 return "focus_changed"
         if orig_tty and cur_tty:
             if orig_tty != cur_tty:
@@ -4479,6 +4511,7 @@ class MacOSPlatform(JsonlShimMixin):
         *,
         deadline: float | None = None,
         first_tmux_token: str = "",
+        first_tmux_cli: str | None = None,
     ) -> ForegroundWindow:
         if (
             win.tmux_pane
@@ -4508,18 +4541,21 @@ class MacOSPlatform(JsonlShimMixin):
                 keep_appended = False
                 origin_drifted = True
             elif is_uuid_v4_short_pair(snap_hint.session_token, expected_token):
-                raw_ax = (win.raw_ax_title or "").strip(_TITLE_ASCII_WS)
-                src_title = (
-                    win.title[len(raw_ax):].strip(_TITLE_ASCII_WS)
-                    if (keep_appended and raw_ax and win.title.startswith(raw_ax))
-                    else win.title
-                )
-                src_hint = _extract_session_hint(src_title)
-                o_cli = (
-                    extract_effective_title_cli(src_title)
-                    if (src_hint is not None and session_tokens_match(src_hint.session_token, expected_token))
-                    else ""
-                )
+                if first_tmux_cli is not None:
+                    o_cli = first_tmux_cli.strip().lower()
+                else:
+                    raw_ax = (win.raw_ax_title or "").strip(_TITLE_ASCII_WS)
+                    src_title = (
+                        win.title[len(raw_ax):].strip(_TITLE_ASCII_WS)
+                        if (keep_appended and raw_ax and win.title.startswith(raw_ax))
+                        else win.title
+                    )
+                    src_hint = _extract_session_hint(src_title)
+                    o_cli = (
+                        extract_effective_title_cli(src_title)
+                        if (src_hint is not None and session_tokens_match(src_hint.session_token, expected_token))
+                        else ""
+                    )
                 c_cli = extract_effective_title_cli(pane_title_out[0])
                 if o_cli and c_cli and o_cli != c_cli:
                     keep_appended = False

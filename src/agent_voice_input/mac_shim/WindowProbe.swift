@@ -876,6 +876,8 @@ func sessionTokensEquivalentForGuard(_ a: String, _ b: String) -> Bool {
     return sessionTokensMatch(a, b) || isUuidV4ShortPair(a, b)
 }
 
+// Deliberate exception: keep paste_cmd_v RPC free of a new CLI parameter; Python-side guards check CLI
+// conflicts while native recheck relies on window/hwnd identity and RFC 4122 UUIDv4 2^-32 randomness.
 func matchesPasteTitleExpectation(
     currentTitle: String,
     expectSessionToken: String,

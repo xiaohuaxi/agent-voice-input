@@ -196,8 +196,6 @@ def is_terminal_title_drifted(
     *,
     origin_token: str = "",
     current_token: str = "",
-    origin_cli: str = "",
-    current_cli: str = "",
 ) -> bool:
     """Return True when terminal title identity drifted (unified fail-closed truth table).
 
@@ -216,8 +214,8 @@ def is_terminal_title_drifted(
         if not c_tok or not session_tokens_equivalent_for_guard(o_tok, c_tok):
             return True
         if not session_tokens_match(o_tok, c_tok) and is_uuid_v4_short_pair(o_tok, c_tok):
-            o_cli = (origin_cli or "").strip().lower() or _extract_effective_title_cli_raw(origin_title)
-            c_cli = (current_cli or "").strip().lower() or _extract_effective_title_cli_raw(current_title)
+            o_cli = _extract_effective_title_cli_raw(origin_title)
+            c_cli = _extract_effective_title_cli_raw(current_title)
             return bool(o_cli and c_cli and o_cli != c_cli)
         return False
     o_norm = normalize_terminal_title_for_drift(origin_title)

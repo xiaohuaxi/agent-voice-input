@@ -4311,6 +4311,265 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             finally:
                 daemon.close()
 
+    def test_cross_cli_isolation_stale_8hex_key_and_alias_ambiguity_fail_closed(self) -> None:
+        """Review fixes 1-3: cross-CLI slot/probe isolation, stale 8-hex key safety, and post-settle/macOS alias ambiguity fail-closed."""
+        uuid_v4_1 = "f1beb941-1111-4222-8333-444444444444"
+        uuid_v4_2 = "f1beb941-9999-4aaa-9bbb-cccccccccccc"
+        uuid_v4_1_trunc = "f1beb941-1111-4222-8333-44444"
+
+        def _make_mb(
+            *,
+            platform_kind: str = "windows",
+            probe_fn=None,
+            deliver_fn=None,
+            is_paused_fn=None,
+            poll_interval_sec: float = 0.008,
+            settle_sec: float = 0.0,
+        ) -> PendingDeliveryMailbox:
+            return PendingDeliveryMailbox(
+                platform_kind=platform_kind,
+                deliver_lock=threading.Lock(),
+                probe_fn=probe_fn or (lambda *a, **kw: None),
+                deliver_fn=deliver_fn or (lambda *a, **kw: ("retry_later", False)),
+                root_cancel_token=CancelToken(),
+                is_paused_fn=is_paused_fn,
+                poll_interval_sec=poll_interval_sec,
+                settle_sec=settle_sec,
+            )
+
+        # 1. Cross-CLI isolation on identical short tags & explicit-CLI UUIDs (Windows & macOS)
+        win_codex_short = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="codex [#a1b2c3d4]")
+        win_agy_short = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="agy [#a1b2c3d4]")
+        k_codex_short = windows_deferred_target_key(win_codex_short)
+        k_agy_short = windows_deferred_target_key(win_agy_short)
+        assert k_codex_short is not None and k_agy_short is not None
+        self.assertNotEqual(k_codex_short, k_agy_short)
+        p_agy_short = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title="agy [#a1b2c3d4]")
+        p_codex_short = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title="codex [#a1b2c3d4]")
+        self.assertFalse(windows_probe_matches_target_key(p_agy_short, k_codex_short))
+        self.assertFalse(windows_probe_matches_target_key(p_agy_short, k_codex_short, origin_win=win_codex_short))
+        self.assertFalse(windows_probe_matches_target_key(p_codex_short, k_agy_short, origin_win=win_agy_short))
+
+        win_claude_u = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"proj [claude:#{uuid_v4_1}]")
+        win_codex_u = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"proj [codex:#{uuid_v4_1}]")
+        k_claude_u = windows_deferred_target_key(win_claude_u)
+        k_codex_u = windows_deferred_target_key(win_codex_u)
+        assert k_claude_u is not None and k_codex_u is not None
+        self.assertNotEqual(k_claude_u, k_codex_u)
+        p_codex_u = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"proj [codex:#{uuid_v4_1}]")
+        self.assertFalse(windows_probe_matches_target_key(p_codex_u, k_claude_u))
+        self.assertFalse(windows_probe_matches_target_key(p_codex_u, k_claude_u, origin_win=win_claude_u))
+
+        # 20-char truncated UUID contract still matches cleanly on exact anchor path
+        win_bare_full = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"proj | {uuid_v4_1}")
+        k_bare_full = windows_deferred_target_key(win_bare_full)
+        assert k_bare_full is not None
+        p_bare_trunc = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"proj | {uuid_v4_1_trunc}...")
+        self.assertTrue(windows_probe_matches_target_key(p_bare_trunc, k_bare_full, origin_win=win_bare_full))
+
+        mb_iso = _make_mb(platform_kind="windows", is_paused_fn=lambda: True)
+        try:
+            self.assertTrue(mb_iso.enqueue(origin_win=win_codex_short, text="C1", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+            self.assertFalse(mb_iso.has_live_items(k_agy_short, origin_win=win_agy_short))
+            self.assertTrue(mb_iso.enqueue(origin_win=win_agy_short, text="A1", seq_id=2, fallback_id=2, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_iso.enqueue(origin_win=win_claude_u, text="CL1", seq_id=3, fallback_id=3, shim_instance_id=1, timeout_sec=60))
+            self.assertFalse(mb_iso.has_live_items(k_codex_u, origin_win=win_codex_u))
+            self.assertTrue(mb_iso.enqueue(origin_win=win_codex_u, text="CX1", seq_id=4, fallback_id=4, shim_instance_id=1, timeout_sec=60))
+            with mb_iso._dp_lock:
+                self.assertEqual(len(mb_iso._slots), 4)
+        finally:
+            mb_iso.close()
+
+        # macOS initial classification: same-window claude [#id8] -> agy [#id8] must NOT return same_window
+        mb_mac_cls = _make_mb(
+            platform_kind="macos",
+            probe_fn=lambda *a, **kw: _probe_res(
+                bundle_id="com.mitchellh.ghostty", hwnd=101,
+                title="agy [#a1b2c3d4] · repo", key_down_count=1, key_count_available=True,
+            ),
+        )
+        try:
+            w_claude_mac = _ghostty_win(title="claude [#a1b2c3d4] · repo", raw_ax_title="claude [#a1b2c3d4] · repo")
+            mode, away_title, _, fatal = mb_mac_cls._classify_macos_window_state(w_claude_mac, 1)
+            self.assertEqual(mode, "same_window_away")
+            self.assertEqual(away_title, "agy [#a1b2c3d4] · repo")
+            self.assertEqual(fatal, "")
+            # Same-CLI title snippet change still returns same_window
+            w_agy_mac = _ghostty_win(title="agy [#a1b2c3d4] · old", raw_ax_title="agy [#a1b2c3d4] · old")
+            self.assertEqual(mb_mac_cls._classify_macos_window_state(w_agy_mac, 1), ("", "", "", "same_window"))
+        finally:
+            mb_mac_cls.close()
+
+        # 2. Stale 8-hex key safety: A1(8-hex) -> A2(UUIDv4_1) merged -> A1 consumed -> A3(UUIDv4_2) rejected & probe(UUIDv4_2) rejected
+        w_a1 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="agy [#f1beb941] · repo")
+        w_a2 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_1}")
+        w_a3 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_2}")
+        k_a1 = windows_deferred_target_key(w_a1)
+        k_a3 = windows_deferred_target_key(w_a3)
+        assert k_a1 is not None and k_a3 is not None
+
+        stale_probe_state = {"title": f"agy --conversation={uuid_v4_2}", "polls": 0}
+        stale_u2_polled = threading.Event()
+        stale_delivered: list[str] = []
+        stale_done = threading.Event()
+        stale_paused = [True]
+
+        def _stale_probe(*_a, **_kw):
+            stale_probe_state["polls"] += 1
+            if stale_probe_state["title"] == f"agy --conversation={uuid_v4_2}" and stale_probe_state["polls"] >= 4:
+                stale_u2_polled.set()
+            return _probe_res(
+                app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                title=stale_probe_state["title"], key_down_count=1, key_count_available=True,
+            )
+
+        def _stale_deliver(txt, _win, **_kw):
+            stale_delivered.append(txt)
+            stale_done.set()
+            return ("pasted", True)
+
+        mb_stale = _make_mb(
+            platform_kind="windows",
+            probe_fn=_stale_probe,
+            deliver_fn=_stale_deliver,
+            is_paused_fn=lambda: stale_paused[0],
+            poll_interval_sec=0.008,
+            settle_sec=0.0,
+        )
+        try:
+            self.assertTrue(mb_stale.enqueue(origin_win=w_a1, text="A1", seq_id=1, fallback_id=10, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_stale.enqueue(origin_win=w_a2, text="A2", seq_id=2, fallback_id=11, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+            # Even before A1 is consumed, A3(UUIDv4_2) must NOT match slot containing A2(UUIDv4_1)
+            self.assertFalse(mb_stale.has_live_items(k_a3, origin_win=w_a3))
+            # Consume A1 -> slot keeps old 8-hex key k_a1 with sole live item A2(UUIDv4_1)
+            self.assertEqual(mb_stale.note_consumed_fallback_ids([10], shim_instance_id=1), 1)
+            with mb_stale._dp_lock:
+                self.assertEqual(list(mb_stale._slots.keys()), [k_a1])
+                self.assertEqual([it.text for it in mb_stale._slots[k_a1].items], ["A2"])
+            # Same UUIDv4_1 still matches A2's slot; different UUIDv4_2 must NOT merge
+            self.assertTrue(mb_stale.has_live_items(mb_stale.resolve_target_key(w_a2), origin_win=w_a2))
+            self.assertFalse(mb_stale.has_live_items(k_a3, origin_win=w_a3))
+            # Direct probe helper rejects UUIDv4_2 against stale 8-hex key with head A2(UUIDv4_1)
+            p_u2 = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_2}")
+            p_u1 = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_1}")
+            self.assertFalse(windows_probe_matches_target_key(p_u2, k_a1, origin_win=w_a2))
+            self.assertTrue(windows_probe_matches_target_key(p_u1, k_a1, origin_win=w_a2))
+            # Reverse stale-key guard: bare UUIDv4 slot holding head agy [#id8] must reject codex UUIDv4 probe
+            w_bare_u1 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"proj | {uuid_v4_1}")
+            k_bare_u1 = windows_deferred_target_key(w_bare_u1)
+            assert k_bare_u1 is not None
+            p_codex_u1 = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"codex {uuid_v4_1}")
+            self.assertFalse(windows_probe_matches_target_key(p_codex_u1, k_bare_u1, origin_win=w_a1))
+            # Worker polling UUIDv4_2 must NOT deliver A2
+            stale_paused[0] = False
+            mb_stale.wake()
+            self.assertTrue(stale_u2_polled.wait(timeout=3.0))
+            self.assertEqual(stale_delivered, [])
+            # Enqueuing A3(UUIDv4_2) creates a separate slot (2 slots), NOT merged into k_a1
+            stale_paused[0] = True
+            self.assertTrue(mb_stale.enqueue(origin_win=w_a3, text="A3", seq_id=3, fallback_id=12, shim_instance_id=1, timeout_sec=60))
+            with mb_stale._dp_lock:
+                self.assertEqual(len(mb_stale._slots), 2)
+                self.assertEqual([it.text for it in mb_stale._slots[k_a1].items], ["A2"])
+                self.assertEqual([it.text for it in mb_stale._slots[k_a3].items], ["A3"])
+            # Switching probe to UUIDv4_1 delivers A2 cleanly
+            stale_probe_state["title"] = f"agy --conversation={uuid_v4_1}"
+            stale_paused[0] = False
+            mb_stale.wake()
+            self.assertTrue(stale_done.wait(timeout=3.0))
+            self.assertEqual(stale_delivered, ["A2"])
+        finally:
+            mb_stale.close()
+
+        # 3a. Windows post-settle multi-slot alias ambiguity fail-closed:
+        #     initial probe matches U1(UUIDv4_1), during settle title flips to common agy [#f1beb941] -> MUST NOT deliver!
+        settle_phase = {"mode": "flip_to_short", "calls": 0}
+        post_amb_hit = threading.Event()
+        settle_delivered: list[str] = []
+        settle_u1_done = threading.Event()
+        settle_paused = [True]
+
+        def _settle_probe(*_a, **_kw):
+            settle_phase["calls"] += 1
+            if settle_phase["mode"] == "flip_to_short":
+                if settle_phase["calls"] == 1:
+                    return _probe_res(
+                        app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                        title=f"agy --conversation={uuid_v4_1}", key_down_count=1, key_count_available=True,
+                    )
+                if settle_phase["calls"] >= 4:
+                    post_amb_hit.set()
+                return _probe_res(
+                    app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                    title="agy [#f1beb941]", key_down_count=1, key_count_available=True,
+                )
+            return _probe_res(
+                app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                title=f"agy --conversation={uuid_v4_1}", key_down_count=1, key_count_available=True,
+            )
+
+        def _settle_deliver(txt, _win, **_kw):
+            settle_delivered.append(txt)
+            settle_u1_done.set()
+            return ("pasted", True)
+
+        mb_settle = _make_mb(
+            platform_kind="windows",
+            probe_fn=_settle_probe,
+            deliver_fn=_settle_deliver,
+            is_paused_fn=lambda: settle_paused[0],
+            poll_interval_sec=0.008,
+            settle_sec=0.015,
+        )
+        try:
+            self.assertTrue(mb_settle.enqueue(origin_win=w_a2, text="U1", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_settle.enqueue(origin_win=w_a3, text="U2", seq_id=2, fallback_id=2, shim_instance_id=1, timeout_sec=60))
+            settle_paused[0] = False
+            mb_settle.wake()
+            self.assertTrue(post_amb_hit.wait(timeout=3.0))
+            self.assertEqual(settle_delivered, [])
+            self.assertEqual(mb_settle.pending_count(), 2)
+            # Returning cleanly to UUIDv4_1 delivers U1
+            settle_phase["mode"] = "u1_clean"
+            mb_settle.wake()
+            self.assertTrue(settle_u1_done.wait(timeout=3.0))
+            self.assertEqual(settle_delivered, ["U1"])
+        finally:
+            mb_settle.close()
+
+        # 3b. macOS _select_macos_slot_for_probe fail-closed on multi-slot alias ambiguity (never falls through to ready[0][0])
+        mb_mac_amb = _make_mb(platform_kind="macos", is_paused_fn=lambda: True)
+        try:
+            g_u1 = _ghostty_win(surface_id="surf-1", title=f"agy --conversation={uuid_v4_1}", raw_ax_title=f"agy --conversation={uuid_v4_1}")
+            g_u2 = _ghostty_win(surface_id="surf-1", title=f"agy --conversation={uuid_v4_2}", raw_ax_title=f"agy --conversation={uuid_v4_2}")
+            g_short = _ghostty_win(surface_id="surf-1", title="agy [#f1beb941]", raw_ax_title="agy [#f1beb941]")
+            g_claude_s = _ghostty_win(surface_id="surf-2", title="claude [#a1b2c3d4]", raw_ax_title="claude [#a1b2c3d4]")
+            g_agy_s = _ghostty_win(surface_id="surf-3", title="agy [#a1b2c3d4]", raw_ax_title="agy [#a1b2c3d4]")
+            ku1, ku2, ks = mb_mac_amb.resolve_target_key(g_u1), mb_mac_amb.resolve_target_key(g_u2), mb_mac_amb.resolve_target_key(g_short)
+            kcs, kas = mb_mac_amb.resolve_target_key(g_claude_s), mb_mac_amb.resolve_target_key(g_agy_s)
+            assert ku1 and ku2 and ks and kcs and kas
+            iu1 = _PendingItem(1, g_u1, "u1", 1, 1, 100.0, 100.0, 0.0)
+            iu2 = _PendingItem(2, g_u2, "u2", 2, 1, 100.0, 100.0, 0.0)
+            ish = _PendingItem(3, g_short, "s", 3, 1, 100.0, 100.0, 0.0)
+            ics = _PendingItem(4, g_claude_s, "cs", 4, 1, 100.0, 100.0, 0.0)
+            ias = _PendingItem(5, g_agy_s, "as", 5, 1, 100.0, 100.0, 0.0)
+            p_short_mac = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="agy [#f1beb941]")
+            # Two UUIDv4 slots sharing 8-hex prefix -> MUST return None (not ready[0][0])!
+            self.assertIsNone(mb_mac_amb._select_macos_slot_for_probe(p_short_mac, [(ku1, iu1, "away", ""), (ku2, iu2, "away", "")]))
+            # With exact 8-hex slot present, exact slot wins cleanly
+            self.assertEqual(
+                mb_mac_amb._select_macos_slot_for_probe(p_short_mac, [(ku1, iu1, "away", ""), (ku2, iu2, "away", ""), (ks, ish, "away", "")]),
+                ks,
+            )
+            # Cross-CLI identical 8-hex slots: probe for agy picks agy slot, skipping claude slot
+            p_agy_mac = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="agy [#a1b2c3d4]")
+            self.assertEqual(
+                mb_mac_amb._select_macos_slot_for_probe(p_agy_mac, [(kcs, ics, "away", ""), (kas, ias, "away", "")]),
+                kas,
+            )
+        finally:
+            mb_mac_amb.close()
+
 
 if __name__ == "__main__":
     unittest.main()
