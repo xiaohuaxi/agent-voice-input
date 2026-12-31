@@ -1336,6 +1336,10 @@ def _codex_collect_policy_error_fields(
         nested_err = cur.get("error")
         if isinstance(nested_err, Mapping):
             queue_objs.append(nested_err)
+        elif isinstance(nested_err, str) and (nes := nested_err.strip()):
+            msgs.append(nes)
+            if not any(ch.isspace() for ch in nes):
+                codes.append(nes)
     return " ".join(msgs), " ".join(codes), " ".join(types)
 
 

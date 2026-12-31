@@ -348,7 +348,7 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 )
                 sys.stderr.flush()
                 sys.exit(3)
-            if scenario == "eof_agy_error_policy_block" and prompt_idx == 1:
+            if scenario == "eof_agy_error_policy_block" and prompt_idx == int(os.environ.get("AGY_TEST_EOF_PROMPT_IDX", "1")):
                 _err_payload = os.environ.get(
                     "AGY_TEST_ERR_DATA",
                     '{{"code": "content_policy_violation", "type": "safety", "message": "blocked"}}',
@@ -4940,6 +4940,34 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     self.assertEqual([e["method"] for e in rpcs1].count("session/prompt"), 1)
                 finally:
                     ref.close()
+
+        # 1b) EOF AGY_ERROR with exact Gemini filter message AND separate detail field -> 0 retries AND clears CID
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="eof_agy_error_policy_block")
+            env["AGY_TEST_EOF_PROMPT_IDX"] = "2"
+            env["AGY_TEST_ERR_DATA"] = json.dumps(
+                {
+                    "code": 403,
+                    "message": "This request was blocked by Gemini's filters",
+                    "detail": "Request denied",
+                }
+            )
+            cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False))
+            ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+            try:
+                r1 = ref.refine("第一句建立会话", session_key="sess-eof-exact-filter")
+                self.assertEqual(r1.used_fallback, "")
+                self.assertTrue(bool(ref._get_thread_state(("sess-eof-exact-filter", "agent")).conversation_id))
+
+                r2 = ref.refine("触发精确过滤消息加detail", session_key="sess-eof-exact-filter")
+                self.assertEqual(r2.used_fallback, "asr_draft")
+                self.assertIn("Gemini safety filter blocked", r2.warning)
+                self.assertIsNone(ref._worker)
+                self.assertEqual(ref._get_thread_state(("sess-eof-exact-filter", "agent")).conversation_id, "")
+                rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                self.assertEqual([e["method"] for e in rpcs].count("session/prompt"), 2)
+            finally:
+                ref.close()
 
         # 2) session/resume -32600 / -32602 (including numeric code + policy reason) AND refusal before prompt:
         #    MUST NOT cold-retry in same turn, MUST clear CID so next turn opens a brand-new session

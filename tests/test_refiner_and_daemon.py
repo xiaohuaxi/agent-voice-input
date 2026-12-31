@@ -18049,6 +18049,11 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                     }
                 },
             ),
+            (
+                "http_400_top_level_content_filter",
+                400,
+                {"code": "content_filter", "message": "Request denied"},
+            ),
         ):
             with self.subTest(responses_non200=case_name):
                 calls = [0]
@@ -18077,7 +18082,34 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                 self.assertIn(f"HTTP {status_c} (content_policy)", res_r.warning)
                 self.assertEqual(detect_policy_block_reason(res_r.warning), "content_policy")
 
-        # 4) Responses SSE refusal.delta / refusal.done / content_part.done / output_item.done + incomplete -> 0 retries
+        # Contrast: top-level non-policy parameter error stays bad_request (never false-positive content_policy)
+        neg_top_calls = [0]
+
+        def _tx_top_neg(_req: HttpRequest) -> HttpResponse:
+            neg_top_calls[0] += 1
+            return HttpResponse(
+                400,
+                {"content-type": "application/json"},
+                json.dumps({"code": "invalid_request_error", "message": "Unknown parameter: content_filter"}).encode(
+                    "utf-8"
+                ),
+            )
+
+        cfg_tn = Config(refiner=RefinerConfig(provider="openai", api="responses", model="gpt-5-mini", max_retries=2))
+        ref_tn = OpenAIResponsesRefiner(
+            cfg_tn,
+            resolve_credentials(cfg_tn, env),
+            provider_name="openai",
+            env=env,
+            transport=_tx_top_neg,
+            sleep_fn=lambda _s: None,
+        )
+        res_tn = ref_tn.refine("test draft")
+        self.assertEqual(neg_top_calls[0], 1)
+        self.assertIn("HTTP 400 (bad_request)", res_tn.warning)
+        self.assertEqual(detect_policy_block_reason(res_tn.warning), "")
+
+        # 4) Responses SSE refusal.delta / refusal.done / content_part.added / content_part.done / output_item.done + incomplete -> 0 retries
         sse_refusal_cases = (
             (
                 "refusal_delta_eof",
@@ -18088,6 +18120,11 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                 "refusal_done_eof",
                 "event: response.refusal.done\n"
                 'data: {"type":"response.refusal.done","refusal":"I cannot comply."}\n\n',
+            ),
+            (
+                "content_part_added_refusal_eof",
+                "event: response.content_part.added\n"
+                'data: {"type":"response.content_part.added","part":{"type":"refusal","refusal":""}}\n\n',
             ),
             (
                 "content_part_done_refusal_eof",
@@ -18142,8 +18179,10 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                 self.assertIn("blocked by refusal", res_r.warning)
                 self.assertEqual(detect_policy_block_reason(res_r.warning), "model_refusal")
 
-        # Contrast: non-refusal response.content_part.done (output_text) completes normally
+        # Contrast: non-refusal response.content_part.added / .done (output_text) completes normally
         ok_part_sse = (
+            "event: response.content_part.added\n"
+            'data: {"type":"response.content_part.added","part":{"type":"output_text","text":""}}\n\n'
             "event: response.content_part.done\n"
             'data: {"type":"response.content_part.done","part":{"type":"output_text","text":"Clean text."}}\n\n'
             "event: response.completed\n"

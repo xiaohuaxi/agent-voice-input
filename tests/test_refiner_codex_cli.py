@@ -6956,57 +6956,78 @@ class CodexCliPolicyZeroRetryTests(unittest.TestCase):
                 finally:
                     ref.close()
 
-        # 4) additionalDetails serialized JSON error object with structured policy code -> 0 retry policy;
+        # 4) additionalDetails serialized JSON error object or string with structured policy code -> 0 retry policy;
         #    non-policy JSON parameter error stays non-policy; malformed '{' text preserves fallback matching.
         from agent_voice_input.refiner_codex_cli import _codex_error_from_turn_failed
 
-        with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            fake_bin, _cfg_path, log_path = _make_fake_codex(
-                td_path,
-                {
-                    "turn_behavior_by_turn": {"1": "turn_failed_custom", "2": "ok"},
-                    "turn_failed_error": {
-                        "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}},
-                        "message": "unexpected status 400 Bad Request",
-                        "additionalDetails": json.dumps(
-                            {"error": {"code": "content_filter", "message": "Request denied"}}
-                        ),
+        for case_name, err_payload in (
+            ("obj_content_filter", {"error": {"code": "content_filter", "message": "Request denied"}}),
+            ("str_content_policy_violation", {"error": "content_policy_violation"}),
+            ("str_content_filter", {"error": "content_filter"}),
+        ):
+            with self.subTest(serialized_details=case_name), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, log_path = _make_fake_codex(
+                    td_path,
+                    {
+                        "turn_behavior_by_turn": {"1": "turn_failed_custom", "2": "ok"},
+                        "turn_failed_error": {
+                            "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}},
+                            "message": "unexpected status 400 Bad Request",
+                            "additionalDetails": json.dumps(err_payload),
+                        },
                     },
-                },
-            )
-            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
-            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
-            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
-            try:
-                res = ref.refine("serialized details draft", session_key="sess-ser-details")
-                self.assertEqual(res.used_fallback, "asr_draft")
-                self.assertIn("codex-cli blocked by policy", res.warning)
-                self.assertIsNone(ref._worker)
-                self.assertEqual(
-                    len([e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "turn/start"]),
-                    1,
                 )
-            finally:
-                ref.close()
+                env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+                ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+                try:
+                    res = ref.refine("serialized details draft", session_key=f"sess-ser-{case_name}")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertIn("codex-cli blocked by policy", res.warning)
+                    self.assertIsNone(ref._worker)
+                    self.assertEqual(
+                        len([e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "turn/start"]),
+                        1,
+                    )
+                finally:
+                    ref.close()
 
-        neg_err = _codex_error_from_turn_failed(
+        str_phrase_err = _codex_error_from_turn_failed(
             {
                 "error": {
                     "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}},
                     "message": "unexpected status 400 Bad Request",
-                    "additionalDetails": json.dumps(
-                        {
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "Unknown parameter: content_filter",
-                            }
-                        }
-                    ),
+                    "additionalDetails": json.dumps({"error": "Request blocked by safety system"}),
                 }
             }
         )
-        self.assertNotEqual(neg_err.source, "policy")
+        self.assertEqual(str_phrase_err.source, "policy")
+
+        for neg_name, neg_payload in (
+            (
+                "obj_unknown_param",
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "Unknown parameter: content_filter",
+                    }
+                },
+            ),
+            ("str_unknown_param", {"error": "Unknown parameter: content_filter"}),
+            ("str_non_policy_code", {"error": "invalid_request_error"}),
+        ):
+            with self.subTest(serialized_details_neg=neg_name):
+                neg_err = _codex_error_from_turn_failed(
+                    {
+                        "error": {
+                            "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}},
+                            "message": "unexpected status 400 Bad Request",
+                            "additionalDetails": json.dumps(neg_payload),
+                        }
+                    }
+                )
+                self.assertNotEqual(neg_err.source, "policy")
 
         raw_brace_err = _codex_error_from_turn_failed(
             {

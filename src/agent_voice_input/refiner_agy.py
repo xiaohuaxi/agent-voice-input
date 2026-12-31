@@ -1385,15 +1385,17 @@ class AgyRefiner(BaseRefiner):
                             and not isinstance(v, bool)
                             and (s := str(v).strip())
                         )
-                        se_msg = " ".join(
+                        se_msg_parts = [
                             s
                             for k in ("message", "detail")
                             if (v := stderr_err.get(k)) is not None
                             and not isinstance(v, bool)
                             and (s := str(v).strip())
-                        )
-                        _agy_check_filter_and_refusal([se_msg], edata=stderr_err)
-                        if is_policy_block_http_error(se_msg, error_code=se_code, error_type=se_type):
+                        ]
+                        _agy_check_filter_and_refusal(se_msg_parts, edata=stderr_err)
+                        if is_policy_block_http_error(
+                            " ".join(se_msg_parts), error_code=se_code, error_type=se_type
+                        ):
                             raise _AgyRpcError(
                                 "Gemini safety filter blocked the agy reply",
                                 source="filtered",
