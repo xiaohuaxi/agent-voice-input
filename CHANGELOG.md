@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.3] - 2026-12-31
+
 ### Added
 - **Cross-platform single-shot microphone startup soft self-healing & `startup_reopen_count` diagnostic metric (`win_shim/WasapiRecorder.cs`, `win_shim/SelfCheck.cs`, `win_shim.ps1`, `platform_win_shim.py`, `platform_macos.py`, `diagnose.py`, `daemon.py`, `daemon_pipeline.py`)**:
   - **Windows / WSL2 WASAPI**: Added a single in-place startup soft reopen inside the locked `WasapiStartupFirstFrameTimeoutMs = 6000L` budget (`WasapiStartupProbeMs = 1800L`, interruptible `WasapiStartupReopenBackoffMs = 150L`, `WasapiStartupReopenMinRemainMs = 1500L`, requiring `remaining >= 1650L` and non-empty `initialDeviceId`) strictly when `!loopback && initHr == 0 && !initInactive && Pcm.Length == 0`—rebuilding all four COM objects including `IMMDeviceEnumerator` and re-resolving `GetDefaultAudioEndpoint` without `Thread.Sleep` or altering mid-stream `wasapi_stream_stalled` / `(6000, 7000, 8000)` / `(900L, 500L)` constants—and added headless `RunWasapiStartupReopenSelfCheck()` coverage.
