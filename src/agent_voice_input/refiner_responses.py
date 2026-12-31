@@ -1475,7 +1475,6 @@ class OpenAIResponsesRefiner(BaseRefiner):
         auth_retries_used = 0
         try:
             while True:
-                auth_attempt_no += 1
                 rem_auth = logical_deadline - self.clock_fn()
                 if rem_auth <= 0.02:
                     logger.warning(
@@ -1497,6 +1496,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                         retries=auth_retries_used,
                         context_chars=ctx_chars, context_chunks=ctx_chunks,
                     )
+                auth_attempt_no += 1
                 auth_wall_dl = (time.monotonic() + rem_auth) if self.clock_fn is time.monotonic else None
                 try:
                     auth_box = [
@@ -1726,7 +1726,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             has_personal_history=turn.has_personal_history,
             inline_hotwords_recent_utterances=turn.grounding_recent,
         )
-        if not res.used_fallback and wire_fast_box[0]:
+        if not res.used_fallback and not res.draft_backfilled and wire_fast_box[0]:
             res = replace(res, used_fast=True)
         return res
 

@@ -383,6 +383,10 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                 }},
             }})
         elif method == "thread/unsubscribe":
+            for u_err in cfg.get("unsubscribe_stderr_lines") or ():
+                sys.stderr.write(str(u_err) + "\\n")
+            if cfg.get("unsubscribe_stderr_lines"):
+                sys.stderr.flush()
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"status": "unsubscribed"}}}})
         elif method == "turn/interrupt":
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
@@ -481,6 +485,16 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
 
             for pre_n in cfg.get("pre_turn_start_notifs") or ():
                 _send(_materialize_notif(pre_n))
+
+            if beh == "eof_before_turn_start_resp":
+                sys.exit(0)
+            if beh == "rpc_error_before_turn_start_resp":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": cfg.get("turn_start_rpc_error", {{"code": -32000, "message": "upstream err"}}),
+                }})
+                continue
 
             for t_err in cfg.get("turn_stderr_lines") or ():
                 sys.stderr.write(str(t_err) + "\\n")
@@ -7074,6 +7088,7 @@ class CodexCliSlowTurnForensicsTests(unittest.TestCase):
         on_event: object,
         *,
         expected_min_stderr: int = 0,
+        expected_pre_turn_stderr: int = 0,
     ) -> object:
         orig_spawn = ref._spawn_worker
 
@@ -7092,6 +7107,15 @@ class CodexCliSlowTurnForensicsTests(unittest.TestCase):
                         except ValueError:
                             msg = None
                         if isinstance(msg, dict):
+                            if (
+                                expected_pre_turn_stderr > 0
+                                and "id" in msg
+                                and isinstance(msg.get("result"), dict)
+                                and "thread" in msg["result"]
+                            ):
+                                dl = time.monotonic() + 2.0
+                                while time.monotonic() < dl and w.stderr_line_count() < expected_pre_turn_stderr:
+                                    time.sleep(0.005)
                             if (
                                 expected_min_stderr > 0
                                 and msg.get("method") == "turn/completed"
@@ -7139,7 +7163,9 @@ class CodexCliSlowTurnForensicsTests(unittest.TestCase):
                     "turn_stderr_repeat_line": secret_stderr,
                     "pre_turn_start_notifs": [
                         {"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "__TID__", "turnId": "__TURN_ID__"}},
+                        {"jsonrpc": "2.0", "method": "account/rateLimits/updated", "params": {"tier": "plus"}},
                         {"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "__TID__", "turnId": "__TURN_ID__", "item": {"id": "u0", "type": "userMessage"}}},
+                        {"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "__TID__", "turnId": "__TURN_ID__", "item": {"id": "r0", "type": "reasoning"}}},
                     ],
                     "turn_extra_notifs": [
                         {"jsonrpc": "2.0", "method": secret_method, "params": {"threadId": "__TID__", "turnId": "__TURN_ID__", "detail": secret_key}},
@@ -7154,10 +7180,14 @@ class CodexCliSlowTurnForensicsTests(unittest.TestCase):
                 m = msg.get("method")
                 if m == "turn/started":
                     clk[0] += 0.010
+                elif m == "account/rateLimits/updated":
+                    clk[0] += 0.015
                 elif m == "item/started" and (msg.get("params") or {}).get("item", {}).get("id") == "u0":  # type: ignore[union-attr]
-                    clk[0] += 0.040
+                    clk[0] += 0.015
+                elif m == "item/started" and (msg.get("params") or {}).get("item", {}).get("id") == "r0":  # type: ignore[union-attr]
+                    clk[0] += 0.020
                 elif "id" in msg and isinstance(msg.get("result"), dict) and "turn" in msg["result"]:  # type: ignore[operator]
-                    clk[0] += 0.070
+                    clk[0] += 0.060
                 elif m == secret_method:
                     clk[0] += 16.000
                 elif m == "item/completed":
@@ -7171,7 +7201,11 @@ class CodexCliSlowTurnForensicsTests(unittest.TestCase):
                         ref,
                         "_spawn_worker",
                         side_effect=self._wrap_spawn_with_event_clock(
-                            ref, clock, _on_event, expected_min_stderr=265
+                            ref,
+                            clock,
+                            _on_event,
+                            expected_pre_turn_stderr=5,
+                            expected_min_stderr=265,
                         ),
                     ),
                     self.assertLogs("agent_voice_input.refiner_codex_cli", level="INFO") as cm,
@@ -7185,9 +7219,9 @@ class CodexCliSlowTurnForensicsTests(unittest.TestCase):
                 self.assertTrue(line.startswith("INFO:agent_voice_input.refiner_codex_cli:codex_turn:"), line)
                 self.assertIn("stage=refine outcome=ok model=gpt-6.1-terra fast=1 reused_worker=0 cold_thread=1", line)
                 self.assertIn("idle_s=0.0", line)
-                self.assertIn("start_rpc_ms=120 first_event_ms=50 max_gap_ms=16070 turn_ms=16250", line)
+                self.assertIn("start_rpc_ms=120 first_event_ms=60 max_gap_ms=16060 turn_ms=16250", line)
                 self.assertIn("in_tok=1200 cached_tok=0 out_tok=24", line)
-                self.assertIn("err_n=0 will_retry_n=0 other_notifs_n=1 stderr_delta=260", line)
+                self.assertIn("err_n=0 will_retry_n=0 other_notifs_n=2 stderr_delta=260", line)
                 # Strict zero-privacy assertions
                 self.assertNotIn(secret_key, line)
                 self.assertNotIn(secret_method, line)
@@ -7380,6 +7414,564 @@ class CodexCliSlowTurnForensicsTests(unittest.TestCase):
                 self.assertEqual(len(turn_logs), 1, cm_a.output)
                 self.assertIn("stage=audio outcome=ok model=gpt-6.3-astra fast=1", turn_logs[0])
                 self.assertIn("turn_ms=15200", turn_logs[0])
+            finally:
+                ref.close()
+
+    def test_pre_turn_start_policy_notif_then_eof_or_rpc_error_zero_retries_and_scope_isolation(self) -> None:
+        # 1. Pre-turn/start-response policy error notification + EOF / RPC error / normal response -> 0 retries,
+        #    worker discarded, outcome=policy, err_n=1.
+        for beh in ("eof_before_turn_start_resp", "rpc_error_before_turn_start_resp", "ok"):
+            with self.subTest(behavior=beh), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, log_path = _make_fake_codex(
+                    td_path,
+                    {
+                        "turn_behavior_by_turn": {"1": beh, "2": "ok"},
+                        "turn_start_rpc_error": {"code": -32000, "message": "generic rpc fail"},
+                        "pre_turn_start_notifs": [
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "turn/started",
+                                "params": {"threadId": "__TID__", "turnId": "__TURN_ID__"},
+                            },
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "error",
+                                "params": {
+                                    "threadId": "__TID__",
+                                    "turnId": "__TURN_ID__",
+                                    "willRetry": False,
+                                    "error": {
+                                        "codexErrorInfo": "other",
+                                        "code": "content_policy_violation",
+                                        "message": "blocked",
+                                    },
+                                },
+                            },
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "custom/preNotice",
+                                "params": {"threadId": "__TID__", "turnId": "__TURN_ID__"},
+                            },
+                        ],
+                    },
+                )
+                env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2, include_git_status=False))
+                ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+                try:
+                    with self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING") as cm:
+                        res = ref.refine("policy pre-notif draft", session_key=f"sess-pre-pol-{beh}")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertEqual(res.retries, 0)
+                    self.assertIn("codex-cli blocked by policy", res.warning)
+                    self.assertIsNone(ref._worker)
+                    turn_starts = [
+                        e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "turn/start"
+                    ]
+                    self.assertEqual(len(turn_starts), 1)
+                    turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                    self.assertEqual(len(turn_logs), 1, cm.output)
+                    self.assertIn("outcome=policy", turn_logs[0])
+                    self.assertIn("err_n=1 will_retry_n=0", turn_logs[0])
+                    if beh != "ok":
+                        self.assertIn("other_notifs_n=1", turn_logs[0])
+                finally:
+                    ref.close()
+
+        # 2. Scope isolation: other threadId / other turnId (once turn/started establishes turnId)
+        #    MUST NOT trigger policy block or increment err_n; non-policy error before EOF retries and logs err_n=1.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reply_text": "Recovered after foreign pre-notif.",
+                    "turn_behavior_by_turn": {"1": "eof_before_turn_start_resp", "2": "ok"},
+                    "pre_turn_start_notifs": [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "turn/started",
+                            "params": {"threadId": "__TID__", "turnId": "__TURN_ID__"},
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "error",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turnId": "turn-stale-999",
+                                "willRetry": False,
+                                "error": {"code": "content_policy_violation", "message": "stale turn"},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "error",
+                            "params": {
+                                "threadId": "thr-other-999",
+                                "turnId": "__TURN_ID__",
+                                "willRetry": False,
+                                "error": {"code": "content_policy_violation", "message": "other thread"},
+                            },
+                        },
+                    ],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=1, include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", sleep_fn=lambda _s: None)
+            try:
+                res = ref.refine("foreign scope draft", session_key="sess-foreign-pre")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "Recovered after foreign pre-notif.")
+                self.assertEqual(res.retries, 1)
+                turn_starts = [
+                    e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "turn/start"
+                ]
+                self.assertEqual(len(turn_starts), 2)
+            finally:
+                ref.close()
+
+        # 3. Pre-turn/start non-policy error (willRetry=True) + EOF -> transient retry succeeds AND
+        #    attempt 1 codex_turn logs err_n=1 will_retry_n=1.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reply_text": "Retried ok.",
+                    "turn_behavior_by_turn": {"1": "eof_before_turn_start_resp", "2": "ok"},
+                    "pre_turn_start_notifs": [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "error",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turnId": "__TURN_ID__",
+                                "willRetry": True,
+                                "error": {"message": "transient upstream disconnect"},
+                            },
+                        },
+                    ],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=1, include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", sleep_fn=lambda _s: None)
+            try:
+                with self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING") as cm:
+                    res = ref.refine("transient pre-err", session_key="sess-pre-transient")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.retries, 1)
+                turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                self.assertEqual(len(turn_logs), 2, cm.output)  # Both attempts had the buffered error notif
+                self.assertIn("outcome=no_result", turn_logs[0])
+                self.assertIn("err_n=1 will_retry_n=1", turn_logs[0])
+            finally:
+                ref.close()
+
+        # 4. Pre-turn/start item/completed refusal or failed policy turn/completed + EOF -> 0 retries policy
+        for name, pre_notif in (
+            (
+                "item_refusal",
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "__TID__",
+                        "turnId": "__TURN_ID__",
+                        "item": {"id": "a1", "type": "agentMessage", "phase": "refusal", "text": ""},
+                    },
+                },
+            ),
+            (
+                "completed_failed_policy",
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "__TID__",
+                        "turn": {
+                            "id": "__TURN_ID__",
+                            "status": "failed",
+                            "items": [],
+                            "error": {"code": "content_policy_violation", "message": "denied"},
+                        },
+                    },
+                },
+            ),
+        ):
+            with self.subTest(pre_refusal=name), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, log_path = _make_fake_codex(
+                    td_path,
+                    {
+                        "turn_behavior_by_turn": {"1": "eof_before_turn_start_resp", "2": "ok"},
+                        "pre_turn_start_notifs": [pre_notif],
+                    },
+                )
+                env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2, include_git_status=False))
+                ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+                try:
+                    res = ref.refine("pre refusal", session_key=f"sess-{name}")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertEqual(res.retries, 0)
+                    self.assertIsNone(ref._worker)
+                    turn_starts = [
+                        e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "turn/start"
+                    ]
+                    self.assertEqual(len(turn_starts), 1)
+                finally:
+                    ref.close()
+
+    def test_turn_completed_freezes_end_time_and_stderr_before_unsubscribe(self) -> None:
+        # 1. Stateless request (session_key="", triggers _try_unsubscribe) finishing at 14.8s + 400ms
+        #    unsubscribe MUST NOT cross the 15s slow-turn threshold.
+        clock_148 = [6000.0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reply_text": "Done at 14.8s.",
+                    "unsubscribe_stderr_lines": ["unsub_1", "unsub_2", "unsub_3"],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: clock_148[0])
+
+            def _on_ev_148(msg: dict[str, object], clk: list[float]) -> None:
+                if msg.get("method") == "turn/completed":
+                    clk[0] += 14.800
+                elif "id" in msg and isinstance(msg.get("result"), dict) and msg["result"].get("status") == "unsubscribed":  # type: ignore[union-attr]
+                    clk[0] += 0.400
+
+            try:
+                with (
+                    mock.patch.object(
+                        ref,
+                        "_spawn_worker",
+                        side_effect=self._wrap_spawn_with_event_clock(ref, clock_148, _on_ev_148),
+                    ),
+                    self.assertNoLogs("agent_voice_input.refiner_codex_cli", level="INFO"),
+                ):
+                    res = ref.refine("under threshold draft", session_key="")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "Done at 14.8s.")
+            finally:
+                ref.close()
+
+        # 2. Slow turn at 15.2s + 400ms unsubscribe (with 4 cleanup stderr lines) MUST freeze turn_ms=15200
+        #    and exclude cleanup stderr_delta & tail_gap.
+        clock_152 = [6100.0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reply_text": "Done at 15.2s.",
+                    "turn_stderr_lines": ["t_err_1", "t_err_2"],
+                    "unsubscribe_stderr_lines": ["u_err_1", "u_err_2", "u_err_3", "u_err_4"],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: clock_152[0])
+
+            def _on_ev_152(msg: dict[str, object], clk: list[float]) -> None:
+                if msg.get("method") == "item/completed":
+                    clk[0] += 15.000
+                elif msg.get("method") == "turn/completed":
+                    clk[0] += 0.200
+                elif "id" in msg and isinstance(msg.get("result"), dict) and msg["result"].get("status") == "unsubscribed":  # type: ignore[union-attr]
+                    clk[0] += 0.400
+
+            try:
+                with (
+                    mock.patch.object(
+                        ref,
+                        "_spawn_worker",
+                        side_effect=self._wrap_spawn_with_event_clock(
+                            ref, clock_152, _on_ev_152, expected_min_stderr=2
+                        ),
+                    ),
+                    self.assertLogs("agent_voice_input.refiner_codex_cli", level="INFO") as cm,
+                ):
+                    res = ref.refine("slow unsub draft", session_key="")
+                self.assertEqual(res.used_fallback, "")
+                turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                self.assertEqual(len(turn_logs), 1, cm.output)
+                self.assertIn("max_gap_ms=15000 turn_ms=15200", turn_logs[0])
+                self.assertIn("stderr_delta=2", turn_logs[0])
+            finally:
+                ref.close()
+
+        # 3. Buffered early turn/completed arriving at 14.8s before a late 15.3s turn/start response
+        #    freezes completion at 14.8s and does NOT misclassify as >= 15s slow turn.
+        clock_early = [6200.0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reply_text": "Ignored extra.",
+                    "pre_turn_start_notifs": [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "item/completed",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turnId": "__TURN_ID__",
+                                "item": {"id": "early1", "type": "agentMessage", "text": "Early ok."},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turn": {"id": "__TURN_ID__", "status": "completed", "items": []},
+                            },
+                        },
+                    ],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: clock_early[0])
+
+            def _on_early(msg: dict[str, object], clk: list[float]) -> None:
+                if msg.get("method") == "turn/completed":
+                    clk[0] += 14.800
+                elif "id" in msg and isinstance(msg.get("result"), dict) and "turn" in msg["result"]:  # type: ignore[operator]
+                    clk[0] += 0.500
+
+            try:
+                with (
+                    mock.patch.object(
+                        ref,
+                        "_spawn_worker",
+                        side_effect=self._wrap_spawn_with_event_clock(ref, clock_early, _on_early),
+                    ),
+                    self.assertNoLogs("agent_voice_input.refiner_codex_cli", level="INFO"),
+                ):
+                    res = ref.refine("early completed", session_key="sess-early-done")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "Early ok.")
+            finally:
+                ref.close()
+
+    def test_slow_turn_model_field_uses_strict_safe_token_and_redacts_free_text_and_secrets(self) -> None:
+        # 1. Implicit model + model/rerouted with multi-word sentinel -> codex_turn logs model=other
+        clock_r = [7000.0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reply_text": "Rerouted ok.",
+                    "turn_extra_notifs": [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "model/rerouted",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turnId": "__TURN_ID__",
+                                "fromModel": "gpt-6.1-terra",
+                                "toModel": "SYNTHETIC LOG SENTINEL",
+                            },
+                        },
+                    ],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", model="", include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: clock_r[0])
+
+            def _on_r(msg: dict[str, object], clk: list[float]) -> None:
+                if msg.get("method") == "turn/completed":
+                    clk[0] += 15.500
+
+            try:
+                with (
+                    mock.patch.object(
+                        ref,
+                        "_spawn_worker",
+                        side_effect=self._wrap_spawn_with_event_clock(ref, clock_r, _on_r),
+                    ),
+                    self.assertLogs("agent_voice_input.refiner_codex_cli", level="INFO") as cm,
+                ):
+                    res = ref.refine("reroute sentinel", session_key="sess-reroute-sentinel")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.model, "SYNTHETIC LOG SENTINEL")
+                turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                self.assertEqual(len(turn_logs), 1, cm.output)
+                self.assertIn("model=other", turn_logs[0])
+                self.assertNotIn("SYNTHETIC", turn_logs[0])
+                self.assertNotIn("SENTINEL", turn_logs[0])
+            finally:
+                ref.close()
+
+        # 2. Implicit model + thread/start returning free-text model or secret-like token -> model=other
+        secret_tok = "sk-proj-" + ("z" * 24)
+        for bad_model, forbidden_sub in (
+            ("FREE TEXT THREAD MODEL", "FREE"),
+            (secret_tok, secret_tok),
+        ):
+            with self.subTest(bad_model=bad_model), tempfile.TemporaryDirectory() as td:
+                clock_t = [7100.0]
+                td_path = Path(td)
+                fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                    td_path,
+                    {
+                        "reply_text": "Thread model ok.",
+                        "thread_start_model": bad_model,
+                    },
+                )
+                env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin), "OPENAI_API_KEY": secret_tok}
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", model="", include_git_status=False))
+                ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: clock_t[0])
+
+                def _on_t(msg: dict[str, object], clk: list[float]) -> None:
+                    if msg.get("method") == "turn/completed":
+                        clk[0] += 15.500
+
+                try:
+                    with (
+                        mock.patch.object(
+                            ref,
+                            "_spawn_worker",
+                            side_effect=self._wrap_spawn_with_event_clock(ref, clock_t, _on_t),
+                        ),
+                        self.assertLogs("agent_voice_input.refiner_codex_cli", level="INFO") as cm,
+                    ):
+                        res = ref.refine("thread model sentinel", session_key="sess-ts-sentinel")
+                    self.assertEqual(res.used_fallback, "")
+                    turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                    self.assertEqual(len(turn_logs), 1, cm.output)
+                    self.assertIn("model=other", turn_logs[0])
+                    self.assertNotIn(forbidden_sub, turn_logs[0])
+                finally:
+                    ref.close()
+
+    def test_first_event_ms_excludes_user_message_echo_and_global_notifs_without_thread_id(self) -> None:
+        clock_fe = [8000.0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reply_text": "Upstream arrived late.",
+                    "turn_extra_notifs": [
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "account/rateLimits/updated",
+                            "params": {"tier": "plus"},
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "item/started",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turnId": "__TURN_ID__",
+                                "item": {"id": "u_extra", "type": "userMessage"},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "item/completed",
+                            "params": {
+                                "threadId": "__TID__",
+                                "turnId": "__TURN_ID__",
+                                "item": {"id": "u_extra", "type": "userMessage"},
+                            },
+                        },
+                    ],
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", include_git_status=False))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: clock_fe[0])
+
+            def _on_fe(msg: dict[str, object], clk: list[float]) -> None:
+                m = msg.get("method")
+                item_obj = (msg.get("params") or {}).get("item") or {}  # type: ignore[union-attr]
+                item_id = item_obj.get("id")
+                item_type = item_obj.get("type")
+                if m == "account/rateLimits/updated":
+                    clk[0] += 0.020
+                elif m == "item/started" and item_id == "u_extra" and item_type == "userMessage":
+                    clk[0] += 0.030
+                elif m == "item/completed" and item_id == "u_extra" and item_type == "userMessage":
+                    clk[0] += 0.050
+                elif m == "thread/tokenUsage/updated":
+                    clk[0] += 15.900
+                elif m == "turn/completed":
+                    clk[0] += 0.050
+
+            try:
+                with (
+                    mock.patch.object(
+                        ref,
+                        "_spawn_worker",
+                        side_effect=self._wrap_spawn_with_event_clock(ref, clock_fe, _on_fe),
+                    ),
+                    self.assertLogs("agent_voice_input.refiner_codex_cli", level="INFO") as cm,
+                ):
+                    res = ref.refine("late upstream", session_key="sess-fe-filter")
+                self.assertEqual(res.used_fallback, "")
+                turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                self.assertEqual(len(turn_logs), 1, cm.output)
+                # Total before first real thread-scoped non-userMessage event (thread/tokenUsage/updated)
+                # = 20 + 30 + 50 + 15900 = 16000ms (userMessage echoes & global notif without threadId excluded)
+                self.assertIn("first_event_ms=16000 max_gap_ms=15900 turn_ms=16050", turn_logs[0])
+            finally:
+                ref.close()
+
+    def test_reused_worker_slow_turn_logs_reused_worker_and_idle_s(self) -> None:
+        clock_rw = [9000.0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {"reply_text": "Warm worker ok."},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", include_git_status=False))
+            ref = CodexCliRefiner(
+                cfg,
+                env=env,
+                runtime_dir=td_path / "rt",
+                clock_fn=lambda: clock_rw[0],
+                wall_clock_fn=lambda: clock_rw[0],
+            )
+            turn_n = [0]
+
+            def _on_rw(msg: dict[str, object], clk: list[float]) -> None:
+                if msg.get("method") == "turn/completed":
+                    turn_n[0] += 1
+                    if turn_n[0] == 2:
+                        clk[0] += 15.500
+
+            try:
+                with mock.patch.object(
+                    ref,
+                    "_spawn_worker",
+                    side_effect=self._wrap_spawn_with_event_clock(ref, clock_rw, _on_rw),
+                ):
+                    r1 = ref.refine("first warm-up turn", session_key="sess-reused-slow")
+                    self.assertEqual(r1.used_fallback, "")
+                    # Advance clock 42.3s (well within 3600s idle TTL) before second turn on same worker/thread
+                    clock_rw[0] += 42.3
+                    with self.assertLogs("agent_voice_input.refiner_codex_cli", level="INFO") as cm:
+                        r2 = ref.refine("second reused slow turn", session_key="sess-reused-slow")
+                self.assertEqual(r2.used_fallback, "")
+                turn_logs = [ln for ln in cm.output if "codex_turn:" in ln]
+                self.assertEqual(len(turn_logs), 1, cm.output)
+                self.assertIn("reused_worker=1 cold_thread=0 idle_s=42.3 sess_init_ms=0", turn_logs[0])
+                self.assertIn("turn_ms=15500", turn_logs[0])
             finally:
                 ref.close()
 

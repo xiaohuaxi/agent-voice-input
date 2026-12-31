@@ -149,6 +149,7 @@ _SAFE_REFINER_LOG_CODES: frozenset[str] = frozenset(
         "transport_eof",
         "transport_error",
         "hard_timeout",
+        "print_timeout",
         "exit",
         "no_result",
         "status",
@@ -1265,7 +1266,6 @@ def _run_refiner_retry_loop(
     try:
         while True:
             _check_cancel()
-            attempt_no += 1
             pacer_key = pacer_key_fn()
             secrets = secrets_fn()
             try:
@@ -1295,9 +1295,11 @@ def _run_refiner_retry_loop(
                         raw_rem = deadline - now_send
                         # Deliberate exception: the first attempt intentionally receives the full
                         # remaining total budget (`tsec`) instead of a tighter per-attempt cap.
-                        # Consequently, pure `hard_timeout` failures on attempt 1 leave `rem <= 0.02`
-                        # (0 outer retries); this avoids killing slow-but-valid utterances (e.g.,
-                        # `fast=false` or host swap jitter) and discarding warm thread caches.
+                        # Consequently, an attempt-1 turn `hard_timeout` that consumes the full
+                        # total budget leaves `rem <= 0.02` (0 outer retries), whereas shorter
+                        # per-step handshake / `thread/start` 5s `hard_timeout` failures still
+                        # retry while budget remains. This avoids killing slow-but-valid utterances
+                        # (e.g., `fast=false` or host swap jitter) and discarding warm thread caches.
                         # Re-evaluate only when ROADMAP.md live-evidence triggers are met.
                         req_timeout = (
                             tsec
@@ -1307,6 +1309,7 @@ def _run_refiner_retry_loop(
                         wall_dl = deadline if clock_fn is time.monotonic else None
                         is_first = first_attempt
                         first_attempt = False
+                        attempt_no += 1
                         out_txt, usage, step_init_ms = attempt_fn(req_timeout, wall_dl, is_first)
                         if is_first:
                             total_init_ms = step_init_ms
@@ -1459,6 +1462,8 @@ def _run_refiner_retry_loop(
                     refreshed_401 = True
                     rem_401 = deadline - clock_fn()
                     if rem_401 <= 0.02:
+                        # Unbounded retries= aligns with diag.jsonl refiner_retries (includes prior_retries);
+                        # retries=k/max_retries below counts only retries within this loop.
                         logger.warning(
                             "refiner_fallback target=asr_draft provider=%s model=%s stage=refine attempt=%d retries=%d kind=%s status=%s code=%s stop=%s elapsed_ms=%d",
                             safe_prov,
@@ -1546,6 +1551,8 @@ def _run_refiner_retry_loop(
                         if delay >= rem - 0.01:
                             can_retry = False
                         else:
+                            # retries=k/max_retries counts only this loop's retries (never adding base_retries);
+                            # refiner_fallback logs base_retries + retries_used to align with diag.jsonl refiner_retries.
                             logger.warning(
                                 "refiner_retry_scheduled provider=%s model=%s stage=refine attempt=%d retries=%d/%d kind=%s status=%s code=%s delay_ms=%d elapsed_ms=%d",
                                 safe_prov,

@@ -537,11 +537,31 @@ def build_pipeline_summary(
         summary["asr_request_id"] = clean_str(res.asr.request_id)
     if res.refined and res.refined.lock_wait_ms > 0:
         summary["refiner_lock_wait_ms"] = int(res.refined.lock_wait_ms)
-    eff_fast = (
-        bool(res.refined.used_fast)
-        if res.refined is not None
-        else bool(res.asr.used_fast if res.asr is not None else False)
-    )
+    if res.skipped_reason in (
+        "cancelled",
+        "shutdown",
+        "superseded",
+        "empty_asr",
+        "partial_asr",
+        "too_short",
+        "silence",
+        "noise_only",
+        "mic_no_stream",
+    ):
+        eff_fast = False
+    elif res.refined is not None:
+        eff_fast = (
+            bool(res.refined.used_fast)
+            and res.refined.used_fallback in ("", "single_hop_passthrough")
+            and not res.refined.draft_backfilled
+        )
+    else:
+        eff_fast = bool(
+            res.ok
+            and res.asr is not None
+            and res.asr.used_fast
+            and bool((res.asr.text or "").strip())
+        )
     if eff_fast:
         summary["refiner_fast"] = True
     eff_sess_init_ms = (

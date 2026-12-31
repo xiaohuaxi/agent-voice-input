@@ -2899,6 +2899,8 @@ class CodexCliRefiner(BaseRefiner):
         turn_start_rpc_ms: int | None = None
         turn_first_event_ms: int | None = None
         turn_last_event_ts: float | None = None
+        turn_completed_ts: float | None = None
+        turn_completed_stderr_count: int | None = None
         turn_max_gap_sec = 0.0
         turn_err_n = 0
         turn_will_retry_n = 0
@@ -3577,14 +3579,29 @@ class CodexCliRefiner(BaseRefiner):
             last_usage = _EMPTY_USAGE
             last_input_tokens: int | None = None
             completed_turn_obj: Mapping[str, Any] | None = None
-            buffered_notifs: list[tuple[float, Mapping[str, Any]]] = []
+            buffered_notifs: list[tuple[float, int, Mapping[str, Any]]] = []
 
-            def _note_turn_event_ts(ts: float) -> None:
+            def _counts_for_first_event(method: str, params: Mapping[str, Any]) -> bool:
+                if method == "turn/started":
+                    return False
+                raw_tid = params.get("threadId")
+                if not isinstance(raw_tid, str) or not raw_tid.strip():
+                    return False
+                if method in ("item/started", "item/completed"):
+                    item = params.get("item")
+                    if (
+                        isinstance(item, Mapping)
+                        and str(item.get("type") or "").strip() == "userMessage"
+                    ):
+                        return False
+                return True
+
+            def _note_turn_event_ts(ts: float, *, count_as_first_event: bool = True) -> None:
                 nonlocal turn_first_event_ms, turn_last_event_ts, turn_max_gap_sec
                 if turn_t0 is None:
                     return
                 eff_ts = max(turn_t0, ts)
-                if turn_first_event_ms is None:
+                if count_as_first_event and turn_first_event_ms is None:
                     turn_first_event_ms = max(0, int(round((eff_ts - turn_t0) * 1000)))
                 if turn_last_event_ts is not None:
                     gap = eff_ts - turn_last_event_ts
@@ -3595,8 +3612,13 @@ class CodexCliRefiner(BaseRefiner):
                 else:
                     turn_last_event_ts = eff_ts
 
-            def _process_turn_notification(msg: Mapping[str, Any], *, received_at: float) -> None:
-                nonlocal actual_model, emergency_kill, last_usage, last_input_tokens, completed_turn_obj, thought_chunks, thought_chars, turn_saw_secret, turn_err_n, turn_will_retry_n, turn_other_notifs_n
+            def _process_turn_notification(
+                msg: Mapping[str, Any],
+                *,
+                received_at: float,
+                stderr_count: int | None = None,
+            ) -> None:
+                nonlocal actual_model, emergency_kill, last_usage, last_input_tokens, completed_turn_obj, thought_chunks, thought_chars, turn_saw_secret, turn_err_n, turn_will_retry_n, turn_other_notifs_n, turn_completed_ts, turn_completed_stderr_count
                 method = msg.get("method")
                 if not isinstance(method, str):
                     return
@@ -3612,12 +3634,22 @@ class CodexCliRefiner(BaseRefiner):
                         _trigger_tool_sentinel(bad_tool)
                 if scope != "match":
                     return
-                if method != "turn/started":
-                    _note_turn_event_ts(received_at)
                 params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+                if method != "turn/started":
+                    _note_turn_event_ts(
+                        received_at,
+                        count_as_first_event=_counts_for_first_event(method, params),
+                    )
                 if method == "turn/started":
                     return
                 if method == "turn/completed":
+                    if turn_completed_ts is None:
+                        assert turn_t0 is not None
+                        turn_completed_ts = max(turn_t0, received_at)
+                        assert worker is not None
+                        turn_completed_stderr_count = (
+                            worker.stderr_line_count() if stderr_count is None else stderr_count
+                        )
                     completed_turn_obj = (
                         params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
                     )
@@ -3719,7 +3751,8 @@ class CodexCliRefiner(BaseRefiner):
                 turn_other_notifs_n += 1
 
             def _buffer_turn_start_notif(msg: Mapping[str, Any]) -> None:
-                buffered_notifs.append((float(self.clock_fn()), msg))
+                assert worker is not None
+                buffered_notifs.append((float(self.clock_fn()), worker.stderr_line_count(), msg))
                 b_method = msg.get("method")
                 if not isinstance(b_method, str) or b_method in _CODEX_OPT_OUT_NOTIFICATIONS:
                     return
@@ -3731,6 +3764,121 @@ class CodexCliRefiner(BaseRefiner):
                 if b_method in ("item/started", "item/completed", "turn/completed"):
                     if (bad_tool := _codex_find_disallowed_tool_item(msg)) is not None:
                         _trigger_tool_sentinel(bad_tool)
+
+            def _drain_buffered_notifs_on_turn_start_error() -> _CodexCliRpcError | None:
+                nonlocal turn_err_n, turn_will_retry_n, turn_other_notifs_n
+                inferred_turn_id = ""
+                for _, _, b_msg in buffered_notifs:
+                    if b_msg.get("method") != "turn/started":
+                        continue
+                    if (
+                        _codex_scope_status(
+                            b_msg, active_thread_id=active_thread_id, active_turn_id=""
+                        )
+                        != "match"
+                    ):
+                        continue
+                    b_params = b_msg.get("params")
+                    if not isinstance(b_params, Mapping):
+                        continue
+                    cand_tid = b_params.get("turnId")
+                    if not isinstance(cand_tid, str) or not cand_tid.strip():
+                        b_turn = b_params.get("turn")
+                        if isinstance(b_turn, Mapping):
+                            cand_tid = b_turn.get("id")
+                    if isinstance(cand_tid, str) and cand_tid.strip():
+                        inferred_turn_id = cand_tid.strip()
+                        break
+
+                policy_err: _CodexCliRpcError | None = None
+                pending = list(buffered_notifs)
+                buffered_notifs.clear()
+                for b_ts, _, b_msg in pending:
+                    b_method = b_msg.get("method")
+                    if not isinstance(b_method, str) or b_method in _CODEX_OPT_OUT_NOTIFICATIONS:
+                        continue
+                    b_scope = _codex_scope_status(
+                        b_msg,
+                        active_thread_id=active_thread_id,
+                        active_turn_id=inferred_turn_id,
+                    )
+                    if b_scope != "match":
+                        continue
+                    b_params = (
+                        b_msg.get("params") if isinstance(b_msg.get("params"), Mapping) else {}
+                    )
+                    if b_method != "turn/started":
+                        _note_turn_event_ts(
+                            b_ts,
+                            count_as_first_event=_counts_for_first_event(b_method, b_params),
+                        )
+                    if b_method == "error":
+                        turn_err_n += 1
+                        if b_params.get("willRetry") is True:
+                            turn_will_retry_n += 1
+                        err_payload = (
+                            b_params.get("error")
+                            if isinstance(b_params.get("error"), Mapping)
+                            else b_params
+                        )
+                        notif_err = _codex_error_from_turn_failed(
+                            {"error": err_payload}, require_audio=require_audio
+                        )
+                        if notif_err.source == "policy" and policy_err is None:
+                            policy_err = notif_err
+                    elif b_method == "turn/completed":
+                        t_obj = (
+                            b_params.get("turn")
+                            if isinstance(b_params.get("turn"), Mapping)
+                            else {}
+                        )
+                        t_status = str(t_obj.get("status") or "").strip().lower()
+                        if t_status == "failed" and policy_err is None:
+                            t_err = _codex_error_from_turn_failed(
+                                t_obj, require_audio=require_audio
+                            )
+                            if t_err.source == "policy":
+                                policy_err = t_err
+                        if policy_err is None:
+                            t_items = t_obj.get("items")
+                            if isinstance(t_items, Sequence) and not isinstance(
+                                t_items, (str, bytes)
+                            ):
+                                for t_it in t_items:
+                                    if (
+                                        isinstance(t_it, Mapping)
+                                        and str(t_it.get("type") or "").strip() == "agentMessage"
+                                        and isinstance(t_it.get("phase"), str)
+                                        and t_it["phase"].strip().lower() == "refusal"
+                                    ):
+                                        policy_err = _CodexCliRpcError(
+                                            "codex-cli refused the turn",
+                                            source="policy",
+                                            persistent=False,
+                                        )
+                                        break
+                    elif b_method == "item/completed":
+                        t_item = b_params.get("item")
+                        if (
+                            policy_err is None
+                            and isinstance(t_item, Mapping)
+                            and str(t_item.get("type") or "").strip() == "agentMessage"
+                            and isinstance(t_item.get("phase"), str)
+                            and t_item["phase"].strip().lower() == "refusal"
+                        ):
+                            policy_err = _CodexCliRpcError(
+                                "codex-cli refused the turn",
+                                source="policy",
+                                persistent=False,
+                            )
+                    elif b_method not in (
+                        "turn/started",
+                        "model/rerouted",
+                        "item/started",
+                        "thread/tokenUsage/updated",
+                    ):
+                        turn_other_notifs_n += 1
+                return policy_err
 
             turn_params: dict[str, Any] = {
                 "threadId": active_thread_id,
@@ -3747,28 +3895,41 @@ class CodexCliRefiner(BaseRefiner):
             turn_last_event_ts = turn_t0
             turn_stderr_start = worker.stderr_line_count()
             turn_diag_active = True
-            turn_res = _codex_unwrap_rpc(
-                _rpc_call(
+            try:
+                turn_res = _codex_unwrap_rpc(
+                    _rpc_call(
+                        "turn/start",
+                        turn_params,
+                        on_first_write=on_prompt_dispatch,
+                        on_notification=_buffer_turn_start_notif,
+                    ),
                     "turn/start",
-                    turn_params,
-                    on_first_write=on_prompt_dispatch,
-                    on_notification=_buffer_turn_start_notif,
-                ),
-                "turn/start",
-            )
-            turn_obj_res = turn_res.get("turn")
-            turn_id_raw = (
-                turn_obj_res.get("id")
-                if isinstance(turn_obj_res, Mapping)
-                else turn_res.get("turnId")
-            )
-            if not isinstance(turn_id_raw, str) or not turn_id_raw.strip():
-                raise _CodexCliRpcError("codex-cli turn/start did not return turn id", source="protocol")
-            active_turn_id = turn_id_raw.strip()
-            turn_start_rpc_ms = max(0, int(round((float(self.clock_fn()) - turn_t0) * 1000)))
+                )
+                turn_obj_res = turn_res.get("turn")
+                turn_id_raw = (
+                    turn_obj_res.get("id")
+                    if isinstance(turn_obj_res, Mapping)
+                    else turn_res.get("turnId")
+                )
+                if not isinstance(turn_id_raw, str) or not turn_id_raw.strip():
+                    raise _CodexCliRpcError(
+                        "codex-cli turn/start did not return turn id", source="protocol"
+                    )
+                active_turn_id = turn_id_raw.strip()
+                turn_start_rpc_ms = max(0, int(round((float(self.clock_fn()) - turn_t0) * 1000)))
+            except _CodexCliRpcError as start_exc:
+                if start_exc.source != "cancelled" and buffered_notifs:
+                    pol_err = _drain_buffered_notifs_on_turn_start_error()
+                    if pol_err is not None:
+                        emergency_kill = True
+                        if start_exc.source not in ("tool", "denied", "policy"):
+                            raise pol_err from None
+                raise
 
-            for notif_ts, notif in buffered_notifs:
-                _process_turn_notification(notif, received_at=notif_ts)
+            for notif_ts, notif_stderr_n, notif in buffered_notifs:
+                _process_turn_notification(
+                    notif, received_at=notif_ts, stderr_count=notif_stderr_n
+                )
             buffered_notifs.clear()
 
             while completed_turn_obj is None:
@@ -3925,7 +4086,11 @@ class CodexCliRefiner(BaseRefiner):
                 try:
                     is_user_cancelled = (turn_outcome_source == "cancelled") or _is_aborted()
                     if not is_user_cancelled:
-                        end_ts = max(turn_t0, float(self.clock_fn()))
+                        end_ts = (
+                            turn_completed_ts
+                            if turn_completed_ts is not None
+                            else max(turn_t0, float(self.clock_fn()))
+                        )
                         turn_ms = max(0, int(round((end_ts - turn_t0) * 1000)))
                         eff_max_gap_sec = turn_max_gap_sec
                         if turn_last_event_ts is not None:
@@ -3949,13 +4114,27 @@ class CodexCliRefiner(BaseRefiner):
                                     else "other"
                                 )
                             )
-                            safe_model = _safe_refiner_log_model(
-                                actual_model or requested_model,
-                                env=self.env,
-                                cfg=self.cfg,
-                                extra_secrets=extra_secrets,
+                            raw_log_model = str(actual_model or requested_model or "").strip()
+                            if not raw_log_model:
+                                safe_model = "-"
+                            else:
+                                redacted_log_model = redact_secrets(
+                                    raw_log_model,
+                                    self.env,
+                                    cfg=self.cfg,
+                                    extra_secrets=extra_secrets,
+                                )
+                                safe_model = (
+                                    (_codex_safe_token(raw_log_model) or "other")
+                                    if redacted_log_model == raw_log_model
+                                    else "other"
+                                )
+                            end_stderr_count = (
+                                turn_completed_stderr_count
+                                if turn_completed_stderr_count is not None
+                                else worker.stderr_line_count()
                             )
-                            stderr_delta = max(0, worker.stderr_line_count() - turn_stderr_start)
+                            stderr_delta = max(0, end_stderr_count - turn_stderr_start)
                             log_fn = logger.warning if should_warn else logger.info
                             log_fn(
                                 "codex_turn: stage=%s outcome=%s model=%s fast=%d reused_worker=%d cold_thread=%d "
@@ -4435,7 +4614,7 @@ class CodexCliRefiner(BaseRefiner):
                     res,
                     used_prior_session=effective_used_prior_box[0],
                     lock_wait_ms=lock_wait_ms,
-                    used_fast=effective_used_fast_box[0],
+                    used_fast=bool(effective_used_fast_box[0] and not res.draft_backfilled),
                     session_init_ms=session_init_ms,
                 )
             elif lock_wait_ms > 0 or session_init_ms > 0:
@@ -4635,7 +4814,6 @@ class CodexCliRefiner(BaseRefiner):
                         lock_wait_ms=lock_wait_ms,
                         session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
                     ), False
-                attempt_no += 1
                 rem = overall_deadline - self.clock_fn()
                 if rem <= 0:
                     raise _audio_err(
@@ -4643,6 +4821,7 @@ class CodexCliRefiner(BaseRefiner):
                         retries_used=retries_used, retry_reason="budget_timeout",
                         retry_reasons=retry_reasons, request_sent=retries_used > 0,
                     )
+                attempt_no += 1
                 try:
                     outcome = run_attempt(rem, overall_deadline if self.clock_fn is time.monotonic else None)
                 except _CodexCliRpcError as exc:
@@ -4761,7 +4940,7 @@ class CodexCliRefiner(BaseRefiner):
                         init_ms=outcome.init_ms, lock_wait_ms=lock_wait_ms,
                         used_prior_session=outcome.has_prior,
                         thought_chunks=thought_stats_box[0], thought_chars=thought_stats_box[1],
-                        used_fast=outcome.used_fast,
+                        used_fast=bool(outcome.used_fast and normalized),
                         session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
                     ),
                     keep_live_worker,

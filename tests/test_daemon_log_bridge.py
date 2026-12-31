@@ -292,21 +292,44 @@ class TestDaemonLogBridgeLifecycle(unittest.TestCase):
                 th = threading.Thread(target=_hold, daemon=True)
                 th.start()
                 self.assertTrue(lock_held.wait(timeout=2.0))
+                rec = logging.LogRecord(
+                    name="agent_voice_input.refiner_core",
+                    level=logging.WARNING,
+                    pathname=__file__,
+                    lineno=1,
+                    msg="nonblocking_handle_ok",
+                    args=(),
+                    exc_info=None,
+                )
+                done_evt = threading.Event()
+                handle_rv: list[object] = []
+                handle_err: list[BaseException] = []
+
+                def _call_handle() -> None:
+                    try:
+                        handle_rv.append(h.handle(rec))
+                    except BaseException as exc:
+                        handle_err.append(exc)
+                    finally:
+                        done_evt.set()
+
+                th_call = threading.Thread(target=_call_handle, daemon=True)
+                th_call.start()
                 try:
-                    rec = logging.LogRecord(
-                        name="agent_voice_input.refiner_core",
-                        level=logging.WARNING,
-                        pathname=__file__,
-                        lineno=1,
-                        msg="nonblocking_handle_ok",
-                        args=(),
-                        exc_info=None,
+                    # Must complete deterministically BEFORE release_lock.set() while _hold still owns h.lock.
+                    self.assertTrue(
+                        done_evt.wait(timeout=1.0),
+                        "h.handle() blocked on h.lock while held by another thread",
                     )
-                    self.assertTrue(h.handle(rec))
+                    self.assertFalse(release_lock.is_set())
+                    self.assertTrue(th.is_alive())
+                    self.assertEqual(handle_err, [])
+                    self.assertEqual(handle_rv, [True])
                     self.assertEqual(received, [("WARNING", "refiner_core: nonblocking_handle_ok")])
                 finally:
                     release_lock.set()
                     th.join(timeout=2.0)
+                    th_call.join(timeout=2.0)
                     h.close()
 
                 # 2. Redaction, multi-line flattening, malformed args, exc_info class-name-only stripping
@@ -461,6 +484,62 @@ class TestDaemonLogBridgeLifecycle(unittest.TestCase):
                 active_txt = d.log_path.read_text(encoding="utf-8")
                 self.assertIn("rot_payload_00_", backup_txt)
                 self.assertIn("rot_payload_03_", active_txt)
+
+                # Deterministic event-gated rotation+write serialization: a second writer MUST NOT
+                # slip between thread 1's rotation and thread 1's write under _log_rotate_lock.
+                in_rotate = threading.Event()
+                allow_rotate = threading.Event()
+                t2_done = threading.Event()
+                trace: list[str] = []
+
+                class _TracingStream:
+                    def write(self, s: str) -> int:
+                        if "gated_first" in s:
+                            trace.append("write_first")
+                        elif "gated_second" in s:
+                            trace.append("write_second")
+                        return len(s)
+
+                    def flush(self) -> None:
+                        pass
+
+                rot_calls = [0]
+
+                def _gated_rotate(_path: Path, *, max_bytes: int = 0) -> bool:
+                    _ = max_bytes
+                    rot_calls[0] += 1
+                    idx = rot_calls[0]
+                    if idx == 1:
+                        trace.append("rotate_first_start")
+                        in_rotate.set()
+                        allow_rotate.wait(timeout=5.0)
+                        trace.append("rotate_first_end")
+                    else:
+                        trace.append("rotate_second")
+                    return False
+
+                with (
+                    contextlib.redirect_stderr(_TracingStream()),  # type: ignore[arg-type]
+                    mock.patch.object(daemon_mod, "rotate_daemon_log_if_needed", side_effect=_gated_rotate),
+                ):
+                    t1 = threading.Thread(target=lambda: d._log_line("INFO", "gated_first"), daemon=True)
+                    t2 = threading.Thread(
+                        target=lambda: (d._log_line("INFO", "gated_second"), t2_done.set()),
+                        daemon=True,
+                    )
+                    t1.start()
+                    self.assertTrue(in_rotate.wait(timeout=2.0))
+                    t2.start()
+                    # While t1 is inside rotation under _log_rotate_lock, t2 MUST wait.
+                    self.assertFalse(t2_done.wait(timeout=0.05))
+                    self.assertEqual(trace, ["rotate_first_start"])
+                    allow_rotate.set()
+                    t1.join(timeout=2.0)
+                    t2.join(timeout=2.0)
+                self.assertEqual(
+                    trace,
+                    ["rotate_first_start", "rotate_first_end", "write_first", "rotate_second", "write_second"],
+                )
             finally:
                 d.close()
 
@@ -469,6 +548,7 @@ class TestSafeRefinerRetryAndFallbackLogs(unittest.TestCase):
     def test_error_code_normalization_and_transport_classification(self) -> None:
         self.assertEqual(_safe_refiner_log_code(""), "-")
         self.assertEqual(_safe_refiner_log_code("BUDGET_TIMEOUT"), "budget_timeout")
+        self.assertEqual(_safe_refiner_log_code("print_timeout"), "print_timeout")
         self.assertEqual(_safe_refiner_log_code("protocol_echo"), "protocol_echo")
         self.assertEqual(_safe_refiner_log_code("rate_limit_exceeded"), "rate_limit_exceeded")
         self.assertEqual(_safe_refiner_log_code("policy"), "policy")
@@ -671,6 +751,65 @@ class TestSafeRefinerRetryAndFallbackLogs(unittest.TestCase):
         self.assertIn("code=transport_timeout", joined_tmo)
         self.assertIn("stop=retry_limit", joined_tmo)
 
+        # 5. Pre-send budget exhaustion MUST NOT over-count attempt_no (neither before attempt 1
+        #    nor after 401 refresh consumes the remaining budget).
+        clock_pre = _FakeClock(500.0)
+        pre_calls = [0]
+        with self.assertLogs("agent_voice_input.refiner_core", level="INFO") as cm_pre:
+            res_pre = _run_refiner_retry_loop(
+                cfg=cfg,
+                env={},
+                provider_name="openai",
+                model="gpt-6.1-terra",
+                clean_draft="hello",
+                t0=clock_pre() - 20.0,
+                tsec=10.0,
+                clock_fn=clock_pre,
+                sleep_fn=clock_pre.advance,
+                rand_fn=lambda: 0.0,
+                is_cancelled=None,
+                pacer_key_fn=lambda: "p-pre",
+                secrets_fn=lambda: (),
+                attempt_fn=lambda *_a: (pre_calls.__setitem__(0, pre_calls[0] + 1) or ("x", (0, 0, 0, 0), 0)),
+            )
+        self.assertEqual(res_pre.used_fallback, "asr_draft")
+        self.assertEqual(pre_calls[0], 0)
+        self.assertIn("attempt=0 retries=0 kind=transient status=- code=budget_timeout stop=budget", cm_pre.output[0])
+
+        clock_401_exp = _FakeClock(600.0)
+        calls_401_exp = [0]
+
+        def _attempt_401_once(*_a: object):
+            calls_401_exp[0] += 1
+            raise _RefinerAttemptError("401", retry_kind="never", http_status=401, error_code="token_expired")
+
+        with self.assertLogs("agent_voice_input.refiner_core", level="INFO") as cm_401_exp:
+            res_401_exp = _run_refiner_retry_loop(
+                cfg=cfg,
+                env={},
+                provider_name="chatgpt",
+                model="gpt-6.1-terra",
+                clean_draft="hello",
+                t0=clock_401_exp(),
+                tsec=1.0,
+                clock_fn=clock_401_exp,
+                sleep_fn=clock_401_exp.advance,
+                rand_fn=lambda: 0.0,
+                is_cancelled=None,
+                pacer_key_fn=lambda: "p-401-exp",
+                secrets_fn=lambda: (),
+                attempt_fn=_attempt_401_once,
+                on_401_refresh=lambda _rem: clock_401_exp.advance(2.0),
+            )
+        self.assertEqual(res_401_exp.used_fallback, "asr_draft")
+        self.assertEqual(calls_401_exp[0], 1)
+        joined_401_exp = "\n".join(cm_401_exp.output)
+        self.assertIn("refiner_auth_refreshed provider=chatgpt model=gpt-6.1-terra stage=auth_401 attempt=1", joined_401_exp)
+        self.assertIn(
+            "refiner_fallback target=asr_draft provider=chatgpt model=gpt-6.1-terra stage=refine attempt=1 retries=0 kind=transient status=- code=budget_timeout stop=budget",
+            joined_401_exp,
+        )
+
     def test_responses_pre_send_oauth_retry_and_fallback_logs_zero_sentinel(self) -> None:
         sentinel = "OAUTH_ERR_PROSE_SENTINEL"
         clock = _FakeClock(500.0)
@@ -703,6 +842,74 @@ class TestSafeRefinerRetryAndFallbackLogs(unittest.TestCase):
             self.assertIn("status=503 code=oauth_transient", joined)
             self.assertIn("refiner_fallback target=asr_draft", joined)
             self.assertIn("code=invalid_grant stop=non_retryable", joined)
+
+            # Pre-send auth budget exhaustion before calling _resolve_endpoint_and_auth logs attempt=0
+            clock_calls = [0]
+
+            def _expired_pre_send_clock() -> float:
+                clock_calls[0] += 1
+                # First two reads capture t0 and t_init0; third read inside while True sees exhausted budget.
+                return 550.0 if clock_calls[0] <= 2 else 600.0
+
+            ref_zero = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="chatgpt", max_retries=1, timeout_sec=10.0)),
+                env={},
+                clock_fn=_expired_pre_send_clock,
+                sleep_fn=lambda _s: None,
+                rand_fn=lambda: 0.0,
+            )
+            try:
+                with (
+                    mock.patch.object(ref_zero, "_resolve_endpoint_and_auth") as m_auth,
+                    self.assertLogs("agent_voice_input.refiner_responses", level="INFO") as cm_zero,
+                ):
+                    res_zero = ref_zero.refine("zero budget draft")
+                self.assertEqual(res_zero.used_fallback, "asr_draft")
+                m_auth.assert_not_called()
+                self.assertIn(
+                    "stage=auth_pre_send attempt=0 retries=0 kind=transient status=- code=budget_timeout stop=budget",
+                    "\n".join(cm_zero.output),
+                )
+            finally:
+                ref_zero.close()
+
+            # Pre-send auth retry whose next loop tick hits rem_auth <= 0.02 logs attempt=1 (NOT attempt=2)
+            slept_once = [False]
+            after_sleep_reads = [0]
+
+            def _retry_then_expire_clock() -> float:
+                if not slept_once[0]:
+                    return 700.0
+                after_sleep_reads[0] += 1
+                # Read 1 (L1558 post-sleep check): still > 0.02 remaining -> enters loop iteration 2.
+                # Read 2+ (L1478 loop-head rem_auth check): past deadline -> must log attempt=1, NOT 2.
+                return 709.90 if after_sleep_reads[0] == 1 else 711.0
+
+            ref_after1 = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="chatgpt", max_retries=1, timeout_sec=10.0)),
+                env={},
+                clock_fn=_retry_then_expire_clock,
+                sleep_fn=lambda _s: slept_once.__setitem__(0, True),
+                rand_fn=lambda: 0.0,
+            )
+            try:
+                with (
+                    mock.patch.object(
+                        ref_after1,
+                        "_resolve_endpoint_and_auth",
+                        side_effect=OAuthTransientError("net blip", status_code=503, retryable_pre_send=True),
+                    ) as m_auth1,
+                    self.assertLogs("agent_voice_input.refiner_responses", level="INFO") as cm_after1,
+                ):
+                    res_after1 = ref_after1.refine("retry budget exhausted draft")
+                self.assertEqual(res_after1.used_fallback, "asr_draft")
+                self.assertEqual(m_auth1.call_count, 1)
+                self.assertIn(
+                    "stage=auth_pre_send attempt=1 retries=1 kind=transient status=- code=budget_timeout stop=budget",
+                    "\n".join(cm_after1.output),
+                )
+            finally:
+                ref_after1.close()
         finally:
             ref.close()
 

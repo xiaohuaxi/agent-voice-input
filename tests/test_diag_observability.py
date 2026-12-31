@@ -1908,6 +1908,266 @@ class TestSparseRefinerFastAndSessionInitDiag(unittest.TestCase):
         self.assertNotIn("refiner_fast", arch_rec)
         self.assertNotIn("refiner_session_init_ms", arch_rec)
 
+    def test_refiner_fast_gated_off_on_post_inference_cancel_empty_partial_and_draft_backfill(self) -> None:
+        from agent_voice_input.diagnose import summarize_diag_records
+        from agent_voice_input.inline_hotwords import InlineHotwordOp, InlineHotwordParseResult
+
+        # 1. Post-inference cancellation (both two-stage and single-hop) omits refiner_fast
+        #    while preserving refiner_session_init_ms.
+        ref_fast_done = RefinerResult(
+            text="精修完成",
+            provider="codex-cli",
+            model="gpt-6.1-terra",
+            latency_ms=600,
+            used_fast=True,
+            session_init_ms=215,
+        )
+        s_cancel_2stage = build_pipeline_summary(
+            10,
+            PipelineResult(
+                ok=False,
+                seq_id=10,
+                skipped_reason="cancelled",
+                refined=ref_fast_done,
+            ),
+        )
+        self.assertNotIn("refiner_fast", s_cancel_2stage)
+        self.assertEqual(s_cancel_2stage.get("refiner_session_init_ms"), 215)
+
+        sh_fast_done = AsrResult(
+            text="单跳完成",
+            provider="codex-cli",
+            model="gpt-6.3-astra",
+            latency_ms=700,
+            is_single_hop_refined=True,
+            used_fast=True,
+            session_init_ms=305,
+        )
+        s_cancel_1hop = build_pipeline_summary(
+            11,
+            PipelineResult(
+                ok=False,
+                seq_id=11,
+                skipped_reason="cancelled",
+                asr=sh_fast_done,
+                refined=None,
+            ),
+        )
+        self.assertNotIn("refiner_fast", s_cancel_1hop)
+        self.assertEqual(s_cancel_1hop.get("refiner_session_init_ms"), 305)
+
+        # Real VoiceInputDaemon._finalize_cancelled_task with completed stage2 ref_res & single-hop asr_res
+        with tempfile.TemporaryDirectory(prefix="avi-cancel-fast-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            d = VoiceInputDaemon(
+                Config(refiner=RefinerConfig(provider="off")),
+                env={"HOME": td},
+                runtime_dir=rt,
+                platform=mock.MagicMock(
+                    get_foreground_window=mock.MagicMock(return_value=ForegroundWindow()),
+                    deliver_text=mock.MagicMock(return_value=PasteOutcome(True, False, "ok")),
+                ),
+                asr_provider=mock.MagicMock(provider_name="codex-cli", single_hop=True),
+                refiner=NoopRefiner(),
+            )
+            try:
+                tok1 = CancelToken()
+                tok1.cancel("cancelled")
+                st1 = _Stage1State(t_total0=0.0, asr_res=sh_fast_done, ref_res=ref_fast_done)
+                task1 = _QueuedUtterance(
+                    seq_id=101,
+                    raw_wav=b"",
+                    audio_source="test",
+                    origin_win=ForegroundWindow(),
+                    cancel_token=tok1,
+                    enqueued_ts=0.0,
+                )
+                task1.st = st1
+                d._finalize_cancelled_utterance(task1, sync_hud_after=False)
+
+                tok2 = CancelToken()
+                tok2.cancel("cancelled")
+                st2 = _Stage1State(t_total0=0.0, asr_res=sh_fast_done, ref_res=None)
+                task2 = _QueuedUtterance(
+                    seq_id=102,
+                    raw_wav=b"",
+                    audio_source="test",
+                    origin_win=ForegroundWindow(),
+                    cancel_token=tok2,
+                    enqueued_ts=0.0,
+                )
+                task2.st = st2
+                d._finalize_cancelled_utterance(task2, sync_hud_after=False)
+
+                diag_rows = read_diag_history(rt, limit=5)
+                self.assertEqual(len(diag_rows), 2)
+                self.assertNotIn("refiner_fast", diag_rows[0])
+                self.assertEqual(diag_rows[0].get("refiner_session_init_ms"), 215)
+                self.assertNotIn("refiner_fast", diag_rows[1])
+                self.assertEqual(diag_rows[1].get("refiner_session_init_ms"), 305)
+            finally:
+                d.close()
+
+        # 2. Single-hop empty_asr skips omit refiner_fast while keeping refiner_session_init_ms.
+        sh_empty = AsrResult(
+            text="",
+            provider="codex-cli",
+            model="gpt-6.3-astra",
+            latency_ms=400,
+            is_single_hop_refined=True,
+            used_fast=True,
+            session_init_ms=240,
+        )
+        s_empty = build_pipeline_summary(
+            12,
+            PipelineResult(
+                ok=False,
+                seq_id=12,
+                skipped_reason="empty_asr",
+                asr=sh_empty,
+                refined=None,
+            ),
+        )
+        self.assertNotIn("refiner_fast", s_empty)
+        self.assertEqual(s_empty.get("refiner_session_init_ms"), 240)
+
+        # 3. Pure inline-hotword command aborted with partial_asr omits refiner_fast (keeps session_init_ms),
+        #    while a SUCCEEDED pure inline-hotword command MUST keep refiner_fast=True!
+        pure_hw = InlineHotwordParseResult(
+            kind="pure_command",
+            clean_body="",
+            ops=(InlineHotwordOp(op="add_term", term="Qdrant"),),
+        )
+        ref_pure_cmd = RefinerResult(
+            text="",
+            provider="codex-cli",
+            model="gpt-6.1-terra",
+            latency_ms=350,
+            used_fast=True,
+            session_init_ms=190,
+            draft_backfilled=False,
+            inline_hotwords=pure_hw,
+        )
+        s_partial = build_pipeline_summary(
+            13,
+            PipelineResult(
+                ok=False,
+                seq_id=13,
+                skipped_reason="partial_asr",
+                refined=ref_pure_cmd,
+                asr_missed_chunks=1,
+            ),
+        )
+        self.assertNotIn("refiner_fast", s_partial)
+        self.assertEqual(s_partial.get("refiner_session_init_ms"), 190)
+
+        s_pure_ok = build_pipeline_summary(
+            14,
+            PipelineResult(
+                ok=True,
+                seq_id=14,
+                final_text="",
+                refined=ref_pure_cmd,
+            ),
+        )
+        self.assertIs(s_pure_ok.get("refiner_fast"), True)
+        self.assertEqual(s_pure_ok.get("refiner_session_init_ms"), 190)
+
+        # 4. OpenAIResponsesRefiner short-draft empty response -> draft_backfilled=True -> used_fast=False
+        sse_empty = (
+            b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed",'
+            b'"output":[],"usage":{"input_tokens":10,"output_tokens":0}}}\n\n'
+        )
+        ref_resp_bf = OpenAIResponsesRefiner(
+            Config(refiner=RefinerConfig(provider="openai", model="gpt-6.1-terra", fast=True, max_retries=0)),
+            env={"OPENAI_API_KEY": "sk-" + ("b" * 24)},
+            transport=lambda _req: HttpResponse(
+                status=200, headers={"content-type": "text/event-stream"}, body=sse_empty
+            ),
+        )
+        try:
+            r_bf = ref_resp_bf.refine("你好", allow_fast=True)
+            self.assertEqual(r_bf.used_fallback, "")
+            self.assertTrue(r_bf.draft_backfilled)
+            self.assertEqual(r_bf.text, "你好")
+            self.assertFalse(r_bf.used_fast)
+            s_bf = build_pipeline_summary(
+                15, PipelineResult(ok=True, seq_id=15, refined=r_bf, final_text=r_bf.text)
+            )
+            self.assertNotIn("refiner_fast", s_bf)
+            self.assertEqual(summarize_diag_records([s_bf])["refiner_fast_count"], 0)
+        finally:
+            ref_resp_bf.close()
+
+        # 5. CodexCliRefiner draft_backfilled=True & single-hop empty transcription -> used_fast=False
+        codex_bf_script = """\
+import json, sys
+threads = 0
+turns = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    p = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}}), flush=True)
+    elif m == "initialized":
+        continue
+    elif m == "account/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"account": {"type": "chatgpt", "planType": "plus"}, "userId": "u1"}}), flush=True)
+    elif m == "config/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"config": {"model_provider": "openai", "mcp_servers": {}}, "layers": []}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"data": [
+            {"id": "gpt-6.1-terra", "model": "gpt-6.1-terra", "hidden": False, "inputModalities": ["text"], "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]},
+            {"id": "gpt-6.3-astra", "model": "gpt-6.3-astra", "hidden": False, "inputModalities": ["text", "audio"], "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]},
+        ], "nextCursor": None}}), flush=True)
+    elif m == "thread/unsubscribe":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"status": "unsubscribed"}}), flush=True)
+    elif m == "thread/start":
+        threads += 1
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": f"thr-{threads}"}, "model": p.get("model", "gpt-6.1-terra"), "modelProvider": "openai"}}), flush=True)
+    elif m == "turn/start":
+        turns += 1
+        tid = p.get("threadId", "")
+        turn_id = f"turn-{turns}"
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}}), flush=True)
+        has_audio = any(x.get("type") == "audio" for x in p.get("input", []))
+        out_txt = "" if has_audio else "【】"
+        if out_txt:
+            print(json.dumps({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": {"id": "a1", "type": "agentMessage", "text": out_txt}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": []}}}), flush=True)
+"""
+        with tempfile.TemporaryDirectory(prefix="avi-codex-bf-") as td:
+            td_path = Path(td)
+            fake_codex = write_fake_python_cli(td_path, "codex", codex_bf_script)
+            ref_c = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli", fast=True, max_retries=0, include_git_status=False)),
+                env={"HOME": str(td_path), "CODEX_BIN": str(fake_codex)},
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                rc_bf = ref_c.refine("keep draft", session_key="sess-bf", allow_fast=True)
+                self.assertEqual(rc_bf.used_fallback, "")
+                self.assertTrue(rc_bf.draft_backfilled)
+                self.assertEqual(rc_bf.text, "keep draft")
+                self.assertFalse(rc_bf.used_fast)
+                s_c_bf = build_pipeline_summary(
+                    16, PipelineResult(ok=True, seq_id=16, refined=rc_bf, final_text=rc_bf.text)
+                )
+                self.assertNotIn("refiner_fast", s_c_bf)
+                self.assertEqual(summarize_diag_records([s_c_bf])["refiner_fast_count"], 0)
+
+                aud_empty = ref_c.transcribe_audio("data:audio/wav;base64,AAAA", allow_fast=True)
+                self.assertEqual(aud_empty.text, "")
+                self.assertFalse(aud_empty.used_fast)
+            finally:
+                ref_c.close()
+
     def test_agy_and_codex_session_init_ms_fake_clock_accumulation_and_hot_zero(self) -> None:
         # 1. AgyRefiner real _run_acp_session with deterministic fake clock advancing per RPC
         agy_script = """\
