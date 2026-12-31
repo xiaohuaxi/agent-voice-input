@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -1585,6 +1586,27 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         wp_src = (MAC_SHIM_DIR / "WindowProbe.swift").read_text(encoding="utf-8")
         hud_layout_src = (MAC_SHIM_DIR / "HudLayout.swift").read_text(encoding="utf-8")
         self_check_src = (MAC_SHIM_DIR / "SelfCheck.swift").read_text(encoding="utf-8")
+
+        def _extract_swift_func_body(src_text: str, marker: str) -> str:
+            start = src_text.index(marker)
+            brace_open = src_text.index("{", start)
+            depth = 0
+            for idx in range(brace_open, len(src_text)):
+                ch = src_text[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src_text[start : idx + 1]
+            self.fail(f"unclosed Swift function body for {marker!r}")
+
+        wp_no_comments = re.sub(
+            r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*',
+            lambda m: m.group(0) if m.group(0).startswith('"') else "",
+            wp_src,
+            flags=re.S,
+        )
         self.assertIn("struct CgWindowCandidate", wp_src)
         self.assertNotIn("windowNumber: Int = 0", wp_src)
         self.assertNotIn("struct CgWindowCandidate", hud_layout_src)
@@ -1594,12 +1616,23 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         self.assertIn("func isPrimaryWindowBounds(", wp_src)
         self.assertIn("func selectFrontmostWindowCgMatch(", wp_src)
         self.assertIn("func selectFrontmostWindowNumber(", wp_src)
-        self.assertEqual(wp_src.count("CGWindowListCopyWindowInfo"), 1)
-        ax_frame_start = wp_src.index("private func queryWindowAxFrameOffMain(")
-        ax_frame_end = wp_src.index("private func queryCgFrontmostWindowMatch(", ax_frame_start)
-        ax_frame_body = wp_src[ax_frame_start:ax_frame_end]
+        cg_list_calls = re.findall(r"\bCGWindowListCopyWindowInfo\s*\(", wp_no_comments)
+        self.assertEqual(len(cg_list_calls), 1)
+        collect_body = _extract_swift_func_body(wp_no_comments, "private func collectCgWindowCandidates(")
+        self.assertEqual(len(re.findall(r"\bCGWindowListCopyWindowInfo\s*\(", collect_body)), 1)
+        win_num_body = _extract_swift_func_body(wp_no_comments, "func queryFrontmostWindowNumber(")
+        self.assertIn("collectCgWindowCandidates(", win_num_body)
+        self.assertIn("selectFrontmostWindowNumber(", win_num_body)
+        ax_frame_body = _extract_swift_func_body(wp_no_comments, "private func queryWindowAxFrameOffMain(")
         self.assertIn("isPrimaryWindowBounds(", ax_frame_body)
         self.assertNotIn("size.width >= 20.0", ax_frame_body)
+        cg_pid_match_body = _extract_swift_func_body(wp_no_comments, "private func queryCgFrontmostWindowMatch(")
+        self.assertIn("collectCgWindowCandidates(", cg_pid_match_body)
+        self.assertIn("selectFrontmostWindowCgMatch(", cg_pid_match_body)
+        self.assertNotIn("AXUIElement", cg_pid_match_body)
+        cg_front_match_body = _extract_swift_func_body(wp_no_comments, "func queryFrontmostWindowCgMatch(")
+        self.assertIn("queryCgFrontmostWindowMatch(", cg_front_match_body)
+        self.assertNotIn("AXUIElement", cg_front_match_body)
         self.assertIn("private func runWindowSelectionSelfCheck()", self_check_src)
         self.assertIn('"window_selection_checks"', self_check_src)
         self.assertIn("incident 66x20 hover appear/disappear/reappear", self_check_src)
@@ -1607,8 +1640,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         self.assertIn("all_small_only_66x20", self_check_src)
         self.assertIn("windowless_alpha_le_0_01_only", self_check_src)
         self.assertIn("private func queryFrontmostWindowCgFrame()", wp_src)
-        cg_frame_start = wp_src.index("private func queryFrontmostWindowCgFrame()")
-        self.assertNotIn("AXUIElement", wp_src[cg_frame_start:])
+        cg_frame_body = _extract_swift_func_body(wp_no_comments, "private func queryFrontmostWindowCgFrame()")
+        self.assertIn("queryFrontmostWindowCgMatch(", cg_frame_body)
+        self.assertNotIn("AXUIElement", cg_frame_body)
         self.assertIn("layoutWavePill(forceFrame: true, screenMetrics: preResolvedMetrics)", src)
         self.assertIn("kCGWindowBounds", src)
         self.assertIn("kAXPositionAttribute", src)
@@ -3274,6 +3308,10 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         self.assertEqual(payload.get("mode"), "self-check")
         self.assertEqual(payload.get("rcontrol_vk"), "0x3E")
         self.assertEqual(payload.get("rcontrol_mask"), "0x2000")
+        win_sel_checks = payload.get("window_selection_checks")
+        self.assertIsInstance(win_sel_checks, int)
+        self.assertNotIsInstance(win_sel_checks, bool)
+        self.assertGreater(win_sel_checks, 0)
         aud_st = payload.get("audio_status")
         self.assertIsInstance(aud_st, dict)
         self.assertIsInstance(aud_st.get("hal_ok"), bool)
