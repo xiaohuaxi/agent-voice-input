@@ -379,6 +379,24 @@ FAKE_AUDIO_CODEX_SCRIPT = textwrap.dedent(
                         }},
                     }}
                 )
+                if cfg.get("eof_after_refusal_on_turn") == turn_idx:
+                    sys.exit(0)
+            err_notifs = cfg.get("error_notifications") or []
+            if turn_idx <= len(err_notifs) and err_notifs[turn_idx - 1]:
+                _send(
+                    {{
+                        "jsonrpc": "2.0",
+                        "method": "error",
+                        "params": {{
+                            "threadId": tid,
+                            "turnId": turn_id,
+                            "willRetry": False,
+                            "error": err_notifs[turn_idx - 1],
+                        }},
+                    }}
+                )
+                time.sleep(2.0)
+                continue
             if reply is not None:
                 _send(
                     {{
@@ -391,11 +409,15 @@ FAKE_AUDIO_CODEX_SCRIPT = textwrap.dedent(
                         }},
                     }}
                 )
+            completed_items = cfg.get("completed_turn_items_by_turn") or {{}}
+            turn_done_obj = {{"id": turn_id, "status": "completed"}}
+            if str(turn_idx) in completed_items:
+                turn_done_obj["items"] = completed_items[str(turn_idx)]
             _send(
                 {{
                     "jsonrpc": "2.0",
                     "method": "turn/completed",
-                    "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed"}}}},
+                    "params": {{"threadId": tid, "turn": turn_done_obj}},
                 }}
             )
             continue
@@ -5489,6 +5511,88 @@ class CodexCliAudioPolicyZeroRetryTests(unittest.TestCase):
                 self.assertEqual(len([e for e in ev2 if e["event"] == "thread/resume"]), 0)
             finally:
                 prov.close()
+
+    def test_audio_unshadowed_rpc_error_notif_refusal_eof_and_completed_items_zero_retry(self) -> None:
+        wav = _make_wav_bytes(1.0)
+        cases = (
+            (
+                "rpc_other_with_policy_code",
+                {
+                    "turn_start_rpc_errors": [
+                        {
+                            "code": -32000,
+                            "message": "Request failed",
+                            "data": {"codexErrorInfo": "other", "code": "content_policy_violation"},
+                        }
+                    ],
+                },
+                "codex-cli blocked by policy",
+            ),
+            (
+                "turn_failed_other_with_policy_code",
+                {
+                    "async_turn_failed_errors": [
+                        {
+                            "codexErrorInfo": "other",
+                            "code": "content_policy_violation",
+                            "message": "Request failed",
+                        }
+                    ],
+                },
+                "codex-cli blocked by policy",
+            ),
+            (
+                "error_notification_policy",
+                {
+                    "error_notifications": [
+                        {
+                            "codexErrorInfo": "other",
+                            "code": "content_policy_violation",
+                            "message": "Blocked",
+                        }
+                    ],
+                    "replies": [None],
+                },
+                "codex-cli blocked by policy",
+            ),
+            (
+                "refusal_then_eof",
+                {
+                    "refusal_replies": ["Refused"],
+                    "eof_after_refusal_on_turn": 1,
+                    "replies": [None],
+                },
+                "codex-cli refused the turn",
+            ),
+            (
+                "completed_items_refusal",
+                {
+                    "replies": [None],
+                    "completed_turn_items_by_turn": {
+                        "1": [{"type": "agentMessage", "phase": "refusal", "text": "Refused"}]
+                    },
+                },
+                "codex-cli refused the turn",
+            ),
+        )
+        for label, fake_cfg, exp_substr in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                _bin, log_path, env, rt_dir = _setup_fake_codex(td_path, fake_cfg)
+                cfg = Config(asr=AsrConfig(provider="codex-cli", max_retries=2))
+                prov = CodexCliAudioProvider(cfg, resolve_credentials(cfg, env), env=env, runtime_dir=rt_dir)
+                try:
+                    with self.assertRaises(AsrError) as cm:
+                        prov.transcribe(wav, context=AsrContext(mode="agent", session_key=f"codex:{label}"))
+                    self.assertIn(exp_substr, str(cm.exception))
+                    self.assertEqual(cm.exception.retry_kind, "never")
+                    self.assertIsNone(prov._engine._worker)
+                    self.assertEqual(
+                        len([e for e in self._read_events(log_path) if e["event"] == "turn/start"]),
+                        1,
+                    )
+                finally:
+                    prov.close()
 
 
 if __name__ == "__main__":

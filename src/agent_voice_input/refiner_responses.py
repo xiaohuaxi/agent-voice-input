@@ -36,6 +36,7 @@ from .http_retry import (
     classify_http_error_category,
     classify_http_failure,
     compute_retry_delay,
+    extract_http_error_fields,
     format_http_error_summary,
     is_explicit_billing_exhaustion,
     is_policy_block_http_error,
@@ -373,6 +374,12 @@ def _parse_responses_sse_lines(
             # Do NOT mark stream completed here: http.client returns b"" silently on truncated chunked EOF.
             if not fallback_texts and isinstance(t := ev.get("text"), str) and t:
                 fallback_texts.append(t)
+        elif ev_type in ("response.refusal.delta", "response.refusal.done"):
+            saw_refusal = True
+            if stream_err is None:
+                stream_err = _RefinerAttemptError(
+                    "Responses output blocked by refusal", retry_kind="never"
+                )
         elif ev_type == "response.output_item.done":
             if isinstance(it := ev.get("item"), Mapping):
                 txts, ref = _extract_message_items_text([it])
@@ -441,9 +448,10 @@ def _parse_responses_sse_lines(
     if stream_err is not None:
         raise stream_err
 
-    out_txt = "".join(deltas).strip() or "\n".join(fallback_texts).strip()
-    if not out_txt and saw_refusal:
+    if saw_refusal:
         raise _RefinerAttemptError("Responses output blocked by refusal", retry_kind="never")
+
+    out_txt = "".join(deltas).strip() or "\n".join(fallback_texts).strip()
     if not saw_completed:
         raise _RefinerAttemptError(
             "Responses SSE stream closed before response.completed",
@@ -1900,9 +1908,6 @@ def _probe_responses_non_streaming(
         )
     )
     ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-    if resp.status in (401, 403):
-        hint_sfx = f"; {auth_hint}" if auth_hint else ""
-        return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
     raw_text = resp.text().strip()
     try:
         parsed = resp.json() if resp.body else {}
@@ -1910,25 +1915,61 @@ def _probe_responses_non_streaming(
         data: Mapping[str, Any] = parsed if isinstance(parsed, Mapping) else {}
     except ValueError:
         data, non_json = {}, True
+    if resp.status in (401, 403):
+        if resp.status == 403:
+            p_code, p_type, p_msg = extract_http_error_fields(raw_text, data)
+            if (
+                classify_http_error_category(
+                    resp.status,
+                    non_json=non_json,
+                    error_code=p_code,
+                    error_type=p_type,
+                    error_message=p_msg,
+                )
+                == "content_policy"
+            ):
+                excerpt = _sanitize_probe_excerpt(p_msg, env, cfg=cfg, extra_secrets=extra_secrets)
+                sfx = f": {excerpt}" if excerpt else ""
+                return "FAIL", ms, f"FAIL (HTTP 403 (content_policy), {ms}ms{sfx})"
+        hint_sfx = f"; {auth_hint}" if auth_hint else ""
+        return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
     resp_status_str = str(data.get("status") or "").strip().lower()
     if resp.status != 200 or non_json or data.get("error") or resp_status_str in ("failed", "incomplete"):
-        err_dict, err_msg = _extract_responses_http_error(data, raw_text) if not non_json else ({}, raw_text)
-        err_code = str(err_dict.get("code") or "").strip()
-        err_type = str(err_dict.get("type") or "").strip()
-        excerpt = _sanitize_probe_excerpt(
-            err_msg or resp_status_str, env, cfg=cfg, extra_secrets=extra_secrets
-        )
-        is_model_err = (not non_json) and (
-            classify_http_error_category(
-                resp.status,
-                non_json=False,
-                error_code=err_code,
-                error_type=err_type,
-                error_message=err_msg,
+        if not non_json and resp_status_str == "incomplete":
+            inc_det = data.get("incomplete_details")
+            inc_reason = (
+                str(inc_det.get("reason") or "").strip().lower()
+                if isinstance(inc_det, Mapping)
+                else ""
             )
-            == "model_not_found"
+            if inc_reason in ("content_filter", "safety"):
+                return (
+                    "FAIL",
+                    ms,
+                    f"FAIL ({ms}ms: Responses stream incomplete ({inc_reason}))",
+                )
+        err_dict, err_msg = _extract_responses_http_error(data, raw_text) if not non_json else ({}, raw_text)
+        ext_code, ext_type, ext_msg = extract_http_error_fields(raw_text, data)
+        err_code = str(err_dict.get("code") or ext_code or "").strip()
+        err_type = str(ext_type or err_dict.get("type") or "").strip()
+        eff_msg = err_msg or ext_msg
+        excerpt = _sanitize_probe_excerpt(
+            eff_msg or resp_status_str, env, cfg=cfg, extra_secrets=extra_secrets
+        )
+        err_cat = classify_http_error_category(
+            resp.status,
+            non_json=non_json,
+            error_code=err_code,
+            error_type=err_type,
+            error_message=eff_msg,
+        )
+        if err_cat == "content_policy":
+            sfx = f": {excerpt}" if excerpt else ""
+            return "FAIL", ms, f"FAIL (HTTP {resp.status} (content_policy), {ms}ms{sfx})"
+        is_model_err = (not non_json) and (
+            err_cat == "model_not_found"
             or _is_codex_model_unsupported_text(
-                resp.status, err_code, f"{err_code} {err_type} {err_msg}"
+                resp.status, err_code, f"{err_code} {err_type} {eff_msg}"
             )
         )
         if is_model_err:
@@ -1941,7 +1982,7 @@ def _probe_responses_non_streaming(
     out_text_direct = data.get("output_text")
     txts, saw_refusal = _extract_message_items_text(data.get("output"))
     if saw_refusal:
-        return "FAIL", ms, f"FAIL ({ms}ms: refiner output refused for model '{target_model}')"
+        return "FAIL", ms, f"FAIL ({ms}ms: refiner output blocked by refusal for model '{target_model}')"
     final_txt = (
         out_text_direct.strip()
         if isinstance(out_text_direct, str) and out_text_direct.strip()

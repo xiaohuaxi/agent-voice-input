@@ -54,7 +54,7 @@ from agent_voice_input._remote_probe import (  # noqa: E402
     discover_cli_prior_sessions_with_status,
     select_cold_start_prior_candidate,
 )
-from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import AsrError, BaseAsrProvider  # noqa: E402
 from agent_voice_input.asr_providers import ChatAudioAsrProvider, GeminiAudioProvider, create_asr_provider  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     AudioConfig,
@@ -83,8 +83,10 @@ from agent_voice_input.daemon import (  # noqa: E402
 )
 from agent_voice_input.hotwords import resolve_personal_hotwords_path  # noqa: E402
 from agent_voice_input.http_retry import detect_policy_block_reason  # noqa: E402
+from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.platform_wsl import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
+from agent_voice_input.refiner_core import NoopRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
@@ -976,11 +978,40 @@ class HeadlessTmuxPlatform:
         del deadline
 
 
-class _ObservingAsrProxy(BaseAsrProvider):
-    """Thin pass-through around the real Stage 1 ASR provider to record draft text & inject fault check."""
+class _SharedPolicyAbort:
+    """Thread-safe in-process circuit-breaker state shared across E2E live proxies and orchestration."""
 
-    def __init__(self, inner: BaseAsrProvider) -> None:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.tripped: bool = False
+        self.stage: str = ""
+        self.reason: str = ""
+
+    def trip(self, stage: str, reason: str) -> None:
+        if not reason:
+            return
+        with self._lock:
+            if not self.tripped:
+                self.tripped = True
+                self.stage = stage
+                self.reason = reason
+
+    def snapshot(self) -> tuple[bool, str, str]:
+        with self._lock:
+            return self.tripped, self.stage, self.reason
+
+
+class _ObservingAsrProxy(BaseAsrProvider):
+    """Thin pass-through around the real Stage 1 ASR provider to record draft text & enforce circuit breaker."""
+
+    def __init__(
+        self,
+        inner: BaseAsrProvider,
+        *,
+        policy_abort: _SharedPolicyAbort | None = None,
+    ) -> None:
         self._inner = inner
+        self._policy_abort = policy_abort
         self.provider_name = getattr(inner, "provider_name", "")
         self.single_hop = bool(
             isinstance(inner, (GeminiAudioProvider, ChatAudioAsrProvider))
@@ -1004,15 +1035,86 @@ class _ObservingAsrProxy(BaseAsrProvider):
             err_msg = self.fail_error_msg
         if err_msg:
             raise RuntimeError(err_msg)
-        res = self._inner.transcribe(
-            wav_bytes,
-            context=context,
-            is_cancelled=is_cancelled,
-            cancel_token=cancel_token,
-        )
+        if self._policy_abort is not None:
+            tripped, _, reason = self._policy_abort.snapshot()
+            if tripped:
+                raise AsrError(
+                    f"E2E policy circuit breaker short-circuit ({reason})",
+                    retry_kind="never",
+                )
+        try:
+            res = self._inner.transcribe(
+                wav_bytes,
+                context=context,
+                is_cancelled=is_cancelled,
+                cancel_token=cancel_token,
+            )
+        except AsrError as exc:
+            if self._policy_abort is not None and (p_reason := detect_policy_block_reason(str(exc))):
+                self._policy_abort.trip("stage1", p_reason)
+            raise
         with self._lock:
             self.asr_texts.append(res.text.strip())
         return res
+
+    def close(self) -> None:
+        close_fn = getattr(self._inner, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+class _ObservingRefinerProxy:
+    """Thin pass-through around Stage 2 refiner that trips & enforces shared policy circuit breaker."""
+
+    def __init__(self, inner: Any, policy_abort: _SharedPolicyAbort) -> None:
+        self._inner = inner
+        self._policy_abort = policy_abort
+        self.provider_name = getattr(inner, "provider_name", "")
+
+    @property
+    def cfg(self) -> Any:
+        return getattr(self._inner, "cfg", None)
+
+    @cfg.setter
+    def cfg(self, value: Any) -> None:
+        self._inner.cfg = value
+
+    def prepare_session(self, *args: Any, **kwargs: Any) -> Any:
+        fn = getattr(self._inner, "prepare_session", None)
+        if callable(fn):
+            return fn(*args, **kwargs)
+        return None
+
+    def refine(self, draft: Any, *args: Any, **kwargs: Any) -> Any:
+        tripped, _, reason = self._policy_abort.snapshot()
+        if tripped:
+            draft_txt = draft.text if isinstance(draft, AsrResult) else str(draft or "")
+            return RefinerResult(
+                text=draft_txt,
+                provider=self.provider_name or "off",
+                model="",
+                latency_ms=0,
+                used_fallback="policy_circuit_breaker",
+                warning=f"E2E policy circuit breaker short-circuit ({reason})",
+            )
+        res = self._inner.refine(draft, *args, **kwargs)
+        if (
+            isinstance(res, RefinerResult)
+            and res.used_fallback
+            and res.used_fallback not in ("cancelled", "superseded", "single_hop_passthrough")
+            and res.warning
+            and (p_reason := detect_policy_block_reason(res.warning))
+        ):
+            self._policy_abort.trip("stage2", p_reason)
+        return res
+
+    def close(self) -> None:
+        close_fn = getattr(self._inner, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 def _wait_daemon_idle(rt_dir: Path, expected_results: int, *, timeout_sec: float = 120.0) -> dict[str, Any]:
@@ -1099,6 +1201,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     cfg, raw_env = load_config(config_path=args.config or None)
+    cfg = dataclasses.replace(cfg, refiner=_replace_refiner_cfg(cfg.refiner, fast=False))
     clean_env = _strip_fast_env(raw_env)
     host_snap = resolve_pipeline_snapshot(cfg, env=clean_env)
     creds = host_snap.creds
@@ -1276,6 +1379,10 @@ def main(argv: list[str] | None = None) -> int:
         # Start isolated tmux server + daemon (skipped immediately if C1 tripped policy circuit breaker)
         daemon: VoiceInputDaemon | None = None
         daemon_thr: threading.Thread | None = None
+        asr_proxy: _ObservingAsrProxy | None = None
+        refiner: Any = None
+        tracker: SessionTracker | None = None
+        shared_policy_abort = _SharedPolicyAbort()
         tmux_sock_path = ""
         tmux_started = False
         try:
@@ -1342,11 +1449,19 @@ def main(argv: list[str] | None = None) -> int:
                 tmux_socket=tmux_sock_path,
             )
             real_asr = create_asr_provider(cfg, creds, env=e2e_env)
-            asr_proxy = _ObservingAsrProxy(real_asr)
+            asr_proxy = _ObservingAsrProxy(real_asr, policy_abort=shared_policy_abort)
             e2e_ref_prov = resolve_pipeline_snapshot(cfg, creds, e2e_env).provider
-            refiner = create_refiner(
+            raw_refiner = create_refiner(
                 cfg, creds, env=e2e_env, runtime_dir=rt_dir, resolved_provider=e2e_ref_prov
             )
+            if (
+                not isinstance(raw_refiner, NoopRefiner)
+                and type(raw_refiner).__name__ != "_UnavailableRefiner"
+                and getattr(raw_refiner, "provider_name", "off") not in ("", "off", "none")
+            ):
+                refiner = _ObservingRefinerProxy(raw_refiner, shared_policy_abort)
+            else:
+                refiner = raw_refiner
             expects_stage2 = (
                 getattr(refiner, "provider_name", "off") not in ("", "off", "none")
                 and (not asr_proxy.single_hop or cfg.refiner.force_on_single_hop)
@@ -1460,9 +1575,78 @@ def main(argv: list[str] | None = None) -> int:
             if not r2_stop.get("ok"):
                 raise RuntimeError(f"U2 rec_stop rejected: {r2_stop}")
 
-            # Immediately start & stop U3 while U2 is still running in the background worker!
+            # Immediately start & stop U3 while U2 is still running in the background worker,
+            # UNLESS U2 has already tripped the policy circuit breaker.
             time.sleep(debounce_wait)
-            st_mid = send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=2.0)
+            st_mid = send_control_command(rt_dir, {"cmd": "status", "history": 50}, timeout_sec=2.0)
+            rec2_mid = next(
+                (r for r in (st_mid.get("recent_results") or []) if int(r.get("seq_id") or 0) == 2),
+                {},
+            )
+            u2_mid_policy = _detect_record_policy_block(rec2_mid)
+            if not u2_mid_policy:
+                shared_tripped, _, shared_reason = shared_policy_abort.snapshot()
+                if shared_tripped:
+                    u2_mid_policy = shared_reason
+            if u2_mid_policy:
+                shared_policy_abort.trip("c2_u2", u2_mid_policy)
+                st_after_2 = _wait_daemon_idle(rt_dir, expected_results=2)
+                e2e_ms = max(0, int(round((time.monotonic() - t_e2e0) * 1000)))
+                recs_2 = {
+                    int(r["seq_id"]): r
+                    for r in (st_after_2.get("recent_results") or [])
+                    if int(r.get("seq_id") or 0) in (1, 2)
+                }
+                for idx_u in (1, 2):
+                    u_item = utterance_items[idx_u - 1]
+                    u_rec = recs_2.get(idx_u, {})
+                    u_asr = asr_proxy.asr_texts[idx_u - 1] if (idx_u - 1) < len(asr_proxy.asr_texts) else ""
+                    u_fin = platform.delivered_by_seq.get(idx_u, "")
+                    u_pol = _detect_record_policy_block(u_rec) or (u2_mid_policy if idx_u == 2 else "")
+                    utterance_reports.append(
+                        {
+                            "id": u_item["id"],
+                            "name": u_item["name"],
+                            "seq_id": idx_u,
+                            "ok": (not bool(u_pol)) and bool(u_rec.get("ok")),
+                            "issues": [f"policy_blocked({u_pol})"] if u_pol else [],
+                            "audio_sec": u_rec.get("raw_audio_sec", u_item["duration_sec"]),
+                            "sync_ms": int(u_rec.get("sync_ms") or 0),
+                            "asr_ms": int(u_rec.get("asr_ms") or 0),
+                            "refine_init_ms": int(u_rec.get("refine_init_ms") or 0),
+                            "refine_ms": int(u_rec.get("refine_ms") or 0),
+                            "deliver_ms": int(u_rec.get("deliver_ms") or 0),
+                            "total_ms": int(u_rec.get("total_ms") or 0),
+                            "ctx_chunks": int(u_rec.get("ctx_chunks") or 0),
+                            "ctx_chars": int(u_rec.get("ctx_chars") or 0),
+                            "input_tokens": u_rec.get("input_tokens"),
+                            "cached_input_tokens": u_rec.get("cached_input_tokens"),
+                            "cache_hit_pct": None,
+                            "asr_text": (
+                                f"<redacted external wav: {len(u_asr)} chars>"
+                                if used_custom_wav
+                                else redact_fn(u_asr)
+                            ),
+                            "refined_text": (
+                                f"<redacted external wav: {len(u_fin)} chars>"
+                                if used_custom_wav
+                                else redact_fn(u_fin)
+                            ),
+                            "tmux_line": "",
+                        }
+                    )
+                u2_item = utterance_items[1]
+                checks.append(
+                    {
+                        "id": "C2_serial_e2e_tmux",
+                        "ok": False,
+                        "elapsed_ms": e2e_ms,
+                        "detail": f"utterances=2/3, policy_circuit_breaker={u2_mid_policy} @ {u2_item['id']} (skipped U3)",
+                    }
+                )
+                _trip_policy_abort("C2_serial_e2e_tmux", str(u2_item["id"]), u2_mid_policy)
+                raise _PolicyAbortStop()
+
             r3_start = send_control_command(rt_dir, {"cmd": "rec_start"})
             if not r3_start.get("ok"):
                 raise RuntimeError(f"U3 rec_start rejected: {r3_start}")
@@ -1611,6 +1795,10 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 e2e_issues.append("warm_cached_input_tokens==0")
 
+            if not policy_abort["tripped"]:
+                shared_tripped_c2, _, shared_reason_c2 = shared_policy_abort.snapshot()
+                if shared_tripped_c2:
+                    _trip_policy_abort("C2_serial_e2e_tmux", "U2", shared_reason_c2)
             warm_hit_note = (
                 f"warm_hit_avg={sum(warm_cache_hits) / len(warm_cache_hits):.1f}%"
                 if warm_cache_hits
@@ -2638,6 +2826,14 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     pass
                 daemon.close()
+            else:
+                for res_obj in (refiner, asr_proxy, tracker):
+                    close_fn = getattr(res_obj, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
             if daemon_thr is not None and daemon_thr.is_alive():
                 daemon_thr.join(timeout=4.0)
             if tmux_started:

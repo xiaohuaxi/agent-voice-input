@@ -250,6 +250,28 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
             if scenario == "resume_expired" and call_idx == 2:
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "conversation not found"}}}})
                 continue
+            if scenario == "resume_policy_block_32600" and call_idx == 2:
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {{
+                        "code": -32600,
+                        "message": "request rejected",
+                        "data": {{"code": "content_policy_violation"}},
+                    }},
+                }})
+                continue
+            if scenario == "resume_refusal_before_prompt" and call_idx == 2:
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {{
+                        "code": -32000,
+                        "message": "refused",
+                        "data": {{"stopReason": "refusal"}},
+                    }},
+                }})
+                continue
             if scenario == "slow_resume_expired" and call_idx == 2:
                 time.sleep(0.35)
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "conversation not found"}}}})
@@ -323,6 +345,12 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
             if scenario == "agy_error_stderr_secret_msg":
                 sys.stderr.write(
                     'AGY_ERROR: {{"code": "RATE_LIMIT", "type": "quota", "message": "回显敏感草稿456"}}\\n'
+                )
+                sys.stderr.flush()
+                sys.exit(3)
+            if scenario == "eof_agy_error_policy_block" and prompt_idx == 1:
+                sys.stderr.write(
+                    'AGY_ERROR: {{"code": "content_policy_violation", "type": "safety", "message": "blocked"}}\\n'
                 )
                 sys.stderr.flush()
                 sys.exit(3)
@@ -4888,6 +4916,66 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 finally:
                     ref.close()
 
+    def test_eof_agy_error_policy_and_resume_policy_zero_retry_clears_cid(self) -> None:
+        # 1) EOF with AGY_ERROR JSON carrying content_policy_violation -> filtered (0 retries, discards worker)
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="eof_agy_error_policy_block")
+            cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False))
+            ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+            try:
+                r1 = ref.refine("触发 EOF AGY_ERROR 策略阻断", session_key="sess-eof-pol")
+                self.assertEqual(r1.used_fallback, "asr_draft")
+                self.assertIn("Gemini safety filter blocked", r1.warning)
+                self.assertIsNone(ref._worker)
+                rpcs1 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                self.assertEqual([e["method"] for e in rpcs1].count("session/prompt"), 1)
+            finally:
+                ref.close()
+
+        # 2) session/resume -32600 with policy code AND session/resume refusal before prompt:
+        #    MUST NOT cold-retry in same turn, MUST clear CID so next turn opens a brand-new session
+        for scen, exp_warn in (
+            ("resume_policy_block_32600", "Gemini safety filter blocked"),
+            ("resume_refusal_before_prompt", "agy refused the refinement turn"),
+        ):
+            with self.subTest(scenario=scen), tempfile.TemporaryDirectory() as td:
+                rt_dir, log_file, env = self._setup_fake_env(td, scenario=scen)
+                cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False))
+                ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+                try:
+                    # Turn 1 establishes a valid CID; discard worker afterward so Turn 2 invokes session/resume
+                    r1 = ref.refine("第一句建立会话", session_key="sess-res-pol")
+                    self.assertEqual(r1.used_fallback, "")
+                    cid1 = ref._get_thread_state(("sess-res-pol", "agent")).conversation_id
+                    self.assertTrue(bool(cid1))
+                    assert ref._worker is not None
+                    ref._discard_worker(ref._worker, fast=True)
+
+                    # Turn 2 hits policy/refusal during session/resume -> 0 retries, NO same-turn cold fallback, CID cleared
+                    r2 = ref.refine("第二句恢复遇策略阻断", session_key="sess-res-pol")
+                    self.assertEqual(r2.used_fallback, "asr_draft")
+                    self.assertIn(exp_warn, r2.warning)
+                    self.assertIsNone(ref._worker)
+                    self.assertEqual(ref._get_thread_state(("sess-res-pol", "agent")).conversation_id, "")
+                    rpcs2 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    methods2 = [e["method"] for e in rpcs2]
+                    self.assertEqual(methods2.count("session/new"), 1)
+                    self.assertEqual(methods2.count("session/resume"), 1)
+                    self.assertEqual(methods2.count("session/prompt"), 1)
+
+                    # Turn 3 MUST open a fresh session/new (NEVER attempt session/resume again on old CID)
+                    r3 = ref.refine("第三句开启新会话", session_key="sess-res-pol")
+                    self.assertEqual(r3.used_fallback, "")
+                    cid3 = ref._get_thread_state(("sess-res-pol", "agent")).conversation_id
+                    self.assertTrue(bool(cid3))
+                    self.assertNotEqual(cid3, cid1)
+                    rpcs3 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    methods3 = [e["method"] for e in rpcs3]
+                    self.assertEqual(methods3.count("session/new"), 2)
+                    self.assertEqual(methods3.count("session/resume"), 1)
+                finally:
+                    ref.close()
+
     def test_rpc_policy_block_zero_retry_discards_worker_and_fresh_session(self) -> None:
         cases = (
             ("raw_msg", "HTTP 400 content_policy_violation", {}),
@@ -4916,6 +5004,66 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     methods2 = [e["method"] for e in rpcs2]
                     self.assertEqual(methods2.count("session/new"), 2)
                     self.assertEqual(methods2.count("session/resume"), 0)
+                finally:
+                    ref.close()
+
+    def test_eof_agy_error_policy_and_resume_policy_zero_retry_clears_cid(self) -> None:
+        # 1) EOF with AGY_ERROR JSON carrying content_policy_violation -> filtered (0 retries, discards worker)
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="eof_agy_error_policy_block")
+            cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False))
+            ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+            try:
+                r1 = ref.refine("触发 EOF AGY_ERROR 策略阻断", session_key="sess-eof-pol")
+                self.assertEqual(r1.used_fallback, "asr_draft")
+                self.assertIn("Gemini safety filter blocked", r1.warning)
+                self.assertIsNone(ref._worker)
+                rpcs1 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                self.assertEqual([e["method"] for e in rpcs1].count("session/prompt"), 1)
+            finally:
+                ref.close()
+
+        # 2) session/resume -32600 with policy code AND session/resume refusal before prompt:
+        #    MUST NOT cold-retry in same turn, MUST clear CID so next turn opens a brand-new session
+        for scen, exp_warn in (
+            ("resume_policy_block_32600", "Gemini safety filter blocked"),
+            ("resume_refusal_before_prompt", "agy refused the refinement turn"),
+        ):
+            with self.subTest(scenario=scen), tempfile.TemporaryDirectory() as td:
+                rt_dir, log_file, env = self._setup_fake_env(td, scenario=scen)
+                cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False))
+                ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+                try:
+                    # Turn 1 establishes a valid CID; discard worker afterward so Turn 2 invokes session/resume
+                    r1 = ref.refine("第一句建立会话", session_key="sess-res-pol")
+                    self.assertEqual(r1.used_fallback, "")
+                    cid1 = ref._get_thread_state(("sess-res-pol", "agent")).conversation_id
+                    self.assertTrue(bool(cid1))
+                    assert ref._worker is not None
+                    ref._discard_worker(ref._worker, fast=True)
+
+                    # Turn 2 hits policy/refusal during session/resume -> 0 retries, NO same-turn cold fallback, CID cleared
+                    r2 = ref.refine("第二句恢复遇策略阻断", session_key="sess-res-pol")
+                    self.assertEqual(r2.used_fallback, "asr_draft")
+                    self.assertIn(exp_warn, r2.warning)
+                    self.assertIsNone(ref._worker)
+                    self.assertEqual(ref._get_thread_state(("sess-res-pol", "agent")).conversation_id, "")
+                    rpcs2 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    methods2 = [e["method"] for e in rpcs2]
+                    self.assertEqual(methods2.count("session/new"), 1)
+                    self.assertEqual(methods2.count("session/resume"), 1)
+                    self.assertEqual(methods2.count("session/prompt"), 1)
+
+                    # Turn 3 MUST open a fresh session/new (NEVER attempt session/resume again on old CID)
+                    r3 = ref.refine("第三句开启新会话", session_key="sess-res-pol")
+                    self.assertEqual(r3.used_fallback, "")
+                    cid3 = ref._get_thread_state(("sess-res-pol", "agent")).conversation_id
+                    self.assertTrue(bool(cid3))
+                    self.assertNotEqual(cid3, cid1)
+                    rpcs3 = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                    methods3 = [e["method"] for e in rpcs3]
+                    self.assertEqual(methods3.count("session/new"), 2)
+                    self.assertEqual(methods3.count("session/resume"), 1)
                 finally:
                     ref.close()
 

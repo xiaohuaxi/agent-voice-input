@@ -773,6 +773,19 @@ def extract_chat_message_refusal(data: Mapping[str, Any]) -> str:
     return ""
 
 
+def extract_chat_choice_policy_block(data: Mapping[str, Any]) -> str:
+    """Return ``'content_filter'``, ``'safety'``, or ``'refusal'`` if ``choices[0]`` signals blocking, else ``''``."""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        return ""
+    fin = str(choices[0].get("finish_reason") or "").strip().lower()
+    if fin in ("content_filter", "safety"):
+        return fin
+    if extract_chat_message_refusal(data):
+        return "refusal"
+    return ""
+
+
 def extract_chat_message_text(data: Mapping[str, Any]) -> str:
     """Extract assistant text from a ``/chat/completions`` JSON response (str or content parts)."""
     choices = data.get("choices")

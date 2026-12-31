@@ -33,6 +33,7 @@ from agent_voice_input.config import (  # noqa: E402
     ArchiveConfig,
     Config,
     ConfigError,
+    REFINER_PROVIDER_ALIASES,
     RefinerConfig,
     ensure_secure_dir,
     expand_user_path,
@@ -611,10 +612,24 @@ def _run_wav_benchmark(
             dst_hw = iso_hw_dir / "personal.txt"
             _write_private_report(dst_hw, hotwords_snapshot_text)
 
-        for prov in providers:
+        asr_stage1_tripped = False
+        for wav_idx, prov in enumerate(providers):
             host_ref_prov, host_ref_bypassed = host_resolved_by_prov[prov]
             eff_prov = host_ref_prov if host_ref_prov in ("chatgpt", "codex-cli") else prov
-            if prov in eff_tripped or eff_prov in eff_tripped or host_ref_prov in eff_tripped:
+            canon_prov = REFINER_PROVIDER_ALIASES.get(eff_prov, eff_prov)
+            if asr_stage1_tripped:
+                lines.append(
+                    f"| `{eff_prov}` | `-` | - | - | - | - | - | - | - | - | "
+                    "`skipped: policy_circuit_breaker(stage1)` |"
+                )
+                continue
+            if (
+                prov in eff_tripped
+                or eff_prov in eff_tripped
+                or host_ref_prov in eff_tripped
+                or canon_prov in eff_tripped
+                or REFINER_PROVIDER_ALIASES.get(prov, prov) in eff_tripped
+            ):
                 lines.append(
                     f"| `{eff_prov}` | `-` | - | - | - | - | - | - | - | - | "
                     "`skipped: policy_circuit_breaker` |"
@@ -634,7 +649,7 @@ def _run_wav_benchmark(
                 p_cfg = dataclasses.replace(p_cfg, config_path=target_cfg_path)
             p_wav_env = dict(wav_env)
             creds = resolve_credentials(p_cfg, p_wav_env)
-            prov_rt = ensure_secure_dir(rt_dir / f"wav-{prov}")
+            prov_rt = ensure_secure_dir(rt_dir / f"wav-{wav_idx}-{prov}")
             expected_title = f"[{snap.match.cli}:#{snap.match.session_id}]"
             w_tracker = SessionTracker(
                 home_dir=home,
@@ -656,6 +671,16 @@ def _run_wav_benchmark(
             try:
                 p_pipe_snap = resolve_pipeline_snapshot(p_cfg, creds, p_wav_env)
                 p_eff_prov = p_pipe_snap.provider
+                p_canon_prov = REFINER_PROVIDER_ALIASES.get(
+                    (p_eff_prov or eff_prov).strip().lower(),
+                    (p_eff_prov or eff_prov).strip().lower(),
+                )
+                if p_eff_prov in eff_tripped or p_canon_prov in eff_tripped:
+                    lines.append(
+                        f"| `{p_eff_prov or eff_prov}` | `-` | - | - | - | - | - | - | - | - | "
+                        "`skipped: policy_circuit_breaker` |"
+                    )
+                    continue
                 ref = create_refiner(
                     p_cfg,
                     creds,
@@ -704,15 +729,29 @@ def _run_wav_benchmark(
                         if not s1_reason:
                             raise
                         wav_report_prov = p_eff_prov or eff_prov
+                        wav_asr_prov = (
+                            (getattr(p_pipe_snap, "asr_provider", "") or base_cfg.asr.provider or "")
+                            .strip()
+                            .lower()
+                            or wav_report_prov
+                        )
+                        rem_skipped = sum(
+                            1
+                            for nxt_p in providers[wav_idx + 1 :]
+                            if nxt_p not in eff_tripped
+                            and host_resolved_by_prov[nxt_p][0] not in eff_tripped
+                            and REFINER_PROVIDER_ALIASES.get(nxt_p, nxt_p) not in eff_tripped
+                        )
+                        asr_stage1_tripped = True
                         _emit_policy_circuit_breaker_alert(
-                            provider=wav_report_prov,
+                            provider=wav_asr_prov,
                             stage="wav_stage1",
                             sample_label=wav_path.name,
-                            skipped=0,
+                            skipped=rem_skipped,
                             reason=s1_reason,
                             redact_fn=redact_fn,
                         )
-                        eff_tripped.update({prov, eff_prov, wav_report_prov})
+                        eff_tripped.add(f"stage1:{wav_asr_prov}")
                         lines.append(
                             f"| `{wav_report_prov}` | `-` | - | - | - | - | - | - | - | - | "
                             f"`POLICY_BLOCKED(stage1:{redact_fn(s1_reason)})` |"
@@ -753,7 +792,19 @@ def _run_wav_benchmark(
                             reason=s2_reason,
                             redact_fn=redact_fn,
                         )
-                        eff_tripped.update({prov, eff_prov, wav_report_prov})
+                        eff_tripped.update(
+                            k
+                            for k in (
+                                prov,
+                                eff_prov,
+                                host_ref_prov,
+                                wav_report_prov,
+                                canon_prov,
+                                p_canon_prov,
+                                REFINER_PROVIDER_ALIASES.get(prov, prov),
+                            )
+                            if k
+                        )
                         fb_cell = f"POLICY_BLOCKED({redact_fn(s2_reason)})"
                     else:
                         fb_cell = redact_fn(r.used_fallback or "-") if r else res.skipped_reason
@@ -1158,6 +1209,7 @@ def _run_inline_hotwords_suite(
     behavior_failed = False
     prereq_unmet = False
     any_verified = False
+    tripped_inline_providers: set[str] = set()
 
     for idx, prov in enumerate(providers):
         report_prov = prov
@@ -1172,7 +1224,9 @@ def _run_inline_hotwords_suite(
         prov_prereq_fail = False
         prov_prereq_reason = ""
         prov_policy_abort: tuple[str, int, str] | None = None
+        prov_policy_skipped = False
         ref: Any = None
+        p_tracker: SessionTracker | None = None
 
         try:
             p_cfg = _clone_Config_for_provider(
@@ -1193,12 +1247,22 @@ def _run_inline_hotwords_suite(
             pipe_snap = resolve_pipeline_snapshot(p_cfg, creds, env)
             eff_ref_prov = pipe_snap.provider
             report_prov = eff_ref_prov or prov
+            canon_prov = REFINER_PROVIDER_ALIASES.get(report_prov.strip().lower(), report_prov.strip().lower())
+            alias_prov = REFINER_PROVIDER_ALIASES.get(prov.strip().lower(), prov.strip().lower())
             eff_model = p_cfg.refiner.effective_model(eff_ref_prov) if eff_ref_prov != "off" else "-"
             eff_effort = (
                 p_cfg.refiner.effective_effort(eff_ref_prov) if eff_ref_prov != "off" else "-"
             ) or "-"
 
-            if eff_ref_prov == "off":
+            if (
+                prov in tripped_inline_providers
+                or report_prov in tripped_inline_providers
+                or canon_prov in tripped_inline_providers
+                or alias_prov in tripped_inline_providers
+            ):
+                prov_policy_skipped = True
+                prov_behavior_fail = True
+            elif eff_ref_prov == "off":
                 prov_prereq_fail = True
                 prov_prereq_reason = "provider=off"
             else:
@@ -1242,6 +1306,9 @@ def _run_inline_hotwords_suite(
                     if warm_policy_reason:
                         prov_behavior_fail = True
                         prov_policy_abort = ("warmup", len(cases), warm_policy_reason)
+                        tripped_inline_providers.update(
+                            k for k in (prov, report_prov, canon_prov, alias_prov) if k
+                        )
                         _emit_policy_circuit_breaker_alert(
                             provider=report_prov,
                             stage="inline_hotwords_warmup",
@@ -1286,6 +1353,9 @@ def _run_inline_hotwords_suite(
                                 prov_behavior_fail = True
                                 skipped_n = len(cases) - (case_idx + 1)
                                 prov_policy_abort = (str(case["id"]), skipped_n, case_policy_reason)
+                                tripped_inline_providers.update(
+                                    k for k in (prov, report_prov, canon_prov, alias_prov) if k
+                                )
                                 status_str = f"POLICY_BLOCKED({case_policy_reason})"
                                 _emit_policy_circuit_breaker_alert(
                                     provider=report_prov,
@@ -1342,6 +1412,8 @@ def _run_inline_hotwords_suite(
         finally:
             if ref is not None:
                 ref.close()
+            if p_tracker is not None:
+                p_tracker.close()
 
         if observed_model:
             eff_model = observed_model
@@ -1349,11 +1421,13 @@ def _run_inline_hotwords_suite(
             behavior_failed = True
         if prov_prereq_fail:
             prereq_unmet = True
-        else:
+        elif not prov_policy_skipped:
             any_verified = True
 
         avg_hit_str = f"{statistics.mean(cached_hits):.1f}%" if cached_hits else "-"
-        if prov_policy_abort is not None:
+        if prov_policy_skipped:
+            verdict = "SKIPPED(policy_circuit_breaker)"
+        elif prov_policy_abort is not None:
             abort_id, abort_skipped, _abort_reason = prov_policy_abort
             verdict = f"ABORTED(policy_block @ {abort_id}, skipped={abort_skipped})"
         elif prov_behavior_fail:
@@ -1563,7 +1637,7 @@ def main(argv: list[str] | None = None) -> int:
         sample_io_sections: list[str] = []
         tripped_providers: set[str] = set()
 
-        for prov in providers:
+        for prov_idx, prov in enumerate(providers):
             p_cfg = _clone_Config_for_provider(
                 base_cfg,
                 prov,
@@ -1574,21 +1648,35 @@ def main(argv: list[str] | None = None) -> int:
                 args_api=args.api,
             )
             creds = resolve_credentials(p_cfg, env)
-            prov_rt = ensure_secure_dir(rt_dir / f"prov-{prov}")
+            prov_rt = ensure_secure_dir(rt_dir / f"prov-{prov_idx}-{prov}")
             # Fresh tracker copy per provider so R4 in-memory delta mutation starts identically
             p_tracker = SessionTracker(home_dir=home, env=env, runtime_dir=prov_rt, proc_root=rt_dir / "no_proc")
             p_snap = p_tracker.sync_session(match=snap.match)
             assert p_snap is not None
 
             eff_ref_prov = resolve_pipeline_snapshot(p_cfg, creds, env).provider
-            ref = create_refiner(
-                p_cfg, creds, env=env, runtime_dir=prov_rt, resolved_provider=eff_ref_prov
-            )
             eff_model = p_cfg.refiner.effective_model(eff_ref_prov) if eff_ref_prov != "off" else "-"
             report_prov = eff_ref_prov or prov
+            canon_prov = REFINER_PROVIDER_ALIASES.get(report_prov.strip().lower(), report_prov.strip().lower())
+            alias_prov = REFINER_PROVIDER_ALIASES.get(prov.strip().lower(), prov.strip().lower())
             eff_effort = (
                 p_cfg.refiner.effective_effort(eff_ref_prov) if eff_ref_prov != "off" else "-"
             ) or "-"
+            if (
+                prov in tripped_providers
+                or report_prov in tripped_providers
+                or canon_prov in tripped_providers
+                or alias_prov in tripped_providers
+            ):
+                p_tracker.close()
+                summary_rows.append(
+                    f"| `{report_prov}` | `{eff_model}` | `{eff_effort}` | - / - (-) | "
+                    f"- / - / - | - | - | - | SKIPPED(policy_circuit_breaker) |"
+                )
+                continue
+            ref = create_refiner(
+                p_cfg, creds, env=env, runtime_dir=prov_rt, resolved_provider=eff_ref_prov
+            )
             observed_model = ""
             observed_fallback_model = ""
             round_rows: list[str] = []
@@ -1677,7 +1765,9 @@ def main(argv: list[str] | None = None) -> int:
                     if policy_reason:
                         skipped_n = len(probes) - (idx + 1)
                         aborted_info = (str(probe["id"]), skipped_n, policy_reason)
-                        tripped_providers.update({prov, report_prov})
+                        tripped_providers.update(
+                            k for k in (prov, report_prov, canon_prov, alias_prov) if k
+                        )
                         _emit_policy_circuit_breaker_alert(
                             provider=report_prov,
                             stage="refiner_bench",
@@ -1689,6 +1779,7 @@ def main(argv: list[str] | None = None) -> int:
                         break
             finally:
                 ref.close()
+                p_tracker.close()
 
             if observed_model or observed_fallback_model:
                 eff_model = observed_model or observed_fallback_model

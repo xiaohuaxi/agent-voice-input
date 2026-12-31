@@ -136,7 +136,17 @@ def extract_http_error_fields(
                 raw_err.get("code") if raw_err.get("code") is not None else data.get("code"),
                 raw_err.get("status") if raw_err.get("status") is not None else data.get("status"),
             )
-            err_type = str(raw_err.get("type") or data.get("type") or "").strip()
+            raw_type = str(raw_err.get("type") or data.get("type") or "").strip()
+            meta = raw_err.get("metadata")
+            meta_type = (
+                str(meta.get("error_type") or "").strip()
+                if isinstance(meta, Mapping)
+                else ""
+            )
+            if raw_type and meta_type and meta_type.lower() not in raw_type.lower().split():
+                err_type = f"{raw_type} {meta_type}"
+            else:
+                err_type = raw_type or meta_type
             err_msg = str(
                 raw_err.get("message")
                 or raw_err.get("detail")
@@ -184,11 +194,12 @@ def _explicit_billing_exhaustion_category(
         return "insufficient_quota"
     if any(tok in combined for tok in _EXPLICIT_INSUFFICIENT_BALANCE_TOKENS):
         return "insufficient_balance"
+    type_tokens = set(type_low.split())
     if (
         code_low in _EXPLICIT_RATE_LIMIT_CODES
-        or type_low in _EXPLICIT_RATE_LIMIT_CODES
+        or bool(type_tokens & _EXPLICIT_RATE_LIMIT_CODES)
         or code_low == "resource_exhausted"
-        or type_low == "resource_exhausted"
+        or "resource_exhausted" in type_tokens
     ):
         return ""
     if any(tok in combined for tok in _EXPLICIT_QUOTA_EXHAUSTED_PROSE_TOKENS):
@@ -217,25 +228,52 @@ def _has_explicit_billing_exhaustion(text: str) -> bool:
     return is_explicit_billing_exhaustion(text)
 
 
-_POLICY_BLOCK_HTTP_TOKENS: tuple[str, ...] = (
+_POLICY_BLOCK_STRUCTURED_CODES: frozenset[str] = frozenset(
+    {
+        "content_policy_violation",
+        "policy_violation",
+        "content_policy",
+        "content_filter",
+        "moderation_blocked",
+        "invalid_prompt",
+        "datainspectionfailed",
+        "contentinspectionfailed",
+        "prohibited_content",
+        "model_armor",
+        "jailbreak",
+        "safety_violation",
+        "safety",
+        "recitation",
+        "blocklist",
+        "spii",
+        "image_safety",
+        "image_prohibited_content",
+        "image_recitation",
+    }
+)
+_POLICY_BLOCK_EXACT_MSG_TOKENS: tuple[str, ...] = (
     "content_policy_violation",
     "policy_violation",
-    "content_policy",
-    "content policy",
-    "content_filter",
-    "content filter",
     "moderation_blocked",
-    "invalid_prompt",
     "datainspectionfailed",
     "contentinspectionfailed",
     "prohibited_content",
     "model_armor",
-    "jailbreak",
-    "rejected as a result of our safety system",
-    "violates our usage policies",
-    "violating our usage policy",
-    "violates our content policy",
     "safety_violation",
+)
+_POLICY_BLOCK_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_POLICY_BLOCK_PROSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:blocked|rejected|filtered|flagged|stopped|refused|disallowed|prohibited|triggered|violat(?:ed|es|ing))\b"
+    r"[^.\n;]{0,48}\b(?:content[\s_-]?filter|content[\s_-]?policy|safety(?:\s+(?:system|filter|policy|settings|guidelines))?|moderation|usage\s+polic(?:y|ies)|model[\s_-]?armor|jailbreak)\b"
+    r"|\b(?:content[\s_-]?filter|content[\s_-]?policy|safety\s+(?:system|filter|policy)|moderation|model[\s_-]?armor)\b"
+    r"[^.\n;]{0,40}\b(?:blocked|rejected|filtered|flagged|triggered|violat(?:ed|es|ing)|refused)\b"
+    r"|\b(?:violat(?:ed|es|ing)|breach(?:ed|es|ing)?)\b"
+    r"[^.\n;]{0,36}\b(?:usage\s+polic(?:y|ies)|content\s+polic(?:y|ies)|safety\s+polic(?:y|ies)|content\s+management\s+policy)\b"
+    r"|\b(?:jailbreak\s+(?:detected|attempt|blocked)|detected\s+jailbreak)\b"
+    r"|\bmay\s+contain\s+inappropriate\s+content\b"
+    r"|\bcontent\s+management\s+policy\b"
+    r")"
 )
 
 
@@ -248,16 +286,23 @@ def is_policy_block_http_error(
     """Return True when HTTP/API error fields unambiguously signal policy/safety blocking."""
     code_low = str(error_code or "").strip().lower()
     type_low = str(error_type or "").strip().lower()
+    if code_low or type_low:
+        for tok in _POLICY_BLOCK_TOKEN_RE.findall(f"{code_low} {type_low}"):
+            if tok in _POLICY_BLOCK_STRUCTURED_CODES:
+                return True
     msg_low = str(error_message or "").strip().lower()
-    combined = f"{code_low} {type_low} {msg_low}"
-    return any(tok in combined for tok in _POLICY_BLOCK_HTTP_TOKENS)
+    if not msg_low:
+        return False
+    if any(tok in msg_low for tok in _POLICY_BLOCK_EXACT_MSG_TOKENS):
+        return True
+    return _POLICY_BLOCK_PROSE_RE.search(msg_low) is not None
 
 
 _POLICY_GEMINI_BLOCKED_RE = re.compile(
     r"gemini generatecontent blocked \((?P<reason>[a-z0-9_]{1,32})\)"
 )
 _POLICY_OUTPUT_BLOCKED_RE = re.compile(
-    r"(?:refiner output|chat/completions) blocked \((?P<reason>content_filter|safety)\)"
+    r"(?:refiner output|chat/completions|multimodal-generation) blocked \((?P<reason>content_filter|safety)\)"
 )
 _POLICY_RESPONSES_INCOMPLETE_RE = re.compile(
     r"responses stream incomplete \((?P<reason>content_filter|safety)\)"
@@ -470,23 +515,29 @@ def classify_http_failure(
     err_msg = (ext_msg or api_msg).lower()
     meta = err_dict.get("metadata")
     meta_type = str(meta.get("error_type") or "").strip().lower() if isinstance(meta, Mapping) else ""
+    err_type_tokens = set(err_type.split())
+    if meta_type:
+        err_type_tokens.add(meta_type)
     finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
 
     if status == 402 or err_code == 402:
         return "never", None, False
     if is_policy_block_http_error(err_msg, error_code=err_code_low, error_type=f"{err_type} {meta_type}"):
         return "never", None, False
-    if err_code_low.startswith("subscription_sharing_") or err_type.startswith(
-        "subscription_sharing_"
+    if err_code_low.startswith("subscription_sharing_") or any(
+        tok.startswith("subscription_sharing_") for tok in err_type_tokens
     ):
         return "never", None, False
     if is_explicit_billing_exhaustion(err_msg, error_code=err_code_low, error_type=err_type):
         return "never", None, False
-    if err_code in _NON_RETRYABLE_HTTP_STATUSES or err_type in (
-        "invalid_request_error",
-        "authentication_error",
-        "permission_error",
-        "not_found_error",
+    if err_code in _NON_RETRYABLE_HTTP_STATUSES or bool(
+        err_type_tokens
+        & {
+            "invalid_request_error",
+            "authentication_error",
+            "permission_error",
+            "not_found_error",
+        }
     ):
         return "never", None, False
 
@@ -505,7 +556,7 @@ def classify_http_failure(
         _is_transient_http_status(status)
         or (isinstance(err_code, int) and _is_transient_http_status(err_code))
         or meta_type in ("provider_overloaded", "provider_unavailable", "server", "timeout")
-        or err_type in ("server_error", "internal_error", "service_unavailable", "timeout")
+        or bool(err_type_tokens & {"server_error", "internal_error", "service_unavailable", "timeout"})
         or (finish_reason == "error" and status == 200)
     ):
         return "transient", retry_after, False
@@ -645,13 +696,14 @@ def classify_http_error_category(
 
     code_low = str(error_code or "").strip().lower()
     type_low = str(error_type or "").strip().lower()
+    type_tokens = set(type_low.split())
     msg_low = str(error_message or "").strip().lower()
     combined = f"{code_low} {type_low} {msg_low}"
 
     if (
         status == 401
         or code_low in ("invalid_api_key", "authentication_error", "unauthenticated", "invalidapikey")
-        or type_low == "authentication_error"
+        or "authentication_error" in type_tokens
     ):
         return "unauthorized"
     if "subscription_sharing_usage_limit_exceeded" in combined:
@@ -662,7 +714,7 @@ def classify_http_error_category(
         return billing_cat
     if status == 402:
         return "insufficient_balance"
-    if code_low in _EXPLICIT_RATE_LIMIT_CODES or type_low in _EXPLICIT_RATE_LIMIT_CODES:
+    if code_low in _EXPLICIT_RATE_LIMIT_CODES or bool(type_tokens & _EXPLICIT_RATE_LIMIT_CODES):
         return "rate_limited"
     if any(
         tok in combined
@@ -689,33 +741,43 @@ def classify_http_error_category(
         and _HTTP_CAT_MODEL_UNSUPPORTED_RE.search(combined)
     ):
         return "model_not_found"
-    is_sub_sharing = code_low.startswith("subscription_sharing_") or type_low.startswith(
-        "subscription_sharing_"
+    is_sub_sharing = code_low.startswith("subscription_sharing_") or any(
+        tok.startswith("subscription_sharing_") for tok in type_tokens
     )
     is_policy_block = is_policy_block_http_error(
         msg_low, error_code=code_low, error_type=type_low
     )
     if (
-        (status == 403 and not is_policy_block)
+        (
+            (
+                status == 403
+                or code_low in ("permission_denied", "forbidden")
+                or "permission_error" in type_tokens
+            )
+            and not is_policy_block
+        )
         or code_low in (
-            "permission_denied",
-            "forbidden",
             "subscription_sharing_user_not_eligible",
             "subscription_sharing_invalid_user",
         )
-        or type_low in (
-            "permission_error",
-            "subscription_sharing_user_not_eligible",
-            "subscription_sharing_invalid_user",
+        or bool(
+            type_tokens
+            & {
+                "subscription_sharing_user_not_eligible",
+                "subscription_sharing_invalid_user",
+            }
         )
     ):
         return "forbidden"
     if code_low in (
         "subscription_sharing_route_not_supported",
         "subscription_sharing_unsupported_capability",
-    ) or type_low in (
-        "subscription_sharing_route_not_supported",
-        "subscription_sharing_unsupported_capability",
+    ) or bool(
+        type_tokens
+        & {
+            "subscription_sharing_route_not_supported",
+            "subscription_sharing_unsupported_capability",
+        }
     ):
         return "bad_request"
     if is_sub_sharing:
@@ -749,25 +811,25 @@ def classify_http_error_category(
         return "context_length_exceeded"
     if status == 413:
         return "payload_too_large"
-    if status == 404 or code_low == "not_found" or type_low == "not_found_error":
+    if status == 404 or code_low == "not_found" or "not_found_error" in type_tokens:
         return "not_found"
     if (
         status == 400
         or code_low in ("invalid_request_error", "invalid_argument", "bad_request")
-        or type_low == "invalid_request_error"
+        or "invalid_request_error" in type_tokens
     ):
         return "bad_request"
     if (
         status in (408, 504)
         or code_low in ("deadline_exceeded", "timeout")
-        or type_low == "timeout"
+        or "timeout" in type_tokens
     ):
         return "timeout"
     if (
         status >= 500
         or code_low
         in ("internal", "unavailable", "server_error", "internal_error", "service_unavailable")
-        or type_low in ("server_error", "internal_error", "service_unavailable")
+        or bool(type_tokens & {"server_error", "internal_error", "service_unavailable"})
         or retry_kind == "transient"
     ):
         return "server_error"

@@ -104,7 +104,7 @@ from .llm_common import (
     _opt_int,
     apply_chat_effort_params,
     build_gemini_generation_config,
-    extract_chat_message_refusal,
+    extract_chat_choice_policy_block,
     extract_chat_message_text,
     extract_openai_compat_error,
     openrouter_cache_breakpoints,
@@ -420,6 +420,21 @@ class DashScopeAsrProvider(BaseAsrProvider):
                 api_msg=raw_txt,
             ) from None
 
+        if resp.status == 200:
+            choice_block = extract_chat_choice_policy_block(data)
+            if choice_block == "refusal":
+                raise self._fail(
+                    f"{self.provider_name} chat/completions blocked by refusal",
+                    extra_secrets=(secret,),
+                    retry_kind="never",
+                )
+            if choice_block:
+                raise self._fail(
+                    f"{self.provider_name} chat/completions blocked ({choice_block})",
+                    extra_secrets=(secret,),
+                    retry_kind="never",
+                )
+
         compat_err = extract_openai_compat_error(data)
         if resp.status != 200 or compat_err is not None:
             err_code, err_type, err_msg = extract_http_error_fields("", data)
@@ -442,25 +457,6 @@ class DashScopeAsrProvider(BaseAsrProvider):
                 api_msg=err_msg,
             )
 
-        choices = data.get("choices")
-        c0 = (
-            choices[0]
-            if isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
-            else {}
-        )
-        fin = str(c0.get("finish_reason") or "").strip().lower()
-        if fin in ("content_filter", "safety"):
-            raise self._fail(
-                f"{self.provider_name} chat/completions blocked ({fin})",
-                extra_secrets=(secret,),
-                retry_kind="never",
-            )
-        if extract_chat_message_refusal(data):
-            raise self._fail(
-                f"{self.provider_name} chat/completions blocked by refusal",
-                extra_secrets=(secret,),
-                retry_kind="never",
-            )
         return extract_chat_message_text(data)
 
     def _call_native_route(
@@ -545,6 +541,24 @@ class DashScopeAsrProvider(BaseAsrProvider):
         output = data.get("output")
         if not isinstance(output, dict):
             return ""
+        out_fin = str(output.get("finish_reason") or "").strip().lower()
+        native_block = (
+            out_fin
+            if out_fin in ("content_filter", "safety")
+            else extract_chat_choice_policy_block(output)
+        )
+        if native_block == "refusal":
+            raise self._fail(
+                f"{self.provider_name} multimodal-generation blocked by refusal",
+                extra_secrets=(secret,),
+                retry_kind="never",
+            )
+        if native_block:
+            raise self._fail(
+                f"{self.provider_name} multimodal-generation blocked ({native_block})",
+                extra_secrets=(secret,),
+                retry_kind="never",
+            )
         if isinstance(output.get("text"), str):
             return output["text"].strip()
         return extract_chat_message_text(output)
@@ -1612,6 +1626,21 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
                     api_msg=raw_txt,
                 ) from None
 
+            if resp.status == 200:
+                choice_block = extract_chat_choice_policy_block(data)
+                if choice_block == "refusal":
+                    raise self._fail(
+                        f"{self.provider_name} chat/completions blocked by refusal",
+                        extra_secrets=secrets,
+                        retry_kind="never",
+                    )
+                if choice_block:
+                    raise self._fail(
+                        f"{self.provider_name} chat/completions blocked ({choice_block})",
+                        extra_secrets=secrets,
+                        retry_kind="never",
+                    )
+
             compat_err = extract_openai_compat_error(data)
             if resp.status != 200 or compat_err is not None:
                 err_code, err_type, err_msg = extract_http_error_fields("", data)
@@ -1641,18 +1670,6 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
                 else {}
             )
             fin = str(c0.get("finish_reason") or "").strip().lower()
-            if fin in ("content_filter", "safety"):
-                raise self._fail(
-                    f"{self.provider_name} chat/completions blocked ({fin})",
-                    extra_secrets=secrets,
-                    retry_kind="never",
-                )
-            if extract_chat_message_refusal(data):
-                raise self._fail(
-                    f"{self.provider_name} chat/completions blocked by refusal",
-                    extra_secrets=secrets,
-                    retry_kind="never",
-                )
             if fin == "length":
                 raise self._fail(
                     f"{self.provider_name} chat/completions truncated ({fin})",

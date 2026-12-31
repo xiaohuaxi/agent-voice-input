@@ -3064,6 +3064,101 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                     self.assertIn(expected_cell, out_w.getvalue())
                     self.assertIn("[POLICY_CIRCUIT_BREAKER]", err_w.getvalue())
 
+            # 2b) --wav multi-provider Stage 1 ASR policy block MUST NOT replay WAV for remaining providers
+            wav_multi_asr_calls = [0]
+
+            class _MultiWavBlockAsr:
+                provider_name = "dashscope"
+                single_hop = False
+
+                def transcribe(self, _wav: bytes, context=None, **kw) -> AsrResult:
+                    wav_multi_asr_calls[0] += 1
+                    raise AsrError("dashscope chat/completions blocked (content_filter)")
+
+            class _MultiWavOkRef:
+                def refine(self, draft: str, **_kw) -> RefinerResult:
+                    return RefinerResult(
+                        text=draft, provider="deepseek", model="ds-v3", latency_ms=10,
+                        input_tokens=1000, cached_input_tokens=0,
+                    )
+
+                def close(self) -> None:
+                    pass
+
+            env_multi = _make_isolated_env(
+                home,
+                DEEPSEEK_API_KEY="sk-multi-ds",
+                OPENAI_API_KEY="sk-multi-oai",
+                DASHSCOPE_API_KEY="sk-multi-dash",
+            )
+            out_wm, err_wm = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env_multi, clear=True),
+                mock.patch.object(bench_mod, "create_refiner", return_value=_MultiWavOkRef()),
+                mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_MultiWavBlockAsr()),
+                mock.patch("sys.stdout", out_wm),
+                mock.patch("sys.stderr", err_wm),
+            ):
+                rc_wm = bench_mod.main(
+                    [
+                        "--config", str(cfg_path),
+                        "--providers", "deepseek,openai",
+                        "--rounds", "1",
+                        "--synthetic",
+                        "--no-hotwords",
+                        "--no-git-status",
+                        "--wav", str(wav_p),
+                    ]
+                )
+            self.assertEqual(rc_wm, 3, out_wm.getvalue())
+            self.assertEqual(wav_multi_asr_calls[0], 1)
+            self.assertIn("skipped: policy_circuit_breaker(stage1)", out_wm.getvalue())
+            self.assertIn("provider=dashscope stage=wav_stage1", err_wm.getvalue())
+            self.assertIn("skipped=1", err_wm.getvalue())
+
+            # 2c) Canonical alias deduplication in regular benchmark (codex + chatgpt -> second skipped, 0 calls)
+            alias_calls = [0]
+
+            class _AliasBlockRef:
+                def refine(self, draft: str, **_kw) -> RefinerResult:
+                    alias_calls[0] += 1
+                    return RefinerResult(
+                        text=draft, provider="chatgpt", model="gpt-5-mini", latency_ms=10,
+                        used_fallback="asr_draft", warning="HTTP 400 (content_policy)",
+                    )
+
+                def close(self) -> None:
+                    pass
+
+            class _ChatgptPipe:
+                provider = "chatgpt"
+                asr_provider = "dashscope"
+
+                def explain(self, _cfg, _env) -> dict[str, object]:
+                    return {"refiner": {"provider": "chatgpt", "ready": True, "reason": ""}}
+
+            out_al, err_al = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env_multi, clear=True),
+                mock.patch.object(bench_mod, "create_refiner", return_value=_AliasBlockRef()),
+                mock.patch.object(bench_mod, "resolve_pipeline_snapshot", return_value=_ChatgptPipe()),
+                mock.patch("sys.stdout", out_al),
+                mock.patch("sys.stderr", err_al),
+            ):
+                rc_al = bench_mod.main(
+                    [
+                        "--config", str(cfg_path),
+                        "--providers", "codex,chatgpt",
+                        "--rounds", "2",
+                        "--synthetic",
+                        "--no-hotwords",
+                        "--no-git-status",
+                    ]
+                )
+            self.assertEqual(rc_al, 3, out_al.getvalue())
+            self.assertEqual(alias_calls[0], 1)
+            self.assertIn("SKIPPED(policy_circuit_breaker)", out_al.getvalue())
+
             # 3) Negative controls (503, 429, timeout, protocol-echo, forbidden chatgpt.com) MUST NOT abort
             for neg_warn in (
                 "HTTP 503 service unavailable",
@@ -3265,6 +3360,43 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
             self.assertEqual(prov_calls["deepseek"], 17)
             self.assertIn("ABORTED(policy_block @ IH01, skipped=15)", out_c.getvalue())
 
+            # Case D: Alias deduplication in --inline-hotwords (codex + chatgpt -> second skipped, 0 calls)
+            alias_ih_calls = [0]
+
+            class _AliasIhRef:
+                def refine(self, draft: str, **_rkw) -> RefinerResult:
+                    alias_ih_calls[0] += 1
+                    return RefinerResult(
+                        text=draft,
+                        provider="chatgpt",
+                        model="gpt-5-mini",
+                        latency_ms=5,
+                        used_fallback="asr_draft",
+                        warning="HTTP 400 (content_policy)",
+                    )
+
+                def close(self) -> None:
+                    pass
+
+            out_d, err_d = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(bench_mod, "create_refiner", return_value=_AliasIhRef()),
+                mock.patch.object(
+                    bench_mod,
+                    "resolve_pipeline_snapshot",
+                    side_effect=lambda _p_cfg, _c, _e: _ReadyPipe("chatgpt"),
+                ),
+                mock.patch("sys.stdout", out_d),
+                mock.patch("sys.stderr", err_d),
+            ):
+                rc_d = bench_mod.main(
+                    ["--config", str(cfg_path), "--providers", "codex,chatgpt", "--inline-hotwords"]
+                )
+            self.assertEqual(rc_d, 1, out_d.getvalue())
+            self.assertEqual(alias_ih_calls[0], 1)
+            self.assertIn("SKIPPED(policy_circuit_breaker)", out_d.getvalue())
+
     def test_eval_recordings_policy_circuit_breaker_stage2_stage1_and_fast_lock(self) -> None:
         from agent_voice_input.asr_base import AsrError
 
@@ -3307,8 +3439,9 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                 "--no-asr-cache",
             ]
 
-            # 1) Stage 2 trips on recording #2 -> #3-#5 zero calls, fast locked False, 0600 JSON, exit 3
+            # 1) Stage 2 trips on recording #2 -> #3-#5 zero calls, fast locked False, 0600 JSON, exit 3, ASR closed
             s2_asr_calls = [0]
+            s2_asr_closes = [0]
             s2_ref_calls = [0]
             seen_cfg_fast: list[bool] = []
             seen_allow_fast: list[bool | None] = []
@@ -3327,6 +3460,9 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                         model="qwen3-asr-flash",
                         latency_ms=40,
                     )
+
+                def close(self) -> None:
+                    s2_asr_closes[0] += 1
 
             def _make_s2_ref(cfg_arg, *_a, **_kw):
                 seen_cfg_fast.append(bool(cfg_arg.refiner.fast))
@@ -3372,6 +3508,7 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
 
             self.assertEqual(rc_s2, 3, out_s2.getvalue())
             self.assertEqual(s2_asr_calls[0], 2)
+            self.assertEqual(s2_asr_closes[0], 1)
             self.assertEqual(s2_ref_calls[0], 2)
             self.assertEqual(seen_cfg_fast, [False])
             self.assertEqual(seen_allow_fast, [False, False])
@@ -3407,13 +3544,15 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
             self.assertEqual(doc_s2["meta"]["policy_circuit_breaker"], expected_cb)
             self.assertEqual(doc_s2["aggregate"]["policy_circuit_breaker"], expected_cb)
 
-            # 2) Stage 1 trips on recording #2 (two-stage AND single-hop) -> #3-#5 zero calls, 0600 JSON, exit 3
+            # 2) Stage 1 trips on recording #2 (two-stage AND single-hop, agent & general modes) -> #3-#5 zero calls
             for single_hop_flag, asr_err_txt, exp_reason in (
                 (False, "dashscope chat/completions blocked (content_filter)", "output_blocked:content_filter"),
                 (True, "codex-cli refused the turn", "codex_refusal"),
             ):
                 with self.subTest(single_hop=single_hop_flag):
                     s1_calls = [0]
+                    s1_closes = [0]
+                    s1_seen_allow_fast: list[bool] = []
 
                     class _S1TripAsr:
                         provider_name = "dashscope"
@@ -3421,6 +3560,7 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
 
                         def transcribe(self, _wav: bytes, context=None, **kw) -> AsrResult:
                             s1_calls[0] += 1
+                            s1_seen_allow_fast.append(bool(getattr(context, "allow_fast", True)))
                             if s1_calls[0] == 2:
                                 raise AsrError(asr_err_txt)
                             return AsrResult(
@@ -3430,6 +3570,9 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                                 latency_ms=30,
                                 is_single_hop_refined=single_hop_flag,
                             )
+
+                        def close(self) -> None:
+                            s1_closes[0] += 1
 
                     class _PassRef:
                         provider_name = "deepseek"
@@ -3457,6 +3600,8 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                         rc_s1 = EVAL.main([*common, "--tag", tag_name])
                     self.assertEqual(rc_s1, 3, out_s1.getvalue())
                     self.assertEqual(s1_calls[0], 2)
+                    self.assertEqual(s1_closes[0], 1)
+                    self.assertEqual(s1_seen_allow_fast, [False, False])
                     self.assertIn("[POLICY_CIRCUIT_BREAKER]", err_s1.getvalue())
                     s1_json = eval_dir / f"{tag_name}.json"
                     assert_private_file_mode(self, s1_json, 0o600, allow_inherited_from_private_parent=True)
@@ -3485,7 +3630,60 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
             ):
                 EVAL.main([*common, "--tag", "pcb_s1_transient"])
 
-            # 4) Non-policy Stage 2 fallback (HTTP 503) completes all 5 samples and exits 0
+            # 5) --manifest-from / --asr-from MUST skip policy_blocked=True samples (never replay their asr_draft)
+            ab_ref_drafts: list[str] = []
+
+            class _AbCandRef:
+                provider_name = "deepseek"
+
+                def refine(self, asr_res, **_rkw) -> RefinerResult:
+                    ab_ref_drafts.append(asr_res.text)
+                    return RefinerResult(
+                        text=f"候选精修:{asr_res.text}", provider="deepseek", model="ds-v3", latency_ms=10
+                    )
+
+                def close(self) -> None:
+                    pass
+
+            out_ab, err_ab = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(EVAL, "create_refiner", return_value=_AbCandRef()),
+                mock.patch("sys.stdout", out_ab),
+                mock.patch("sys.stderr", err_ab),
+            ):
+                rc_ab = EVAL.main(
+                    [
+                        *common,
+                        "--manifest-from", "pcb_s2",
+                        "--asr-from", "pcb_s2",
+                        "--tag", "pcb_ab_cand",
+                    ]
+                )
+            self.assertEqual(rc_ab, 0, out_ab.getvalue())
+            self.assertEqual(len(ab_ref_drafts), 1)
+            self.assertEqual(ab_ref_drafts[0], "机密草稿第1条")
+            self.assertIn("skipped 1 policy_blocked sample(s)", err_ab.getvalue())
+            doc_ab = json.loads((eval_dir / "pcb_ab_cand.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(doc_ab["samples"]), 1)
+            self.assertEqual(doc_ab["meta"]["manifest_skipped_policy_blocked"], 1)
+            self.assertEqual(doc_ab["meta"]["asr_from_skipped_policy_blocked"], 1)
+
+            # All-blocked manifest -> clean SystemExit
+            only_blocked_path = eval_dir / "pcb_only_blocked.json"
+            only_blocked_path.write_text(
+                json.dumps({"samples": [doc_s2["samples"][1]]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("sys.stderr", io.StringIO()),
+                self.assertRaises(SystemExit) as cm_ob,
+            ):
+                EVAL.main([*common, "--manifest-from", "pcb_only_blocked", "--tag", "pcb_ob_run"])
+            self.assertIn("non-policy-blocked", str(cm_ob.exception))
+
+            # 6) Non-policy Stage 2 fallback (HTTP 503) completes all 5 samples and exits 0
             neg_s2_calls = [0]
 
             class _NegS2Asr:
@@ -3593,6 +3791,7 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                 home,
                 DASHSCOPE_API_KEY="sk-e2e-dash-key",
                 DEEPSEEK_API_KEY="sk-e2e-ds-key",
+                OPENAI_API_KEY="sk-e2e-oai-key",
             )
             utt_items = [
                 {"id": f"U{i}", "name": f"utt{i}", "wav_path": str(wav_p), "duration_sec": 1.5, "probe_phrases": ()}
@@ -3610,19 +3809,37 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                 trip_field: str = "refiner_warning",
                 trip_msg: str = "",
                 json_mode: bool = True,
+                cfg_override_text: str | None = None,
             ):
+                if cfg_override_text is not None:
+                    cfg_path.write_text(cfg_override_text, encoding="utf-8")
+                else:
+                    cfg_path.write_text(
+                        '[asr]\nprovider = "dashscope"\n[refiner]\nprovider = "deepseek"\n',
+                        encoding="utf-8",
+                    )
                 daemon_inits = [0]
                 rec_starts = [0]
                 completed_records: list[dict[str, object]] = []
                 delivered_texts: list[str] = []
                 active_platform: list[object] = []
+                diag_obs: dict[str, object] = {
+                    "asr_close_count": 0,
+                    "ref_close_count": 0,
+                    "asr_cfg_fast": [],
+                    "ref_cfg_fast": [],
+                    "daemon_cfg_fast": [],
+                }
 
                 class _FakeDaemon:
                     def __init__(self, dcfg, **dkw) -> None:
                         daemon_inits[0] += 1
+                        diag_obs["daemon_cfg_fast"].append(bool(dcfg.refiner.fast))  # type: ignore[union-attr]
                         self.cfg = dcfg
                         self.runtime_dir = Path(dkw["runtime_dir"])
                         self.tracker = dkw["tracker"]
+                        self.asr_provider = dkw["asr_provider"]
+                        self.refiner = dkw["refiner"]
                         active_platform.clear()
                         active_platform.append(dkw["platform"])
 
@@ -3633,7 +3850,8 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                         del timeout_sec
 
                     def close(self) -> None:
-                        pass
+                        self.asr_provider.close()
+                        self.refiner.close()
 
                 class _FakeAsr:
                     provider_name = "dashscope"
@@ -3643,12 +3861,23 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                     def transcribe(self, _w: bytes, **_kw) -> AsrResult:
                         return AsrResult(text="stub", provider="dashscope", model="qwen3-asr-flash", latency_ms=10)
 
+                    def close(self) -> None:
+                        diag_obs["asr_close_count"] = int(diag_obs["asr_close_count"]) + 1  # type: ignore[arg-type]
+
                 class _FakeRef:
                     provider_name = "deepseek"
                     cfg = None
 
                     def close(self) -> None:
-                        pass
+                        diag_obs["ref_close_count"] = int(diag_obs["ref_close_count"]) + 1  # type: ignore[arg-type]
+
+                def _make_asr(c_arg, *_a, **_kw):
+                    diag_obs["asr_cfg_fast"].append(bool(c_arg.refiner.fast))  # type: ignore[union-attr]
+                    return _FakeAsr()
+
+                def _make_ref(c_arg, *_a, **_kw):
+                    diag_obs["ref_cfg_fast"].append(bool(c_arg.refiner.fast))  # type: ignore[union-attr]
+                    return _FakeRef()
 
                 def _fake_c1(argv, **_kw):
                     if "--ping" in argv:
@@ -3727,15 +3956,18 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                     argv.append("--json")
 
                 out_buf, err_buf = io.StringIO(), io.StringIO()
+                from agent_voice_input import session_registry as _sreg_mod
+
                 with (
                     mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(_sreg_mod._os_compat, "is_wsl_or_posix_host", return_value=True),
                     mock.patch.object(e2e_mod._tmux, "resolve_tmux_bin", return_value="/fake/tmux"),
                     mock.patch.object(e2e_mod, "_prepare_utterance_wavs", return_value=(utt_items, ng_item, True)),
                     mock.patch.object(e2e_mod, "_run_c1_doctor_cmd", side_effect=_fake_c1),
                     mock.patch.object(e2e_mod, "VoiceInputDaemon", _FakeDaemon),
                     mock.patch.object(e2e_mod, "send_control_command", side_effect=_fake_ipc),
-                    mock.patch.object(e2e_mod, "create_asr_provider", return_value=_FakeAsr()),
-                    mock.patch.object(e2e_mod, "create_refiner", return_value=_FakeRef()),
+                    mock.patch.object(e2e_mod, "create_asr_provider", side_effect=_make_asr),
+                    mock.patch.object(e2e_mod, "create_refiner", side_effect=_make_ref),
                     mock.patch.object(e2e_mod, "list_saved_recordings", side_effect=_fake_list_saved),
                     mock.patch.object(
                         e2e_mod,
@@ -3748,41 +3980,195 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                     mock.patch("sys.stderr", err_buf),
                 ):
                     rc = e2e_mod.main(argv)
-                return rc, out_buf.getvalue(), err_buf.getvalue(), daemon_inits[0], rec_starts[0]
+                return rc, out_buf.getvalue(), err_buf.getvalue(), daemon_inits[0], rec_starts[0], diag_obs
 
-            # Scenario 1: C1 doctor --ping trips -> skips tmux & daemon completely, exit 3
-            rc1, out1, err1, d1, rs1 = _run_e2e_scenario(
-                c1_ping_out="[ping] refiner (deepseek): FAIL (HTTP 400 (content_policy))\n",
-                c1_ping_rc=1,
-            )
-            self.assertEqual(rc1, 3, out1)
-            self.assertEqual(d1, 0)
-            self.assertEqual(rs1, 0)
-            self.assertIn("[POLICY_CIRCUIT_BREAKER]", err1)
-            j1 = json.loads(out1)
-            self.assertEqual(
-                j1["policy_circuit_breaker"],
-                {"tripped": True, "check": "C1_doctor", "sample_id": "doctor_ping", "reason": "content_policy"},
-            )
-            self.assertEqual([c["id"] for c in j1["checks"]], ["C1_doctor"])
+            # Scenario 1: C1 doctor --ping trips via REAL probe_api_key_refiner_inference outputs -> skips daemon, exit 3
+            from agent_voice_input.config import Config as _Cfg, RefinerConfig as _RefCfg, resolve_credentials as _res_creds
+            from agent_voice_input.http_transport import HttpResponse as _HttpResp
+            from agent_voice_input.refiner import probe_api_key_refiner_inference as _probe_ref
 
-            # Scenario 2: C2 U1 trips -> U2/U3 never run (rec_starts==1), Markdown banner + exit 3
-            rc2, out2, err2, d2, rs2 = _run_e2e_scenario(
+            c1_probe_cases = (
+                (
+                    "responses_refusal",
+                    "openai",
+                    "responses",
+                    "https://api.openai.com/v1",
+                    "gpt-5-mini",
+                    200,
+                    {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]},
+                    "model_refusal",
+                ),
+                (
+                    "responses_incomplete_cf",
+                    "openai",
+                    "responses",
+                    "https://api.openai.com/v1",
+                    "gpt-5-mini",
+                    200,
+                    {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}, "output": []},
+                    "responses_incomplete:content_filter",
+                ),
+                (
+                    "gemini_403_model_armor",
+                    "gemini",
+                    "auto",
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    "gemini-2.5-flash",
+                    403,
+                    {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Request blocked by MODEL_ARMOR"}},
+                    "content_policy",
+                ),
+                (
+                    "chat_403_meta_moderation",
+                    "openrouter",
+                    "chat-completions",
+                    "https://openrouter.ai/api/v1",
+                    "openai/gpt-5-mini",
+                    403,
+                    {"error": {"type": "permission_error", "message": "denied", "metadata": {"error_type": "moderation_blocked"}}},
+                    "content_policy",
+                ),
+                (
+                    "chat_400_dashscope_data_inspection",
+                    "dashscope",
+                    "chat-completions",
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    "qwen-plus",
+                    400,
+                    {"code": "DataInspectionFailed", "message": "Input data may contain inappropriate content."},
+                    "content_policy",
+                ),
+            )
+            for c1_lbl, p_prov, p_api, p_base, p_mod, p_sc, p_body, exp_c1_reason in c1_probe_cases:
+                with self.subTest(c1_real_probe=c1_lbl):
+                    p_cfg = _Cfg(refiner=_RefCfg(provider=p_prov, api=p_api, model=p_mod))
+                    p_env = {"OPENAI_API_KEY": "sk-p", "GEMINI_API_KEY": "AIza-p", "OPENROUTER_API_KEY": "sk-p", "DASHSCOPE_API_KEY": "sk-p"}
+                    p_st, _p_ms, p_det = _probe_ref(
+                        provider=p_prov,
+                        cfg=p_cfg,
+                        creds=_res_creds(p_cfg, p_env),
+                        env=p_env,
+                        base_url=p_base,
+                        api_key="sk-p",
+                        target_model=p_mod,
+                        transport=lambda _r, _sc=p_sc, _b=p_body: _HttpResp(
+                            _sc, {"content-type": "application/json"}, json.dumps(_b).encode("utf-8")
+                        ),
+                    )
+                    self.assertEqual(p_st, "FAIL", p_det)
+                    rc1, out1, err1, d1, rs1, _obs1 = _run_e2e_scenario(
+                        c1_ping_out=f"[ping] refiner ({p_prov}): {p_det}\n",
+                        c1_ping_rc=1,
+                    )
+                    self.assertEqual(rc1, 3, out1)
+                    self.assertEqual(d1, 0)
+                    self.assertEqual(rs1, 0)
+                    self.assertIn("[POLICY_CIRCUIT_BREAKER]", err1)
+                    j1 = json.loads(out1)
+                    self.assertEqual(
+                        j1["policy_circuit_breaker"],
+                        {"tripped": True, "check": "C1_doctor", "sample_id": "doctor_ping", "reason": exp_c1_reason},
+                    )
+                    self.assertEqual([c["id"] for c in j1["checks"]], ["C1_doctor"])
+
+            # Scenario 2: C2 U1 trips -> U2/U3 never run (rec_starts==1), fast locked False, ASR closed, exit 3
+            rc2, out2, err2, d2, rs2, obs2 = _run_e2e_scenario(
                 trip_seq=1,
                 trip_field="refiner_warning",
                 trip_msg="refiner output blocked by refusal",
                 json_mode=False,
+                cfg_override_text=(
+                    '[asr]\nprovider = "dashscope"\n'
+                    '[refiner]\nprovider = "openai"\napi = "responses"\nfast = true\n'
+                ),
             )
             self.assertEqual(rc2, 3, out2)
             self.assertEqual(d2, 1)
             self.assertEqual(rs2, 1)
+            self.assertEqual(obs2["asr_cfg_fast"], [False])
+            self.assertEqual(obs2["ref_cfg_fast"], [False])
+            self.assertEqual(obs2["daemon_cfg_fast"], [False])
+            self.assertEqual(obs2["asr_close_count"], 1)
+            self.assertEqual(obs2["ref_close_count"], 1)
             self.assertIn("[POLICY_CIRCUIT_BREAKER]", err2)
             self.assertIn("ABORTED(POLICY_CIRCUIT_BREAKER)", out2)
             self.assertIn("POLICY CIRCUIT BREAKER TRIPPED", out2)
             self.assertNotIn("C5_mp3_archive_and_saved_replay", out2)
 
+            # Scenario 2b: C2 U2 trips -> U3 never started (rec_starts==2), skips C5/C6/C8b, exit 3
+            rc2b, out2b, err2b, d2b, rs2b, obs2b = _run_e2e_scenario(
+                trip_seq=2,
+                trip_field="refiner_warning",
+                trip_msg="HTTP 400 (content_policy)",
+            )
+            self.assertEqual(rc2b, 3, out2b)
+            self.assertEqual(d2b, 1)
+            self.assertEqual(rs2b, 2)
+            self.assertEqual(obs2b["asr_close_count"], 1)
+            self.assertIn("[POLICY_CIRCUIT_BREAKER]", err2b)
+            j2b = json.loads(out2b)
+            self.assertEqual(j2b["policy_circuit_breaker"]["check"], "C2_serial_e2e_tmux")
+            self.assertEqual(j2b["policy_circuit_breaker"]["sample_id"], "U2")
+            self.assertEqual(len(j2b["utterances"]), 2)
+            self.assertNotIn("C5_mp3_archive_and_saved_replay", [c["id"] for c in j2b["checks"]])
+
+            # Scenario 2c: Shared in-process proxy circuit breaker short-circuits queued U3 (0 upstream calls) & forwards close()
+            from agent_voice_input.asr_base import AsrError as _AsrErr
+
+            shared_cb = e2e_mod._SharedPolicyAbort()
+            inner_asr_calls = [0]
+            inner_asr_closes = [0]
+            inner_ref_calls = [0]
+            inner_ref_closes = [0]
+
+            class _InnerAsr:
+                provider_name = "dashscope"
+                single_hop = False
+
+                def transcribe(self, _wav: bytes, **_kw) -> AsrResult:
+                    inner_asr_calls[0] += 1
+                    return AsrResult(text=f"draft-{inner_asr_calls[0]}", provider="dashscope", model="qwen3", latency_ms=5)
+
+                def close(self) -> None:
+                    inner_asr_closes[0] += 1
+
+            class _InnerRef:
+                provider_name = "deepseek"
+                cfg = None
+
+                def refine(self, draft, **_kw) -> RefinerResult:
+                    inner_ref_calls[0] += 1
+                    if inner_ref_calls[0] == 2:
+                        return RefinerResult(
+                            text=str(draft), provider="deepseek", model="ds", latency_ms=5,
+                            used_fallback="asr_draft", warning="HTTP 400 (content_policy)",
+                        )
+                    return RefinerResult(text="clean", provider="deepseek", model="ds", latency_ms=5)
+
+                def close(self) -> None:
+                    inner_ref_closes[0] += 1
+
+            asr_p = e2e_mod._ObservingAsrProxy(_InnerAsr(), policy_abort=shared_cb)
+            ref_p = e2e_mod._ObservingRefinerProxy(_InnerRef(), shared_cb)
+            asr_p.transcribe(b"u1")
+            ref_p.refine("u1")
+            asr_p.transcribe(b"u2")
+            ref_p.refine("u2")
+            self.assertTrue(shared_cb.snapshot()[0])
+            with self.assertRaises(_AsrErr) as cm_sc:
+                asr_p.transcribe(b"u3")
+            self.assertEqual(cm_sc.exception.retry_kind, "never")
+            self.assertEqual(inner_asr_calls[0], 2)
+            sc_ref_res = ref_p.refine("u3")
+            self.assertEqual(sc_ref_res.used_fallback, "policy_circuit_breaker")
+            self.assertEqual(inner_ref_calls[0], 2)
+            asr_p.close()
+            ref_p.close()
+            self.assertEqual(inner_asr_closes[0], 1)
+            self.assertEqual(inner_ref_closes[0], 1)
+
             # Scenario 3: C5 replay_targets (2 host recordings), S1 (seq 4) trips -> S2 skipped, exit 3
-            rc3, out3, err3, _d3, rs3 = _run_e2e_scenario(
+            rc3, out3, err3, _d3, rs3, _obs3 = _run_e2e_scenario(
                 saved_limit=2,
                 host_saved=[saved1, saved2],
                 trip_seq=4,
@@ -3799,7 +4185,7 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
             self.assertNotIn("C6_non_git_and_ssh_isolation", [c["id"] for c in j3["checks"]])
 
             # Scenario 4: C6 NG1 (seq 4 when saved_limit=0) trips -> NG2/SSH1/SSH2 skipped, exit 3
-            rc4, out4, err4, _d4, rs4 = _run_e2e_scenario(
+            rc4, out4, err4, _d4, rs4, _obs4 = _run_e2e_scenario(
                 saved_limit=0,
                 trip_seq=4,
                 trip_field="refiner_warning",
@@ -3814,7 +4200,7 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
             self.assertNotIn("C8_cold_start_real_discovery", [c["id"] for c in j4["checks"]])
 
             # Scenario 5: C8b (seq 8 when saved_limit=0: 3 C2 + 4 C6 + C8b) trips -> C3/C7 skipped, exit 3
-            rc5, out5, err5, _d5, rs5 = _run_e2e_scenario(
+            rc5, out5, err5, _d5, rs5, _obs5 = _run_e2e_scenario(
                 saved_limit=0,
                 trip_seq=8,
                 trip_field="error",

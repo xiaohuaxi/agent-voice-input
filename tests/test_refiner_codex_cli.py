@@ -772,6 +772,52 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                 }})
                 continue
 
+            if beh == "phase_refusal_then_eof":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": 2,
+                        "item": {{"id": "a_ref", "type": "agentMessage", "phase": "refusal", "text": "No"}},
+                    }},
+                }})
+                sys.exit(0)
+
+            if beh == "completed_items_refusal_only":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turn": {{
+                            "id": turn_id,
+                            "status": "completed",
+                            "items": [{{"id": "a_ref", "type": "agentMessage", "phase": "refusal", "text": "Refused"}}],
+                        }},
+                    }},
+                }})
+                continue
+
+            if beh == "error_notif_policy":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "error",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "willRetry": False,
+                        "error": {{
+                            "codexErrorInfo": "other",
+                            "code": "content_policy_violation",
+                            "message": "Request blocked",
+                        }},
+                    }},
+                }})
+                time.sleep(2.0)
+                continue
+
             if beh == "phase_refusal_and_final":
                 _send({{
                     "jsonrpc": "2.0",
@@ -6823,6 +6869,92 @@ class CodexCliPolicyZeroRetryTests(unittest.TestCase):
                 self.assertEqual(res.text, "Valid final output.")
             finally:
                 ref.close()
+
+    def test_structured_code_unshadowed_error_notif_refusal_eof_and_completed_items(self) -> None:
+        # 1) RPC error with codexErrorInfo="other" + data.code="content_policy_violation" -> 0 retry policy
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "turn_behavior_by_turn": {"1": "turn_start_rpc_error", "2": "ok"},
+                    "turn_start_rpc_error": {
+                        "code": -32000,
+                        "message": "Request failed",
+                        "data": {"codexErrorInfo": "other", "code": "content_policy_violation"},
+                    },
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("unshadowed rpc", session_key="sess-unshadow-rpc")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("codex-cli blocked by policy", res.warning)
+                self.assertIsNone(ref._worker)
+                self.assertEqual(
+                    len([e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "turn/start"]),
+                    1,
+                )
+            finally:
+                ref.close()
+
+        # 2) turn/failed with codexErrorInfo="other" + error.code="content_policy_violation" -> 0 retry policy
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "turn_behavior_by_turn": {"1": "turn_failed_custom", "2": "ok"},
+                    "turn_failed_error": {
+                        "codexErrorInfo": "other",
+                        "code": "content_policy_violation",
+                        "message": "Request failed",
+                    },
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("unshadowed turn failed", session_key="sess-unshadow-tf")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("codex-cli blocked by policy", res.warning)
+                self.assertIsNone(ref._worker)
+                self.assertEqual(
+                    len([e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "turn/start"]),
+                    1,
+                )
+            finally:
+                ref.close()
+
+        # 3) method="error" notification, phase="refusal" + EOF, and turn/completed.items refusal -> 0 retry policy
+        for beh, exp_warn in (
+            ("error_notif_policy", "codex-cli blocked by policy"),
+            ("phase_refusal_then_eof", "codex-cli refused the turn"),
+            ("completed_items_refusal_only", "codex-cli refused the turn"),
+        ):
+            with self.subTest(behavior=beh), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, log_path = _make_fake_codex(
+                    td_path,
+                    {"turn_behavior_by_turn": {"1": beh, "2": "ok"}},
+                )
+                env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+                ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+                try:
+                    res = ref.refine(f"draft {beh}", session_key=f"sess-{beh}")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertIn(exp_warn, res.warning)
+                    self.assertIsNone(ref._worker)
+                    self.assertEqual(
+                        len([e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "turn/start"]),
+                        1,
+                    )
+                finally:
+                    ref.close()
 
 
 if __name__ == "__main__":

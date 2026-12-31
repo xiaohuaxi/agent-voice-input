@@ -1288,6 +1288,49 @@ def _codex_is_thread_not_found_error(err_obj: Any) -> bool:
     )
 
 
+def _codex_collect_policy_error_fields(
+    *objs: Any,
+    info_low: str = "",
+    msg_low: str = "",
+    safe_code: str = "",
+) -> tuple[str, str, str]:
+    """Collect ``(error_message, error_code, error_type)`` strings from nested Codex error mappings."""
+    codes: list[str] = [c for c in (info_low, safe_code) if c]
+    types: list[str] = []
+    msgs: list[str] = [msg_low] if msg_low else []
+    seen_ids: set[int] = set()
+    queue_objs: list[Any] = list(objs)
+    while queue_objs:
+        cur = queue_objs.pop(0)
+        if not isinstance(cur, Mapping) or id(cur) in seen_ids:
+            continue
+        seen_ids.add(id(cur))
+        for k in ("code", "status", "reason"):
+            val = cur.get(k)
+            if val is not None and not isinstance(val, bool):
+                s = str(val).strip()
+                if s:
+                    codes.append(s)
+        t_val = cur.get("type")
+        if t_val is not None and not isinstance(t_val, bool):
+            ts = str(t_val).strip()
+            if ts:
+                types.append(ts)
+        meta = cur.get("metadata")
+        if isinstance(meta, Mapping):
+            mt = str(meta.get("error_type") or "").strip()
+            if mt:
+                types.append(mt)
+        for mk in ("message", "detail", "additionalDetails"):
+            mv = cur.get(mk)
+            if isinstance(mv, str) and mv.strip():
+                msgs.append(mv.strip())
+        nested_err = cur.get("error")
+        if isinstance(nested_err, Mapping):
+            queue_objs.append(nested_err)
+    return " ".join(msgs), " ".join(codes), " ".join(types)
+
+
 def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
     """Classify a JSON-RPC ``error`` response without misclassifying transient overload/server errors."""
     err_map = err_obj if isinstance(err_obj, Mapping) else {}
@@ -1384,12 +1427,13 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
         return _CodexCliRpcError(
             f"codex-cli RPC error ({method}{code_bit})", source="status", persistent=False
         )
-    data_msg = str(raw_data.get("message") or "").strip() if isinstance(raw_data, Mapping) else ""
-    info_msg = str(raw_info.get("message") or "").strip() if isinstance(raw_info, Mapping) else ""
+    pol_msg, pol_codes, pol_types = _codex_collect_policy_error_fields(
+        err_map, raw_data, raw_info, info_low=info_low, msg_low=msg_low, safe_code=safe_code
+    )
     if is_policy_block_http_error(
-        f"{msg_low} {data_msg} {info_msg}",
-        error_code=info_low,
-        error_type=safe_code,
+        pol_msg,
+        error_code=pol_codes,
+        error_type=pol_types,
     ):
         return _CodexCliRpcError(
             f"codex-cli blocked by policy ({method}{code_bit})",
@@ -1511,11 +1555,13 @@ def _codex_error_from_turn_failed(
         return _CodexCliRpcError(
             f"codex-cli turn failed{suffix}", source="status", persistent=False
         )
-    info_msg = str(raw_info.get("message") or "").strip() if isinstance(raw_info, Mapping) else ""
-    extra_details = str(err_map.get("additionalDetails") or "").strip()
+    pol_msg, pol_codes, pol_types = _codex_collect_policy_error_fields(
+        err_map, raw_info, info_low=info_low, msg_low=msg_low
+    )
     if is_policy_block_http_error(
-        f"{msg_low} {info_msg} {extra_details}",
-        error_code=info_low,
+        pol_msg,
+        error_code=pol_codes,
+        error_type=pol_types,
     ):
         return _CodexCliRpcError(
             f"codex-cli blocked by policy{suffix}",
@@ -3477,6 +3523,18 @@ class CodexCliRefiner(BaseRefiner):
                     )
                     return
 
+                if method == "error":
+                    err_payload = (
+                        params.get("error") if isinstance(params.get("error"), Mapping) else params
+                    )
+                    notif_err = _codex_error_from_turn_failed(
+                        {"error": err_payload}, require_audio=require_audio
+                    )
+                    if notif_err.source == "policy":
+                        emergency_kill = True
+                        raise notif_err
+                    return
+
                 if method == "model/rerouted":
                     rerouted_to = str(
                         params.get("toModel")
@@ -3630,6 +3688,12 @@ class CodexCliRefiner(BaseRefiner):
                         worker.proc.wait(timeout=0.3)
                     except subprocess.TimeoutExpired:
                         pass
+                    if any(ph == "refusal" for ph, _ in agent_messages):
+                        raise _CodexCliRpcError(
+                            "codex-cli refused the turn",
+                            source="policy",
+                            persistent=False,
+                        )
                     rc = worker.proc.returncode
                     if rc not in (0, None):
                         raise _CodexCliRpcError(f"codex-cli exited {rc} during turn", source="exit")
@@ -3649,9 +3713,30 @@ class CodexCliRefiner(BaseRefiner):
                     if "method" in msg:
                         _process_turn_notification(msg)
 
+            turn_has_refusal = any(ph == "refusal" for ph, _ in agent_messages)
+            if not turn_has_refusal:
+                raw_turn_items = completed_turn_obj.get("items")
+                if isinstance(raw_turn_items, Sequence) and not isinstance(raw_turn_items, (str, bytes)):
+                    for t_item in raw_turn_items:
+                        if (
+                            isinstance(t_item, Mapping)
+                            and str(t_item.get("type") or "").strip() == "agentMessage"
+                            and isinstance(t_item.get("phase"), str)
+                            and t_item["phase"].strip().lower() == "refusal"
+                        ):
+                            turn_has_refusal = True
+                            break
+
             turn_status = str(completed_turn_obj.get("status") or "").strip().lower()
             if turn_status == "failed":
-                raise _codex_error_from_turn_failed(completed_turn_obj, require_audio=require_audio)
+                fail_err = _codex_error_from_turn_failed(completed_turn_obj, require_audio=require_audio)
+                if fail_err.source != "policy" and turn_has_refusal:
+                    raise _CodexCliRpcError(
+                        "codex-cli refused the turn",
+                        source="policy",
+                        persistent=False,
+                    )
+                raise fail_err
             if turn_status == "interrupted":
                 if _is_aborted():
                     if use_reusable:
@@ -3660,8 +3745,20 @@ class CodexCliRefiner(BaseRefiner):
                         else:
                             keep_worker_on_cancel = True
                     raise _CodexCliRpcError("codex-cli request cancelled", source="cancelled")
+                if turn_has_refusal:
+                    raise _CodexCliRpcError(
+                        "codex-cli refused the turn",
+                        source="policy",
+                        persistent=False,
+                    )
                 raise _CodexCliRpcError("codex-cli turn was interrupted", source="status")
             if turn_status not in ("completed", ""):
+                if turn_has_refusal:
+                    raise _CodexCliRpcError(
+                        "codex-cli refused the turn",
+                        source="policy",
+                        persistent=False,
+                    )
                 raise _CodexCliRpcError(
                     f"codex-cli unexpected turn status ({_codex_safe_token(turn_status) or 'unknown'})",
                     source="status",
@@ -3671,7 +3768,7 @@ class CodexCliRefiner(BaseRefiner):
             if saw_secret_out is not None and saw_secret_out:
                 saw_secret_out[0] = turn_saw_secret
             if not out_text:
-                if any(ph == "refusal" for ph, _ in agent_messages):
+                if turn_has_refusal:
                     raise _CodexCliRpcError(
                         "codex-cli refused the turn",
                         source="policy",

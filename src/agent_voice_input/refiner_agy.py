@@ -749,16 +749,22 @@ def _agy_check_filter_and_refusal(
         raise _AgyRpcError("agy refused the refinement turn", source="refusal")
 
 
-def _agy_safe_stderr_summary(stderr_text: str) -> str:
-    """Extract only validated short structured error codes from ``AGY_ERROR`` (never free-text messages)."""
+def _agy_parse_stderr_error(stderr_text: str) -> Mapping[str, Any] | None:
+    """Parse structured JSON payload from an ``AGY_ERROR: {...}`` stderr line, if present."""
     m = _AGY_ERROR_LINE_RE.search(stderr_text)
     if not m:
-        return ""
+        return None
     try:
         parsed = json.loads(m.group(1))
     except ValueError:
-        return ""
-    if not isinstance(parsed, Mapping):
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _agy_safe_stderr_summary(stderr_text: str) -> str:
+    """Extract only validated short structured error codes from ``AGY_ERROR`` (never free-text messages)."""
+    parsed = _agy_parse_stderr_error(stderr_text)
+    if parsed is None:
         return ""
     parts: list[str] = []
     if code := _agy_safe_code(parsed.get("code")):
@@ -1363,6 +1369,17 @@ class AgyRefiner(BaseRefiner):
                     _check_tools_and_denial()
                     ef = worker.stderr_text()
                     _agy_check_filter_and_refusal(["".join(text_chunks), ef])
+                    stderr_err = _agy_parse_stderr_error(ef)
+                    if stderr_err is not None:
+                        se_code = str(stderr_err.get("code") or stderr_err.get("reason") or "").strip()
+                        se_type = str(stderr_err.get("type") or stderr_err.get("status") or "").strip()
+                        se_msg = str(stderr_err.get("message") or stderr_err.get("detail") or "").strip()
+                        _agy_check_filter_and_refusal([se_msg], edata=stderr_err)
+                        if is_policy_block_http_error(se_msg, error_code=se_code, error_type=se_type):
+                            raise _AgyRpcError(
+                                "Gemini safety filter blocked the agy reply",
+                                source="filtered",
+                            )
                     if _AGY_PRINT_TIMEOUT_RE.search(ef):
                         raise _AgyRpcError("agy hit internal print timeout", source="print_timeout")
                     rc = worker.proc.returncode
@@ -1415,6 +1432,25 @@ class AgyRefiner(BaseRefiner):
                 _agy_check_filter_and_refusal(
                     ["".join(text_chunks), raw_msg, edata_msg, edata_resp], edata=edata
                 )
+                edata_code = (
+                    str(edata.get("code") or edata.get("reason") or "").strip()
+                    if isinstance(edata, Mapping)
+                    else ""
+                )
+                edata_type = (
+                    str(edata.get("type") or edata.get("status") or "").strip()
+                    if isinstance(edata, Mapping)
+                    else ""
+                )
+                if is_policy_block_http_error(
+                    f"{raw_msg} {edata_msg} {edata_resp}",
+                    error_code=edata_code,
+                    error_type=edata_type,
+                ):
+                    raise _AgyRpcError(
+                        "Gemini safety filter blocked the agy reply",
+                        source="filtered",
+                    )
                 code_bit = f", code={safe_code}" if safe_code else ""
                 if method == "session/set_config_option" and code in (-32600, -32602):
                     raise _AgyRpcError(
@@ -1437,25 +1473,6 @@ class AgyRefiner(BaseRefiner):
                             f"agy RPC error ({method}{code_bit}, stopReason={estatus})",
                             source=estatus,
                         )
-                edata_code = (
-                    str(edata.get("code") or edata.get("reason") or "").strip()
-                    if isinstance(edata, Mapping)
-                    else ""
-                )
-                edata_type = (
-                    str(edata.get("type") or edata.get("status") or "").strip()
-                    if isinstance(edata, Mapping)
-                    else ""
-                )
-                if is_policy_block_http_error(
-                    f"{raw_msg} {edata_msg} {edata_resp}",
-                    error_code=edata_code,
-                    error_type=edata_type,
-                ):
-                    raise _AgyRpcError(
-                        "Gemini safety filter blocked the agy reply",
-                        source="filtered",
-                    )
                 raise _AgyRpcError(f"agy RPC error ({method}{code_bit})", source="status")
             res = resp_msg.get("result")
             return res if isinstance(res, Mapping) else {}
@@ -2373,6 +2390,9 @@ class AgyRefiner(BaseRefiner):
                                 can_commit_sid = True
                                 turn_sys_prompt_appended = prev_sys_prompt_appended
                             except _AgyRpcError as exc:
+                                if exc.source in ("filtered", "refusal"):
+                                    _clear_thread_state()
+                                    raise
                                 if exc.source != "conversation":
                                     raise
                                 _clear_thread_state()
@@ -2393,6 +2413,8 @@ class AgyRefiner(BaseRefiner):
                         ) = _run_cold_turn()
                         resumed = False
                 except _AgyRpcError as exc:
+                    if exc.source in ("filtered", "refusal"):
+                        _clear_thread_state()
                     if exc.source == "payload_too_large" and not acp_touched_box[0]:
                         local_payload_reject_box[0] = True
                     rkind = "never" if exc.source in _AGY_NON_RETRYABLE_SOURCES else "transient"

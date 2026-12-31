@@ -578,43 +578,89 @@ def main(argv: list[str] | None = None) -> int:
     secrets = list(dict.fromkeys([*secrets, *creds.all_secret_values()]))
     redact_fn = lambda s: redact_secrets(str(s), env, cfg=cfg, extra_secrets=secrets)
 
+    def _is_policy_blocked_sample(sample: Mapping[str, Any]) -> bool:
+        return bool(sample.get("policy_blocked")) or str(sample.get("skipped_reason") or "").strip() == "policy_blocked"
+
     rec_dir = expand_user_path(args.recordings_dir, env=env) if args.recordings_dir else resolve_archive_audio_dir(env)
     raw_recs = sorted(list_saved_recordings(rec_dir), key=lambda p: (p.stat().st_mtime, p.name))
     allowed_sha1: set[str] | None = None
     manifest_tag = ""
     manifest_total: int | None = None
     manifest_expected: int | None = None
+    manifest_skipped_policy_blocked = 0
     if args.manifest_from.strip():
         manifest_tag = _validate_tag(args.manifest_from)
         mf_doc = _load_json_dict(eval_dir / f"{manifest_tag}.json")
         if not mf_doc or not isinstance(mf_doc.get("samples"), list) or not mf_doc["samples"]:
             raise SystemExit(f"missing or empty --manifest-from file in {_display_path(eval_dir, home)} for {manifest_tag!r}")
+        raw_mf_samples = [
+            s for s in mf_doc["samples"] if isinstance(s, Mapping) and s.get("recording_sha1")
+        ]
+        mf_policy_sha1 = {
+            str(s["recording_sha1"])
+            for s in raw_mf_samples
+            if _is_policy_blocked_sample(s)
+        }
         allowed_sha1 = {
             str(s["recording_sha1"])
-            for s in mf_doc["samples"]
-            if isinstance(s, Mapping) and s.get("recording_sha1")
+            for s in raw_mf_samples
+            if not _is_policy_blocked_sample(s)
         }
+        manifest_skipped_policy_blocked = len(mf_policy_sha1)
+        if manifest_skipped_policy_blocked:
+            sys.stderr.write(
+                f"[eval] INFO: --manifest-from {manifest_tag!r} skipped {manifest_skipped_policy_blocked} "
+                "policy_blocked sample(s) (never replayed)\n"
+            )
         if not allowed_sha1:
-            raise SystemExit(f"--manifest-from file {manifest_tag!r} contains no valid recording_sha1 entries")
+            raise SystemExit(
+                f"--manifest-from file {manifest_tag!r} contains no replayable (non-policy-blocked) recording_sha1 entries"
+            )
         manifest_total = len(allowed_sha1)
         manifest_expected = min(manifest_total, args.limit) if args.limit > 0 else manifest_total
     asr_from_doc: dict[str, Any] | None = None
     asr_from_map: dict[str, Mapping[str, Any]] | None = None
+    asr_from_policy_blocked_sha1: set[str] = set()
+    asr_from_skipped_policy_blocked = 0
     if args.asr_from.strip():
         af_tag = _validate_tag(args.asr_from)
         asr_from_doc = _load_json_dict(eval_dir / f"{af_tag}.json")
         if not asr_from_doc:
             raise SystemExit(f"missing --asr-from file in {_display_path(eval_dir, home)} for {af_tag!r}")
+        raw_af_samples = [
+            s for s in asr_from_doc.get("samples", ()) if isinstance(s, Mapping) and s.get("recording_sha1")
+        ]
+        asr_from_policy_blocked_sha1 = {
+            str(s["recording_sha1"])
+            for s in raw_af_samples
+            if _is_policy_blocked_sample(s)
+        }
         asr_from_map = {
             str(s["recording_sha1"]): s
-            for s in asr_from_doc.get("samples", ())
-            if isinstance(s, Mapping) and s.get("recording_sha1")
+            for s in raw_af_samples
+            if not _is_policy_blocked_sample(s)
         }
+        asr_from_skipped_policy_blocked = len(asr_from_policy_blocked_sha1)
+        if asr_from_skipped_policy_blocked:
+            sys.stderr.write(
+                f"[eval] INFO: --asr-from {af_tag!r} skipped {asr_from_skipped_policy_blocked} "
+                "policy_blocked sample(s) (never replayed)\n"
+            )
+            if allowed_sha1 is not None:
+                allowed_sha1 -= asr_from_policy_blocked_sha1
+                if not allowed_sha1:
+                    raise SystemExit(
+                        f"--asr-from {af_tag!r} excluded all --manifest-from {manifest_tag!r} samples as policy_blocked"
+                    )
+                manifest_total = len(allowed_sha1)
+                manifest_expected = min(manifest_total, args.limit) if args.limit > 0 else manifest_total
     prepared = []
     seen_sha1: set[str] = set()
     manifest_seen_on_disk: set[str] = set()
     for p in raw_recs:
         sha1 = hashlib.sha1(p.read_bytes()).hexdigest()
+        if sha1 in asr_from_policy_blocked_sha1:
+            continue
         if allowed_sha1 is not None:
             if sha1 not in allowed_sha1:
                 continue
@@ -658,18 +704,9 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="avi-eval-rec-") as td:
         iso_rt, trunc_dir = ensure_secure_dir(Path(td) / "rt"), ensure_secure_dir(Path(td) / "rt" / "trunc")
         iso_env = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(iso_rt)}
-        tracker = SessionTracker(home_dir=home, runtime_dir=iso_rt, proc_root=iso_rt / "no_proc", env=iso_env)
-        eff_ref_prov = resolve_pipeline_snapshot(cfg, creds, iso_env).provider
-        eff_ref = create_refiner(cfg, creds, env=iso_env, runtime_dir=iso_rt, resolved_provider=eff_ref_prov)
-        if asr_from_map is not None and asr_from_doc is not None:
-            af_meta = asr_from_doc.get("meta") if isinstance(asr_from_doc.get("meta"), Mapping) else {}
-            asr_prov = str(af_meta.get("asr_provider") or "frozen")
-            asr_mod = str(af_meta.get("asr_model") or "")
-            eff_asr: Any = type("_FrozenAsrStub", (), {"provider_name": asr_prov, "single_hop": False})()
-        else:
-            eff_asr = create_asr_provider(cfg, creds, env=iso_env)
-            asr_prov = select_asr_provider(cfg, creds)
-            asr_mod = cfg.asr.effective_model(asr_prov)
+        tracker: SessionTracker | None = None
+        eff_ref: Any = None
+        eff_asr: Any = None
         seen_warm, samples_out = set(), []
         observed_ref_model = ""
         observed_ref_fallback_model = ""
@@ -686,6 +723,18 @@ def main(argv: list[str] | None = None) -> int:
             "reason": "",
         }
         try:
+            tracker = SessionTracker(home_dir=home, runtime_dir=iso_rt, proc_root=iso_rt / "no_proc", env=iso_env)
+            eff_ref_prov = resolve_pipeline_snapshot(cfg, creds, iso_env).provider
+            eff_ref = create_refiner(cfg, creds, env=iso_env, runtime_dir=iso_rt, resolved_provider=eff_ref_prov)
+            if asr_from_map is not None and asr_from_doc is not None:
+                af_meta = asr_from_doc.get("meta") if isinstance(asr_from_doc.get("meta"), Mapping) else {}
+                asr_prov = str(af_meta.get("asr_provider") or "frozen")
+                asr_mod = str(af_meta.get("asr_model") or "")
+                eff_asr = type("_FrozenAsrStub", (), {"provider_name": asr_prov, "single_hop": False})()
+            else:
+                eff_asr = create_asr_provider(cfg, creds, env=iso_env)
+                asr_prov = select_asr_provider(cfg, creds)
+                asr_mod = cfg.asr.effective_model(asr_prov)
             for idx_n, (p, rec_sha1, mtime, gate) in enumerate(prepared, 1):
                 stop_ts = _estimate_rec_stop_ts(p, mtime)
                 cutoff_ts, tel = stop_ts - gate.duration_sec, tel_map.get(p.name, {})
@@ -717,6 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                         session_key=eff_skey,
                         mode=rec_mode,
                         vocabulary_hints=stage2_vocabulary_hints,
+                        allow_fast=False,
                     )
                 if asr_from_map is not None:
                     src_s = asr_from_map.get(rec_sha1)
@@ -988,7 +1038,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 cb_state["completed"] = total_n
         finally:
-            eff_ref.close()
+            for res_obj in (eff_ref, eff_asr, tracker):
+                close_fn = getattr(res_obj, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     meta: dict[str, Any] = {
         "version": __version__,
@@ -1014,7 +1070,10 @@ def main(argv: list[str] | None = None) -> int:
             "manifest_missing": max(0, (manifest_expected or 0) - len(samples_out)),
             "manifest_missing_on_disk": manifest_missing_on_disk,
             "manifest_filtered": manifest_filtered,
+            "manifest_skipped_policy_blocked": manifest_skipped_policy_blocked,
         })
+    if args.asr_from.strip():
+        meta["asr_from_skipped_policy_blocked"] = asr_from_skipped_policy_blocked
     agg = aggregate_run_metrics(samples_out, manifest_expected=manifest_expected)
     agg["policy_circuit_breaker"] = dict(cb_state)
     out_path = eval_dir / f"{tag}.json"

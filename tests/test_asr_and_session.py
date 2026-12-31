@@ -7629,6 +7629,11 @@ class AsrPolicyBlockZeroRetryTests(unittest.TestCase):
             },
             {
                 "choices": [
+                    {"finish_reason": "error", "message": {"content": None, "refusal": "Blocked by policy."}}
+                ]
+            },
+            {
+                "choices": [
                     {
                         "finish_reason": "stop",
                         "message": {"content": [{"type": "refusal", "refusal": "Policy block"}]},
@@ -7679,6 +7684,12 @@ class AsrPolicyBlockZeroRetryTests(unittest.TestCase):
                 "dashscope chat/completions blocked by refusal",
             ),
             (
+                "finish_error_with_refusal",
+                200,
+                {"choices": [{"finish_reason": "error", "message": {"content": None, "refusal": "refused"}}]},
+                "dashscope chat/completions blocked by refusal",
+            ),
+            (
                 "http_400_data_inspection",
                 400,
                 {"error": {"code": "DataInspectionFailed", "message": "Input data may contain inappropriate content."}},
@@ -7703,6 +7714,62 @@ class AsrPolicyBlockZeroRetryTests(unittest.TestCase):
                 with self.assertRaises(AsrError) as cm:
                     prov.transcribe(wav)
                 self.assertIn(expected_substr, str(cm.exception))
+                self.assertEqual(calls[0], 1)
+
+    def test_dashscope_native_route_http200_policy_block_and_refusal_zero_retry(self) -> None:
+        from agent_voice_input.http_retry import detect_policy_block_reason
+
+        wav = _sample_wav()
+        env = {"DASHSCOPE_API_KEY": "sk-test-ds-native"}
+        native_cases = (
+            (
+                "choice_content_filter_with_partial_text",
+                {
+                    "output": {
+                        "text": "partial leaked text",
+                        "choices": [{"finish_reason": "content_filter", "message": {"content": "partial"}}],
+                    }
+                },
+                "dashscope multimodal-generation blocked (content_filter)",
+                "output_blocked:content_filter",
+            ),
+            (
+                "output_top_safety",
+                {"output": {"finish_reason": "safety", "text": "partial"}},
+                "dashscope multimodal-generation blocked (safety)",
+                "output_blocked:safety",
+            ),
+            (
+                "choice_refusal",
+                {
+                    "output": {
+                        "choices": [{"finish_reason": "stop", "message": {"content": None, "refusal": "policy blocked"}}]
+                    }
+                },
+                "dashscope multimodal-generation blocked by refusal",
+                "model_refusal",
+            ),
+        )
+        for case_name, body_obj, expected_substr, expected_reason in native_cases:
+            with self.subTest(native_case=case_name):
+                calls = [0]
+
+                def _tx(_req: HttpRequest, _bo=body_obj) -> HttpResponse:
+                    calls[0] += 1
+                    return HttpResponse(200, {"content-type": "application/json"}, json.dumps(_bo).encode("utf-8"))
+
+                cfg = Config()
+                cfg.asr.provider = "dashscope"
+                cfg.asr.model = "qwen3-asr-flash"
+                cfg.asr.base_url = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+                cfg.asr.max_retries = 2
+                prov = create_asr_provider(
+                    cfg, resolve_credentials(cfg, env), env=env, transport=_tx, sleep_fn=lambda _s: None
+                )
+                with self.assertRaises(AsrError) as cm:
+                    prov.transcribe(wav)
+                self.assertIn(expected_substr, str(cm.exception))
+                self.assertEqual(detect_policy_block_reason(str(cm.exception)), expected_reason)
                 self.assertEqual(calls[0], 1)
 
     def test_gemini_audio_prompt_feedback_precedence_and_expanded_finish_reasons_zero_retry(self) -> None:

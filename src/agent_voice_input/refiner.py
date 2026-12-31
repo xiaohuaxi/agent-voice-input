@@ -50,7 +50,7 @@ from .llm_common import (
     _is_openai_reasoning_model,
     apply_chat_effort_params,
     build_gemini_generation_config,
-    extract_chat_message_refusal,
+    extract_chat_choice_policy_block,
     extract_chat_message_text,
     extract_openai_compat_error,
     openrouter_cache_breakpoints,
@@ -365,6 +365,12 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
                 data, non_json = resp.json(), False
             except ValueError:
                 data, non_json = {}, True
+            if not non_json and resp.status == 200:
+                choice_block = extract_chat_choice_policy_block(data)
+                if choice_block == "refusal":
+                    raise _RefinerAttemptError("refiner output blocked by refusal", retry_kind="never")
+                if choice_block:
+                    raise _RefinerAttemptError(f"refiner output blocked ({choice_block})", retry_kind="never")
             compat_err = None if non_json else extract_openai_compat_error(data)
             if non_json or resp.status != 200 or compat_err is not None:
                 raw_txt = resp.text().strip() if non_json else ""
@@ -394,13 +400,6 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
                     retry_after_sec=rafter,
                     is_concurrency_limit=is_conc,
                 )
-            choices = data.get("choices")
-            c0 = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
-            fin = str(c0.get("finish_reason") or "").strip().lower()
-            if fin in ("content_filter", "safety"):
-                raise _RefinerAttemptError(f"refiner output blocked ({fin})", retry_kind="never")
-            if extract_chat_message_refusal(data):
-                raise _RefinerAttemptError("refiner output blocked by refusal", retry_kind="never")
             if not (out_txt := extract_chat_message_text(data)):
                 raise _RefinerAttemptError("empty choices[0].message.content", retry_kind="transient")
             return out_txt, _extract_token_usage(data, default_zero_details=False)
@@ -504,21 +503,48 @@ def probe_api_key_refiner_inference(
                 )
             )
             ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-            if resp.status in (401, 403):
-                hint_sfx = f"; {auth_hint}" if auth_hint else ""
-                return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
+            raw_text = resp.text().strip()
             try:
                 parsed = resp.json() if resp.body else {}
                 non_json = not isinstance(parsed, Mapping)
                 data: Mapping[str, Any] = parsed if isinstance(parsed, Mapping) else {}
             except ValueError:
                 data, non_json = {}, True
+            if resp.status in (401, 403):
+                if resp.status == 403:
+                    p_code, p_type, p_msg = extract_http_error_fields(raw_text, data)
+                    if (
+                        classify_http_error_category(
+                            resp.status,
+                            non_json=non_json,
+                            error_code=p_code,
+                            error_type=p_type,
+                            error_message=p_msg,
+                        )
+                        == "content_policy"
+                    ):
+                        excerpt = _sanitize_probe_excerpt(p_msg, env, cfg=cfg, extra_secrets=extra_sec)
+                        sfx = f": {excerpt}" if excerpt else ""
+                        return "FAIL", ms, f"FAIL (HTTP 403 (content_policy), {ms}ms{sfx})"
+                hint_sfx = f"; {auth_hint}" if auth_hint else ""
+                return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
             if non_json or resp.status != 200 or (data.get("error") and not data.get("candidates")):
                 raw_err = data.get("error") if isinstance(data, Mapping) else None
                 err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-                err_msg = str(err_dict.get("message") or resp.text().strip())
+                ext_code, ext_type, ext_msg = extract_http_error_fields(raw_text, data)
+                err_msg = str(err_dict.get("message") or ext_msg or raw_text)
                 excerpt = _sanitize_probe_excerpt(err_msg, env, cfg=cfg, extra_secrets=extra_sec)
-                err_status = str(err_dict.get("status") or "").strip()
+                err_status = str(err_dict.get("status") or ext_code or "").strip()
+                err_cat = classify_http_error_category(
+                    resp.status,
+                    non_json=non_json,
+                    error_code=err_status,
+                    error_type=ext_type,
+                    error_message=err_msg,
+                )
+                if err_cat == "content_policy":
+                    sfx = f": {excerpt}" if excerpt else ""
+                    return "FAIL", ms, f"FAIL (HTTP {resp.status} (content_policy), {ms}ms{sfx})"
                 is_gemini_404_model = (
                     not non_json
                     and resp.status == 404
@@ -528,13 +554,7 @@ def probe_api_key_refiner_inference(
                 is_model_err = is_gemini_404_model or (
                     (not non_json)
                     and (
-                        classify_http_error_category(
-                            resp.status,
-                            non_json=False,
-                            error_code=err_status,
-                            error_message=err_msg,
-                        )
-                        == "model_not_found"
+                        err_cat == "model_not_found"
                         or _is_codex_model_unsupported_text(resp.status, err_status, err_msg)
                     )
                 )
@@ -608,36 +628,62 @@ def probe_api_key_refiner_inference(
             )
         )
         ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-        if resp.status in (401, 403):
-            hint_sfx = f"; {auth_hint}" if auth_hint else ""
-            return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
+        raw_text = resp.text().strip()
         try:
             parsed = resp.json() if resp.body else {}
             non_json = not isinstance(parsed, Mapping)
             data = parsed if isinstance(parsed, Mapping) else {}
         except ValueError:
             data, non_json = {}, True
+        if resp.status in (401, 403):
+            if resp.status == 403:
+                p_code, p_type, p_msg = extract_http_error_fields(raw_text, data)
+                if (
+                    classify_http_error_category(
+                        resp.status,
+                        non_json=non_json,
+                        error_code=p_code,
+                        error_type=p_type,
+                        error_message=p_msg,
+                    )
+                    == "content_policy"
+                ):
+                    excerpt = _sanitize_probe_excerpt(p_msg, env, cfg=cfg, extra_secrets=extra_sec)
+                    sfx = f": {excerpt}" if excerpt else ""
+                    return "FAIL", ms, f"FAIL (HTTP 403 (content_policy), {ms}ms{sfx})"
+            hint_sfx = f"; {auth_hint}" if auth_hint else ""
+            return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
+        if not non_json and resp.status == 200:
+            choice_block = extract_chat_choice_policy_block(data)
+            if choice_block == "refusal":
+                return "FAIL", ms, f"FAIL ({ms}ms: refiner output blocked by refusal)"
+            if choice_block:
+                return "FAIL", ms, f"FAIL ({ms}ms: refiner output blocked ({choice_block}))"
         compat_err = None if non_json else extract_openai_compat_error(data)
         if non_json or resp.status != 200 or compat_err is not None:
+            ext_code, ext_type, ext_msg = extract_http_error_fields(raw_text, data)
             raw_err = compat_err[0] if compat_err is not None else (data.get("error") if isinstance(data, Mapping) else None)
             err_dict = raw_err if isinstance(raw_err, Mapping) else {}
-            err_code = str(err_dict.get("code") or "").strip()
-            err_type = str(err_dict.get("type") or "").strip()
+            err_code = str(err_dict.get("code") or ext_code or "").strip()
+            err_type = str(ext_type or err_dict.get("type") or "").strip()
             err_msg = (
                 compat_err[1]
                 if compat_err is not None
-                else (str(err_dict.get("message") or "") if err_dict else resp.text().strip())
+                else (str(err_dict.get("message") or "") if err_dict else (ext_msg or raw_text))
             )
             excerpt = _sanitize_probe_excerpt(err_msg, env, cfg=cfg, extra_secrets=extra_sec)
+            err_cat = classify_http_error_category(
+                resp.status,
+                non_json=non_json,
+                error_code=err_code,
+                error_type=err_type,
+                error_message=err_msg,
+            )
+            if err_cat == "content_policy":
+                sfx = f": {excerpt}" if excerpt else ""
+                return "FAIL", ms, f"FAIL (HTTP {resp.status} (content_policy), {ms}ms{sfx})"
             is_model_err = (not non_json) and (
-                classify_http_error_category(
-                    resp.status,
-                    non_json=False,
-                    error_code=err_code,
-                    error_type=err_type,
-                    error_message=err_msg,
-                )
-                == "model_not_found"
+                err_cat == "model_not_found"
                 or _is_codex_model_unsupported_text(resp.status, err_code, f"{err_code} {err_msg}")
             )
             if is_model_err:
@@ -647,13 +693,6 @@ def probe_api_key_refiner_inference(
                     f"FAIL (HTTP {resp.status}, {ms}ms: model '{eff_model}' rejected: {excerpt or 'unexpected status'})",
                 )
             return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected status'})"
-        choices = data.get("choices")
-        c0 = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
-        fin = str(c0.get("finish_reason") or "").strip().lower()
-        if fin in ("content_filter", "safety"):
-            return "FAIL", ms, f"FAIL ({ms}ms: refiner output blocked ({fin}))"
-        if extract_chat_message_refusal(data):
-            return "FAIL", ms, f"FAIL ({ms}ms: refiner output blocked by refusal)"
         if not extract_chat_message_text(data):
             return "FAIL", ms, f"FAIL ({ms}ms: empty choices[0].message.content for model '{eff_model}')"
         return "OK", ms, f"OK ({ms}ms, live inference verified: model={eff_model})"
