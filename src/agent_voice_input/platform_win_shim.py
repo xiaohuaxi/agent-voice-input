@@ -112,6 +112,8 @@ def _build_win_paste_title_guards(origin_window: ForegroundWindow | None) -> tup
     if kind == "tok":
         tok, host_tag, cli = val
         guards = {"expect_session_token": tok, "expect_host_tag": host_tag}
+        # Deliberate exception: omit expect_cli for bare (non-explicit) UUID origins so free-text
+        # CLI words never trip paste guards; reverse checks rely on window identity + UUIDv4 2^-32 randomness.
         if cli or not _is_uuid_or_trunc_token(tok):
             guards["expect_cli"] = cli
         return True, guards

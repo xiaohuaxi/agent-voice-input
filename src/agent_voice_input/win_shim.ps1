@@ -370,6 +370,8 @@ function Test-WinPasteTargetMatch(
         $isShortUuidAlias = (-not (Test-SessionTokensMatch $curTok $expectTok)) -and (Test-UuidV4ShortPair $curTok $expectTok)
     }
     if ($hasExpectHostTag -and (Get-TitleHostTag $curTitle) -ne $expectHostTag) { return $false }
+    # Deliberate exception: bare UUID origins omit expect_cli (keeping zero new RPC fields on reverse
+    # paths) and rely on window/PID identity plus RFC 4122 UUIDv4 2^-32 prefix randomness.
     if ($hasExpectCli) {
         if ($isShortUuidAlias) {
             $curExplicitCli = Get-TitleSessionCli $curTitle -NoUuidDefault

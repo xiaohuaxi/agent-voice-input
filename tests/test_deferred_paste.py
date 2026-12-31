@@ -4441,13 +4441,16 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             self.assertTrue(mb_stale.enqueue(origin_win=w_a2, text="A2", seq_id=2, fallback_id=11, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
             # Even before A1 is consumed, A3(UUIDv4_2) must NOT match slot containing A2(UUIDv4_1)
             self.assertFalse(mb_stale.has_live_items(k_a3, origin_win=w_a3))
-            # Consume A1 -> slot keeps old 8-hex key k_a1 with sole live item A2(UUIDv4_1)
+            # Consume A1 -> slot re-keys in place to new head A2(UUIDv4_1)
+            k_a2 = mb_stale.resolve_target_key(w_a2)
+            assert k_a2 is not None
             self.assertEqual(mb_stale.note_consumed_fallback_ids([10], shim_instance_id=1), 1)
             with mb_stale._dp_lock:
-                self.assertEqual(list(mb_stale._slots.keys()), [k_a1])
-                self.assertEqual([it.text for it in mb_stale._slots[k_a1].items], ["A2"])
+                self.assertEqual(list(mb_stale._slots.keys()), [k_a2])
+                self.assertEqual(mb_stale._slots[k_a2].key, k_a2)
+                self.assertEqual([it.text for it in mb_stale._slots[k_a2].items], ["A2"])
             # Same UUIDv4_1 still matches A2's slot; different UUIDv4_2 must NOT merge
-            self.assertTrue(mb_stale.has_live_items(mb_stale.resolve_target_key(w_a2), origin_win=w_a2))
+            self.assertTrue(mb_stale.has_live_items(k_a2, origin_win=w_a2))
             self.assertFalse(mb_stale.has_live_items(k_a3, origin_win=w_a3))
             # Direct probe helper rejects UUIDv4_2 against stale 8-hex key with head A2(UUIDv4_1)
             p_u2 = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_2}")
@@ -4465,12 +4468,12 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             mb_stale.wake()
             self.assertTrue(stale_u2_polled.wait(timeout=3.0))
             self.assertEqual(stale_delivered, [])
-            # Enqueuing A3(UUIDv4_2) creates a separate slot (2 slots), NOT merged into k_a1
+            # Enqueuing A3(UUIDv4_2) creates a separate slot (2 slots), NOT merged into k_a2
             stale_paused[0] = True
             self.assertTrue(mb_stale.enqueue(origin_win=w_a3, text="A3", seq_id=3, fallback_id=12, shim_instance_id=1, timeout_sec=60))
             with mb_stale._dp_lock:
                 self.assertEqual(len(mb_stale._slots), 2)
-                self.assertEqual([it.text for it in mb_stale._slots[k_a1].items], ["A2"])
+                self.assertEqual([it.text for it in mb_stale._slots[k_a2].items], ["A2"])
                 self.assertEqual([it.text for it in mb_stale._slots[k_a3].items], ["A3"])
             # Switching probe to UUIDv4_1 delivers A2 cleanly
             stale_probe_state["title"] = f"agy --conversation={uuid_v4_1}"
@@ -4569,6 +4572,379 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             )
         finally:
             mb_mac_amb.close()
+
+    def test_r2_slot_rekey_live_item_truth_and_macos_cross_surface_alias(self) -> None:
+        """R2 fixes: head re-keying, live-item identity truth (Astra #1-#3), and macOS cross-surface alias (Astra #5)."""
+        uuid_v4_1 = "f1beb941-1111-4222-8333-444444444444"
+        uuid_v4_2 = "f1beb941-9999-4aaa-9bbb-cccccccccccc"
+        uuid_v4_1_sib = "f1beb941-1111-4222-8333-555555555555"
+
+        def _make_mb(
+            *,
+            platform_kind: str = "windows",
+            probe_fn=None,
+            deliver_fn=None,
+            is_paused_fn=None,
+            log_fn=None,
+            clock_fn=time.monotonic,
+            wall_clock_fn=time.time,
+            poll_interval_sec: float = 0.008,
+            settle_sec: float = 0.0,
+        ) -> PendingDeliveryMailbox:
+            return PendingDeliveryMailbox(
+                platform_kind=platform_kind,
+                deliver_lock=threading.Lock(),
+                probe_fn=probe_fn or (lambda *a, **kw: None),
+                deliver_fn=deliver_fn or (lambda *a, **kw: ("retry_later", False)),
+                root_cancel_token=CancelToken(),
+                is_paused_fn=is_paused_fn,
+                log_fn=log_fn,
+                clock_fn=clock_fn,
+                wall_clock_fn=wall_clock_fn,
+                poll_interval_sec=poll_interval_sec,
+                settle_sec=settle_sec,
+            )
+
+        # 1. Astra #1: A1([#id8]) -> A2(agy --conversation=<UUIDv4>) -> A1 consumed or expired -> A3(agy [#id8])
+        #    MUST merge into A2's slot, preserve strict [A2, A3] FIFO (no line-jump), and match Windows probe!
+        for kind in ("windows", "macos"):
+            for drop_mode in ("consumed", "expired"):
+                with self.subTest(astra1_kind=kind, drop_mode=drop_mode):
+                    if kind == "windows":
+                        w_a1 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="[#f1beb941] · repo")
+                        w_a2 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_1}")
+                        w_a3 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="agy [#f1beb941] · repo")
+                        away_probe = _probe_res(app_pid=99, hwnd=999, process="notepad.exe", title="Notes", key_down_count=1, key_count_available=True)
+                        back_probe = _probe_res(
+                            app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                            title="agy [#f1beb941] · repo", key_down_count=1, key_count_available=True,
+                        )
+                    else:
+                        w_a1 = _ghostty_win(title="[#f1beb941] · repo", raw_ax_title="[#f1beb941] · repo")
+                        w_a2 = _ghostty_win(title=f"agy --conversation={uuid_v4_1}", raw_ax_title=f"agy --conversation={uuid_v4_1}")
+                        w_a3 = _ghostty_win(title="agy [#f1beb941] · repo", raw_ax_title="agy [#f1beb941] · repo")
+                        away_probe = _probe_res(bundle_id="com.apple.Safari", hwnd=999, key_down_count=1, key_count_available=True)
+                        back_probe = _probe_res(
+                            bundle_id="com.mitchellh.ghostty", hwnd=101,
+                            title="agy [#f1beb941] · repo", key_down_count=1, key_count_available=True,
+                        )
+
+                    mono_now = {"t": 100.0}
+                    wall_now = {"t": 1000.0}
+                    state = {"back": False}
+                    paused = {"v": True}
+                    delivered: list[str] = []
+                    done_evt = threading.Event()
+
+                    def _deliver_a1(txt, _win, _deliv=delivered, _done=done_evt, _k=kind, **_kw):
+                        _deliv.append(txt)
+                        if len(_deliv) >= 2:
+                            _done.set()
+                        return ("pasted", _k == "windows")
+
+                    mb = _make_mb(
+                        platform_kind=kind,
+                        probe_fn=lambda *a, _st=state, _bp=back_probe, _ap=away_probe, **kw: _bp if _st["back"] else _ap,
+                        deliver_fn=_deliver_a1,
+                        is_paused_fn=lambda _p=paused: _p["v"],
+                        clock_fn=lambda _m=mono_now: _m["t"],
+                        wall_clock_fn=lambda _w=wall_now: _w["t"],
+                    )
+                    try:
+                        self.assertTrue(mb.enqueue(origin_win=w_a1, text="A1", seq_id=1, fallback_id=10, shim_instance_id=1, timeout_sec=60))
+                        mono_now["t"] = 150.0
+                        wall_now["t"] = 1050.0
+                        self.assertTrue(mb.has_live_items(mb.resolve_target_key(w_a2), origin_win=w_a2))
+                        self.assertTrue(
+                            mb.enqueue(origin_win=w_a2, text="A2", seq_id=2, fallback_id=11, shim_instance_id=1, timeout_sec=60, force_same_slot=True)
+                        )
+                        if drop_mode == "consumed":
+                            self.assertEqual(mb.note_consumed_fallback_ids([10], shim_instance_id=1), 1)
+                        else:
+                            mono_now["t"] = 162.0
+                            wall_now["t"] = 1062.0
+                        k_a2 = mb.resolve_target_key(w_a2)
+                        k_a3 = mb.resolve_target_key(w_a3)
+                        assert k_a2 is not None and k_a3 is not None
+                        # A3 MUST see live A2 (no FIFO line-jump!) and slot re-keyed to A2
+                        self.assertTrue(mb.has_live_items(k_a3, origin_win=w_a3))
+                        with mb._dp_lock:
+                            self.assertEqual(list(mb._slots.keys()), [k_a2])
+                            self.assertEqual([it.text for it in mb._slots[k_a2].items], ["A2"])
+                        self.assertTrue(
+                            mb.enqueue(origin_win=w_a3, text="A3", seq_id=3, fallback_id=12, shim_instance_id=1, timeout_sec=60, force_same_slot=True)
+                        )
+                        with mb._dp_lock:
+                            self.assertEqual(len(mb._slots), 1)
+                            self.assertEqual([it.text for it in mb._slots[k_a2].items], ["A2", "A3"])
+                        if kind == "windows":
+                            # Even against a hypothetical stale short key, probe matching uses live item A2
+                            k_a1 = mb.resolve_target_key(w_a1)
+                            assert k_a1 is not None
+                            self.assertTrue(windows_probe_matches_target_key(back_probe, k_a1, origin_win=w_a2))
+                            self.assertTrue(windows_probe_matches_target_key(back_probe, k_a2, origin_wins=(w_a2, w_a3)))
+                        state["back"] = True
+                        paused["v"] = False
+                        mb.wake()
+                        self.assertTrue(done_evt.wait(timeout=3.0))
+                        self.assertEqual(delivered, ["A2", "A3"])
+                    finally:
+                        mb.close()
+
+        # 2a. Astra #2 (after A1 consumed): A1(bare UUIDv4) + A2(agy [#id8]) -> A1 consumed -> A3(codex <same UUIDv4>)
+        #     MUST NOT merge into A2's slot; codex probe delivers A3 cleanly while A2 stays isolated!
+        w_bare = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"proj | {uuid_v4_1}")
+        w_agy_s = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="agy [#f1beb941] · repo")
+        w_codex_u = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"codex {uuid_v4_1}")
+        k_bare = windows_deferred_target_key(w_bare)
+        k_agy_s = windows_deferred_target_key(w_agy_s)
+        k_codex_u = windows_deferred_target_key(w_codex_u)
+        assert k_bare is not None and k_agy_s is not None and k_codex_u is not None
+        self.assertEqual(k_bare, k_codex_u)  # bare UUIDv4 & non-explicit codex UUIDv4 share exact_key
+
+        iso_probe_title = {"t": f"codex {uuid_v4_1}"}
+        iso_paused = {"v": True}
+        iso_delivered: list[str] = []
+        iso_a3_done = threading.Event()
+        iso_a2_done = threading.Event()
+
+        def _iso_deliver(txt, _win, **_kw):
+            iso_delivered.append(txt)
+            if txt == "A3":
+                iso_a3_done.set()
+            elif txt == "A2":
+                iso_a2_done.set()
+            return ("pasted", True)
+
+        mb_iso2 = _make_mb(
+            platform_kind="windows",
+            probe_fn=lambda *a, **kw: _probe_res(
+                app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                title=iso_probe_title["t"], key_down_count=1, key_count_available=True,
+            ),
+            deliver_fn=_iso_deliver,
+            is_paused_fn=lambda: iso_paused["v"],
+        )
+        try:
+            self.assertTrue(mb_iso2.enqueue(origin_win=w_bare, text="A1", seq_id=1, fallback_id=10, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_iso2.enqueue(origin_win=w_agy_s, text="A2", seq_id=2, fallback_id=11, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+            self.assertEqual(mb_iso2.note_consumed_fallback_ids([10], shim_instance_id=1), 1)
+            with mb_iso2._dp_lock:
+                self.assertEqual(list(mb_iso2._slots.keys()), [k_agy_s])
+            self.assertFalse(mb_iso2.has_live_items(k_codex_u, origin_win=w_codex_u))
+            self.assertTrue(mb_iso2.enqueue(origin_win=w_codex_u, text="A3", seq_id=3, fallback_id=12, shim_instance_id=1, timeout_sec=60))
+            with mb_iso2._dp_lock:
+                self.assertEqual(len(mb_iso2._slots), 2)
+                self.assertEqual([it.text for it in mb_iso2._slots[k_agy_s].items], ["A2"])
+                self.assertEqual([it.text for it in mb_iso2._slots[k_bare].items], ["A3"])
+            # Codex foreground delivers only A3; A2 remains untouched until agy returns
+            iso_paused["v"] = False
+            mb_iso2.wake()
+            self.assertTrue(iso_a3_done.wait(timeout=3.0))
+            self.assertEqual(iso_delivered, ["A3"])
+            self.assertEqual(mb_iso2.pending_count(), 1)
+            iso_probe_title["t"] = "agy [#f1beb941] · repo"
+            mb_iso2.wake()
+            self.assertTrue(iso_a2_done.wait(timeout=3.0))
+            self.assertEqual(iso_delivered, ["A3", "A2"])
+        finally:
+            mb_iso2.close()
+
+        # 2b. Astra #2 (both A1 & A2 still live): [A1(bare UUIDv4), A2(agy [#id8])] live -> A3(codex <same UUIDv4>)
+        #     exact_key collides with k_bare, yet has_live_items MUST be False and enqueue MUST NOT silently mix A3 into k_bare!
+        conflict_logs: list[str] = []
+        mb_both = _make_mb(platform_kind="windows", is_paused_fn=lambda: True, log_fn=conflict_logs.append)
+        try:
+            self.assertTrue(mb_both.enqueue(origin_win=w_bare, text="A1", seq_id=1, fallback_id=10, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_both.enqueue(origin_win=w_agy_s, text="A2", seq_id=2, fallback_id=11, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+            # Exact-key lookup must still validate all live items -> False for codex!
+            self.assertFalse(mb_both.has_live_items(k_codex_u, origin_win=w_codex_u))
+            # Enqueue creates a CLI-disambiguated isolated slot rather than mixing into k_bare
+            self.assertTrue(mb_both.enqueue(origin_win=w_codex_u, text="A3", seq_id=3, fallback_id=12, shim_instance_id=1, timeout_sec=60))
+            k_codex_disamb = (*k_bare[:-1], (k_bare[-1][0], k_bare[-1][1], "codex"))
+            with mb_both._dp_lock:
+                self.assertEqual(len(mb_both._slots), 2)
+                self.assertEqual([it.text for it in mb_both._slots[k_bare].items], ["A1", "A2"])
+                self.assertEqual([it.text for it in mb_both._slots[k_codex_disamb].items], ["A3"])
+            # Subsequent codex utterance finds A3's disambiguated slot and preserves FIFO
+            self.assertTrue(mb_both.has_live_items(k_codex_u, origin_win=w_codex_u))
+            self.assertTrue(mb_both.enqueue(origin_win=w_codex_u, text="A4", seq_id=4, fallback_id=13, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+            with mb_both._dp_lock:
+                self.assertEqual([it.text for it in mb_both._slots[k_codex_disamb].items], ["A3", "A4"])
+            # Un-disambiguatable exact_key conflict (diverging full UUID sharing 20-char prefix, both bare) fails closed
+            w_bare_sib = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"proj | {uuid_v4_1_sib}")
+            self.assertFalse(mb_both.has_live_items(mb_both.resolve_target_key(w_bare_sib), origin_win=w_bare_sib))
+            self.assertFalse(mb_both.enqueue(origin_win=w_bare_sib, text="SIB", seq_id=5, fallback_id=14, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(any("reason=slot_key_conflict" in ln for ln in conflict_logs))
+            with mb_both._dp_lock:
+                self.assertEqual([it.text for it in mb_both._slots[k_bare].items], ["A1", "A2"])
+        finally:
+            mb_both.close()
+
+        # 2c. Eviction of head item (MAX_ITEMS_PER_TARGET) also re-keys slot to the new head
+        mb_evict = _make_mb(platform_kind="windows", is_paused_fn=lambda: True)
+        try:
+            w_s0 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="[#f1beb941]")
+            w_u0 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_1}")
+            self.assertTrue(mb_evict.enqueue(origin_win=w_s0, text="E1", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+            for idx in range(2, 6):
+                self.assertTrue(mb_evict.enqueue(origin_win=w_u0, text=f"E{idx}", seq_id=idx, fallback_id=idx, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+            k_u0 = mb_evict.resolve_target_key(w_u0)
+            assert k_u0 is not None
+            with mb_evict._dp_lock:
+                self.assertEqual(list(mb_evict._slots.keys()), [k_u0])
+                self.assertEqual([it.text for it in mb_evict._slots[k_u0].items], ["E2", "E3", "E4", "E5"])
+        finally:
+            mb_evict.close()
+
+        # 3. Astra #3: [A1(8-hex), A2(UUIDv4_1)] both live -> foreground switches to same-prefix UUIDv4_2
+        #    Windows probe (worker loop + settle recheck) AND macOS probe MUST reject UUIDv4_2!
+        w_short_agy = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title="agy [#f1beb941]")
+        w_u1_agy = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_1}")
+        k_short_agy = windows_deferred_target_key(w_short_agy)
+        assert k_short_agy is not None
+        p_u2 = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_2}", key_down_count=1, key_count_available=True)
+        p_u1 = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=f"agy --conversation={uuid_v4_1}", key_down_count=1, key_count_available=True)
+        self.assertFalse(windows_probe_matches_target_key(p_u2, k_short_agy, origin_wins=(w_short_agy, w_u1_agy)))
+        self.assertTrue(windows_probe_matches_target_key(p_u1, k_short_agy, origin_wins=(w_short_agy, w_u1_agy)))
+
+        a3_state = {"mode": "u2", "calls": 0}
+        a3_u2_seen = threading.Event()
+        a3_delivered: list[str] = []
+        a3_done = threading.Event()
+        a3_paused = {"v": True}
+
+        def _a3_probe(*_a, **_kw):
+            a3_state["calls"] += 1
+            if a3_state["mode"] == "u2":
+                if a3_state["calls"] >= 4:
+                    a3_u2_seen.set()
+                return p_u2
+            if a3_state["mode"] == "settle_flip_u2":
+                if a3_state["calls"] == 1:
+                    return p_u1
+                if a3_state["calls"] >= 4:
+                    a3_u2_seen.set()
+                return p_u2
+            return p_u1
+
+        def _a3_deliver(txt, _win, **_kw):
+            a3_delivered.append(txt)
+            if len(a3_delivered) >= 2:
+                a3_done.set()
+            return ("pasted", True)
+
+        mb_a3 = _make_mb(
+            platform_kind="windows",
+            probe_fn=_a3_probe,
+            deliver_fn=_a3_deliver,
+            is_paused_fn=lambda: a3_paused["v"],
+            settle_sec=0.015,
+        )
+        try:
+            self.assertTrue(mb_a3.enqueue(origin_win=w_short_agy, text="A1", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_a3.enqueue(origin_win=w_u1_agy, text="A2", seq_id=2, fallback_id=2, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+            # Direct UUIDv4_2 polling rejected
+            a3_paused["v"] = False
+            mb_a3.wake()
+            self.assertTrue(a3_u2_seen.wait(timeout=3.0))
+            self.assertEqual(a3_delivered, [])
+            # Settle flip UUIDv4_1 -> UUIDv4_2 also rejected by _probe_matches_slot live-item check
+            a3_paused["v"] = True
+            a3_state["mode"] = "settle_flip_u2"
+            a3_state["calls"] = 0
+            a3_u2_seen.clear()
+            a3_paused["v"] = False
+            mb_a3.wake()
+            self.assertTrue(a3_u2_seen.wait(timeout=3.0))
+            self.assertEqual(a3_delivered, [])
+            # Clean UUIDv4_1 delivers [A1, A2] in FIFO order
+            a3_state["mode"] = "u1"
+            mb_a3.wake()
+            self.assertTrue(a3_done.wait(timeout=3.0))
+            self.assertEqual(a3_delivered, ["A1", "A2"])
+        finally:
+            mb_a3.close()
+
+        # 4. Astra #5: macOS two distinct surface_ids in same Ghostty window holding the SAME UUIDv4
+        #    MUST NOT be blocked on short-tag title; same surface_id or distinct long UUIDv4s stay fail-closed!
+        mb_mac5 = _make_mb(platform_kind="macos", is_paused_fn=lambda: True)
+        try:
+            g_s1_u1 = _ghostty_win(surface_id="surf-1", title=f"agy --conversation={uuid_v4_1}", raw_ax_title=f"agy --conversation={uuid_v4_1}")
+            g_s2_u1 = _ghostty_win(surface_id="surf-2", title=f"agy --conversation={uuid_v4_1}", raw_ax_title=f"agy --conversation={uuid_v4_1}")
+            g_s1_u2 = _ghostty_win(surface_id="surf-1", title=f"agy --conversation={uuid_v4_2}", raw_ax_title=f"agy --conversation={uuid_v4_2}")
+            g_s2_u2 = _ghostty_win(surface_id="surf-2", title=f"agy --conversation={uuid_v4_2}", raw_ax_title=f"agy --conversation={uuid_v4_2}")
+            g_s1_sh = _ghostty_win(surface_id="surf-1", title="agy [#f1beb941]", raw_ax_title="agy [#f1beb941]")
+            ks1_u1 = mb_mac5.resolve_target_key(g_s1_u1)
+            ks2_u1 = mb_mac5.resolve_target_key(g_s2_u1)
+            ks1_u2 = mb_mac5.resolve_target_key(g_s1_u2)
+            ks2_u2 = mb_mac5.resolve_target_key(g_s2_u2)
+            ks1_sh = mb_mac5.resolve_target_key(g_s1_sh)
+            assert ks1_u1 and ks2_u1 and ks1_u2 and ks2_u2 and ks1_sh
+            is1_u1 = _PendingItem(1, g_s1_u1, "s1u1", 1, 1, 100.0, 100.0, 0.0)
+            is2_u1 = _PendingItem(2, g_s2_u1, "s2u1", 2, 1, 100.0, 100.0, 0.0)
+            is1_u2 = _PendingItem(3, g_s1_u2, "s1u2", 3, 1, 100.0, 100.0, 0.0)
+            is2_u2 = _PendingItem(4, g_s2_u2, "s2u2", 4, 1, 100.0, 100.0, 0.0)
+            is1_sh = _PendingItem(5, g_s1_sh, "s1sh", 5, 1, 100.0, 100.0, 0.0)
+            p_short_mac = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="agy [#f1beb941]")
+            p_u2_mac = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=f"agy --conversation={uuid_v4_2}")
+
+            # Two distinct surfaces holding the SAME UUIDv4 -> allowed through to JXA surface_id verification
+            self.assertEqual(
+                mb_mac5._select_macos_slot_for_probe(p_short_mac, [(ks1_u1, is1_u1, "away", ""), (ks2_u1, is2_u1, "away", "")]),
+                ks1_u1,
+            )
+            # Same surface holding two distinct UUIDv4s -> fail-closed (None)
+            self.assertIsNone(
+                mb_mac5._select_macos_slot_for_probe(p_short_mac, [(ks1_u1, is1_u1, "away", ""), (ks1_u2, is1_u2, "away", "")])
+            )
+            # Distinct surfaces holding two DIFFERENT long UUIDv4s -> fail-closed (None)
+            self.assertIsNone(
+                mb_mac5._select_macos_slot_for_probe(p_short_mac, [(ks1_u1, is1_u1, "away", ""), (ks2_u2, is2_u2, "away", "")])
+            )
+            # macOS slot with live [8-hex, UUIDv4_1] rejects UUIDv4_2 probe
+            self.assertIsNone(
+                mb_mac5._select_macos_slot_for_probe(
+                    p_u2_mac, [(ks1_sh, is1_sh, "away", "")], slot_wins={ks1_sh: (g_s1_sh, g_s1_u1)}
+                )
+            )
+        finally:
+            mb_mac5.close()
+
+        # End-to-end macOS worker: surf-1 & surf-2 both hold UUIDv4_1; user focuses surf-2 with short title ->
+        # surf-1 gets wrong_target and backs off, surf-2 delivers promptly (zero starvation)!
+        mac_phase = {"in_origin": False}
+        mac_delivered: list[tuple[str, str]] = []
+        mac_s2_done = threading.Event()
+
+        def _mac_e2e_probe(*_a, **_kw):
+            if not mac_phase["in_origin"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=999, key_down_count=1, key_count_available=True)
+            return _probe_res(
+                bundle_id="com.mitchellh.ghostty", hwnd=101, title="agy [#f1beb941]",
+                key_down_count=1, key_count_available=True,
+            )
+
+        def _mac_e2e_deliver(txt, win, **_kw):
+            if win.surface_id != "surf-2":
+                return ("wrong_target", False)
+            mac_delivered.append((win.surface_id, txt))
+            mac_s2_done.set()
+            return ("pasted", False)
+
+        mb_mac_e2e = _make_mb(platform_kind="macos", probe_fn=_mac_e2e_probe, deliver_fn=_mac_e2e_deliver)
+        try:
+            g1 = _ghostty_win(surface_id="surf-1", title=f"agy --conversation={uuid_v4_1}", raw_ax_title=f"agy --conversation={uuid_v4_1}")
+            g2 = _ghostty_win(surface_id="surf-2", title=f"agy --conversation={uuid_v4_1}", raw_ax_title=f"agy --conversation={uuid_v4_1}")
+            self.assertTrue(mb_mac_e2e.enqueue(origin_win=g1, text="for-s1", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(mb_mac_e2e.enqueue(origin_win=g2, text="for-s2", seq_id=2, fallback_id=2, shim_instance_id=1, timeout_sec=60))
+            mac_phase["in_origin"] = True
+            mb_mac_e2e.wake()
+            self.assertTrue(mac_s2_done.wait(timeout=3.0))
+            self.assertEqual(mac_delivered, [("surf-2", "for-s2")])
+            self.assertEqual(mb_mac_e2e.pending_count(), 1)
+        finally:
+            mb_mac_e2e.close()
 
 
 if __name__ == "__main__":

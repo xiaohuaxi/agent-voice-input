@@ -11,8 +11,8 @@ from typing import Any, Callable, Iterable
 
 from ._remote_probe import (
     _is_uuid_or_trunc_token,
-    is_uuid_v4_short_pair,
     session_tokens_equivalent_for_guard,
+    session_tokens_match,
 )
 from .app_scope import (
     GHOSTTY_BUNDLE_ID, MACOS_TERMINAL_BUNDLE_IDS, MACOS_TERMINALS,
@@ -104,12 +104,34 @@ def _origin_effective_cli(win: ForegroundWindow | None) -> str:
     return _origin_token_and_cli(win)[1]
 
 
-def _uuid_v4_short_pair_compatible(tok_a: str, tok_b: str, cli_a: str, cli_b: str) -> bool:
-    return is_uuid_v4_short_pair(tok_a, tok_b) and not (cli_a and cli_b and cli_a != cli_b)
-
-
 def _guard_tokens_and_cli_compatible(tok_a: str, tok_b: str, cli_a: str, cli_b: str) -> bool:
     return session_tokens_equivalent_for_guard(tok_a, tok_b) and not (cli_a and cli_b and cli_a != cli_b)
+
+
+def _is_tokenized_target_key(key: TargetKey) -> bool:
+    if not key or not isinstance(key[-1], tuple) or len(key[-1]) != 3:
+        return False
+    return key[0] != "win_term" or (len(key) == 6 and key[4] == "tok")
+
+
+def _slot_live_items_compatible(
+    live_items: Iterable[_PendingItem],
+    slot_key: TargetKey,
+    target_tok: str,
+    target_cli: str,
+) -> bool:
+    """Return True iff every live item in a tokenized slot is compatible with ``(target_tok, target_cli)``."""
+    has_anchor = _is_tokenized_target_key(slot_key)
+    fallback_tok = slot_key[-1][0] if has_anchor else ""
+    fallback_cli = slot_key[-1][2] if has_anchor else ""
+    matched_any = False
+    for it in live_items:
+        matched_any = True
+        it_tok, it_cli = _origin_token_and_cli(it.origin_win)
+        eff_tok, eff_cli = (it_tok, it_cli) if it_tok else (fallback_tok, fallback_cli)
+        if not _guard_tokens_and_cli_compatible(eff_tok, target_tok, eff_cli, target_cli):
+            return False
+    return matched_any
 
 
 def _windows_slot_anchor(anchor: tuple[str, Any] | None) -> tuple[str, Any] | None:
@@ -235,8 +257,24 @@ def is_deferred_paste_eligible(origin_win: ForegroundWindow, *, platform_kind: s
     return build_deferred_target_key(origin_win, platform_kind=platform_kind) is not None
 
 
+def _windows_exact_head_match(
+    probe_title: str, key: TargetKey, head_win: ForegroundWindow
+) -> bool:
+    cur_anchor = _windows_slot_anchor(extract_windows_title_anchor(probe_title))
+    head_anchor = _windows_slot_anchor(extract_windows_title_anchor(head_win.title))
+    if cur_anchor != (key[4], key[5]) or head_anchor != cur_anchor:
+        return False
+    if cur_anchor[0] == "tok":
+        return extract_effective_title_cli(head_win.title) == extract_effective_title_cli(probe_title)
+    return True
+
+
 def windows_probe_matches_target_key(
-    probe: DeferredProbeResult, key: TargetKey, *, origin_win: ForegroundWindow | None = None
+    probe: DeferredProbeResult,
+    key: TargetKey,
+    *,
+    origin_win: ForegroundWindow | None = None,
+    origin_wins: Iterable[ForegroundWindow] | None = None,
 ) -> bool:
     """Return True iff a live Windows ``deferred_probe`` matches ``("win_term", ...)`` strictly."""
     if len(key) != 6 or key[0] != "win_term":
@@ -246,36 +284,35 @@ def windows_probe_matches_target_key(
         return False
     raw_anchor = extract_windows_title_anchor(probe.title)
     cur_anchor = _windows_slot_anchor(raw_anchor)
-    if cur_anchor == (anchor_kind, anchor_val):
-        if anchor_kind == "tok" and origin_win is not None and raw_anchor is not None:
-            orig_tok, orig_cli = _origin_token_and_cli(origin_win)
-            cur_raw_tok = raw_anchor[1][0]
-            if orig_tok and is_uuid_v4_short_pair(cur_raw_tok, orig_tok):
-                return _uuid_v4_short_pair_compatible(
-                    cur_raw_tok, orig_tok, extract_effective_title_cli(probe.title), orig_cli
-                )
+    if anchor_kind != "tok":
+        return cur_anchor == (anchor_kind, anchor_val)
+    if raw_anchor is None or cur_anchor is None or cur_anchor[0] != "tok":
+        return False
+    cur_raw_tok, cur_host, cur_key_cli = raw_anchor[1]
+    a_tok, a_host, a_cli = anchor_val
+    if cur_host != a_host:
+        return False
+    cur_eff_cli = extract_effective_title_cli(probe.title) or cur_key_cli
+    wins = (
+        [w for w in origin_wins if w is not None]
+        if origin_wins is not None
+        else ([origin_win] if origin_win is not None else [])
+    )
+    if wins:
+        for w in wins:
+            orig_tok, orig_cli = _origin_token_and_cli(w)
+            eff_tok, eff_cli = (orig_tok, orig_cli) if orig_tok else (a_tok, a_cli)
+            if not _guard_tokens_and_cli_compatible(cur_raw_tok, eff_tok, cur_eff_cli, eff_cli):
+                return False
         return True
-    if anchor_kind == "tok" and cur_anchor is not None and cur_anchor[0] == "tok" and raw_anchor is not None:
-        c_tok, c_host, _ = cur_anchor[1]
-        cur_raw_tok = raw_anchor[1][0]
-        a_tok, a_host, a_cli = anchor_val
-        if c_host != a_host:
-            return False
-        cur_eff_cli = extract_effective_title_cli(probe.title)
-        orig_tok, orig_cli = _origin_token_and_cli(origin_win)
-        a_eff_cli = orig_cli or a_cli
-        if not _uuid_v4_short_pair_compatible(c_tok, a_tok, cur_eff_cli, a_eff_cli):
-            return False
-        if orig_tok and not _guard_tokens_and_cli_compatible(cur_raw_tok, orig_tok, cur_eff_cli, orig_cli):
-            return False
-        return True
-    return False
+    return _guard_tokens_and_cli_compatible(cur_raw_tok, a_tok, cur_eff_cli, a_cli)
 
 
 @dataclass(frozen=True, slots=True)
 class _PendingItem:
     seq_id: int; origin_win: ForegroundWindow; text: str; fallback_id: int; shim_instance_id: int
     mono_deadline: float; wall_deadline: float; armed_mono: float
+    origin_key: TargetKey | None = None
 
 
 @dataclass(slots=True)
@@ -370,6 +407,24 @@ class PendingDeliveryMailbox:
     def _is_expired(self, item: _PendingItem) -> bool:
         return self._remaining_sec(item) <= 0.0
 
+    def _live_items_locked(self, slot: _TargetSlot) -> list[_PendingItem]:
+        return [it for it in slot.items if it is not self._inflight_item or not self._inflight_cancelled]
+
+    def _rekey_slot_to_head_locked(self, slot: _TargetSlot) -> TargetKey:
+        old_key = slot.key
+        if not slot.items or slot.items[0] is self._inflight_item or self._slots.get(old_key) is not slot:
+            return old_key
+        head = slot.items[0]
+        new_key = head.origin_key if head.origin_key is not None else self.resolve_target_key(head.origin_win)
+        if new_key is None or new_key == old_key or new_key in self._slots:
+            return old_key
+        rebuilt: OrderedDict[TargetKey, _TargetSlot] = OrderedDict()
+        for k, s in self._slots.items():
+            rebuilt[new_key if k == old_key else k] = s
+        self._slots = rebuilt
+        slot.key = new_key
+        return new_key
+
     def _pop_head_locked(self, key: TargetKey, item: _PendingItem) -> bool:
         slot = self._slots.get(key)
         if not (slot and slot.items and slot.items[0] is item):
@@ -377,6 +432,8 @@ class PendingDeliveryMailbox:
         slot.items.popleft()
         if not slot.items:
             del self._slots[key]
+        else:
+            self._rekey_slot_to_head_locked(slot)
         return True
 
     def _filter_items_locked(
@@ -387,15 +444,21 @@ class PendingDeliveryMailbox:
             hit_inflight, self._inflight_cancelled = True, True
             self._inflight_cancel_reason = self._inflight_cancel_reason or reason
         removed: list[tuple[int, str]] = []
+        rekey_slots: list[_TargetSlot] = []
         keys = [only_key] if (only_key is not None and only_key in self._slots) else ([] if only_key is not None else list(self._slots))
         for k in keys:
             slot = self._slots[k]
+            old_head = slot.items[0] if slot.items else None
             kept = deque(it for it in slot.items if it is self._inflight_item or not pred(it))
             removed.extend((it.seq_id, reason) for it in slot.items if it is not self._inflight_item and pred(it))
             if kept:
                 slot.items = kept
+                if kept[0] is not old_head:
+                    rekey_slots.append(slot)
             else:
                 del self._slots[k]
+        for slot in rekey_slots:
+            self._rekey_slot_to_head_locked(slot)
         return removed, hit_inflight
 
     def _prune_expired_locked(self) -> list[tuple[int, str]]:
@@ -409,34 +472,35 @@ class PendingDeliveryMailbox:
         with self._dp_lock:
             return 0 if self._closed else sum(1 for s in self._slots.values() for it in s.items if it is not self._inflight_item or not self._inflight_cancelled)
 
+    @staticmethod
+    def _disambiguated_slot_key(exact_key: TargetKey, origin_win: ForegroundWindow) -> TargetKey | None:
+        if not _is_tokenized_target_key(exact_key):
+            return None
+        eff_cli = _origin_effective_cli(origin_win)
+        if not eff_cli or eff_cli == exact_key[-1][2]:
+            return None
+        return (*exact_key[:-1], (exact_key[-1][0], exact_key[-1][1], eff_cli))
+
     def _find_compatible_slot_key_locked(
         self, exact_key: TargetKey, origin_win: ForegroundWindow | None = None
     ) -> TargetKey | None:
-        if exact_key in self._slots:
-            return exact_key
-        if not exact_key or not isinstance(exact_key[-1], tuple) or len(exact_key[-1]) != 3:
-            return None
-        if exact_key[0] == "win_term" and (len(exact_key) != 6 or exact_key[4] != "tok"):
-            return None
+        if not _is_tokenized_target_key(exact_key):
+            slot = self._slots.get(exact_key)
+            return exact_key if (slot is not None and self._live_items_locked(slot)) else None
         e_key_tok, e_host, e_key_cli = exact_key[-1]
         orig_tok, orig_cli = _origin_token_and_cli(origin_win)
         e_tok = orig_tok or e_key_tok
-        e_cli = orig_cli or e_key_cli
+        e_cli = orig_cli if orig_tok else e_key_cli
+        if (exact_slot := self._slots.get(exact_key)) is not None:
+            exact_live = self._live_items_locked(exact_slot)
+            if exact_live and _slot_live_items_compatible(exact_live, exact_key, e_tok, e_cli):
+                return exact_key
         matches: list[TargetKey] = []
         for k, s in self._slots.items():
-            if k[:-1] != exact_key[:-1] or not isinstance(k[-1], tuple) or len(k[-1]) != 3 or k[-1][1] != e_host:
+            if k == exact_key or k[:-1] != exact_key[:-1] or not _is_tokenized_target_key(k) or k[-1][1] != e_host:
                 continue
-            if not _uuid_v4_short_pair_compatible(k[-1][0], e_tok, k[-1][2], e_cli):
-                continue
-            live_items = [it for it in s.items if it is not self._inflight_item or not self._inflight_cancelled]
-            if not live_items:
-                continue
-            if all(
-                _guard_tokens_and_cli_compatible(
-                    it_tok or k[-1][0], e_tok, it_cli or k[-1][2], e_cli
-                )
-                for it_tok, it_cli in (_origin_token_and_cli(it.origin_win) for it in live_items)
-            ):
+            live_items = self._live_items_locked(s)
+            if live_items and _slot_live_items_compatible(live_items, k, e_tok, e_cli):
                 matches.append(k)
         return matches[0] if len(matches) == 1 else None
 
@@ -651,49 +715,79 @@ class PendingDeliveryMailbox:
                 return False
 
         now_mono = self._clock_fn()
-        item = _PendingItem(seq_id, origin_win, text, fb_id, sid, now_mono + float(timeout_sec), self._wall_clock_fn() + float(timeout_sec), now_mono)
+        item = _PendingItem(
+            seq_id, origin_win, text, fb_id, sid,
+            now_mono + float(timeout_sec), self._wall_clock_fn() + float(timeout_sec), now_mono,
+            origin_key=key,
+        )
         evicted_logs: list[tuple[int, str]] = []
         thread_to_start: threading.Thread | None = None
         prev_slot_state: tuple[str, str] | None = None
         prev_wake_immediate = False
+        skip_conflict = False
         with self._dp_lock:
             if self._closed or seq_id <= self._invalid_through_seq:
                 return False
             evicted_logs.extend(self._prune_expired_locked())
             evicted_logs.extend(self._filter_items_locked(lambda it: it.shim_instance_id != sid, "shim_restarted")[0])
-            key = self._find_compatible_slot_key_locked(key, origin_win=origin_win) or key
-            if key in self._slots:
-                slot = self._slots[key]
-                prev_slot_state = (slot.mode, slot.away_title)
-                self._slots.move_to_end(key)
-                while len(slot.items) >= self.MAX_ITEMS_PER_TARGET:
-                    di = 1 if (slot.items[0] is self._inflight_item and len(slot.items) > 1) else 0
-                    if slot.items[di] is self._inflight_item:
+            exact_key = key
+            compat_key = self._find_compatible_slot_key_locked(exact_key, origin_win=origin_win)
+            if compat_key is not None:
+                key = compat_key
+            elif exact_key in self._slots and self._live_items_locked(self._slots[exact_key]):
+                alt_key = self._disambiguated_slot_key(exact_key, origin_win)
+                if alt_key is None or alt_key in self._slots:
+                    skip_conflict = True
+                else:
+                    key = alt_key
+            if not skip_conflict:
+                if key in self._slots:
+                    slot = self._slots[key]
+                    prev_slot_state = (slot.mode, slot.away_title)
+                    self._slots.move_to_end(key)
+                    head_evicted = False
+                    while len(slot.items) >= self.MAX_ITEMS_PER_TARGET:
+                        di = 1 if (slot.items[0] is self._inflight_item and len(slot.items) > 1) else 0
+                        if slot.items[di] is self._inflight_item:
+                            break
+                        evicted_logs.append((slot.items[di].seq_id, "evicted"))
+                        del slot.items[di]
+                        if di == 0:
+                            head_evicted = True
+                    if not force_same_slot and channel == "macos_direct":
+                        slot.mode, slot.away_title = mode, away_title
+                    slot.items.append(item)
+                    if head_evicted:
+                        key = self._rekey_slot_to_head_locked(slot)
+                else:
+                    while len(self._slots) >= self.MAX_TARGETS and (lru_k := next((k for k in self._slots if k != self._inflight_key), None)) is not None:
+                        evicted_logs.extend((it.seq_id, "evicted") for it in self._slots.pop(lru_k).items)
+                    slot = self._slots[key] = _TargetSlot(key, channel, mode=mode, away_title=away_title)
+                    slot.items.append(item)
+                while sum(len(s.items) for s in self._slots.values()) > self.MAX_TOTAL_ITEMS:
+                    victim = min(((c.armed_mono, c.seq_id, k, i) for k, s in self._slots.items() for i, c in enumerate(s.items) if c is not item and c is not self._inflight_item), key=lambda x: (x[0], x[1]), default=None)
+                    if victim is None:
                         break
-                    evicted_logs.append((slot.items[di].seq_id, "evicted"))
-                    del slot.items[di]
-                if not force_same_slot and channel == "macos_direct":
-                    slot.mode, slot.away_title = mode, away_title
-            else:
-                while len(self._slots) >= self.MAX_TARGETS and (lru_k := next((k for k in self._slots if k != self._inflight_key), None)) is not None:
-                    evicted_logs.extend((it.seq_id, "evicted") for it in self._slots.pop(lru_k).items)
-                slot = self._slots[key] = _TargetSlot(key, channel, mode=mode, away_title=away_title)
-            slot.items.append(item)
-            while sum(len(s.items) for s in self._slots.values()) > self.MAX_TOTAL_ITEMS:
-                victim = min(((c.armed_mono, c.seq_id, k, i) for k, s in self._slots.items() for i, c in enumerate(s.items) if c is not item and c is not self._inflight_item), key=lambda x: (x[0], x[1]), default=None)
-                if victim is None:
-                    break
-                _, _, vk, vi = victim
-                evicted_logs.append((self._slots[vk].items[vi].seq_id, "evicted"))
-                del self._slots[vk].items[vi]
-                if not self._slots[vk].items:
-                    del self._slots[vk]
-            prev_wake_immediate = self._wake_immediate
-            self._wake_immediate = self._wake_immediate or force_same_slot
-            if self._thread is None:
-                thread_to_start = threading.Thread(target=self._worker_loop, name="avi-deferred-paste", daemon=True)
-                self._thread = thread_to_start
-            self._dp_cv.notify_all()
+                    _, _, vk, vi = victim
+                    v_slot = self._slots[vk]
+                    evicted_logs.append((v_slot.items[vi].seq_id, "evicted"))
+                    del v_slot.items[vi]
+                    if not v_slot.items:
+                        del self._slots[vk]
+                    elif vi == 0:
+                        new_vk = self._rekey_slot_to_head_locked(v_slot)
+                        if vk == key:
+                            key = new_vk
+                prev_wake_immediate = self._wake_immediate
+                self._wake_immediate = self._wake_immediate or force_same_slot
+                if self._thread is None:
+                    thread_to_start = threading.Thread(target=self._worker_loop, name="avi-deferred-paste", daemon=True)
+                    self._thread = thread_to_start
+                self._dp_cv.notify_all()
+        if skip_conflict:
+            self.emit_disarmed_logs(evicted_logs)
+            self._log(f"deferred_paste skipped (seq={seq_id}, reason=slot_key_conflict)")
+            return False
         if thread_to_start is not None:
             try:
                 thread_to_start.start()
@@ -703,14 +797,19 @@ class PendingDeliveryMailbox:
                         self._thread = None
                     cur_slot = self._slots.get(key)
                     if cur_slot is not None:
+                        removed_idx = -1
                         for idx, queued in enumerate(cur_slot.items):
                             if queued is item:
                                 del cur_slot.items[idx]
+                                removed_idx = idx
                                 break
                         if not cur_slot.items:
                             del self._slots[key]
-                        elif prev_slot_state is not None:
-                            cur_slot.mode, cur_slot.away_title = prev_slot_state
+                        else:
+                            if removed_idx == 0:
+                                self._rekey_slot_to_head_locked(cur_slot)
+                            if prev_slot_state is not None:
+                                cur_slot.mode, cur_slot.away_title = prev_slot_state
                     if not prev_wake_immediate and not self._slots:
                         self._wake_immediate = False
                 self.emit_disarmed_logs(evicted_logs)
@@ -776,30 +875,43 @@ class PendingDeliveryMailbox:
         if not probe.key_count_available or probe.key_down_count is None:
             return False, "key_count_unavailable"
         if key[0] == "win_term":
-            return windows_probe_matches_target_key(probe, key, origin_win=item.origin_win), ""
+            with self._dp_lock:
+                slot = self._slots.get(key)
+                slot_wins = tuple(it.origin_win for it in self._live_items_locked(slot)) if slot is not None else ()
+            if not slot_wins:
+                return False, ""
+            return windows_probe_matches_target_key(probe, key, origin_wins=slot_wins), ""
         if is_deferred_target_multi_instance(item.origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
             return False, "multi_instance"
         if probe.bundle_id.lower() != item.origin_win.bundle_id.strip().lower() or probe.hwnd != item.origin_win.hwnd:
             return False, ""
         if slot_mode == "same_window_away" and slot_away_title and (normalize_terminal_title_for_drift(probe.title) in ("", slot_away_title)):
             return False, ""
+        if probe.title and (cur_hint := parse_window_title_hint(probe.title)) is not None:
+            with self._dp_lock:
+                slot = self._slots.get(key)
+                slot_wins = tuple(it.origin_win for it in self._live_items_locked(slot)) if slot is not None else ()
+            if slot_wins:
+                cur_raw_tok = cur_hint.session_token.strip().lower()
+                cur_cli = extract_effective_title_cli(probe.title)
+                tok_pairs = [(t, c) for w in slot_wins for t, c in (_origin_token_and_cli(w),) if t]
+                if tok_pairs and not all(_guard_tokens_and_cli_compatible(t, cur_raw_tok, c, cur_cli) for t, c in tok_pairs):
+                    return False, ""
         return True, ""
 
     def _has_windows_alias_conflict(
         self, probe: DeferredProbeResult, key: TargetKey, origin_win: ForegroundWindow
     ) -> bool:
-        cur_anchor = _windows_slot_anchor(extract_windows_title_anchor(probe.title))
-        head_anchor = _windows_slot_anchor(extract_windows_title_anchor(origin_win.title))
-        if cur_anchor == (key[4], key[5]) and head_anchor == cur_anchor:
+        if _windows_exact_head_match(probe.title, key, origin_win):
             return False
         with self._dp_lock:
-            return any(
-                ok != key
-                and ok[0] == "win_term"
-                and s.items
-                and windows_probe_matches_target_key(probe, ok, origin_win=s.items[0].origin_win)
-                for ok, s in self._slots.items()
-            )
+            for ok, s in self._slots.items():
+                if ok == key or ok[0] != "win_term":
+                    continue
+                other_wins = tuple(it.origin_win for it in self._live_items_locked(s))
+                if other_wins and windows_probe_matches_target_key(probe, ok, origin_wins=other_wins):
+                    return True
+            return False
 
     def _check_probe_or_disarm(
         self, probe: DeferredProbeResult | None, key: TargetKey, item: _PendingItem, slot_mode: str, slot_away_title: str,
@@ -941,10 +1053,10 @@ class PendingDeliveryMailbox:
                 slot_fin = self._slots.get(key)
                 still_head = bool(slot_fin and slot_fin.items and slot_fin.items[0] is item)
                 if status == "pasted":
-                    if self._pop_head_locked(key, item) and key in self._slots:
-                        self._slots[key].wrong_target_count = 0
-                        self._slots[key].backoff_until = 0.0
-                        self._slots[key].last_retry_key = None
+                    if self._pop_head_locked(key, item) and slot_fin is not None and slot_fin.items:
+                        slot_fin.wrong_target_count = 0
+                        slot_fin.backoff_until = 0.0
+                        slot_fin.last_retry_key = None
                         self._wake_immediate = True
                         self._dp_cv.notify_all()
                 elif status == "wrong_target" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
@@ -987,7 +1099,11 @@ class PendingDeliveryMailbox:
                 except Exception: pass
 
     def _select_macos_slot_for_probe(
-        self, probe: DeferredProbeResult, mac_slots: list[tuple[TargetKey, _PendingItem, str, str]]
+        self,
+        probe: DeferredProbeResult,
+        mac_slots: list[tuple[TargetKey, _PendingItem, str, str]],
+        *,
+        slot_wins: dict[TargetKey, tuple[ForegroundWindow, ...]] | None = None,
     ) -> TargetKey | None:
         """Pick at most one ready macOS slot matching ``probe`` (max 1 JXA/tmux resolution per tick)."""
         cur_bundle, ready, leave_keys = probe.bundle_id.lower(), [], []
@@ -1002,31 +1118,44 @@ class PendingDeliveryMailbox:
                 for lk in leave_keys:
                     if (s := self._slots.get(lk)) is not None and s.mode == "same_window_away":
                         s.mode, s.away_title = "away", ""
-        if len(ready) <= 1:
-            return ready[0][0] if ready else None
+        if not ready:
+            return None
         if (cur_hint := parse_window_title_hint(probe.title or "")) is not None:
-            cur_slot_tok, cur_cli = _slot_token(cur_hint.session_token), extract_effective_title_cli(probe.title or "")
-            tagged = [
-                (k, h, oh) for k, h in ready
-                if (oh := parse_window_title_hint(h.origin_win.title or "") or parse_window_title_hint(h.origin_win.raw_ax_title or "")) is not None
-            ]
-            if (hit := next(
-                (
-                    k for k, h, oh in tagged
-                    if _slot_token(oh.session_token) == cur_slot_tok
-                    and not (cur_cli and (oc := _origin_effective_cli(h.origin_win)) and oc != cur_cli)
-                ),
-                None,
-            )) is not None:
-                return hit
-            alias_hits = [
-                k for k, h, oh in tagged
-                if _uuid_v4_short_pair_compatible(oh.session_token, cur_hint.session_token, _origin_effective_cli(h.origin_win), cur_cli)
-            ]
+            cur_raw_tok = cur_hint.session_token.strip().lower()
+            cur_slot_tok = _slot_token(cur_raw_tok)
+            cur_cli = extract_effective_title_cli(probe.title or "")
+            exact_hits: list[TargetKey] = []
+            alias_hits: list[tuple[TargetKey, tuple[str, ...]]] = []
+            compatible_ready: list[tuple[TargetKey, _PendingItem]] = []
+            for k, h in ready:
+                wins = (slot_wins.get(k) if slot_wins is not None else None) or (h.origin_win,)
+                tok_pairs = [(t, c) for w in wins for t, c in (_origin_token_and_cli(w),) if t]
+                if not tok_pairs:
+                    compatible_ready.append((k, h))
+                    continue
+                if not all(_guard_tokens_and_cli_compatible(t, cur_raw_tok, c, cur_cli) for t, c in tok_pairs):
+                    continue
+                compatible_ready.append((k, h))
+                if _slot_token(tok_pairs[0][0]) == cur_slot_tok:
+                    exact_hits.append(k)
+                else:
+                    alias_hits.append((k, tuple(t for t, _ in tok_pairs if _is_uuid_or_trunc_token(t))))
+            if exact_hits:
+                return exact_hits[0]
             if len(alias_hits) == 1:
-                return alias_hits[0]
+                return alias_hits[0][0]
             if len(alias_hits) > 1:
+                if len({k[:-1] for k, _ in alias_hits}) < len(alias_hits):
+                    return None
+                long_uuids = [t for _, toks in alias_hits for t in toks]
+                if len(long_uuids) > 1 and any(not session_tokens_match(long_uuids[0], t) for t in long_uuids[1:]):
+                    return None
+                return alias_hits[0][0]
+            if not compatible_ready:
                 return None
+            ready = compatible_ready
+        if len(ready) <= 1:
+            return ready[0][0]
         if cur_norm := normalize_terminal_title_for_drift(probe.title or ""):
             hit = next((k for k, h in ready if normalize_terminal_title_for_drift(h.origin_win.raw_ax_title or h.origin_win.title or "") == cur_norm), None)
             if hit is not None:
@@ -1036,6 +1165,7 @@ class PendingDeliveryMailbox:
     def _worker_loop(self) -> None:
         while True:
             expired_logs, shim_id, mac_slots_snap, win_slots_snap, probe_kw = [], 0, [], [], {}
+            mac_slot_wins: dict[TargetKey, tuple[ForegroundWindow, ...]] = {}
             probe_items: tuple[_PendingItem, ...] = ()
             with self._dp_lock:
                 while not self._closed:
@@ -1055,14 +1185,17 @@ class PendingDeliveryMailbox:
                     expired_logs.extend(self._prune_expired_locked())
                     mac_hwnd_counts: dict[int, int] = {}
                     for k, s in self._slots.items():
-                        if not s.items:
+                        live = self._live_items_locked(s)
+                        if not live:
                             continue
-                        head = s.items[0]
+                        head = live[0]
+                        live_wins = tuple(it.origin_win for it in live)
                         shim_id = shim_id or head.shim_instance_id
                         if s.channel == "win_clipboard":
-                            win_slots_snap.append((k, head.origin_win, s.backoff_until))
+                            win_slots_snap.append((k, live_wins, s.backoff_until))
                         else:
                             mac_slots_snap.append((k, head, s.mode, s.away_title))
+                            mac_slot_wins[k] = live_wins
                             mac_hwnd_counts[head.origin_win.hwnd] = mac_hwnd_counts.get(head.origin_win.hwnd, 0) + 1
                     if shim_id > 0:
                         probe_items = tuple(
@@ -1071,7 +1204,7 @@ class PendingDeliveryMailbox:
                     probe_kw = self._build_probe_kwargs(
                         bundles=dict.fromkeys(b for _, h, _, _ in mac_slots_snap if (b := h.origin_win.bundle_id.strip().lower())),
                         title_hwnds=dict.fromkeys(h.origin_win.hwnd for _, h, m, aw in mac_slots_snap if h.origin_win.hwnd > 0 and ((m == "same_window_away" and aw) or mac_hwnd_counts.get(h.origin_win.hwnd, 0) > 1)),
-                        win_hwnds=dict.fromkeys(w_orig.hwnd for _, w_orig, _ in win_slots_snap if w_orig.hwnd > 0),
+                        win_hwnds=dict.fromkeys(w_wins[0].hwnd for _, w_wins, _ in win_slots_snap if w_wins[0].hwnd > 0),
                     )
             self.emit_disarmed_logs(expired_logs)
             if shim_id <= 0 or self._is_paused():
@@ -1095,20 +1228,18 @@ class PendingDeliveryMailbox:
             if win_slots_snap:
                 now_mono = self._clock_fn()
                 clear_backoff_keys: list[TargetKey] = []
-                win_hits: list[tuple[TargetKey, ForegroundWindow, float]] = []
-                for wk, w_orig, backoff_until in win_slots_snap:
-                    if windows_probe_matches_target_key(probe, wk, origin_win=w_orig):
-                        win_hits.append((wk, w_orig, backoff_until))
+                win_hits: list[tuple[TargetKey, tuple[ForegroundWindow, ...], float]] = []
+                for wk, w_wins, backoff_until in win_slots_snap:
+                    if windows_probe_matches_target_key(probe, wk, origin_wins=w_wins):
+                        win_hits.append((wk, w_wins, backoff_until))
                     elif backoff_until > 0.0:
                         clear_backoff_keys.append(wk)
                 if len(win_hits) == 1 and (win_hits[0][2] <= 0.0 or now_mono >= win_hits[0][2]):
                     matched_key = win_hits[0][0]
                 elif len(win_hits) > 1:
-                    cur_anchor = _windows_slot_anchor(extract_windows_title_anchor(probe.title))
                     exact = [
-                        (wk, bo) for wk, w_orig, bo in win_hits
-                        if (wk[4], wk[5]) == cur_anchor
-                        and _windows_slot_anchor(extract_windows_title_anchor(w_orig.title)) == cur_anchor
+                        (wk, bo) for wk, w_wins, bo in win_hits
+                        if _windows_exact_head_match(probe.title, wk, w_wins[0])
                     ]
                     if len(exact) == 1 and (exact[0][1] <= 0.0 or now_mono >= exact[0][1]):
                         matched_key = exact[0][0]
@@ -1118,6 +1249,6 @@ class PendingDeliveryMailbox:
                             if (s := self._slots.get(ck)) is not None:
                                 s.backoff_until = 0.0
             if matched_key is None and mac_slots_snap:
-                matched_key = self._select_macos_slot_for_probe(probe, mac_slots_snap)
+                matched_key = self._select_macos_slot_for_probe(probe, mac_slots_snap, slot_wins=mac_slot_wins)
             if matched_key is not None:
                 self._attempt_deliver_slot(matched_key, probe, probe_items)
