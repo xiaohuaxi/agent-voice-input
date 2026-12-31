@@ -606,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
             for s in raw_mf_samples
             if not _is_policy_blocked_sample(s)
         }
+        allowed_sha1 -= mf_policy_sha1
         manifest_skipped_policy_blocked = len(mf_policy_sha1)
         if manifest_skipped_policy_blocked:
             sys.stderr.write(

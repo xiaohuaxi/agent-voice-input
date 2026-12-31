@@ -3683,6 +3683,62 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
                 EVAL.main([*common, "--manifest-from", "pcb_only_blocked", "--tag", "pcb_ob_run"])
             self.assertIn("non-policy-blocked", str(cm_ob.exception))
 
+            # 5b) Standalone --manifest-from with duplicate SHA1 (both normal AND policy_blocked) MUST subtract mf_policy_sha1
+            dup_sha_normal = dict(doc_s2["samples"][1])
+            dup_sha_normal["policy_blocked"] = False
+            dup_sha_normal["skipped_reason"] = ""
+            mixed_mf_path = eval_dir / "pcb_mixed_dup_sha.json"
+            mixed_mf_path.write_text(
+                json.dumps(
+                    {"samples": [doc_s2["samples"][0], dup_sha_normal, doc_s2["samples"][1]]},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            mf_only_asr_calls: list[int] = [0]
+
+            class _MfOnlyAsr:
+                provider_name = "dashscope"
+                single_hop = False
+
+                def transcribe(self, _wav: bytes, context=None, **kw) -> AsrResult:
+                    mf_only_asr_calls[0] += 1
+                    return AsrResult(text=f"mf-draft-{mf_only_asr_calls[0]}", provider="dashscope", model="qwen3", latency_ms=10)
+
+                def close(self) -> None:
+                    pass
+
+            out_mf, err_mf = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(EVAL, "create_asr_provider", return_value=_MfOnlyAsr()),
+                mock.patch.object(EVAL, "create_refiner", return_value=_AbCandRef()),
+                mock.patch("sys.stdout", out_mf),
+                mock.patch("sys.stderr", err_mf),
+            ):
+                rc_mf = EVAL.main([*common, "--manifest-from", "pcb_mixed_dup_sha", "--tag", "pcb_mf_only"])
+            self.assertEqual(rc_mf, 0, out_mf.getvalue())
+            self.assertEqual(mf_only_asr_calls[0], 1)
+            doc_mf = json.loads((eval_dir / "pcb_mf_only.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(doc_mf["samples"]), 1)
+            self.assertEqual(doc_mf["samples"][0]["recording_sha1"], doc_s2["samples"][0]["recording_sha1"])
+            self.assertEqual(doc_mf["meta"]["manifest_total"], 1)
+            self.assertEqual(doc_mf["meta"]["manifest_skipped_policy_blocked"], 1)
+
+            # Standalone --manifest-from where the ONLY SHA1 has mixed normal + policy_blocked -> clean SystemExit
+            only_mixed_path = eval_dir / "pcb_only_mixed_dup.json"
+            only_mixed_path.write_text(
+                json.dumps({"samples": [dup_sha_normal, doc_s2["samples"][1]]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("sys.stderr", io.StringIO()),
+                self.assertRaises(SystemExit) as cm_om,
+            ):
+                EVAL.main([*common, "--manifest-from", "pcb_only_mixed_dup", "--tag", "pcb_om_run"])
+            self.assertIn("non-policy-blocked", str(cm_om.exception))
+
             # 6) Non-policy Stage 2 fallback (HTTP 503) completes all 5 samples and exits 0
             neg_s2_calls = [0]
 
@@ -4166,6 +4222,127 @@ class PolicyCircuitBreakerEvalTests(unittest.TestCase):
             ref_p.close()
             self.assertEqual(inner_asr_closes[0], 1)
             self.assertEqual(inner_ref_closes[0], 1)
+
+            # Scenario 2d: Concurrent 2-worker backoff cancellation via shared _policy_abort -> is_cancelled
+            #   (U3 enters 503 backoff -> U2 trips policy block -> U3 wakes up and cancels with 0 retry sends)
+            import threading as _threading
+            from agent_voice_input.asr_base import BaseAsrProvider as _BaseAsr
+            from agent_voice_input.refiner import OpenAICompatibleRefiner as _CompatRef
+
+            conc_cb = e2e_mod._SharedPolicyAbort()
+            u3_in_backoff = _threading.Event()
+            u2_tripped_ev = _threading.Event()
+            tx_lock = _threading.Lock()
+            tx_log: list[tuple[str, bool]] = []
+
+            def _conc_ref_tx(req) -> _HttpResp:
+                body_str = (req.body or b"").decode("utf-8", errors="replace")
+                tag = "U2" if "utt-u2-policy" in body_str else "U3"
+                with tx_lock:
+                    tx_log.append((tag, conc_cb.snapshot()[0]))
+                if tag == "U3":
+                    return _HttpResp(
+                        503,
+                        {"content-type": "application/json"},
+                        json.dumps({"error": {"type": "server_error", "message": "temporary 503"}}).encode("utf-8"),
+                    )
+                return _HttpResp(
+                    400,
+                    {"content-type": "application/json"},
+                    json.dumps({"error": {"code": "content_policy_violation", "message": "blocked"}}).encode("utf-8"),
+                )
+
+            def _conc_sleep(_sec: float) -> None:
+                u3_in_backoff.set()
+                u2_tripped_ev.wait(timeout=5.0)
+
+            conc_cfg = _Cfg(refiner=_RefCfg(provider="openai", api="chat-completions", model="gpt-5-mini", max_retries=2))
+            conc_env = {"OPENAI_API_KEY": "sk-conc-test"}
+            real_ref = _CompatRef(
+                conc_cfg,
+                _res_creds(conc_cfg, conc_env),
+                provider_name="openai",
+                env=conc_env,
+                transport=_conc_ref_tx,
+                sleep_fn=_conc_sleep,
+            )
+            conc_ref_proxy = e2e_mod._ObservingRefinerProxy(real_ref, conc_cb)
+            u3_res_box: list[RefinerResult] = []
+            u2_res_box: list[RefinerResult] = []
+
+            def _run_u3() -> None:
+                u3_res_box.append(conc_ref_proxy.refine("utt-u3-503"))
+
+            def _run_u2() -> None:
+                self.assertTrue(u3_in_backoff.wait(timeout=5.0))
+                u2_res_box.append(conc_ref_proxy.refine("utt-u2-policy"))
+                u2_tripped_ev.set()
+
+            t_u3 = _threading.Thread(target=_run_u3)
+            t_u2 = _threading.Thread(target=_run_u2)
+            t_u3.start()
+            t_u2.start()
+            t_u3.join(timeout=5.0)
+            t_u2.join(timeout=5.0)
+            self.assertFalse(t_u3.is_alive())
+            self.assertFalse(t_u2.is_alive())
+            self.assertTrue(conc_cb.snapshot()[0])
+            self.assertEqual(len(tx_log), 2, tx_log)
+            self.assertTrue(all(not tripped_at_send for _t, tripped_at_send in tx_log), tx_log)
+            self.assertEqual(u3_res_box[0].used_fallback, "superseded")
+            self.assertIn("HTTP 400 (content_policy)", u2_res_box[0].warning)
+
+            # Same shared-abort is_cancelled propagation for _ObservingAsrProxy during ASR backoff
+            asr_cb = e2e_mod._SharedPolicyAbort()
+            asr_in_backoff = _threading.Event()
+            asr_tripped_ev = _threading.Event()
+            asr_attempts: list[bool] = []
+
+            class _RetryAsr(_BaseAsr):
+                provider_name = "dashscope"
+
+                def __init__(self) -> None:
+                    super().__init__(
+                        _Cfg(),
+                        _res_creds(_Cfg(), {}),
+                        sleep_fn=self._backoff_sleep,
+                    )
+
+                def _backoff_sleep(self, _s: float) -> None:
+                    asr_in_backoff.set()
+                    asr_tripped_ev.wait(timeout=5.0)
+
+                def transcribe(self, wav_bytes: bytes, context=None, *, is_cancelled=None, cancel_token=None) -> AsrResult:
+                    del wav_bytes, context
+
+                    def _attempt(_rem: float) -> str:
+                        asr_attempts.append(asr_cb.snapshot()[0])
+                        raise _AsrErr("HTTP 503 transient", retry_kind="transient", request_sent=True)
+
+                    _txt, _ret, cancelled = self._execute_with_retry(
+                        deadline=self.clock_fn() + 30.0,
+                        pacer_key="",
+                        is_cancelled=is_cancelled,
+                        attempt_fn=_attempt,
+                        cancel_token=cancel_token,
+                    )
+                    return AsrResult(text="" if cancelled else _txt, provider="dashscope", model="qwen3", latency_ms=1)
+
+            asr_retry_proxy = e2e_mod._ObservingAsrProxy(_RetryAsr(), policy_abort=asr_cb)
+            asr_out: list[AsrResult] = []
+
+            def _run_asr_u3() -> None:
+                asr_out.append(asr_retry_proxy.transcribe(b"u3"))
+
+            t_asr = _threading.Thread(target=_run_asr_u3)
+            t_asr.start()
+            self.assertTrue(asr_in_backoff.wait(timeout=5.0))
+            asr_cb.trip("stage2", "content_policy")
+            asr_tripped_ev.set()
+            t_asr.join(timeout=5.0)
+            self.assertFalse(t_asr.is_alive())
+            self.assertEqual(asr_attempts, [False])
+            self.assertEqual(asr_out[0].text, "")
 
             # Scenario 3: C5 replay_targets (2 host recordings), S1 (seq 4) trips -> S2 skipped, exit 3
             rc3, out3, err3, _d3, rs3, _obs3 = _run_e2e_scenario(

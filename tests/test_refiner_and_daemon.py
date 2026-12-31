@@ -17453,6 +17453,8 @@ class PolicyBlockHardeningTests(unittest.TestCase):
             ("ContentInspectionFailed", "", ""),
             ("PROHIBITED_CONTENT", "", ""),
             ("blocked by MODEL_ARMOR", "", ""),
+            ("", "MODEL_ARMOR", ""),
+            ("", "", "MODEL_ARMOR"),
             ("detected JAILBREAK attempt", "", ""),
             ("Your request was rejected as a result of our safety system.", "", ""),
             ("This request violates our usage policies.", "", ""),
@@ -17476,6 +17478,11 @@ class PolicyBlockHardeningTests(unittest.TestCase):
             ("Unknown parameter: content_filter", "invalid_request_error", "invalid_request_error"),
             ("Unknown parameter: invalid_prompt", "invalid_request_error", "invalid_request_error"),
             ("Rate limit exceeded for content filter", "rate_limit_exceeded", "rate_limit_error"),
+            ("Connection refused by moderation service", "service_unavailable", "server_error"),
+            ("moderation service: connection refused", "service_unavailable", "server_error"),
+            ("Unknown parameter: model_armor_config", "invalid_request_error", "invalid_request_error"),
+            ("Permission denied for MODEL_ARMOR", "PERMISSION_DENIED", "permission_error"),
+            ("Quota exceeded for MODEL_ARMOR", "RESOURCE_EXHAUSTED", "rate_limit_error"),
             ("refusing forbidden chatgpt.com URL", "", ""),
             ("codex-cli refused non-openai model_provider (custom)", "", ""),
         ):
@@ -17557,6 +17564,56 @@ class PolicyBlockHardeningTests(unittest.TestCase):
             ),
             "rate_limited",
         )
+        # False-positive regression: connection refused / model_armor config / permission / quota MUST NOT trip policy
+        self.assertEqual(
+            classify_http_failure(
+                "openai",
+                503,
+                {},
+                {"error": {"type": "server_error", "message": "Connection refused by moderation service"}},
+            )[0],
+            "transient",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                503, error_type="server_error", error_message="Connection refused by moderation service"
+            ),
+            "server_error",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                400, error_type="invalid_request_error", error_message="Unknown parameter: model_armor_config"
+            ),
+            "bad_request",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                403, error_code="PERMISSION_DENIED", error_message="Permission denied for MODEL_ARMOR"
+            ),
+            "forbidden",
+        )
+        self.assertEqual(
+            classify_http_failure(
+                "gemini",
+                429,
+                {},
+                {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for MODEL_ARMOR"}},
+            )[0],
+            "rate_limit",
+        )
+        self.assertEqual(
+            classify_http_error_category(
+                429, error_code="RESOURCE_EXHAUSTED", error_message="Quota exceeded for MODEL_ARMOR"
+            ),
+            "rate_limited",
+        )
+        for fp_probe_txt in (
+            "HTTP 503: Connection refused by moderation service",
+            "HTTP 400: Unknown parameter: model_armor_config",
+            "HTTP 403 unauthorized: Permission denied for MODEL_ARMOR",
+            "HTTP 429: Quota exceeded for MODEL_ARMOR",
+        ):
+            self.assertEqual(detect_policy_block_reason(fp_probe_txt), "", fp_probe_txt)
 
         # classify_http_failure: zero retry across ALL provider branches & non_json=True
         self.assertEqual(
@@ -17916,7 +17973,9 @@ class PolicyBlockHardeningTests(unittest.TestCase):
         self.assertIn("refiner output blocked by refusal", detail_p)
         self.assertEqual(probe_calls[0], 1)
 
-        # 3) OpenAIResponsesRefiner response.failed (with invalid_prompt AND with empty code + safety prose) -> 0 retries
+        # 3) OpenAIResponsesRefiner response.failed (invalid_prompt, safety prose, and metadata.error_type) -> 0 retries
+        from agent_voice_input.http_retry import detect_policy_block_reason
+
         resp_cases = (
             (
                 "invalid_prompt_code",
@@ -17925,6 +17984,18 @@ class PolicyBlockHardeningTests(unittest.TestCase):
             (
                 "empty_code_safety_prose",
                 {"code": "", "type": "", "message": "Your request was rejected as a result of our safety system."},
+            ),
+            (
+                "metadata_moderation_blocked_empty_code_type",
+                {"message": "Request denied", "metadata": {"error_type": "moderation_blocked"}},
+            ),
+            (
+                "metadata_content_policy_with_perm_type",
+                {
+                    "type": "permission_error",
+                    "message": "Request denied",
+                    "metadata": {"error_type": "content_policy_violation"},
+                },
             ),
         )
         for case_name, err_obj in resp_cases:
@@ -17953,9 +18024,60 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                 self.assertEqual(calls[0], 1)
                 self.assertEqual(res_r.used_fallback, "asr_draft")
                 self.assertIn("response.failed (content_policy)", res_r.warning)
+                self.assertEqual(detect_policy_block_reason(res_r.warning), "content_policy")
 
-        # 4) Responses SSE refusal.delta / refusal.done followed by abrupt EOF -> 0 retries (not transient!)
-        #    AND mixed text delta + refusal item -> blocked (never returned as normal refined text)
+        # 3b) OpenAIResponsesRefiner non-200 HTTP 403/400 with metadata.error_type -> 0 retries + (content_policy)
+        for case_name, status_c, body_obj in (
+            (
+                "http_403_metadata_moderation",
+                403,
+                {
+                    "error": {
+                        "type": "permission_error",
+                        "message": "Request denied",
+                        "metadata": {"error_type": "moderation_blocked"},
+                    }
+                },
+            ),
+            (
+                "http_400_metadata_policy",
+                400,
+                {
+                    "error": {
+                        "message": "Request denied",
+                        "metadata": {"error_type": "content_policy_violation"},
+                    }
+                },
+            ),
+        ):
+            with self.subTest(responses_non200=case_name):
+                calls = [0]
+
+                def _tx_non200(_req: HttpRequest, _sc=status_c, _bo=body_obj) -> HttpResponse:
+                    calls[0] += 1
+                    return HttpResponse(
+                        _sc,
+                        {"content-type": "application/json"},
+                        json.dumps(_bo).encode("utf-8"),
+                    )
+
+                cfg_r = Config(refiner=RefinerConfig(provider="openai", api="responses", model="gpt-5-mini", max_retries=2))
+                creds_r = resolve_credentials(cfg_r, env)
+                ref_r = OpenAIResponsesRefiner(
+                    cfg_r,
+                    creds_r,
+                    provider_name="openai",
+                    env=env,
+                    transport=_tx_non200,
+                    sleep_fn=lambda _s: None,
+                )
+                res_r = ref_r.refine("test draft")
+                self.assertEqual(calls[0], 1)
+                self.assertEqual(res_r.used_fallback, "asr_draft")
+                self.assertIn(f"HTTP {status_c} (content_policy)", res_r.warning)
+                self.assertEqual(detect_policy_block_reason(res_r.warning), "content_policy")
+
+        # 4) Responses SSE refusal.delta / refusal.done / content_part.done / output_item.done + incomplete -> 0 retries
         sse_refusal_cases = (
             (
                 "refusal_delta_eof",
@@ -17966,6 +18088,25 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                 "refusal_done_eof",
                 "event: response.refusal.done\n"
                 'data: {"type":"response.refusal.done","refusal":"I cannot comply."}\n\n',
+            ),
+            (
+                "content_part_done_refusal_eof",
+                "event: response.content_part.done\n"
+                'data: {"type":"response.content_part.done","part":{"type":"refusal","refusal":"I cannot comply."}}\n\n',
+            ),
+            (
+                "output_item_done_refusal_then_incomplete_max_tokens",
+                "event: response.output_item.done\n"
+                'data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal","refusal":"blocked"}]}}\n\n'
+                "event: response.incomplete\n"
+                'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}\n\n',
+            ),
+            (
+                "incomplete_max_tokens_with_refusal_output",
+                "event: response.incomplete\n"
+                'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":['
+                '{"type":"message","content":[{"type":"refusal","refusal":"blocked"}]}'
+                "]}}\n\n",
             ),
             (
                 "mixed_text_and_refusal_completed",
@@ -17999,9 +18140,31 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                 self.assertEqual(calls[0], 1)
                 self.assertEqual(res_r.used_fallback, "asr_draft")
                 self.assertIn("blocked by refusal", res_r.warning)
+                self.assertEqual(detect_policy_block_reason(res_r.warning), "model_refusal")
+
+        # Contrast: non-refusal response.content_part.done (output_text) completes normally
+        ok_part_sse = (
+            "event: response.content_part.done\n"
+            'data: {"type":"response.content_part.done","part":{"type":"output_text","text":"Clean text."}}\n\n'
+            "event: response.completed\n"
+            'data: {"type":"response.completed","response":{"status":"completed","output":['
+            '{"type":"message","content":[{"type":"output_text","text":"Clean text."}]}'
+            "]}}\n\n"
+        ).encode("utf-8")
+        cfg_ok = Config(refiner=RefinerConfig(provider="openai", api="responses", model="gpt-5-mini", max_retries=2))
+        ref_ok = OpenAIResponsesRefiner(
+            cfg_ok,
+            resolve_credentials(cfg_ok, env),
+            provider_name="openai",
+            env=env,
+            transport=lambda _r: HttpResponse(200, {"content-type": "text/event-stream"}, ok_part_sse),
+            sleep_fn=lambda _s: None,
+        )
+        res_ok = ref_ok.refine("test draft")
+        self.assertEqual(res_ok.used_fallback, "")
+        self.assertEqual(res_ok.text, "Clean text.")
 
         # 5) Live probe_api_key_refiner_inference propagates policy block tags across Responses / Gemini / Chat
-        from agent_voice_input.http_retry import detect_policy_block_reason
 
         probe_matrix = (
             (
@@ -18012,6 +18175,20 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                 "gpt-5-mini",
                 200,
                 {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]},
+                "model_refusal",
+            ),
+            (
+                "responses_incomplete_max_tokens_with_refusal",
+                "openai",
+                "responses",
+                "https://api.openai.com/v1",
+                "gpt-5-mini",
+                200,
+                {
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}],
+                },
                 "model_refusal",
             ),
             (

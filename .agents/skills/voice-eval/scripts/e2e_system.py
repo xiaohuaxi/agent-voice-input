@@ -1035,6 +1035,7 @@ class _ObservingAsrProxy(BaseAsrProvider):
             err_msg = self.fail_error_msg
         if err_msg:
             raise RuntimeError(err_msg)
+        eff_is_cancelled = is_cancelled
         if self._policy_abort is not None:
             tripped, _, reason = self._policy_abort.snapshot()
             if tripped:
@@ -1042,11 +1043,18 @@ class _ObservingAsrProxy(BaseAsrProvider):
                     f"E2E policy circuit breaker short-circuit ({reason})",
                     retry_kind="never",
                 )
+            policy_abort = self._policy_abort
+            orig_cancel = is_cancelled
+
+            def _asr_is_cancelled() -> bool:
+                return bool(policy_abort.snapshot()[0] or (callable(orig_cancel) and orig_cancel()))
+
+            eff_is_cancelled = _asr_is_cancelled
         try:
             res = self._inner.transcribe(
                 wav_bytes,
                 context=context,
-                is_cancelled=is_cancelled,
+                is_cancelled=eff_is_cancelled,
                 cancel_token=cancel_token,
             )
         except AsrError as exc:
@@ -1097,7 +1105,15 @@ class _ObservingRefinerProxy:
                 used_fallback="policy_circuit_breaker",
                 warning=f"E2E policy circuit breaker short-circuit ({reason})",
             )
-        res = self._inner.refine(draft, *args, **kwargs)
+        policy_abort = self._policy_abort
+        orig_cancel = kwargs.get("is_cancelled")
+
+        def _ref_is_cancelled() -> bool:
+            return bool(policy_abort.snapshot()[0] or (callable(orig_cancel) and orig_cancel()))
+
+        call_kwargs = dict(kwargs)
+        call_kwargs["is_cancelled"] = _ref_is_cancelled
+        res = self._inner.refine(draft, *args, **call_kwargs)
         if (
             isinstance(res, RefinerResult)
             and res.used_fallback

@@ -1323,8 +1323,16 @@ def _codex_collect_policy_error_fields(
                 types.append(mt)
         for mk in ("message", "detail", "additionalDetails"):
             mv = cur.get(mk)
-            if isinstance(mv, str) and mv.strip():
-                msgs.append(mv.strip())
+            if isinstance(mv, str) and (ms := mv.strip()):
+                if ms.startswith("{"):
+                    try:
+                        parsed_mv = json.loads(ms)
+                    except ValueError:
+                        parsed_mv = None
+                    if isinstance(parsed_mv, Mapping):
+                        queue_objs.append(parsed_mv)
+                        continue
+                msgs.append(ms)
         nested_err = cur.get("error")
         if isinstance(nested_err, Mapping):
             queue_objs.append(nested_err)

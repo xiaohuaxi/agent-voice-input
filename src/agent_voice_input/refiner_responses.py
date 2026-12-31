@@ -253,6 +253,12 @@ def _classify_stream_error_event(
 ) -> _RefinerAttemptError:
     if ev_type == "response.incomplete":
         resp_obj = ev.get("response")
+        if isinstance(resp_obj, Mapping):
+            _, saw_refusal = _extract_message_items_text(resp_obj.get("output"))
+            if saw_refusal:
+                return _RefinerAttemptError(
+                    "Responses output blocked by refusal", retry_kind="never"
+                )
         inc = resp_obj.get("incomplete_details") if isinstance(resp_obj, Mapping) else None
         raw_reason = str(inc.get("reason") or "").strip().lower() if isinstance(inc, Mapping) else ""
         reason = raw_reason if raw_reason in _RESPONSES_INCOMPLETE_REASONS else "unknown"
@@ -271,9 +277,10 @@ def _classify_stream_error_event(
 
     raw_code = str(err_obj.get("code") or "")
     raw_etype = str(err_obj.get("type") or "")
-    code = raw_code.strip()
-    etype = raw_etype.strip()
-    msg = str(err_obj.get("message") or code or etype or ev_type).strip()
+    ext_code, ext_etype, ext_msg = extract_http_error_fields("", {"error": err_obj})
+    code = ext_code or raw_code.strip()
+    etype = ext_etype or raw_etype.strip()
+    msg = ext_msg or code or etype or ev_type
     norm_err = dict(err_obj)
     if code and not etype:
         norm_err["type"] = code
@@ -376,10 +383,10 @@ def _parse_responses_sse_lines(
                 fallback_texts.append(t)
         elif ev_type in ("response.refusal.delta", "response.refusal.done"):
             saw_refusal = True
-            if stream_err is None:
-                stream_err = _RefinerAttemptError(
-                    "Responses output blocked by refusal", retry_kind="never"
-                )
+        elif ev_type == "response.content_part.done":
+            part = ev.get("part")
+            if isinstance(part, Mapping) and str(part.get("type") or "").strip() == "refusal":
+                saw_refusal = True
         elif ev_type == "response.output_item.done":
             if isinstance(it := ev.get("item"), Mapping):
                 txts, ref = _extract_message_items_text([it])
@@ -438,18 +445,18 @@ def _parse_responses_sse_lines(
         ).rstrip("\r\n")
         if not line:
             _flush_event()
-            if stream_err is not None:
+            if saw_refusal or stream_err is not None:
                 break
         elif line.startswith("event:"):
             cur_event_name = line[6:].lstrip(" ")
         elif line.startswith("data:"):
             cur_data_lines.append(line[6:] if line.startswith("data: ") else line[5:])
 
-    if stream_err is not None:
-        raise stream_err
-
     if saw_refusal:
         raise _RefinerAttemptError("Responses output blocked by refusal", retry_kind="never")
+
+    if stream_err is not None:
+        raise stream_err
 
     out_txt = "".join(deltas).strip() or "\n".join(fallback_texts).strip()
     if not saw_completed:
@@ -1320,9 +1327,11 @@ class OpenAIResponsesRefiner(BaseRefiner):
             err_dict, err_msg = _extract_responses_http_error(data, raw_text)
             raw_code = str(err_dict.get("code") or "")
             raw_type = str(err_dict.get("type") or "")
-            err_code = raw_code.strip()
-            err_type = raw_type.strip()
             classify_data = data if "error" in data else {"error": err_dict}
+            ext_code, ext_type, ext_msg = extract_http_error_fields(raw_text, classify_data)
+            err_code = ext_code or raw_code.strip()
+            err_type = ext_type or raw_type.strip()
+            err_msg = err_msg or ext_msg
 
         _ = secrets
         rkind, rafter, is_conc = classify_http_failure(
@@ -1936,6 +1945,13 @@ def _probe_responses_non_streaming(
     resp_status_str = str(data.get("status") or "").strip().lower()
     if resp.status != 200 or non_json or data.get("error") or resp_status_str in ("failed", "incomplete"):
         if not non_json and resp_status_str == "incomplete":
+            _, inc_saw_refusal = _extract_message_items_text(data.get("output"))
+            if inc_saw_refusal:
+                return (
+                    "FAIL",
+                    ms,
+                    f"FAIL ({ms}ms: refiner output blocked by refusal for model '{target_model}')",
+                )
             inc_det = data.get("incomplete_details")
             inc_reason = (
                 str(inc_det.get("reason") or "").strip().lower()

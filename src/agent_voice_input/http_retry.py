@@ -258,16 +258,15 @@ _POLICY_BLOCK_EXACT_MSG_TOKENS: tuple[str, ...] = (
     "datainspectionfailed",
     "contentinspectionfailed",
     "prohibited_content",
-    "model_armor",
     "safety_violation",
 )
 _POLICY_BLOCK_TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _POLICY_BLOCK_PROSE_RE = re.compile(
     r"(?:"
-    r"\b(?:blocked|rejected|filtered|flagged|stopped|refused|disallowed|prohibited|triggered|violat(?:ed|es|ing))\b"
+    r"\b(?:blocked|rejected|filtered|flagged|stopped|(?<!connection[\s_-])refused|disallowed|prohibited|triggered|violat(?:ed|es|ing))\b"
     r"[^.\n;]{0,48}\b(?:content[\s_-]?filter|content[\s_-]?policy|safety(?:\s+(?:system|filter|policy|settings|guidelines))?|moderation|usage\s+polic(?:y|ies)|model[\s_-]?armor|jailbreak)\b"
     r"|\b(?:content[\s_-]?filter|content[\s_-]?policy|safety\s+(?:system|filter|policy)|moderation|model[\s_-]?armor)\b"
-    r"[^.\n;]{0,40}\b(?:blocked|rejected|filtered|flagged|triggered|violat(?:ed|es|ing)|refused)\b"
+    r"[^.\n;]{0,40}\b(?:blocked|rejected|filtered|flagged|triggered|violat(?:ed|es|ing)|(?<!connection[\s_-])refused)\b"
     r"|\b(?:violat(?:ed|es|ing)|breach(?:ed|es|ing)?)\b"
     r"[^.\n;]{0,36}\b(?:usage\s+polic(?:y|ies)|content\s+polic(?:y|ies)|safety\s+polic(?:y|ies)|content\s+management\s+policy)\b"
     r"|\b(?:jailbreak\s+(?:detected|attempt|blocked)|detected\s+jailbreak)\b"

@@ -1371,9 +1371,27 @@ class AgyRefiner(BaseRefiner):
                     _agy_check_filter_and_refusal(["".join(text_chunks), ef])
                     stderr_err = _agy_parse_stderr_error(ef)
                     if stderr_err is not None:
-                        se_code = str(stderr_err.get("code") or stderr_err.get("reason") or "").strip()
-                        se_type = str(stderr_err.get("type") or stderr_err.get("status") or "").strip()
-                        se_msg = str(stderr_err.get("message") or stderr_err.get("detail") or "").strip()
+                        se_code = " ".join(
+                            s
+                            for k in ("code", "reason")
+                            if (v := stderr_err.get(k)) is not None
+                            and not isinstance(v, bool)
+                            and (s := str(v).strip())
+                        )
+                        se_type = " ".join(
+                            s
+                            for k in ("type", "status")
+                            if (v := stderr_err.get(k)) is not None
+                            and not isinstance(v, bool)
+                            and (s := str(v).strip())
+                        )
+                        se_msg = " ".join(
+                            s
+                            for k in ("message", "detail")
+                            if (v := stderr_err.get(k)) is not None
+                            and not isinstance(v, bool)
+                            and (s := str(v).strip())
+                        )
                         _agy_check_filter_and_refusal([se_msg], edata=stderr_err)
                         if is_policy_block_http_error(se_msg, error_code=se_code, error_type=se_type):
                             raise _AgyRpcError(
@@ -1433,12 +1451,24 @@ class AgyRefiner(BaseRefiner):
                     ["".join(text_chunks), raw_msg, edata_msg, edata_resp], edata=edata
                 )
                 edata_code = (
-                    str(edata.get("code") or edata.get("reason") or "").strip()
+                    " ".join(
+                        s
+                        for k in ("code", "reason")
+                        if (v := edata.get(k)) is not None
+                        and not isinstance(v, bool)
+                        and (s := str(v).strip())
+                    )
                     if isinstance(edata, Mapping)
                     else ""
                 )
                 edata_type = (
-                    str(edata.get("type") or edata.get("status") or "").strip()
+                    " ".join(
+                        s
+                        for k in ("type", "status")
+                        if (v := edata.get(k)) is not None
+                        and not isinstance(v, bool)
+                        and (s := str(v).strip())
+                    )
                     if isinstance(edata, Mapping)
                     else ""
                 )
