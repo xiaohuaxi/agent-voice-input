@@ -33,8 +33,10 @@ from agent_voice_input.deferred_paste import (
     ALLOWED_DEFERRED_PASTE_DETAILS,
     PendingDeliveryMailbox,
     _PendingItem,
+    _windows_exact_head_match,
     is_deferred_paste_eligible,
     is_deferred_target_multi_instance,
+    macos_deferred_target_key,
     windows_deferred_target_key,
     windows_probe_matches_target_key,
 )
@@ -4750,33 +4752,47 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
         finally:
             mb_iso2.close()
 
-        # 2b. Astra #2 (both A1 & A2 still live): [A1(bare UUIDv4), A2(agy [#id8])] live -> A3(codex <same UUIDv4>)
-        #     exact_key collides with k_bare, yet has_live_items MUST be False and enqueue MUST NOT silently mix A3 into k_bare!
+        # 2b. Astra #2 & #3 (no fabricated disambiguated keys): [A1(bare UUIDv4), A2(agy [#id8])] live ->
+        #     A3(codex <same UUIDv4>) collides on standard exact_key k_bare -> MUST fail-closed with
+        #     reason=slot_key_conflict, flush evicted/expired logs, return False, and keep [A1, A2] intact!
+        self.assertFalse(hasattr(PendingDeliveryMailbox, "_disambiguated_slot_key"))
         conflict_logs: list[str] = []
-        mb_both = _make_mb(platform_kind="windows", is_paused_fn=lambda: True, log_fn=conflict_logs.append)
+        conflict_mono = {"t": 100.0}
+        conflict_wall = {"t": 1000.0}
+        mb_both = _make_mb(
+            platform_kind="windows",
+            is_paused_fn=lambda: True,
+            log_fn=conflict_logs.append,
+            clock_fn=lambda: conflict_mono["t"],
+            wall_clock_fn=lambda: conflict_wall["t"],
+        )
         try:
+            w_other_exp = ForegroundWindow(hwnd=101, pid=42, process="WindowsTerminal.exe", title="other [#99999999]")
+            self.assertTrue(mb_both.enqueue(origin_win=w_other_exp, text="EXP", seq_id=9, fallback_id=9, shim_instance_id=1, timeout_sec=5))
             self.assertTrue(mb_both.enqueue(origin_win=w_bare, text="A1", seq_id=1, fallback_id=10, shim_instance_id=1, timeout_sec=60))
             self.assertTrue(mb_both.enqueue(origin_win=w_agy_s, text="A2", seq_id=2, fallback_id=11, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+            conflict_mono["t"] = 110.0
+            conflict_wall["t"] = 1010.0
             # Exact-key lookup must still validate all live items -> False for codex!
             self.assertFalse(mb_both.has_live_items(k_codex_u, origin_win=w_codex_u))
-            # Enqueue creates a CLI-disambiguated isolated slot rather than mixing into k_bare
-            self.assertTrue(mb_both.enqueue(origin_win=w_codex_u, text="A3", seq_id=3, fallback_id=12, shim_instance_id=1, timeout_sec=60))
-            k_codex_disamb = (*k_bare[:-1], (k_bare[-1][0], k_bare[-1][1], "codex"))
+            # Re-add short-lived unrelated item to verify slot_key_conflict flushes evicted_logs
+            self.assertTrue(mb_both.enqueue(origin_win=w_other_exp, text="EXP2", seq_id=10, fallback_id=19, shim_instance_id=1, timeout_sec=5))
+            conflict_mono["t"] = 120.0
+            conflict_wall["t"] = 1020.0
+            # Enqueue fails closed on standard exact_key collision (no fabricated variant key in _slots!)
+            self.assertFalse(mb_both.enqueue(origin_win=w_codex_u, text="A3", seq_id=3, fallback_id=12, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(any("seq=3, reason=slot_key_conflict" in ln for ln in conflict_logs))
+            self.assertTrue(any("seq=10, reason=expired" in ln for ln in conflict_logs))
             with mb_both._dp_lock:
-                self.assertEqual(len(mb_both._slots), 2)
+                self.assertEqual(list(mb_both._slots.keys()), [k_bare])
                 self.assertEqual([it.text for it in mb_both._slots[k_bare].items], ["A1", "A2"])
-                self.assertEqual([it.text for it in mb_both._slots[k_codex_disamb].items], ["A3"])
-            # Subsequent codex utterance finds A3's disambiguated slot and preserves FIFO
-            self.assertTrue(mb_both.has_live_items(k_codex_u, origin_win=w_codex_u))
-            self.assertTrue(mb_both.enqueue(origin_win=w_codex_u, text="A4", seq_id=4, fallback_id=13, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
-            with mb_both._dp_lock:
-                self.assertEqual([it.text for it in mb_both._slots[k_codex_disamb].items], ["A3", "A4"])
-            # Un-disambiguatable exact_key conflict (diverging full UUID sharing 20-char prefix, both bare) fails closed
+            # Diverging full UUID sharing 20-char prefix also fails closed on standard exact_key
             w_bare_sib = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=f"proj | {uuid_v4_1_sib}")
             self.assertFalse(mb_both.has_live_items(mb_both.resolve_target_key(w_bare_sib), origin_win=w_bare_sib))
             self.assertFalse(mb_both.enqueue(origin_win=w_bare_sib, text="SIB", seq_id=5, fallback_id=14, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(any("reason=slot_key_conflict" in ln for ln in conflict_logs))
+            self.assertTrue(any("seq=5, reason=slot_key_conflict" in ln for ln in conflict_logs))
             with mb_both._dp_lock:
+                self.assertEqual(list(mb_both._slots.keys()), [k_bare])
                 self.assertEqual([it.text for it in mb_both._slots[k_bare].items], ["A1", "A2"])
         finally:
             mb_both.close()
@@ -4945,6 +4961,280 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             self.assertEqual(mb_mac_e2e.pending_count(), 1)
         finally:
             mb_mac_e2e.close()
+
+    def test_r3_split_token_cli_contract_and_macos_tmux_ax_exemption(self) -> None:
+        """R3 regressions: Path A (bare UUID free-text CLI words), Path B (same-token slot_cli strictness), and macos_tmux AXTitle exemption."""
+        uuid_v7 = "0196abcd-1111-7222-8333-444444444444"
+        uuid_v7_trunc = "0196abcd-1111-7222-8333-44444"
+        uuid_v4_1 = "f1beb941-1111-4222-8333-444444444444"
+        uuid_v4_2 = "f1beb941-9999-4aaa-9bbb-cccccccccccc"
+
+        def _make_mb(
+            *,
+            platform_kind: str,
+            probe_fn=None,
+            deliver_fn=None,
+            is_paused_fn=None,
+            settle_sec: float = 0.0,
+        ) -> PendingDeliveryMailbox:
+            return PendingDeliveryMailbox(
+                platform_kind=platform_kind,
+                deliver_lock=threading.Lock(),
+                probe_fn=probe_fn or (lambda *a, **kw: None),
+                deliver_fn=deliver_fn or (lambda *a, **kw: ("retry_later", False)),
+                root_cancel_token=CancelToken(),
+                is_paused_fn=is_paused_fn,
+                poll_interval_sec=0.008,
+                settle_sec=settle_sec,
+            )
+
+        # 1. Path A (Windows & macOS): same bare UUIDv7 with changing free-text CLI words
+        #    ("proj | fix claude hook | <UUIDv7>" -> "proj | fix codex hook | <UUIDv7>") MUST stay in one slot & match probes!
+        title_claude_v7 = f"proj | fix claude hook | {uuid_v7}"
+        title_codex_v7 = f"proj | fix codex hook | {uuid_v7}"
+        title_codex_v7_trunc = f"proj | fix codex hook | {uuid_v7_trunc}..."
+
+        for kind in ("windows", "macos"):
+            with self.subTest(path_a_kind=kind):
+                if kind == "windows":
+                    w1 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=title_claude_v7)
+                    w2 = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=title_codex_v7)
+                    away_p = _probe_res(app_pid=99, hwnd=999, process="notepad.exe", title="Notes", key_down_count=1, key_count_available=True)
+                    back_p = _probe_res(
+                        app_pid=42, hwnd=100, process="WindowsTerminal.exe",
+                        title=title_codex_v7_trunc, key_down_count=1, key_count_available=True,
+                    )
+                    k1 = windows_deferred_target_key(w1)
+                    k2 = windows_deferred_target_key(w2)
+                    assert k1 is not None and k2 is not None
+                    self.assertEqual(k1, k2)
+                    self.assertTrue(windows_probe_matches_target_key(back_p, k1))
+                    self.assertTrue(windows_probe_matches_target_key(back_p, k1, origin_win=w1))
+                    self.assertTrue(windows_probe_matches_target_key(back_p, k1, origin_wins=(w1, w2)))
+                    self.assertTrue(_windows_exact_head_match(title_codex_v7, k1, w1))
+                else:
+                    w1 = _ghostty_win(title=title_claude_v7, raw_ax_title=title_claude_v7)
+                    w2 = _ghostty_win(title=title_codex_v7, raw_ax_title=title_codex_v7)
+                    away_p = _probe_res(bundle_id="com.apple.Safari", hwnd=999, key_down_count=1, key_count_available=True)
+                    back_p = _probe_res(
+                        bundle_id="com.mitchellh.ghostty", hwnd=101,
+                        title=title_codex_v7_trunc, key_down_count=1, key_count_available=True,
+                    )
+                    k1 = macos_deferred_target_key(w1)
+                    k2 = macos_deferred_target_key(w2)
+                    assert k1 is not None and k2 is not None
+                    self.assertEqual(k1, k2)
+
+                st = {"back": False}
+                paused = {"v": True}
+                delivered: list[str] = []
+                done = threading.Event()
+
+                def _deliver_a(txt, _win, _deliv=delivered, _done=done, _k=kind, **_kw):
+                    _deliv.append(txt)
+                    if len(_deliv) >= 2:
+                        _done.set()
+                    return ("pasted", _k == "windows")
+
+                mb = _make_mb(
+                    platform_kind=kind,
+                    probe_fn=lambda *a, _st=st, _bp=back_p, _ap=away_p, **kw: _bp if _st["back"] else _ap,
+                    deliver_fn=_deliver_a,
+                    is_paused_fn=lambda _p=paused: _p["v"],
+                )
+                try:
+                    if kind == "macos":
+                        # Initial same-window classification treats bare UUIDv7 free-text CLI change as same_window
+                        st["back"] = True
+                        self.assertEqual(mb._classify_macos_window_state(w1, 1), ("", "", "", "same_window"))
+                        st["back"] = False
+                    self.assertTrue(mb.enqueue(origin_win=w1, text="V1", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+                    # Same session -> has_live_items True (zero FIFO line-jump!) and merges into the single slot
+                    self.assertTrue(mb.has_live_items(k2, origin_win=w2))
+                    self.assertTrue(mb.enqueue(origin_win=w2, text="V2", seq_id=2, fallback_id=2, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+                    with mb._dp_lock:
+                        self.assertEqual(list(mb._slots.keys()), [k1])
+                        self.assertEqual([it.text for it in mb._slots[k1].items], ["V1", "V2"])
+                        head_it = mb._slots[k1].items[0]
+                    if kind == "macos":
+                        self.assertEqual(mb._select_macos_slot_for_probe(back_p, [(k1, head_it, "away", "")], slot_wins={k1: (w1, w2)}), k1)
+                        self.assertEqual(mb._probe_matches_slot(back_p, k1, head_it, "away", ""), (True, ""))
+                    st["back"] = True
+                    paused["v"] = False
+                    mb.wake()
+                    self.assertTrue(done.wait(timeout=3.0))
+                    self.assertEqual(delivered, ["V1", "V2"])
+                finally:
+                    mb.close()
+
+        # 2. Path B (Windows & macOS): same token with different slot_cli MUST stay isolated & never merge/mismatch:
+        #    (a) "repo [#a1b2c3d4]" vs "agy [#a1b2c3d4]" (100% aligned with win_shim.ps1:377)
+        #    (b) "proj [claude:#<uuid>]" vs "proj | <uuid>" (and "proj | fix claude hook | <uuid>")
+        path_b_pairs = (
+            ("short_untagged_vs_agy", "repo [#a1b2c3d4]", "agy [#a1b2c3d4]"),
+            ("explicit_claude_vs_bare_uuid", f"proj [claude:#{uuid_v7}]", f"proj | {uuid_v7}"),
+            ("explicit_claude_vs_bare_claude_word", f"proj [claude:#{uuid_v7}]", f"proj | fix claude hook | {uuid_v7}"),
+        )
+        for label, title_a, title_b in path_b_pairs:
+            with self.subTest(path_b_win=label):
+                wa = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=title_a)
+                wb = ForegroundWindow(hwnd=100, pid=42, process="WindowsTerminal.exe", title=title_b)
+                ka = windows_deferred_target_key(wa)
+                kb = windows_deferred_target_key(wb)
+                assert ka is not None and kb is not None
+                self.assertNotEqual(ka, kb)
+                pa = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=title_a, key_down_count=1, key_count_available=True)
+                pb = _probe_res(app_pid=42, hwnd=100, process="WindowsTerminal.exe", title=title_b, key_down_count=1, key_count_available=True)
+                # Strict bidirectional probe rejection (with origin_win, origin_wins, and anchor-only)
+                self.assertFalse(windows_probe_matches_target_key(pb, ka))
+                self.assertFalse(windows_probe_matches_target_key(pb, ka, origin_win=wa))
+                self.assertFalse(windows_probe_matches_target_key(pb, ka, origin_wins=(wa,)))
+                self.assertFalse(windows_probe_matches_target_key(pa, kb))
+                self.assertFalse(windows_probe_matches_target_key(pa, kb, origin_win=wb))
+                self.assertFalse(windows_probe_matches_target_key(pa, kb, origin_wins=(wb,)))
+
+                win_deliv: list[str] = []
+                win_b_done = threading.Event()
+                win_paused = {"v": True}
+
+                def _deliv_b(txt, _win, _d=win_deliv, _ev=win_b_done, **_kw):
+                    _d.append(txt)
+                    if txt == "B":
+                        _ev.set()
+                    return ("pasted", True)
+
+                mb_w = _make_mb(
+                    platform_kind="windows",
+                    probe_fn=lambda *a, _pb=pb, **kw: _pb,
+                    deliver_fn=_deliv_b,
+                    is_paused_fn=lambda _p=win_paused: _p["v"],
+                )
+                try:
+                    self.assertTrue(mb_w.enqueue(origin_win=wa, text="A", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+                    self.assertFalse(mb_w.has_live_items(kb, origin_win=wb))
+                    self.assertTrue(mb_w.enqueue(origin_win=wb, text="B", seq_id=2, fallback_id=2, shim_instance_id=1, timeout_sec=60))
+                    with mb_w._dp_lock:
+                        self.assertEqual(set(mb_w._slots.keys()), {ka, kb})
+                    # Focusing title_b delivers ONLY B without being head-of-line blocked by A!
+                    win_paused["v"] = False
+                    mb_w.wake()
+                    self.assertTrue(win_b_done.wait(timeout=3.0))
+                    self.assertEqual(win_deliv, ["B"])
+                    self.assertEqual(mb_w.pending_count(), 1)
+                finally:
+                    mb_w.close()
+
+            with self.subTest(path_b_macos=label):
+                ga = _ghostty_win(title=title_a, raw_ax_title=title_a)
+                gb = _ghostty_win(title=title_b, raw_ax_title=title_b)
+                ka_m = macos_deferred_target_key(ga)
+                kb_m = macos_deferred_target_key(gb)
+                assert ka_m is not None and kb_m is not None
+                self.assertNotEqual(ka_m, kb_m)
+                pb_m = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=title_b, key_down_count=1, key_count_available=True)
+                mb_m = _make_mb(
+                    platform_kind="macos",
+                    probe_fn=lambda *a, _pb=pb_m, **kw: _pb,
+                    is_paused_fn=lambda: True,
+                )
+                try:
+                    mode_m, away_m, _, fatal_m = mb_m._classify_macos_window_state(ga, 1)
+                    self.assertEqual((mode_m, away_m, fatal_m), ("same_window_away", title_b, ""))
+                    self.assertTrue(mb_m.enqueue(origin_win=ga, text="A", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+                    self.assertFalse(mb_m.has_live_items(kb_m, origin_win=gb))
+                    self.assertTrue(mb_m.enqueue(origin_win=gb, text="B", seq_id=2, fallback_id=2, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+                    with mb_m._dp_lock:
+                        self.assertEqual(set(mb_m._slots.keys()), {ka_m, kb_m})
+                        ia_m = mb_m._slots[ka_m].items[0]
+                        ib_m = mb_m._slots[kb_m].items[0]
+                    # Mismatched slot alone is rejected; when both exist, only the matching slot is picked
+                    self.assertIsNone(mb_m._select_macos_slot_for_probe(pb_m, [(ka_m, ia_m, "away", "")], slot_wins={ka_m: (ga,)}))
+                    self.assertEqual(mb_m._probe_matches_slot(pb_m, ka_m, ia_m, "away", ""), (False, ""))
+                    self.assertEqual(
+                        mb_m._select_macos_slot_for_probe(pb_m, [(ka_m, ia_m, "away", ""), (kb_m, ib_m, "away", "")], slot_wins={ka_m: (ga,), kb_m: (gb,)}),
+                        kb_m,
+                    )
+                    self.assertEqual(mb_m._probe_matches_slot(pb_m, kb_m, ib_m, "away", ""), (True, ""))
+                finally:
+                    mb_m.close()
+
+        # 3. Opus #1: macos_tmux slots are exempt from outer AXTitle hard rejection
+        #    (stale/adjacent-pane outer AXTitle must never block delivery; real tmux pane identity verifies).
+        t_p3 = _terminal_tmux_win(tmux_pane="%3", title="agy [#a1b2c3d4]", raw_ax_title="stale-outer")
+        t_p4 = _terminal_tmux_win(tmux_pane="%4", title="codex [#deadbeef]", raw_ax_title="stale-outer")
+        t_u1 = _terminal_tmux_win(tmux_pane="%5", title=f"agy --conversation={uuid_v4_1}", raw_ax_title="stale-outer")
+        t_u2 = _terminal_tmux_win(tmux_pane="%6", title=f"agy --conversation={uuid_v4_2}", raw_ax_title="stale-outer")
+        kt3 = macos_deferred_target_key(t_p3)
+        kt4 = macos_deferred_target_key(t_p4)
+        ktu1 = macos_deferred_target_key(t_u1)
+        ktu2 = macos_deferred_target_key(t_u2)
+        assert kt3 and kt4 and ktu1 and ktu2
+
+        p_foreign_tmux = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, title="claude [#99999999]", key_down_count=1, key_count_available=True)
+        p_match_p4_tmux = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, title="codex [#deadbeef]", key_down_count=1, key_count_available=True)
+        p_amb_short_tmux = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, title="agy [#f1beb941]", key_down_count=1, key_count_available=True)
+
+        tmux_phase = {"back": False}
+        tmux_delivered: list[tuple[str, str]] = []
+        tmux_done = threading.Event()
+
+        def _tmux_probe(*_a, **_kw):
+            if not tmux_phase["back"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=999, key_down_count=1, key_count_available=True)
+            return p_foreign_tmux
+
+        def _tmux_deliver(txt, win, **_kw):
+            tmux_delivered.append((win.tmux_pane, txt))
+            tmux_done.set()
+            return ("pasted", False)
+
+        mb_tmux = _make_mb(platform_kind="macos", probe_fn=_tmux_probe, deliver_fn=_tmux_deliver)
+        try:
+            self.assertTrue(mb_tmux.enqueue(origin_win=t_p3, text="TMUX-P3", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60))
+            with mb_tmux._dp_lock:
+                it3 = mb_tmux._slots[kt3].items[0]
+            it4 = _PendingItem(2, t_p4, "TMUX-P4", 2, 1, 100.0, 100.0, 0.0)
+            itu1 = _PendingItem(3, t_u1, "TMUX-U1", 3, 1, 100.0, 100.0, 0.0)
+            itu2 = _PendingItem(4, t_u2, "TMUX-U2", 4, 1, 100.0, 100.0, 0.0)
+            # Single macos_tmux slot with foreign outer AXTitle token is NOT rejected by either selector or probe check
+            self.assertEqual(mb_tmux._select_macos_slot_for_probe(p_foreign_tmux, [(kt3, it3, "away", "")], slot_wins={kt3: (t_p3,)}), kt3)
+            self.assertEqual(mb_tmux._probe_matches_slot(p_foreign_tmux, kt3, it3, "away", ""), (True, ""))
+            # Two macos_tmux slots: matching outer AXTitle still acts as a non-blocking priority hint,
+            # while a stale third token or ambiguous 8-hex outer AXTitle never hard-rejects to None
+            self.assertEqual(
+                mb_tmux._select_macos_slot_for_probe(p_match_p4_tmux, [(kt3, it3, "away", ""), (kt4, it4, "away", "")], slot_wins={kt3: (t_p3,), kt4: (t_p4,)}),
+                kt4,
+            )
+            self.assertEqual(
+                mb_tmux._select_macos_slot_for_probe(p_foreign_tmux, [(kt3, it3, "away", ""), (kt4, it4, "away", "")], slot_wins={kt3: (t_p3,), kt4: (t_p4,)}),
+                kt3,
+            )
+            self.assertEqual(
+                mb_tmux._select_macos_slot_for_probe(p_amb_short_tmux, [(ktu1, itu1, "away", ""), (ktu2, itu2, "away", "")], slot_wins={ktu1: (t_u1,), ktu2: (t_u2,)}),
+                ktu1,
+            )
+            # End-to-end delivery succeeds even when outer AXTitle carries a stale/foreign pane token
+            tmux_phase["back"] = True
+            mb_tmux.wake()
+            self.assertTrue(tmux_done.wait(timeout=3.0))
+            self.assertEqual(tmux_delivered, [("%3", "TMUX-P3")])
+        finally:
+            mb_tmux.close()
+
+        # Contrast: non-tmux macos_ghostty slot with foreign outer AXTitle token IS still rejected
+        g_agy = _ghostty_win(title="agy [#a1b2c3d4]", raw_ax_title="agy [#a1b2c3d4]")
+        kg_agy = macos_deferred_target_key(g_agy)
+        assert kg_agy is not None
+        p_foreign_ghostty = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="claude [#99999999]", key_down_count=1, key_count_available=True)
+        mb_gh = _make_mb(platform_kind="macos", is_paused_fn=lambda: True)
+        try:
+            self.assertTrue(mb_gh.enqueue(origin_win=g_agy, text="GH", seq_id=1, fallback_id=1, shim_instance_id=1, timeout_sec=60, force_same_slot=True))
+            with mb_gh._dp_lock:
+                igh = mb_gh._slots[kg_agy].items[0]
+            self.assertIsNone(mb_gh._select_macos_slot_for_probe(p_foreign_ghostty, [(kg_agy, igh, "away", "")], slot_wins={kg_agy: (g_agy,)}))
+            self.assertEqual(mb_gh._probe_matches_slot(p_foreign_ghostty, kg_agy, igh, "away", ""), (False, ""))
+        finally:
+            mb_gh.close()
 
 
 if __name__ == "__main__":

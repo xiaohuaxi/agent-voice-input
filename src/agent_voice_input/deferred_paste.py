@@ -91,21 +91,35 @@ def _slot_cli(hint: TitleHint) -> str:
     return (hint.cli or "").strip().lower()
 
 
-def _origin_token_and_cli(win: ForegroundWindow | None) -> tuple[str, str]:
+def _title_token_and_cli(raw: str) -> tuple[str, str, str]:
+    if raw and (hint := parse_window_title_hint(raw)) is not None:
+        return hint.session_token.strip().lower(), _slot_cli(hint), extract_effective_title_cli(raw)
+    return "", "", ""
+
+
+def _origin_token_and_cli(win: ForegroundWindow | None) -> tuple[str, str, str]:
     if win is None:
-        return "", ""
+        return "", "", ""
     for raw in (win.title, win.raw_ax_title):
-        if raw and (hint := parse_window_title_hint(raw)) is not None:
-            return hint.session_token.strip().lower(), extract_effective_title_cli(raw)
-    return "", ""
+        tok, slot_cli, eff_cli = _title_token_and_cli(raw)
+        if tok:
+            return tok, slot_cli, eff_cli
+    return "", "", ""
 
 
-def _origin_effective_cli(win: ForegroundWindow | None) -> str:
-    return _origin_token_and_cli(win)[1]
-
-
-def _guard_tokens_and_cli_compatible(tok_a: str, tok_b: str, cli_a: str, cli_b: str) -> bool:
-    return session_tokens_equivalent_for_guard(tok_a, tok_b) and not (cli_a and cli_b and cli_a != cli_b)
+def _guard_tokens_and_cli_compatible(
+    tok_a: str,
+    tok_b: str,
+    slot_cli_a: str,
+    slot_cli_b: str,
+    eff_cli_a: str,
+    eff_cli_b: str,
+) -> bool:
+    if session_tokens_match(tok_a, tok_b):
+        return slot_cli_a == slot_cli_b
+    return session_tokens_equivalent_for_guard(tok_a, tok_b) and not (
+        eff_cli_a and eff_cli_b and eff_cli_a != eff_cli_b
+    )
 
 
 def _is_tokenized_target_key(key: TargetKey) -> bool:
@@ -118,18 +132,22 @@ def _slot_live_items_compatible(
     live_items: Iterable[_PendingItem],
     slot_key: TargetKey,
     target_tok: str,
-    target_cli: str,
+    target_slot_cli: str,
+    target_eff_cli: str,
 ) -> bool:
-    """Return True iff every live item in a tokenized slot is compatible with ``(target_tok, target_cli)``."""
+    """Return True iff every live item in a tokenized slot is compatible with the target identity."""
     has_anchor = _is_tokenized_target_key(slot_key)
     fallback_tok = slot_key[-1][0] if has_anchor else ""
     fallback_cli = slot_key[-1][2] if has_anchor else ""
     matched_any = False
     for it in live_items:
         matched_any = True
-        it_tok, it_cli = _origin_token_and_cli(it.origin_win)
-        eff_tok, eff_cli = (it_tok, it_cli) if it_tok else (fallback_tok, fallback_cli)
-        if not _guard_tokens_and_cli_compatible(eff_tok, target_tok, eff_cli, target_cli):
+        it_tok, it_slot_cli, it_eff_cli = _origin_token_and_cli(it.origin_win)
+        if not it_tok:
+            it_tok, it_slot_cli, it_eff_cli = fallback_tok, fallback_cli, fallback_cli
+        if not _guard_tokens_and_cli_compatible(
+            it_tok, target_tok, it_slot_cli, target_slot_cli, it_eff_cli, target_eff_cli
+        ):
             return False
     return matched_any
 
@@ -261,12 +279,10 @@ def _windows_exact_head_match(
     probe_title: str, key: TargetKey, head_win: ForegroundWindow
 ) -> bool:
     cur_anchor = _windows_slot_anchor(extract_windows_title_anchor(probe_title))
-    head_anchor = _windows_slot_anchor(extract_windows_title_anchor(head_win.title))
-    if cur_anchor != (key[4], key[5]) or head_anchor != cur_anchor:
-        return False
-    if cur_anchor[0] == "tok":
-        return extract_effective_title_cli(head_win.title) == extract_effective_title_cli(probe_title)
-    return True
+    return (
+        cur_anchor == (key[4], key[5])
+        and _windows_slot_anchor(extract_windows_title_anchor(head_win.title)) == cur_anchor
+    )
 
 
 def windows_probe_matches_target_key(
@@ -283,16 +299,15 @@ def windows_probe_matches_target_key(
     if probe.app_pid != pid or probe.hwnd != hwnd or (probe.process and normalize_app_token(probe.process) != proc_norm):
         return False
     raw_anchor = extract_windows_title_anchor(probe.title)
-    cur_anchor = _windows_slot_anchor(raw_anchor)
     if anchor_kind != "tok":
-        return cur_anchor == (anchor_kind, anchor_val)
-    if raw_anchor is None or cur_anchor is None or cur_anchor[0] != "tok":
+        return _windows_slot_anchor(raw_anchor) == (anchor_kind, anchor_val)
+    if raw_anchor is None or raw_anchor[0] != "tok":
         return False
-    cur_raw_tok, cur_host, cur_key_cli = raw_anchor[1]
+    cur_raw_tok, cur_host, cur_slot_cli = raw_anchor[1]
     a_tok, a_host, a_cli = anchor_val
     if cur_host != a_host:
         return False
-    cur_eff_cli = extract_effective_title_cli(probe.title) or cur_key_cli
+    cur_eff_cli = extract_effective_title_cli(probe.title)
     wins = (
         [w for w in origin_wins if w is not None]
         if origin_wins is not None
@@ -300,12 +315,15 @@ def windows_probe_matches_target_key(
     )
     if wins:
         for w in wins:
-            orig_tok, orig_cli = _origin_token_and_cli(w)
-            eff_tok, eff_cli = (orig_tok, orig_cli) if orig_tok else (a_tok, a_cli)
-            if not _guard_tokens_and_cli_compatible(cur_raw_tok, eff_tok, cur_eff_cli, eff_cli):
+            orig_tok, orig_slot_cli, orig_eff_cli = _origin_token_and_cli(w)
+            if not orig_tok:
+                orig_tok, orig_slot_cli, orig_eff_cli = a_tok, a_cli, a_cli
+            if not _guard_tokens_and_cli_compatible(
+                cur_raw_tok, orig_tok, cur_slot_cli, orig_slot_cli, cur_eff_cli, orig_eff_cli
+            ):
                 return False
         return True
-    return _guard_tokens_and_cli_compatible(cur_raw_tok, a_tok, cur_eff_cli, a_cli)
+    return _guard_tokens_and_cli_compatible(cur_raw_tok, a_tok, cur_slot_cli, a_cli, cur_eff_cli, a_cli)
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,15 +490,6 @@ class PendingDeliveryMailbox:
         with self._dp_lock:
             return 0 if self._closed else sum(1 for s in self._slots.values() for it in s.items if it is not self._inflight_item or not self._inflight_cancelled)
 
-    @staticmethod
-    def _disambiguated_slot_key(exact_key: TargetKey, origin_win: ForegroundWindow) -> TargetKey | None:
-        if not _is_tokenized_target_key(exact_key):
-            return None
-        eff_cli = _origin_effective_cli(origin_win)
-        if not eff_cli or eff_cli == exact_key[-1][2]:
-            return None
-        return (*exact_key[:-1], (exact_key[-1][0], exact_key[-1][1], eff_cli))
-
     def _find_compatible_slot_key_locked(
         self, exact_key: TargetKey, origin_win: ForegroundWindow | None = None
     ) -> TargetKey | None:
@@ -488,19 +497,21 @@ class PendingDeliveryMailbox:
             slot = self._slots.get(exact_key)
             return exact_key if (slot is not None and self._live_items_locked(slot)) else None
         e_key_tok, e_host, e_key_cli = exact_key[-1]
-        orig_tok, orig_cli = _origin_token_and_cli(origin_win)
-        e_tok = orig_tok or e_key_tok
-        e_cli = orig_cli if orig_tok else e_key_cli
+        orig_tok, orig_slot_cli, orig_eff_cli = _origin_token_and_cli(origin_win)
+        if orig_tok:
+            e_tok, e_slot_cli, e_eff_cli = orig_tok, orig_slot_cli, orig_eff_cli
+        else:
+            e_tok, e_slot_cli, e_eff_cli = e_key_tok, e_key_cli, e_key_cli
         if (exact_slot := self._slots.get(exact_key)) is not None:
             exact_live = self._live_items_locked(exact_slot)
-            if exact_live and _slot_live_items_compatible(exact_live, exact_key, e_tok, e_cli):
+            if exact_live and _slot_live_items_compatible(exact_live, exact_key, e_tok, e_slot_cli, e_eff_cli):
                 return exact_key
         matches: list[TargetKey] = []
         for k, s in self._slots.items():
             if k == exact_key or k[:-1] != exact_key[:-1] or not _is_tokenized_target_key(k) or k[-1][1] != e_host:
                 continue
             live_items = self._live_items_locked(s)
-            if live_items and _slot_live_items_compatible(live_items, k, e_tok, e_cli):
+            if live_items and _slot_live_items_compatible(live_items, k, e_tok, e_slot_cli, e_eff_cli):
                 matches.append(k)
         return matches[0] if len(matches) == 1 else None
 
@@ -665,10 +676,10 @@ class PendingDeliveryMailbox:
         orig_ax, cur_t = normalize_terminal_title_for_drift(origin_win.raw_ax_title or ""), normalize_terminal_title_for_drift(probe.title or "")
         if wrong_target_count is None:
             if orig_ax and cur_t and cur_t != orig_ax:
-                orig_h = parse_window_title_hint(origin_win.title or "") or parse_window_title_hint(origin_win.raw_ax_title or "")
-                cur_h = parse_window_title_hint(probe.title or "")
-                if orig_h is not None and cur_h is not None and _guard_tokens_and_cli_compatible(
-                    orig_h.session_token, cur_h.session_token, _origin_effective_cli(origin_win), extract_effective_title_cli(probe.title or "")
+                orig_tok, orig_slot_cli, orig_eff_cli = _origin_token_and_cli(origin_win)
+                cur_tok, cur_slot_cli, cur_eff_cli = _title_token_and_cli(probe.title or "")
+                if orig_tok and cur_tok and _guard_tokens_and_cli_compatible(
+                    orig_tok, cur_tok, orig_slot_cli, cur_slot_cli, orig_eff_cli, cur_eff_cli
                 ):
                     return "", "", "", "same_window"
                 return "same_window_away", cur_t, "", ""
@@ -735,11 +746,7 @@ class PendingDeliveryMailbox:
             if compat_key is not None:
                 key = compat_key
             elif exact_key in self._slots and self._live_items_locked(self._slots[exact_key]):
-                alt_key = self._disambiguated_slot_key(exact_key, origin_win)
-                if alt_key is None or alt_key in self._slots:
-                    skip_conflict = True
-                else:
-                    key = alt_key
+                skip_conflict = True
             if not skip_conflict:
                 if key in self._slots:
                     slot = self._slots[key]
@@ -887,16 +894,21 @@ class PendingDeliveryMailbox:
             return False, ""
         if slot_mode == "same_window_away" and slot_away_title and (normalize_terminal_title_for_drift(probe.title) in ("", slot_away_title)):
             return False, ""
-        if probe.title and (cur_hint := parse_window_title_hint(probe.title)) is not None:
-            with self._dp_lock:
-                slot = self._slots.get(key)
-                slot_wins = tuple(it.origin_win for it in self._live_items_locked(slot)) if slot is not None else ()
-            if slot_wins:
-                cur_raw_tok = cur_hint.session_token.strip().lower()
-                cur_cli = extract_effective_title_cli(probe.title)
-                tok_pairs = [(t, c) for w in slot_wins for t, c in (_origin_token_and_cli(w),) if t]
-                if tok_pairs and not all(_guard_tokens_and_cli_compatible(t, cur_raw_tok, c, cur_cli) for t, c in tok_pairs):
-                    return False, ""
+        # Deliberate tradeoff: re-check outer AXTitle only when probe.title is already fetched
+        # (never add extra AX probes for single-slot away); exempt macos_tmux where outer AXTitle can lag.
+        if key[0] != "macos_tmux" and probe.title:
+            cur_raw_tok, cur_slot_cli, cur_eff_cli = _title_token_and_cli(probe.title)
+            if cur_raw_tok:
+                with self._dp_lock:
+                    slot = self._slots.get(key)
+                    slot_wins = tuple(it.origin_win for it in self._live_items_locked(slot)) if slot is not None else ()
+                if slot_wins:
+                    tok_triples = [tri for w in slot_wins if (tri := _origin_token_and_cli(w))[0]]
+                    if tok_triples and not all(
+                        _guard_tokens_and_cli_compatible(t, cur_raw_tok, sc, cur_slot_cli, ec, cur_eff_cli)
+                        for t, sc, ec in tok_triples
+                    ):
+                        return False, ""
         return True, ""
 
     def _has_windows_alias_conflict(
@@ -1120,26 +1132,30 @@ class PendingDeliveryMailbox:
                         s.mode, s.away_title = "away", ""
         if not ready:
             return None
-        if (cur_hint := parse_window_title_hint(probe.title or "")) is not None:
-            cur_raw_tok = cur_hint.session_token.strip().lower()
+        cur_raw_tok, cur_slot_cli, cur_eff_cli = _title_token_and_cli(probe.title or "")
+        if cur_raw_tok:
             cur_slot_tok = _slot_token(cur_raw_tok)
-            cur_cli = extract_effective_title_cli(probe.title or "")
             exact_hits: list[TargetKey] = []
             alias_hits: list[tuple[TargetKey, tuple[str, ...]]] = []
             compatible_ready: list[tuple[TargetKey, _PendingItem]] = []
             for k, h in ready:
                 wins = (slot_wins.get(k) if slot_wins is not None else None) or (h.origin_win,)
-                tok_pairs = [(t, c) for w in wins for t, c in (_origin_token_and_cli(w),) if t]
-                if not tok_pairs:
+                tok_triples = [tri for w in wins if (tri := _origin_token_and_cli(w))[0]]
+                if not tok_triples:
                     compatible_ready.append((k, h))
                     continue
-                if not all(_guard_tokens_and_cli_compatible(t, cur_raw_tok, c, cur_cli) for t, c in tok_pairs):
+                if not all(
+                    _guard_tokens_and_cli_compatible(t, cur_raw_tok, sc, cur_slot_cli, ec, cur_eff_cli)
+                    for t, sc, ec in tok_triples
+                ):
+                    if k[0] == "macos_tmux":
+                        compatible_ready.append((k, h))
                     continue
                 compatible_ready.append((k, h))
-                if _slot_token(tok_pairs[0][0]) == cur_slot_tok:
+                if _slot_token(tok_triples[0][0]) == cur_slot_tok:
                     exact_hits.append(k)
-                else:
-                    alias_hits.append((k, tuple(t for t, _ in tok_pairs if _is_uuid_or_trunc_token(t))))
+                elif k[0] != "macos_tmux":
+                    alias_hits.append((k, tuple(t for t, _, _ in tok_triples if _is_uuid_or_trunc_token(t))))
             if exact_hits:
                 return exact_hits[0]
             if len(alias_hits) == 1:
