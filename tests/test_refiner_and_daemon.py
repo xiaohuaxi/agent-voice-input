@@ -18054,6 +18054,11 @@ class PolicyBlockHardeningTests(unittest.TestCase):
                 400,
                 {"code": "content_filter", "message": "Request denied"},
             ),
+            (
+                "http_400_top_level_content_filter_with_detail",
+                400,
+                {"code": "content_filter", "detail": "Request denied"},
+            ),
         ):
             with self.subTest(responses_non200=case_name):
                 calls = [0]

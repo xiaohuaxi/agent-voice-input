@@ -1327,7 +1327,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             err_dict, err_msg = _extract_responses_http_error(data, raw_text)
             raw_code = str(err_dict.get("code") or "")
             raw_type = str(err_dict.get("type") or "")
-            classify_data = data if ("error" in data or not err_dict) else {"error": err_dict}
+            classify_data = data if ("error" in data or not err_dict) else {**data, "error": err_dict}
             ext_code, ext_type, ext_msg = extract_http_error_fields(raw_text, classify_data)
             err_code = ext_code or raw_code.strip()
             err_type = ext_type or raw_type.strip()
