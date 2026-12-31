@@ -111,49 +111,19 @@ func effectiveCenteredToastBorder(style: HudVisualStyle) -> (color: HudRgba, wid
     return (pal.border, pal.borderWidth)
 }
 
-struct CgWindowCandidate {
-    let ownerPid: Int
-    let layer: Int
-    let alpha: Double
-    let bounds: CGRect
-    let windowNumber: Int
-
-    init(ownerPid: Int, layer: Int, alpha: Double, bounds: CGRect, windowNumber: Int = 0) {
-        self.ownerPid = ownerPid
-        self.layer = layer
-        self.alpha = alpha
-        self.bounds = bounds
-        self.windowNumber = windowNumber
-    }
-}
-
-func selectFrontmostWindowCgMatch(
-    from candidates: [CgWindowCandidate],
-    ownerPid: Int,
-    minLayer: Int = Int(CGWindowLevelForKey(.normalWindow)),
-    maxLayer: Int = Int(CGWindowLevelForKey(.floatingWindow))
-) -> (windowId: Int, frame: CGRect)? {
-    guard ownerPid > 0 else { return nil }
-    for win in candidates {
-        if win.ownerPid != ownerPid { continue }
-        if win.layer < minLayer || win.layer > maxLayer { continue }
-        if !win.alpha.isFinite || win.alpha <= 0.01 { continue }
-        let r = win.bounds
-        if !r.origin.x.isFinite || !r.origin.y.isFinite || !r.width.isFinite || !r.height.isFinite { continue }
-        if r.width >= 20.0 && r.height >= 20.0 {
-            return (win.windowNumber, r)
-        }
-    }
-    return nil
-}
-
 func selectFrontmostWindowCgFrame(
     from candidates: [CgWindowCandidate],
     ownerPid: Int,
     minLayer: Int = Int(CGWindowLevelForKey(.normalWindow)),
     maxLayer: Int = Int(CGWindowLevelForKey(.floatingWindow))
 ) -> CGRect? {
-    selectFrontmostWindowCgMatch(from: candidates, ownerPid: ownerPid, minLayer: minLayer, maxLayer: maxLayer)?.frame
+    selectFrontmostWindowCgMatch(
+        from: candidates,
+        ownerPid: ownerPid,
+        minLayer: minLayer,
+        maxLayer: maxLayer,
+        allowSmallFallback: false
+    )?.frame
 }
 
 func primaryScreenHeight(from screenFrames: [CGRect]) -> CGFloat? {

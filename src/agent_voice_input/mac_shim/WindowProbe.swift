@@ -2,19 +2,107 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-func queryFrontmostWindowNumber(pid: Int) -> Int {
-    guard pid > 0 else { return 0 }
-    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-        return 0
-    }
-    for entry in list {
-        let ownerPid = (entry[kCGWindowOwnerPID as String] as? Int) ?? ((entry[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0)
-        let layer = (entry[kCGWindowLayer as String] as? Int) ?? ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1)
-        if ownerPid == pid && layer == 0 {
-            return (entry[kCGWindowNumber as String] as? Int) ?? ((entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0)
+struct CgWindowCandidate {
+    let ownerPid: Int
+    let layer: Int
+    let alpha: Double
+    let bounds: CGRect
+    let windowNumber: Int
+}
+
+let kPrimaryWindowMinSide: CGFloat = 40.0
+let kPrimaryWindowMinArea: CGFloat = 10_000.0
+
+private func isValidWindowBounds(_ r: CGRect) -> Bool {
+    // Use raw size components rather than CGRect.width/height (CGRectGetWidth normalizes negatives via abs).
+    let w = r.size.width
+    let h = r.size.height
+    return r.origin.x.isFinite && r.origin.y.isFinite
+        && w.isFinite && h.isFinite
+        && w > 0.0 && h > 0.0
+        && (w * h).isFinite
+}
+
+func isPrimaryWindowBounds(_ r: CGRect) -> Bool {
+    guard isValidWindowBounds(r) else { return false }
+    let w = r.size.width
+    let h = r.size.height
+    return min(w, h) >= kPrimaryWindowMinSide && (w * h) >= kPrimaryWindowMinArea
+}
+
+func selectFrontmostWindowCgMatch(
+    from candidates: [CgWindowCandidate],
+    ownerPid: Int,
+    minLayer: Int = Int(CGWindowLevelForKey(.normalWindow)),
+    maxLayer: Int = Int(CGWindowLevelForKey(.floatingWindow)),
+    allowSmallFallback: Bool = false
+) -> (windowId: Int, frame: CGRect)? {
+    guard ownerPid > 0 else { return nil }
+    var bestFallback: (windowId: Int, frame: CGRect, area: CGFloat)? = nil
+    for win in candidates {
+        if win.ownerPid != ownerPid { continue }
+        if win.windowNumber <= 0 { continue }
+        if win.layer < minLayer || win.layer > maxLayer { continue }
+        if !win.alpha.isFinite || win.alpha <= 0.01 { continue }
+        let r = win.bounds
+        guard isValidWindowBounds(r) else { continue }
+        if isPrimaryWindowBounds(r) {
+            return (win.windowNumber, r)
+        }
+        if allowSmallFallback {
+            let area = r.size.width * r.size.height
+            if bestFallback == nil || area > bestFallback!.area {
+                bestFallback = (win.windowNumber, r, area)
+            }
         }
     }
-    return 0
+    if let fb = bestFallback {
+        return (fb.windowId, fb.frame)
+    }
+    return nil
+}
+
+func selectFrontmostWindowNumber(from candidates: [CgWindowCandidate], ownerPid: Int) -> Int {
+    let normalLayer = Int(CGWindowLevelForKey(.normalWindow))
+    return selectFrontmostWindowCgMatch(
+        from: candidates,
+        ownerPid: ownerPid,
+        minLayer: normalLayer,
+        maxLayer: normalLayer,
+        allowSmallFallback: true
+    )?.windowId ?? 0
+}
+
+private func collectCgWindowCandidates(
+    forPid pid: Int,
+    minLayer: Int,
+    maxLayer: Int
+) -> [CgWindowCandidate] {
+    guard pid > 0 else { return [] }
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return []
+    }
+    var candidates: [CgWindowCandidate] = []
+    for entry in list {
+        let ownerPid = (entry[kCGWindowOwnerPID as String] as? Int) ?? ((entry[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0)
+        if ownerPid != pid { continue }
+        let layer = (entry[kCGWindowLayer as String] as? Int) ?? ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1)
+        if layer < minLayer || layer > maxLayer { continue }
+        let winNum = (entry[kCGWindowNumber as String] as? Int) ?? ((entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0)
+        let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? ((entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0)
+        if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+           let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
+            candidates.append(CgWindowCandidate(ownerPid: ownerPid, layer: layer, alpha: alpha, bounds: cgRect, windowNumber: winNum))
+        }
+    }
+    return candidates
+}
+
+func queryFrontmostWindowNumber(pid: Int) -> Int {
+    guard pid > 0 else { return 0 }
+    let normalLayer = Int(CGWindowLevelForKey(.normalWindow))
+    let candidates = collectCgWindowCandidates(forPid: pid, minLayer: normalLayer, maxLayer: normalLayer)
+    return selectFrontmostWindowNumber(from: candidates, ownerPid: pid)
 }
 
 private let kMaxWebAreaFieldLen = 512
@@ -908,7 +996,7 @@ private func queryWindowAxFrameOffMain(pid: Int) -> CGRect? {
           AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeRef) == .success,
           let sVal = sizeRef, CFGetTypeID(sVal) == AXValueGetTypeID(),
           AXValueGetValue(unsafeBitCast(sVal, to: AXValue.self), .cgSize, &size),
-          size.width >= 20.0 && size.height >= 20.0 else {
+          isPrimaryWindowBounds(CGRect(origin: pos, size: size)) else {
         return nil
     }
     return CGRect(origin: pos, size: size)
@@ -916,22 +1004,16 @@ private func queryWindowAxFrameOffMain(pid: Int) -> CGRect? {
 
 private func queryCgFrontmostWindowMatch(forPid pid: Int) -> (windowId: Int, frame: CGRect)? {
     guard pid > 0 else { return nil }
-    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-        return nil
-    }
-    var candidates: [CgWindowCandidate] = []
-    for entry in list {
-        let ownerPid = (entry[kCGWindowOwnerPID as String] as? Int) ?? ((entry[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0)
-        if ownerPid != pid { continue }
-        let layer = (entry[kCGWindowLayer as String] as? Int) ?? ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1)
-        let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? ((entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0)
-        let winNum = (entry[kCGWindowNumber as String] as? Int) ?? ((entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0)
-        if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-           let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
-            candidates.append(CgWindowCandidate(ownerPid: ownerPid, layer: layer, alpha: alpha, bounds: cgRect, windowNumber: winNum))
-        }
-    }
-    return selectFrontmostWindowCgMatch(from: candidates, ownerPid: pid)
+    let normalLayer = Int(CGWindowLevelForKey(.normalWindow))
+    let floatLayer = Int(CGWindowLevelForKey(.floatingWindow))
+    let candidates = collectCgWindowCandidates(forPid: pid, minLayer: normalLayer, maxLayer: floatLayer)
+    return selectFrontmostWindowCgMatch(
+        from: candidates,
+        ownerPid: pid,
+        minLayer: normalLayer,
+        maxLayer: floatLayer,
+        allowSmallFallback: false
+    )
 }
 
 func queryFrontmostWindowCgMatch(useAxFrameCache: Bool = true) -> (pid: Int, windowId: Int, frame: CGRect?)? {

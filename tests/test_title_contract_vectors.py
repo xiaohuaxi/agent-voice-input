@@ -223,16 +223,9 @@ $utf8NoBom = New-Object 'System.Text.UTF8Encoding' $false
 
 
 _SWIFT_DRIVER_SOURCE = """\
-import CoreGraphics
 import Foundation
 
 func monotonicMs() -> UInt64 { 0 }
-struct CgWindowCandidate {
-    let ownerPid: Int; let layer: Int; let alpha: Double; let bounds: CGRect; let windowNumber: Int
-}
-func selectFrontmostWindowCgMatch(
-    from candidates: [CgWindowCandidate], ownerPid: Int
-) -> (windowId: Int, frame: CGRect)? { nil }
 
 let args = CommandLine.arguments
 guard args.count >= 2 else {

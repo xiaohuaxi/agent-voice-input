@@ -1718,12 +1718,12 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
             let floatWinRect = CGRect(x: 1800.0, y: 200.0, width: 1200.0, height: 800.0)
             let normalWinRect = CGRect(x: 100.0, y: 100.0, width: 1000.0, height: 700.0)
             let winCandidates: [CgWindowCandidate] = [
-                CgWindowCandidate(ownerPid: 999, layer: normalLayer, alpha: 1.0, bounds: normalWinRect),
-                CgWindowCandidate(ownerPid: 42, layer: Int(CGWindowLevelForKey(.statusWindow)), alpha: 1.0, bounds: normalWinRect),
-                CgWindowCandidate(ownerPid: 42, layer: floatLayer, alpha: 1.0, bounds: CGRect(x: 0.0, y: 0.0, width: 4.0, height: 4.0)),
-                CgWindowCandidate(ownerPid: 42, layer: floatLayer, alpha: 0.0, bounds: normalWinRect),
-                CgWindowCandidate(ownerPid: 42, layer: floatLayer, alpha: 1.0, bounds: floatWinRect),
-                CgWindowCandidate(ownerPid: 42, layer: normalLayer, alpha: 1.0, bounds: normalWinRect),
+                CgWindowCandidate(ownerPid: 999, layer: normalLayer, alpha: 1.0, bounds: normalWinRect, windowNumber: 1001),
+                CgWindowCandidate(ownerPid: 42, layer: Int(CGWindowLevelForKey(.statusWindow)), alpha: 1.0, bounds: normalWinRect, windowNumber: 1002),
+                CgWindowCandidate(ownerPid: 42, layer: floatLayer, alpha: 1.0, bounds: CGRect(x: 0.0, y: 0.0, width: 4.0, height: 4.0), windowNumber: 1003),
+                CgWindowCandidate(ownerPid: 42, layer: floatLayer, alpha: 0.0, bounds: normalWinRect, windowNumber: 1004),
+                CgWindowCandidate(ownerPid: 42, layer: floatLayer, alpha: 1.0, bounds: floatWinRect, windowNumber: 1005),
+                CgWindowCandidate(ownerPid: 42, layer: normalLayer, alpha: 1.0, bounds: normalWinRect, windowNumber: 1006),
             ]
             let pickedFloatRect = selectFrontmostWindowCgFrame(from: winCandidates, ownerPid: 42)
             try check(pickedFloatRect == floatWinRect, "floating always-on-top window on secondary preferred over trailing normal window")
@@ -2587,6 +2587,7 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
         let hudLayoutCases = try runHudLayoutSelfCheck()
         let pasteGuardChecks = try runPasteGuardSelfCheck()
         let audioMonitorChecks = try runAudioMonitorSelfCheck()
+        let windowSelectionChecks = try runWindowSelectionSelfCheck()
         if let dumpDir = dumpHudPngDir, !dumpDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try dumpHudPreviewPngs(to: dumpDir)
         }
@@ -2598,7 +2599,7 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
         #else
         let archName = "unknown"
         #endif
-        writeJsonLine(["ok": true, "mode": "self-check", "arch": archName, "rcontrol_vk": String(format: "0x%02X", rctrl.primaryKeyCode), "rcontrol_mask": String(format: "0x%04X", rctrl.deviceMask), "ui_culture": hostUiCulture(), "ax_trusted": AXIsProcessTrusted(), "listen_event_access": CGPreflightListenEventAccess(), "hud_layout_cases": hudLayoutCases, "hotkey_fsm_checks": hotkeyFsmChecks, "paste_guard_checks": pasteGuardChecks, "audio_monitor_checks": audioMonitorChecks, "audio_status": audioSt])
+        writeJsonLine(["ok": true, "mode": "self-check", "arch": archName, "rcontrol_vk": String(format: "0x%02X", rctrl.primaryKeyCode), "rcontrol_mask": String(format: "0x%04X", rctrl.deviceMask), "ui_culture": hostUiCulture(), "ax_trusted": AXIsProcessTrusted(), "listen_event_access": CGPreflightListenEventAccess(), "hud_layout_cases": hudLayoutCases, "hotkey_fsm_checks": hotkeyFsmChecks, "paste_guard_checks": pasteGuardChecks, "audio_monitor_checks": audioMonitorChecks, "window_selection_checks": windowSelectionChecks, "audio_status": audioSt])
         return 0
     } catch {
         fputs("self-check error: \(error.localizedDescription)\n", stderr)
@@ -3258,6 +3259,233 @@ private func runAudioMonitorSelfCheck() throws -> Int {
     try assertAM((activeDefFail["list_complete"] as? Bool) == false, "active_def_fail: expected list_complete=false")
     try assertAM((activeDefFail["default_name_unique"] as? Bool) == false, "active_def_fail: expected default_name_unique=false")
     try assertAM((activeDefFail["alive_uids"] as? [String]) == ["builtin-uid"], "active_def_fail: expected builtin alive_uids")
+
+    return checks
+}
+
+private func runWindowSelectionSelfCheck() throws -> Int {
+    var checks = 0
+    func assertWS(_ cond: Bool, _ msg: String) throws {
+        if !cond {
+            throw NSError(domain: "SelfCheck", code: 36, userInfo: [NSLocalizedDescriptionKey: "window selection self-check failed: \(msg)"])
+        }
+        checks += 1
+    }
+
+    let normalLayer = Int(CGWindowLevelForKey(.normalWindow))
+    let floatLayer = Int(CGWindowLevelForKey(.floatingWindow))
+    let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+    let pid = 7001
+    let otherPid = 7999
+
+    func cand(
+        _ id: Int,
+        w: CGFloat,
+        h: CGFloat,
+        x: CGFloat = 100.0,
+        y: CGFloat = 100.0,
+        layer: Int = normalLayer,
+        alpha: Double = 1.0,
+        ownerPid: Int = pid
+    ) -> CgWindowCandidate {
+        CgWindowCandidate(
+            ownerPid: ownerPid,
+            layer: layer,
+            alpha: alpha,
+            bounds: CGRect(x: x, y: y, width: w, height: h),
+            windowNumber: id
+        )
+    }
+
+    // 1) Direct isPrimaryWindowBounds table: exact thresholds, noise, legitimate windows, invalid geometry
+    let boundsCases: [(String, CGRect, Bool)] = [
+        ("boundary_40x250_pass", CGRect(x: 0.0, y: 0.0, width: 40.0, height: 250.0), true),
+        ("boundary_250x40_pass", CGRect(x: 0.0, y: 0.0, width: 250.0, height: 40.0), true),
+        ("boundary_39x300_reject", CGRect(x: 0.0, y: 0.0, width: 39.0, height: 300.0), false),
+        ("boundary_300x39_reject", CGRect(x: 0.0, y: 0.0, width: 300.0, height: 39.0), false),
+        ("boundary_100x100_pass", CGRect(x: 0.0, y: 0.0, width: 100.0, height: 100.0), true),
+        ("boundary_99x100_reject", CGRect(x: 0.0, y: 0.0, width: 99.0, height: 100.0), false),
+        ("boundary_100x99_reject", CGRect(x: 0.0, y: 0.0, width: 100.0, height: 99.0), false),
+        ("noise_1x1", CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0), false),
+        ("noise_66x20", CGRect(x: 112.0, y: 86.0, width: 66.0, height: 20.0), false),
+        ("noise_711x16", CGRect(x: 100.0, y: 0.0, width: 711.0, height: 16.0), false),
+        ("noise_64x64", CGRect(x: 200.0, y: 200.0, width: 64.0, height: 64.0), false),
+        ("noise_84x77", CGRect(x: 200.0, y: 200.0, width: 84.0, height: 77.0), false),
+        ("noise_82x37", CGRect(x: 200.0, y: 200.0, width: 82.0, height: 37.0), false),
+        ("valid_spotlight_680x56", CGRect(x: 380.0, y: 180.0, width: 680.0, height: 56.0), true),
+        ("valid_raycast_750x60", CGRect(x: 345.0, y: 180.0, width: 750.0, height: 60.0), true),
+        ("valid_find_bar_300x44", CGRect(x: 500.0, y: 80.0, width: 300.0, height: 44.0), true),
+        ("valid_sheet_260x120", CGRect(x: 400.0, y: 200.0, width: 260.0, height: 120.0), true),
+        ("valid_calculator_232x320", CGRect(x: 300.0, y: 200.0, width: 232.0, height: 320.0), true),
+        ("valid_narrow_term_200x120", CGRect(x: 100.0, y: 100.0, width: 200.0, height: 120.0), true),
+        ("valid_negative_secondary_origin", CGRect(x: -1440.0, y: -900.0, width: 800.0, height: 600.0), true),
+        ("invalid_0x0", CGRect(x: 10.0, y: 10.0, width: 0.0, height: 0.0), false),
+        ("invalid_neg_width", CGRect(x: 10.0, y: 10.0, width: -200.0, height: 200.0), false),
+        ("invalid_neg_height", CGRect(x: 10.0, y: 10.0, width: 200.0, height: -200.0), false),
+        ("invalid_nan_x", CGRect(x: CGFloat.nan, y: 10.0, width: 400.0, height: 300.0), false),
+        ("invalid_nan_w", CGRect(x: 10.0, y: 10.0, width: CGFloat.nan, height: 300.0), false),
+        ("invalid_inf_y", CGRect(x: 10.0, y: CGFloat.infinity, width: 400.0, height: 300.0), false),
+        ("invalid_inf_h", CGRect(x: 10.0, y: 10.0, width: 400.0, height: CGFloat.infinity), false),
+        ("invalid_null_rect", CGRect.null, false),
+        ("invalid_infinite_rect", CGRect.infinite, false),
+    ]
+    for (lbl, rect, want) in boundsCases {
+        try assertWS(isPrimaryWindowBounds(rect) == want, "isPrimaryWindowBounds[\(lbl)] expected \(want)")
+    }
+
+    // 2) Production incident sequence: 66x20 traffic-light hover appears -> disappears -> reappears + evaluatePasteFocusMatch
+    let grokMain = cand(5001, w: 803.0, h: 1005.0, x: 100.0, y: 80.0)
+    let grokHoverA = cand(5099, w: 66.0, h: 20.0, x: 112.0, y: 86.0)
+    let grokHoverB = cand(5100, w: 66.0, h: 20.0, x: 112.0, y: 86.0)
+    let idWithHover = selectFrontmostWindowNumber(from: [grokHoverA, grokMain], ownerPid: pid)
+    let idWithoutHover = selectFrontmostWindowNumber(from: [grokMain], ownerPid: pid)
+    let idHoverReappear = selectFrontmostWindowNumber(from: [grokHoverB, grokMain], ownerPid: pid)
+    try assertWS(idWithHover == 5001 && idWithoutHover == 5001 && idHoverReappear == 5001, "incident 66x20 hover appear/disappear/reappear must stabilize hwnd on 803x1005 main window")
+    let grokExp = PasteFocusExpectation(bundleId: "com.example.grokbot", process: "Grok Bot", hwnd: idWithHover)
+    try assertWS(
+        evaluatePasteFocusMatch(expectation: grokExp, curName: "Grok Bot", curBundleId: "com.example.grokbot", curPid: pid, curHwnd: idWithoutHover).matched,
+        "incident 66x20 disappeared at stop must pass evaluatePasteFocusMatch"
+    )
+    try assertWS(
+        evaluatePasteFocusMatch(expectation: grokExp, curName: "Grok Bot", curBundleId: "com.example.grokbot", curPid: pid, curHwnd: idHoverReappear).matched,
+        "incident 66x20 reappeared with new windowNumber must pass evaluatePasteFocusMatch"
+    )
+
+    // 3) Real same-PID dual-window switch with 66x20 present -> hwnd switches A -> B and evaluatePasteFocusMatch rejects
+    let ghosttyA = cand(6001, w: 943.0, h: 1009.0, x: 50.0, y: 50.0)
+    let ghosttyB = cand(6002, w: 943.0, h: 1009.0, x: 960.0, y: 50.0)
+    let ghosttyHover = cand(6099, w: 66.0, h: 20.0, x: 62.0, y: 56.0)
+    let beforeSwitch = selectFrontmostWindowNumber(from: [ghosttyHover, ghosttyA, ghosttyB], ownerPid: pid)
+    let afterSwitch = selectFrontmostWindowNumber(from: [ghosttyHover, ghosttyB, ghosttyA], ownerPid: pid)
+    try assertWS(beforeSwitch == 6001 && afterSwitch == 6002, "real same-PID dual-window switch must transition hwnd 6001 -> 6002")
+    let ghosttyExp = PasteFocusExpectation(bundleId: kGhosttyBundleId, process: "Ghostty", hwnd: beforeSwitch)
+    try assertWS(
+        !evaluatePasteFocusMatch(expectation: ghosttyExp, curName: "Ghostty", curBundleId: kGhosttyBundleId, curPid: pid, curHwnd: afterSwitch).matched,
+        "real same-PID dual-window switch must be rejected by evaluatePasteFocusMatch"
+    )
+
+    // 4) Table-driven selection matrix across WindowProbe (L=0, allowSmallFallback=true) & HudLayout (L=0...3, allowSmallFallback=false)
+    struct SelectionCase {
+        let name: String
+        let queryPid: Int
+        let candidates: [CgWindowCandidate]
+        let wantWindowId: Int
+        let wantHudWindowId: Int?
+    }
+
+    let mainWin = cand(9001, w: 803.0, h: 1005.0, x: 100.0, y: 80.0)
+    let matrix: [SelectionCase] = [
+        // Noise interception (L=0 and L=3)
+        SelectionCase(name: "noise_1x1_l0", queryPid: pid, candidates: [cand(101, w: 1.0, h: 1.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_711x16_l0", queryPid: pid, candidates: [cand(102, w: 711.0, h: 16.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_64x64_l0", queryPid: pid, candidates: [cand(103, w: 64.0, h: 64.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_84x77_l0", queryPid: pid, candidates: [cand(104, w: 84.0, h: 77.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_82x37_l0", queryPid: pid, candidates: [cand(105, w: 82.0, h: 37.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_1x1_l3", queryPid: pid, candidates: [cand(111, w: 1.0, h: 1.0, layer: floatLayer), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_711x16_l3", queryPid: pid, candidates: [cand(112, w: 711.0, h: 16.0, layer: floatLayer), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_64x64_l3_ime", queryPid: pid, candidates: [cand(113, w: 64.0, h: 64.0, layer: floatLayer), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_84x77_l3_ime", queryPid: pid, candidates: [cand(114, w: 84.0, h: 77.0, layer: floatLayer), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "noise_82x37_l3", queryPid: pid, candidates: [cand(115, w: 82.0, h: 37.0, layer: floatLayer), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+
+        // Alpha, invalid bounds, non-positive windowNumber, foreign PID, secondary screen negative coords
+        SelectionCase(name: "alpha_0_skip", queryPid: pid, candidates: [cand(201, w: 800.0, h: 600.0, alpha: 0.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "alpha_0_01_skip", queryPid: pid, candidates: [cand(202, w: 800.0, h: 600.0, alpha: 0.01), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "alpha_0_011_accept", queryPid: pid, candidates: [cand(203, w: 800.0, h: 600.0, alpha: 0.011), mainWin], wantWindowId: 203, wantHudWindowId: 203),
+        SelectionCase(name: "alpha_nan_skip", queryPid: pid, candidates: [cand(204, w: 800.0, h: 600.0, alpha: Double.nan), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "bounds_0x0_skip", queryPid: pid, candidates: [cand(205, w: 0.0, h: 0.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "bounds_neg_w_skip", queryPid: pid, candidates: [cand(206, w: -800.0, h: 600.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "bounds_neg_h_skip", queryPid: pid, candidates: [cand(207, w: 800.0, h: -600.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "bounds_nan_skip", queryPid: pid, candidates: [cand(208, w: 800.0, h: 600.0, x: CGFloat.nan), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "bounds_inf_skip", queryPid: pid, candidates: [cand(209, w: 800.0, h: CGFloat.infinity), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "secondary_neg_coords_accept", queryPid: pid, candidates: [cand(210, w: 800.0, h: 600.0, x: -1440.0, y: -900.0), mainWin], wantWindowId: 210, wantHudWindowId: 210),
+        SelectionCase(name: "win_id_zero_and_neg_skip", queryPid: pid, candidates: [cand(0, w: 800.0, h: 600.0), cand(-7, w: 800.0, h: 600.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "foreign_pid_skip", queryPid: pid, candidates: [cand(211, w: 1200.0, h: 800.0, ownerPid: otherPid), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "status_layer_skip", queryPid: pid, candidates: [cand(212, w: 1200.0, h: 800.0, layer: statusLayer), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+
+        // Legitimate short/small/nested/floating windows
+        SelectionCase(name: "spotlight_680x56_l0", queryPid: pid, candidates: [cand(301, w: 680.0, h: 56.0), mainWin], wantWindowId: 301, wantHudWindowId: 301),
+        SelectionCase(name: "raycast_750x60_l0", queryPid: pid, candidates: [cand(302, w: 750.0, h: 60.0), mainWin], wantWindowId: 302, wantHudWindowId: 302),
+        SelectionCase(name: "spotlight_680x56_l3", queryPid: pid, candidates: [cand(303, w: 680.0, h: 56.0, layer: floatLayer), mainWin], wantWindowId: 9001, wantHudWindowId: 303),
+        SelectionCase(name: "find_bar_250x40", queryPid: pid, candidates: [cand(304, w: 250.0, h: 40.0), mainWin], wantWindowId: 304, wantHudWindowId: 304),
+        SelectionCase(name: "find_bar_300x44", queryPid: pid, candidates: [cand(305, w: 300.0, h: 44.0), mainWin], wantWindowId: 305, wantHudWindowId: 305),
+        SelectionCase(name: "sheet_260x120", queryPid: pid, candidates: [cand(306, w: 260.0, h: 120.0), mainWin], wantWindowId: 306, wantHudWindowId: 306),
+        SelectionCase(name: "calculator_232x320", queryPid: pid, candidates: [cand(307, w: 232.0, h: 320.0), mainWin], wantWindowId: 307, wantHudWindowId: 307),
+        SelectionCase(name: "narrow_term_200x120", queryPid: pid, candidates: [cand(308, w: 200.0, h: 120.0), mainWin], wantWindowId: 308, wantHudWindowId: 308),
+        SelectionCase(
+            name: "windows_app_nested_inner_front",
+            queryPid: pid,
+            candidates: [
+                cand(309, w: 1170.0, h: 720.0, x: 200.0, y: 150.0),
+                cand(310, w: 1920.0, h: 1050.0, x: 0.0, y: 0.0),
+            ],
+            wantWindowId: 309,
+            wantHudWindowId: 309
+        ),
+        SelectionCase(
+            name: "windows_app_nested_outer_front",
+            queryPid: pid,
+            candidates: [
+                cand(310, w: 1920.0, h: 1050.0, x: 0.0, y: 0.0),
+                cand(309, w: 1170.0, h: 720.0, x: 200.0, y: 150.0),
+            ],
+            wantWindowId: 310,
+            wantHudWindowId: 310
+        ),
+        SelectionCase(
+            name: "floating_l3_1200x800_vs_l0",
+            queryPid: pid,
+            candidates: [
+                cand(311, w: 1200.0, h: 800.0, x: 1800.0, y: 200.0, layer: floatLayer),
+                cand(312, w: 1000.0, h: 700.0, x: 100.0, y: 100.0, layer: normalLayer),
+            ],
+            wantWindowId: 312,
+            wantHudWindowId: 311
+        ),
+
+        // Exact threshold boundaries
+        SelectionCase(name: "threshold_40x250_pass", queryPid: pid, candidates: [cand(401, w: 40.0, h: 250.0), mainWin], wantWindowId: 401, wantHudWindowId: 401),
+        SelectionCase(name: "threshold_39x300_reject", queryPid: pid, candidates: [cand(402, w: 39.0, h: 300.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+        SelectionCase(name: "threshold_100x100_pass", queryPid: pid, candidates: [cand(403, w: 100.0, h: 100.0), mainWin], wantWindowId: 403, wantHudWindowId: 403),
+        SelectionCase(name: "threshold_99x100_reject", queryPid: pid, candidates: [cand(404, w: 99.0, h: 100.0), mainWin], wantWindowId: 9001, wantHudWindowId: 9001),
+
+        // All-small fallback (WindowProbe -> largest visible L=0; HudLayout -> nil)
+        SelectionCase(name: "all_small_1x1_and_100x60", queryPid: pid, candidates: [cand(501, w: 1.0, h: 1.0), cand(502, w: 100.0, h: 60.0)], wantWindowId: 502, wantHudWindowId: nil),
+        SelectionCase(name: "all_small_66x20_and_100x60", queryPid: pid, candidates: [cand(503, w: 66.0, h: 20.0), cand(504, w: 100.0, h: 60.0)], wantWindowId: 504, wantHudWindowId: nil),
+        SelectionCase(name: "all_small_tie_z_order", queryPid: pid, candidates: [cand(505, w: 80.0, h: 60.0), cand(506, w: 80.0, h: 60.0)], wantWindowId: 505, wantHudWindowId: nil),
+        SelectionCase(name: "all_small_tie_rotated_z_order", queryPid: pid, candidates: [cand(507, w: 60.0, h: 80.0), cand(508, w: 80.0, h: 60.0)], wantWindowId: 507, wantHudWindowId: nil),
+        SelectionCase(name: "all_small_only_66x20", queryPid: pid, candidates: [cand(509, w: 66.0, h: 20.0)], wantWindowId: 509, wantHudWindowId: nil),
+        SelectionCase(
+            name: "all_small_ignores_invalid_and_l3",
+            queryPid: pid,
+            candidates: [
+                cand(510, w: 90.0, h: 90.0, layer: floatLayer),
+                cand(511, w: 90.0, h: 90.0, alpha: 0.01),
+                cand(0, w: 90.0, h: 90.0),
+                cand(512, w: -90.0, h: 90.0),
+                cand(513, w: 66.0, h: 20.0),
+            ],
+            wantWindowId: 513,
+            wantHudWindowId: nil
+        ),
+
+        // Truly windowless -> WindowProbe returns 0
+        SelectionCase(name: "windowless_empty", queryPid: pid, candidates: [], wantWindowId: 0, wantHudWindowId: nil),
+        SelectionCase(name: "windowless_foreign_pid_only", queryPid: pid, candidates: [cand(601, w: 1200.0, h: 800.0, ownerPid: otherPid)], wantWindowId: 0, wantHudWindowId: nil),
+        SelectionCase(name: "windowless_l3_only", queryPid: pid, candidates: [cand(602, w: 1200.0, h: 800.0, layer: floatLayer)], wantWindowId: 0, wantHudWindowId: 602),
+        SelectionCase(name: "windowless_alpha_le_0_01_only", queryPid: pid, candidates: [cand(603, w: 800.0, h: 600.0, alpha: 0.0), cand(604, w: 800.0, h: 600.0, alpha: 0.01)], wantWindowId: 0, wantHudWindowId: nil),
+        SelectionCase(name: "windowless_zero_or_neg_size_only", queryPid: pid, candidates: [cand(605, w: 0.0, h: 0.0), cand(606, w: -800.0, h: 600.0)], wantWindowId: 0, wantHudWindowId: nil),
+        SelectionCase(name: "windowless_nonpositive_win_id_only", queryPid: pid, candidates: [cand(0, w: 800.0, h: 600.0), cand(-3, w: 800.0, h: 600.0)], wantWindowId: 0, wantHudWindowId: nil),
+        SelectionCase(name: "windowless_nonpositive_query_pid", queryPid: 0, candidates: [mainWin], wantWindowId: 0, wantHudWindowId: nil),
+    ]
+
+    for tc in matrix {
+        let gotWinId = selectFrontmostWindowNumber(from: tc.candidates, ownerPid: tc.queryPid)
+        try assertWS(gotWinId == tc.wantWindowId, "matrix[\(tc.name)] WindowProbe got=\(gotWinId) want=\(tc.wantWindowId)")
+        let gotHud = selectFrontmostWindowCgMatch(from: tc.candidates, ownerPid: tc.queryPid, allowSmallFallback: false)
+        try assertWS(gotHud?.windowId == tc.wantHudWindowId, "matrix[\(tc.name)] HudLayout got=\(String(describing: gotHud?.windowId)) want=\(String(describing: tc.wantHudWindowId))")
+        let gotHudFrame = selectFrontmostWindowCgFrame(from: tc.candidates, ownerPid: tc.queryPid)
+        try assertWS((gotHudFrame != nil) == (tc.wantHudWindowId != nil), "matrix[\(tc.name)] selectFrontmostWindowCgFrame presence mismatch")
+    }
 
     return checks
 }
