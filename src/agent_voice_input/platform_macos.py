@@ -3885,6 +3885,10 @@ class MacOSPlatform(JsonlShimMixin):
                             )
                         )
                         re_mic_auth = str(re_eff_st.get("mic_auth") or "").strip().lower()
+                        if re_known and re_eff_st.get("hal_ok") is not False:
+                            has_known_input = True
+                        if re_mic_auth == "not_determined":
+                            session.initial_mic_auth = "not_determined"
                         if (
                             (re_known and re_eff_st.get("hal_ok") is False)
                             or re_mic_auth == "not_determined"

@@ -13681,8 +13681,13 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                 self.assertEqual(rpc_n1, 2)
                 self.assertTrue(plat_1.is_recording)
                 self.assertNotIn("reopen_count", plat_1.startup_stats())
+                dl_recover = time.monotonic() + 2.0
+                while plat_1.startup_stats().get("deadzone_ms") is None and time.monotonic() < dl_recover:
+                    time.sleep(0.01)
+                self.assertIsNotNone(plat_1.startup_stats().get("deadzone_ms"))
                 wav1, _ = plat_1.stop_recording(drain=False)
                 self.assertGreater(len(wav1), 44)
+                self.assertTrue(any(wav1[44:]))
             finally:
                 plat_1.close()
 
@@ -13818,6 +13823,83 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                     plat_4.stop_recording(drain=False)
                 finally:
                     plat_4.close()
+
+            # 5a) R2-P1-2a: Cold-start initial live_st=None followed by trusted recheck confirming input ->
+            #     has_known_input=True propagates to rec_2 so generic I/O error classifies as mic_unavailable (not no_mic).
+            rpc_n5a = 0
+            spawns_5a = 0
+            io_err_src = (
+                "import sys\n"
+                "sys.stderr.write('avfoundation: Input/output error\\n')\n"
+                "sys.stderr.flush()\n"
+                "sys.exit(1)\n"
+            )
+
+            def _rpc_cold5a(payload: dict[str, Any], timeout_sec: float = 0.8, **_kw: Any) -> dict[str, Any] | None:
+                nonlocal rpc_n5a
+                if payload.get("cmd") != "audio_status":
+                    return {"ok": True}
+                rpc_n5a += 1
+                if rpc_n5a == 1:
+                    return None
+                return {"ok": True, "reply": True, "audio_status": dict(base_ok)}
+
+            def _fac_5a(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_5a
+                spawns_5a += 1
+                return [sys.executable, "-u", "-c", burst_src if spawns_5a == 1 else io_err_src]
+
+            plat_5a = self._make_reopen_test_platform(tmp, rpc_side_effect=_rpc_cold5a)
+            plat_5a._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_5a)
+            try:
+                with self.assertRaises(MicrophoneUnavailableError) as cm_5a:
+                    plat_5a.start_recording(rt, seq_id=905)
+                self.assertNotIsInstance(cm_5a.exception, NoMicrophoneError)
+                self.assertEqual(cm_5a.exception.reason_code, "mic_unavailable")
+                self.assertEqual(getattr(cm_5a.exception, "startup_reopen_count", None), 1)
+                self.assertEqual(rpc_n5a, 2)
+                self.assertEqual(spawns_5a, 2)
+                self.assertEqual(plat_5a._spawning_recs, {})
+            finally:
+                plat_5a.close()
+
+            # 5b) R2-P1-2b: Cold-start initial live_st=None followed by recheck returning not_determined ->
+            #     keeps rec_1 and persists session.initial_mic_auth so stop_recording() rechecks TCC and raises mic_permission.
+            rpc_n5b = 0
+            spawns_5b = 0
+
+            def _rpc_cold5b(payload: dict[str, Any], timeout_sec: float = 0.8, **_kw: Any) -> dict[str, Any] | None:
+                nonlocal rpc_n5b
+                if payload.get("cmd") != "audio_status":
+                    return {"ok": True}
+                rpc_n5b += 1
+                if rpc_n5b == 1:
+                    return None
+                if rpc_n5b == 2:
+                    return {"ok": True, "reply": True, "audio_status": {**base_ok, "mic_auth": "not_determined"}}
+                return {"ok": True, "reply": True, "audio_status": {**base_ok, "mic_auth": "denied"}}
+
+            def _fac_5b(_f: str, _s: str) -> list[str]:
+                nonlocal spawns_5b
+                spawns_5b += 1
+                return [sys.executable, "-u", "-c", burst_src]
+
+            plat_5b = self._make_reopen_test_platform(tmp, rpc_side_effect=_rpc_cold5b)
+            plat_5b._ff_rec = FfmpegWavRecorder(cmd_factory=_fac_5b)
+            try:
+                plat_5b.start_recording(rt, seq_id=906)
+                self.assertEqual(rpc_n5b, 2)
+                self.assertEqual(spawns_5b, 1)
+                self.assertNotIn("reopen_count", plat_5b.startup_stats())
+                assert plat_5b._cur_session is not None
+                self.assertEqual(plat_5b._cur_session.initial_mic_auth, "not_determined")
+                with self.assertRaises(MicrophoneUnavailableError) as cm_5b:
+                    plat_5b.stop_recording(drain=False)
+                self.assertEqual(cm_5b.exception.reason_code, "mic_permission")
+                self.assertEqual(plat_5b.last_audio_error, "macos_mic_permission")
+                self.assertEqual(rpc_n5b, 3)
+            finally:
+                plat_5b.close()
 
 
 if __name__ == "__main__":
