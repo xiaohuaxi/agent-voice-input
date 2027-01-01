@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0] - 2027-01-02
+
 ### Added
 - **Explicit opt-in `[asr] provider = "agy"` zero-API-key native audio single-hop (`config.py`, `refiner_agy.py`, `asr_providers.py`, `daemon.py`, `daemon_pipeline.py`, `hud.py`, `cli*.py`)**:
   - **Explicit opt-in with zero new config keys**: Added `"agy"` to `VALID_ASR_PROVIDERS` (strictly excluded from `ASR_AUTO_PRIORITY` and `auto` routing), with `DEFAULT_ASR_MODELS["agy"] = "gemini-helium"` and `DEFAULT_ASR_EFFORTS["agy"] = "low"` (keeping Stage 2 `DEFAULT_REFINER_MODELS["agy"] = "gemini-4-hydrogen"` unchanged), disallowing `base_url`, `api_key_env`, non-`"auto"` `api`, and `refiner.force_on_single_hop = true`, and hard-rejecting Claude / Orchestrator / non-Gemini models across both config validation and ACP model resolution (implicit fallback limited strictly to `gemini-helium` -> `gemini-4-hydrogen`).
