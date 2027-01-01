@@ -126,7 +126,7 @@ Global Hotkey / CLI IPC (`control.sock` / Windows `control.json`: toggle | rec_s
   - `powershell.exe` (Windows / WSL2): Windows PowerShell 5.1 host for native hotkey, WASAPI capture, HUD, and clipboard bridge (hard-pinned to `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` on native Windows; never falls back to `pwsh`).
   - `swiftc` + `osascript` (macOS): on-demand `mac_shim` compilation and Ghostty scripting.
   - `tmux`, `xclip`, `xdotool`, `wl-copy`, `gdbus`, `gsettings` (Linux): delivery, HUD, and shortcuts.
-  - Optional Stage 2 CLI refiners: `codex` (`>= 0.177.3`, uses `codex app-server` which upstream currently marks `[experimental]`) and `agy` (`agy acp`).
+  - Optional Stage 2 CLI refiners: `codex` (`>= 0.177.3`, uses `codex app-server` which upstream currently marks `[experimental]`) and `agy` (`>= 1.6.7`, isolated per-instance `agy acp`).
 
 ### Trust Boundary, Privacy & Storage Layout
 - **Single-user desktop model**: Defend cross-trust inputs (OSC 2 titles, HTTP responses, SSH probe JSON), validate `config.toml` syntax/ranges, and enforce other-UID privacy on managed private runtime/audio dirs (`0700`) and credential/state/audio files (`0600`, `O_NOFOLLOW`, atomic writes).

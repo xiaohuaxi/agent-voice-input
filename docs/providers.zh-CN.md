@@ -17,7 +17,7 @@
 
 ## 主流二阶段精修（Refiner）模型梯队
 
-- **第一梯队（推荐 · 精修质量首选）**：**`chatgpt`** *（兼容别名 `codex`；经官方 Sign in with ChatGPT OAuth `agent-voice-input auth login` 授权，默认 `gpt-6.1-terra`、`effort = "low"`，默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传）*、**`codex-cli`** *（默认 `gpt-6.1-terra`、`effort = "low"`；本机官方 Codex CLI 已登录 ChatGPT 订阅时免额外登录开箱即用）*、**`agy`**（显式配置复用本机 AGY CLI，默认 `gemini-helium`）、**`openrouter`**（默认 `google/gemini-3.8-flash`，默认 `effort = "low"`）、**`openai`**（默认 `gpt-6.1-terra`，默认 `effort = "low"`）与 **`gemini`**（默认 `gemini-3.7-flash`）。这一梯队在口语中途改口消解、中英技术术语还原与长上下文理解上明显强于轻量国产精修模型，追求落字质量时优先选用。
+- **第一梯队（推荐 · 精修质量首选）**：**`chatgpt`** *（兼容别名 `codex`；经官方 Sign in with ChatGPT OAuth `agent-voice-input auth login` 授权，默认 `gpt-6.1-terra`、`effort = "low"`，默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传）*、**`codex-cli`** *（默认 `gpt-6.1-terra`、`effort = "low"`；本机官方 Codex CLI 已登录 ChatGPT 订阅时免额外登录开箱即用）*、**`agy`**（显式配置复用本机 AGY CLI `>= 1.6.7`，每实例独立隔离存储，默认 `gemini-4-hydrogen`，亦可选 `gemini-helium`）、**`openrouter`**（默认 `google/gemini-3.8-flash`，默认 `effort = "low"`）、**`openai`**（默认 `gpt-6.1-terra`，默认 `effort = "low"`）与 **`gemini`**（默认 `gemini-3.7-flash`）。这一梯队在口语中途改口消解、中英技术术语还原与长上下文理解上明显强于轻量国产精修模型，追求落字质量时优先选用。
 - **第二梯队（经济 / 单 Key 省心备选）**：**`deepseek`**（`deepseek-flash`）、**`dashscope`**（`qwen3.8-flash`）与 **`volcengine`**（`doubao-seed-2-0-mini-260428`）。延迟低、单价极省、国内一把 Key 开箱即用，在复杂口语纠偏与上下文推理上略逊于第一梯队。
 
 ## 场景化推荐组合
@@ -45,7 +45,7 @@
 | :--- | :--- | :---: | :--- | :--- | :--- |
 | **`chatgpt`** *（别名 `codex`）* | `refiner` | `✅` | — | `gpt-6.1-terra` *（默认 `effort = "low"`；锁定官方 `https://api.openai.com/v1/responses`，禁配 `base_url`、`api_key_env` 与 `chat-completions`）* | 官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`，`0600` 存于 `<app_home>/auth/chatgpt.json`；绝不读取 `~/.codex/auth.json`；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传） |
 | **`codex-cli`** | `asr`, `refiner` | `✅` | `gpt-6.3-astra` *（经本机 `codex app-server` 原生音频单跳；有 `ffmpeg` 时 `32 kbps` MP3 单片上限 `610s`，无 `ffmpeg` 或 MP3 编码失败回退 WAV 时强制 `180s` 串行切分、全程单路串行、默认 `effort = "low"`；仅在零 ASR Key/OAuth/其他精修渠道时由 `auto` 保守启用；复用缓存估算日均 1 小时约占 ProLite 周额 ~13% / Plus ~60%+）* | `gpt-6.1-terra` *（目录缺失时仅默认回退 `gpt-6-luna`；默认 `effort = "low"`；禁配 `base_url`、`api_key_env` 与非 `"auto"` `api`）* | 本机官方 `codex` CLI（`>= 0.177.3`，经 `codex app-server`，仅限 ChatGPT 订阅；绝不读取 `~/.codex/auth.json`；动态屏蔽 MCP 与工具；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传且绝不修改 `~/.codex/config.toml`） |
-| **`agy`** | `refiner` | `✅` | — | `gemini-helium` *（默认 `effort = "low"`；需显式启用，不参与 `auto`）* | 复用本机已登录的 `agy` CLI *（零工具 `agy acp` stdio JSON-RPC + 增量续接前缀缓存）* |
+| **`agy`** | `refiner` | `✅` | — | `gemini-4-hydrogen` *（亦可选 `gemini-helium`；默认 `effort = "low"`；需显式启用，不参与 `auto`）* | 复用本机已登录的 `agy` CLI（`>= 1.6.7`，每实例独立隔离存储零工具 `agy acp` stdio JSON-RPC，不继承全局 `~/.gemini/config/{settings,hooks,mcp_config}.json`；历史残留可手动执行 `agy conversations clean --agent avi-refiner --dry-run` 预览后按需清理） |
 | **`deepseek`** | `asr`, `refiner` | `✅` | `deepseek-asr` *（官方 `POST /v1/tools/asr`；仅支持 `asr.api = "auto"`；21 语种自动识别，无热词/语言参数）* | `deepseek-flash` | `DEEPSEEK_API_KEY` *（兼容 `API_KEY_DEEPSEEK`；一把 Key 零配置跑通两段式）* |
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *（或单跳 `qwen3.8-omni-flash`）* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *（兼容 `ALI_API_KEY`）* |
 | **`doubao`** | `asr` | `✅` | `bigmodel` | — | `DOUBAO_SPEECH_API_KEY` *（单头 `X-Api-Key` 免 `APP_ID`；兼容旧 `DOUBAO_ASR_API_KEY` 或双头 `DOUBAO_ASR_APP_ID` + `DOUBAO_ASR_API_KEY`；`asr.doubao_resource_id = "auto"` 优先同步 `volc.bigasr.auc_turbo`，未开通时自动回退并缓存 `volc.seedasr.auc` / `volc.bigasr.auc`）* |

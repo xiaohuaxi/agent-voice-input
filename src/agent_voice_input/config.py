@@ -206,7 +206,7 @@ DEFAULT_ASR_MODELS: dict[str, str] = {
 DEFAULT_REFINER_MODELS: dict[str, str] = {
     "chatgpt": "gpt-6.1-terra",
     "codex-cli": "gpt-6.1-terra",
-    "agy": "gemini-helium",
+    "agy": "gemini-4-hydrogen",
     "deepseek": "deepseek-flash",
     "dashscope": "qwen3.8-flash",
     "volcengine": "doubao-seed-2-0-mini-260428",

@@ -420,6 +420,7 @@ _EXPLICIT_BILLING_TOKENS: tuple[str, ...] = (
 
 _REFINER_FALLBACK_COPY: dict[str, tuple[str, str]] = {
     "missing_cli": ("缺少本地 CLI", "CLI not found"),
+    "upgrade": ("需升级 agy CLI", "upgrade agy CLI"),
     "auth": ("精修鉴权失败", "refiner auth error"),
     "billing": ("精修余额不足", "refiner balance low"),
     "quota": ("精修额度/限流", "refiner quota/limit"),
@@ -448,6 +449,8 @@ def _classify_upstream_error(text: str) -> str:
         return "missing_ffmpeg"
     if "cli not found" in low:
         return "missing_cli"
+    if "agy cli version is too old" in low or "upgrade to agy >=" in low:
+        return "upgrade"
     if _MISSING_KEY_RE.search(low):
         return "missing_key"
     if "subscription_sharing_usage_limit_exceeded" in low:

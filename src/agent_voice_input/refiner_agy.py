@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -12,13 +12,18 @@ from pathlib import Path
 import queue
 import random
 import re
+import secrets
+import stat
 import subprocess
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
 from . import _os_compat, __version__, local_cli
-from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io
+from ._vendor.py_zerokit import (
+    atomic_io as _zerokit_atomic_io,
+    file_lock as _zerokit_file_lock,
+)
 from ._remote_probe import (
     PRIOR_SESSION_PREFIX,
     PRIOR_SESSION_SUFFIX,
@@ -94,6 +99,7 @@ _AGY_ENV_KEEP: frozenset[str] = frozenset(
         "LANG",
         "TMPDIR",
         "TERM",
+        "DBUS_SESSION_BUS_ADDRESS",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -143,8 +149,22 @@ _AGY_PRINT_TIMEOUT_RE = re.compile(r"print timeout after \S+ with turn in progre
 _AGY_RESUME_MISS_RE = re.compile(
     r"(?:session|conversation).*(?:not found|invalid|unknown|missing|expired)", re.I
 )
+_AGY_UNKNOWN_FLAG_PHRASE_RE = re.compile(
+    r"(?:flag provided but not defined|unknown (?:flag|shorthand flag|option|argument)|"
+    r"unrecognized (?:option|argument|flag)s?|unexpected argument|invalid option)",
+    re.I,
+)
+_AGY_ISO_FLAG_NAME_RE = re.compile(
+    r"(?:gemini[-_]dir|app[-_]data[-_]dir|disable[-_]telemetry)",
+    re.I,
+)
+_AGY_AUTH_REQUIRED_RE = re.compile(
+    r"(?:auth(?:entication)?\s+required|not\s+(?:signed|logged)\s+in|silent\s+sign-in\s+failed)",
+    re.I,
+)
 _AGY_NON_RETRYABLE_SOURCES: frozenset[str] = frozenset(
     {
+        "auth",
         "denied",
         "tool",
         "filtered",
@@ -157,6 +177,306 @@ _AGY_NON_RETRYABLE_SOURCES: frozenset[str] = frozenset(
         "payload_too_large",
     }
 )
+
+_AGY_ISO_PARENT_NAME = "iso"
+_AGY_ISO_APP_DIR_NAME = "avi-iso"
+_AGY_ISO_LOCK_NAME = ".lock"
+_AGY_OAUTH_TOKEN_NAME = "antigravity-oauth-token"
+_AGY_ISO_DIR_RE = re.compile(r"^[1-9]\d{0,9}-[1-9]\d{0,9}-[0-9a-f]{8,16}$")
+_AGY_SAFE_SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_AGY_COLD_CLEAN_DIRS: tuple[str, ...] = (
+    "brain",
+    "conversations",
+    "annotations",
+    "implicit",
+    "crashes",
+    "log",
+    "presence",
+    "media_cas",
+)
+_AGY_HOT_CLEAN_PREFIX_DIRS: tuple[str, ...] = (
+    "conversations",
+    "annotations",
+    "presence",
+)
+_AGY_SESSION_CLOSE_TIMEOUT_SEC: float = 2.5
+_AGY_INSTANCE_SEQ_LOCK = threading.Lock()
+_AGY_INSTANCE_SEQ = 0
+
+
+def _next_agy_instance_seq() -> int:
+    global _AGY_INSTANCE_SEQ
+    with _AGY_INSTANCE_SEQ_LOCK:
+        _AGY_INSTANCE_SEQ += 1
+        return _AGY_INSTANCE_SEQ
+
+
+def _agy_is_safe_session_id(sid: str) -> bool:
+    return isinstance(sid, str) and bool(_AGY_SAFE_SID_RE.match(sid))
+
+
+def _agy_is_unsupported_iso_flags_stderr(stderr_text: str) -> bool:
+    if not stderr_text:
+        return False
+    return bool(
+        _AGY_UNKNOWN_FLAG_PHRASE_RE.search(stderr_text)
+        and _AGY_ISO_FLAG_NAME_RE.search(stderr_text)
+    )
+
+
+def _agy_supports_session_close(init_res: Mapping[str, Any]) -> bool:
+    caps = init_res.get("agentCapabilities")
+    if isinstance(caps, Mapping):
+        sess_caps = caps.get("sessionCapabilities")
+        if not isinstance(sess_caps, Mapping):
+            sess_caps = caps.get("session_capabilities")
+        if isinstance(sess_caps, Mapping):
+            return "close" in sess_caps
+    return False
+
+
+def _remove_isolated_oauth_token(iso_app_dir: Path, *, context: str) -> None:
+    """Safely remove isolated ``antigravity-oauth-token`` without ever following symlinks or touching host files."""
+    tok_dst = iso_app_dir / _AGY_OAUTH_TOKEN_NAME
+    try:
+        st = os.lstat(tok_dst)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if not _os_compat.is_reparse_link(st) and stat.S_ISREG(st.st_mode):
+        logger.info(
+            "agy isolated oauth token copy removed during %s (replaced via atomic refresh)",
+            context,
+        )
+    if not _os_compat.is_reparse_link(st) and stat.S_ISDIR(st.st_mode):
+        _os_compat.safe_rmtree_nofollow(tok_dst, ignore_errors=True)
+    else:
+        try:
+            _os_compat.safe_unlink_nofollow(tok_dst)
+        except OSError:
+            pass
+
+
+def _hot_clean_session_files(iso_app_dir: Path, sid: str) -> int:
+    """Remove per-session files for a closed ``sid`` inside ``iso_app_dir`` without following symlinks.
+
+    Never touches ``media_cas/`` or ``conversation_summaries.db*``. Returns the count of
+    suppressed ``OSError`` failures (e.g. transient Windows file handle locks left for cold cleanup).
+    """
+    if not _agy_is_safe_session_id(sid):
+        return 0
+    try:
+        app_st = os.lstat(iso_app_dir)
+    except OSError:
+        return 0
+    if _os_compat.is_reparse_link(app_st) or not stat.S_ISDIR(app_st.st_mode):
+        return 0
+
+    skipped_errors = 0
+
+    def _on_err(_p: Path, _exc: OSError) -> None:
+        nonlocal skipped_errors
+        skipped_errors += 1
+
+    brain_dir = iso_app_dir / "brain"
+    try:
+        bst = os.lstat(brain_dir)
+    except OSError:
+        bst = None
+    if bst is not None and not _os_compat.is_reparse_link(bst) and stat.S_ISDIR(bst.st_mode):
+        _os_compat.safe_rmtree_nofollow(
+            brain_dir / sid, ignore_errors=True, on_error=_on_err
+        )
+
+    prefix = f"{sid}."
+    for sub in _AGY_HOT_CLEAN_PREFIX_DIRS:
+        sub_dir = iso_app_dir / sub
+        try:
+            sst = os.lstat(sub_dir)
+        except OSError:
+            continue
+        if _os_compat.is_reparse_link(sst) or not stat.S_ISDIR(sst.st_mode):
+            continue
+        try:
+            with os.scandir(sub_dir) as it:
+                entries = list(it)
+        except OSError:
+            skipped_errors += 1
+            continue
+        for entry in entries:
+            if entry.name != sid and not entry.name.startswith(prefix):
+                continue
+            target = Path(entry.path)
+            try:
+                est = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                skipped_errors += 1
+                continue
+            if not _os_compat.is_reparse_link(est) and stat.S_ISDIR(est.st_mode):
+                _os_compat.safe_rmtree_nofollow(target, ignore_errors=True, on_error=_on_err)
+            else:
+                try:
+                    _os_compat.safe_unlink_nofollow(target)
+                except OSError:
+                    skipped_errors += 1
+    return skipped_errors
+
+
+def _cold_clean_iso_app_dir(iso_app_dir: Path) -> None:
+    """Clear session artifacts and isolated token inside ``iso_app_dir`` after worker exit."""
+    try:
+        app_st = os.lstat(iso_app_dir)
+    except OSError:
+        return
+    if _os_compat.is_reparse_link(app_st) or not stat.S_ISDIR(app_st.st_mode):
+        return
+
+    for sub in _AGY_COLD_CLEAN_DIRS:
+        _os_compat.safe_rmtree_nofollow(iso_app_dir / sub, ignore_errors=True)
+
+    try:
+        with os.scandir(iso_app_dir) as it:
+            entries = list(it)
+    except OSError:
+        entries = []
+    for entry in entries:
+        name = entry.name
+        if (
+            name == "conversation_summaries.db"
+            or name.startswith("conversation_summaries.db-")
+            or name.startswith("conversation_summaries.db.")
+        ):
+            target = Path(entry.path)
+            try:
+                est = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not _os_compat.is_reparse_link(est) and stat.S_ISDIR(est.st_mode):
+                _os_compat.safe_rmtree_nofollow(target, ignore_errors=True)
+            else:
+                try:
+                    _os_compat.safe_unlink_nofollow(target)
+                except OSError:
+                    pass
+
+    _remove_isolated_oauth_token(iso_app_dir, context="cold cleanup")
+
+
+def _allocate_iso_dir(iso_parent: Path) -> tuple[Path, _zerokit_file_lock.FileLock]:
+    """Allocate a new exclusive ``<iso_parent>/<pid>-<seq>-<rand>`` directory with non-blocking ``.lock``."""
+    last_err: Exception | None = None
+    for _ in range(4):
+        seq = _next_agy_instance_seq()
+        cand_name = f"{os.getpid()}-{seq}-{secrets.token_hex(4)}"
+        cand_dir = ensure_secure_dir(iso_parent / cand_name)
+        lock_path = cand_dir / _AGY_ISO_LOCK_NAME
+        try:
+            lock = _zerokit_file_lock.acquire(lock_path, blocking=False, mode=0o600)
+        except _zerokit_file_lock.LockBusyError as exc:
+            last_err = exc
+            continue
+        except OSError as exc:
+            _os_compat.safe_rmtree_nofollow(cand_dir, ignore_errors=True)
+            raise ConfigError(f"cannot lock agy isolated storage directory {cand_dir}: {exc}") from None
+        iso_root = Path(os.path.abspath(str(cand_dir)))
+        try:
+            ensure_secure_dir(iso_root / _AGY_ISO_APP_DIR_NAME)
+        except BaseException:
+            try:
+                lock.release()
+            except OSError:
+                pass
+            _os_compat.safe_rmtree_nofollow(iso_root, ignore_errors=True)
+            raise
+        return iso_root, lock
+    raise ConfigError(f"cannot allocate agy isolated storage directory under {iso_parent}: {last_err}")
+
+
+def _destroy_iso_dir(
+    iso_root: Path | None,
+    iso_lock: _zerokit_file_lock.FileLock | None,
+    *,
+    context: str = "close",
+) -> None:
+    """Release ``iso_lock`` and remove ``iso_root`` without following symlinks."""
+    if iso_root is not None:
+        _remove_isolated_oauth_token(iso_root / _AGY_ISO_APP_DIR_NAME, context=context)
+        _os_compat.remove_dir_contents_nofollow(
+            iso_root, skip_names=(_AGY_ISO_LOCK_NAME,), ignore_errors=True
+        )
+    if iso_lock is not None:
+        try:
+            iso_lock.release()
+        except OSError:
+            pass
+    if iso_root is not None:
+        try:
+            _os_compat.safe_unlink_nofollow(iso_root / _AGY_ISO_LOCK_NAME)
+        except OSError:
+            pass
+        _os_compat.safe_rmtree_nofollow(iso_root, ignore_errors=True)
+
+
+def _cleanup_orphan_iso_dirs(iso_parent: Path, *, self_dir_name: str) -> int:
+    """Reclaim unlocked crashed sibling instance directories under ``iso_parent`` without following symlinks."""
+    try:
+        pst = os.lstat(iso_parent)
+    except OSError:
+        return 0
+    if _os_compat.is_reparse_link(pst) or not stat.S_ISDIR(pst.st_mode):
+        return 0
+    try:
+        with os.scandir(iso_parent) as it:
+            entries = list(it)
+    except OSError:
+        return 0
+
+    cleaned = 0
+    for entry in entries:
+        name = entry.name
+        if name == self_dir_name or not _AGY_ISO_DIR_RE.match(name):
+            continue
+        cand_dir = Path(entry.path)
+        try:
+            est = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if _os_compat.is_reparse_link(est) or not stat.S_ISDIR(est.st_mode):
+            continue
+        lock_path = cand_dir / _AGY_ISO_LOCK_NAME
+        try:
+            lst = os.lstat(lock_path)
+            if _os_compat.is_reparse_link(lst) or not stat.S_ISREG(lst.st_mode):
+                continue
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        try:
+            orphan_lock = _zerokit_file_lock.acquire(lock_path, blocking=False, mode=0o600)
+        except _zerokit_file_lock.LockBusyError:
+            continue
+        except OSError:
+            continue
+        try:
+            _os_compat.remove_dir_contents_nofollow(
+                cand_dir, skip_names=(_AGY_ISO_LOCK_NAME,), ignore_errors=True
+            )
+        finally:
+            try:
+                orphan_lock.release()
+            except OSError:
+                pass
+        try:
+            _os_compat.safe_unlink_nofollow(lock_path)
+        except OSError:
+            pass
+        if _os_compat.safe_rmtree_nofollow(cand_dir, ignore_errors=True):
+            cleaned += 1
+    return cleaned
 
 # Hard UTF-8 byte ceiling per single ACP ``session/prompt`` text payload.
 # ``agy acp`` silently truncates wrapped prompts past 192,000 UTF-8 bytes; 175,000 leaves
@@ -517,9 +837,9 @@ _AGY_FALLBACK_TIER_PRIORITY: tuple[str, ...] = (
     "boron",
     "beryllium",
     "lithium",
+    "hydrogen",
     "helium",
     "flash-lite",
-    "hydrogen",
     "flash",
 )
 _AGY_TOKEN_RE = re.compile(r"[a-z]+|[0-9]+")
@@ -819,6 +1139,7 @@ class _AgyWorker:
         self.next_req_id = 1
         self.loaded_sessions: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
         self.supports_system_prompt_append: bool = False
+        self.supports_session_close: bool = False
         self.last_active_mono: float = (
             time.monotonic() if last_active_mono is None else float(last_active_mono)
         )
@@ -981,19 +1302,307 @@ class AgyRefiner(BaseRefiner):
         self._closed = False
         self._threads_lock = threading.Lock()
         self._threads: OrderedDict[tuple[str, str], _AgyThreadState] = OrderedDict()
+        self._retired_sids: deque[str] = deque(maxlen=256)
         self._procs_lock = threading.Lock()
         self._active_procs: set[_os_compat.ChildProcessTree] = set()
         self._workdir_lock = threading.Lock()
+        self._iso_root: Path | None = None
+        self._iso_lock: _zerokit_file_lock.FileLock | None = None
+        self._orphans_cleaned = False
         self._worker_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._worker: _AgyWorker | None = None
         self._worker_busy = False
         self._worker_is_prewarm = False
+        self._cold_clean_pending = False
+        self._hot_clean_skipped_errors = 0
         self._idle_timer: threading.Timer | None = None
         self._idle_gen = 0
         self._prewarm_active = 0
         self._prewarm_threads: set[threading.Thread] = set()
         self._bg_stop_threads: set[threading.Thread] = set()
+
+    def _ensure_iso_instance_locked(self, workdir: Path) -> Path:
+        """Initialize this instance's exclusive ``<workdir>/iso/<pid>-<seq>-<rand>`` dir + OS lock."""
+        if self._iso_root is not None and self._iso_lock is not None:
+            return self._iso_root
+        iso_parent = ensure_secure_dir(workdir / _AGY_ISO_PARENT_NAME)
+        iso_root, iso_lock = _allocate_iso_dir(iso_parent)
+        if self._closed:
+            _destroy_iso_dir(iso_root, iso_lock, context="close")
+            raise _AgyRpcError("agy refiner closed", source="cancelled")
+        self._iso_root = iso_root
+        self._iso_lock = iso_lock
+        if not self._orphans_cleaned:
+            self._orphans_cleaned = True
+            _cleanup_orphan_iso_dirs(iso_parent, self_dir_name=iso_root.name)
+        return iso_root
+
+    def _allocate_ephemeral_iso_dir(self, workdir: Path) -> tuple[Path, _zerokit_file_lock.FileLock]:
+        """Allocate a short-lived sibling isolated dir for one-shot ``reuse_worker=False`` probes."""
+        with self._workdir_lock:
+            iso_parent = ensure_secure_dir(workdir / _AGY_ISO_PARENT_NAME)
+            eph_root, eph_lock = _allocate_iso_dir(iso_parent)
+            if self._closed:
+                _destroy_iso_dir(eph_root, eph_lock, context="probe close")
+                raise _AgyRpcError("agy refiner closed", source="cancelled")
+            if not self._orphans_cleaned:
+                self._orphans_cleaned = True
+                _cleanup_orphan_iso_dirs(iso_parent, self_dir_name=eph_root.name)
+            return eph_root, eph_lock
+
+    def _get_iso_root_for_workdir(self, workdir: Path) -> Path:
+        with self._workdir_lock:
+            return self._ensure_iso_instance_locked(workdir)
+
+    def _get_iso_app_dir(self) -> Path | None:
+        with self._workdir_lock:
+            if self._iso_root is None:
+                return None
+            return self._iso_root / _AGY_ISO_APP_DIR_NAME
+
+    def _resolve_primary_oauth_token_path(self) -> Path | None:
+        """Return verified POSIX primary ``~/.gemini/antigravity-cli/antigravity-oauth-token`` or ``None``."""
+        uid = _os_compat.current_posix_uid()
+        if uid is None:
+            return None
+        raw_home = _os_compat.resolve_env_home(self.env)
+        if not raw_home:
+            if self.env is os.environ:
+                raw_home = str(Path.home())
+            else:
+                return None
+        src = Path(raw_home) / ".gemini" / "antigravity-cli" / _AGY_OAUTH_TOKEN_NAME
+        try:
+            st = os.lstat(src)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+        if (
+            _os_compat.is_reparse_link(st)
+            or not stat.S_ISREG(st.st_mode)
+            or not _os_compat.is_owned_by_current_user(st, expected_uid=uid, path=src)
+            or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+        ):
+            logger.warning(
+                "skipping agy primary oauth token symlink (non-regular, symlink, foreign owner, or open permissions)"
+            )
+            return None
+        return src
+
+    def _ensure_posix_oauth_token_symlink(self, iso_app_dir: Path) -> bool:
+        """Maintain single-file POSIX symlink to compliant primary OAuth token (no copy, no host writes)."""
+        if _os_compat.current_posix_uid() is None:
+            return False
+        src = self._resolve_primary_oauth_token_path()
+        dst = iso_app_dir / _AGY_OAUTH_TOKEN_NAME
+        try:
+            dst_st = os.lstat(dst)
+        except FileNotFoundError:
+            dst_st = None
+        except OSError:
+            return False
+
+        if dst_st is not None:
+            if stat.S_ISLNK(dst_st.st_mode):
+                try:
+                    cur_target = os.readlink(dst)
+                except OSError:
+                    cur_target = ""
+                if src is not None and cur_target == str(src):
+                    return True
+                try:
+                    _os_compat.safe_unlink_nofollow(dst)
+                except OSError:
+                    return False
+            elif stat.S_ISDIR(dst_st.st_mode) and not _os_compat.is_reparse_link(dst_st):
+                _os_compat.safe_rmtree_nofollow(dst, ignore_errors=True)
+            else:
+                logger.info(
+                    "agy isolated oauth token file replaced during refresh; recreating symlink to primary token"
+                )
+                try:
+                    _os_compat.safe_unlink_nofollow(dst)
+                except OSError:
+                    return False
+
+        if src is None:
+            return False
+        try:
+            os.symlink(str(src), str(dst))
+            return True
+        except OSError:
+            logger.warning("failed to create agy isolated oauth token symlink")
+            return False
+
+    def _clear_all_thread_cids(self) -> None:
+        with self._threads_lock:
+            for st in self._threads.values():
+                st.conversation_id = ""
+                st.turn_count = 0
+                st.sent_blocks = ()
+                st.has_prior = False
+                st.eviction_epoch = 0
+                st.system_prompt_appended = False
+            self._retired_sids.clear()
+
+    def _queue_retired_sid(self, sid: str) -> None:
+        if not _agy_is_safe_session_id(sid):
+            return
+        with self._threads_lock:
+            if sid not in self._retired_sids:
+                self._retired_sids.append(sid)
+
+    def _cold_clean_after_worker_stop(self, *, clear_threads: bool = True) -> None:
+        iso_app_dir = self._get_iso_app_dir()
+        if iso_app_dir is not None:
+            _cold_clean_iso_app_dir(iso_app_dir)
+        if clear_threads:
+            self._clear_all_thread_cids()
+        with self._state_lock:
+            self._cold_clean_pending = False
+
+    def _wait_bg_stop_threads(self, *, timeout_sec: float = 2.0) -> None:
+        with self._state_lock:
+            bg_threads = list(self._bg_stop_threads)
+        cur = threading.current_thread()
+        for th in bg_threads:
+            if th is not cur and th.is_alive():
+                th.join(timeout=timeout_sec)
+
+    def _destroy_iso_instance_dir(self) -> None:
+        with self._workdir_lock:
+            iso_root = self._iso_root
+            iso_lock = self._iso_lock
+            self._iso_root = None
+            self._iso_lock = None
+        _destroy_iso_dir(iso_root, iso_lock, context="close")
+
+    def _close_session_on_worker(
+        self,
+        worker: _AgyWorker,
+        sid: str,
+        *,
+        timeout_sec: float = _AGY_SESSION_CLOSE_TIMEOUT_SEC,
+        is_aborted: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Issue best-effort short-timeout ACP ``session/close``; return True iff server confirmed success."""
+        if not worker.is_alive() or not worker.supports_session_close:
+            return False
+        if self._closed or (is_aborted is not None and is_aborted()):
+            return False
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        req_id = worker.alloc_req_id()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/close",
+            "params": {"sessionId": sid},
+        }
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+
+        def _check_write() -> None:
+            if self._closed or (is_aborted is not None and is_aborted()):
+                raise _AgyRpcError("agy session/close cancelled", source="cancelled")
+            if deadline - time.monotonic() <= 0:
+                raise _AgyRpcError("agy session/close timed out", source="hard_timeout")
+
+        try:
+            wrote = worker.stdin_writer.write(
+                data,
+                deadline=deadline,
+                check_write=_check_write,
+                write_fn=os.write,
+            )
+        except (_os_compat.StdinPipeWriteError, _AgyRpcError):
+            return False
+        if not wrote:
+            return False
+
+        while True:
+            if self._closed or (is_aborted is not None and is_aborted()):
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            try:
+                ev_type, ev_payload = worker.events.get(timeout=min(0.05, max(0.0, rem)))
+            except queue.Empty:
+                continue
+            if ev_type == "cancelled":
+                return False
+            if ev_type == "eof":
+                worker.closed = True
+                return False
+            if ev_type != "stdout" or not isinstance(ev_payload, str):
+                continue
+            line = ev_payload.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(msg, Mapping):
+                continue
+            if "id" in msg and "method" in msg:
+                # Reject any unexpected server reverse request during session/close.
+                rej = {
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": f"Method not supported in agent-voice-input: {msg.get('method')}",
+                    },
+                }
+                try:
+                    worker.stdin_writer.write(
+                        (json.dumps(rej, ensure_ascii=False) + "\n").encode("utf-8"),
+                        deadline=deadline,
+                        check_write=_check_write,
+                        write_fn=os.write,
+                    )
+                except (_os_compat.StdinPipeWriteError, _AgyRpcError):
+                    return False
+                continue
+            if "method" in msg:
+                continue
+            if msg.get("id") == req_id:
+                return msg.get("error") is None
+
+    def _drain_retired_sessions_on_worker(
+        self,
+        worker: _AgyWorker,
+        *,
+        is_aborted: Callable[[], bool] | None = None,
+    ) -> None:
+        """Close and hot-clean retired sessions that are no longer active in ``self._threads``."""
+        iso_app_dir = self._get_iso_app_dir()
+        if iso_app_dir is None or not worker.is_alive():
+            return
+        with self._threads_lock:
+            if not self._retired_sids:
+                return
+            active_sids = {
+                st.conversation_id for st in self._threads.values() if st.conversation_id
+            }
+            candidates = list(self._retired_sids)
+            self._retired_sids.clear()
+
+        to_retire = [
+            s for s in candidates if s and s not in active_sids and _agy_is_safe_session_id(s)
+        ]
+        if not to_retire or not worker.supports_session_close:
+            return
+        for old_sid in to_retire:
+            if not worker.is_alive() or self._closed or (is_aborted is not None and is_aborted()):
+                return
+            if self._close_session_on_worker(worker, old_sid, is_aborted=is_aborted):
+                worker.loaded_sessions.pop(old_sid, None)
+                skipped = _hot_clean_session_files(iso_app_dir, old_sid)
+                if skipped > 0:
+                    self._hot_clean_skipped_errors += skipped
 
     def _ensure_agent_workdir(self) -> Path:
         with self._workdir_lock:
@@ -1007,6 +1616,7 @@ class AgyRefiner(BaseRefiner):
                 st = os.lstat(agent_md)
             except FileNotFoundError:
                 st = None
+            need_write = True
             if st is not None:
                 try:
                     priv_ok = _os_compat.verify_private_regular_file(agent_md, st, mode=0o600)
@@ -1017,11 +1627,12 @@ class AgyRefiner(BaseRefiner):
                 if priv_ok:
                     try:
                         if agent_md.read_text(encoding="utf-8") == _AGY_AGENT_MD_CONTENT:
-                            return workdir
+                            need_write = False
                     except OSError:
                         pass
-            _zerokit_atomic_io.atomic_write_text(agent_md, _AGY_AGENT_MD_CONTENT, mode=0o600)
-            _os_compat.chmod_private(agent_md, 0o600, is_dir=False)
+            if need_write:
+                _zerokit_atomic_io.atomic_write_text(agent_md, _AGY_AGENT_MD_CONTENT, mode=0o600)
+                _os_compat.chmod_private(agent_md, 0o600, is_dir=False)
             return workdir
 
     def _get_thread_state(self, key: tuple[str, str]) -> _AgyThreadState:
@@ -1033,10 +1644,19 @@ class AgyRefiner(BaseRefiner):
             state = _AgyThreadState()
             self._threads[key] = state
             while len(self._threads) > _AGY_MAX_THREADS:
-                self._threads.popitem(last=False)
+                _, evicted = self._threads.popitem(last=False)
+                if evicted.conversation_id and _agy_is_safe_session_id(evicted.conversation_id):
+                    if evicted.conversation_id not in self._retired_sids:
+                        self._retired_sids.append(evicted.conversation_id)
             return state
 
-    def _spawn_worker(self, *, agy_bin: str, workdir: Path) -> _AgyWorker:
+    def _spawn_worker(
+        self,
+        *,
+        agy_bin: str,
+        workdir: Path,
+        iso_root_override: Path | None = None,
+    ) -> _AgyWorker:
         try:
             argv_prefix = local_cli.resolve_local_cli_command(
                 agy_bin, env=self.env, allow_js_entry=True
@@ -1045,17 +1665,36 @@ class AgyRefiner(BaseRefiner):
             raise _AgyRpcError(f"{agy_bin} CLI not found", source="missing_cli") from None
         except ValueError as exc:
             raise _AgyRpcError(f"agy unsafe CLI entry: {exc}", source="config") from None
+
+        if iso_root_override is None:
+            self._wait_bg_stop_threads(timeout_sec=2.0)
+            with self._state_lock:
+                need_cold = self._cold_clean_pending
+            if need_cold:
+                self._cold_clean_after_worker_stop()
+            iso_root = self._get_iso_root_for_workdir(workdir)
+        else:
+            iso_root = Path(os.path.abspath(str(iso_root_override)))
+        iso_app_dir = ensure_secure_dir(iso_root / _AGY_ISO_APP_DIR_NAME)
+        self._ensure_posix_oauth_token_symlink(iso_app_dir)
+
         cmd = [
             *argv_prefix,
             "acp",
             "--agent",
             _AGY_AGENT_NAME,
             "--include-default-customizations=false",
+            "--disable-telemetry",
+            "--gemini-dir",
+            os.path.abspath(str(iso_root)),
+            "--app-data-dir",
+            _AGY_ISO_APP_DIR_NAME,
         ]
         try:
             tree = _os_compat.spawn_process_tree(
                 cmd,
                 popen_fn=subprocess.Popen,
+                umask=0o077,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1128,13 +1767,19 @@ class AgyRefiner(BaseRefiner):
         return True
 
     def _on_idle_timeout(self, expected_gen: int) -> None:
-        with self._state_lock:
-            if self._idle_gen != expected_gen or self._worker_busy or self._worker is None:
-                return
-            worker = self._worker
-            self._worker = None
-            self._idle_timer = None
-        worker.stop(fast=False)
+        if not self._worker_lock.acquire(blocking=False):
+            return
+        try:
+            with self._state_lock:
+                if self._idle_gen != expected_gen or self._worker_busy or self._worker is None:
+                    return
+                worker = self._worker
+                self._worker = None
+                self._idle_timer = None
+            worker.stop(fast=False)
+            self._cold_clean_after_worker_stop()
+        finally:
+            self._worker_lock.release()
 
     def _is_worker_stale(self, worker: _AgyWorker) -> bool:
         """Detect sleep/hibernate wall-clock drift or TTL expiry on an idle worker."""
@@ -1157,8 +1802,11 @@ class AgyRefiner(BaseRefiner):
                 self._worker = None
             else:
                 worker = target
+            cleared_shared = self._worker is None
         if worker is not None:
             worker.stop(fast=fast)
+            if cleared_shared:
+                self._cold_clean_after_worker_stop()
 
     def _run_acp_session(
         self,
@@ -1208,6 +1856,7 @@ class AgyRefiner(BaseRefiner):
             )
 
         worker: _AgyWorker | None = None
+        ephemeral_iso: tuple[Path, _zerokit_file_lock.FileLock] | None = None
         abort_hook_id = 0
         emergency_kill = False
         turn_ok = False
@@ -1222,6 +1871,17 @@ class AgyRefiner(BaseRefiner):
                 raise _AgyRpcError(
                     "agy ACP permission denied",
                     source="denied",
+                )
+
+        def _raise_if_unsupported_iso_flags() -> None:
+            if worker is None:
+                return
+            worker.t_err.join(timeout=0.3)
+            if _agy_is_unsupported_iso_flags_stderr(worker.stderr_text()):
+                raise _AgyRpcError(
+                    "agy CLI version is too old for isolated storage flags "
+                    "(--gemini-dir/--app-data-dir/--disable-telemetry); upgrade to agy >= 1.6.7",
+                    source="config",
                 )
 
         def _send_rpc(
@@ -1250,9 +1910,11 @@ class AgyRefiner(BaseRefiner):
                     write_fn=os.write,
                 )
             except _os_compat.StdinPipeWriteError as exc:
+                _raise_if_unsupported_iso_flags()
                 raise _AgyRpcError(f"agy {exc}", source="protocol") from None
             if not wrote:
                 _check_tools_and_denial()
+                _raise_if_unsupported_iso_flags()
                 raise _AgyRpcError("agy stdin pipe closed", source="protocol")
 
         def _handle_server_msg(msg: Mapping[str, Any]) -> None:
@@ -1401,6 +2063,12 @@ class AgyRefiner(BaseRefiner):
                                 "Gemini safety filter blocked the agy reply",
                                 source="filtered",
                             )
+                    if _agy_is_unsupported_iso_flags_stderr(ef):
+                        raise _AgyRpcError(
+                            "agy CLI version is too old for isolated storage flags "
+                            "(--gemini-dir/--app-data-dir/--disable-telemetry); upgrade to agy >= 1.6.7",
+                            source="config",
+                        )
                     if _AGY_PRINT_TIMEOUT_RE.search(ef):
                         raise _AgyRpcError("agy hit internal print timeout", source="print_timeout")
                     rc = worker.proc.returncode
@@ -1485,6 +2153,16 @@ class AgyRefiner(BaseRefiner):
                         source="filtered",
                     )
                 code_bit = f", code={safe_code}" if safe_code else ""
+                if code == -32000 and _AGY_AUTH_REQUIRED_RE.search(f"{raw_msg} {edata_msg}"):
+                    raise _AgyRpcError(
+                        "agy authentication required (code=-32000; run 'agy login')",
+                        source="auth",
+                    )
+                if code == -32603 and "must not be absolute" in f"{raw_msg} {edata_msg}".lower():
+                    raise _AgyRpcError(
+                        "agy isolated storage configuration error (--app-data-dir must be relative)",
+                        source="config",
+                    )
                 if method == "session/set_config_option" and code in (-32600, -32602):
                     raise _AgyRpcError(
                         f"agy rejected config option ({method}{code_bit})", source="config"
@@ -1530,7 +2208,15 @@ class AgyRefiner(BaseRefiner):
                     self._discard_worker(cand, fast=True)
 
             if worker is None:
-                worker = self._spawn_worker(agy_bin=agy_bin, workdir=workdir)
+                if not use_reusable:
+                    ephemeral_iso = self._allocate_ephemeral_iso_dir(workdir)
+                    worker = self._spawn_worker(
+                        agy_bin=agy_bin,
+                        workdir=workdir,
+                        iso_root_override=ephemeral_iso[0],
+                    )
+                else:
+                    worker = self._spawn_worker(agy_bin=agy_bin, workdir=workdir)
                 if use_reusable:
                     with self._state_lock:
                         if self._closed:
@@ -1560,6 +2246,7 @@ class AgyRefiner(BaseRefiner):
                     "initialize",
                 )
                 worker.supports_system_prompt_append = _agy_supports_system_prompt_append(init_res)
+                worker.supports_session_close = _agy_supports_session_close(init_res)
                 if prompt_text is None:
                     if warm_backend and _agy_should_probe_session_list(init_res):
                         list_resp = _rpc_call("session/list", {})
@@ -1822,6 +2509,8 @@ class AgyRefiner(BaseRefiner):
                 else:
                     worker.last_active_mono = float(self.clock_fn())
                     worker.last_active_wall = float(self.wall_clock_fn())
+            if ephemeral_iso is not None:
+                _destroy_iso_dir(ephemeral_iso[0], ephemeral_iso[1], context="probe cleanup")
 
     def prepare_session(self, session_key: str = "") -> None:
         """Asynchronously prewarm ``agy acp`` worker + read-only backend boot (``initialize`` + ``session/list``)."""
@@ -1913,6 +2602,7 @@ class AgyRefiner(BaseRefiner):
                             self._worker = None
                     if worker_to_stop is not None:
                         worker_to_stop.stop(fast=stop_fast)
+                        self._cold_clean_after_worker_stop()
             finally:
                 if worker_lock_acquired:
                     self._worker_lock.release()
@@ -1938,13 +2628,35 @@ class AgyRefiner(BaseRefiner):
                 return "FAIL", 0, f"FAIL ({safe})"
             return "FAIL", 0, "FAIL (agy CLI not found in PATH)"
         requested_model = self.cfg.refiner.effective_model("agy")
+        timeout_s = max(0.05, float(timeout_sec))
+        deadline = t0 + timeout_s
+        eff_cancelled = _combine_cancel_check(None, cancel_token)
+
+        def _is_aborted() -> bool:
+            return self._closed or (eff_cancelled is not None and eff_cancelled())
+
+        lock_err = _agy_acquire_lock_until(
+            self._worker_lock, deadline, self.clock_fn, _is_aborted
+        )
+        if lock_err == "cancelled":
+            ms = _ms(t0, self.clock_fn)
+            if cancel_token is not None and cancel_token.reason == "timeout":
+                kind_lbl = "live inference probe" if allow_inference else "ACP handshake"
+                return "FAIL", ms, f"FAIL ({ms}ms: agy {kind_lbl} timed out after {float(timeout_sec):.1f}s)"
+            return "FAIL", ms, f"FAIL ({ms}ms: agy request cancelled)"
+        if lock_err == "timeout":
+            ms = _ms(t0, self.clock_fn)
+            kind_lbl = "live inference probe" if allow_inference else "ACP handshake"
+            return "FAIL", ms, f"FAIL ({ms}ms: agy {kind_lbl} timed out after {float(timeout_sec):.1f}s)"
+
         try:
             workdir = self._ensure_agent_workdir()
+            rem_timeout = max(0.01, deadline - self.clock_fn())
             if not allow_inference:
                 _, _, _, _, _ = self._run_acp_session(
                     agy_bin=agy_bin,
                     workdir=workdir,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=rem_timeout,
                     prompt_text=None,
                     reuse_worker=False,
                     cancel_token=cancel_token,
@@ -1962,7 +2674,7 @@ class AgyRefiner(BaseRefiner):
             _, _, resolved_model, _, _ = self._run_acp_session(
                 agy_bin=agy_bin,
                 workdir=workdir,
-                timeout_sec=timeout_sec,
+                timeout_sec=rem_timeout,
                 prompt_text=f"{_AGY_PROMPT_PREFIX}Reply OK",
                 requested_model=requested_model,
                 model_explicit=model_explicit,
@@ -1992,6 +2704,8 @@ class AgyRefiner(BaseRefiner):
             ms = _ms(t0, self.clock_fn)
             safe = redact_secrets(str(exc), self.env, cfg=self.cfg)[:160]
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
+        finally:
+            self._worker_lock.release()
 
     def refine(
         self,
@@ -2176,6 +2890,8 @@ class AgyRefiner(BaseRefiner):
         acp_touched_box: list[bool] = [False]
         local_payload_reject_box: list[bool] = [False]
         pending_thread_commit: list[tuple[str, int, bool, bool]] = []
+        retired_in_turn: list[str] = []
+        last_turn_sid_box: list[str] = [""]
         effective_used_prior_box: list[bool] = [False]
         effective_recent_box: list[tuple[RecentUtterance, ...]] = [grounding_recent]
         thought_stats_box: list[int] = [0, 0]
@@ -2201,6 +2917,7 @@ class AgyRefiner(BaseRefiner):
                 req_timeout: float, _wall_dl: float | None, _is_first: bool
             ) -> tuple[str, _TokenUsageTuple, int]:
                 pending_thread_commit.clear()
+                last_turn_sid_box[0] = ""
                 local_payload_reject_box[0] = False
                 effective_used_prior_box[0] = False
                 effective_recent_box[0] = grounding_recent
@@ -2221,6 +2938,9 @@ class AgyRefiner(BaseRefiner):
                     # post-dispatch timeout/cancel/EOF/echo failure never leaves a dirty thread behind.
                     if thread_state is not None and not thread_cleared:
                         thread_cleared = True
+                        old_cid = thread_state.conversation_id
+                        if old_cid and old_cid not in retired_in_turn:
+                            retired_in_turn.append(old_cid)
                         thread_state.conversation_id = ""
                         thread_state.turn_count = 0
                         thread_state.sent_blocks = ()
@@ -2465,6 +3185,8 @@ class AgyRefiner(BaseRefiner):
                     raise _RefinerAttemptError(str(exc), retry_kind=rkind, error_code=exc.source) from None
 
                 effective_used_prior_box[0] = turn_has_prior
+                if sid:
+                    last_turn_sid_box[0] = sid
                 if can_commit_sid:
                     pending_thread_commit.append(
                         (
@@ -2525,6 +3247,7 @@ class AgyRefiner(BaseRefiner):
                 and not (eff_cancelled is not None and eff_cancelled())
                 and self.clock_fn() <= overall_deadline + 1e-9
             )
+            committed_sid = ""
             if succeeded:
                 keep_worker = self._idle_ttl_sec > 0
                 if thread_state is not None and pending_thread_commit:
@@ -2545,6 +3268,22 @@ class AgyRefiner(BaseRefiner):
                         general_history_eviction_epoch if is_general_global_thread else 0
                     )
                     thread_state.system_prompt_appended = committed_sys_appended
+                for old_cid in retired_in_turn:
+                    if old_cid and old_cid != committed_sid:
+                        self._queue_retired_sid(old_cid)
+                turn_sid = last_turn_sid_box[0]
+                if turn_sid and turn_sid != committed_sid:
+                    self._queue_retired_sid(turn_sid)
+                if keep_worker:
+                    with self._state_lock:
+                        live_w = self._worker
+                    if live_w is not None and live_w.is_alive():
+                        try:
+                            self._drain_retired_sessions_on_worker(live_w, is_aborted=_is_aborted)
+                        except Exception:
+                            pass
+                        if not live_w.is_alive():
+                            keep_worker = False
             elif local_payload_reject_box[0] and not acp_touched_box[0] and not self._closed:
                 # Pure-local budget rejection never touched ACP; keep a live healthy shared worker,
                 # while letting an already-exited idle worker take the normal teardown path.
@@ -2571,6 +3310,7 @@ class AgyRefiner(BaseRefiner):
                             self._worker = None
                     if worker_to_stop is not None:
                         worker_to_stop.stop(fast=stop_fast)
+                        self._cold_clean_after_worker_stop()
             finally:
                 if worker_lock_acquired:
                     self._worker_lock.release()
@@ -2587,6 +3327,8 @@ class AgyRefiner(BaseRefiner):
             worker = self._worker
             self._worker = None
             was_prewarm = self._worker_is_prewarm
+            self._cold_clean_pending = True
+            self._clear_all_thread_cids()
             if self._closed:
                 reap_inline = (worker, was_prewarm)
             else:
@@ -2595,6 +3337,14 @@ class AgyRefiner(BaseRefiner):
                         if do_abort:
                             w.abort()
                         w.stop(fast=True)
+                        if self._worker_lock.acquire(blocking=False):
+                            try:
+                                with self._state_lock:
+                                    can_clean = self._worker is None and not self._closed
+                                if can_clean:
+                                    self._cold_clean_after_worker_stop()
+                            finally:
+                                self._worker_lock.release()
                     except Exception:
                         pass
                     finally:
@@ -2613,6 +3363,14 @@ class AgyRefiner(BaseRefiner):
                 if do_abort_in:
                     w_in.abort()
                 w_in.stop(fast=True)
+                if not self._closed and self._worker_lock.acquire(blocking=False):
+                    try:
+                        with self._state_lock:
+                            can_clean = self._worker is None and not self._closed
+                        if can_clean:
+                            self._cold_clean_after_worker_stop()
+                    finally:
+                        self._worker_lock.release()
             except Exception:
                 pass
         return 1
@@ -2640,3 +3398,5 @@ class AgyRefiner(BaseRefiner):
         for th in bg_stop_threads:
             if th is not cur and th.is_alive():
                 th.join(timeout=2.0)
+        self._clear_all_thread_cids()
+        self._destroy_iso_instance_dir()

@@ -191,8 +191,11 @@ effort = ""
 # - codex-cli         -> "gpt-6.1-terra" (local official `codex app-server`, ChatGPT subscription only; default effort = "low";
 #                        falls back to "gpt-6-luna" when unlisted unless model is explicit; fast = false by default and
 #                        never edits ~/.codex/config.toml; base_url, api_key_env, and non-"auto" api are disallowed)
-# - agy               -> "gemini-helium" (explicit-only local `agy acp` zero-tool text refiner; default effort = "low";
-#                        model = "" enables lightweight Gemini fallback when unavailable; explicit model fails closed)
+# - agy               -> "gemini-4-hydrogen" (explicit-only local `agy acp` >= 1.6.7 zero-tool text refiner
+#                        in per-instance isolated storage; default effort = "low"; "gemini-helium" remains
+#                        available as an optional high-quality model/fallback; model = "" enables lightweight
+#                        Gemini fallback when unavailable; explicit model fails closed; isolated storage does
+#                        not inherit global ~/.gemini/config/{settings,hooks,mcp_config}.json)
 # - deepseek          -> "deepseek-flash"
 # - dashscope         -> "qwen3.8-flash"
 # - volcengine        -> "doubao-seed-2-0-mini-260428"

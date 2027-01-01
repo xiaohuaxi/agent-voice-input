@@ -2191,7 +2191,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                     ref.close()
 
     def test_agy_threaded_writer_delayed_zero_byte_broken_pipe_preserves_cid(self) -> None:
-        """P1-4 end-to-end: AgyRefiner with threaded StdinPipeWriter preserves CID on <=500ms & >500ms 0-byte failures."""
+        """P1-4 end-to-end: AgyRefiner with threaded StdinPipeWriter recovers on <=500ms & >500ms 0-byte failures."""
         with tempfile.TemporaryDirectory(prefix="avi-m3-agy-p14-") as td:
             root = Path(td)
             fake_script = root / "fake_agy.py"
@@ -2243,15 +2243,17 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                         return orig_write(fd, buf)
 
                     with mock.patch("agent_voice_input.refiner_agy.os.write", side_effect=_delayed_zero_fail):
-                        r2 = ref.refine("第二句热恢复", session_key="agy-p14-cid", fallback_context="seed ctx")
+                        r2 = ref.refine("第二句冷恢复", session_key="agy-p14-cid", fallback_context="seed ctx")
                     self.assertTrue(injected[0])
                     self.assertEqual(r2.used_fallback, "")
                     self.assertEqual(r2.retries, 1)
-                    self.assertEqual(st.conversation_id, cid1)
-                    self.assertEqual(st.turn_count, 2)
+                    # Phase 1 cold cleanup discards w1 + wipes isolated storage, so retry opens a fresh cold session
+                    cid2 = st.conversation_id
+                    self.assertTrue(cid2)
+                    self.assertEqual(st.turn_count, 1)
 
                     # >500ms (700ms) delayed 0-byte BrokenPipeError while cancelled during first byte
-                    # MUST enter uncertain state on writer WITHOUT clearing CID!
+                    # enters uncertain/poisoned state on writer, discards worker + cold-cleans isolated storage.
                     w2 = ref._worker
                     self.assertIsNotNone(w2)
                     assert w2 is not None
@@ -2277,7 +2279,7 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                         ):
                             cancel_box.append(
                                 ref.refine(
-                                    "第三句取消不丢会话",
+                                    "第三句取消",
                                     session_key="agy-p14-cid",
                                     fallback_context="seed ctx",
                                     cancel_token=tok_cancel,
@@ -2296,15 +2298,15 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                     self.assertTrue(w2.stdin_writer.first_byte_uncertain)
                     self.assertTrue(w2.stdin_writer.poisoned)
                     self.assertIsNone(ref._worker)
-                    # CID and turn count preserved!
-                    self.assertEqual(st.conversation_id, cid1)
-                    self.assertEqual(st.turn_count, 2)
+                    # Phase 1 cold cleanup clears CID after worker discard so next turn opens cleanly
+                    self.assertEqual(st.conversation_id, "")
+                    self.assertEqual(st.turn_count, 0)
 
-                    # Subsequent turn seamlessly reuses preserved CID
-                    r3 = ref.refine("第四句复用会话", session_key="agy-p14-cid", fallback_context="seed ctx")
+                    # Subsequent turn seamlessly starts a fresh cold session
+                    r3 = ref.refine("第四句新会话", session_key="agy-p14-cid", fallback_context="seed ctx")
                     self.assertEqual(r3.used_fallback, "")
-                    self.assertEqual(st.conversation_id, cid1)
-                    self.assertEqual(st.turn_count, 3)
+                    self.assertTrue(st.conversation_id)
+                    self.assertEqual(st.turn_count, 1)
                 finally:
                     ref.close()
 

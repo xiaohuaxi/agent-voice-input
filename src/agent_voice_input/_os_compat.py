@@ -996,15 +996,172 @@ def _cleanup_failed_spawn(
         pass
 
 
+def _unlink_reparse_or_file(path: PathLike, st: os.stat_result) -> None:
+    """Remove a single non-directory file or symlink/reparse point without following it."""
+    if is_windows() and _is_any_reparse_point(st) and stat.S_ISDIR(st.st_mode):
+        os.rmdir(path)
+    else:
+        os.unlink(path)
+
+
+def safe_unlink_nofollow(path: PathLike) -> bool:
+    """Unlink a regular file or symlink/reparse point without ever following links.
+
+    Returns ``True`` if removed, ``False`` if already absent. Raises ``IsADirectoryError``
+    if ``path`` is a real (non-reparse) directory.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if _is_any_reparse_point(st):
+        _unlink_reparse_or_file(path, st)
+        return True
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(errno.EISDIR, "refusing to unlink directory", os.fspath(path))
+    os.unlink(path)
+    return True
+
+
+def remove_dir_contents_nofollow(
+    directory: PathLike,
+    *,
+    skip_names: Collection[str] = (),
+    ignore_errors: bool = False,
+    on_error: Callable[[Path, OSError], None] | None = None,
+) -> bool:
+    """Remove children inside ``directory`` without following any symlinks or NTFS reparse points.
+
+    Returns ``True`` if every non-skipped child was removed cleanly, ``False`` if any error
+    was suppressed under ``ignore_errors=True``.
+    """
+    skip_set = frozenset(skip_names) if skip_names else frozenset()
+    target = Path(directory)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        if on_error is not None:
+            on_error(target, exc)
+        if ignore_errors:
+            return False
+        raise
+    if _is_any_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+        return False
+
+    all_ok = True
+    try:
+        with os.scandir(target) as it:
+            entries = list(it)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        if on_error is not None:
+            on_error(target, exc)
+        if ignore_errors:
+            return False
+        raise
+
+    for entry in entries:
+        if entry.name in skip_set:
+            continue
+        child_path = Path(entry.path)
+        try:
+            est = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            all_ok = False
+            if on_error is not None:
+                on_error(child_path, exc)
+            if not ignore_errors:
+                raise
+            continue
+        if _is_any_reparse_point(est) or not stat.S_ISDIR(est.st_mode):
+            try:
+                _unlink_reparse_or_file(child_path, est)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                all_ok = False
+                if on_error is not None:
+                    on_error(child_path, exc)
+                if not ignore_errors:
+                    raise
+        else:
+            child_ok = safe_rmtree_nofollow(
+                child_path, ignore_errors=ignore_errors, on_error=on_error
+            )
+            if not child_ok:
+                all_ok = False
+    return all_ok
+
+
+def safe_rmtree_nofollow(
+    path: PathLike,
+    *,
+    ignore_errors: bool = False,
+    on_error: Callable[[Path, OSError], None] | None = None,
+) -> bool:
+    """Recursively remove ``path`` without ever following symlinks or NTFS reparse points.
+
+    If ``path`` itself is a symlink or NTFS junction/reparse point, removes ONLY the link
+    itself and never enters or modifies its target.
+    """
+    target = Path(path)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        if on_error is not None:
+            on_error(target, exc)
+        if ignore_errors:
+            return False
+        raise
+
+    if _is_any_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+        try:
+            _unlink_reparse_or_file(target, st)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            if on_error is not None:
+                on_error(target, exc)
+            if ignore_errors:
+                return False
+            raise
+
+    all_ok = remove_dir_contents_nofollow(
+        target, ignore_errors=ignore_errors, on_error=on_error
+    )
+    try:
+        os.rmdir(target)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        all_ok = False
+        if on_error is not None:
+            on_error(target, exc)
+        if not ignore_errors:
+            raise
+    return all_ok
+
+
 def spawn_process_tree(
     cmd: Sequence[str],
     *,
     popen_fn: Callable[..., subprocess.Popen[Any]] | None = None,
+    umask: int | None = None,
     **popen_kwargs: Any,
 ) -> ChildProcessTree:
     """Spawn a subprocess inside an isolated process tree (POSIX session; Windows Job Object).
 
     Forwards ``popen_fn`` so unit tests patching ``subprocess.Popen`` stay compatible.
+    Optional ``umask`` is passed through to ``Popen`` on POSIX only (ignored on Windows,
+    which relies on inherited NTFS DACLs and raises ``ValueError`` if ``umask`` is given).
     On Windows, creates a ``KILL_ON_JOB_CLOSE`` Job Object before launch, applies
     ``hidden_subprocess_kwargs()`` (``CREATE_NO_WINDOW``), spawns suspended with
     ``CREATE_SUSPENDED`` when using ``subprocess.Popen``, binds the child to the Job before
@@ -1015,10 +1172,13 @@ def spawn_process_tree(
     kwargs = dict(popen_kwargs)
     if not is_windows():
         kwargs.setdefault("start_new_session", True)
+        if umask is not None:
+            kwargs["umask"] = int(umask)
         proc = eff_popen(list(cmd), **kwargs)
         return ChildProcessTree(proc, job=None)
 
     kwargs.pop("start_new_session", None)
+    kwargs.pop("umask", None)
     hidden = hidden_subprocess_kwargs()
     if "creationflags" in hidden:
         kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | int(hidden["creationflags"])
@@ -2968,9 +3128,12 @@ __all__ = [
     "process_tree_eof_grace_sec",
     "read_windows_process_cmdline",
     "read_windows_process_cmdlines",
+    "remove_dir_contents_nofollow",
     "resolve_detached_python_executable",
     "resolve_env_home",
     "resolve_isolated_home",
+    "safe_rmtree_nofollow",
+    "safe_unlink_nofollow",
     "spawn_detached_daemon",
     "spawn_process_tree",
     "stop_ipc_failed_grace_wait_sec",
