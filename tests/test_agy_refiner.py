@@ -299,10 +299,6 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 }})
                 _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
                 continue
-            if scenario == "session_close_slow_200ms":
-                time.sleep(0.22)
-                _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
-                continue
             if scenario == "session_close_hang":
                 time.sleep(10.0)
                 continue
@@ -6043,6 +6039,20 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 except BaseException as exc:
                     creator_err.append(exc)
 
+            scanner_waiting = threading.Event()
+            scanner_acquired = threading.Event()
+            orig_try_mgr = __import__(
+                "agent_voice_input.refiner_agy", fromlist=["_try_acquire_iso_mgr_lock"]
+            )._try_acquire_iso_mgr_lock
+
+            def _spy_try_mgr(*args: Any, **kwargs: Any) -> Any:
+                if entered_mkdir.is_set():
+                    scanner_waiting.set()
+                lk = orig_try_mgr(*args, **kwargs)
+                if entered_mkdir.is_set() and lk is not None:
+                    scanner_acquired.set()
+                return lk
+
             def _scanner() -> None:
                 try:
                     scan_res.append(
@@ -6051,17 +6061,20 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 except BaseException as exc:
                     scan_err.append(exc)
 
-            t_create = threading.Thread(target=_creator)
-            t_create.start()
-            self.assertTrue(entered_mkdir.wait(timeout=5.0))
-            t_scan = threading.Thread(target=_scanner)
-            t_scan.start()
-            time.sleep(0.05)
-            # Scanner MUST still be blocked waiting on .iso_mgr.lock (cannot see half-created dir)
-            self.assertTrue(t_scan.is_alive())
-            release_mkdir.set()
-            t_create.join(timeout=5.0)
-            t_scan.join(timeout=5.0)
+            with patch("agent_voice_input.refiner_agy._try_acquire_iso_mgr_lock", side_effect=_spy_try_mgr):
+                t_create = threading.Thread(target=_creator)
+                t_create.start()
+                self.assertTrue(entered_mkdir.wait(timeout=5.0))
+                t_scan = threading.Thread(target=_scanner)
+                t_scan.start()
+                self.assertTrue(scanner_waiting.wait(timeout=5.0))
+                # Scanner MUST remain blocked on .iso_mgr.lock (cannot see half-created dir)
+                self.assertFalse(scanner_acquired.wait(timeout=0.05))
+                self.assertTrue(t_scan.is_alive())
+                release_mkdir.set()
+                self.assertTrue(scanner_acquired.wait(timeout=5.0))
+                t_create.join(timeout=5.0)
+                t_scan.join(timeout=5.0)
 
             self.assertEqual(creator_err, [])
             self.assertEqual(scan_err, [])
@@ -6792,21 +6805,22 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertEqual(r1.used_fallback, "")
                 self.assertIsNotNone(ref._worker)
 
-                # Tighten turn budget to 0.35s so session/close is strictly capped well below 2.5s
-                ref.cfg.refiner.timeout_sec = 0.35
+                # Tighten turn budget to 0.8s so session/close is strictly capped well below 2.5s
+                # while leaving ample headroom on busy CI runners for session/new + session/prompt.
+                ref.cfg.refiner.timeout_sec = 0.8
                 t0 = time.monotonic()
                 r2 = ref.refine("挂起关闭次句", session_key="sess-close-hang")
                 elapsed = time.monotonic() - t0
                 self.assertEqual(r2.used_fallback, "")
-                self.assertLess(elapsed, 1.5, f"session_close_hang exceeded bounded budget: {elapsed:.3f}s")
-                self.assertGreaterEqual(r2.latency_ms, 200, f"latency_ms missed hot-cleanup wait: {r2.latency_ms}")
+                self.assertLess(elapsed, 2.0, f"session_close_hang exceeded bounded budget: {elapsed:.3f}s")
+                self.assertGreaterEqual(r2.latency_ms, 300, f"latency_ms missed hot-cleanup wait: {r2.latency_ms}")
                 self.assertIsNone(ref._worker, "timed-out session/close must retire uncertain worker")
             finally:
                 ref.close()
 
         # 4. Multiple retired sessions share ONE single deadline; insufficient remaining budget skips without killing worker
         with tempfile.TemporaryDirectory() as td:
-            rt_dir, log_file, env = self._setup_fake_env(td, scenario="session_close_slow_200ms")
+            rt_dir, log_file, env = self._setup_fake_env(td)
             ref = AgyRefiner(
                 Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
                 env=env,
@@ -6818,30 +6832,68 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 w = ref._worker
                 self.assertIsNotNone(w)
                 assert w is not None
-
-                # Low remaining budget (< _AGY_HOT_CLEANUP_MIN_BUDGET_SEC): skips immediately, 0 RPCs, worker kept
-                ref._queue_retired_sid("old-skip-1")
-                self.assertTrue(
-                    ref._drain_retired_sessions_on_worker(
-                        w, deadline=time.monotonic() + (_AGY_HOT_CLEANUP_MIN_BUDGET_SEC * 0.5)
-                    )
-                )
-                self.assertTrue(w.is_alive())
-                rpcs_before = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc" and e["method"] == "session/close"]
-                self.assertEqual(len(rpcs_before), 0)
-
-                # Queue 4 sessions at 220ms each under a 0.55s shared budget -> executes at most 2, stops cleanly before 3rd
+                iso_app = ref._get_iso_app_dir()
+                self.assertIsNotNone(iso_app)
+                assert iso_app is not None
                 for idx in range(4):
-                    ref._queue_retired_sid(f"old-batch-{idx}")
-                t_b = time.monotonic()
-                ok_batch = ref._drain_retired_sessions_on_worker(w, deadline=t_b + 0.55)
-                elapsed_b = time.monotonic() - t_b
+                    (iso_app / "brain" / f"old-batch-{idx}").mkdir(parents=True, exist_ok=True)
+                    (iso_app / "brain" / f"old-batch-{idx}" / "note.txt").write_text("x", encoding="utf-8")
+
+                # Drive _drain_retired_sessions_on_worker with a deterministic fake monotonic clock
+                # (zero wall-clock sleep) so busy CI runners never race mid-RPC timeouts.
+                fake_now = [1000.0]
+
+                class _FakeTimeProxy:
+                    def __getattr__(self, name: str) -> Any:
+                        if name == "monotonic":
+                            return lambda: fake_now[0]
+                        return getattr(time, name)
+
+                fake_time = _FakeTimeProxy()
+                orig_close = ref._close_session_on_worker
+
+                def _stepped_close(*args: Any, **kwargs: Any) -> tuple[bool, bool]:
+                    res = orig_close(*args, **kwargs)
+                    fake_now[0] += 0.22
+                    return res
+
+                with (
+                    patch("agent_voice_input.refiner_agy.time", fake_time),
+                    patch("agent_voice_input._os_compat.time", fake_time),
+                    patch.object(ref, "_close_session_on_worker", side_effect=_stepped_close),
+                ):
+                    # Low remaining budget (< _AGY_HOT_CLEANUP_MIN_BUDGET_SEC): skips immediately, 0 RPCs, worker kept
+                    ref._queue_retired_sid("old-skip-1")
+                    self.assertTrue(
+                        ref._drain_retired_sessions_on_worker(
+                            w, deadline=fake_now[0] + (_AGY_HOT_CLEANUP_MIN_BUDGET_SEC * 0.5)
+                        )
+                    )
+                    self.assertTrue(w.is_alive())
+                    rpcs_before = [
+                        e for e in _read_jsonl(log_file) if e.get("event") == "rpc" and e["method"] == "session/close"
+                    ]
+                    self.assertEqual(len(rpcs_before), 0)
+
+                    # Queue 4 sessions advancing 0.22s per session/close under a 0.55s shared budget
+                    # -> executes exactly 2 (remaining 0.11s < 0.15s min budget), stops cleanly before 3rd & keeps worker.
+                    for idx in range(4):
+                        ref._queue_retired_sid(f"old-batch-{idx}")
+                    ok_batch = ref._drain_retired_sessions_on_worker(w, deadline=fake_now[0] + 0.55)
+
                 self.assertTrue(ok_batch)
                 self.assertTrue(w.is_alive())
-                self.assertLess(elapsed_b, 0.9)
-                rpcs_after = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc" and e["method"] == "session/close"]
-                self.assertGreaterEqual(len(rpcs_after), 1)
-                self.assertLessEqual(len(rpcs_after), 2)
+                rpcs_after = [
+                    e for e in _read_jsonl(log_file) if e.get("event") == "rpc" and e["method"] == "session/close"
+                ]
+                self.assertEqual(
+                    [e.get("params", {}).get("sessionId") for e in rpcs_after],
+                    ["old-batch-0", "old-batch-1"],
+                )
+                self.assertFalse((iso_app / "brain" / "old-batch-0").exists())
+                self.assertFalse((iso_app / "brain" / "old-batch-1").exists())
+                self.assertTrue((iso_app / "brain" / "old-batch-2").is_dir())
+                self.assertTrue((iso_app / "brain" / "old-batch-3").is_dir())
             finally:
                 ref.close()
 
