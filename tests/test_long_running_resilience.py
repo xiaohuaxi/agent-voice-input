@@ -4750,7 +4750,7 @@ class SleepHibernateResilienceTests(unittest.TestCase):
                 self.assertTrue(aw2.stop_released_cleanly)
                 self.assertTrue(aw2.stop_done.is_set())
                 self.assertEqual(aw2_done_on_close_return, [True])
-                self.assertEqual(len(agy._bg_stop_threads), 0)
+                self.assertEqual(len(agy._bg_stop_entries), 0)
 
                 # Closed refiner evict_connections() reaps inline without spawning a thread.
                 aw_closed = _FakeWorker(

@@ -1412,6 +1412,7 @@ class _BgStopEntry:
     iso_root: Path | None
     done: threading.Event = field(default_factory=threading.Event)
     confirmed_dead: bool = False
+    detached: bool = False
     thread: threading.Thread | None = None
 
 
@@ -1720,7 +1721,6 @@ class AgyRefiner(BaseRefiner):
         self._idle_gen = 0
         self._prewarm_active = 0
         self._prewarm_threads: set[threading.Thread] = set()
-        self._bg_stop_threads: set[threading.Thread] = set()
         self._bg_stop_entries: set[_BgStopEntry] = set()
         self._unconfirmed_dead_iso_roots: set[Path] = set()
         self._unconfirmed_dead_unknown_iso = False
@@ -1908,6 +1908,8 @@ class AgyRefiner(BaseRefiner):
         with self._state_lock:
             if stop_entry is not None:
                 stop_entry.confirmed_dead = is_confirmed
+                if stop_entry.detached:
+                    return
             if not is_confirmed:
                 if iso_root is not None:
                     self._unconfirmed_dead_iso_roots.add(iso_root)
@@ -1928,8 +1930,6 @@ class AgyRefiner(BaseRefiner):
         """
         with self._state_lock:
             entries = list(self._bg_stop_entries)
-            tracked_threads = {e.thread for e in entries if e.thread is not None}
-            extra_threads = [th for th in self._bg_stop_threads if th not in tracked_threads]
         cur = threading.current_thread()
         dl = time.monotonic() + max(0.0, float(timeout_sec))
         target_ok = True
@@ -1960,13 +1960,6 @@ class AgyRefiner(BaseRefiner):
             if applies and not entry.confirmed_dead:
                 target_ok = False
 
-        for th in extra_threads:
-            if th is not cur and th.is_alive():
-                rem = max(0.0, dl - time.monotonic())
-                th.join(timeout=rem)
-                if th.is_alive():
-                    target_ok = False
-
         with self._state_lock:
             if self._is_iso_unconfirmed_locked(iso_root):
                 target_ok = False
@@ -1989,6 +1982,12 @@ class AgyRefiner(BaseRefiner):
                 self._unconfirmed_dead_iso_roots.discard(expected_iso_root)
             if expected_iso_root is None or iso_root is None:
                 self._unconfirmed_dead_unknown_iso = False
+            for entry in self._bg_stop_entries:
+                if not entry.done.is_set() and (
+                    (iso_root is not None and entry.iso_root == iso_root)
+                    or (expected_iso_root is None and entry.iso_root is None)
+                ):
+                    entry.detached = True
         if iso_root is not None:
             logger.warning(
                 "agy worker stop did not confirm exit; detaching isolated dir %s for later orphan cleanup",
@@ -3722,8 +3721,6 @@ class AgyRefiner(BaseRefiner):
             if stop_entry is not None:
                 with self._state_lock:
                     self._bg_stop_entries.discard(stop_entry)
-                    if stop_entry.thread is not None:
-                        self._bg_stop_threads.discard(stop_entry.thread)
                     stop_entry.done.set()
         return confirmed_dead
 
@@ -3749,19 +3746,13 @@ class AgyRefiner(BaseRefiner):
                     do_abort: bool = was_prewarm,
                     stop_entry: _BgStopEntry = entry,
                 ) -> None:
-                    try:
-                        self._reap_evicted_worker(w, do_abort=do_abort, stop_entry=stop_entry)
-                    finally:
-                        with self._state_lock:
-                            self._bg_stop_threads.discard(threading.current_thread())
+                    self._reap_evicted_worker(w, do_abort=do_abort, stop_entry=stop_entry)
 
                 th = threading.Thread(target=_reap, name="avi-agy-evict", daemon=True)
                 entry.thread = th
-                self._bg_stop_threads.add(th)
                 try:
                     th.start()
                 except Exception:
-                    self._bg_stop_threads.discard(th)
                     entry.thread = None
                     reap_inline = (worker, was_prewarm, entry)
         if reap_inline is not None:

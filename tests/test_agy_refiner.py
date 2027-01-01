@@ -65,6 +65,7 @@ from agent_voice_input.refiner_agy import (  # noqa: E402
     _AGY_SESSION_REF_PREFIX,
     AgyRefiner,
     _AgyRpcError,
+    _BgStopEntry,
     _agy_child_env,
     _agy_convert_usage,
     _agy_extract_model_version,
@@ -6194,8 +6195,9 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
                 stuck_th = threading.Thread(target=lambda: stuck_gate.wait(timeout=5.0), daemon=True)
                 stuck_th.start()
+                stuck_entry = _BgStopEntry(iso_root=iso1, thread=stuck_th)
                 with ref._state_lock:
-                    ref._bg_stop_threads.add(stuck_th)
+                    ref._bg_stop_entries.add(stuck_entry)
                 try:
                     with patch.object(ref, "_wait_bg_stop_threads", return_value=False):
                         r2 = ref.refine("换新隔离目录次句", session_key="sess-stoptimeout")
@@ -6203,7 +6205,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     stuck_gate.set()
                     stuck_th.join(timeout=2.0)
                     with ref._state_lock:
-                        ref._bg_stop_threads.discard(stuck_th)
+                        ref._bg_stop_entries.discard(stuck_entry)
 
                 self.assertEqual(r2.used_fallback, "")
                 iso2 = ref._iso_root
@@ -6381,7 +6383,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
                 self.assertIsNone(ref._iso_root)
                 self.assertIsNone(ref._iso_lock)
-                self.assertEqual(len(ref._bg_stop_threads), 0)
+                self.assertEqual(len(ref._bg_stop_entries), 0)
                 self.assertTrue(iso1.is_dir())
                 self.assertTrue(sentinel1.is_file())
                 self.assertEqual(sentinel1.read_bytes(), b"live-child-sentinel-b2")
@@ -6503,7 +6505,6 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertIsNone(ref._iso_root)
                 self.assertFalse(ref._cold_clean_pending)
                 self.assertEqual(len(ref._bg_stop_entries), 0)
-                self.assertEqual(len(ref._bg_stop_threads), 0)
                 self.assertTrue(sentinel1.is_file())
                 self.assertEqual(sentinel1.read_bytes(), b"inline-fallback-sentinel")
 
@@ -6569,10 +6570,13 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 dl_bg = time.monotonic() + 5.0
                 while time.monotonic() < dl_bg:
                     with ref._state_lock:
-                        if not ref._bg_stop_threads and not ref._bg_stop_entries:
+                        if not ref._bg_stop_entries:
                             break
                     time.sleep(0.01)
-                self.assertEqual(len(ref._bg_stop_threads), 0)
+                with ref._state_lock:
+                    self.assertEqual(len(ref._bg_stop_entries), 0)
+                    self.assertNotIn(iso1, ref._unconfirmed_dead_iso_roots)
+                    self.assertEqual(len(ref._unconfirmed_dead_iso_roots), 0)
                 # iso2 MUST still be owned and untouched by late iso1 failure!
                 self.assertEqual(ref._iso_root, iso2)
                 self.assertTrue(ref._wait_bg_stop_threads(timeout_sec=1.0, iso_root=iso2))
